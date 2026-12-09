@@ -200,6 +200,25 @@ impl P2pConnManager {
                 .is_in_ring(addr)
     }
 
+    /// Record a same-key relocation over a ghost at `addr`, excluding
+    /// simulation preseeded ring entries (which are intentionally transportless
+    /// until first use, #6686 item 4).
+    fn record_same_key_ghost_relocation(&self, addr: SocketAddr) {
+        #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+        if self
+            .bridge
+            .op_manager
+            .ring
+            .connection_manager
+            .is_preseeded(addr)
+        {
+            return;
+        }
+        #[cfg(not(any(test, feature = "testing", feature = "simulation_tests")))]
+        let _ = addr;
+        ghost_sweep::record_same_key_relocated();
+    }
+
     /// Flush a deferred `ReadyState` broadcast only if it still matches the
     /// node's current readiness (skipping a stale `false` if an intervening
     /// teardown/promotion already restored readiness, #6686).
@@ -1019,6 +1038,9 @@ impl P2pConnManager {
             if outcome.added {
                 if let Some(entry) = self.connections.get_mut(&peer_addr) {
                     entry.promoted = true;
+                }
+                if replace.same_key_held && !entry_promoted {
+                    self.record_same_key_ghost_relocation(peer_addr);
                 }
             }
             let promotion = if outcome.added && (!was_in_ring || !entry_promoted) {
@@ -3547,6 +3569,9 @@ impl P2pConnManager {
                 if outcome.added {
                     if let Some(entry) = self.connections.get_mut(&peer_addr) {
                         entry.promoted = true;
+                    }
+                    if replace.same_key_held {
+                        self.record_same_key_ghost_relocation(peer_addr);
                     }
                     self.tell_transport_peer_identity(peer_addr, peer.pub_key());
                 }

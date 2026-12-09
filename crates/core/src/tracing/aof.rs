@@ -1923,9 +1923,9 @@ mod tests {
         Ok(())
     }
 
-    /// Upgrade behaviour: a `RouterSnapshot` record written before the 15
-    /// trailing hosting-decision telemetry `Option` fields were appended has a
-    /// shorter positional bincode layout (15 fewer trailing `None` option tag
+    /// Upgrade behaviour: a `RouterSnapshot` record written before the 18
+    /// trailing hosting/ghost telemetry `Option` fields were appended has a
+    /// shorter positional bincode layout (18 fewer trailing `None` option tag
     /// bytes). `read_all_events` must skip it cleanly and still return adjacent
     /// records.
     #[tokio::test]
@@ -1939,9 +1939,9 @@ mod tests {
 
         let tx = Transaction::new::<GetMsg>();
         let router = Router::new(&[]);
-        // Set the field immediately preceding the 15 appended Option fields to
+        // Set the field immediately preceding the 18 appended Option fields to
         // `Some(1)` so the trailing-bytes assertion pins exact tail placement
-        // (not just 15 zeroes absorbed by earlier None fields).
+        // (not just 18 zeroes absorbed by earlier None fields).
         let record = || {
             let mut snap = router.snapshot();
             snap.ghost_ring_entries_removed_by_sweep_total = Some(1);
@@ -1956,29 +1956,56 @@ mod tests {
         let good = record();
         let (good_header, good_bytes) = LogFile::encode_log(&good)?;
 
-        // Old layout == the new record minus its 15 trailing `None` option tags.
+        // Old layout == the new record minus its 18 trailing `None` option tags.
         let (mut old_header, mut old_bytes) = LogFile::encode_log(&record())?;
         assert!(
-            old_bytes.ends_with(&[0u8; 15]),
-            "the 15 trailing Option fields must encode as 15 trailing zero tag bytes"
+            old_bytes.ends_with(&[0u8; 18]),
+            "the 18 trailing Option fields must encode as 18 trailing zero tag bytes"
         );
-        // The byte immediately before the 15 trailing None tags is the last
+        // The byte immediately before the 18 trailing None tags is the last
         // byte of `ghost_ring_entries_removed_by_sweep_total = Some(1)` (little-
         // endian u64: `[1, 0, 0, 0, 0, 0, 0, 0]` preceded by tag `1`), so the
-        // 9-byte span right before the 15 trailing zeroes starts with `[1, 1]`.
-        let pre_tail_start = old_bytes.len() - 15 - 9;
+        // 9-byte span right before the 18 trailing zeroes starts with `[1, 1]`.
+        let pre_tail_start = old_bytes.len() - 18 - 9;
         assert_eq!(
             &old_bytes[pre_tail_start..pre_tail_start + 2],
             &[1u8, 1u8],
-            "the 15 trailing None tags must sit immediately after ghost_ring_entries_removed_by_sweep_total"
+            "the 18 trailing None tags must sit immediately after ghost_ring_entries_removed_by_sweep_total"
         );
-        old_bytes.truncate(old_bytes.len() - 15);
+        old_bytes.truncate(old_bytes.len() - 18);
         DefaultEndian::write_u32(&mut old_header, old_bytes.len() as u32);
+
+        // Also verify strict tail placement after the immediately-prior field
+        // (`hosting_refused_growth_hosted_total = Some(1)`), modeling a record
+        // written by `origin/main` before the 3 ghost fields were appended.
+        let (mut prev_header, mut prev_bytes) = {
+            let mut snap = router.snapshot();
+            snap.hosting_refused_growth_hosted_total = Some(1);
+            LogFile::encode_log(&NetLogMessage {
+                tx,
+                datetime: chrono::Utc::now() + chrono::Duration::seconds(5),
+                peer_id: PeerId::random(),
+                kind: EventKind::RouterSnapshot(Box::new(snap)),
+            })?
+        };
+        assert!(
+            prev_bytes.ends_with(&[0u8; 3]),
+            "the 3 appended ghost Option fields must encode as 3 trailing zero tag bytes"
+        );
+        let prev_anchor_start = prev_bytes.len() - 3 - 9;
+        assert_eq!(
+            &prev_bytes[prev_anchor_start..prev_anchor_start + 2],
+            &[1u8, 1u8],
+            "the 3 trailing None tags must sit immediately after hosting_refused_growth_hosted_total"
+        );
+        prev_bytes.truncate(prev_bytes.len() - 3);
+        DefaultEndian::write_u32(&mut prev_header, prev_bytes.len() as u32);
 
         let mut payload = Vec::new();
         for (h, b) in [
             (good_header, good_bytes.clone()),
             (old_header, old_bytes),
+            (prev_header, prev_bytes),
             (good_header, good_bytes),
         ] {
             payload.extend_from_slice(&h);

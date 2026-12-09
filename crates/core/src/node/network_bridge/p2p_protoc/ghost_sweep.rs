@@ -124,28 +124,36 @@ pub(super) enum GhostBlocker {
     Preseeded,
 }
 
-/// Ghosts removed since the process started, by cause. For the router
-/// snapshot (`ghost_removal_totals`).
+/// Ghosts removed since the process started, by cause, plus same-key ghost
+/// relocations. For the router snapshot (`ghost_removal_totals`).
 static REMOVED_BY_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REMOVED_AFTER_DIAL_FAILED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static REMOVED_ON_REPLACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SAME_KEY_RELOCATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(any(test, feature = "testing"))]
 thread_local! {
-    static REMOVED_THIS_THREAD: std::cell::Cell<GhostRemovalTotals> =
-        const { std::cell::Cell::new(GhostRemovalTotals { by_sweep: 0, after_dial_failed: 0, on_replace: 0 }) };
+    static REMOVED_THIS_THREAD: std::cell::Cell<GhostRemovalTotals> = const {
+        std::cell::Cell::new(GhostRemovalTotals {
+            by_sweep: 0,
+            after_dial_failed: 0,
+            on_replace: 0,
+            same_key_relocated: 0,
+        })
+    };
 }
 
-/// Test hook: ghosts removed by event loops running on the calling thread, by
-/// cause. A simulation's nodes run on the thread that drives it, so this is
-/// not polluted by other simulations in the same process, as the totals are.
+/// Test hook: ghosts removed (and same-key ghosts relocated) by event loops
+/// running on the calling thread, by cause. A simulation's nodes run on the
+/// thread that drives it, so this is not polluted by other simulations in the
+/// same process, as the totals are.
 #[cfg(any(test, feature = "testing"))]
 pub fn ghost_ring_entries_removed_this_thread() -> GhostRemovalTotals {
     REMOVED_THIS_THREAD.with(|c| c.get())
 }
 
-/// Ghost removals by cause.
+/// Ghost removals by cause, plus same-key ghost relocations (#6686 item 4).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GhostRemovalTotals {
     /// By the periodic sweep.
@@ -154,9 +162,14 @@ pub struct GhostRemovalTotals {
     pub after_dial_failed: u64,
     /// When a connection under another key was promoted at its address.
     pub on_replace: u64,
+    /// When a newly-arrived connection under the same key relocated over a
+    /// pre-existing ghost at its address (not included in [`Self::total`]).
+    pub same_key_relocated: u64,
 }
 
 impl GhostRemovalTotals {
+    /// Total ghosts removed across all three removal causes (excludes
+    /// [`Self::same_key_relocated`], which relocates the entry in place).
     pub fn total(&self) -> u64 {
         self.by_sweep + self.after_dial_failed + self.on_replace
     }
@@ -174,16 +187,32 @@ impl GhostRemovalTotals {
     pub(crate) fn fill_router_snapshot(&self, snapshot: &mut crate::router::RouterSnapshotInfo) {
         snapshot.ghost_ring_entries_removed_total = Some(self.total());
         snapshot.ghost_ring_entries_removed_by_sweep_total = Some(self.by_sweep);
+        snapshot.ghost_ring_entries_removed_after_dial_failed_total = Some(self.after_dial_failed);
+        snapshot.ghost_ring_entries_removed_on_replace_total = Some(self.on_replace);
+        snapshot.ghost_ring_entries_same_key_relocated_total = Some(self.same_key_relocated);
     }
 }
 
-/// Ghost removals since the process started, by cause.
+/// Record that a newly-arrived connection relocated over a same-key ghost at
+/// its address (#6686 item 4).
+pub(super) fn record_same_key_relocated() {
+    SAME_KEY_RELOCATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(any(test, feature = "testing"))]
+    REMOVED_THIS_THREAD.with(|c| {
+        let mut t = c.get();
+        t.same_key_relocated += 1;
+        c.set(t);
+    });
+}
+
+/// Ghost removals (and same-key ghost relocations) since the process started.
 pub(crate) fn ghost_removal_totals() -> GhostRemovalTotals {
     use std::sync::atomic::Ordering::Relaxed;
     GhostRemovalTotals {
         by_sweep: REMOVED_BY_SWEEP.load(Relaxed),
         after_dial_failed: REMOVED_AFTER_DIAL_FAILED.load(Relaxed),
         on_replace: REMOVED_ON_REPLACE.load(Relaxed),
+        same_key_relocated: SAME_KEY_RELOCATED.load(Relaxed),
     }
 }
 

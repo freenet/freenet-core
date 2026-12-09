@@ -4840,6 +4840,18 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         snapshot.ghost_ring_entries_removed_by_sweep_total,
                     ),
                     (
+                        "ghost_ring_entries_removed_after_dial_failed_total",
+                        snapshot.ghost_ring_entries_removed_after_dial_failed_total,
+                    ),
+                    (
+                        "ghost_ring_entries_removed_on_replace_total",
+                        snapshot.ghost_ring_entries_removed_on_replace_total,
+                    ),
+                    (
+                        "ghost_ring_entries_same_key_relocated_total",
+                        snapshot.ghost_ring_entries_same_key_relocated_total,
+                    ),
+                    (
                         "hosting_offer_declined_total",
                         snapshot.hosting_offer_declined_total,
                     ),
@@ -6232,7 +6244,10 @@ mod tests {
         info.put_underconnected_forward_total = Some(34);
         info.ghost_ring_entries_removed_total = Some(35);
         info.ghost_ring_entries_removed_by_sweep_total = Some(36);
-        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
+        info.ghost_ring_entries_removed_after_dial_failed_total = Some(37);
+        info.ghost_ring_entries_removed_on_replace_total = Some(38);
+        info.ghost_ring_entries_same_key_relocated_total = Some(39);
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info.clone())));
         for (key, want) in [
             ("ring_connections", 21),
             ("transient_connections", 22),
@@ -6251,9 +6266,48 @@ mod tests {
             ("put_underconnected_forward_total", 34),
             ("ghost_ring_entries_removed_total", 35),
             ("ghost_ring_entries_removed_by_sweep_total", 36),
+            ("ghost_ring_entries_removed_after_dial_failed_total", 37),
+            ("ghost_ring_entries_removed_on_replace_total", 38),
+            ("ghost_ring_entries_same_key_relocated_total", 39),
         ] {
             assert_eq!(json[key], want, "{key} must reach the OTLP body");
         }
+
+        // Bincode roundtrip with populated ghost fields.
+        let event = EventKind::RouterSnapshot(Box::new(info.clone()));
+        let encoded = bincode::serialize(&event).expect("bincode serialize RouterSnapshot");
+        let decoded: EventKind =
+            bincode::deserialize(&encoded).expect("bincode deserialize RouterSnapshot");
+        assert_eq!(
+            bincode::serialize(&decoded).expect("re-encode"),
+            encoded,
+            "RouterSnapshot bincode encoding with ghost fields must roundtrip identically"
+        );
+
+        // JSON backwards compatibility: stripping the 3 appended ghost fields
+        // decodes cleanly to `None` while preserving existing ghost fields.
+        let mut raw_val = serde_json::to_value(&info).expect("serialize RouterSnapshotInfo");
+        let obj = raw_val.as_object_mut().expect("JSON object");
+        for key in [
+            "ghost_ring_entries_removed_after_dial_failed_total",
+            "ghost_ring_entries_removed_on_replace_total",
+            "ghost_ring_entries_same_key_relocated_total",
+        ] {
+            assert!(
+                obj.remove(key).is_some(),
+                "expected {key} in serialized JSON"
+            );
+        }
+        let legacy: crate::router::RouterSnapshotInfo =
+            serde_json::from_value(raw_val).expect("legacy JSON missing new ghost fields");
+        assert_eq!(legacy.ghost_ring_entries_removed_total, Some(35));
+        assert_eq!(legacy.ghost_ring_entries_removed_by_sweep_total, Some(36));
+        assert_eq!(
+            legacy.ghost_ring_entries_removed_after_dial_failed_total,
+            None
+        );
+        assert_eq!(legacy.ghost_ring_entries_removed_on_replace_total, None);
+        assert_eq!(legacy.ghost_ring_entries_same_key_relocated_total, None);
     }
 
     /// Pin: the link-loss gauges and decision counters (`ring::link_quality`)

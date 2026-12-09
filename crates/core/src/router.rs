@@ -1573,6 +1573,22 @@ pub(crate) struct RouterSnapshotInfo {
     /// attempts, so one stuck copy adds one per heal attempt. Appended last.
     #[serde(default)]
     pub hosting_refused_growth_hosted_total: Option<u64>,
+    /// The part of `ghost_ring_entries_removed_total` removed immediately after
+    /// a UDP dial to the ghost failed (#6686 item 4). Appended last with
+    /// `serde(default)`: the event log is bincode, so field order is wire order.
+    #[serde(default)]
+    pub ghost_ring_entries_removed_after_dial_failed_total: Option<u64>,
+    /// The part of `ghost_ring_entries_removed_total` removed when a connection
+    /// under another key was promoted at the ghost's address (#6686 item 4).
+    /// Appended last with `serde(default)`.
+    #[serde(default)]
+    pub ghost_ring_entries_removed_on_replace_total: Option<u64>,
+    /// Monotonic count of newly-arrived connections that relocated in place
+    /// over a pre-existing ghost under the same public key (#6686 item 4).
+    /// Separate from `ghost_ring_entries_removed_total`. Appended last with
+    /// `serde(default)`.
+    #[serde(default)]
+    pub ghost_ring_entries_same_key_relocated_total: Option<u64>,
 }
 
 /// Plain-data lognormality check for one hierarchical log stage (#4485).
@@ -4507,6 +4523,9 @@ impl Router {
             hosting_shadow_price_tier0_count: None,
             hosting_refused_growth_total: None,
             hosting_refused_growth_hosted_total: None,
+            ghost_ring_entries_removed_after_dial_failed_total: None,
+            ghost_ring_entries_removed_on_replace_total: None,
+            ghost_ring_entries_same_key_relocated_total: None,
         }
     }
 
