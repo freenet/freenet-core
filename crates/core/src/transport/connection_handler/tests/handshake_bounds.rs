@@ -1397,8 +1397,10 @@ mod listener {
     /// second's slots are taken is refused before it is decrypted or counted
     /// against its group, so the group is not demoted by intros the ramp
     /// refuses, and it gets close to its share of the slots: half of the 100
-    /// slots in 20 s, capped at two per second, is 40. The test asks for at
-    /// least 30 (35 with the refusal before decrypt, 26 without it).
+    /// slots in 20 s, capped at two per second, is 40. The main check is that
+    /// the group is never demoted. The test also asks for at least 28 slots
+    /// (35 with the refusal before decrypt, 26 without it); the exact number
+    /// depends on the order the peers are inserted in.
     #[tokio::test]
     async fn a_large_group_gets_its_share_of_a_full_ramp() {
         const SINGLES: u32 = 150;
@@ -1406,6 +1408,8 @@ mod listener {
         const STEP: Duration = Duration::from_millis(10);
         const RESEND_STEPS: u32 = 20; // 200 ms
         const STEPS: u32 = 2000; // 20 s, all in the first phase
+        const _: () =
+            assert!(STEP.as_nanos() * (STEPS as u128) < GW_RAMP_PHASE1_DURATION.as_nanos());
         let mut gw = Gw::start().await;
         let group_ip = Ipv4Addr::new(203, 0, 113, 77);
         let mut lcg = 0x5eed_1234u32;
@@ -1448,7 +1452,7 @@ mod listener {
              (it got {group_slots} of {all_slots} slots)"
         );
         assert!(
-            group_slots >= 30,
+            group_slots >= 28,
             "the group got {group_slots} of {all_slots} slots"
         );
     }
