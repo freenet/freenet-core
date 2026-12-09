@@ -2965,4 +2965,229 @@ mod tests {
         assert_eq!(cache.stats().tier0_count_evictions_total, 1);
         assert_eq!(cache.stats().evictions_tier0_total, 1);
     }
+
+    /// #5809 field shape (gw2, 2026-12-07): one zero-subscriber contract at
+    /// ~13 msgs/s, a 25 msgs/s soft ceiling, subscribed load pinning part of
+    /// it, and a few quiet Tier-0 incumbents. Returns the cache (storm already
+    /// hosted), the subscriber-count map and the unchanged cost snapshot.
+    #[allow(clippy::type_complexity)]
+    fn storm_5809_fixture() -> (
+        HostingCache<SharedMockTimeSource>,
+        SharedMockTimeSource,
+        ContractKey,
+        HashMap<ContractKey, (usize, usize)>,
+        ContractCostSnapshot,
+    ) {
+        let (mut cache, time) = make_cache(100 * MIB);
+        cache.set_cost_capacities(f64::INFINITY, f64::INFINITY, 25.0);
+        let subscribed = make_key(1);
+        let storm = make_key(9);
+        let mut subs = HashMap::new();
+        subs.insert(subscribed, (0, 1));
+        let mut snap = ContractCostSnapshot::default();
+        // Subscribed load pins 10 of the 25 msgs/s, so the Tier-0 allowance
+        // the sweep enforces is max(25 - 10, 0.2 * 25) = 15 msgs/s.
+        snap.per_contract_update_msgs.insert(*subscribed.id(), 10.0);
+        for seed in 2..=4u8 {
+            snap.per_contract_update_msgs
+                .insert(*make_key(seed).id(), 1.0);
+        }
+        snap.per_contract_update_msgs.insert(*storm.id(), 13.0);
+        for seed in [1u8, 2, 3, 4, 9] {
+            let s2 = subs.clone();
+            let res = cache.record_access_with_policy(
+                make_key(seed),
+                5 * 1024,
+                AccessType::Get,
+                1,
+                HostingCause::TransitGet,
+                DemandOrigin::TransitGet,
+                AdmissionPolicy::Unconditional,
+                None,
+                move |k| s2.get(k).copied().unwrap_or((0, 0)),
+            );
+            assert!(res.admitted && res.evicted.is_empty());
+            time.advance_time(Duration::from_secs(5));
+        }
+        (cache, time, storm, subs, snap)
+    }
+
+    /// #5809 hypothesis (b), refuted: a passive transit `Offer` for a contract
+    /// the unified sweep just shed on the soft msg-rate axis is declined while
+    /// load is unchanged, because `would_admit_offer` prices the remembered
+    /// cost against the same aggregate the eviction gate uses (its full-cap
+    /// slack fast path cannot pass when the sweep found the axis over cap, and
+    /// `evaluate_offer` applies the same `tier0_axis_capacity` as
+    /// `plan_evictions`). The second half is a seeded search over random
+    /// hosted sets asserting that no accepted re-offer is shed again by the
+    /// next sweep under the same costs and tiers; it counts its accepted
+    /// re-offers so it cannot pass vacuously.
+    #[test]
+    fn offer_readmission_agrees_with_next_sweep_under_unchanged_load() {
+        let (mut cache, time, storm, subs, snap) = storm_5809_fixture();
+        let s = subs.clone();
+        let counts = move |k: &ContractKey| s.get(k).copied().unwrap_or((0, 0));
+        let evicted = cache.sweep_unified(&counts, &snap, None);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].key, storm);
+        assert_eq!(
+            evicted[0].observation.reason,
+            EvictionObservationReason::UpdateMsgRatePerSec
+        );
+        time.advance_time(Duration::from_secs(1));
+        assert!(!cache.would_admit_offer(&storm, 5 * 1024, None, &counts));
+        let reoffer = cache.record_access_with_policy(
+            storm,
+            5 * 1024,
+            AccessType::Get,
+            2,
+            HostingCause::TransitGet,
+            DemandOrigin::TransitGet,
+            AdmissionPolicy::Offer,
+            None,
+            &counts,
+        );
+        assert!(!reoffer.admitted && !cache.contains(&storm));
+
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut rnd = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let (mut accepted, mut flaps) = (0u32, 0u32);
+        for _ in 0..3000 {
+            let (mut cache, time) = make_cache(100 * MIB);
+            cache.set_cost_capacities(f64::INFINITY, f64::INFINITY, 25.0);
+            let mut tiers = HashMap::new();
+            let mut snap = ContractCostSnapshot::default();
+            for seed in 1..=(2 + (rnd() % 10) as u8) {
+                let k = make_key(seed);
+                tiers.insert(k, if rnd() % 4 == 0 { (0, 1) } else { (0, 0) });
+                for r in 0..=(rnd() % 4) {
+                    let t = tiers.clone();
+                    let transit_get = rnd() % 2 == 0;
+                    cache.record_access_with_policy(
+                        k,
+                        1000,
+                        if transit_get {
+                            AccessType::Get
+                        } else {
+                            AccessType::Put
+                        },
+                        r,
+                        HostingCause::TransitGet,
+                        if transit_get {
+                            DemandOrigin::TransitGet
+                        } else {
+                            DemandOrigin::TransitPut
+                        },
+                        AdmissionPolicy::Unconditional,
+                        None,
+                        move |kk| t.get(kk).copied().unwrap_or((0, 0)),
+                    );
+                    time.advance_time(Duration::from_secs(rnd() % 120));
+                }
+                snap.per_contract_update_msgs
+                    .insert(*k.id(), (rnd() % 1500) as f64 / 100.0);
+            }
+            let t = tiers.clone();
+            let counts = move |kk: &ContractKey| t.get(kk).copied().unwrap_or((0, 0));
+            let Some(victim) = cache
+                .sweep_unified(&counts, &snap, None)
+                .into_iter()
+                .find(|e| tiers[&e.key] == (0, 0))
+            else {
+                continue;
+            };
+            time.advance_time(Duration::from_secs(1));
+            let res = cache.record_access_with_policy(
+                victim.key,
+                1000,
+                AccessType::Get,
+                9,
+                HostingCause::TransitGet,
+                DemandOrigin::TransitGet,
+                AdmissionPolicy::Offer,
+                None,
+                &counts,
+            );
+            if !res.admitted {
+                continue;
+            }
+            accepted += 1;
+            time.advance_time(Duration::from_secs(30));
+            if cache
+                .sweep_unified(&counts, &snap, None)
+                .iter()
+                .any(|e| e.key == victim.key)
+            {
+                flaps += 1;
+            }
+        }
+        assert!(
+            accepted >= 50,
+            "search is vacuous: only {accepted} re-offers accepted"
+        );
+        assert_eq!(
+            flaps, 0,
+            "{flaps} of {accepted} accepted re-offers were shed again"
+        );
+    }
+
+    /// #5809 (FAILS on main): a zero-subscriber contract re-admitted under
+    /// `AdmissionPolicy::Unconditional` with no local client and no
+    /// subscriber is not priced against the Tier-0 soft allowance or its
+    /// remembered cost. Its own admission-time eviction marks it `protected`,
+    /// which `plan_evictions` counts as pinned load and never selects, so the
+    /// insert sheds nothing; the next unprotected run (the 60 s sweep, or the
+    /// next admission of any other contract) sheds it again with no change in
+    /// load. Production callers that pass `Unconditional` for such a contract
+    /// include the PUT terminus fallbacks (`put/op_ctx_task.rs`: the
+    /// `!would_admit_offer && probe_put_will_finalize_locally` branch,
+    /// `ensure_terminus_store_after_offer_decline`, the streaming
+    /// `!downstream_piped` branch) and sub-op / for-subscription GETs
+    /// (`get/op_ctx_task.rs::cache_contract_locally`). gw2 showed exactly this
+    /// cycle up to 118 times an hour. Admission and the next sweep must agree:
+    /// either the re-admission is refused, or it is kept.
+    #[test]
+    fn zero_subscriber_unconditional_readmission_agrees_with_next_sweep() {
+        let (mut cache, time, storm, subs, snap) = storm_5809_fixture();
+        let s = subs.clone();
+        let counts = move |k: &ContractKey| s.get(k).copied().unwrap_or((0, 0));
+        let first = cache.sweep_unified(&counts, &snap, None);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].key, storm);
+
+        let mut flaps = 0;
+        for round in 0..3u64 {
+            time.advance_time(Duration::from_secs(5));
+            let res = cache.record_access_with_policy(
+                storm,
+                5 * 1024,
+                AccessType::Put,
+                2 + round,
+                HostingCause::TransitPut,
+                DemandOrigin::TransitPut,
+                AdmissionPolicy::Unconditional,
+                None,
+                &counts,
+            );
+            let kept = res.admitted && cache.contains(&storm);
+            time.advance_time(Duration::from_secs(30));
+            let shed = cache
+                .sweep_unified(&counts, &snap, None)
+                .iter()
+                .any(|e| e.key == storm);
+            if kept && shed {
+                flaps += 1;
+            }
+        }
+        assert_eq!(
+            flaps, 0,
+            "zero-subscriber Unconditional re-admission was undone by the next sweep \
+             in {flaps}/3 rounds under unchanged load"
+        );
+    }
 }
