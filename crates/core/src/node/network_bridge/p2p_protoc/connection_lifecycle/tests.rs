@@ -12527,7 +12527,8 @@ async fn handle_successful_connection_final_flush_suppresses_stale_unready_after
 /// the ring when `peer_a`'s real ring connection closes.
 #[tokio::test]
 async fn key_in_ring_ignores_unpromoted_transport_over_different_key_ghost() {
-    let (mut h, _disconnects) = ghost_harness_with("ghost-key-in-ring", |_| {}, false).await;
+    let (mut h, _disconnects) =
+        ghost_harness_with("ghost-key-in-ring-unpromoted", |_| {}, false).await;
     let real_addr: SocketAddr = "100.64.76.46:7646".parse().unwrap();
     let ghost_addr: SocketAddr = "100.64.76.47:7647".parse().unwrap();
     let peer_a = key();
@@ -12661,10 +12662,11 @@ async fn replacing_a_promoted_connection_with_transient_arrival_prunes_old_ring_
 }
 
 /// #6686 (item 9): when an established ring entry has lost its
-/// `location_for_peer` mapping, `add_connection_detailed` scans
-/// `connections_by_location` to relocate it in place:
+/// `location_for_peer` mapping (or holds a stale bucket mapping),
+/// `add_connection_detailed` scans `connections_by_location` to relocate it in
+/// place:
 /// - below cap, re-adding at a new location does not insert a duplicate entry
-///   and returns `UpdatedSamePeer` while repairing `location_for_peer`;
+///   while repairing `location_for_peer` (for both missing and stale buckets);
 /// - at cap, `promote_existing_connection` over an unmapped same-key ghost
 ///   succeeds (`Promotion::Promoted`), marks `entry.promoted = true`, repairs
 ///   `location_for_peer`, delivers `SetPeerIdentity`, and survives
@@ -12962,5 +12964,127 @@ async fn transient_budget_exhaustion_early_return_flushes_readiness_accurately()
         drain_ready_broadcasts(&mut ha).await,
         vec![false],
         "early return must flush ReadyState(false) when still unready"
+    );
+}
+
+/// #6686 (review round 4): when an established ghost sits in
+/// `connections_by_location[old_loc]` while `location_for_peer` points to a
+/// stale bucket `new_loc` (e.g. from `record_pending_location` after a lost
+/// mapping), `prune_connection` must fall back to scanning
+/// `connections_by_location` so `replace_ring_entry_at` removes the ghost and
+/// `promote_existing_connection` at `max_connections` succeeds.
+#[tokio::test]
+async fn replacing_a_ghost_with_stale_location_mapping_removes_ghost_at_cap() {
+    let ghost: SocketAddr = "100.64.76.65:7665".parse().unwrap();
+    let filler: SocketAddr = "100.64.76.66:7666".parse().unwrap();
+    let (mut h, disconnects) = ghost_harness_with(
+        "ghost-stale-bucket-prune",
+        |config| {
+            config.min_number_conn = Some(1);
+            config.max_number_conn = Some(2);
+        },
+        true,
+    )
+    .await;
+    let ghost_key = key();
+    let other_key = key();
+    assert_ne!(ghost_key, other_key);
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    let old_loc = Location::new(0.2);
+    let stale_loc = Location::new(0.8);
+    cm.insert_raw_connection_for_test(old_loc, PeerKeyLocation::new(ghost_key.clone(), ghost));
+    add_ghost(&h, filler);
+    // Simulate `record_pending_location(ghost, stale_loc)` when `location_for_peer`
+    // was missing, leaving `location_for_peer[ghost] = stale_loc` while the
+    // established entry sits in `cbl[old_loc]`.
+    cm.record_pending_location(ghost, stale_loc);
+    assert_eq!(cm.get_configured_location_for_peer(ghost), Some(stale_loc));
+    assert_eq!(cm.connection_count(), 2, "premise: at cap");
+
+    h.accept(ghost).await;
+    let promotion = h
+        .mgr
+        .promote_existing_connection(ghost, &other_key, None, &mut h.state)
+        .await;
+    assert_eq!(
+        promotion,
+        Promotion::Promoted,
+        "stale-bucket ghost must be removed so promotion at cap succeeds"
+    );
+    assert_eq!(h.ring_key_at(ghost).as_ref(), Some(&other_key));
+    assert_eq!(cm.connection_count(), 2, "still exactly 2 ring entries");
+    assert_eq!(
+        disconnects.for_addr(ghost),
+        vec![format!(
+            "{:?}",
+            crate::tracing::DisconnectReason::Explicit("no_transport".into())
+        )]
+    );
+}
+
+/// #6686 (review round 4): if an earlier drop in a `sweep_zombie_transports`
+/// slice releases an identity and promotes a pending claimant that was also
+/// scheduled in the same slice, `sweep_zombie_transports` must skip the
+/// freshly promoted connection and exclude it from reap counts.
+#[tokio::test(start_paused = true)]
+async fn zombie_sweep_skips_claimant_promoted_earlier_in_same_slice() {
+    let (mut h, _disconnects) = ghost_harness_with(
+        "ghost-zombie-mid-slice-promote",
+        |config| {
+            config.max_number_conn = Some(4);
+        },
+        false,
+    )
+    .await;
+    let holder: SocketAddr = "100.64.76.67:7667".parse().unwrap();
+    let claimant: SocketAddr = "100.64.76.68:7668".parse().unwrap();
+    let peer_k = key();
+
+    // Insert `holder` (unpromoted transient bound to `peer_k`) and `claimant`
+    // (unpromoted, with a promoting pending claim on `peer_k`) at t=0.
+    // Order addresses so `holder` is visited before `claimant` in the slice
+    // (`holder` is slightly older so `plan_sweep` orders it first).
+    h.establish(
+        holder,
+        Some(PeerKeyLocation::new(peer_k.clone(), holder)),
+        true,
+    )
+    .await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    h.accept_expected_unkeyed(claimant).await;
+    assert_eq!(
+        h.mgr
+            .bind_identity(claimant, &peer_k, IdentitySource::Claimed, Some(true)),
+        BindOutcome::Held(holder),
+        "premise: claimant holds promoting pending claim behind unpromoted holder"
+    );
+    assert!(!h.mgr.connections[&holder].promoted);
+    assert!(!h.mgr.connections[&claimant].promoted);
+
+    // Advance past `transient_ttl * 3` (90s) so BOTH are planned in one slice,
+    // with `holder` (older) reaped first.
+    tokio::time::advance(Duration::from_secs(120)).await;
+    let handshake = h.handshake.clone();
+    let mut zstate = zombie_sweep::ZombieSweepState::new(Instant::now());
+    h.mgr
+        .sweep_zombie_transports(&handshake, &mut zstate, &mut h.state, true)
+        .await;
+
+    assert!(
+        !h.mgr.connections.contains_key(&holder),
+        "aged unpromoted holder was reaped"
+    );
+    assert!(
+        h.mgr.connections.contains_key(&claimant),
+        "claimant promoted mid-slice must NOT be reaped"
+    );
+    assert!(
+        h.mgr.connections[&claimant].promoted && in_ring(&h, claimant),
+        "claimant is now promoted in the ring"
+    );
+    assert_eq!(
+        zstate.dropped_since_report(),
+        1,
+        "only the actually dropped holder is counted in slice drops"
     );
 }

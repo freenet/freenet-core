@@ -798,6 +798,11 @@ impl ZombieSweepState {
         self.eviction_lines_logged_total
     }
 
+    #[cfg(test)]
+    pub(super) fn dropped_since_report(&self) -> u64 {
+        self.dropped_since_report
+    }
+
     /// Whether a cap eviction at `now` may log its own info line: at most
     /// [`EVICTION_LOG_LINES_PER_WINDOW`] per [`EVICTION_LOG_WINDOW`]. A
     /// backlog slice can evict 64 transports a second, so the rest are counted

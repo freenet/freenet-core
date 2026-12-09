@@ -3983,6 +3983,7 @@ impl ConnectionManager {
         };
 
         let mut removed_established = false;
+        let mut removed_loc = loc;
         let cbl = &mut *self.connections_by_location.write();
         if let Some(bucket) = cbl.get_mut(&loc) {
             if let Some(pos) = bucket
@@ -3994,6 +3995,33 @@ impl ConnectionManager {
                 if bucket.is_empty() {
                     cbl.remove(&loc);
                 }
+            }
+        }
+        // Fallback when `location_for_peer` pointed to a stale bucket (e.g. a
+        // pending reservation recorded after a lost mapping, #6686): scan
+        // `connections_by_location` so an established ghost at another bucket
+        // is actually removed rather than left behind while reporting pruned.
+        if is_alive && !removed_established {
+            let existing = cbl.iter().find_map(|(bucket_loc, conns)| {
+                conns
+                    .iter()
+                    .position(|c| c.location.socket_addr() == Some(addr))
+                    .map(|pos| (*bucket_loc, pos))
+            });
+            if let Some((found_loc, pos)) = existing {
+                tracing::warn!(
+                    addr = %addr,
+                    mapped_location = %loc,
+                    found_location = %found_loc,
+                    "prune_connection: removing an established connection whose location mapping pointed to a stale bucket"
+                );
+                if let Some(bucket) = cbl.get_mut(&found_loc) {
+                    bucket.swap_remove(pos);
+                    if bucket.is_empty() {
+                        cbl.remove(&found_loc);
+                    }
+                }
+                removed_loc = found_loc;
             }
         }
 
@@ -4010,7 +4038,7 @@ impl ConnectionManager {
 
         self.forget_pruned_peer(addr);
 
-        Some(loc)
+        Some(removed_loc)
     }
 
     /// Per-peer state cleared on prune, shared by the normal path, the
