@@ -10605,8 +10605,9 @@ fn ghost_removals() -> crate::node::GhostRemovalTotals {
 
 /// #6666: at `max_connections`, the same peer connecting again at its
 /// ghost's address is promoted as a net-zero relocation, as on main: no
-/// disconnect event, its tracked transaction stays, and no ghost is counted. On main-with-the-sweep the
-/// ghost counted at the promotion gate, so the working connection was closed.
+/// disconnect event, its tracked transaction stays, and no ghost removal is
+/// counted (only `same_key_relocated`). On main-with-the-sweep the ghost
+/// counted at the promotion gate, so the working connection was closed.
 #[tokio::test]
 async fn at_the_cap_a_connection_to_a_ghosts_address_replaces_it() {
     let ghost: SocketAddr = "100.64.66.20:6620".parse().unwrap();
@@ -13463,7 +13464,9 @@ async fn same_key_relocated_counts_only_genuine_same_key_ghost_relocations() {
         crate::node::ghost_removal_totals().same_key_relocated > global_before.same_key_relocated
     );
 
-    // 2. Re-promoting the already-promoted connection does NOT increment again.
+    // 2. Re-promoting the already-promoted connection does NOT increment again,
+    //    both on the fast return (`was_transient == None`) and when a lingering
+    //    transient slot bypasses the fast return (`&& !entry_promoted` guard).
     let after_first = ghost_removals();
     let p = h
         .mgr
@@ -13475,6 +13478,19 @@ async fn same_key_relocated_counts_only_genuine_same_key_ghost_relocations() {
         after_first.same_key_relocated,
         "already-promoted connection must not increment same_key_relocated"
     );
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    cm.register_transient(ghost_addr, None)
+        .expect("stage lingering transient slot on already-promoted peer");
+    let p_with_transient = h
+        .mgr
+        .promote_existing_connection(ghost_addr, &ghost_key, None, &mut h.state)
+        .await;
+    assert_eq!(p_with_transient, Promotion::AlreadyInRing);
+    assert_eq!(
+        ghost_removals().same_key_relocated,
+        after_first.same_key_relocated,
+        "already-promoted connection bypassing fast return must not increment same_key_relocated"
+    );
 
     // 3. Promoting a simulation preseeded entry does NOT count as a ghost relocation.
     h.handshake_event(Arrival::OutboundUdp.event(
@@ -13482,6 +13498,18 @@ async fn same_key_relocated_counts_only_genuine_same_key_ghost_relocations() {
         false,
     ))
     .await;
+    assert!(
+        h.mgr
+            .connections
+            .get(&preseed_addr)
+            .is_some_and(|e| e.promoted),
+        "premise: preseeded entry was promoted"
+    );
+    assert_eq!(
+        h.ring_key_at(preseed_addr).as_ref(),
+        Some(&preseed_key),
+        "premise: preseeded entry in ring under preseed_key"
+    );
     assert_eq!(
         ghost_removals().same_key_relocated,
         after_first.same_key_relocated,

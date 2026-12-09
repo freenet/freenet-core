@@ -1975,10 +1975,37 @@ mod tests {
         old_bytes.truncate(old_bytes.len() - 18);
         DefaultEndian::write_u32(&mut old_header, old_bytes.len() as u32);
 
+        // Also verify strict tail placement after the immediately-prior field
+        // (`hosting_refused_growth_hosted_total = Some(1)`), modeling a record
+        // written by `origin/main` before the 3 ghost fields were appended.
+        let (mut prev_header, mut prev_bytes) = {
+            let mut snap = router.snapshot();
+            snap.hosting_refused_growth_hosted_total = Some(1);
+            LogFile::encode_log(&NetLogMessage {
+                tx,
+                datetime: chrono::Utc::now() + chrono::Duration::seconds(5),
+                peer_id: PeerId::random(),
+                kind: EventKind::RouterSnapshot(Box::new(snap)),
+            })?
+        };
+        assert!(
+            prev_bytes.ends_with(&[0u8; 3]),
+            "the 3 appended ghost Option fields must encode as 3 trailing zero tag bytes"
+        );
+        let prev_anchor_start = prev_bytes.len() - 3 - 9;
+        assert_eq!(
+            &prev_bytes[prev_anchor_start..prev_anchor_start + 2],
+            &[1u8, 1u8],
+            "the 3 trailing None tags must sit immediately after hosting_refused_growth_hosted_total"
+        );
+        prev_bytes.truncate(prev_bytes.len() - 3);
+        DefaultEndian::write_u32(&mut prev_header, prev_bytes.len() as u32);
+
         let mut payload = Vec::new();
         for (h, b) in [
             (good_header, good_bytes.clone()),
             (old_header, old_bytes),
+            (prev_header, prev_bytes),
             (good_header, good_bytes),
         ] {
             payload.extend_from_slice(&h);

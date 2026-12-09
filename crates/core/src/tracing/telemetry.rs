@@ -6273,8 +6273,19 @@ mod tests {
             assert_eq!(json[key], want, "{key} must reach the OTLP body");
         }
 
+        // Bincode roundtrip with populated ghost fields.
+        let event = EventKind::RouterSnapshot(Box::new(info.clone()));
+        let encoded = bincode::serialize(&event).expect("bincode serialize RouterSnapshot");
+        let decoded: EventKind =
+            bincode::deserialize(&encoded).expect("bincode deserialize RouterSnapshot");
+        assert_eq!(
+            bincode::serialize(&decoded).expect("re-encode"),
+            encoded,
+            "RouterSnapshot bincode encoding with ghost fields must roundtrip identically"
+        );
+
         // JSON backwards compatibility: stripping the 3 appended ghost fields
-        // decodes cleanly to `None`.
+        // decodes cleanly to `None` while preserving existing ghost fields.
         let mut raw_val = serde_json::to_value(&info).expect("serialize RouterSnapshotInfo");
         let obj = raw_val.as_object_mut().expect("JSON object");
         for key in [
@@ -6289,6 +6300,8 @@ mod tests {
         }
         let legacy: crate::router::RouterSnapshotInfo =
             serde_json::from_value(raw_val).expect("legacy JSON missing new ghost fields");
+        assert_eq!(legacy.ghost_ring_entries_removed_total, Some(35));
+        assert_eq!(legacy.ghost_ring_entries_removed_by_sweep_total, Some(36));
         assert_eq!(
             legacy.ghost_ring_entries_removed_after_dial_failed_total,
             None
