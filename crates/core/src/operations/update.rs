@@ -2624,23 +2624,41 @@ mod tests {
         /// test below).
         #[test]
         fn update_contract_failure_logs_debug_when_evicted_during_apply() {
-            let logger = TestLogger::new().capture_logs().with_level("debug").init();
+            // Order-independent capture (#4927): `TestLogger` loses a callsite
+            // another test thread reached first.
+            let (logs, guard) = crate::util::test_log_capture::install();
 
             log_update_contract_failure(&make_contract_key(2), &missing_parameters_failure(), true);
+            drop(guard);
 
+            let captured = logs.lock().unwrap();
             assert!(
-                logger.contains("evicted_during_relay"),
-                "expected the eviction-race event, got: {:?}",
-                logger.logs()
+                captured.iter().any(|l| l.contains("evicted_during_relay")),
+                "expected the eviction-race event, got: {captured:?}"
             );
             assert!(
-                !logger
-                    .logs()
+                !captured
                     .iter()
-                    .any(|l| l.contains("ERROR") || l.contains("WARN")),
-                "an eviction race must not log at WARN or ERROR, got: {:?}",
-                logger.logs()
+                    .any(|l| l.starts_with("ERROR") || l.starts_with("WARN")),
+                "an eviction race must not log at WARN or ERROR, got: {captured:?}"
             );
+        }
+
+        /// #5809: the race is recognised by the executor's error text, so pin
+        /// that the executor still produces it where a contract's parameters
+        /// are missing, and that the test fixture uses the same text.
+        #[test]
+        fn the_executor_still_reports_missing_parameters_in_the_text_the_race_matches() {
+            let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            let executor = compact(include_str!(
+                "../contract/executor/runtime/executor_impl.rs"
+            ));
+            assert!(
+                executor.contains("cause:\"missingcontractparameters\".into(),"),
+                "executor_impl.rs no longer reports \"missing contract parameters\"; \
+                 update `is_missing_contract_parameters` and this pin together"
+            );
+            assert!(missing_parameters_failure().is_missing_contract_parameters());
         }
 
         #[test]

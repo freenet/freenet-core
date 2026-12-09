@@ -2334,7 +2334,8 @@ mod tests {
                 AccessType::Put,
                 1,
                 HostingCause::TransitPut,
-                DemandOrigin::TransitPut,
+                // Distinct from the cause, so swapped arguments fail.
+                DemandOrigin::RepairSubOp,
                 AdmissionPolicy::Unconditional,
                 None,
                 |_| (0, 0),
@@ -2359,7 +2360,7 @@ mod tests {
         assert!(line.starts_with("INFO"), "{line}");
         for field in [
             "cause=TransitPut",
-            "origin=TransitPut",
+            "origin=RepairSubOp",
             "policy=Unconditional",
             "local_subscribers=0",
             "downstream_subscribers=0",
@@ -2367,6 +2368,52 @@ mod tests {
         ] {
             assert!(line.contains(field), "missing {field}: {line}");
         }
+    }
+
+    /// #5809: a declined offer stores nothing, so it logs no admission. The
+    /// incumbent's own admission line proves the capture works.
+    #[test]
+    fn a_declined_offer_logs_no_admission() {
+        let (logs, guard) = crate::util::test_log_capture::install();
+        let (mut cache, _) = make_cache(1000);
+        let sub = make_key(1);
+        let offer = make_key(2);
+        let subscribers = |k: &ContractKey| if *k == sub { (1, 0) } else { (0, 0) };
+        cache.record_access_with_cause(
+            sub,
+            900,
+            AccessType::Get,
+            1,
+            HostingCause::ClientGet,
+            subscribers,
+        );
+        let res = cache.record_access_with_policy(
+            offer,
+            200,
+            AccessType::Put,
+            1,
+            HostingCause::TransitPut,
+            DemandOrigin::TransitPut,
+            AdmissionPolicy::Offer,
+            None,
+            subscribers,
+        );
+        drop(guard);
+        assert!(!res.admitted);
+
+        let captured = logs.lock().unwrap();
+        let admissions: Vec<&String> = captured
+            .iter()
+            .filter(|l| l.contains("hosting_admission_event"))
+            .collect();
+        assert!(
+            admissions.iter().any(|l| l.contains("key_prefix=01010101")),
+            "the incumbent's admission is logged: {captured:?}"
+        );
+        assert!(
+            !admissions.iter().any(|l| l.contains("key_prefix=02020202")),
+            "a declined offer logs no admission: {captured:?}"
+        );
     }
 
     #[test]

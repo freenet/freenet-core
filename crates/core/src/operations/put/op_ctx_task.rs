@@ -12936,39 +12936,6 @@ mod tests {
         );
     }
 
-    /// #5809: a probe reconcile whose copy is evicted between the hosting
-    /// check and the merge is routed on, like one that found no copy, rather
-    /// than dropped. Whitespace-stripped so a rustfmt reflow cannot disarm it.
-    #[test]
-    fn drive_relay_probe_reconcile_routes_on_when_evicted_mid_merge() {
-        let src = include_str!("op_ctx_task.rs");
-        let start = src
-            .find("async fn drive_relay_probe_reconcile(")
-            .expect("drive_relay_probe_reconcile not found");
-        let end = src[start..]
-            .find("\n// ── End of relay PROBE driver")
-            .expect("end of drive_relay_probe_reconcile section not found")
-            + start;
-        let code: String = src[start..end]
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect::<String>()
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        assert!(
-            code.contains("Err(OpError::RelayedApplyLostContract{..})=>break'local_merge,"),
-            "an eviction mid-merge must leave the merge block for the routing path"
-        );
-        let block_end = code
-            .find("returnOk(());}}letmutnew_skip_list")
-            .expect("the merge block must end just before the routing path");
-        assert!(
-            code[..block_end].contains("'local_merge:{"),
-            "the merge must sit in the `'local_merge` block the break leaves"
-        );
-    }
-
     /// Falsifier (mixed-version wire safety — Codex review of #4733): a relay
     /// forwarding a `PutMsg::ProbeRequest` selects `next_addr` purely by
     /// routing (`closest_potentially_hosting`), so the originator's emission

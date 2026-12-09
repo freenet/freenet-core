@@ -1265,9 +1265,9 @@ async fn drive_relay_request_update(
 
     // ── Step 1: do we host the contract locally? ──────────────────────────
     //
-    // Mirrors update.rs:371-389. There's a known TOCTOU between this lookup
-    // and the update_contract() call below — the legacy code accepts this
-    // for telemetry purposes and the driver matches that behavior.
+    // There's a TOCTOU between this lookup and the update_contract() call
+    // below. A contract evicted in between is handled at the merge (#5809,
+    // the `'local_apply` block): the request is forwarded instead.
     let state_before = match op_manager
         .notify_contract_handler(ContractHandlerEvent::GetQuery {
             instance_id: *key.id(),
@@ -10493,6 +10493,40 @@ mod relay_request_loop_tests {
         assert!(
             compact.contains("Err(OpError::RelayedApplyLostContract{..})=>break'local_apply,"),
             "the non-streaming driver must fall through to its forward path"
+        );
+    }
+
+    /// #5809: a PUT probe reconcile whose copy is evicted between the hosting
+    /// check and the merge leaves the merge block for the routing path, which
+    /// forwards the same delta, rather than returning.
+    #[test]
+    fn probe_reconcile_routes_its_delta_on_when_evicted_mid_merge() {
+        let put_src = include_str!("../put/op_ctx_task.rs");
+        let body: String = pinned_fn_body(put_src, "drive_relay_probe_reconcile")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let block = call_at(&body, "'local_merge:{", "probe reconcile");
+        let merge = call_at(&body, "update::update_contract(", "probe reconcile");
+        let arm = call_at(
+            &body,
+            "Err(OpError::RelayedApplyLostContract{..})=>break'local_merge,",
+            "probe reconcile",
+        );
+        let routing = call_at(&body, "letmutnew_skip_list=skip_list;", "probe reconcile");
+        let forward = call_at(
+            &body,
+            "PutMsg::ProbeReconcile{id:incoming_tx,key,delta,",
+            "probe reconcile",
+        );
+        assert!(
+            block < merge && merge < arm && arm < routing && routing < forward,
+            "the eviction arm must sit in the merge's match inside `'local_merge`, \
+             before the routing path that forwards `delta`"
+        );
+        assert!(
+            body[merge..].contains("UpdateData::Delta(delta.clone())"),
+            "the merge must take a clone, so the delta survives to the forward"
         );
     }
 
