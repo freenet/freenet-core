@@ -1182,11 +1182,13 @@ pub struct TransportMetrics {
     /// Never-reset twin of `upgrade_decline_suppressed`.
     cumulative_upgrade_decline_suppressed: AtomicU64,
 
-    /// Packets that would have completed a hole-punch handshake on the
-    /// side that answered the remote's intro, dropped because they were not
-    /// encrypted under that attempt's inbound session key; one count per
-    /// packet, not per attempt (reset each snapshot). The handshake stays
-    /// pending, so a later packet under that key still completes it.
+    /// Packets that would have completed a handshake, dropped because they
+    /// were not encrypted under that attempt's inbound session key; one
+    /// count per packet, not per attempt (reset each snapshot). Two paths
+    /// count here, unlabelled: the hole-punch side that answered the
+    /// remote's intro, and a gateway waiting for a joiner's ack. Either way
+    /// the handshake stays pending until its deadline, so a later packet
+    /// under that key still completes it.
     handshake_unauthenticated_dropped: AtomicU64,
 
     /// Connection identity decisions this period, by [`ConnIdentity`]
@@ -4456,8 +4458,9 @@ pub struct TransportSnapshot {
     pub upgrade_control_received: u64,
     /// `Decline` replies to upgrade offers held back by the per-connection gate.
     pub upgrade_decline_suppressed: u64,
-    /// Hole-punch handshake packets dropped because they were not
-    /// encrypted under the attempt's inbound session key (per packet).
+    /// Handshake-completion packets (hole-punch, or a gateway's wait for a
+    /// joiner's ack) dropped because they were not encrypted under the
+    /// attempt's inbound session key (per packet).
     pub handshake_unauthenticated_dropped: u64,
     /// Times the QUIC endpoint went down while the node held it; the node
     /// then runs with QUIC off (#5940 e4).
@@ -5438,8 +5441,9 @@ struct SnapshotExtras {
     pub upgrade_control_received: u64,
     /// `Decline` replies to upgrade offers held back by the per-connection gate.
     pub upgrade_decline_suppressed: u64,
-    /// Hole-punch handshake packets dropped because they were not
-    /// encrypted under the attempt's inbound session key (per packet).
+    /// Handshake-completion packets (hole-punch, or a gateway's wait for a
+    /// joiner's ack) dropped because they were not encrypted under the
+    /// attempt's inbound session key (per packet).
     pub handshake_unauthenticated_dropped: u64,
     /// Times the QUIC endpoint went down while the node held it; the node
     /// then runs with QUIC off (#5940 e4).
