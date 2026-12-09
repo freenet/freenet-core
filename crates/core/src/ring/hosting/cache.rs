@@ -1650,44 +1650,69 @@ impl<T: TimeSource> HostingCache<T> {
         }
     }
 
-    /// Shed at least `bytes` of UNSUBSCRIBED copies to make room for a growth
-    /// the disk gate refused (#4868), ranked by the unified solver against a
-    /// disk-bytes target `bytes` below what the cache holds now (it stops at
-    /// the first victim that reaches the target). Subscribed contracts are
-    /// never candidates: the bytes were never written, so they are not a hard
-    /// physical overflow. All or nothing: when the unsubscribed copies held
-    /// could not cover `bytes`, nothing is shed, since shedding them all would
-    /// still not make the room. The installed budget and the published shadow
-    /// prices are restored afterwards; the evictions themselves are counted as
-    /// ordinary disk-budget evictions, and the caller counts them separately.
-    pub fn shed_unsubscribed_bytes<G>(
+    /// Make room for a growth of `key` the disk gate refused (#4868): shed at
+    /// least `shortfall` bytes of UNSUBSCRIBED copies, ranked by the unified
+    /// solver. For the pass, `key` is charged at its grown size (`growth`
+    /// added to its entry), so the solver ranks it at what it would cost to
+    /// keep, and evicting it frees the whole growth at once: when the refused
+    /// copy itself is the victim, nothing else is shed for it. The target is
+    /// `shortfall` below what the cache holds with the growth charged, and
+    /// the solver stops at the first victim that reaches it.
+    ///
+    /// Subscribed contracts are never candidates: the bytes were never
+    /// written, so they are not a hard physical overflow. All or nothing:
+    /// when the unsubscribed copies could not cover `shortfall` (the refused
+    /// copy counted at its grown size, if it is one of them), nothing is
+    /// shed, since shedding them all would still not make the room. The
+    /// installed budget, the published shadow prices and the refused entry's
+    /// size are restored afterwards; the evictions are counted as ordinary
+    /// disk-budget evictions, and the caller counts them separately.
+    pub fn shed_for_refused_growth<G>(
         &mut self,
-        bytes: u64,
+        key: &ContractKey,
+        growth: u64,
+        shortfall: u64,
         subscriber_counts: G,
         own_location: Option<Location>,
     ) -> Vec<EvictedContract>
     where
         G: Fn(&ContractKey) -> (usize, usize),
     {
-        if bytes == 0 {
+        if shortfall == 0 || !self.contracts.contains_key(key) {
             return Vec::new();
         }
         let unsubscribed: u64 = self
             .contracts
             .iter()
-            .filter(|(key, _)| {
-                let (local, downstream) = subscriber_counts(key);
+            .filter(|(k, _)| {
+                let (local, downstream) = subscriber_counts(k);
                 SubscriptionTier::from_counts(local, downstream) == SubscriptionTier::Unsubscribed
             })
-            .map(|(_, entry)| entry.size_bytes)
+            .map(|(k, entry)| {
+                if k == key {
+                    entry.size_bytes.saturating_add(growth)
+                } else {
+                    entry.size_bytes
+                }
+            })
             .sum();
-        if unsubscribed < bytes {
+        if unsubscribed < shortfall {
             return Vec::new();
         }
         let installed = self.budget_bytes;
         let shadow_prices = self.last_shadow_prices;
-        self.budget_bytes = self.current_bytes.saturating_sub(bytes).min(installed);
+        if let Some(entry) = self.contracts.get_mut(key) {
+            entry.size_bytes = entry.size_bytes.saturating_add(growth);
+        }
+        self.current_bytes = self.current_bytes.saturating_add(growth);
+        self.budget_bytes = self.current_bytes.saturating_sub(shortfall);
         let evicted = self.run_unified_eviction(&subscriber_counts, own_location, None, false);
+        // Put back what the pass borrowed. An evicted refused entry took its
+        // grown size out of `current_bytes`, so the growth is already gone.
+        if let Some(entry) = self.contracts.get_mut(key) {
+            entry.size_bytes = entry.size_bytes.saturating_sub(growth);
+            self.current_bytes = self.current_bytes.saturating_sub(growth);
+        }
         self.budget_bytes = installed;
         self.last_shadow_prices = shadow_prices;
         evicted
@@ -2459,25 +2484,35 @@ mod tests {
         );
     }
 
-    /// `shed_unsubscribed_bytes` (#4868) sheds at least the requested bytes
-    /// of unsubscribed copies when it can, never a subscribed one, puts the
-    /// installed budget and the published shadow prices back, and sheds
-    /// nothing when the unsubscribed copies could not cover the request.
+    /// `shed_for_refused_growth` (#4868) sheds at least the shortfall of
+    /// unsubscribed copies when it can, never a subscribed one, puts the
+    /// installed budget, the published shadow prices and the refused entry's
+    /// size back, and sheds nothing when the unsubscribed copies could not
+    /// cover the shortfall.
     #[test]
-    fn shed_unsubscribed_bytes_spares_subscribed_contracts() {
+    fn shed_for_refused_growth_spares_subscribed_contracts() {
         let (mut cache, _) = make_cache(10_000);
         let subscribed = make_key(1);
         for i in 1..=6 {
             cache.record_access(make_key(i), 400, AccessType::Put, 1, |_| (0, 0));
         }
         let counts = move |k: &ContractKey| if *k == subscribed { (1, 0) } else { (0, 0) };
-        assert!(cache.shed_unsubscribed_bytes(0, counts, None).is_empty());
-
+        assert!(
+            cache
+                .shed_for_refused_growth(&subscribed, 700, 0, counts, None)
+                .is_empty()
+        );
+        assert!(
+            cache
+                .shed_for_refused_growth(&make_key(99), 700, 700, counts, None)
+                .is_empty(),
+            "a contract no longer hosted gets no room"
+        );
         // Asking for more than the unsubscribed copies hold (5 x 400) sheds
         // nothing: shedding them all would not make the room.
         assert!(
             cache
-                .shed_unsubscribed_bytes(2_001, counts, None)
+                .shed_for_refused_growth(&subscribed, 2_001, 2_001, counts, None)
                 .is_empty()
         );
         assert_eq!(cache.len(), 6);
@@ -2485,7 +2520,7 @@ mod tests {
         let published = [0.25; RESOURCE_AXIS_COUNT];
         cache.last_shadow_prices = published;
         let before = cache.current_bytes();
-        let evicted = cache.shed_unsubscribed_bytes(700, counts, None);
+        let evicted = cache.shed_for_refused_growth(&subscribed, 700, 700, counts, None);
         let freed = before - cache.current_bytes();
         assert_eq!(freed, evicted.len() as u64 * 400);
         assert!(freed >= 700, "freed {freed}, asked for 700");
@@ -2494,6 +2529,11 @@ mod tests {
             "sheds no more than one copy past the target"
         );
         assert!(cache.contains(&subscribed));
+        assert_eq!(
+            cache.get(&subscribed).map(|e| e.size_bytes),
+            Some(400),
+            "the refused entry's size is put back"
+        );
         assert_eq!(
             cache.budget_bytes(),
             10_000,
@@ -2507,9 +2547,32 @@ mod tests {
         // Exactly what the unsubscribed copies hold sheds all of them and
         // still keeps the subscribed one.
         let left = cache.current_bytes() - 400;
-        let _ = cache.shed_unsubscribed_bytes(left, counts, None);
+        let _ = cache.shed_for_refused_growth(&subscribed, left, left, counts, None);
         assert!(cache.contains(&subscribed));
         assert_eq!(cache.current_bytes(), 400);
+    }
+
+    /// When the refused copy is itself the solver's victim, its eviction
+    /// frees the whole growth and nothing else is shed for it: a small copy
+    /// asking for a large growth costs no other copy.
+    #[test]
+    fn shed_for_refused_growth_stops_at_the_refused_copy() {
+        let (mut cache, _) = make_cache(1_000_000);
+        // The refused copy is accessed first, so it ranks lowest.
+        let refused = make_key(1);
+        cache.record_access(refused, 100, AccessType::Put, 1, |_| (0, 0));
+        for i in 2..=6 {
+            cache.record_access(make_key(i), 400, AccessType::Put, 1, |_| (0, 0));
+        }
+        let evicted = cache.shed_for_refused_growth(&refused, 50_000, 1_500, |_| (0, 0), None);
+        let keys: Vec<ContractKey> = evicted.iter().map(|e| e.key).collect();
+        assert_eq!(keys, vec![refused], "only the refused copy goes");
+        assert_eq!(
+            cache.current_bytes(),
+            5 * 400,
+            "the borrowed growth is gone with it"
+        );
+        assert_eq!(cache.len(), 5);
     }
 
     #[test]

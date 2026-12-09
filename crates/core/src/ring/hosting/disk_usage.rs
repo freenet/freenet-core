@@ -703,31 +703,45 @@ impl DiskUsageTracker {
     ///
     /// Read-only, same deferred-`+delta` discipline and inclusive-admit boundary
     /// as [`Self::admit_state_write`].
+    #[cfg(test)]
     pub(crate) fn admit_state_update(
         &self,
         key: &ContractKey,
         new_size: u64,
         budget_bytes: u64,
     ) -> Result<(), DiskBudgetExceeded> {
+        self.admit_state_update_from(key, new_size, budget_bytes).0
+    }
+
+    /// [`Self::admit_state_update`], also returning the committed size the
+    /// verdict was computed against (read under the same lock), so a caller
+    /// can size the growth the gate judged (#4868).
+    pub(crate) fn admit_state_update_from(
+        &self,
+        key: &ContractKey,
+        new_size: u64,
+        budget_bytes: u64,
+    ) -> (Result<(), DiskBudgetExceeded>, u64) {
         // Hold the delta-path lock so the `old` read and the `total` read are a
         // consistent snapshot (same rationale as `admit_state_write`).
         let sizes = self.state_sizes.lock();
         let old = sizes.get(key).unwrap_or(0);
         // Non-positive delta (shrink or hold) never blocks convergence.
         if new_size <= old {
-            return Ok(());
+            return (Ok(()), old);
         }
         let total = self.total_bytes();
         drop(sizes);
         let projected = total.saturating_sub(old).saturating_add(new_size);
-        if projected > budget_bytes {
+        let verdict = if projected > budget_bytes {
             Err(DiskBudgetExceeded {
                 projected_bytes: projected,
                 budget_bytes,
             })
         } else {
             Ok(())
-        }
+        };
+        (verdict, old)
     }
 
     /// Pre-write admission check for a WASM code-blob write (#4683, live since #4702).

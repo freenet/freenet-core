@@ -916,6 +916,22 @@ pub(crate) struct StateHashToken {
     epoch: u64,
 }
 
+/// A growth the disk gate refused for a hosted contract (#4868), kept until
+/// the next sweep makes room for it.
+#[derive(Debug, Clone, Copy)]
+struct RefusedGrowth {
+    key: ContractKey,
+    new_size: u64,
+    /// `new_size` minus the committed size the gate judged.
+    growth: u64,
+    /// Bytes to shed: how far the write was over the gate, at most `growth`.
+    shortfall: u64,
+}
+
+/// Most refused-growth victims remembered while their state awaits deletion
+/// (#4868). Each shed adds at most the copies one write's growth displaced.
+const MAX_GROWTH_SHED_AWAITING_RECLAIM: usize = 1024;
+
 /// Manages contract hosting and subscription state.
 ///
 /// # Subscription Model
@@ -928,17 +944,6 @@ pub(crate) struct StateHashToken {
 ///
 /// # Hosting Model
 ///
-/// A growth the disk gate refused for a hosted contract (#4868), kept until
-/// the next sweep makes room for it.
-#[derive(Debug, Clone, Copy)]
-struct RefusedGrowth {
-    key: ContractKey,
-    new_size: u64,
-    /// Bytes to shed: how far the write was over the gate, at most its own
-    /// growth.
-    shortfall: u64,
-}
-
 /// Contracts are hosted based on access patterns:
 /// - GET, PUT, SUBSCRIBE operations add contracts to the hosting cache
 /// - Contracts with client or active subscriptions get renewal
@@ -1187,6 +1192,16 @@ pub(crate) struct HostingManager {
     /// otherwise counted as.
     refused_growth_evictions_total: AtomicU64,
 
+    /// Contracts shed for a refused growth (#4868) whose state the disk
+    /// tracker may still count, because deletion runs after eviction and can
+    /// be deferred. The re-check credits their bytes, so a repeat refusal of
+    /// the same growth before they are deleted does not shed again for room
+    /// already made. An entry leaves once the tracker stops counting it or
+    /// the contract is hosted again; at most
+    /// `MAX_GROWTH_SHED_AWAITING_RECLAIM`, oldest dropped first (dropping one
+    /// only withdraws its credit).
+    growth_shed_awaiting_reclaim: parking_lot::Mutex<Vec<ContractKey>>,
+
     /// Target hard ceiling on unsubscribed (Tier 0) hosted contracts
     /// ([`DEFAULT_MAX_TIER0_HOSTED_CONTRACTS`] = 8,192 in production).
     /// Stored separately from `hosting_cache.tier0_count_cap` so an over-bound
@@ -1286,6 +1301,7 @@ impl HostingManager {
             refused_growth_total: AtomicU64::new(0),
             pending_refused_growth: parking_lot::Mutex::new(None),
             refused_growth_evictions_total: AtomicU64::new(0),
+            growth_shed_awaiting_reclaim: parking_lot::Mutex::new(Vec::new()),
             tier0_count_cap: AtomicU64::new(DEFAULT_MAX_TIER0_HOSTED_CONTRACTS),
             startup_hold_target: AtomicU64::new(NO_STARTUP_HOLD),
             startup_grace_until: parking_lot::Mutex::new(None),
@@ -1940,7 +1956,7 @@ impl HostingManager {
         key: &ContractKey,
         new_size: u64,
     ) -> Result<(), DiskBudgetExceeded> {
-        let (verdict, growth) = {
+        let (verdict, old) = {
             let guard = self.disk_tracker.read();
             let Some(tracker) = guard.as_ref() else {
                 return Ok(());
@@ -1949,9 +1965,9 @@ impl HostingManager {
                 return Ok(());
             }
             let budget = self.write_admission_budget_bytes.load(Ordering::Relaxed);
-            let growth = new_size.saturating_sub(tracker.committed_state_size(key).unwrap_or(0));
-            (tracker.admit_state_update(key, new_size, budget), growth)
+            tracker.admit_state_update_from(key, new_size, budget)
         };
+        let growth = new_size.saturating_sub(old);
         // The tracker lock is released before the cache lock is taken.
         if let Err(over) = &verdict {
             self.refused_growth_total.fetch_add(1, Ordering::Relaxed);
@@ -1965,6 +1981,7 @@ impl HostingManager {
                     *pending = Some(RefusedGrowth {
                         key: *key,
                         new_size,
+                        growth,
                         shortfall,
                     });
                 }
@@ -1973,20 +1990,66 @@ impl HostingManager {
         verdict
     }
 
-    /// Take the pending refused growth (#4868) if it is still refused: the
-    /// contract's write would still fail the gate now. Dropped otherwise, so
-    /// a growth that fits since, or whose room an earlier shed already made,
-    /// sheds nothing. Takes only the tracker lock; call it before the cache
-    /// lock.
+    /// Take the pending refused growth (#4868) if it is still refused now,
+    /// with its growth and shortfall recomputed against the current gate.
+    /// Bytes of earlier refused-growth victims the tracker still counts
+    /// (deletion pending) are credited, since that room is already made.
+    /// Dropped when the write would fit, so a growth that fits since sheds
+    /// nothing. Takes the tracker and cache locks one at a time; call it
+    /// before the cache write lock.
     fn take_refused_growth_still_refused(&self) -> Option<RefusedGrowth> {
         let refused = self.pending_refused_growth.lock().take()?;
+        // Victims the tracker still counts (tracker lock only).
+        let counted: Vec<(ContractKey, u64)> = {
+            let guard = self.disk_tracker.read();
+            let tracker = guard.as_ref()?;
+            let mut awaiting = self.growth_shed_awaiting_reclaim.lock();
+            let counted: Vec<(ContractKey, u64)> = awaiting
+                .iter()
+                .filter_map(|k| tracker.committed_state_size(k).map(|size| (*k, size)))
+                .collect();
+            awaiting.retain(|k| counted.iter().any(|(c, _)| c == k));
+            counted
+        };
+        // A victim hosted again holds its bytes legitimately: no credit, and
+        // it is forgotten (cache read lock only).
+        let credit: u64 = {
+            let cache = self.hosting_cache.read();
+            let rehosted: Vec<ContractKey> = counted
+                .iter()
+                .filter(|(k, _)| cache.contains(k))
+                .map(|(k, _)| *k)
+                .collect();
+            drop(cache);
+            if !rehosted.is_empty() {
+                self.growth_shed_awaiting_reclaim
+                    .lock()
+                    .retain(|k| !rehosted.contains(k));
+            }
+            counted
+                .iter()
+                .filter(|(k, _)| !rehosted.contains(k))
+                .map(|(_, size)| *size)
+                .sum()
+        };
         let guard = self.disk_tracker.read();
         let tracker = guard.as_ref()?;
-        let budget = self.write_admission_budget_bytes.load(Ordering::Relaxed);
-        tracker
-            .admit_state_update(&refused.key, refused.new_size, budget)
-            .is_err()
-            .then_some(refused)
+        let budget = self
+            .write_admission_budget_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(credit);
+        let (verdict, old) =
+            tracker.admit_state_update_from(&refused.key, refused.new_size, budget);
+        let over = verdict.err()?;
+        let growth = refused.new_size.saturating_sub(old);
+        Some(RefusedGrowth {
+            growth,
+            shortfall: over
+                .projected_bytes
+                .saturating_sub(over.budget_bytes)
+                .min(growth),
+            ..refused
+        })
     }
 
     /// Pre-write admission gate for a newly-stored (deduped) WASM code blob
@@ -4552,14 +4615,24 @@ impl HostingManager {
                 cost_snapshot,
                 own_location,
             );
-            if let Some(refused) = refused.filter(|r| cache_guard.contains(&r.key)) {
-                let shed = cache_guard.shed_unsubscribed_bytes(
+            if let Some(refused) = refused {
+                let shed = cache_guard.shed_for_refused_growth(
+                    &refused.key,
+                    refused.growth,
                     refused.shortfall,
                     |key| self.local_and_downstream_counts(key),
                     own_location,
                 );
-                self.refused_growth_evictions_total
-                    .fetch_add(shed.len() as u64, Ordering::Relaxed);
+                if !shed.is_empty() {
+                    self.refused_growth_evictions_total
+                        .fetch_add(shed.len() as u64, Ordering::Relaxed);
+                    let mut awaiting = self.growth_shed_awaiting_reclaim.lock();
+                    awaiting.extend(shed.iter().map(|e| e.key));
+                    let excess = awaiting
+                        .len()
+                        .saturating_sub(MAX_GROWTH_SHED_AWAITING_RECLAIM);
+                    awaiting.drain(..excess);
+                }
                 evicted.extend(shed);
             }
             for e in &evicted {
@@ -12820,7 +12893,66 @@ mod shrink_pacing_tests {
             "16 MiB of growth sheds two 10 MiB copies, not the 66 MiB the \
              projection is over the gate by"
         );
-        assert!(shed >= manager.refused_growth_evictions_total());
+        assert_eq!(
+            shed,
+            manager.refused_growth_evictions_total(),
+            "the state budget lags the gate (debounced), so the ordinary sweep \
+             sheds nothing here and every eviction is the refused-growth pass"
+        );
+    }
+
+    /// Evicted state stays on the disk tracker until its deletion runs, which
+    /// can be deferred. The same growth refused again in that window does not
+    /// shed again: the re-check credits the victims still counted.
+    #[tokio::test]
+    async fn a_repeat_refusal_before_deletion_does_not_shed_again() {
+        let dir = crate::util::tests::get_temp_dir();
+        let manager = full_node_short_of_disk(&dir).await;
+        let mine = key(0);
+        manager.add_client_subscription(mine.id(), crate::client_events::ClientId::next());
+        assert!(manager.admit_state_update(&mine, GROWN).is_err());
+        manager.sweep_expired_hosting();
+        let first = manager.refused_growth_evictions_total();
+        assert!(first > 0);
+
+        // Deletion has not run: the tracker still counts the victims, so the
+        // gate still refuses the growth.
+        assert!(manager.admit_state_update(&mine, GROWN).is_err());
+        manager.sweep_expired_hosting();
+        assert_eq!(
+            manager.refused_growth_evictions_total(),
+            first,
+            "room already made is not made again"
+        );
+    }
+
+    /// The re-check judges against the write gate as it is at the sweep,
+    /// headroom included. A node held at a configured 505 MiB cap, refused a
+    /// growth while short of free disk (gate = the cap), gets free disk back
+    /// over the 1 GiB floor: the cap still binds the disk budget, the 64 MiB
+    /// headroom returns to the gate, the growth now fits, and nothing is shed.
+    #[tokio::test]
+    async fn a_refused_growth_that_fits_the_restored_headroom_sheds_nothing() {
+        let dir = crate::util::tests::get_temp_dir();
+        let manager = restored_node(&dir, 50, 505 * MIB).await;
+        manager.seed_disk_tracker_for_test(
+            manager
+                .hosting_contract_keys()
+                .into_iter()
+                .map(|k| (k, CONTRACT_BYTES)),
+        );
+        manager
+            .recompute_effective_budget(SHORT_DISK_FREE)
+            .expect("seeded tracker");
+        let mine = key(0);
+        manager.add_client_subscription(mine.id(), crate::client_events::ClientId::next());
+        assert!(manager.admit_state_update(&mine, GROWN).is_err());
+        manager.recompute_effective_budget(2 * GIB);
+
+        manager.sweep_expired_hosting();
+        assert_eq!(manager.refused_growth_evictions_total(), 0);
+        assert_eq!(manager.hosting_contract_keys().len(), 50);
+        assert!(manager.admit_state_update(&mine, GROWN).is_ok());
     }
 
     /// A refusal whose write would fit by the time of the sweep sheds
