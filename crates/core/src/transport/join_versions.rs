@@ -691,14 +691,31 @@ mod tests {
     }
 
     /// `scripts/gateway_joins_below_floor.sh` reads this event out of the
-    /// collector log. It names the event type, the `gateway_joins` key, the
-    /// `"<5"` suppression marker and the three non-version labels as string
-    /// literals, so a rename here would leave the script reading nothing and
-    /// reporting "no data" (or, before that check, zero). Pin each name the
-    /// script depends on against what the emitter really produces.
+    /// collector log. Run the real script on what the real emitter builds,
+    /// wrapped in the OTLP envelope `telemetry.rs` writes, and check the
+    /// counts it reports. A rename of the event type, the `gateway_joins`
+    /// key, the `"<5"` marker or a label, or a change of `EXACT_WINDOW` that
+    /// the script's older/newer boundary does not follow, changes these
+    /// numbers. (Matching names in the script text would pass on a comment.)
+    #[cfg(unix)]
     #[test]
     fn the_floor_count_script_reads_what_the_emitter_writes() {
-        let script = include_str!("../../../../scripts/gateway_joins_below_floor.sh");
+        use std::process::Command;
+
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/gateway_joins_below_floor.sh");
+        let have_jq = Command::new("jq")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !script.exists() || !have_jq {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "the script or jq is missing in CI, so the drift guard cannot run"
+            );
+            eprintln!("skipping: script or jq not available");
+            return;
+        }
 
         let mut joins = [[0; BUCKET_SLOTS]; JoinTransport::ALL.len()];
         joins[JoinTransport::LegacyIntro.index()] = counts(&[
@@ -709,48 +726,77 @@ mod tests {
         ]);
         joins[JoinTransport::LegacyIntro.index()][UNKNOWN_SLOT] = 2;
         joins[JoinTransport::Native.index()] = counts(&[((0, 2, 157), 7)]);
-        let json = join_versions_json(OWN, Some(&joins), &[0; BUCKET_SLOTS]);
+        let body = join_versions_json(OWN, Some(&joins), &[0; BUCKET_SLOTS]).to_string();
 
-        for literal in [
-            JOIN_VERSIONS_EVENT_TYPE,
-            "gateway_joins",
-            "<5",
-            "older",
-            "newer",
-            "unknown",
-            "service.version",
-            "event_type",
-            "peer_id",
-        ] {
+        // The envelope `to_otlp_logs` writes: the resource carries
+        // `service.version`, the record carries `event_type` and `peer_id`.
+        let own_version = format!("{}.{}.{}", OWN.own.0, OWN.own.1, OWN.own.2);
+        let envelope = serde_json::json!({"resourceLogs": [{
+            "resource": {"attributes": [
+                {"key": "service.name", "value": {"stringValue": "freenet-peer"}},
+                {"key": "service.version", "value": {"stringValue": own_version}},
+            ]},
+            "scopeLogs": [{"scope": {"name": "freenet.telemetry"}, "logRecords": [{
+                "timeUnixNano": "1796930580837000000",
+                "attributes": [
+                    {"key": "event_type", "value": {"stringValue": JOIN_VERSIONS_EVENT_TYPE}},
+                    {"key": "peer_id", "value": {"stringValue": "gw@5.9.111.215:31337 (@ 0.5)"}},
+                ],
+                "body": {"stringValue": body},
+            }]}],
+        }]});
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("logs.jsonl");
+        std::fs::write(&log, format!("{envelope}\n")).expect("write log");
+
+        let summary = |floor: &str, key: &str| -> String {
+            let out = Command::new("bash")
+                .arg(&script)
+                .arg(floor)
+                .arg(&log)
+                .output()
+                .expect("run the script");
             assert!(
-                script.contains(&format!("\"{literal}\""))
-                    || script.contains(&format!(".{literal}")),
-                "the floor-count script no longer names {literal:?}"
+                out.status.success(),
+                "script failed for floor {floor}: {}",
+                String::from_utf8_lossy(&out.stderr)
             );
-        }
+            String::from_utf8(out.stdout)
+                .expect("utf8")
+                .lines()
+                .find(|l| l.starts_with(&format!("SUMMARY\t{key}\t")))
+                .unwrap_or_else(|| panic!("no SUMMARY line {key}"))
+                .to_string()
+        };
+        let own_floor = own_version.as_str();
+        assert_eq!(
+            summary(own_floor, "below_floor_handshakes"),
+            "SUMMARY\tbelow_floor_handshakes\tmin=21\tmax=21",
+            "0.2.156 (9) plus older (12, below because the floor is in the window)"
+        );
+        assert_eq!(
+            summary(own_floor, "at_or_above_handshakes"),
+            "SUMMARY\tat_or_above_handshakes\tmin=14\tmax=17",
+            "0.2.157 small cell, newer, and the native join"
+        );
+        assert_eq!(
+            summary(own_floor, "unknown_handshakes"),
+            "SUMMARY\tunknown_handshakes\tmin=1\tmax=4"
+        );
 
-        let by_transport = json["gateway_joins"]
-            .as_object()
-            .expect("gateway_joins is an object keyed by transport");
-        assert_eq!(by_transport.len(), 2, "both transports are emitted");
-        let mut saw = std::collections::BTreeSet::new();
-        for buckets in by_transport.values() {
-            for (label, value) in buckets.as_object().expect("buckets are an object") {
-                let is_version = label.split('.').count() == 3
-                    && label.split('.').all(|p| p.parse::<u16>().is_ok());
-                assert!(
-                    is_version || ["older", "newer", "unknown"].contains(&label.as_str()),
-                    "label {label:?} is neither X.Y.Z nor one the script resolves"
-                );
-                assert!(
-                    value == "<5" || value.as_u64().is_some(),
-                    "cell {value:?} is neither \"<5\" nor a non-negative integer"
-                );
-                saw.insert(label.clone());
-            }
-        }
-        for label in ["older", "newer", "unknown"] {
-            assert!(saw.contains(label), "fixture did not exercise {label}");
-        }
+        // The older/newer boundary is the start of the exact window,
+        // `own - (EXACT_WINDOW - 1)`: at that floor `older` is below it, one
+        // patch lower it is unresolved.
+        let window_start = OWN.own.2 - (EXACT_WINDOW - 1);
+        let at_start = format!("{}.{}.{}", OWN.own.0, OWN.own.1, window_start);
+        let before_start = format!("{}.{}.{}", OWN.own.0, OWN.own.1, window_start - 1);
+        assert_eq!(
+            summary(&at_start, "below_floor_handshakes"),
+            "SUMMARY\tbelow_floor_handshakes\tmin=12\tmax=12"
+        );
+        assert_eq!(
+            summary(&before_start, "unresolved_older_handshakes"),
+            "SUMMARY\tunresolved_older_handshakes\tmin=12\tmax=12"
+        );
     }
 }

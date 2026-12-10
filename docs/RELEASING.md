@@ -1529,46 +1529,74 @@ Before raising it:
   report. `gateway_joins` is a field of the hourly `join_versions` event (#5940,
   `crates/core/src/transport/join_versions.rs`). Each gateway counts every
   successful inbound handshake by the joiner's version, whether or not the
-  joiner has telemetry on, and uploads the counts once an hour. Run, on nova,
-  with the project gateways as the only reporters:
+  joiner has telemetry on, and uploads the counts once an hour (the project
+  gateways report at about :39 and :49 past the hour, so a window shorter than
+  an hour or two can miss them). Run it on nova with the project gateways as the
+  only reporters. Pass the log files as arguments, with `sudo` in front, rather
+  than piping them in: a failed read is then an error, where a pipe from `cat`
+  looks like an empty input.
+
+  The newest data is in the collector's raw logs. Name `logs.jsonl` first: if
+  the collector rotates it during the read, the open file is still read to the
+  end, and the rotated copy is not on the list. Then re-run `ls` on the
+  directory afterwards and add any `logs-*.jsonl` newer than your list.
 
   ```bash
-  set -o pipefail
-  sudo sh -c 'nice -n 19 ionice -c3 cat /mnt/media/freenet-telemetry/logs-*.jsonl \
-      /mnt/media/freenet-telemetry/logs.jsonl' \
-    | nice -n 19 scripts/gateway_joins_below_floor.sh \
-        --reporter @5.9.111.215:31337 --reporter @5.9.111.215:31338 <new-floor>
+  sudo nice -n 19 ionice -c3 scripts/gateway_joins_below_floor.sh \
+      --reporter 5.9.111.215:31337 --reporter 5.9.111.215:31338 <new-floor> \
+      /mnt/media/freenet-telemetry/logs.jsonl /mnt/media/freenet-telemetry/logs-*.jsonl
   ```
+
+  The raw logs hold about 35 hours (20 rotated files of about 5 GB, about 70 GB
+  a day); reading them all takes on the order of an hour at this priority. For
+  longer history use the shadow archive, which has carried `join_versions` since
+  2026-12-10 (admin 7ef0482). Each `shadow-*.jsonl.gz` is about 20 MB, covers one
+  rotated raw file (an hour or two), and reads in about 1.5 seconds, so a week
+  is about a minute. Name the files with a date glob; the script decompresses
+  names ending in `.gz`:
+
+  ```bash
+  sudo nice -n 19 scripts/gateway_joins_below_floor.sh \
+      --reporter 5.9.111.215:31337 --reporter 5.9.111.215:31338 <new-floor> \
+      /mnt/media/freenet-telemetry-shadow/shadow-2026-12-1*.jsonl.gz
+  ```
+
+  Archived records written before the extractor kept the OTLP `resource`
+  (before 2026-12-10, admin 614fdc8) carry no reporter version, so the script
+  cannot resolve their `older` and `newer`: they stay in the unresolved lines.
+  The two sources overlap in time; use one at a time, or the same handshakes
+  count twice.
 
   Read the output in this order:
 
   - **Is there data?** The script exits 3 and prints `NO_DATA` when it finds no
-    `gateway_joins` cells. That means no data (a failed read, a collector gap,
-    gateways with telemetry off, a `--reporter` that matches nothing), not zero
-    peers below the floor. Do not raise a floor on it.
-  - **How much time does it cover?** The `span` row is the observed first and
-    last event time. The collector keeps raw logs only until 20 rotated files
-    of about 5 GB are replaced, which measured about 35 hours of data at about
-    70 GB a day (`freenet-telemetry-monitor` skill). Check the span: it is
-    usually well under the 72 hours the old default implied. `--since-hours N`
-    only narrows the input. Once `join_versions` is added to the
-    shadow-telemetry archive (`EVENT_TYPES` in `extract-shadow-telemetry.py`;
-    it is not there today), the longer history is in
-    `/mnt/media/freenet-telemetry-shadow/shadow-*.jsonl.gz`.
+    valid `gateway_joins` cells. That means no data (a failed read, a collector
+    gap, gateways with telemetry off, a `--reporter` that matches nothing, or
+    only empty `gateway_joins`), not zero peers below the floor. Do not raise a
+    floor on it.
+  - **How much time does it cover?** The `span` row is the first and last event
+    time observed. Each event covers the hour before its timestamp, so the data
+    begins up to an hour before the first `span` time. Check the span against
+    what you meant to cover.
   - **Who reported?** One `reporter` row per `peer_id` and `service.version`,
     with the number of records. Any node can upload a `join_versions` event with
-    any `gateway_joins`, and the script counts every reporter it is not told to
-    filter. A live check found a reporter at a non-project address among the
-    cells. Use `--reporter` with the project gateways' addresses (above), and
-    treat a different reporter set as a reason to look, not as data. The
-    script rejects cells that are not a non-negative whole number or `"<5"` and
-    reports how many (`skipped_invalid_cells`), along with unparseable lines and
-    records without a timestamp.
+    any `gateway_joins` and any `peer_id`: the `peer_id` is self-declared, so
+    `--reporter` is not authentication. It matches the address after the `@`
+    exactly, which only narrows the input to the addresses you name; a forged
+    upload that claims one of them passes. Safeguards that remain: the script
+    rejects cells that are not a whole number from 0 to `--max-cell` (default
+    100000) or `"<5"` and counts them (`skipped_invalid_cells`, which also
+    counts a transport value that is not an object); it warns on stderr, and
+    shows `duplicate_reporter_hours`, when one address has more than one record
+    in the same clock hour (a gateway reports once an hour); and it counts
+    unparseable lines and records without a timestamp. Treat any of these, or a
+    reporter row you do not recognise, as a reason to look, not as data.
   - **The counts.** `below_floor_handshakes` is what the new floor would cut;
     `at_or_above_handshakes` is what it keeps; `below_share_of_handshakes` is
-    the share cut, as a minimum and a maximum. There is no fixed threshold:
-    record the share in the PR, as the 0.2.157 raise did for active peers
-    (96.24% already at or above it).
+    the share cut, as a minimum and a maximum. The share leaves out `unknown`
+    (joiners whose version the gateway did not learn). There is no fixed
+    threshold: record the share in the PR, as the 0.2.157 raise did for active
+    peers (96.24% already at or above it).
 
   How to read the counts:
 
@@ -1592,8 +1620,7 @@ Before raising it:
     can sit inside `older`; those stay in `unresolved_older_handshakes` and
     `unresolved_newer_handshakes`, which the share's minimum and maximum
     treat as either side. If they are large, work out which side they fall on
-    before raising the floor. `unknown` is a joiner whose version the gateway
-    did not learn.
+    before raising the floor.
   - **Only peers that can join today.** A gateway refuses a joiner below its
     own floor in the handshake, before the join is counted
     (`connection_handler.rs`, the `is_compatible` check precedes

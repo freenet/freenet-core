@@ -44,6 +44,7 @@ check "at or above: 0.2.160 small cell, 0.2.176, native, newer" \
     "$(summary at_or_above_handshakes)" $'min=64\tmax=67'
 check "older resolved against the reporter version leaves none unresolved" \
     "$(summary unresolved_older_handshakes)" $'min=0\tmax=0'
+check "below share is stated as a min and a max" "$(summary below_share_of_handshakes)" $'min=9.5%\tmax=16.9%'
 check "unknown is reported separately" "$(summary unknown_handshakes)" $'min=1\tmax=4'
 check "old events, other event types and non-JSON bodies are ignored" "$(grep -c '0.2.100' <<<"$out")" 0
 check "the floor itself counts as at or above" "$(awk -F'\t' '$1=="0.2.160"{print $5}' <<<"$out")" at_or_above
@@ -132,8 +133,92 @@ check "a record without a timestamp is skipped and counted" \
 # --- arguments and read errors ----------------------------------------------------
 bash "$SCRIPT" 0.2 "$TMP/log.jsonl" >/dev/null 2>&1; check "bad floor is refused" "$?" 2
 bash "$SCRIPT" --bogus 0.2.160 >/dev/null 2>&1; check "unknown option is refused" "$?" 2
-bash "$SCRIPT" >/dev/null 2>&1; check "missing floor is refused" "$?" 1
-bash "$SCRIPT" 0.2.160 "$TMP/does-not-exist" >/dev/null 2>&1
-check "a nonexistent file is an error, not no data" "$([[ $? -ne 0 && $? -ne 3 ]] && echo err || echo wrong)" err
+bash "$SCRIPT" >/dev/null 2>&1; check "missing floor is refused with 2" "$?" 2
+bash "$SCRIPT" 0.2.160 --reporter >/dev/null 2>&1; check "an option without a value is refused with 2" "$?" 2
+bash "$SCRIPT" --max-cell x 0.2.160 >/dev/null 2>&1; check "bad --max-cell is refused with 2" "$?" 2
+bash "$SCRIPT" 0.2.160 "$TMP/does-not-exist" >/dev/null 2>&1; rc=$?
+check "a nonexistent file is an error other than 3" "$([[ $rc -ne 0 && $rc -ne 3 ]] && echo err || echo "rc=$rc")" err
+
+# --- flat archive records (shadow archive) ---------------------------------------
+# flat <age-hours> <addr> <service.version or ""> <body>: one flat logRecord.
+flat() {
+    local ts=$((NOW - $1 * H))
+    jq -cn --arg ts "$ts" --arg peer "X@$2 (@ 0.5)" --arg ver "$3" --arg body "$4" '
+      {timeUnixNano:$ts, body:{stringValue:$body},
+       attributes:[{key:"peer_id",value:{stringValue:$peer}},{key:"event_type",value:{stringValue:"join_versions"}}]}
+      + (if $ver == "" then {} else {resource:{attributes:[{key:"service.version",value:{stringValue:$ver}}]}} end)'
+}
+{
+    flat 1 5.9.111.215:31337 0.2.176 "$(gw '{"legacy_intro":{"0.2.158":6,"older":6,"newer":6}}')"
+    flat 2 5.9.111.215:31338 "" "$(gw '{"legacy_intro":{"0.2.158":6,"older":6,"newer":6}}')"
+} > "$TMP/flat.jsonl"
+out=$(bash "$SCRIPT" 0.2.170 "$TMP/flat.jsonl" 2>/dev/null); rc=$?
+check "flat records are read" "$rc" 0
+check "flat record with a resource resolves older (below) and newer (at or above)" \
+    "$(summary below_floor_handshakes)" $'min=18\tmax=18'
+check "flat record without a resource leaves older and newer unresolved" \
+    "$(summary unresolved_older_handshakes)" $'min=6\tmax=6'
+check "flat record without a resource: newer unresolved" "$(summary unresolved_newer_handshakes)" $'min=6\tmax=6'
+check "service version shown for the flat reporter" \
+    "$(awk -F'\t' '/^X@5.9.111.215:31337/{print $2}' <<<"$out")" 0.2.176
+gzip -c "$TMP/flat.jsonl" > "$TMP/flat.jsonl.gz"
+out=$(bash "$SCRIPT" 0.2.170 "$TMP/flat.jsonl.gz" "$TMP/log.jsonl" 2>/dev/null)
+check "a .gz archive file and a raw log can be mixed" "$(grep -c '^span' <<<"$out")" 1
+
+# --- reporter filter is an exact address match -------------------------------------
+{
+    flat 1 5.9.111.215:31337 0.2.176 "$(gw '{"legacy_intro":{"0.2.158":6}}')"
+    flat 1 5.9.111.215:313370 0.2.176 "$(gw '{"legacy_intro":{"0.2.158":100}}')"
+    flat 1 "evil@5.9.111.215:31337.example:1" 0.2.176 "$(gw '{"legacy_intro":{"0.2.158":1000}}')"
+} > "$TMP/exact.jsonl"
+out=$(bash "$SCRIPT" --reporter 5.9.111.215:31337 0.2.170 "$TMP/exact.jsonl" 2>/dev/null)
+check "--reporter matches the address exactly, not as a prefix or substring" \
+    "$(summary below_floor_handshakes)" $'min=6\tmax=6'
+
+# --- plausibility cap and duplicate hours ---------------------------------------------
+rec 1 "A@g:1 (@ 0)" 0.2.176 join_versions "$(gw '{"legacy_intro":{"0.2.158":1e300,"0.2.159":100001,"0.2.160":7}}')" > "$TMP/cap.jsonl"
+out=$(bash "$SCRIPT" 0.2.170 "$TMP/cap.jsonl" 2>/dev/null)
+check "absurd and over-cap cells are rejected" "$(grep -P '^SUMMARY\tfloor' <<<"$out" | cut -f7)" skipped_invalid_cells=2
+out=$(bash "$SCRIPT" --max-cell 5 0.2.170 "$TMP/cap.jsonl" 2>/dev/null); rc=$?
+check "--max-cell lowers the cap (all cells rejected is no data)" "$rc" 3
+{
+    rec 1 "A@5.9.111.215:31337 (@ 0)" 0.2.176 join_versions "$(gw '{"legacy_intro":{"0.2.158":6}}')"
+    rec 1 "A@5.9.111.215:31337 (@ 0)" 0.2.176 join_versions "$(gw '{"legacy_intro":{"0.2.158":6}}')"
+} > "$TMP/dup.jsonl"
+out=$(bash "$SCRIPT" 0.2.170 "$TMP/dup.jsonl" 2>"$TMP/err")
+check "two records from one reporter in one hour are counted as a duplicate hour" \
+    "$(grep -P '^SUMMARY\tfloor' <<<"$out" | cut -f8)" duplicate_reporter_hours=1
+check "and warned about on stderr" "$(grep -c '^warning:' "$TMP/err")" 1
+
+# --- malformed uploader records do not abort the run ----------------------------------
+{
+    echo '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1","attributes":[5,{"key":"event_type","value":"join_versions"}],"body":"gateway_joins join_versions"}]}]}]}'
+    echo '{"body":{"stringValue":"{\"gateway_joins\":{\"legacy_intro\":5,\"native\":{\"0.2.158\":6}}}"},"attributes":[{"key":"event_type","value":{"stringValue":"join_versions"}}],"timeUnixNano":"'"$((NOW - H))"'"}'
+} > "$TMP/mal.jsonl"
+out=$(bash "$SCRIPT" 0.2.170 "$TMP/mal.jsonl" 2>/dev/null); rc=$?
+check "malformed attributes and values do not abort" "$rc" 0
+check "a non-object transport is counted as an invalid cell" \
+    "$(grep -P '^SUMMARY\tfloor' <<<"$out" | cut -f7)" skipped_invalid_cells=1
+
+# --- older/newer boundaries against the reporter's own version ------------------------
+# reporter 0.2.176: its window is 0.2.145 ..= 0.2.176 (EXACT_WINDOW 32).
+rec 1 "A@g:1 (@ 0)" 0.2.176 join_versions "$(gw '{"legacy_intro":{"older":6}}')" > "$TMP/b.jsonl"
+out=$(bash "$SCRIPT" 0.2.145 "$TMP/b.jsonl" 2>/dev/null)
+check "floor == own-31 (window start): older is below" "$(summary below_floor_handshakes)" $'min=6\tmax=6'
+out=$(bash "$SCRIPT" 0.2.144 "$TMP/b.jsonl" 2>/dev/null)
+check "floor == own-32: older is unresolved" "$(summary unresolved_older_handshakes)" $'min=6\tmax=6'
+rec 1 "A@g:1 (@ 0)" 0.2.176 join_versions "$(gw '{"legacy_intro":{"newer":6}}')" > "$TMP/n.jsonl"
+out=$(bash "$SCRIPT" 0.2.176 "$TMP/n.jsonl" 2>/dev/null)
+check "floor == own version: newer is at or above" "$(summary at_or_above_handshakes)" $'min=6\tmax=6'
+out=$(bash "$SCRIPT" 0.2.177 "$TMP/n.jsonl" 2>/dev/null)
+check "floor == own+1: newer is unresolved" "$(summary unresolved_newer_handshakes)" $'min=6\tmax=6'
+# Two reporters on different versions emit older and classify differently.
+{
+    rec 1 "A@g:1 (@ 0)" 0.2.176 join_versions "$(gw '{"legacy_intro":{"older":6}}')"
+    rec 1 "B@g:2 (@ 0)" 0.2.150 join_versions "$(gw '{"legacy_intro":{"older":3}}')"
+} > "$TMP/two.jsonl"
+out=$(bash "$SCRIPT" 0.2.140 "$TMP/two.jsonl" 2>/dev/null)
+check "older from the 0.2.176 reporter is unresolved, from the 0.2.150 reporter is below" \
+    "$(summary below_floor_handshakes)|$(summary unresolved_older_handshakes)" $'min=3\tmax=3|min=6\tmax=6'
 
 if ((FAILURES > 0)); then echo "$FAILURES failure(s)" >&2; exit 1; fi
