@@ -188,6 +188,14 @@ async fn test_operations_blocked_before_join() -> anyhow::Result<()> {
         ..Default::default()
     };
 
+    // Build the contract before any node starts and before the test deadline
+    // (#6602): the first `load_contract` in a process runs a synchronous
+    // `cargo build`, which on a cold or lock-contended target dir takes
+    // minutes. Both loads are done here so nothing inside the timeout builds.
+    let contract = load_contract("test-contract-integration", vec![].into())?;
+    let contract2 = load_contract("test-contract-integration", vec![1].into())?;
+    let state = WrappedState::from(freenet::test_utils::create_empty_todo_list());
+
     std::mem::drop(gateway_network_socket);
     std::mem::drop(gateway_ws_socket);
     std::mem::drop(peer_ws_socket);
@@ -216,12 +224,6 @@ async fn test_operations_blocked_before_join() -> anyhow::Result<()> {
     }
     .boxed_local();
 
-    // Build the contract before the test deadline starts (#6602): the first
-    // `load_contract` in a process runs a synchronous `cargo build`, which on a
-    // cold or lock-contended target dir takes minutes.
-    let contract = load_contract("test-contract-integration", vec![].into())?;
-    let state = WrappedState::from(freenet::test_utils::create_empty_todo_list());
-
     let test = tokio::time::timeout(Duration::from_secs(120), async move {
         tokio::time::sleep(Duration::from_millis(200)).await;
 
@@ -247,7 +249,6 @@ async fn test_operations_blocked_before_join() -> anyhow::Result<()> {
         start_gateway_tx.send(()).expect("gateway receiver dropped");
 
         info!("Waiting for peer to join network (polling with retry)...");
-        let contract2 = load_contract("test-contract-integration", vec![1].into())?;
 
         // Poll until the peer has joined and can successfully PUT, instead of a fixed sleep.
         // On fast machines this completes in ~5s, on slow CI runners it may take up to 60s.

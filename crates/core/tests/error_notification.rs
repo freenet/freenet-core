@@ -905,7 +905,11 @@ async fn test_connection_drop_error_notification() -> anyhow::Result<()> {
             Ok(())
         }
         _ = peer => {
-            // Peer is expected to exit when we drop it
+            // KNOWN GAP (#6788): the peer future completes right after the
+            // drop, so this arm wins and the test passes before the response
+            // and FORBIDDEN_MARKER assertions above ever run. Waiting for them
+            // instead takes ~250 s, because the gateway only notices a
+            // silently vanished peer after the 120 s connection idle timeout.
             Ok(())
         }
         result = test => {
