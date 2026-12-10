@@ -765,3 +765,41 @@ async fn the_local_mode_constructor_reads_hosted_mode_from_the_config() {
         assert_eq!(executor.hosted_mode, hosted);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn register_delegate_deduplicates_delegate_origin_ids() {
+    let mut f = fixture().await;
+    let d = Delegate::from((&vec![0x41].into(), &vec![].into()));
+    let key = d.key().clone();
+    let origin_a = ContractInstanceId::new([0xAA; 32]);
+    let origin_b = ContractInstanceId::new([0xBB; 32]);
+
+    for origin in [origin_a, origin_a, origin_a, origin_b] {
+        f.executor
+            .delegate_request(
+                DelegateRequest::RegisterDelegate {
+                    delegate: DelegateContainer::Wasm(DelegateWasmAPIVersion::V1(d.clone())),
+                    cipher: [1u8; 32],
+                    nonce: [2u8; 24],
+                },
+                Some(&origin),
+                None,
+                ConnectionScope::Local,
+                None,
+            )
+            .expect("register delegate");
+    }
+
+    let origins = f
+        .executor
+        .delegate_origin_ids
+        .get(&key)
+        .expect("origin ids recorded");
+    assert_eq!(
+        origins.len(),
+        2,
+        "repeated RegisterDelegate for the same origin must not grow delegate_origin_ids: {origins:?}"
+    );
+    assert!(origins.contains(&origin_a));
+    assert!(origins.contains(&origin_b));
+}

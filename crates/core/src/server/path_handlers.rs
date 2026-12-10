@@ -62,9 +62,8 @@ use tracing::{debug, instrument};
 /// target directory, corrupting the unpacked tree and sometimes leaving a
 /// valid-looking hash file pointing at a partially-written archive.
 ///
-/// Entries are retained for the lifetime of the process. Each lock is a
-/// three-word `tokio::sync::Mutex`, so the memory overhead for a node that
-/// has seen N distinct web contracts is trivially bounded.
+/// Entries are pruned on webapp cache eviction when no other task holds a
+/// handle to the lock. Each lock is a three-word `tokio::sync::Mutex`.
 static CONTRACT_CACHE_LOCKS: LazyLock<DashMap<ContractInstanceId, Arc<tokio::sync::Mutex<()>>>> =
     LazyLock::new(crate::util::compact_dashmap);
 
@@ -1182,7 +1181,7 @@ async fn enforce_webapp_cache_budget(
         let Some(guard) = try_acquire_cache_lock(&entry.instance_id) else {
             continue;
         };
-        match remove_cache_entry(&root, &entry.encoded).await {
+        let evicted = match remove_cache_entry(&root, &entry.encoded).await {
             Ok(()) => {
                 live = live.saturating_sub(entry.bytes);
                 sweep.bytes_freed = sweep.bytes_freed.saturating_add(entry.bytes);
@@ -1193,15 +1192,26 @@ async fn enforce_webapp_cache_budget(
                 // live timer would serve 404s from the now-empty directory
                 // until the TTL expired.
                 CONTRACT_CACHE_REFRESH.remove(&entry.instance_id);
+                true
             }
             Err(err) => {
                 tracing::warn!(
                     "webapp cache: could not evict {}: {err}",
                     entry.encoded.as_str()
                 );
+                false
             }
-        }
+        };
         drop(guard);
+        if evicted {
+            // Reclaim the per-contract lock only when no other task holds a
+            // clone of the `Arc` (such as a waiter in `acquire_cache_lock`).
+            // `DashMap::remove_if` holds the shard write lock across the
+            // strong-count check, preventing a concurrent `acquire_cache_lock`
+            // from cloning this `Arc` before the removal decision completes.
+            CONTRACT_CACHE_LOCKS
+                .remove_if(&entry.instance_id, |_, lock| Arc::strong_count(lock) == 1);
+        }
     }
 
     if !sweep.evicted.is_empty() {
@@ -4183,6 +4193,36 @@ mod tests {
         assert!(!dir_present(root.path(), &ids[1]));
         assert!(dir_present(root.path(), &ids[2]));
         assert!(dir_present(root.path(), &ids[3]));
+    }
+
+    #[tokio::test]
+    async fn webapp_cache_sweep_prunes_evicted_contract_cache_locks() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let victim = cache_id(191, 0);
+        let keeper = cache_id(191, 1);
+
+        let _victim_size =
+            seed_cache_entry(root.path(), &victim, 4096, Duration::from_secs(86_400));
+        let keeper_size = seed_cache_entry(root.path(), &keeper, 4096, Duration::from_secs(60));
+
+        // Populate CONTRACT_CACHE_LOCKS for both contracts as unpack_if_stale does.
+        drop(acquire_cache_lock(&victim).await);
+        drop(acquire_cache_lock(&keeper).await);
+        assert!(CONTRACT_CACHE_LOCKS.contains_key(&victim));
+        assert!(CONTRACT_CACHE_LOCKS.contains_key(&keeper));
+
+        let sweep = enforce_webapp_cache_budget(&cache(root.path(), keeper_size), None).await;
+        assert_eq!(sweep.evicted, vec![victim]);
+        assert!(
+            !CONTRACT_CACHE_LOCKS.contains_key(&victim),
+            "evicted webapp must be removed from CONTRACT_CACHE_LOCKS when idle"
+        );
+        assert!(
+            CONTRACT_CACHE_LOCKS.contains_key(&keeper),
+            "non-evicted webapp lock must remain intact"
+        );
+        // Clean up global static entry used by this test.
+        CONTRACT_CACHE_LOCKS.remove(&keeper);
     }
 
     /// A legacy cache entry containing `0o500`/`0o000` subdirectories (from an

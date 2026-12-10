@@ -675,6 +675,10 @@ impl Executor<Runtime> {
     ) -> Result<ReclaimOutcome, ExecutorError> {
         let state_result = match self.state_store.delete(key).await {
             Ok(()) => {
+                self.recovery_guard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(key);
                 // Disk-usage accounting (#4683): drop this contract's state
                 // contribution from the aggregate on-disk total. Observational
                 // only in this PR. No-op until the tracker is seeded.

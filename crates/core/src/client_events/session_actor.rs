@@ -325,6 +325,8 @@ impl<T: TimeSource> SessionActor<T> {
                 for client_id in waiting_clients {
                     if entry.delivered_clients.insert(client_id) {
                         recipients.insert(client_id);
+                    } else {
+                        self.client_request_ids.remove(&(tx, client_id));
                     }
                 }
             }
@@ -1293,6 +1295,42 @@ mod tests {
             assert!(
                 actor.pending_results.contains_key(&tx2),
                 "Second entry should remain (15s old)"
+            );
+        }
+
+        #[tokio::test]
+        async fn duplicate_delivery_cleans_up_client_request_id() {
+            let time_source = SharedMockTimeSource::new();
+            let (_session_tx, mut actor) = create_test_actor_with_time(time_source);
+
+            let tx = Transaction::new::<PutMsg>();
+            let client_id = ClientId::FIRST;
+            let req1 = RequestId::new();
+            let req2 = RequestId::new();
+            let result = Arc::new(Ok(HostResponse::Ok));
+
+            // First registration and delivery adds client_id to entry.delivered_clients.
+            actor
+                .client_transactions
+                .entry(tx)
+                .or_default()
+                .insert(client_id);
+            actor.client_request_ids.insert((tx, client_id), req1);
+            actor.handle_result_delivery(tx, result.clone()).await;
+            assert!(!actor.client_request_ids.contains_key(&(tx, client_id)));
+
+            // Second registration + delivery for the same (tx, client_id) while
+            // already in delivered_clients must still clean up client_request_ids.
+            actor
+                .client_transactions
+                .entry(tx)
+                .or_default()
+                .insert(client_id);
+            actor.client_request_ids.insert((tx, client_id), req2);
+            actor.handle_result_delivery(tx, result).await;
+            assert!(
+                !actor.client_request_ids.contains_key(&(tx, client_id)),
+                "duplicate delivery skip must remove (tx, client_id) from client_request_ids"
             );
         }
     }

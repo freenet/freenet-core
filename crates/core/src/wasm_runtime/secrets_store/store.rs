@@ -377,6 +377,9 @@ impl SecretsStore {
         match db.load_all_secrets_index() {
             Ok(entries) => {
                 for (delegate_key, secret_keys) in entries {
+                    if secret_keys.is_empty() {
+                        continue;
+                    }
                     let secret_set: HashSet<SecretKey> = secret_keys.into_iter().collect();
                     key_to_secret_part.insert(delegate_key, secret_set);
                 }
@@ -398,6 +401,9 @@ impl SecretsStore {
         match db.load_all_user_secrets_index() {
             Ok(entries) => {
                 for ((delegate_key, user_bytes), secret_keys) in entries {
+                    if secret_keys.is_empty() {
+                        continue;
+                    }
                     let secret_set: HashSet<SecretKey> = secret_keys.into_iter().collect();
                     user_key_to_secret_part
                         .insert((delegate_key, UserId::new(user_bytes)), secret_set);
@@ -1260,13 +1266,20 @@ impl SecretsStore {
                     .map(|e| e.value().iter().copied().collect())
                     .unwrap_or_default();
                 current.retain(|k| k != &secret_key);
-                self.db
-                    .store_secrets_index(delegate, &current)
-                    .map_err(|e| {
+                if current.is_empty() {
+                    self.db.remove_secrets_index(delegate).map_err(|e| {
                         std::io::Error::other(format!("Failed to update secrets index: {e}"))
                     })?;
-                let secret_set: HashSet<SecretKey> = current.into_iter().collect();
-                self.key_to_secret_part.insert(delegate.clone(), secret_set);
+                    self.key_to_secret_part.remove(delegate);
+                } else {
+                    self.db
+                        .store_secrets_index(delegate, &current)
+                        .map_err(|e| {
+                            std::io::Error::other(format!("Failed to update secrets index: {e}"))
+                        })?;
+                    let secret_set: HashSet<SecretKey> = current.into_iter().collect();
+                    self.key_to_secret_part.insert(delegate.clone(), secret_set);
+                }
             }
             SecretScope::User { id, .. } => {
                 let map_key = (delegate.clone(), **id);
@@ -1276,13 +1289,26 @@ impl SecretsStore {
                     .map(|e| e.value().iter().copied().collect())
                     .unwrap_or_default();
                 current.retain(|k| k != &secret_key);
-                self.db
-                    .store_user_secrets_index(delegate, id.as_bytes(), &current)
-                    .map_err(|e| {
-                        std::io::Error::other(format!("Failed to update user secrets index: {e}"))
-                    })?;
-                let secret_set: HashSet<SecretKey> = current.into_iter().collect();
-                self.user_key_to_secret_part.insert(map_key, secret_set);
+                if current.is_empty() {
+                    self.db
+                        .remove_user_secrets_index(delegate, id.as_bytes())
+                        .map_err(|e| {
+                            std::io::Error::other(format!(
+                                "Failed to update user secrets index: {e}"
+                            ))
+                        })?;
+                    self.user_key_to_secret_part.remove(&map_key);
+                } else {
+                    self.db
+                        .store_user_secrets_index(delegate, id.as_bytes(), &current)
+                        .map_err(|e| {
+                            std::io::Error::other(format!(
+                                "Failed to update user secrets index: {e}"
+                            ))
+                        })?;
+                    let secret_set: HashSet<SecretKey> = current.into_iter().collect();
+                    self.user_key_to_secret_part.insert(map_key, secret_set);
+                }
             }
         }
 
@@ -5291,6 +5317,101 @@ mod test {
             store.get_secret(delegate.key(), &secret_id, SecretScope::Local),
             Err(SecretStoreError::MissingSecret(_))
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remove_secret_drops_empty_index_map_entries_for_local_and_user_scopes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("secrets-store-empty-drop");
+        std::fs::create_dir_all(&secrets_dir)?;
+
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db.clone())?;
+
+        let delegate = Delegate::from((&vec![77].into(), &vec![].into()));
+        let (cipher, nonce) = fresh_cipher();
+        store.register_delegate(delegate.key().clone(), cipher, nonce)?;
+
+        let secret_id = SecretsId::new(vec![19]);
+        store.store_secret(
+            delegate.key(),
+            &secret_id,
+            SecretScope::Local,
+            Zeroizing::new(b"local-val".to_vec()),
+        )?;
+        assert!(store.key_to_secret_part.contains_key(delegate.key()));
+        store.remove_secret(delegate.key(), &secret_id, SecretScope::Local)?;
+        assert!(
+            !store.key_to_secret_part.contains_key(delegate.key()),
+            "removing the last local secret must remove the map entry rather than keeping an empty HashSet"
+        );
+        assert!(
+            store.db.get_secrets_index(delegate.key())?.is_none(),
+            "removing the last local secret must remove the ReDb index row"
+        );
+
+        let user_id = UserId::new([0x5Au8; 32]);
+        let dek = Zeroizing::new([0x3Cu8; 32]);
+        store.store_secret(
+            delegate.key(),
+            &secret_id,
+            SecretScope::User {
+                id: &user_id,
+                dek_secret: &dek,
+            },
+            Zeroizing::new(b"user-val".to_vec()),
+        )?;
+        let map_key = (delegate.key().clone(), user_id);
+        assert!(store.user_key_to_secret_part.contains_key(&map_key));
+        store.remove_secret(
+            delegate.key(),
+            &secret_id,
+            SecretScope::User {
+                id: &user_id,
+                dek_secret: &dek,
+            },
+        )?;
+        assert!(
+            !store.user_key_to_secret_part.contains_key(&map_key),
+            "removing the last user secret must remove the map entry rather than keeping an empty HashSet"
+        );
+        assert!(
+            store
+                .db
+                .get_user_secrets_index(delegate.key(), user_id.as_bytes())?
+                .is_none(),
+            "removing the last user secret must remove the ReDb user index row"
+        );
+
+        // Pre-existing empty rows on disk (from older versions) must also be skipped on reopen.
+        let legacy_delegate = Delegate::from((&vec![78].into(), &vec![].into()));
+        db.store_secrets_index(legacy_delegate.key(), &[])?;
+        db.store_user_secrets_index(legacy_delegate.key(), user_id.as_bytes(), &[])?;
+        let legacy_map_key = (legacy_delegate.key().clone(), user_id);
+
+        let reopened = SecretsStore::new(secrets_dir, Default::default(), db)?;
+        assert!(
+            !reopened.key_to_secret_part.contains_key(delegate.key()),
+            "reopened SecretsStore must not hydrate removed local index rows"
+        );
+        assert!(
+            !reopened.user_key_to_secret_part.contains_key(&map_key),
+            "reopened SecretsStore must not hydrate removed user index rows"
+        );
+        assert!(
+            !reopened
+                .key_to_secret_part
+                .contains_key(legacy_delegate.key()),
+            "reopened SecretsStore must skip legacy empty local index rows"
+        );
+        assert!(
+            !reopened
+                .user_key_to_secret_part
+                .contains_key(&legacy_map_key),
+            "reopened SecretsStore must skip legacy empty user index rows"
+        );
         Ok(())
     }
 

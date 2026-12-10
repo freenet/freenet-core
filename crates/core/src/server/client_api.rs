@@ -1443,6 +1443,7 @@ impl ClientEventsProxy for HttpClientApi {
                                 "Stored assigned token in origin_contracts map"
                             );
                         }
+                        self.response_channels.retain(|_, ch| !ch.is_closed());
                         self.response_channels.insert(cli_id, callbacks);
                         continue;
                     }
@@ -5299,6 +5300,74 @@ mod tests {
         assert!(
             api.response_channels.is_empty(),
             "neither aborted nor disconnected client should remain registered"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_connection_reaps_response_channels_dropped_after_new_id() {
+        use crate::client_events::ClientEventsProxy;
+        use std::time::Duration;
+
+        let (mut api, _router) = HttpClientApi::as_router(&"127.0.0.1:0".parse().unwrap());
+        let (tx, rx) = mpsc::channel(16);
+        api.proxy_server_request = rx;
+
+        // Client A receives NewId, then aborts/times out BEFORE creating
+        // DisconnectOnDrop (dropping its receiver without sending Disconnect).
+        let (a_tx, mut a_rx) = mpsc::channel(4);
+        tx.send(ClientConnection::NewConnection {
+            callbacks: a_tx,
+            assigned_token: None,
+            evict: None,
+        })
+        .await
+        .unwrap();
+
+        let (b_tx, mut b_rx) = mpsc::channel(4);
+        let client = async {
+            let Some(HostCallbackResult::NewId { .. }) = a_rx.recv().await else {
+                panic!("client A must receive NewId");
+            };
+            // Client A drops its callback receiver without sending Disconnect.
+            drop(a_rx);
+
+            // Client B connects and cleanly disconnects; processing B's
+            // NewConnection must prune A's now-closed sender.
+            tx.send(ClientConnection::NewConnection {
+                callbacks: b_tx,
+                assigned_token: None,
+                evict: None,
+            })
+            .await
+            .unwrap();
+            let Some(HostCallbackResult::NewId { id: id_b }) = b_rx.recv().await else {
+                panic!("client B must receive NewId");
+            };
+            tx.send(ClientConnection::Request {
+                client_id: id_b,
+                req: Box::new(ClientRequest::Disconnect { cause: None }),
+                auth_token: None,
+                origin_contract: None,
+                connection_scope: crate::client_events::ConnectionScope::Local,
+                user_context: None,
+                api_version: Default::default(),
+            })
+            .await
+            .unwrap();
+        };
+
+        let (res, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(2), api.recv()),
+            client
+        );
+        let open_req = res.expect("recv must not hang").expect("recv must succeed");
+        assert!(matches!(
+            *open_req.request,
+            ClientRequest::Disconnect { .. }
+        ));
+        assert!(
+            api.response_channels.is_empty(),
+            "client A's closed response channel must be pruned on subsequent NewConnection"
         );
     }
 }
