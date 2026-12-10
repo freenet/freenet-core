@@ -233,14 +233,17 @@ async fn sweep_disconnected_client(op_manager: &Arc<OpManager>, client_id: Clien
     // client (#3275).
     crate::contract::delegate_app_registry::remove_client(client_id);
 
-    // End this client's streaming PUTs still waiting for a permit (#6679).
-    op_manager
-        .client_put_admission
-        .client_disconnected(client_id);
-
     let result = op_manager
         .ring
         .remove_client_from_all_subscriptions(client_id);
+
+    // End this client's streaming PUTs still waiting for a permit (#6679).
+    // AFTER the line above, which records the client as disconnected: a PUT
+    // that creates a fresh entry after this removal is then refused by the
+    // `is_client_disconnected` check in `acquire_streaming_put_permit`.
+    op_manager
+        .client_put_admission
+        .client_disconnected(client_id);
     for contract in &result.affected_contracts {
         op_manager.interest_manager.remove_local_client(contract);
     }
@@ -925,7 +928,11 @@ async fn acquire_streaming_put_permit(
     if !crate::operations::should_use_streaming(op_manager.streaming_threshold, payload) {
         return Ok(None);
     }
-    let permit = match op_manager.client_put_admission.acquire(client_id).await {
+    let permit = match op_manager
+        .client_put_admission
+        .acquire(client_id, *contract.key().id())
+        .await
+    {
         Ok(permit) => permit,
         Err(client_put_admission::PutAdmissionError::QueueFull) => {
             return Err(Error::ClientPutQueueFull);
@@ -935,7 +942,8 @@ async fn acquire_streaming_put_permit(
         }
     };
     // A permit granted after the client's `Disconnect` was swept came from a
-    // fresh entry the sweep never saw; the client is gone either way.
+    // fresh entry the sweep never saw (the sweep records the disconnect before
+    // it removes the entry); the client is gone either way.
     if op_manager.ring.is_client_disconnected(client_id) {
         return Err(Error::Disconnected);
     }
@@ -989,15 +997,6 @@ async fn process_open_request(
 
                         let contract_key = contract.key();
 
-                        // Bound this client's concurrent streaming PUTs
-                        // (#6679). Waits here, off the client event loop
-                        // (this future runs in its `FuturesUnordered`), and
-                        // before any registration, so a refused or abandoned
-                        // PUT leaves nothing behind.
-                        let client_put_permit =
-                            acquire_streaming_put_permit(&op_manager, client_id, &state, &contract)
-                                .await?;
-
                         // Driver handles both local-only and network
                         // PUTs: calls put_contract locally, finds
                         // peers, sends the request. Each task owns
@@ -1007,6 +1006,20 @@ async fn process_open_request(
                         // Debug-compiled contracts are rejected below (#2257),
                         // so they never get a subscription.
                         let rejected_debug_wasm = contains_debug_sections(contract.data());
+
+                        // Bound this client's concurrent streaming PUTs
+                        // (#6679). Waits here, off the client event loop
+                        // (this future runs in its `FuturesUnordered`), and
+                        // before any registration, so a refused or abandoned
+                        // PUT leaves nothing behind. A debug build is rejected
+                        // below without touching the network, so it does not
+                        // wait for a permit.
+                        let client_put_permit = if rejected_debug_wasm {
+                            None
+                        } else {
+                            acquire_streaming_put_permit(&op_manager, client_id, &state, &contract)
+                                .await?
+                        };
 
                         // Register the subscription listener BEFORE the
                         // transaction. A refused listener (subscription cap)
@@ -1110,6 +1123,12 @@ async fn process_open_request(
                         }
                     }
                     ContractRequest::Update { key, data } => {
+                        // Do not overtake this client's queued PUT of the
+                        // same contract (#6679).
+                        op_manager
+                            .client_put_admission
+                            .wait_for_queued_put(client_id, key.id())
+                            .await;
                         let peer_id = ensure_peer_ready(&op_manager)?;
 
                         tracing::debug!(
@@ -1375,6 +1394,12 @@ async fn process_open_request(
                         subscribe,
                         blocking_subscribe,
                     } => {
+                        // Do not overtake this client's queued PUT of the
+                        // same contract (#6679).
+                        op_manager
+                            .client_put_admission
+                            .wait_for_queued_put(client_id, &key)
+                            .await;
                         // Try local cache before requiring ring join for non-subscribe GETs
                         // and non-blocking HTTP gateway GETs (no subscription_listener).
                         let peer_id = match ensure_peer_ready(&op_manager) {
@@ -1760,6 +1785,12 @@ async fn process_open_request(
                         }
                     }
                     ContractRequest::Subscribe { key, summary } => {
+                        // Do not overtake this client's queued PUT of the
+                        // same contract (#6679).
+                        op_manager
+                            .client_put_admission
+                            .wait_for_queued_put(client_id, &key)
+                            .await;
                         let peer_id = ensure_peer_ready(&op_manager)?;
 
                         tracing::debug!(
@@ -3710,7 +3741,7 @@ mod disconnect_and_refusal_tests {
             in_flight.push(
                 h.op_manager
                     .client_put_admission
-                    .acquire(busy)
+                    .acquire(busy, *contract_key().id())
                     .await
                     .expect("under the cap"),
             );
@@ -3734,7 +3765,10 @@ mod disconnect_and_refusal_tests {
         assert_eq!(h.op_manager.client_put_admission.waiting(busy), 1);
 
         drop(in_flight.pop());
-        let _outcome = queued.await.expect("request task");
+        let _outcome = tokio::time::timeout(std::time::Duration::from_secs(30), queued)
+            .await
+            .expect("the waiting PUT is admitted once a permit is released")
+            .expect("request task");
         assert_eq!(
             started_with_subscribe(busy),
             vec![false],
@@ -3754,31 +3788,39 @@ mod disconnect_and_refusal_tests {
             held.push(
                 h.op_manager
                     .client_put_admission
-                    .acquire(busy)
+                    .acquire(busy, *contract_key().id())
                     .await
                     .unwrap(),
             );
         }
 
         let other = ClientId::next();
-        let _outcome = process_open_request(
-            OpenRequest::new(other, Box::new(plain_put(streaming))),
-            h.op_manager.clone(),
-            None,
+        let _outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            process_open_request(
+                OpenRequest::new(other, Box::new(plain_put(streaming))),
+                h.op_manager.clone(),
+                None,
+            )
+            .then(|fut| fut),
         )
         .await
-        .await;
+        .expect("another client's streaming PUT is not held");
         assert_eq!(started_with_subscribe(other), vec![false]);
 
         // The streaming decision counts state plus contract code and
         // parameters, so a state of the threshold's own size would stream.
-        let _outcome = process_open_request(
-            OpenRequest::new(busy, Box::new(plain_put(1))),
-            h.op_manager.clone(),
-            None,
+        let _outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            process_open_request(
+                OpenRequest::new(busy, Box::new(plain_put(1))),
+                h.op_manager.clone(),
+                None,
+            )
+            .then(|fut| fut),
         )
         .await
-        .await;
+        .expect("a small PUT is not held");
         assert_eq!(
             started_with_subscribe(busy),
             vec![false],
@@ -3797,14 +3839,14 @@ mod disconnect_and_refusal_tests {
         let adm = h.op_manager.client_put_admission.clone();
         let mut held = Vec::new();
         for _ in 0..super::client_put_admission::PER_CLIENT_STREAMING_PUTS {
-            held.push(adm.acquire(busy).await.unwrap());
+            held.push(adm.acquire(busy, *contract_key().id()).await.unwrap());
         }
         let mut waiters = Vec::new();
         for _ in 0..super::client_put_admission::PER_CLIENT_QUEUED_STREAMING_PUTS {
             let adm = adm.clone();
-            waiters.push(tokio::spawn(
-                async move { adm.acquire(busy).await.map(drop) },
-            ));
+            waiters.push(tokio::spawn(async move {
+                adm.acquire(busy, *contract_key().id()).await.map(drop)
+            }));
         }
         for _ in 0..16 {
             tokio::task::yield_now().await;
@@ -3842,7 +3884,7 @@ mod disconnect_and_refusal_tests {
             held.push(
                 h.op_manager
                     .client_put_admission
-                    .acquire(busy)
+                    .acquire(busy, *contract_key().id())
                     .await
                     .unwrap(),
             );
@@ -3868,6 +3910,175 @@ mod disconnect_and_refusal_tests {
         drop(held);
         assert!(started_with_subscribe(busy).is_empty());
         assert_eq!(h.op_manager.client_put_admission.tracked_clients(), 0);
+    }
+
+    /// The cap applies exactly when the PUT streams: a payload (state plus
+    /// contract code plus parameters) of exactly `streaming_threshold` is not
+    /// capped, one byte more is, and code size counts toward it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn streaming_put_permit_boundary_counts_code_and_params() {
+        let h = harness("put-cap-boundary", false, false, false).await;
+        let client = ClientId::next();
+        let contract = test_contract();
+        let overhead = contract.data().len() + contract.params().size();
+        let threshold = h.op_manager.streaming_threshold;
+
+        let at = WrappedState::new(vec![0u8; threshold - overhead]);
+        let permit = super::acquire_streaming_put_permit(&h.op_manager, client, &at, &contract)
+            .await
+            .unwrap();
+        assert!(
+            permit.is_none(),
+            "a payload at the threshold does not stream"
+        );
+
+        let over = WrappedState::new(vec![0u8; threshold - overhead + 1]);
+        let permit = super::acquire_streaming_put_permit(&h.op_manager, client, &over, &contract)
+            .await
+            .unwrap();
+        assert!(
+            permit.is_some(),
+            "one byte over, counting the contract code, streams and is capped"
+        );
+    }
+
+    /// A streaming PUT that arrives after its client's `Disconnect` was swept
+    /// creates a fresh admission entry the sweep never saw. It must still be
+    /// refused, and must leave no entry behind.
+    #[tokio::test(flavor = "current_thread")]
+    async fn streaming_put_after_disconnect_is_refused() {
+        let h = harness("put-cap-after-disconnect", false, false, false).await;
+        let client = ClientId::next();
+        process_open_request(disconnect(client), h.op_manager.clone(), None)
+            .await
+            .await
+            .expect("disconnect is handled");
+
+        let streaming = h.op_manager.streaming_threshold + 1;
+        let result = process_open_request(
+            OpenRequest::new(client, Box::new(plain_put(streaming))),
+            h.op_manager.clone(),
+            None,
+        )
+        .await
+        .await;
+        assert!(matches!(result, Err(Error::Disconnected)), "{result:?}");
+        assert!(started_with_subscribe(client).is_empty());
+        assert_eq!(h.op_manager.client_put_admission.tracked_clients(), 0);
+    }
+
+    /// While a client's PUT of a contract waits for a permit, the client's
+    /// SUBSCRIBE of that contract waits behind it instead of running against a
+    /// contract that is not stored yet. A SUBSCRIBE of another contract is
+    /// not held.
+    #[tokio::test(flavor = "current_thread")]
+    async fn subscribe_waits_behind_its_clients_queued_put_of_the_same_contract() {
+        let h = harness("put-cap-order", false, false, false).await;
+        let busy = ClientId::next();
+        let streaming = h.op_manager.streaming_threshold + 1;
+        let mut held = Vec::new();
+        for _ in 0..super::client_put_admission::PER_CLIENT_STREAMING_PUTS {
+            held.push(
+                h.op_manager
+                    .client_put_admission
+                    .acquire(busy, ContractInstanceId::new([9u8; 32]))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let put = tokio::spawn(
+            process_open_request(
+                OpenRequest::new(busy, Box::new(plain_put(streaming))),
+                h.op_manager.clone(),
+                None,
+            )
+            .await,
+        );
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(h.op_manager.client_put_admission.waiting(busy), 1);
+
+        let subscribe_to = |key: ContractInstanceId| {
+            let op_manager = h.op_manager.clone();
+            async move {
+                process_open_request(
+                    OpenRequest::new(
+                        busy,
+                        Box::new(ClientRequest::ContractOp(ContractRequest::Subscribe {
+                            key,
+                            summary: None,
+                        })),
+                    ),
+                    op_manager,
+                    None,
+                )
+                .await
+                .await
+            }
+        };
+
+        let other = tokio::spawn(subscribe_to(ContractInstanceId::new([8u8; 32])));
+        let same = tokio::spawn(subscribe_to(*test_contract().key().id()));
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let other_outcome = tokio::time::timeout(std::time::Duration::from_secs(30), other)
+            .await
+            .expect("a SUBSCRIBE of another contract is not held");
+        drop(other_outcome);
+        assert!(
+            !same.is_finished(),
+            "the SUBSCRIBE overtook its client's queued PUT of the same contract"
+        );
+
+        drop(held.pop());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), put)
+            .await
+            .expect("the PUT is admitted once a permit is released");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), same)
+            .await
+            .expect("the SUBSCRIBE runs once the PUT is admitted");
+        drop(held);
+    }
+
+    /// Each contract request that could overtake a queued PUT (GET, UPDATE,
+    /// SUBSCRIBE) waits for it at the top of its arm. A source pin: the
+    /// harness above exercises SUBSCRIBE; GET and UPDATE need a routable
+    /// network to reach a point where the overtaking shows.
+    #[test]
+    fn get_update_subscribe_arms_wait_for_a_queued_put() {
+        let src = include_str!("client_events.rs");
+        let prod = &src[..src
+            .find("\n#[cfg(test)]\nmod serve_during_gate_tests")
+            .expect("test modules start here")];
+        let body_start = prod
+            .find("async fn process_open_request(")
+            .expect("process_open_request exists");
+        let body = &prod[body_start..];
+        for arm in [
+            "ContractRequest::Update { key, data } => {",
+            "ContractRequest::Subscribe { key, summary } => {",
+            "ContractRequest::Get {\n                        key,",
+        ] {
+            let at = body
+                .find(arm)
+                .unwrap_or_else(|| panic!("arm `{arm}` exists"));
+            let head = &body[at..at + 700];
+            let call = head
+                .find(".wait_for_queued_put(client_id,")
+                .unwrap_or_else(|| panic!("`{arm}` must wait for a queued PUT"));
+            let ready = head.find("ensure_peer_ready(").unwrap_or(usize::MAX);
+            assert!(
+                call < ready,
+                "`{arm}` must wait for a queued PUT before doing anything else"
+            );
+            let line_start = head[..call].rfind('\n').map_or(0, |n| n + 1);
+            assert!(
+                !head[line_start..call].trim_start().starts_with("//"),
+                "`{arm}`: the wait is commented out"
+            );
+        }
     }
 
     fn started_with_subscribe(client: ClientId) -> Vec<bool> {

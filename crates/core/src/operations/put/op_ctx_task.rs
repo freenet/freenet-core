@@ -9151,6 +9151,45 @@ mod tests {
     /// found no following top-level `async fn`, ran the "body" to EOF, and
     /// swallowed the whole test module — so neutering the streaming call
     /// site still left the pin green.
+    /// #6679: the client's streaming-PUT permit rides on `inflight_put_guard`,
+    /// so every place `drive_client_put_inner` hands off to a follow-up
+    /// subscription (`maybe_subscribe_child`, directly or through
+    /// `publish_locally_stored_put`) must drop the guard first. Otherwise a
+    /// `blocking_subscribe` PUT holds one of its client's 4 permits for
+    /// minutes after the PUT itself finished.
+    #[test]
+    fn client_put_drops_inflight_guard_before_every_follow_up_subscription() {
+        let prod = production_source();
+        let body = extract_fn_body(prod, "async fn drive_client_put_inner(");
+        let mut calls = 0;
+        for call in ["maybe_subscribe_child(", "publish_locally_stored_put("] {
+            for (at, _) in body.match_indices(call) {
+                let line_start = body[..at].rfind('\n').map_or(0, |n| n + 1);
+                let prefix = body[line_start..at].trim();
+                // Statement position: a bare call, `.await`ed or returned.
+                if !(prefix.is_empty() || prefix == "return Ok(") {
+                    continue;
+                }
+                calls += 1;
+                let window_start = at.saturating_sub(400);
+                let before = &body[window_start..at];
+                let drop_at = before.rfind("drop(inflight_put_guard.take());");
+                assert!(
+                    drop_at.is_some_and(|d| !before[d..].contains("\n    }")),
+                    "`{call}` at byte {at} of drive_client_put_inner must be \
+                     preceded in its own block by \
+                     `drop(inflight_put_guard.take());`"
+                );
+            }
+        }
+        assert_eq!(
+            calls, 4,
+            "expected the four follow-up-subscription hand-offs in \
+             drive_client_put_inner; if one was added or removed, check its \
+             guard drop and update this count"
+        );
+    }
+
     fn extract_fn_body<'a>(source: &'a str, signature_prefix: &str) -> &'a str {
         let start = source
             .find(signature_prefix)
@@ -19511,6 +19550,13 @@ mod relay_probe_admission_tests {
             crate::operations::test_utils::make_test_contract(b"inflight-guard-client-put");
         let client_id = *client_contract.key().id();
         let tx_client = Transaction::new::<PutMsg>();
+        // #6679: the client's streaming-PUT permit goes to the driver.
+        let permit_client = crate::client_events::ClientId::next();
+        let permit = op_manager
+            .client_put_admission
+            .acquire(permit_client, client_id)
+            .await
+            .expect("free permit");
         start_client_put(
             op_manager.clone(),
             tx_client,
@@ -19520,13 +19566,20 @@ mod relay_probe_admission_tests {
             3,
             false,
             false,
-            None,
+            Some(permit),
         )
         .await
         .expect("start_client_put starts");
         assert!(
             op_manager.has_inflight_put(&client_id),
             "start_client_put must track inflight_puts before spawn"
+        );
+        assert_eq!(
+            op_manager.client_put_admission.tracked_clients(),
+            1,
+            "start_client_put must hand the client's streaming-PUT permit to \
+             the spawned driver (#6679); dropping it here would let the \
+             client start every PUT at once"
         );
     }
 

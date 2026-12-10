@@ -6613,10 +6613,15 @@ mod tests {
         let mut guards = Vec::new();
         for i in 0..cap {
             let mut guard = op_manager.track_inflight_put(ContractInstanceId::new([i as u8; 32]));
-            guard.hold_client_put_permit(admission.acquire(client).await.unwrap());
+            guard.hold_client_put_permit(
+                admission
+                    .acquire(client, ContractInstanceId::new([0xEE; 32]))
+                    .await
+                    .unwrap(),
+            );
             guards.push(guard);
         }
-        let mut next = Box::pin(admission.acquire(client));
+        let mut next = Box::pin(admission.acquire(client, ContractInstanceId::new([0xEE; 32])));
         assert!(
             (&mut next).now_or_never().is_none(),
             "the guards must keep their permits"
