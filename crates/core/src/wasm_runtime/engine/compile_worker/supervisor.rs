@@ -58,7 +58,7 @@ impl Launcher {
             // mimalloc v3 eagerly commits its 1 GiB arena with
             // PROT_READ|PROT_WRITE on Linux overcommit systems, which counts
             // against `VmData` / `RLIMIT_DATA` before `sys::apply_caps`
-            // installs the [576..=1008 MiB, 1 GiB] data cap. Disabling eager commit
+            // installs the [624..=1020 MiB, 1 GiB] data cap. Disabling eager commit
             // reserves arenas `PROT_NONE` and commits slices on demand so
             // `RLIMIT_DATA` tracks real heap usage.
             #[cfg(target_env = "musl")]

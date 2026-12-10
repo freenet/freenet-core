@@ -49,9 +49,9 @@
 //! a chosen mode is degraded.
 //!
 //! The probe judges the node at the larger of its current memory and 1.5 GiB,
-//! so `enforce` needs a service memory limit of about 2.29 to 2.76 GiB or more
-//! depending on active compile threads (1.5 GiB plus the 576 to 1008 MiB
-//! thread-scaled worker floor within 90% of the limit; ~2.45 GiB on standard
+//! so `enforce` needs a service memory limit of about 2.35 to 2.78 GiB or more
+//! depending on active compile threads (1.5 GiB plus the 624 to 1020 MiB
+//! thread-scaled worker floor within 90% of the limit; ~2.49 GiB on standard
 //! `CPUQuota=200%` service units), or none. At runtime,
 //! a compile refused for want of headroom raises its own gauge
 //! (`compile_isolation_refusing_for_memory`) and banner, which say that

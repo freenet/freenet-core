@@ -330,9 +330,9 @@ mod tests {
 
     #[test]
     fn a_waiter_gets_the_memory_when_a_worker_ends() {
-        let rss = Arc::new(AtomicU64::new(825 * MIB));
+        let rss = Arc::new(AtomicU64::new(821 * MIB));
         let b = budget(2 * GIB, &rss, 2);
-        // Headroom ~1018 MiB: above every thread-scaled floor (<= 1008 MiB)
+        // Headroom ~1022 MiB: above every thread-scaled floor (<= 1020 MiB)
         // and below the 1 GiB ceiling, so one worker takes the whole headroom
         // and a second must wait until it ends.
         let first = b.acquire_worker(SHORT).expect("granted");
@@ -357,5 +357,34 @@ mod tests {
         // In-process reservations are not counted as workers.
         assert!(b.acquire_in_process(GIB, SHORT).is_ok());
         drop((a, c));
+    }
+
+    #[test]
+    fn memory_budget_enforces_thread_scaled_floor() {
+        let limit = 2 * GIB;
+        let node_rss = caps::usable(limit) - 800 * MIB;
+        let make = |threads| {
+            MemoryBudget::new(
+                Policy::for_threads(threads),
+                2,
+                Arc::new(move || HostLimits {
+                    memory_limit: limit,
+                    node_rss,
+                    cores: None,
+                    limit_unreadable: false,
+                }),
+            )
+        };
+        // 800 MiB headroom fits a 2-thread worker (756 MiB floor) but not a
+        // 4-thread worker (1020 MiB floor).
+        let grant_2t = make(2)
+            .acquire_worker(SHORT)
+            .expect("800 MiB headroom must fit 2T floor");
+        assert_eq!(grant_2t.bytes(), 800 * MIB);
+        drop(grant_2t);
+        assert!(matches!(
+            make(4).acquire_worker(SHORT),
+            Err(Denied::TooSmall { .. })
+        ));
     }
 }

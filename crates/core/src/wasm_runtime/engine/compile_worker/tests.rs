@@ -879,6 +879,35 @@ mod process {
         assert_eq!(at(4 * GIB), (false, 0));
     }
 
+    /// The startup probe enforces each thread-scaled floor against the node's
+    /// expected size (1.5 GiB): at 2600 MiB (`usable - 1536 = 804 MiB`), 1T
+    /// (624 MiB) and 2T (756 MiB) pass while 3T (888 MiB) and 4T (1020 MiB)
+    /// mark isolation degraded.
+    #[test]
+    fn the_probe_respects_thread_scaled_data_floor() {
+        let _status = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        let at_threads = |threads: usize| {
+            let (i, m) = iso_on(
+                CompileIsolationMode::Enforce,
+                false,
+                Launcher::for_tests(None),
+                Policy::for_threads(threads),
+                Arc::new(|| HostLimits {
+                    memory_limit: 2600 * MIB,
+                    node_rss: 300 * MIB,
+                    cores: None,
+                    limit_unreadable: false,
+                }),
+            );
+            i.probe();
+            (i.is_degraded(), count(&m, Outcome::ProbeFailed))
+        };
+        assert_eq!(at_threads(1), (false, 0));
+        assert_eq!(at_threads(2), (false, 0));
+        assert_eq!(at_threads(3), (true, 1));
+        assert_eq!(at_threads(4), (true, 1));
+    }
+
     /// Too little headroom at runtime is reported, not only counted: the gauge and
     /// banner go up, the refusal is transient and not remembered, and the next
     /// grant clears the report.

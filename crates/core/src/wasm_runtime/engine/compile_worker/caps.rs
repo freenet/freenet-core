@@ -34,10 +34,10 @@ pub(crate) const DEFAULT_WALL_MS: u64 = 60_000;
 /// v3 decommits on Linux via `madvise(MADV_DONTNEED)` without
 /// `mprotect(PROT_NONE)`, committed slices remain charged to `VmData` /
 /// `RLIMIT_DATA` for the life of the worker, and peak `RLIMIT_DATA` scales
-/// linearly with active compile threads (`358 MiB` at 1T, `477 MiB` at 2T,
-/// `555 MiB` at 3T, `645 MiB` at 4T on `x86_64-musl` for the heaviest live
-/// deployed artifact in `Bounded` mode; `aarch64-musl` mimalloc peak commit was
-/// ~12-27 MiB higher on the heaviest artifacts, implying ~657 MiB at 4T).
+/// linearly with active compile threads (`358 / 477 / 555 / 645 MiB` at
+/// `1 / 2 / 3 / 4` threads on `x86_64-musl`, and ~`373 / 488 / 589 / 657 MiB`
+/// implied from `aarch64-musl` mimalloc peak commit on the heaviest live
+/// deployed artifact in `Bounded` mode).
 ///
 /// [`Policy::default`] scales the active floor to [`compile_threads`] via
 /// [`data_floor_for_threads`] so 1-core and 2-core hosts (including standard
@@ -46,12 +46,12 @@ pub(crate) const DEFAULT_DATA_FLOOR_BYTES: u64 = data_floor_for_threads(MAX_COMP
 
 /// Minimum `RLIMIT_DATA` for a worker running `threads` compile threads
 /// (clamped to `1..=MAX_COMPILE_THREADS`): 1.5 times the thread-scaled worst
-/// real need `(288 + 96 * t) MiB`, giving 576 / 720 / 864 / 1008 MiB for
-/// 1 / 2 / 3 / 4 threads (each at least 1.5x the measured peak and within
-/// [`DEFAULT_DATA_CEILING_BYTES`]).
+/// real need `(328 + 88 * t) MiB`, giving 624 / 756 / 888 / 1020 MiB for
+/// 1 / 2 / 3 / 4 threads (each at least 1.5x the worst measured x86_64-musl
+/// and aarch64-musl peak and within [`DEFAULT_DATA_CEILING_BYTES`]).
 pub(crate) const fn data_floor_for_threads(threads: usize) -> u64 {
-    const BASE_NEED_MIB: u64 = 288;
-    const PER_THREAD_NEED_MIB: u64 = 96;
+    const BASE_NEED_MIB: u64 = 328;
+    const PER_THREAD_NEED_MIB: u64 = 88;
     const MIB: u64 = 1 << 20;
     let clamped = if threads < 1 {
         1
@@ -534,6 +534,11 @@ mod tests {
             let cap = worker_cap(&p, 2 * GIB, node_rss, 0).expect("above the floor");
             assert!(cap >= p.data_floor && cap < p.data_ceiling, "{cap}");
             assert_eq!(cap, usable(2 * GIB) - node_rss);
+            // Exact-floor boundary: granted at the floor.
+            assert_eq!(
+                worker_cap(&p, 2 * GIB, usable(2 * GIB) - p.data_floor, 0),
+                Some(p.data_floor)
+            );
             // One byte below the floor: no worker.
             assert_eq!(
                 worker_cap(&p, 2 * GIB, usable(2 * GIB) - p.data_floor + 1, 0),
@@ -555,11 +560,12 @@ mod tests {
 
     #[test]
     fn the_floor_is_one_and_a_half_times_the_worst_real_need() {
-        // Measured worst real deployed artifact RLIMIT_DATA peaks on shipped
-        // x86_64-unknown-linux-musl release builds (OptLevel::Speed, mimalloc
-        // with MIMALLOC_ARENA_EAGER_COMMIT=0, Bounded mode) per thread count,
-        // plus the implied 4-thread aarch64-musl peak (~657 MiB).
-        let measured_worst_mib = [(1, 358u64), (2, 477), (3, 555), (4, 657)];
+        // Worst measured real deployed artifact RLIMIT_DATA peaks across both
+        // shipped x86_64-unknown-linux-musl (358 / 477 / 555 / 645 MiB) and
+        // aarch64-unknown-linux-musl (implied ~373 / 488 / 589 / 657 MiB from
+        // mimalloc peak commit) release builds (OptLevel::Speed, mimalloc with
+        // MIMALLOC_ARENA_EAGER_COMMIT=0, Bounded mode) per thread count.
+        let measured_worst_mib = [(1, 373u64), (2, 488), (3, 589), (4, 657)];
         let mut prev = 0;
         for (threads, peak_mib) in measured_worst_mib {
             let floor = data_floor_for_threads(threads);
@@ -573,12 +579,16 @@ mod tests {
             prev = floor;
         }
         assert_eq!(data_floor_for_threads(0), data_floor_for_threads(1));
-        assert_eq!(data_floor_for_threads(1), 576 * MIB);
-        assert_eq!(data_floor_for_threads(2), 720 * MIB);
-        assert_eq!(data_floor_for_threads(3), 864 * MIB);
-        assert_eq!(data_floor_for_threads(4), 1008 * MIB);
+        assert_eq!(data_floor_for_threads(1), 624 * MIB);
+        assert_eq!(data_floor_for_threads(2), 756 * MIB);
+        assert_eq!(data_floor_for_threads(3), 888 * MIB);
+        assert_eq!(data_floor_for_threads(4), 1020 * MIB);
         assert_eq!(
-            data_floor_for_threads(16),
+            data_floor_for_threads(MAX_COMPILE_THREADS + 1),
+            data_floor_for_threads(MAX_COMPILE_THREADS)
+        );
+        assert_eq!(
+            data_floor_for_threads(usize::MAX),
             data_floor_for_threads(MAX_COMPILE_THREADS)
         );
         assert_eq!(
@@ -589,6 +599,66 @@ mod tests {
             Policy::default().data_floor,
             data_floor_for_threads(compile_threads())
         );
+    }
+
+    /// Regression test for #6660: `Policy::for_threads` and `Policy::default`
+    /// must actually vary `data_floor` with active compile thread count (not
+    /// hardcode the 4-thread floor), and `worker_cap` must enforce the
+    /// thread-specific cutoff.
+    #[test]
+    fn policy_for_threads_and_default_scale_data_floor_with_parallelism() {
+        for threads in [0, 1, 2, 3, 4, MAX_COMPILE_THREADS + 1, usize::MAX] {
+            let p = Policy::for_threads(threads);
+            assert_eq!(p.data_floor, data_floor_for_threads(threads));
+            assert_eq!(p.cpu_ms, DEFAULT_CPU_MS);
+            assert_eq!(p.wall_ms, DEFAULT_WALL_MS);
+            assert_eq!(p.data_ceiling, DEFAULT_DATA_CEILING_BYTES);
+            assert_eq!(p.max_gate, MAX_GATE);
+        }
+
+        // 800 MiB headroom is above the 2-thread floor (756 MiB) and below the
+        // 4-thread floor (1020 MiB).
+        let node_rss = usable(2 * GIB) - 800 * MIB;
+        assert_eq!(
+            worker_cap(&Policy::for_threads(2), 2 * GIB, node_rss, 0),
+            Some(800 * MIB)
+        );
+        assert_eq!(
+            worker_cap(&Policy::for_threads(4), 2 * GIB, node_rss, 0),
+            None
+        );
+
+        // Pin a dedicated worker thread to a single CPU so Policy::default()
+        // is falsified against hardcoding the 4-thread floor even on >=4-core
+        // CI runners, without mutating sibling test threads' affinity.
+        let pinned_floor = std::thread::spawn(|| {
+            // SAFETY: queries and sets CPU affinity for this dedicated thread
+            // only (pid 0) using a valid zero-initialized `cpu_set_t`.
+            unsafe {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                assert_eq!(
+                    libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set),
+                    0,
+                    "sched_getaffinity failed"
+                );
+                let cpu = (0..libc::CPU_SETSIZE as usize)
+                    .find(|&c| libc::CPU_ISSET(c, &set))
+                    .expect("current affinity mask must include at least one CPU");
+                let mut single: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_SET(cpu, &mut single);
+                assert_eq!(
+                    libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &single),
+                    0,
+                    "sched_setaffinity failed"
+                );
+            }
+            assert_eq!(compile_threads(), 1);
+            Policy::default().data_floor
+        })
+        .join()
+        .expect("pinned thread panicked");
+        assert_eq!(pinned_floor, data_floor_for_threads(1));
+        assert!(pinned_floor < DEFAULT_DATA_FLOOR_BYTES);
     }
 
     #[test]
