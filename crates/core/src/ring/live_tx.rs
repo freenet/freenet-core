@@ -255,7 +255,11 @@ impl LiveTransactionTracker {
         // concurrency throttle (#4348 review).
         if let Some((_, txs)) = self.tx_per_peer.remove(&peer_addr) {
             for tx in &txs {
-                self.peer_for_tx.remove(tx);
+                // Only remove the reverse-index entry if it still points to this peer.
+                // If `tx` was rebound to another peer before `peer_addr` disconnected,
+                // blindly removing `tx` would delete the new peer's reverse mapping and
+                // strand `tx` in `tx_per_peer[new_peer]` until that peer disconnects.
+                self.peer_for_tx.remove_if(tx, |_, addr| *addr == peer_addr);
             }
             txs
         } else {
@@ -568,6 +572,33 @@ mod tests {
              (topology-coupling invariant for Ring::connection_maintenance)"
         );
         assert!(tracker.has_live_connection(addr2));
+    }
+
+    #[test]
+    fn prune_old_peer_after_rebind_preserves_new_peer_reverse_index() {
+        let tracker = LiveTransactionTracker::new();
+        let addr1: SocketAddr = "127.0.0.1:9003".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.1:9004".parse().unwrap();
+        let tx = Transaction::new::<GetMsg>();
+
+        tracker.add_transaction(addr1, tx);
+        // Rebind tx to addr2 (e.g. retry on alternate route).
+        tracker.add_transaction(addr2, tx);
+
+        // Old peer disconnects while tx is still live on addr2.
+        let pruned = tracker.prune_transactions_from_peer(addr1);
+        assert_eq!(pruned, vec![tx]);
+        assert!(!tracker.has_live_connection(addr1));
+        assert!(tracker.has_live_connection(addr2));
+
+        // Now tx finishes: addr2's reverse index must still exist so tx is
+        // removed from tx_per_peer[addr2] rather than leaking until addr2 drops.
+        tracker.remove_finished_transaction(tx);
+        assert!(
+            !tracker.has_live_connection(addr2),
+            "rebound peer must be cleaned up when tx finishes after old peer pruned"
+        );
+        assert_eq!(tracker.active_transaction_count(), 0);
     }
 
     #[test]

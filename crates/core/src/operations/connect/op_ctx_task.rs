@@ -1980,11 +1980,6 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
     // disconnects feed synthetic retries and never back the first-hop fallback.
     let mut saw_downstream_rejected = false;
 
-    // Snapshot the estimator so the driver works on a stable read; the
-    // `record_forward_outcome`-equivalent below writes back via the
-    // RwLock, matching legacy semantics at connect.rs:1545.
-    let estimator = op_manager.connect_forward_estimator.read().clone();
-
     let initial_pre_budget = (state.request.ttl, state.request.uphill_budget);
     // Initial Request handling. Admission RAII guard scope is held only
     // across the decision (handle_request + initial outbound emits) so
@@ -2029,7 +2024,11 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
             .recent_relay_connect_requests
             .record(incoming_tx, op_manager.ring.time_source.now());
 
+        // Snapshot the estimator inside this synchronous block so the cloned
+        // IsotonicEstimator is dropped BEFORE any `.await` instead of being
+        // pinned inside the async future for the full 60s OPERATION_TTL loop.
         let env = make_env(op_manager);
+        let estimator = op_manager.connect_forward_estimator.read().clone();
         let now = Instant::now();
         state.handle_request(&env, &recency, &mut forward_attempts, &estimator, now)
     };
@@ -2333,10 +2332,11 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
 
                 let now = Instant::now();
                 let env = make_env(op_manager);
-                let estimator = op_manager.connect_forward_estimator.read().clone();
                 let retry_pre_budget = (state.request.ttl, state.request.uphill_budget);
-                let retry =
-                    state.handle_request(&env, &recency, &mut forward_attempts, &estimator, now);
+                let retry = {
+                    let estimator = op_manager.connect_forward_estimator.read().clone();
+                    state.handle_request(&env, &recency, &mut forward_attempts, &estimator, now)
+                };
 
                 let retry_forwarded = retry.forward.is_some();
                 let retry_accepted = retry.accept.is_some();
@@ -2673,11 +2673,12 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
                 state.response_forwarded = false;
                 state.record_connect_failed();
 
-                let env = make_env(op_manager);
-                let estimator = op_manager.connect_forward_estimator.read().clone();
                 let retry_pre_budget = (state.request.ttl, state.request.uphill_budget);
-                let retry =
-                    state.handle_request(&env, &recency, &mut forward_attempts, &estimator, now);
+                let retry = {
+                    let env = make_env(op_manager);
+                    let estimator = op_manager.connect_forward_estimator.read().clone();
+                    state.handle_request(&env, &recency, &mut forward_attempts, &estimator, now)
+                };
 
                 let retry_forwarded = retry.forward.is_some();
                 let retry_accepted = retry.accept.is_some();
@@ -11322,6 +11323,49 @@ mod driver_timing_tests {
         assert!(
             matches!(msg, ConnectMsg::Rejected { .. }),
             "ttl=1 must be refused by initial_ttl >= 2 even when max_ttl=1, got {msg:?}"
+        );
+    }
+
+    #[test]
+    fn drive_relay_connect_drops_estimator_clone_before_await() {
+        // Pin that every `connect_forward_estimator.read().clone()` inside
+        // `drive_relay_connect` is scoped inside a synchronous block that ends
+        // before any `.await`, so each 60s relay task does not retain an
+        // ~80-120 KiB `IsotonicEstimator` clone in its async future state.
+        let src = include_str!("op_ctx_task.rs");
+        let prod = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("op_ctx_task.rs has #[cfg(test)]");
+        let start = prod
+            .find("async fn drive_relay_connect(")
+            .expect("drive_relay_connect exists");
+        let fn_body = &prod[start..];
+        let mut search_from = 0;
+        let mut clone_sites = 0;
+        while let Some(pos) =
+            fn_body[search_from..].find("connect_forward_estimator.read().clone()")
+        {
+            let abs = search_from + pos;
+            clone_sites += 1;
+            let after = &fn_body[abs..];
+            let block_end = after
+                .find('}')
+                .expect("estimator clone must sit inside a lexical block");
+            let segment = &after[..block_end];
+            assert!(
+                !segment.contains(".await"),
+                "estimator clone #{clone_sites} must be dropped before any `.await` in drive_relay_connect"
+            );
+            assert!(
+                segment.contains("state.handle_request("),
+                "estimator clone #{clone_sites} must only live across state.handle_request"
+            );
+            search_from = abs + "connect_forward_estimator.read().clone()".len();
+        }
+        assert_eq!(
+            clone_sites, 3,
+            "expected 3 estimator clone sites (initial, Rejected retry, ConnectFailed retry)"
         );
     }
 }

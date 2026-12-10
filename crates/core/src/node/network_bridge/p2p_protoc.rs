@@ -902,8 +902,9 @@ pub(in crate::node) struct P2pConnManager {
     /// is open.
     transport_has_quic: bool,
     blocked_addresses: Option<HashSet<SocketAddr>>,
-    /// Per-contract retry count for broadcasts that found no targets yet.
-    broadcast_retries: HashMap<freenet_stdlib::prelude::ContractKey, u8>,
+    /// Per-contract retry count and timestamp for broadcasts that found no targets yet.
+    /// Bounded to `MAX_BROADCAST_STREAK_ENTRIES` and swept after `BROADCAST_RETRY_TTL`.
+    broadcast_retries: HashMap<freenet_stdlib::prelude::ContractKey, (u8, Instant)>,
     /// Tracks how many consecutive broadcast cycles found zero targets per contract.
     /// Used to suppress repetitive WARN logs after the first few failures.
     /// Bounded to MAX_BROADCAST_STREAK_ENTRIES to prevent unbounded growth from
@@ -2279,11 +2280,14 @@ impl P2pConnManager {
                 // events, preventing unbounded HashMap growth.
                 const PENDING_OP_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
                 if state.last_pending_op_cleanup.elapsed() > PENDING_OP_CLEANUP_INTERVAL {
+                    let cleanup_now = Instant::now();
                     let before = state.pending_op_results.len();
                     state
                         .pending_op_results
                         .retain(|_tx, sender| !sender.is_closed());
-                    dispatch::sweep_reply_sources(&mut state, Instant::now());
+                    dispatch::sweep_reply_sources(&mut state, cleanup_now);
+                    dispatch::sweep_client_waiters(&mut state, cleanup_now);
+                    ctx.sweep_expired_broadcast_retries(cleanup_now);
                     let removed = before - state.pending_op_results.len();
                     if removed > 0 {
                         for _ in 0..removed {
@@ -2298,7 +2302,7 @@ impl P2pConnManager {
                             "Cleaned up closed pending_op_results senders"
                         );
                     }
-                    state.last_pending_op_cleanup = Instant::now();
+                    state.last_pending_op_cleanup = cleanup_now;
                 }
             } else if zombie_sweep_state.slice_due(Instant::now(), false) {
                 ctx.sweep_zombie_transports(
@@ -3507,7 +3511,7 @@ impl P2pConnManager {
                             NodeEvent::TransactionTimedOut(tx) => {
                                 // Clean up client subscription to prevent memory leak
                                 // Clients are not notified - transactions simply expire silently
-                                if let Some(clients) = state.tx_to_client.remove(&tx) {
+                                if let Some((clients, _)) = state.tx_to_client.pop(&tx) {
                                     tracing::debug!(
                                         tx = %tx,
                                         client_count = clients.len(),
@@ -3524,7 +3528,7 @@ impl P2pConnManager {
                             }
                             NodeEvent::TransactionCompleted(tx) => {
                                 // Clean up client subscription after successful completion
-                                state.tx_to_client.remove(&tx);
+                                state.tx_to_client.pop(&tx);
                                 // Clean up executor callback sender
                                 if state.pending_op_results.remove(&tx).is_some() {
                                     crate::config::GlobalTestMetrics::record_pending_op_remove();
@@ -3609,24 +3613,15 @@ impl P2pConnManager {
                                             phase = "response",
                                             "Sent standalone subscribe response to client"
                                         );
-                                        if let Some(clients) = state.tx_to_client.remove(&tx) {
+                                        if let Some((clients, _)) = state.tx_to_client.pop(&tx) {
                                             tracing::trace!(
                                                 tx = %tx,
                                                 client_count = clients.len(),
                                                 "Removed waiting clients for completed transaction"
                                             );
-                                        } else if let Some(pos) = state
-                                            .client_waiting_transaction
-                                            .iter()
-                                            .position(|(waiting, _)| match waiting {
-                                                WaitingTransaction::Subscription {
-                                                    contract_key,
-                                                } => contract_key == key.id(),
-                                                _ => false,
-                                            })
+                                        } else if let Some(clients) =
+                                            state.client_waiting_transaction.pop(key.id())
                                         {
-                                            let (_, clients) =
-                                                state.client_waiting_transaction.remove(pos);
                                             tracing::trace!(
                                                 tx = %tx,
                                                 contract = %key,
@@ -3642,6 +3637,11 @@ impl P2pConnManager {
                                         }
                                     }
                                     Err(e) => {
+                                        // Still reclaim waiter entries on channel send failure so
+                                        // dropped notifications cannot leak entries until sweep.
+                                        if state.tx_to_client.pop(&tx).is_none() {
+                                            state.client_waiting_transaction.pop(key.id());
+                                        }
                                         tracing::error!(
                                             tx = %tx,
                                             error = %e,
@@ -3770,7 +3770,7 @@ fn orphan_transaction(
     tx: Transaction,
     peer: SocketAddr,
 ) {
-    state.tx_to_client.remove(&tx);
+    state.tx_to_client.pop(&tx);
     if let Some(sender) = state.pending_op_results.remove(&tx) {
         // Best-effort: a full channel means a real reply is already queued, a
         // closed one means the driver already exited — both benign.
@@ -3946,12 +3946,21 @@ async fn fail_awaiting_connection(
 /// ([`EventListenerState::udp_beside_native`]): its transaction and callback.
 type BesideUdpRequester = (Transaction, Box<dyn ConnectResultSender>);
 
+/// Maximum distinct transactions or contracts tracked in client waiter maps.
+const MAX_CLIENT_WAITER_ENTRIES: usize = 4096;
+
+/// Maximum distinct clients tracked per contract in `client_waiting_transaction`.
+const MAX_WAITING_CLIENTS_PER_CONTRACT: usize = 256;
+
 struct EventListenerState {
-    pending_from_executor: HashSet<Transaction>,
-    /// Maps transactions to the set of clients waiting for their results.
-    /// Cleaned up via `TransactionTimedOut` and `TransactionCompleted` handlers.
-    tx_to_client: HashMap<Transaction, HashSet<ClientId>>,
-    client_waiting_transaction: Vec<(WaitingTransaction, HashSet<ClientId>)>,
+    /// Maps transactions to the set of clients waiting for their results and
+    /// the insertion timestamp. Cleaned up via `TransactionTimedOut`,
+    /// `TransactionCompleted`, and periodic `sweep_client_waiters`.
+    tx_to_client: lru::LruCache<Transaction, (HashSet<ClientId>, Instant)>,
+    /// Per-contract subscription waiters keyed by `ContractInstanceId`, with
+    /// per-client timestamps so hot contracts cannot accumulate stale ClientIds.
+    client_waiting_transaction:
+        lru::LruCache<freenet_stdlib::prelude::ContractInstanceId, HashMap<ClientId, Instant>>,
     awaiting_connection:
         crate::util::DecisionHashMap<SocketAddr, Vec<Box<dyn ConnectResultSender>>>,
     awaiting_connection_txs: HashMap<SocketAddr, Vec<Transaction>>,
@@ -4064,9 +4073,14 @@ impl EventListenerState {
 
     fn new() -> Self {
         Self {
-            pending_from_executor: HashSet::new(),
-            tx_to_client: HashMap::new(),
-            client_waiting_transaction: Vec::new(),
+            tx_to_client: lru::LruCache::sparse(
+                std::num::NonZeroUsize::new(MAX_CLIENT_WAITER_ENTRIES)
+                    .expect("MAX_CLIENT_WAITER_ENTRIES must be > 0"),
+            ),
+            client_waiting_transaction: lru::LruCache::sparse(
+                std::num::NonZeroUsize::new(MAX_CLIENT_WAITER_ENTRIES)
+                    .expect("MAX_CLIENT_WAITER_ENTRIES must be > 0"),
+            ),
             awaiting_connection: Default::default(),
             pending_op_results: HashMap::new(),
             reply_sources: HashMap::new(),

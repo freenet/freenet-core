@@ -3535,7 +3535,11 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
                 }
                 true
             }
-            ConnectionState::GatewayHandshake { .. } | ConnectionState::NatTraversal { .. } => true,
+            ConnectionState::GatewayHandshake { .. } => true,
+            // Reap NatTraversal entries whose task exited abnormally (panic or
+            // cancellation JoinError) without calling complete/fail_nat_traversal:
+            // dropping the task's packet_receiver closes packet_sender.
+            ConnectionState::NatTraversal { packet_sender, .. } => !packet_sender.is_closed(),
         });
 
         self.last_asym_attempt.retain(|_, last_attempt_nanos| {
@@ -12814,5 +12818,40 @@ mod native_dial_unavailable_tests {
         );
         let join = unavailable_dial("203.0.113.72:4401".parse().unwrap(), true).await;
         assert!(join.is_empty(), "a gateway join is not counted: {join:?}");
+    }
+
+    #[test]
+    fn cleanup_expired_reaps_closed_nat_traversal_and_keeps_live_one() {
+        let mut mgr: ConnectionStateManager<crate::transport::UdpSocket, RealTime> =
+            ConnectionStateManager::new(RealTime::new());
+        let dead_addr: SocketAddr = "203.0.113.81:4401".parse().unwrap();
+        let live_addr: SocketAddr = "203.0.113.82:4401".parse().unwrap();
+
+        let (dead_tx, dead_rx) = mpsc::channel(1);
+        let (dead_res_tx, _dead_res_rx) = oneshot::channel();
+        assert!(mgr.start_nat_traversal(dead_addr, dead_tx, dead_res_tx));
+
+        let (live_tx, _live_rx) = mpsc::channel(1);
+        let (live_res_tx, _live_res_rx) = oneshot::channel();
+        assert!(mgr.start_nat_traversal(live_addr, live_tx, live_res_tx));
+
+        // Simulate a traverse_nat task panicking or being cancelled (JoinError):
+        // its packet receiver drops without calling complete/fail_nat_traversal.
+        drop(dead_rx);
+
+        mgr.cleanup_expired();
+
+        assert!(
+            !mgr.states.contains_key(&dead_addr),
+            "closed NatTraversal must be reaped by cleanup_expired"
+        );
+        assert!(
+            mgr.states.contains_key(&live_addr),
+            "live NatTraversal must remain intact"
+        );
+        // After cleanup, a new NAT traversal to the same address must be allowed.
+        let (retry_tx, _retry_rx) = mpsc::channel(1);
+        let (retry_res_tx, _retry_res_rx) = oneshot::channel();
+        assert!(mgr.start_nat_traversal(dead_addr, retry_tx, retry_res_tx));
     }
 }

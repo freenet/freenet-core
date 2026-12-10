@@ -212,9 +212,54 @@ impl P2pConnManager {
     /// Base delay between broadcast retries (scaled by attempt number for linear backoff).
     const BROADCAST_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 
-    /// Maximum entries in the no-target streak tracker. Prevents unbounded growth
-    /// from network-influenced contract keys.
+    /// Maximum entries in the no-target streak tracker and `broadcast_retries`.
+    /// Prevents unbounded growth from network-influenced contract keys.
     const MAX_BROADCAST_STREAK_ENTRIES: usize = 256;
+
+    /// TTL after which a stale `broadcast_retries` entry (e.g. from a failed
+    /// detached retry notification) is expired and reclaimed. Well past the
+    /// 1s + 2s + 3s = 6s retry sequence.
+    const BROADCAST_RETRY_TTL: Duration = Duration::from_secs(60);
+
+    /// Sweep expired entries from `broadcast_retries`.
+    pub(super) fn sweep_expired_broadcast_retries(&mut self, now: Instant) {
+        Self::sweep_expired_broadcast_retries_map(&mut self.broadcast_retries, now);
+    }
+
+    fn sweep_expired_broadcast_retries_map(
+        retries: &mut HashMap<freenet_stdlib::prelude::ContractKey, (u8, Instant)>,
+        now: Instant,
+    ) {
+        retries.retain(|_, (_, last_retry_at)| {
+            now.saturating_duration_since(*last_retry_at) < Self::BROADCAST_RETRY_TTL
+        });
+    }
+
+    /// Enforce `MAX_BROADCAST_STREAK_ENTRIES` on `broadcast_retries` before
+    /// inserting a new key: sweep expired entries first, then deterministically
+    /// evict the oldest timestamp (tie-broken by contract ID bytes).
+    fn bound_broadcast_retries_map(
+        retries: &mut HashMap<freenet_stdlib::prelude::ContractKey, (u8, Instant)>,
+        incoming: &freenet_stdlib::prelude::ContractKey,
+        now: Instant,
+    ) {
+        if retries.contains_key(incoming) || retries.len() < Self::MAX_BROADCAST_STREAK_ENTRIES {
+            return;
+        }
+        Self::sweep_expired_broadcast_retries_map(retries, now);
+        if retries.len() >= Self::MAX_BROADCAST_STREAK_ENTRIES {
+            if let Some(evict_key) = retries
+                .iter()
+                .min_by(|(ka, (_, ta)), (kb, (_, tb))| {
+                    ta.cmp(tb)
+                        .then_with(|| ka.id().as_bytes().cmp(kb.id().as_bytes()))
+                })
+                .map(|(k, _)| *k)
+            {
+                retries.remove(&evict_key);
+            }
+        }
+    }
 
     /// Notify interested network peers about a state change.
     ///
@@ -425,7 +470,14 @@ impl P2pConnManager {
                 );
             }
 
-            let retry_count = self.broadcast_retries.entry(key).or_insert(0);
+            let now = Instant::now();
+            Self::bound_broadcast_retries_map(&mut self.broadcast_retries, &key, now);
+            let (retry_count, last_retry_at) =
+                self.broadcast_retries.entry(key).or_insert((0, now));
+            if now.saturating_duration_since(*last_retry_at) >= Self::BROADCAST_RETRY_TTL {
+                *retry_count = 0;
+            }
+            *last_retry_at = now;
             if *retry_count < Self::MAX_BROADCAST_RETRIES {
                 *retry_count += 1;
                 let attempt = *retry_count;
@@ -1731,5 +1783,49 @@ mod broadcast_fanout_cost_pin_tests {
              COUNT report re-opens the exact #4861 blind spot — a tiny-payload \
              storm that the byte axis cannot see"
         );
+    }
+
+    #[test]
+    fn broadcast_retries_map_bounds_capacity_and_sweeps_expired() {
+        use super::P2pConnManager;
+        use std::collections::HashMap;
+        use std::time::Duration;
+        use tokio::time::Instant;
+
+        let mut retries = HashMap::new();
+        let t0 = Instant::now();
+        let make_key = |i: usize| {
+            let mut id_bytes = [0u8; 32];
+            id_bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            freenet_stdlib::prelude::ContractKey::from_id_and_code(
+                freenet_stdlib::prelude::ContractInstanceId::new(id_bytes),
+                freenet_stdlib::prelude::CodeHash::new([0x77; 32]),
+            )
+        };
+
+        // Fill past MAX_BROADCAST_STREAK_ENTRIES with staggered timestamps:
+        // oldest entries must be evicted deterministically.
+        for i in 0..(P2pConnManager::MAX_BROADCAST_STREAK_ENTRIES + 20) {
+            let key = make_key(i);
+            let ts = t0 + Duration::from_millis(i as u64);
+            P2pConnManager::bound_broadcast_retries_map(&mut retries, &key, ts);
+            retries.insert(key, (1, ts));
+        }
+        assert_eq!(retries.len(), P2pConnManager::MAX_BROADCAST_STREAK_ENTRIES);
+        assert!(
+            !retries.contains_key(&make_key(0)),
+            "oldest entry must be evicted at capacity"
+        );
+        assert!(
+            retries.contains_key(&make_key(P2pConnManager::MAX_BROADCAST_STREAK_ENTRIES + 19)),
+            "newest entry must be retained"
+        );
+
+        // Once BROADCAST_RETRY_TTL elapses, sweep shrinks the map back to 0.
+        let t_after = t0
+            + Duration::from_millis((P2pConnManager::MAX_BROADCAST_STREAK_ENTRIES + 20) as u64)
+            + P2pConnManager::BROADCAST_RETRY_TTL;
+        P2pConnManager::sweep_expired_broadcast_retries_map(&mut retries, t_after);
+        assert_eq!(retries.len(), 0);
     }
 }
