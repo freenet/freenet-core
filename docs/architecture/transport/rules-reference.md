@@ -172,6 +172,9 @@ NEVER add a wait to: the listener loop, the handshake tasks
 polling recv), or anything inside PeerConnection::recv (ACKs, Pong, receipts,
 retransmits, ack_ok). recv is a cancellable select! branch that changes state
 before it sends (answered_connection_ack, receipts taken before the NoOp).
+The one wait on another task's queue in the listener loop is its hand-over to
+the event loop's conn_events (hand_over_conn_event in p2p_protoc.rs), which
+must keep servicing the outbound queue rx while it waits.
 
 Unpaced debt is capped at DEBT_LIMIT (1 s at the cap); the rest is forgiven
 (sent uncharged) and counted. Over any interval ending at a paced send the
