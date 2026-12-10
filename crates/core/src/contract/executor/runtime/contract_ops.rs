@@ -592,6 +592,7 @@ impl Executor<Runtime> {
                 // both callers, the fresh install and the re-store from a fetched
                 // copy. Reset before the write; clearing early only loses skips.
                 op_manager.ring.applied_payloads.reset(&key);
+                op_manager.broadcast_dedup_cache.remove_contract(&key);
             }
             if let Err(err) = self
                 .state_store

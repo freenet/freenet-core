@@ -1513,16 +1513,20 @@ impl Ring {
     /// Drop `contract_connect_backoff` entries for contracts no longer hosted
     /// locally, preventing evicted contracts from remaining in the map forever.
     fn prune_contract_connect_backoff(&self, hosted: &[ContractKey]) {
-        let mut backoff = self.contract_connect_backoff.lock();
-        if backoff.is_empty() {
-            return;
-        }
         if hosted.is_empty() {
+            let mut backoff = self.contract_connect_backoff.lock();
             backoff.clear();
             return;
         }
+        if self.contract_connect_backoff.lock().is_empty() {
+            return;
+        }
+        // Build the hosted lookup set outside the mutex to keep the critical
+        // section minimal on nodes hosting thousands of contracts.
         let hosted_set: std::collections::HashSet<&ContractKey> = hosted.iter().collect();
-        backoff.retain(|k, _| hosted_set.contains(k));
+        self.contract_connect_backoff
+            .lock()
+            .retain(|k, _| hosted_set.contains(k));
     }
 
     /// Periodic wrapper that avoids querying `hosting_contract_keys()` when
@@ -9300,13 +9304,28 @@ mod k_closest_source_tests {
             freenet_stdlib::prelude::CodeHash::new([2u8; 32]),
         );
 
+        // Early-return no-op when backoff map is empty.
+        ring.prune_stale_contract_connect_backoff();
+        ring.prune_contract_connect_backoff(&[kept]);
+        assert_eq!(ring.contract_connect_backoff.lock().len(), 0);
+
+        // Register `kept` in HostingManager so `hosting_contract_keys()` returns it
+        // while `evicted` is absent.
+        ring.hosting_manager.record_contract_access(
+            kept,
+            1024,
+            crate::ring::hosting::AccessType::Put,
+            crate::ring::hosting::HostingCause::TransitPut,
+        );
+        assert!(ring.hosting_contract_keys().contains(&kept));
+
         ring.record_contract_connect_attempt(&kept);
         ring.record_contract_connect_attempt(&evicted);
         assert_eq!(ring.contract_connect_backoff.lock().len(), 2);
 
-        // Pruning against the currently hosted set drops evicted contracts
-        // while keeping active ones.
-        ring.prune_contract_connect_backoff(&[kept]);
+        // `prune_stale_contract_connect_backoff` reads real `hosting_contract_keys()`
+        // and must retain `kept` while dropping `evicted`.
+        ring.prune_stale_contract_connect_backoff();
         {
             let backoff = ring.contract_connect_backoff.lock();
             assert_eq!(backoff.len(), 1);
@@ -9314,11 +9333,39 @@ mod k_closest_source_tests {
             assert!(!backoff.contains_key(&evicted));
         }
 
-        // When no contracts are hosted, pruning empties the map completely.
-        ring.prune_stale_contract_connect_backoff();
+        // Passing an empty hosted slice clears all remaining entries.
+        ring.prune_contract_connect_backoff(&[]);
         assert_eq!(ring.contract_connect_backoff.lock().len(), 0);
 
         ring.trigger_shutdown();
+    }
+
+    #[test]
+    fn contract_connect_backoff_prune_is_wired_into_periodic_loops() {
+        let src = production_source();
+        let directed_body = extract_fn_body(
+            src,
+            "async fn contract_directed_connects(ring: Arc<Self>, interval: Duration) {",
+        );
+        let prune_at = directed_body
+            .find("ring.prune_contract_connect_backoff(&contracts);")
+            .expect("contract_directed_connects must prune contract_connect_backoff");
+        let empty_skip_at = directed_body
+            .find("if contracts.is_empty()")
+            .expect("contract_directed_connects checks contracts.is_empty()");
+        assert!(
+            prune_at < empty_skip_at,
+            "prune_contract_connect_backoff must run before the empty-contracts skip"
+        );
+
+        let cleanup_body = extract_fn_body(
+            src,
+            "async fn periodic_ring_cleanup_loop(ring: Arc<Self>) {",
+        );
+        assert!(
+            cleanup_body.contains("ring.prune_stale_contract_connect_backoff();"),
+            "periodic_ring_cleanup_loop must call prune_stale_contract_connect_backoff"
+        );
     }
 
     /// PR #4734 Fix 1: the periodic hosting sweep must retract the local hosting

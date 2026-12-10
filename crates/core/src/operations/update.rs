@@ -31,8 +31,11 @@ use crate::ring::PeerKeyLocation;
 use crate::transport::TransportPublicKey;
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use dashmap::DashMap;
+use lru::LruCache;
+use parking_lot::Mutex;
 use tokio::time::Instant;
 
 /// Cache for deduplicating broadcast payloads.
@@ -48,8 +51,10 @@ use tokio::time::Instant;
 /// the merge; the applied-payload record learns a payload only after its merge
 /// commits. The receive drivers check this cache first.
 pub(crate) struct BroadcastDedupCache {
-    /// Per-contract dedup entries, newest at back.
-    entries: DashMap<ContractKey, VecDeque<DedupEntry>>,
+    /// Per-contract dedup entries, newest at back, bounded by an O(1) LRU cap.
+    entries: Mutex<LruCache<ContractKey, VecDeque<DedupEntry>>>,
+    /// Total contracts evicted due to hitting `DEDUP_MAX_CONTRACTS` (release visibility).
+    evictions_at_cap: AtomicU64,
 }
 
 struct DedupEntry {
@@ -69,7 +74,10 @@ const DEDUP_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 impl BroadcastDedupCache {
     pub fn new() -> Self {
         Self {
-            entries: crate::util::compact_dashmap(),
+            entries: Mutex::new(LruCache::sparse(
+                NonZeroUsize::new(DEDUP_MAX_CONTRACTS).expect("DEDUP_MAX_CONTRACTS must be > 0"),
+            )),
+            evictions_at_cap: AtomicU64::new(0),
         }
     }
 
@@ -93,43 +101,54 @@ impl BroadcastDedupCache {
     ) -> bool {
         let delta_hash = Self::payload_hash(payload_bytes, is_delta);
 
-        // Enforce an upper bound on distinct contracts so burst traffic cannot
-        // grow the outer map without limit between periodic sweeps. Sweep
-        // expired entries first; if still at capacity, fail open (return false
-        // so the update is still processed and post-merge dedup handles it).
-        if !self.entries.contains_key(key) && self.entries.len() >= DEDUP_MAX_CONTRACTS {
-            self.sweep_expired(now);
-            if self.entries.len() >= DEDUP_MAX_CONTRACTS {
-                return false;
+        let mut entries = self.entries.lock();
+        if let Some(queue) = entries.get_mut(key) {
+            // Evict expired entries from the front
+            while let Some(front) = queue.front() {
+                if now.saturating_duration_since(front.inserted_at) > DEDUP_TTL {
+                    queue.pop_front();
+                } else {
+                    break;
+                }
             }
-        }
 
-        let mut entry = self.entries.entry(*key).or_default();
-        let queue = entry.value_mut();
+            // Check if hash already exists
+            if queue.iter().any(|e| e.delta_hash == delta_hash) {
+                return true; // Duplicate
+            }
 
-        // Evict expired entries from the front
-        while let Some(front) = queue.front() {
-            if now.duration_since(front.inserted_at) > DEDUP_TTL {
+            // Evict oldest if at capacity
+            while queue.len() >= DEDUP_MAX_ENTRIES_PER_CONTRACT {
                 queue.pop_front();
-            } else {
-                break;
             }
+
+            queue.push_back(DedupEntry {
+                delta_hash,
+                inserted_at: now,
+            });
+            return false;
         }
 
-        // Check if hash already exists
-        if queue.iter().any(|e| e.delta_hash == delta_hash) {
-            return true; // Duplicate
-        }
-
-        // Evict oldest if at capacity
-        while queue.len() >= DEDUP_MAX_ENTRIES_PER_CONTRACT {
-            queue.pop_front();
-        }
-
+        let mut queue = VecDeque::new();
         queue.push_back(DedupEntry {
             delta_hash,
             inserted_at: now,
         });
+        let evicted = entries.push(*key, queue);
+        drop(entries);
+
+        if let Some((evicted_key, _)) = evicted {
+            if evicted_key != *key {
+                let total = self.evictions_at_cap.fetch_add(1, Ordering::Relaxed) + 1;
+                if total == 1 || total.is_power_of_two() {
+                    tracing::info!(
+                        evictions_at_cap = total,
+                        cap = DEDUP_MAX_CONTRACTS,
+                        "BroadcastDedupCache hit contract cap; evicted LRU contract"
+                    );
+                }
+            }
+        }
 
         false // Not a duplicate
     }
@@ -146,37 +165,59 @@ impl BroadcastDedupCache {
     /// (`maybe_send_prune_on_duplicate`).
     pub fn forget(&self, key: &ContractKey, payload_bytes: &[u8], is_delta: bool) {
         let delta_hash = Self::payload_hash(payload_bytes, is_delta);
-        if let Some(mut entry) = self.entries.get_mut(key) {
-            entry.retain(|e| e.delta_hash != delta_hash);
+        let mut entries = self.entries.lock();
+        let should_remove = if let Some(queue) = entries.peek_mut(key) {
+            queue.retain(|e| e.delta_hash != delta_hash);
+            queue.is_empty()
+        } else {
+            false
+        };
+        if should_remove {
+            entries.pop(key);
         }
-        // Do not hold the shard guard into `remove_if`: it takes the same shard.
-        self.entries.remove_if(key, |_, queue| queue.is_empty());
     }
 
-    /// Remove all dedup entries for a contract (e.g. when evicted from hosting).
+    /// Remove all dedup entries for a contract (e.g. when evicted from hosting
+    /// or re-stored from a fetched state).
     pub fn remove_contract(&self, key: &ContractKey) {
-        self.entries.remove(key);
+        self.entries.lock().pop(key);
     }
 
     /// Drop expired dedup entries across all contracts and remove contracts
     /// whose queues become empty. Returns the number of contract entries removed.
+    ///
+    /// `now` must come from the same `TimeSource` passed to `check_and_insert`
+    /// (`interest_manager.now()`), so injected simulation clocks stay aligned.
     pub fn sweep_expired(&self, now: Instant) -> usize {
-        let mut removed_contracts = 0usize;
-        self.entries.retain(|_, queue| {
+        let mut entries = self.entries.lock();
+        let mut emptied = Vec::new();
+        for (key, queue) in entries.iter_mut() {
             while let Some(front) = queue.front() {
-                if now.duration_since(front.inserted_at) > DEDUP_TTL {
+                if now.saturating_duration_since(front.inserted_at) > DEDUP_TTL {
                     queue.pop_front();
                 } else {
                     break;
                 }
             }
-            let keep = !queue.is_empty();
-            if !keep {
-                removed_contracts += 1;
+            if queue.is_empty() {
+                emptied.push(*key);
             }
-            keep
-        });
-        removed_contracts
+        }
+        let removed = emptied.len();
+        for key in emptied {
+            entries.pop(&key);
+        }
+        removed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.lock().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn evictions_at_cap(&self) -> u64 {
+        self.evictions_at_cap.load(Ordering::Relaxed)
     }
 
     fn payload_hash(payload_bytes: &[u8], is_delta: bool) -> u64 {
@@ -4723,66 +4764,114 @@ mod broadcast_dedup_forget_tests {
         let now = Instant::now();
         let a = key(3);
         cache.forget(&a, b"never", true);
-        assert!(!cache.entries.contains_key(&a));
+        assert!(!cache.entries.lock().contains(&a));
         assert!(!cache.check_and_insert(&a, b"x", true, now));
         cache.forget(&a, b"x", true);
-        assert!(!cache.entries.contains_key(&a));
+        assert!(!cache.entries.lock().contains(&a));
     }
 
     #[test]
     fn sweep_expired_removes_idle_contracts_and_keeps_fresh_ones() {
         let cache = BroadcastDedupCache::new();
         let t0 = Instant::now();
+        // Sweeping an empty cache is a no-op returning 0.
+        assert_eq!(cache.sweep_expired(t0), 0);
+
         let a = key(10);
         let b = key(11);
+        let mixed = key(12);
         assert!(!cache.check_and_insert(&a, b"old", true, t0));
-        let t_mid = t0 + super::DEDUP_TTL;
-        assert!(!cache.check_and_insert(&b, b"fresh", true, t_mid));
-        assert_eq!(cache.entries.len(), 2);
+        assert!(!cache.check_and_insert(&mixed, b"mixed_old", true, t0));
 
-        // Just past TTL for `a`, while `b` is still fresh.
+        // Exact TTL boundary must keep entries (strict `> DEDUP_TTL`).
+        let t_boundary = t0 + super::DEDUP_TTL;
+        assert_eq!(cache.sweep_expired(t_boundary), 0);
+        assert_eq!(cache.len(), 2);
+
+        // Insert fresh payloads for `b` and `mixed` at `t_boundary`.
+        assert!(!cache.check_and_insert(&b, b"fresh", true, t_boundary));
+        assert!(!cache.check_and_insert(&mixed, b"mixed_fresh", true, t_boundary));
+        assert_eq!(cache.len(), 3);
+
+        // Just past TTL for `t0`: `a` is dropped completely, `mixed` drops its
+        // expired front entry while keeping its fresh back entry, and `b` stays.
         let t_sweep = t0 + super::DEDUP_TTL + std::time::Duration::from_secs(1);
         assert_eq!(cache.sweep_expired(t_sweep), 1);
-        assert!(!cache.entries.contains_key(&a));
-        assert!(cache.entries.contains_key(&b));
+        assert!(!cache.entries.lock().contains(&a));
+        assert!(cache.entries.lock().contains(&b));
+        assert!(cache.entries.lock().contains(&mixed));
+        assert!(
+            !cache.check_and_insert(&mixed, b"mixed_old", true, t_sweep),
+            "expired front entry must have been pruned from mixed queue"
+        );
+        assert!(
+            cache.check_and_insert(&mixed, b"mixed_fresh", true, t_sweep),
+            "fresh back entry must remain a duplicate"
+        );
 
-        // After `b` also expires, the map shrinks back to 0.
-        let t_after = t_mid + super::DEDUP_TTL + std::time::Duration::from_secs(1);
-        assert_eq!(cache.sweep_expired(t_after), 1);
-        assert_eq!(cache.entries.len(), 0);
+        // After all entries expire, the map shrinks back to 0.
+        let t_after = t_sweep + super::DEDUP_TTL + std::time::Duration::from_secs(1);
+        assert_eq!(cache.sweep_expired(t_after), 2);
+        assert_eq!(cache.len(), 0);
     }
 
     #[test]
-    fn remove_contract_drops_evicted_contract_immediately() {
+    fn remove_contract_drops_only_target_contract() {
         let cache = BroadcastDedupCache::new();
         let now = Instant::now();
-        let a = key(12);
-        assert!(!cache.check_and_insert(&a, b"payload", true, now));
-        assert_eq!(cache.entries.len(), 1);
+        let a = key(13);
+        let b = key(14);
+        assert!(!cache.check_and_insert(&a, b"payload_a", true, now));
+        assert!(!cache.check_and_insert(&b, b"payload_b", true, now));
+        assert_eq!(cache.len(), 2);
+
         cache.remove_contract(&a);
-        assert_eq!(cache.entries.len(), 0);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.entries.lock().contains(&b));
+        assert!(
+            cache.check_and_insert(&b, b"payload_b", true, now),
+            "untouched contract must remain a duplicate"
+        );
+        assert!(
+            !cache.check_and_insert(&a, b"payload_a", true, now),
+            "removed contract must accept payload again"
+        );
     }
 
     #[test]
-    fn check_and_insert_caps_distinct_contracts_and_sweeps_expired() {
+    fn check_and_insert_caps_distinct_contracts_via_lru_and_sweeps_to_zero() {
         let cache = BroadcastDedupCache::new();
         let t0 = Instant::now();
-        for i in 0..(super::DEDUP_MAX_CONTRACTS + 25) {
+        let overflow = 25usize;
+        let mut first_key = None;
+        let mut last_key = None;
+        for i in 0..(super::DEDUP_MAX_CONTRACTS + overflow) {
             let mut id_bytes = [0u8; 32];
             id_bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
             let k = ContractKey::from_id_and_code(
                 ContractInstanceId::new(id_bytes),
                 CodeHash::new([0x55; 32]),
             );
+            if i == 0 {
+                first_key = Some(k);
+            }
+            last_key = Some(k);
             assert!(!cache.check_and_insert(&k, b"p", true, t0));
         }
-        assert_eq!(cache.entries.len(), super::DEDUP_MAX_CONTRACTS);
+        assert_eq!(cache.len(), super::DEDUP_MAX_CONTRACTS);
+        assert_eq!(cache.evictions_at_cap(), overflow as u64);
 
-        // Once expired, inserting a new contract sweeps stale entries and shrinks.
+        // Oldest contract was evicted by LRU; newest contract is retained and
+        // deduplicates repeats at capacity without incrementing evictions.
+        let oldest = first_key.unwrap();
+        let newest = last_key.unwrap();
+        assert!(!cache.entries.lock().contains(&oldest));
+        assert!(cache.check_and_insert(&newest, b"p", true, t0));
+        assert_eq!(cache.evictions_at_cap(), overflow as u64);
+
+        // Once expired, sweep_expired shrinks the cache back to 0.
         let t_later = t0 + super::DEDUP_TTL + std::time::Duration::from_secs(1);
-        let fresh = key(200);
-        assert!(!cache.check_and_insert(&fresh, b"p", true, t_later));
-        assert_eq!(cache.entries.len(), 1);
-        assert!(cache.entries.contains_key(&fresh));
+        assert_eq!(cache.sweep_expired(t_later), super::DEDUP_MAX_CONTRACTS);
+        assert_eq!(cache.len(), 0);
     }
 }

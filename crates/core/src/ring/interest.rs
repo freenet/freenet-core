@@ -3118,8 +3118,11 @@ impl<T: TimeSource + Sync> InterestManager<T> {
     /// This prevents flooding peers with summary notifications when multiple broadcasts
     /// are applied in rapid succession.
     pub fn should_send_summary_notification(&self, contract: &ContractKey) -> bool {
-        let now = self.time_source.now();
         let mut timestamps = self.summary_notify_timestamps.lock();
+        // Sample `now` under the lock and use `peek` (never `get`) so LRU tail
+        // order stays monotonically non-decreasing with timestamp order for
+        // `sweep_expired_interests`.
+        let now = self.time_source.now();
         if let Some(&last) = timestamps.peek(contract) {
             if now.saturating_duration_since(last) < SUMMARY_NOTIFY_MIN_INTERVAL {
                 return false;
@@ -3630,7 +3633,9 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         }
 
         // Prune expired proactive summary-notification throttle entries from
-        // the LRU tail (oldest timestamps first).
+        // the LRU tail. Safe because `should_send_summary_notification` samples
+        // `now` while holding this mutex and uses `peek` (non-promoting) on
+        // throttled hits, so LRU order matches insertion timestamp order.
         {
             let mut timestamps = self.summary_notify_timestamps.lock();
             while let Some((_, &ts)) = timestamps.peek_lru() {
@@ -13414,20 +13419,20 @@ mod tests {
             last_key = Some(key);
         }
 
-        // Throttle must still suppress immediate duplicates for a recent key.
+        // Unhosted contracts never hit `cleanup_contract_if_no_interest`, so
+        // the LRU must hold exactly its configured upper bound.
+        assert_eq!(
+            mgr.summary_notify_timestamps.lock().len(),
+            SUMMARY_NOTIFY_THROTTLE_CACHE_SIZE,
+            "summary_notify_timestamps must cap at SUMMARY_NOTIFY_THROTTLE_CACHE_SIZE"
+        );
+
+        // Throttle suppresses immediate duplicates for a recent key without
+        // promoting it past newer entries.
         let recent = last_key.unwrap();
         assert!(!mgr.should_send_summary_notification(&recent));
 
-        // Unhosted contracts never hit `cleanup_contract_if_no_interest`, so
-        // the map must still enforce an upper bound on distinct contracts.
-        assert!(
-            mgr.summary_notify_timestamps.lock().len() <= SUMMARY_NOTIFY_THROTTLE_CACHE_SIZE,
-            "summary_notify_timestamps grew to {} without bound",
-            mgr.summary_notify_timestamps.lock().len()
-        );
-
-        // Once the 100ms throttle window elapses, the periodic interest sweep
-        // must reclaim expired timestamps so the structure shrinks back to 0.
+        // Sweep all initial entries after 150ms.
         time.advance_time(Duration::from_millis(150));
         mgr.sweep_expired_interests();
         assert_eq!(
@@ -13435,7 +13440,58 @@ mod tests {
             0,
             "sweep_expired_interests must prune expired summary_notify_timestamps"
         );
-        // After expiry, the same key is allowed again.
-        assert!(mgr.should_send_summary_notification(&recent));
+
+        // Mixed-age test: verify `peek` non-promotion, exact 99ms vs 100ms
+        // boundary, selective LRU tail pruning (stopping at fresh entries),
+        // and in-place expiry without a sweep.
+        let old = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xE1; 32]),
+            CodeHash::new([0xAA; 32]),
+        );
+        let fresh = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xE2; 32]),
+            CodeHash::new([0xAA; 32]),
+        );
+        assert!(mgr.should_send_summary_notification(&old));
+        time.advance_time(Duration::from_millis(60));
+        assert!(mgr.should_send_summary_notification(&fresh));
+        // Throttled check on `old` must return false AND not promote `old`
+        // ahead of `fresh` in the LRU.
+        assert!(!mgr.should_send_summary_notification(&old));
+
+        // At 99ms since `old`: neither entry is expired yet.
+        time.advance_time(Duration::from_millis(39));
+        assert!(!mgr.should_send_summary_notification(&old));
+        mgr.sweep_expired_interests();
+        assert_eq!(mgr.summary_notify_timestamps.lock().len(), 2);
+
+        // At 100ms since `old` (40ms since `fresh`): sweep removes `old` and
+        // stops before `fresh`.
+        time.advance_time(Duration::from_millis(1));
+        mgr.sweep_expired_interests();
+        {
+            let timestamps = mgr.summary_notify_timestamps.lock();
+            assert_eq!(timestamps.len(), 1);
+            assert!(!timestamps.contains(&old));
+            assert!(timestamps.contains(&fresh));
+        }
+        assert!(!mgr.should_send_summary_notification(&fresh));
+
+        // In-place expiry without sweep: advance 60ms (100ms since `fresh`).
+        time.advance_time(Duration::from_millis(60));
+        assert!(mgr.should_send_summary_notification(&fresh));
+        assert!(!mgr.should_send_summary_notification(&fresh));
+
+        // Removing the last local interest for `fresh` clears its throttle
+        // entry while leaving another contract's timestamp intact.
+        mgr.register_local_hosting(&fresh);
+        mgr.register_local_hosting(&old);
+        assert!(mgr.should_send_summary_notification(&old));
+        mgr.unregister_local_hosting(&fresh);
+        {
+            let timestamps = mgr.summary_notify_timestamps.lock();
+            assert!(!timestamps.contains(&fresh));
+            assert!(timestamps.contains(&old));
+        }
     }
 }

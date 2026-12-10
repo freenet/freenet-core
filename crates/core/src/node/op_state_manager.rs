@@ -890,6 +890,13 @@ impl OpManager {
         let active_relay_connect_txs: Arc<DashMap<Transaction, SocketAddr>> =
             Arc::new(crate::util::compact_dashmap());
         let broadcast_dedup_cache = Arc::new(crate::operations::update::BroadcastDedupCache::new());
+        // The InterestManager and BroadcastDedupCache sweep draw their clock from
+        // the same injectable source as HostingManager so simulations advancing
+        // `hosting_time_source_override` keep dedup insertion and expiry aligned.
+        let interest_time_source: crate::util::time_source::DynTimeSource = config
+            .hosting_time_source_override
+            .clone()
+            .unwrap_or_else(|| Arc::new(InstantTimeSrc::new()));
 
         // Verify-soon checks of this node's own originated UPDATEs (#6143).
         // Started here so every node builder gets it; the task reaches the
@@ -925,6 +932,7 @@ impl OpManager {
                     active_relay_subscribe_txs.clone(),
                     active_relay_connect_txs.clone(),
                     broadcast_dedup_cache.clone(),
+                    interest_time_source.clone(),
                 )
                 .instrument(garbage_span),
             ),
@@ -942,18 +950,9 @@ impl OpManager {
         }
 
         let neighbor_hosting = Arc::new(NeighborHostingManager::new());
-        // The InterestManager draws its clock from the same injectable source as the
-        // HostingManager, so subscription/interest-lease expiry and hosting-cache TTL
-        // read the same clock. Production (`hosting_time_source_override == None`)
-        // installs a fresh `Arc<InstantTimeSrc>` here — a distinct instance from the
-        // HostingManager's, but the identical stateless wall clock (zero skew),
-        // behavior-identical to the previous hardcoded `InstantTimeSrc::new()`. Sims
-        // clone the same injected clock (mirrors the `Ring::new` →
-        // `HostingManager::with_time_source` path). See #4642 piece A.
-        let interest_time_source: crate::util::time_source::DynTimeSource = config
-            .hosting_time_source_override
-            .clone()
-            .unwrap_or_else(|| Arc::new(InstantTimeSrc::new()));
+        // `interest_time_source` was constructed above so `garbage_cleanup_task`
+        // sweeps `broadcast_dedup_cache` on the exact same clock as `InterestManager`.
+        // See #4642 piece A.
         let interest_manager = Arc::new(
             crate::ring::interest::InterestManager::new_with_memory_limit(
                 interest_time_source,
@@ -3195,6 +3194,7 @@ async fn garbage_cleanup_task(
     active_relay_subscribe_txs: Arc<crate::util::CompactDashSet<Transaction>>,
     active_relay_connect_txs: Arc<DashMap<Transaction, SocketAddr>>,
     broadcast_dedup_cache: Arc<crate::operations::update::BroadcastDedupCache>,
+    interest_time_source: crate::util::time_source::DynTimeSource,
 ) {
     const CLEANUP_INTERVAL: Duration = Duration::from_secs(5);
     /// How often to clean up stale contract_waiters entries (every N ticks).
@@ -3348,7 +3348,7 @@ async fn garbage_cleanup_task(
                     pending_contract_fetches.retain(|_, ts| {
                         now_ms.saturating_sub(*ts) < cooldown_ms * 2
                     });
-                    broadcast_dedup_cache.sweep_expired(tokio::time::Instant::now());
+                    broadcast_dedup_cache.sweep_expired(interest_time_source.now());
                 }
 
                 let old_missing = std::mem::take(&mut delayed);
@@ -7294,6 +7294,97 @@ mod tests {
         assert_eq!(op_manager.peek_target_peer(&tx), Some(peer));
         op_manager.completed(tx);
         assert_eq!(op_manager.peek_target_peer(&tx), None);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn garbage_cleanup_task_sweeps_broadcast_dedup_cache_with_injected_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_args = crate::config::ConfigArgs {
+            id: Some("gc-sweeps-dedup-cache".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            config_paths: crate::config::ConfigPathsArgs {
+                config_dir: Some(dir.path().to_path_buf()),
+                data_dir: Some(dir.path().to_path_buf()),
+                log_dir: Some(dir.path().to_path_buf()),
+            },
+            ..Default::default()
+        };
+        let mut node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("Config"))
+                .await
+                .expect("NodeConfig");
+        let mock_time = Arc::new(crate::util::time_source::SharedMockTimeSource::new());
+        node_config.hosting_time_source_override = Some(mock_time.clone());
+
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = mpsc::channel(16);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = OpManager::new(
+            notification_tx,
+            ops_ch_channel,
+            &node_config,
+            crate::tracing::DynamicRegister::new(vec![]),
+            connection_manager,
+            result_router_tx,
+            &task_monitor,
+        )
+        .expect("OpManager::new");
+
+        let old_key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xA1; 32]),
+            CodeHash::new([0xA1; 32]),
+        );
+        let fresh_key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xB2; 32]),
+            CodeHash::new([0xB2; 32]),
+        );
+
+        let t0 = op_manager.interest_manager.now();
+        assert!(
+            !op_manager
+                .broadcast_dedup_cache
+                .check_and_insert(&old_key, b"old", true, t0)
+        );
+        assert_eq!(op_manager.broadcast_dedup_cache.len(), 1);
+
+        // Advance tokio time past one 60s GC cycle WITHOUT advancing mock_time:
+        // garbage_cleanup_task must use the injected clock and keep `old_key`.
+        tokio::time::advance(Duration::from_secs(65)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            op_manager.broadcast_dedup_cache.len(),
+            1,
+            "GC must not prematurely expire entries when injected clock has not advanced"
+        );
+
+        // Now advance the injected clock past DEDUP_TTL (60s), record `fresh_key`
+        // at the new time, and let the next 60s GC tick run.
+        mock_time.advance_time(Duration::from_secs(61));
+        let t1 = op_manager.interest_manager.now();
+        assert!(
+            !op_manager
+                .broadcast_dedup_cache
+                .check_and_insert(&fresh_key, b"fresh", true, t1)
+        );
+        assert_eq!(op_manager.broadcast_dedup_cache.len(), 2);
+
+        tokio::time::advance(Duration::from_secs(65)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            op_manager.broadcast_dedup_cache.len(),
+            1,
+            "GC must sweep expired `old_key` while retaining `fresh_key`"
+        );
+        assert!(
+            op_manager
+                .broadcast_dedup_cache
+                .check_and_insert(&fresh_key, b"fresh", true, t1)
+        );
+
+        op_manager.ring.trigger_shutdown();
     }
 }
 
