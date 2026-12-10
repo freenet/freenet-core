@@ -32,13 +32,13 @@ const _: () = assert!(
 fn simulation_tests_feature_implies_testing_in_the_manifest() {
     let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read crates/core/Cargo.toml");
-    let line = manifest
-        .lines()
-        .find(|l| l.trim_start().starts_with("simulation_tests ="))
-        .expect("the simulation_tests feature is declared");
+    let manifest: toml::Table = manifest.parse().expect("parse crates/core/Cargo.toml");
+    let implied = manifest["features"]["simulation_tests"]
+        .as_array()
+        .expect("the simulation_tests feature is an array");
     assert!(
-        line.contains("\"testing\""),
-        "simulation_tests must list \"testing\": {line}"
+        implied.iter().any(|f| f.as_str() == Some("testing")),
+        "simulation_tests must list \"testing\": {implied:?}"
     );
 }
 
