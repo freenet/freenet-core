@@ -5168,6 +5168,11 @@ impl Ring {
         self.hosting_manager.subscribe(contract)
     }
 
+    /// See [`hosting::HostingManager::subscribe_without_upstream`].
+    pub fn subscribe_without_upstream(&self, contract: ContractKey) -> bool {
+        self.hosting_manager.subscribe_without_upstream(contract)
+    }
+
     /// See [`hosting::HostingManager::set_subscription_provisional`].
     pub fn set_subscription_provisional(&self, contract: &ContractKey, provisional: bool) {
         self.hosting_manager
