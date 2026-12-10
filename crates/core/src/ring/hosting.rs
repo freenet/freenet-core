@@ -155,9 +155,11 @@ pub(crate) const WRITE_ADMISSION_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 // `recompute_effective_budget` for when deletion lags).
 const _: () = assert!(WRITE_ADMISSION_HEADROOM_BYTES < SHRINK_PACE_MIN_STEP_BYTES);
 
-// Any single state must fit in the headroom: once a sweep has returned state to
-// the budget, a full-state repair of a refused growth is then always admitted
-// (#4868). A larger state limit or a smaller headroom would leave a contract
+// Any single state must fit in the headroom (#4868). With at least
+// `SHRINK_PACE_MIN_FREE_DISK_BYTES` free, once the sweep's evictions have been
+// reclaimed and on-disk usage is back within the disk budget, a full-state
+// repair of a refused growth then fits, though other writes can still take the
+// room first. A larger state limit or a smaller headroom would leave a contract
 // whose growth can never be repaired on a node at its budget.
 const _: () = assert!(crate::wasm_runtime::MAX_STATE_SIZE as u64 <= WRITE_ADMISSION_HEADROOM_BYTES);
 
@@ -1897,13 +1899,15 @@ impl HostingManager {
     /// contract evicted or admitted in between gets the other label). A
     /// refused relayed UPDATE is dropped and, while the local copy exists, the
     /// full-state heal that would repair it goes through this same gate. With
-    /// at least [`SHRINK_PACE_MIN_FREE_DISK_BYTES`] free the heal is admitted
-    /// once the next sweep's evictions are deleted, because any single state
-    /// fits in the write headroom. With less free disk the gate is the budget
-    /// itself and eviction holds state there, so a heal larger than the slack
-    /// the sweep leaves is refused on every tick and the copy stays stale
-    /// (#4868, open). A shrinking or size-holding write is admitted and not
-    /// counted.
+    /// at least [`SHRINK_PACE_MIN_FREE_DISK_BYTES`] free, the heal fits once
+    /// the sweep's evictions are deleted and on-disk usage is back within the
+    /// disk budget, because any single state's growth fits in the write
+    /// headroom. Until then it is refused: evicted state whose deletion is
+    /// deferred or fails still counts here. With less free disk the gate is
+    /// the budget itself and eviction holds state there, so a heal whose growth
+    /// exceeds the room the sweep leaves is refused on every tick and the copy
+    /// stays stale (#4868, open). A shrinking or size-holding write is admitted
+    /// and not counted.
     pub(crate) fn admit_state_update(
         &self,
         key: &ContractKey,
