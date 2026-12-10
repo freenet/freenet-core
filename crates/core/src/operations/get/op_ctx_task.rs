@@ -560,6 +560,8 @@ async fn drive_client_get_inner(
         htl,
         tried,
         retries: 0,
+        retry_limit: MAX_RETRIES,
+        stream_assembly_retries: 0,
         current_target,
         attempt_visited: VisitedPeers::new(&client_tx),
         request_sent_at: None,
@@ -575,6 +577,7 @@ async fn drive_client_get_inner(
         ),
         terminal_hop: None,
         not_found_hops: Vec::new(),
+        failed_stream_hops: Vec::new(),
         last_reply_wrong_key: false,
         asked_hops: Vec::new(),
         guesses_exhausted: false,
@@ -1169,6 +1172,14 @@ struct GetRetryDriver<'a> {
     htl: usize,
     tried: Vec<std::net::SocketAddr>,
     retries: usize,
+    /// Current routing retry limit for `advance_to_next_peer`. Starts at
+    /// `MAX_RETRIES` (unchanged for normal GETs and absent contracts) and is
+    /// raised up to `MAX_STREAM_ASSEMBLY_RETRIES` times by
+    /// `advance_after_stream_failure` (#6756).
+    retry_limit: usize,
+    /// Number of stream-assembly failure recoveries already taken by this GET,
+    /// capped at `MAX_STREAM_ASSEMBLY_RETRIES` (#6756).
+    stream_assembly_retries: usize,
     current_target: PeerKeyLocation,
     attempt_visited: VisitedPeers,
     /// Wall-clock at the start of the most recent `build_request` call.
@@ -1227,6 +1238,14 @@ struct GetRetryDriver<'a> {
     /// exclusions (see `first_hop_exclusions`), so a retry starts from a
     /// different peer.
     not_found_hops: Vec<SocketAddr>,
+    /// First hops whose streamed reply failed assembly or code resolution,
+    /// paired with whether the hop may be re-asked as a last-resort fallback
+    /// (`false` for `PayloadInvalid` such as corrupt bytes or wrong key)
+    /// (#6756). Excluded from `first_hop_exclusions()` so retries prefer
+    /// alternative routes, but kept separate from `not_found_hops` so
+    /// `fallback_target()` can still retry transient stream failures once
+    /// other routes are exhausted.
+    failed_stream_hops: Vec<(SocketAddr, bool)>,
     /// The last classified reply named a different contract than the one
     /// asked for; `retry_failure_label` consumes it. That hop is already in
     /// `not_found_hops` through `on_not_found_hop`, so retries skip it.
@@ -1632,6 +1651,7 @@ impl RetryDriver for GetRetryDriver<'_> {
             &self.instance_id,
             &mut self.tried,
             &mut self.retries,
+            self.retry_limit,
         ) {
             Ok((next_target, _next_addr)) if !self.guesses_exhausted => {
                 self.current_target = next_target;
@@ -1758,6 +1778,13 @@ impl RetryDriver for GetRetryDriver<'_> {
     // candidate.
     fn first_hop_exclusions(&self) -> Vec<SocketAddr> {
         let mut exclusions = self.not_found_hops.clone();
+        for (addr, _) in &self.failed_stream_hops {
+            // Omit an intentionally pinned last-resort fallback hop so the
+            // loopback relay's `pin not in exclusions` invariant holds (#6756).
+            if self.first_hop_pin != Some(*addr) && !exclusions.contains(addr) {
+                exclusions.push(*addr);
+            }
+        }
         if self.guesses_exhausted {
             for (addr, asks) in &self.asked_hops {
                 if *asks >= FALLBACK_MAX_ASKS_PER_PEER && !exclusions.contains(addr) {
@@ -2005,39 +2032,125 @@ impl GetRetryDriver<'_> {
     ///
     /// A peer that has had `FALLBACK_MAX_ASKS_PER_PEER` attempts is not chosen
     /// again, which bounds how long a node whose only ring peer stalls keeps
-    /// retrying. A peer whose streamed reply then failed to assemble has had
-    /// one attempt and did not answer NotFound, so a stream-assembly retry past
-    /// this point can be pinned straight back to it (diversifying the #4345
-    /// assembly retry is out of scope here). Either way the peer must pass
-    /// `first_hop_candidate`, the check the relay makes before honouring the
-    /// pin.
+    /// retrying. A peer whose streamed reply failed assembly or code resolution
+    /// is deferred until after other non-NotFound peers and never-asked ring
+    /// peers have been tried, and only re-asked if its failure was transient
+    /// (not `PayloadInvalid`) and it still has fewer than
+    /// `FALLBACK_MAX_ASKS_PER_PEER` attempts (#6756). Either way the peer must
+    /// pass `first_hop_candidate`, the check the relay makes before honouring
+    /// the pin.
     fn fallback_target(&self) -> Option<(PeerKeyLocation, SocketAddr)> {
+        let is_failed_stream = |addr: &SocketAddr| {
+            self.failed_stream_hops
+                .iter()
+                .any(|(failed, _)| failed == addr)
+        };
         let second_chance = self
             .asked_hops
             .iter()
             .filter(|(addr, asks)| {
-                *asks < FALLBACK_MAX_ASKS_PER_PEER && !self.not_found_hops.contains(addr)
+                *asks < FALLBACK_MAX_ASKS_PER_PEER
+                    && !self.not_found_hops.contains(addr)
+                    && !is_failed_stream(addr)
             })
             .find_map(|(addr, _)| {
                 first_hop_candidate(self.op_manager, &self.instance_id, *addr)
                     .map(|peer| (peer, *addr))
             });
-        second_chance.or_else(|| {
-            let mut asked: Vec<SocketAddr> =
-                self.asked_hops.iter().map(|(addr, _)| *addr).collect();
-            asked.extend(self.op_manager.ring.connection_manager.get_own_addr());
-            self.op_manager
-                .ring
-                .k_closest_potentially_hosting(
-                    crate::router::dataset::DecisionLog::Unlogged,
-                    &self.instance_id,
-                    asked.as_slice(),
-                    1,
-                )
-                .into_iter()
-                .next()
-                .and_then(|peer| peer.socket_addr().map(|addr| (peer, addr)))
-        })
+        second_chance
+            .or_else(|| {
+                let mut skip: Vec<SocketAddr> =
+                    self.asked_hops.iter().map(|(addr, _)| *addr).collect();
+                for (addr, _) in &self.failed_stream_hops {
+                    if !skip.contains(addr) {
+                        skip.push(*addr);
+                    }
+                }
+                skip.extend(self.op_manager.ring.connection_manager.get_own_addr());
+                self.op_manager
+                    .ring
+                    .k_closest_potentially_hosting(
+                        crate::router::dataset::DecisionLog::Unlogged,
+                        &self.instance_id,
+                        skip.as_slice(),
+                        1,
+                    )
+                    .into_iter()
+                    .next()
+                    .and_then(|peer| peer.socket_addr().map(|addr| (peer, addr)))
+            })
+            .or_else(|| {
+                self.failed_stream_hops
+                    .iter()
+                    .filter(|(addr, reaskable)| {
+                        if !*reaskable || self.not_found_hops.contains(addr) {
+                            return false;
+                        }
+                        let asks = self
+                            .asked_hops
+                            .iter()
+                            .find(|(asked, _)| asked == addr)
+                            .map_or(0, |(_, asks)| *asks);
+                        asks < FALLBACK_MAX_ASKS_PER_PEER
+                    })
+                    .find_map(|(addr, _)| {
+                        first_hop_candidate(self.op_manager, &self.instance_id, *addr)
+                            .map(|peer| (peer, *addr))
+                    })
+            })
+    }
+
+    /// Advance to another route after a stream-assembly or code-hash resolution
+    /// failure (#6756).
+    ///
+    /// Records `failed_peer` in `failed_stream_hops` (and `tried`) so the next
+    /// attempt's loopback relay avoids that first hop while alternative routes
+    /// exist. For streamed transfers (`is_streaming == true`), grants a
+    /// bounded recovery budget (up to `MAX_STREAM_ASSEMBLY_RETRIES` recoveries,
+    /// each allowing up to `STREAM_RECOVERY_ROUTING_BUDGET` routing attempts)
+    /// so a mid-stream drop on the last routing attempt can still re-issue the
+    /// GET via another route instead of exhausting immediately.
+    fn advance_after_stream_failure(
+        &mut self,
+        failed_peer: SocketAddr,
+        is_streaming: bool,
+        reaskable: bool,
+    ) -> AdvanceOutcome {
+        match self
+            .failed_stream_hops
+            .iter_mut()
+            .find(|(addr, _)| *addr == failed_peer)
+        {
+            Some((_, can_reask)) => *can_reask &= reaskable,
+            None => self.failed_stream_hops.push((failed_peer, reaskable)),
+        }
+        if !self.tried.contains(&failed_peer) {
+            self.tried.push(failed_peer);
+        }
+        // Check hard bounds before consuming a stream-recovery slot.
+        if let Some(end) = self.lost_route.attempts_end_by
+            && end.saturating_duration_since(tokio::time::Instant::now()) < LOST_ROUTE_MIN_ATTEMPT
+        {
+            self.first_hop_pin = None;
+            self.exhaustion_reason = Some(crate::tracing::GetExhaustionReason::RetryBudget);
+            return AdvanceOutcome::Exhausted;
+        }
+        if self.pinned_only {
+            self.first_hop_pin = None;
+            self.exhaustion_reason = Some(crate::tracing::GetExhaustionReason::RetryBudget);
+            return AdvanceOutcome::Exhausted;
+        }
+        if is_streaming {
+            if self.stream_assembly_retries >= MAX_STREAM_ASSEMBLY_RETRIES {
+                self.first_hop_pin = None;
+                self.exhaustion_reason = Some(crate::tracing::GetExhaustionReason::RetryBudget);
+                return AdvanceOutcome::Exhausted;
+            }
+            self.stream_assembly_retries += 1;
+            let target_limit = self.retries.saturating_add(STREAM_RECOVERY_ROUTING_BUDGET);
+            self.retry_limit = self.retry_limit.max(target_limit);
+        }
+        self.advance()
     }
 }
 
@@ -2217,6 +2330,7 @@ async fn resolve_originator_code_hash(
     demand_origin: crate::ring::DemandOrigin,
     terminal: CodeHashTerminal,
 ) -> CodeHashOriginatorStep {
+    let is_streaming = matches!(terminal, CodeHashTerminal::Streaming { .. });
     let (key, fallback_stream_id, fallback_total_size) = match &terminal {
         CodeHashTerminal::Inline { key, state, .. } => {
             (*key, StreamId::next(), state.size() as u64)
@@ -2347,12 +2461,15 @@ async fn resolve_originator_code_hash(
             assembly.fragments_received = e.fragments_received;
             assembly.total_fragments = e.total_fragments;
             assembly.abort_cause = Some(e.cause);
-            match driver.advance() {
+            let reaskable = !matches!(e.cause, StreamAbortCause::PayloadInvalid);
+            match driver.advance_after_stream_failure(peer_addr, is_streaming, reaskable) {
                 AdvanceOutcome::Next => {
                     tracing::warn!(
                         %key,
+                        failed_peer = %peer_addr,
                         error = %e.message,
                         retries = driver.retries,
+                        stream_assembly_retries = driver.stream_assembly_retries,
                         "get: code-hash resolution failed; retrying the GET (#5707)"
                     );
                     if emit_route_failure_on_retry {
@@ -2654,13 +2771,16 @@ async fn drive_get_with_assembly_retry(
                 assembly.fragments_received = e.fragments_received;
                 assembly.total_fragments = e.total_fragments;
                 assembly.abort_cause = Some(e.cause);
-                match driver.advance() {
+                let reaskable = !matches!(e.cause, StreamAbortCause::PayloadInvalid);
+                match driver.advance_after_stream_failure(peer_addr, true, reaskable) {
                     AdvanceOutcome::Next => {
                         tracing::warn!(
                             %key,
                             %stream_id,
+                            failed_peer = %peer_addr,
                             error = %e.message,
                             retries = driver.retries,
+                            stream_assembly_retries = driver.stream_assembly_retries,
                             "get: stream assembly failed; \
                              retrying the GET (#4345)"
                         );
@@ -3512,6 +3632,21 @@ async fn lookup_stored_key(
 /// touch unrelated code paths.
 const MAX_RETRIES: usize = 3;
 
+/// Maximum stream-assembly failure recoveries per GET (#6756).
+///
+/// Once a peer answers with a streaming header (`ResponseStreaming` or
+/// `ResponseCodeHashStreaming`), a single mid-stream drop or cancellation
+/// should re-issue the GET via another route instead of failing immediately
+/// when earlier blind routing probes spent `MAX_RETRIES`. Capping recoveries
+/// here bounds total work if peers repeatedly send doomed or cancelled streams.
+const MAX_STREAM_ASSEMBLY_RETRIES: usize = 2;
+
+/// Minimum routing attempts granted when recovering from a failed streamed GET
+/// (#6756). Raising the driver's retry limit by up to this many attempts lets
+/// recovery traverse alternative neighbors even if the first alternative peer
+/// answers NotFound.
+const STREAM_RECOVERY_ROUTING_BUDGET: usize = MAX_RETRIES;
+
 /// Maximum advertised hosts a relay forwards to, once its single greedy
 /// routing hop is exhausted, before giving up (hosting redesign piece C,
 /// invariant 5). Bounded small so the terminal consult adds at most a couple
@@ -3569,8 +3704,9 @@ fn advance_to_next_peer(
     instance_id: &ContractInstanceId,
     tried: &mut Vec<std::net::SocketAddr>,
     retries: &mut usize,
+    max_retries: usize,
 ) -> Result<(PeerKeyLocation, std::net::SocketAddr), crate::tracing::GetExhaustionReason> {
-    if *retries >= MAX_RETRIES {
+    if *retries >= max_retries {
         return Err(crate::tracing::GetExhaustionReason::RetryBudget);
     }
     *retries += 1;
@@ -4065,6 +4201,8 @@ fn sub_op_driver<'a>(
         htl,
         tried,
         retries: 0,
+        retry_limit: MAX_RETRIES,
+        stream_assembly_retries: 0,
         current_target,
         attempt_visited: VisitedPeers::new(&tx),
         request_sent_at: None,
@@ -4079,6 +4217,7 @@ fn sub_op_driver<'a>(
         ),
         terminal_hop: None,
         not_found_hops: Vec::new(),
+        failed_stream_hops: Vec::new(),
         last_reply_wrong_key: false,
         asked_hops: Vec::new(),
         guesses_exhausted: false,
@@ -9445,7 +9584,13 @@ mod tests {
         let mut tried: Vec<SocketAddr> = Vec::new();
         let mut retries = MAX_RETRIES;
 
-        let outcome = advance_to_next_peer(&op_manager, &instance_id, &mut tried, &mut retries);
+        let outcome = advance_to_next_peer(
+            &op_manager,
+            &instance_id,
+            &mut tried,
+            &mut retries,
+            MAX_RETRIES,
+        );
 
         assert_eq!(
             outcome.err(),
@@ -9479,7 +9624,13 @@ mod tests {
         let mut tried: Vec<SocketAddr> = Vec::new();
         let mut retries = 0usize;
 
-        let outcome = advance_to_next_peer(&op_manager, &instance_id, &mut tried, &mut retries);
+        let outcome = advance_to_next_peer(
+            &op_manager,
+            &instance_id,
+            &mut tried,
+            &mut retries,
+            MAX_RETRIES,
+        );
 
         assert_eq!(
             outcome.err(),
@@ -9552,7 +9703,13 @@ mod tests {
         let mut tried: Vec<SocketAddr> = Vec::new();
         let mut retries = 0usize;
 
-        let outcome = advance_to_next_peer(&op_manager, &instance_id, &mut tried, &mut retries);
+        let outcome = advance_to_next_peer(
+            &op_manager,
+            &instance_id,
+            &mut tried,
+            &mut retries,
+            MAX_RETRIES,
+        );
 
         assert_eq!(
             outcome.err(),
@@ -9582,6 +9739,8 @@ mod tests {
             htl: 1,
             tried: Vec::new(),
             retries: MAX_RETRIES,
+            retry_limit: MAX_RETRIES,
+            stream_assembly_retries: 0,
             current_target: op_manager.ring.connection_manager.own_location(),
             attempt_visited: VisitedPeers::new(&client_tx),
             request_sent_at: None,
@@ -9595,6 +9754,7 @@ mod tests {
             ),
             terminal_hop: None,
             not_found_hops: Vec::new(),
+            failed_stream_hops: Vec::new(),
             last_reply_wrong_key: false,
             asked_hops: Vec::new(),
             guesses_exhausted: false,
@@ -10586,22 +10746,22 @@ mod tests {
             .find("let failed_target = driver.current_target.clone()")
             .expect("Err arm must capture the failing target");
         let advance_pos = err_body
-            .find("driver.advance()")
-            .expect("Err arm must call driver.advance()");
+            .find("driver.advance_after_stream_failure(")
+            .expect("Err arm must call driver.advance_after_stream_failure(...)");
         assert!(
             capture_pos < advance_pos,
-            "failed_target must be captured BEFORE driver.advance() — \
-             advance() replaces current_target, so capturing after \
+            "failed_target must be captured BEFORE advancing: \
+             advancing replaces current_target, so capturing after \
              penalizes the wrong (fresh) candidate."
         );
         // The #5657 router label for the failing hop is recorded BEFORE
-        // advance() starts the next attempt, too.
+        // advancing starts the next attempt, too.
         let label_pos = err_body
             .find("failed_hop.as_ref(),\n                    AttemptFailure::SendFailure,")
             .expect("Err arm must label the failing hop");
         assert!(
             label_pos < advance_pos,
-            "the failing hop must be labelled BEFORE driver.advance()"
+            "the failing hop must be labelled BEFORE advancing"
         );
 
         // Re-entry must use a fresh attempt tx: reusing the previous tx
@@ -13212,6 +13372,8 @@ mod route_attempt_driver_tests {
             htl: 3,
             tried: current_target.socket_addr().into_iter().collect(),
             retries: 0,
+            retry_limit: MAX_RETRIES,
+            stream_assembly_retries: 0,
             current_target,
             attempt_visited: VisitedPeers::new(&client_tx),
             request_sent_at: None,
@@ -13227,6 +13389,7 @@ mod route_attempt_driver_tests {
             ),
             terminal_hop: None,
             not_found_hops: Vec::new(),
+            failed_stream_hops: Vec::new(),
             last_reply_wrong_key: false,
             asked_hops: Vec::new(),
             guesses_exhausted: false,
@@ -19179,6 +19342,482 @@ mod route_attempt_driver_tests {
             "a failed local dispatch must clear the hop"
         );
     }
+
+    /// #6756 (A1): a GET whose first `MAX_RETRIES` probes missed (NotFound /
+    /// disconnect) and whose final routing attempt received a `ResponseStreaming`
+    /// header whose stream was then cancelled mid-transfer must re-issue the GET
+    /// via another route instead of exhausting immediately with zero stream
+    /// recovery attempts.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn cancelled_stream_on_last_routing_attempt_retries_another_route() {
+        let (op_manager, rx, _peers, _guards) =
+            op_manager_with_peers("get-cancel-last-attempt-legacy", 6).await;
+        let instance_id = coded_id();
+        let view = op_manager.clone();
+        let hops = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = hops.clone();
+        let cancelled_sid = StreamId::next();
+        let good_sid = StreamId::next();
+
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |i, msg, _| {
+                if !is_request(msg) {
+                    return Step {
+                        hop: None,
+                        answer: Answer::DropWaiter,
+                    };
+                }
+                let (peer, peer_addr) =
+                    loopback_relay_pick(&view, msg).expect("the relay finds a candidate");
+                seen.lock().push(peer_addr);
+                let answer = if i < MAX_RETRIES {
+                    Answer::Reply(not_found(msg, instance_id))
+                } else if i == MAX_RETRIES {
+                    let handle = crate::transport::peer_connection::streaming::StreamHandle::new(
+                        cancelled_sid,
+                        4096,
+                    );
+                    handle.cancel();
+                    view.orphan_stream_registry().register_test_orphan(
+                        peer_addr,
+                        cancelled_sid,
+                        handle,
+                    );
+                    Answer::Reply(streaming_header_with_code(msg, instance_id, cancelled_sid))
+                } else {
+                    register_stream(&view, peer_addr, good_sid, instance_id);
+                    Answer::Reply(streaming_header_with_code(msg, instance_id, good_sid))
+                };
+                Step {
+                    hop: Some(peer),
+                    answer,
+                }
+            },
+        );
+
+        let client_tx = Transaction::new::<GetMsg>();
+        let mut driver = driver_as_client(&op_manager, client_tx, instance_id);
+        let (outcome, assembly) = run(&op_manager, client_tx, &mut driver).await;
+        let hops = hops.lock().clone();
+        assert!(
+            matches!(outcome, RetryLoopOutcome::Done(Terminal::Streaming { .. })),
+            "expected streaming completion"
+        );
+        assert!(
+            assembly.error.is_none(),
+            "GET must recover via another route after a cancelled stream on the last routing attempt; error={:?}, hops={hops:?}",
+            assembly.error
+        );
+        assert_eq!(
+            hops.len(),
+            MAX_RETRIES + 2,
+            "expected {} NotFounds + 1 cancelled stream + 1 recovery attempt, got {hops:?}",
+            MAX_RETRIES
+        );
+        assert_ne!(
+            hops[MAX_RETRIES + 1],
+            hops[MAX_RETRIES],
+            "recovery attempt must not re-pick the hop whose stream was cancelled: {hops:?}"
+        );
+    }
+
+    /// #6756 (A1): same mid-stream cancellation recovery on the modern
+    /// `ResponseCodeHashStreaming` path (#5707/#6721).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn cancelled_code_hash_stream_on_last_routing_attempt_retries_another_route() {
+        let (op_manager, rx, _peers, _guards) =
+            op_manager_with_peers("get-cancel-last-attempt-codehash", 6).await;
+        // Minimal valid WASM module without debug sections so
+        // `cache_recent_code` admits it without a wire `FetchCode`.
+        let wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let code = Arc::new(ContractCode::from(wasm));
+        let params = Parameters::from(vec![9u8; 8]);
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            code.clone(),
+            params.clone(),
+        )));
+        let key = contract.key();
+        let instance_id = *key.id();
+        op_manager.cache_recent_code(code);
+
+        let view = op_manager.clone();
+        let hops = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = hops.clone();
+        let cancelled_sid = StreamId::next();
+        let good_sid = StreamId::next();
+
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |i, msg, _| {
+                if !is_request(msg) {
+                    return Step {
+                        hop: None,
+                        answer: Answer::DropWaiter,
+                    };
+                }
+                let (peer, peer_addr) =
+                    loopback_relay_pick(&view, msg).expect("the relay finds a candidate");
+                seen.lock().push(peer_addr);
+                let answer = if i < MAX_RETRIES {
+                    Answer::Reply(not_found(msg, instance_id))
+                } else if i == MAX_RETRIES {
+                    let handle = crate::transport::peer_connection::streaming::StreamHandle::new(
+                        cancelled_sid,
+                        4096,
+                    );
+                    handle.cancel();
+                    view.orphan_stream_registry().register_test_orphan(
+                        peer_addr,
+                        cancelled_sid,
+                        handle,
+                    );
+                    Answer::Reply(NetMessage::from(GetMsg::ResponseCodeHashStreaming {
+                        id: *msg.id(),
+                        instance_id,
+                        stream_id: cancelled_sid,
+                        key,
+                        total_size: 4096,
+                        hop_count: 1,
+                    }))
+                } else {
+                    let payload = GetCodeHashStreamingPayload {
+                        key,
+                        state: WrappedState::new(vec![7, 8, 9]),
+                        params: params.clone(),
+                    };
+                    let bytes = bincode::serialize(&payload).expect("payload encodes");
+                    let total_size = bytes.len() as u64;
+                    let handle = crate::transport::peer_connection::streaming::StreamHandle::new(
+                        good_sid, total_size,
+                    );
+                    handle
+                        .push_fragment(1, bytes::Bytes::from(bytes))
+                        .expect("fragment accepted");
+                    view.orphan_stream_registry()
+                        .register_test_orphan(peer_addr, good_sid, handle);
+                    Answer::Reply(NetMessage::from(GetMsg::ResponseCodeHashStreaming {
+                        id: *msg.id(),
+                        instance_id,
+                        stream_id: good_sid,
+                        key,
+                        total_size,
+                        hop_count: 1,
+                    }))
+                };
+                Step {
+                    hop: Some(peer),
+                    answer,
+                }
+            },
+        );
+
+        let client_tx = Transaction::new::<GetMsg>();
+        let mut driver = driver_as_client(&op_manager, client_tx, instance_id);
+        let (outcome, assembly) = run(&op_manager, client_tx, &mut driver).await;
+        let hops = hops.lock().clone();
+        assert!(
+            matches!(outcome, RetryLoopOutcome::Done(Terminal::Streaming { .. })),
+            "expected streaming completion"
+        );
+        assert!(
+            assembly.error.is_none(),
+            "code-hash GET must recover via another route after a cancelled stream on the last routing attempt; error={:?}, hops={hops:?}",
+            assembly.error
+        );
+        assert_eq!(
+            hops.len(),
+            MAX_RETRIES + 2,
+            "expected {} NotFounds + 1 cancelled stream + 1 recovery attempt, got {hops:?}",
+            MAX_RETRIES
+        );
+        assert_ne!(
+            hops[MAX_RETRIES + 1],
+            hops[MAX_RETRIES],
+            "recovery attempt must not re-pick the hop whose stream was cancelled: {hops:?}"
+        );
+    }
+
+    /// #6756 (A2): when a streamed reply is cancelled mid-transfer while the
+    /// direct link to the first-hop relay stays connected (e.g. a deeper relay
+    /// on the path dropped), the retry must exclude that first hop from the
+    /// loopback relay's selection so the GET immediately tries another route
+    /// instead of hammering the same first hop again.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn cancelled_stream_excludes_failed_first_hop_so_retry_takes_another_route() {
+        let (op_manager, rx, _peers, _guards) =
+            op_manager_with_peers("get-cancel-excludes-hop", 3).await;
+        let instance_id = coded_id();
+        let view = op_manager.clone();
+        let hops = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = hops.clone();
+        let cancelled_sid = StreamId::next();
+        let good_sid = StreamId::next();
+
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |i, msg, _| {
+                if !is_request(msg) {
+                    return Step {
+                        hop: None,
+                        answer: Answer::DropWaiter,
+                    };
+                }
+                let (peer, peer_addr) =
+                    loopback_relay_pick(&view, msg).expect("the relay finds a candidate");
+                let first_hop = {
+                    let mut guard = seen.lock();
+                    guard.push(peer_addr);
+                    guard[0]
+                };
+                let answer = if i == 0 {
+                    let handle = crate::transport::peer_connection::streaming::StreamHandle::new(
+                        cancelled_sid,
+                        4096,
+                    );
+                    handle.cancel();
+                    view.orphan_stream_registry().register_test_orphan(
+                        peer_addr,
+                        cancelled_sid,
+                        handle,
+                    );
+                    Answer::Reply(streaming_header_with_code(msg, instance_id, cancelled_sid))
+                } else if peer_addr == first_hop {
+                    // If the retry re-picks the same failing relay, simulate
+                    // that path still being dead (NotFound).
+                    Answer::Reply(not_found(msg, instance_id))
+                } else {
+                    register_stream(&view, peer_addr, good_sid, instance_id);
+                    Answer::Reply(streaming_header_with_code(msg, instance_id, good_sid))
+                };
+                Step {
+                    hop: Some(peer),
+                    answer,
+                }
+            },
+        );
+
+        let client_tx = Transaction::new::<GetMsg>();
+        let mut driver = driver_as_client(&op_manager, client_tx, instance_id);
+        let (outcome, assembly) = run(&op_manager, client_tx, &mut driver).await;
+        let hops = hops.lock().clone();
+        assert!(
+            matches!(outcome, RetryLoopOutcome::Done(Terminal::Streaming { .. })),
+            "expected streaming completion"
+        );
+        assert!(
+            assembly.error.is_none(),
+            "GET must succeed via an alternative route: {:?}",
+            assembly.error
+        );
+        assert_eq!(
+            hops.len(),
+            2,
+            "retry after cancelled stream must immediately switch to a different first hop without re-asking the failed one: {hops:?}"
+        );
+        assert_ne!(
+            hops[1], hops[0],
+            "second attempt must not re-select the hop whose stream was cancelled: {hops:?}"
+        );
+    }
+
+    /// #6756 (A2): once guesses are exhausted, `fallback_target` must prefer
+    /// never-asked ring peers before re-asking a hop whose stream failed, and
+    /// when it finally falls back to a transient failed-stream hop (up to
+    /// `FALLBACK_MAX_ASKS_PER_PEER`), `first_hop_exclusions` must omit that
+    /// pinned hop so the loopback relay's pin invariant holds.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn failed_stream_hop_is_tried_last_in_fallback_after_never_asked_peers() {
+        let (op_manager, _rx, peers, _guards) =
+            op_manager_with_peers("get-failed-stream-fallback", 3).await;
+        let instance_id = ContractInstanceId::new([88u8; 32]);
+        let client_tx = Transaction::new::<GetMsg>();
+        let mut driver = driver_as_client(&op_manager, client_tx, instance_id);
+        let p0 = addr(&peers[0]);
+        let p1 = addr(&peers[1]);
+        let p2 = addr(&peers[2]);
+
+        driver.guesses_exhausted = true;
+        driver.asked_hops = vec![(p0, 1), (p1, 1)];
+        driver.not_found_hops = vec![p1];
+        driver.failed_stream_hops = vec![(p0, true)];
+
+        // Never-asked peer p2 comes BEFORE failed-stream hop p0.
+        let (_, first_fallback) = driver.fallback_target().expect("never-asked peer exists");
+        assert_eq!(
+            first_fallback, p2,
+            "fallback must try never-asked peer before re-asking a failed-stream hop"
+        );
+
+        // Once p2 also answers NotFound, transient failed-stream hop p0 gets a
+        // second chance as last resort, and pinning it omits it from exclusions.
+        driver.asked_hops.push((p2, 1));
+        driver.not_found_hops.push(p2);
+        let (_, second_fallback) = driver
+            .fallback_target()
+            .expect("transient failed-stream hop gets last-resort retry");
+        assert_eq!(second_fallback, p0);
+        driver.first_hop_pin = Some(p0);
+        assert!(
+            !driver.first_hop_exclusions().contains(&p0),
+            "pinned fallback hop must not appear in first_hop_exclusions"
+        );
+
+        // After FALLBACK_MAX_ASKS_PER_PEER attempts on p0, fallback stops.
+        driver.asked_hops[0].1 = FALLBACK_MAX_ASKS_PER_PEER;
+        driver.first_hop_pin = None;
+        assert!(
+            driver.fallback_target().is_none(),
+            "failed-stream hop must not exceed FALLBACK_MAX_ASKS_PER_PEER"
+        );
+    }
+
+    /// #6756: a hop that delivered an invalid/corrupt streamed payload
+    /// (`PayloadInvalid`) is not re-asked even as a last-resort fallback.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn payload_invalid_stream_hop_is_not_reasked_in_fallback() {
+        let (op_manager, _rx, peers, _guards) =
+            op_manager_with_peers("get-payload-invalid-no-reask", 2).await;
+        let instance_id = ContractInstanceId::new([89u8; 32]);
+        let client_tx = Transaction::new::<GetMsg>();
+        let mut driver = driver_as_client(&op_manager, client_tx, instance_id);
+        let p0 = addr(&peers[0]);
+        let p1 = addr(&peers[1]);
+
+        driver.guesses_exhausted = true;
+        driver.asked_hops = vec![(p0, 1), (p1, 1)];
+        driver.not_found_hops = vec![p1];
+        driver.failed_stream_hops = vec![(p0, false)];
+
+        assert!(
+            driver.fallback_target().is_none(),
+            "a PayloadInvalid hop must not be re-asked in fallback"
+        );
+    }
+
+    /// #6756: repeated mid-stream cancellations remain strictly bounded by
+    /// `MAX_STREAM_ASSEMBLY_RETRIES` so peers sending doomed streaming headers
+    /// cannot keep a GET looping across a large ring, and the failure still
+    /// surfaces as an operation error (never a false NotFound).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn repeated_stream_cancellations_remain_strictly_bounded() {
+        let (op_manager, rx, _peers, _guards) =
+            op_manager_with_peers("get-cancel-bounded", 12).await;
+        let instance_id = coded_id();
+        let view = op_manager.clone();
+        let hops = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = hops.clone();
+
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |_i, msg, _| {
+                if !is_request(msg) {
+                    return Step {
+                        hop: None,
+                        answer: Answer::DropWaiter,
+                    };
+                }
+                let (peer, peer_addr) =
+                    loopback_relay_pick(&view, msg).expect("the relay finds a candidate");
+                seen.lock().push(peer_addr);
+                let sid = StreamId::next();
+                let handle =
+                    crate::transport::peer_connection::streaming::StreamHandle::new(sid, 4096);
+                handle.cancel();
+                view.orphan_stream_registry()
+                    .register_test_orphan(peer_addr, sid, handle);
+                Step {
+                    hop: Some(peer),
+                    answer: Answer::Reply(streaming_header_with_code(msg, instance_id, sid)),
+                }
+            },
+        );
+
+        let client_tx = Transaction::new::<GetMsg>();
+        let mut driver = driver_as_client(&op_manager, client_tx, instance_id);
+        let (outcome, assembly) = run(&op_manager, client_tx, &mut driver).await;
+        let hops = hops.lock().clone();
+        assert!(
+            matches!(outcome, RetryLoopOutcome::Done(Terminal::Streaming { .. })),
+            "seen streaming header must surface as an operation error, not NotFound"
+        );
+        assert!(assembly.error.is_some(), "assembly error must be populated");
+        assert_eq!(
+            hops.len(),
+            1 + MAX_STREAM_ASSEMBLY_RETRIES,
+            "stream cancellations must stop after 1 + MAX_STREAM_ASSEMBLY_RETRIES attempts: {hops:?}"
+        );
+        let distinct: std::collections::HashSet<_> = hops.iter().copied().collect();
+        assert_eq!(
+            distinct.len(),
+            hops.len(),
+            "each recovery attempt must pick a distinct first hop: {hops:?}"
+        );
+    }
+
+    /// #6756: a `pinned_only` stranded-holder sub-op GET must still exhaust
+    /// immediately on a cancelled stream without searching other peers.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn pinned_only_get_does_not_retry_after_cancelled_stream() {
+        let (op_manager, rx, peers, _guards) =
+            op_manager_with_peers("get-pinned-cancel-no-retry", 4).await;
+        let instance_id = coded_id();
+        let pinned = peers[0].clone();
+        let pinned_addr = addr(&pinned);
+        let hops = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = hops.clone();
+        let view = op_manager.clone();
+
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |_i, msg, _| {
+                if !is_request(msg) {
+                    return Step {
+                        hop: None,
+                        answer: Answer::DropWaiter,
+                    };
+                }
+                let (peer, peer_addr) =
+                    loopback_relay_pick(&view, msg).expect("the relay finds pinned candidate");
+                seen.lock().push(peer_addr);
+                let sid = StreamId::next();
+                let handle =
+                    crate::transport::peer_connection::streaming::StreamHandle::new(sid, 4096);
+                handle.cancel();
+                view.orphan_stream_registry()
+                    .register_test_orphan(peer_addr, sid, handle);
+                Step {
+                    hop: Some(peer),
+                    answer: Answer::Reply(streaming_header_with_code(msg, instance_id, sid)),
+                }
+            },
+        );
+
+        let tx = Transaction::new::<GetMsg>();
+        let mut driver = sub_op_driver(&op_manager, tx, instance_id, Some(pinned), true);
+        let (outcome, assembly) = run(&op_manager, tx, &mut driver).await;
+        let hops = hops.lock().clone();
+        assert!(
+            matches!(outcome, RetryLoopOutcome::Done(Terminal::Streaming { .. })),
+            "pinned-only cancelled stream must surface as an operation error"
+        );
+        assert!(assembly.error.is_some());
+        assert_eq!(
+            hops,
+            vec![pinned_addr],
+            "pinned-only GET must not advance to other peers after stream cancellation"
+        );
+    }
 }
 
 /// Which GET selections write routing-dataset decision lines: only the relay's
@@ -19233,7 +19872,16 @@ mod candidate_log_call_site_tests {
         // Not routing decisions.
         let mut tried = vec![own];
         let mut retries = 0;
-        assert!(advance_to_next_peer(&op_manager, &instance_id, &mut tried, &mut retries).is_ok());
+        assert!(
+            advance_to_next_peer(
+                &op_manager,
+                &instance_id,
+                &mut tried,
+                &mut retries,
+                MAX_RETRIES
+            )
+            .is_ok()
+        );
         // The relay's own next hop: a captured GET decision.
         let (routed, routed_addr) = relay(None);
         // A probe of that peer, then the same peer pinned: a bypass, which
@@ -20946,6 +21594,8 @@ mod code_hash_first_get_tests {
             htl: 5,
             tried: vec![peer0_addr],
             retries: 0,
+            retry_limit: MAX_RETRIES,
+            stream_assembly_retries: 0,
             current_target: peers[0].clone(),
             attempt_visited: VisitedPeers::new(&attempt_tx),
             request_sent_at: None,
@@ -20961,6 +21611,7 @@ mod code_hash_first_get_tests {
             ),
             terminal_hop: Some(peers[0].clone()),
             not_found_hops: Vec::new(),
+            failed_stream_hops: Vec::new(),
             last_reply_wrong_key: false,
             asked_hops: Vec::new(),
             guesses_exhausted: false,
