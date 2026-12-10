@@ -2313,11 +2313,28 @@ fn merge_pre_subcommand_ws_api_args(config: &mut ConfigArgs, top_level: &ConfigA
 /// where it came from: the command line after the subcommand, then before
 /// it, then the environment.
 fn quic_ignore_crash_breaker_from(matches: &clap::ArgMatches) -> Option<bool> {
+    bool_flag_across_subcommand(matches, "quic_ignore_crash_breaker")
+}
+
+/// The `telemetry-enabled` value for a `network`/`local` run, chosen like
+/// [`quic_ignore_crash_breaker_from`]. `freenet --telemetry-enabled=false
+/// network` puts the flag in the top-level `ConfigArgs`, which the node arms
+/// otherwise discard, so the opt-out would parse and then be ignored.
+fn telemetry_enabled_from(matches: &clap::ArgMatches) -> Option<bool> {
+    bool_flag_across_subcommand(matches, "telemetry_enabled")
+}
+
+/// An `Option<bool>` flag of `ConfigArgs` that can be given before the
+/// subcommand (top-level `matches`) or after it. Its environment variable
+/// fills both copies, so a plain `sub.or(top)` would let the environment
+/// beat a flag given before the subcommand. The value is chosen by where it
+/// came from: the command line after the subcommand, then before it, then
+/// the environment.
+fn bool_flag_across_subcommand(matches: &clap::ArgMatches, id: &str) -> Option<bool> {
     use clap::parser::ValueSource;
-    const ID: &str = "quic_ignore_crash_breaker";
     let read = |m: &clap::ArgMatches| {
-        let value = m.try_get_one::<bool>(ID).ok().flatten().copied()?;
-        Some((value, m.value_source(ID)?))
+        let value = m.try_get_one::<bool>(id).ok().flatten().copied()?;
+        Some((value, m.value_source(id)?))
     };
     let sub = matches.subcommand().and_then(|(_, m)| read(m));
     let top = read(matches);
@@ -2454,6 +2471,7 @@ fn freenet_main() -> anyhow::Result<()> {
             config.disable_auto_update |= cli.config.disable_auto_update;
             merge_pre_subcommand_ws_api_args(&mut config, &cli.config);
             config.network_api.quic_ignore_crash_breaker = quic_ignore_crash_breaker_from(&matches);
+            config.telemetry.enabled = telemetry_enabled_from(&matches);
             run_node(config)
         }
         Some(Command::Local { mut config }) => {
@@ -2461,6 +2479,7 @@ fn freenet_main() -> anyhow::Result<()> {
             config.disable_auto_update |= cli.config.disable_auto_update;
             merge_pre_subcommand_ws_api_args(&mut config, &cli.config);
             config.network_api.quic_ignore_crash_breaker = quic_ignore_crash_breaker_from(&matches);
+            config.telemetry.enabled = telemetry_enabled_from(&matches);
             run_node(config)
         }
         None => {
@@ -3585,6 +3604,98 @@ mod tests {
                      quic_ignore_crash_breaker_from(&matches);"
                 )),
                 "`{arm}` must take the override from quic_ignore_crash_breaker_from"
+            );
+        }
+    }
+
+    /// One case of the test below, run in a child process with the case in
+    /// its environment. In a normal test run (no case set) it does nothing.
+    #[test]
+    fn telemetry_enabled_case_in_a_child() {
+        use super::{Cli, telemetry_enabled_from};
+        use clap::CommandFactory;
+        let Ok(argv) = std::env::var("FREENET_TEST_TELEMETRY_FLAG_ARGV") else {
+            return;
+        };
+        let expected = std::env::var("FREENET_TEST_TELEMETRY_FLAG_EXPECTED").expect("expected");
+        let argv: Vec<&str> = argv.split(' ').collect();
+        let matches = Cli::command()
+            .try_get_matches_from(&argv)
+            .unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+        assert_eq!(
+            format!("{:?}", telemetry_enabled_from(&matches)),
+            expected,
+            "{argv:?}"
+        );
+    }
+
+    /// `--telemetry-enabled` works before or after the subcommand: before #6785
+    /// `freenet --telemetry-enabled=false network` was a parse error, and a
+    /// value given there that the node arm dropped would leave telemetry on
+    /// while the operator believes it is off. The command line beats the
+    /// environment in either position, after the subcommand beats before it,
+    /// and a bare flag before the subcommand does not swallow it.
+    ///
+    /// Each case runs in a child process with `FREENET_TELEMETRY_ENABLED` set
+    /// there, so this process's environment is never changed.
+    #[test]
+    fn telemetry_enabled_flag_is_honoured_before_or_after_the_subcommand() {
+        const VAR: &str = "FREENET_TELEMETRY_ENABLED";
+        const OFF: &str = "--telemetry-enabled=false";
+        const ON: &str = "--telemetry-enabled=true";
+        const BARE: &str = "--telemetry-enabled";
+        let cases: [(Option<&str>, &[&str], Option<bool>); 11] = [
+            (None, &["freenet", "network"], None),
+            (None, &["freenet", OFF, "network"], Some(false)),
+            (None, &["freenet", "network", OFF], Some(false)),
+            (None, &["freenet", OFF, "local"], Some(false)),
+            (None, &["freenet", BARE, "network"], Some(true)),
+            (None, &["freenet", "network", BARE], Some(true)),
+            (None, &["freenet", OFF, "network", ON], Some(true)),
+            (Some("true"), &["freenet", OFF, "network"], Some(false)),
+            (Some("false"), &["freenet", BARE, "network"], Some(true)),
+            (Some("false"), &["freenet", "network"], Some(false)),
+            (Some("true"), &["freenet", "local", OFF], Some(false)),
+        ];
+        let exe = std::env::current_exe().expect("test binary");
+        for (env, argv, expected) in cases {
+            let mut child = std::process::Command::new(&exe);
+            child
+                .args([
+                    "--exact",
+                    "tests::telemetry_enabled_case_in_a_child",
+                    "--nocapture",
+                ])
+                .env("FREENET_TEST_TELEMETRY_FLAG_ARGV", argv.join(" "))
+                .env(
+                    "FREENET_TEST_TELEMETRY_FLAG_EXPECTED",
+                    format!("{expected:?}"),
+                );
+            match env {
+                Some(value) => child.env(VAR, value),
+                None => child.env_remove(VAR),
+            };
+            let out = child.output().expect("run the test binary");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{VAR}={env:?} {argv:?}: the child must run the case and pass.\n\
+                 stdout:\n{stdout}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        // Both node arms take the value this way.
+        let src = strip_line_comments(include_str!("freenet.rs"));
+        let prod = production_region(&src);
+        for arm in [
+            "Some(Command::Network { mut config }) => {",
+            "Some(Command::Local { mut config }) => {",
+        ] {
+            assert!(
+                squeeze(braced_block(prod, arm)).contains(&squeeze(
+                    "config.telemetry.enabled = telemetry_enabled_from(&matches);"
+                )),
+                "`{arm}` must take telemetry-enabled from telemetry_enabled_from"
             );
         }
     }
