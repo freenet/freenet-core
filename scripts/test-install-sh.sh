@@ -810,6 +810,155 @@ path_empty_rc=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
 ' >/dev/null 2>&1; echo $?)
 check_eq "check_path: returns 1 cleanly when PATH is empty" "0" "$path_empty_rc"
 
+# ── freenet_cmd / print_closing_hints: follow-up commands must run the binary just installed ──
+
+FC_TMP=$(mktemp -d)
+mkdir -p "$FC_TMP/bin" "$FC_TMP/old" "$FC_TMP/My Apps/bin"
+for d in "$FC_TMP/bin" "$FC_TMP/old" "$FC_TMP/My Apps/bin"; do
+    printf '#!/bin/sh\nexit 0\n' > "$d/freenet"
+    chmod +x "$d/freenet"
+done
+
+# shellcheck disable=SC2016
+cmd_on_path=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" FC_TMP="$FC_TMP" sh -eu -c '
+    . "$INSTALL"
+    PATH="/usr/bin:$FC_TMP/bin:/bin"
+    freenet_cmd "$FC_TMP/bin/freenet"
+' 2>&1)
+check_eq "freenet_cmd: bare command when freenet on PATH is the installed binary" "freenet" "$cmd_on_path"
+
+# shellcheck disable=SC2016
+cmd_off_path=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" FC_TMP="$FC_TMP" sh -eu -c '
+    . "$INSTALL"
+    PATH="/usr/bin:/bin"
+    freenet_cmd "$FC_TMP/bin/freenet"
+' 2>&1)
+check_eq "freenet_cmd: full path when the install dir is not on PATH" "$FC_TMP/bin/freenet" "$cmd_off_path"
+
+# An older copy earlier on PATH (e.g. ~/.cargo/bin from `cargo install`) would
+# run instead of the binary just installed, so the bare name must not be shown.
+# shellcheck disable=SC2016
+cmd_shadowed=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" FC_TMP="$FC_TMP" sh -eu -c '
+    . "$INSTALL"
+    PATH="$FC_TMP/old:$FC_TMP/bin:/usr/bin:/bin"
+    freenet_cmd "$FC_TMP/bin/freenet"
+' 2>&1)
+check_eq "freenet_cmd: full path when an older freenet comes earlier on PATH" "$FC_TMP/bin/freenet" "$cmd_shadowed"
+
+# shellcheck disable=SC2016
+cmd_spaces=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" FC_TMP="$FC_TMP" sh -eu -c '
+    . "$INSTALL"
+    PATH="/usr/bin:/bin"
+    freenet_cmd "$FC_TMP/My Apps/bin/freenet"
+' 2>&1)
+check_eq "freenet_cmd: single-quotes a path with spaces" "'$FC_TMP/My Apps/bin/freenet'" "$cmd_spaces"
+
+# The quoted form must run when pasted into a shell. Only run it if it is the
+# quoted path, and with a minimal PATH, so a regression to a bare `freenet` can
+# never start a freenet installed on the host.
+case "$cmd_spaces" in
+    "'$FC_TMP/"*)
+        spaces_rc=$(env -i PATH=/usr/bin:/bin sh -c "$cmd_spaces" >/dev/null 2>&1; echo $?)
+        check_eq "freenet_cmd: the quoted path with spaces runs when pasted" "0" "$spaces_rc"
+        ;;
+    *)
+        fail "freenet_cmd: the quoted path with spaces runs when pasted" "not a quoted path: $cmd_spaces"
+        ;;
+esac
+
+# shellcheck disable=SC2016
+cmd_quote=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    PATH="/usr/bin:/bin"
+    freenet_cmd "/opt/it'"'"'s/freenet"
+' 2>&1)
+check_eq "freenet_cmd: escapes a single quote in the path" "'/opt/it'\\''s/freenet'" "$cmd_quote"
+
+# shellcheck disable=SC2016
+svc_hint=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" FC_TMP="$FC_TMP" sh -eu -c '
+    . "$INSTALL"
+    PATH="/usr/bin:/bin"
+    print_service_success user "$FC_TMP/bin/freenet" start
+' 2>&1)
+case "$svc_hint" in
+    *"Start it with: $FC_TMP/bin/freenet service start"*) pass "print_service_success: uses the full path when not on PATH" ;;
+    *) fail "print_service_success: uses the full path when not on PATH" "got: $svc_hint" ;;
+esac
+
+# shellcheck disable=SC2016
+closing_off=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" FC_TMP="$FC_TMP" sh -eu -c '
+    . "$INSTALL"
+    PATH="/usr/bin:/bin"
+    print_closing_hints "$FC_TMP/bin"
+' 2>&1)
+case "$closing_off" in
+    *"  $FC_TMP/bin/freenet network"*"  $FC_TMP/bin/freenet uninstall"*) pass "print_closing_hints: full path in the run and uninstall lines when not on PATH" ;;
+    *) fail "print_closing_hints: full path in the run and uninstall lines when not on PATH" "got: $closing_off" ;;
+esac
+trailing_comment=$(printf '%s\n' "$closing_off" | grep -E '(network|uninstall|\| sh)[[:space:]]+#' || true)
+check_eq "print_closing_hints: no trailing comment on a command line" "" "$trailing_comment"
+
+# A backslash in the install dir must survive into the printed line (dash's
+# echo would turn \t into a tab).
+# shellcheck disable=SC2016
+closing_bs=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    PATH="/usr/bin:/bin"
+    print_closing_hints "/opt/a\tb"
+' 2>&1)
+case "$closing_bs" in
+    *"  '/opt/a\tb/freenet' network"*"  '/opt/a\tb/freenet' uninstall"*) pass "print_closing_hints: backslash in the path is printed literally" ;;
+    *) fail "print_closing_hints: backslash in the path is printed literally" "got: $closing_bs" ;;
+esac
+
+# shellcheck disable=SC2016
+sys_hint=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    print_service_success system "/opt/My Apps/freenet" start
+' 2>&1)
+case "$sys_hint" in
+    *"Start it with: sudo '/opt/My Apps/freenet' service start --system"*) pass "print_service_success (system): quotes a path with spaces" ;;
+    *) fail "print_service_success (system): quotes a path with spaces" "got: $sys_hint" ;;
+esac
+
+# shellcheck disable=SC2016
+closing_on=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" FC_TMP="$FC_TMP" sh -eu -c '
+    . "$INSTALL"
+    PATH="/usr/bin:$FC_TMP/bin:/bin"
+    print_closing_hints "$FC_TMP/bin"
+' 2>&1)
+case "$closing_on" in
+    *"  freenet network"*"  freenet uninstall"*) pass "print_closing_hints: bare command when on PATH" ;;
+    *) fail "print_closing_hints: bare command when on PATH" "got: $closing_on" ;;
+esac
+
+# main() must print the closing hints through print_closing_hints, not inline
+# echoes that bypass freenet_cmd.
+main_body=$(sed -n '/^main() {/,/^}/p' "$INSTALL")
+# shellcheck disable=SC2016
+case "$main_body" in
+    *'print_closing_hints "$install_dir"'*) pass "main: prints closing hints via print_closing_hints" ;;
+    *) fail "main: prints closing hints via print_closing_hints" "main() does not call print_closing_hints" ;;
+esac
+case "$main_body" in
+    *"freenet network"*|*"freenet uninstall"*|*"freenet service "*) fail "main: no bare 'freenet' command hints" "found an inline freenet command hint in main()" ;;
+    *) pass "main: no bare 'freenet' command hints" ;;
+esac
+
+# shellcheck disable=SC2016
+macos_hint=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" FC_TMP="$FC_TMP" sh -eu -c '
+    . "$INSTALL"
+    os="macos"
+    PATH="/usr/bin:/bin"
+    setup_service "$FC_TMP/bin/freenet" 0 0 0
+' 2>&1)
+case "$macos_hint" in
+    *"Start it with: $FC_TMP/bin/freenet service start"*) pass "setup_service (macOS): start hint uses the full path when not on PATH" ;;
+    *) fail "setup_service (macOS): start hint uses the full path when not on PATH" "got: $macos_hint" ;;
+esac
+
+rm -rf "$FC_TMP"
+
 # ── parse_tag_from_release_url & get_latest_version ────────────────────────
 
 got_tag=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
