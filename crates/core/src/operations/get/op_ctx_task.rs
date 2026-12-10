@@ -830,6 +830,12 @@ async fn drive_client_get_inner(
                 crate::node::network_status::OpType::Get,
                 host_result.is_ok(),
             );
+            if driver.lost_route.waited && host_result.is_ok() {
+                op_manager
+                    .ring
+                    .get_lost_route_wait_metrics()
+                    .record_success_after_wait();
+            }
 
             // Authoritative client-visible terminal event (issue: streaming
             // GETs emit no `get_success`). Captures streaming (> 64 KB)
@@ -1044,6 +1050,76 @@ const LOST_ROUTE_MIN_ATTEMPT: std::time::Duration = std::time::Duration::from_se
 /// How often a GET waiting for a lost route checks whether the peer is a
 /// routing candidate again. A local check of the ring; nothing is sent.
 const LOST_ROUTE_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Per-node monotonic counters for the client GET lost-route wait (#6637, #6722).
+///
+/// Stored on `Ring` rather than a process-global so multi-node simulations and
+/// parallel unit tests stay isolated. Every counter is recorded at the decision
+/// point in [`GetRetryDriver::await_lost_route`] or [`drive_client_get_inner`].
+#[derive(Debug, Default)]
+pub(crate) struct GetLostRouteWaitMetrics {
+    waits_started: std::sync::atomic::AtomicU64,
+    peer_back: std::sync::atomic::AtomicU64,
+    not_back: std::sync::atomic::AtomicU64,
+    success_after_wait: std::sync::atomic::AtomicU64,
+}
+
+/// Point-in-time snapshot of [`GetLostRouteWaitMetrics`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct GetLostRouteWaitTotals {
+    pub waits_started: u64,
+    pub peer_back: u64,
+    pub not_back: u64,
+    pub success_after_wait: u64,
+}
+
+impl GetLostRouteWaitMetrics {
+    pub(crate) fn record_wait_started(&self) {
+        self.waits_started
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_peer_back(&self) {
+        self.peer_back
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_not_back(&self) {
+        self.not_back
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_success_after_wait(&self) {
+        self.success_after_wait
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> GetLostRouteWaitTotals {
+        use std::sync::atomic::Ordering::Relaxed;
+        GetLostRouteWaitTotals {
+            waits_started: self.waits_started.load(Relaxed),
+            peer_back: self.peer_back.load(Relaxed),
+            not_back: self.not_back.load(Relaxed),
+            success_after_wait: self.success_after_wait.load(Relaxed),
+        }
+    }
+}
+
+impl GetLostRouteWaitTotals {
+    /// Write these totals into the router snapshot's GET lost-route wait fields.
+    pub(crate) fn fill_router_snapshot(&self, snapshot: &mut crate::router::RouterSnapshotInfo) {
+        let Self {
+            waits_started,
+            peer_back,
+            not_back,
+            success_after_wait,
+        } = *self;
+        snapshot.get_lost_route_waits_started_total = Some(waits_started);
+        snapshot.get_lost_route_wait_peer_back_total = Some(peer_back);
+        snapshot.get_lost_route_wait_not_back_total = Some(not_back);
+        snapshot.get_lost_route_wait_success_total = Some(success_after_wait);
+    }
+}
 
 /// A GET's lost routes (#6637): first hops whose connection was closed for
 /// silence (`ConnectionManager::closed_for_silence`: the dark-path rule, a
@@ -1742,31 +1818,34 @@ impl GetRetryDriver<'_> {
         if tokio::time::Instant::now() >= wait_until {
             return false;
         }
+        // `excluded` and `asked_hops` do not change while this GET is waiting
+        // (no attempts are sent during the wait). Pre-filter once before
+        // counting a wait started: if every lost peer has already re-linked at
+        // another address and already answered NotFound or exhausted its two
+        // asks there before the retries ran out, this GET does not wait at all.
+        let excluded = self.first_hop_exclusions();
+        self.retain_eligible_lost_peers(&mut eligible, &excluded);
+        if eligible.is_empty() {
+            tracing::info!(
+                instance_id = %self.instance_id,
+                waited_ms = 0u64,
+                "GET: a first hop cut off for silence came back and already \
+                 answered; not waiting (#6637)"
+            );
+            return false;
+        }
         self.lost_route.waited = true;
+        self.op_manager
+            .ring
+            .get_lost_route_wait_metrics()
+            .record_wait_started();
         let wait_started = tokio::time::Instant::now();
         loop {
             // A peer back at another address (a NAT rebinding) may already
             // have had its asks, or answered NotFound, there before the
             // retries ran out. It has had its say: stop waiting for it, and
             // never pin it (the relay's pick asserts a pin is not excluded).
-            let excluded = self.first_hop_exclusions();
-            let current_addr = |lost: &PeerKeyLocation| {
-                self.op_manager
-                    .ring
-                    .connection_manager
-                    .get_peer_by_pub_key(lost.pub_key())
-                    .and_then(|current| current.socket_addr())
-            };
-            eligible.retain(|lost| {
-                current_addr(lost).is_none_or(|addr| {
-                    let asks_there = self
-                        .asked_hops
-                        .iter()
-                        .find(|(asked, _)| *asked == addr)
-                        .map_or(0, |(_, asks)| *asks);
-                    !excluded.contains(&addr) && asks_there < FALLBACK_MAX_ASKS_PER_PEER
-                })
-            });
+            self.retain_eligible_lost_peers(&mut eligible, &excluded);
             if eligible.is_empty() {
                 tracing::info!(
                     instance_id = %self.instance_id,
@@ -1777,7 +1856,12 @@ impl GetRetryDriver<'_> {
                 return false;
             }
             let back = eligible.iter().find_map(|lost| {
-                let addr = current_addr(lost)?;
+                let addr = self
+                    .op_manager
+                    .ring
+                    .connection_manager
+                    .get_peer_by_pub_key(lost.pub_key())
+                    .and_then(|current| current.socket_addr())?;
                 first_hop_candidate(self.op_manager, &self.instance_id, addr)
                     .map(|peer| (peer, addr))
             });
@@ -1794,6 +1878,10 @@ impl GetRetryDriver<'_> {
                     "GET: a first hop cut off for silence is back; asking it again \
                      (#6637)"
                 );
+                self.op_manager
+                    .ring
+                    .get_lost_route_wait_metrics()
+                    .record_peer_back();
                 self.current_target = peer;
                 self.first_hop_pin = Some(addr);
                 break;
@@ -1812,6 +1900,10 @@ impl GetRetryDriver<'_> {
                         "GET: a first hop cut off for silence is not back and no \
                          other peer is left to ask (#6637)"
                     );
+                    self.op_manager
+                        .ring
+                        .get_lost_route_wait_metrics()
+                        .record_not_back();
                     return false;
                 };
                 tracing::info!(
@@ -1822,6 +1914,10 @@ impl GetRetryDriver<'_> {
                     "GET: a first hop cut off for silence is not back; one more \
                      attempt through another peer before giving up (#6637)"
                 );
+                self.op_manager
+                    .ring
+                    .get_lost_route_wait_metrics()
+                    .record_not_back();
                 self.current_target = peer;
                 self.first_hop_pin = Some(addr);
                 break;
@@ -1837,6 +1933,29 @@ impl GetRetryDriver<'_> {
         self.lost_route.attempts_end_by = Some(deadline);
         self.exhaustion_reason = None;
         true
+    }
+
+    fn retain_eligible_lost_peers(
+        &self,
+        eligible: &mut Vec<PeerKeyLocation>,
+        excluded: &[SocketAddr],
+    ) {
+        eligible.retain(|lost| {
+            let current_addr = self
+                .op_manager
+                .ring
+                .connection_manager
+                .get_peer_by_pub_key(lost.pub_key())
+                .and_then(|current| current.socket_addr());
+            current_addr.is_none_or(|addr| {
+                let asks_there = self
+                    .asked_hops
+                    .iter()
+                    .find(|(asked, _)| *asked == addr)
+                    .map_or(0, |(_, asks)| *asks);
+                !excluded.contains(&addr) && asks_there < FALLBACK_MAX_ASKS_PER_PEER
+            })
+        });
     }
 
     /// The peer the next attempt goes to once this driver's own guesses have
@@ -17320,6 +17439,408 @@ mod route_attempt_driver_tests {
         assert!(
             elapsed < SILENT_DISCONNECT_AFTER + std::time::Duration::from_secs(1),
             "a sub-op GET does not wait: {elapsed:?}"
+        );
+    }
+
+    /// #6722: `GetLostRouteWaitMetrics` counts `waits_started`, `peer_back`,
+    /// `not_back`, and `success_after_wait` across the real `drive_client_get_inner`
+    /// path when (a) a silent first hop returns and answers Found, and (b) a
+    /// silent first hop stays gone and the post-wait fallback peer answers Found.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn lost_route_wait_counters_record_peer_back_and_fallback_success() {
+        // Case A: silent first hop returns and delivers the contract.
+        {
+            let (op_manager, rx, ring_peers, _guards) =
+                op_manager_with_peers("get-wait-counters-back-ok", 3).await;
+            let instance_id = coded_id();
+            let own = op_manager.ring.connection_manager.get_own_addr().unwrap();
+            let mut order = Vec::new();
+            for _ in 0..3 {
+                let mut skip = order.clone();
+                skip.push(own);
+                let next = op_manager
+                    .ring
+                    .k_closest_potentially_hosting(
+                        crate::router::dataset::DecisionLog::Unlogged,
+                        &instance_id,
+                        skip.as_slice(),
+                        1,
+                    )
+                    .into_iter()
+                    .next()
+                    .expect("ring peer");
+                order.push(addr(&next));
+            }
+            let host_addr = order[0];
+            let host_peer = ring_peers
+                .iter()
+                .find(|p| addr(p) == host_addr)
+                .cloned()
+                .expect("host peer");
+            let view = op_manager.clone();
+            let mut host_asks = 0usize;
+            serve_attempts(
+                op_manager.clone(),
+                rx,
+                crate::message::TransactionType::Get,
+                move |_, msg, _| {
+                    if !is_request(msg) {
+                        return Step {
+                            hop: None,
+                            answer: Answer::DropWaiter,
+                        };
+                    }
+                    let (peer, peer_addr) =
+                        loopback_relay_pick(&view, msg).expect("relay candidate");
+                    let answer = if peer_addr == host_addr {
+                        host_asks += 1;
+                        if host_asks == 1 {
+                            let pruner = view.clone();
+                            let rejoining = host_peer.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(
+                                    SILENT_DISCONNECT_AFTER - std::time::Duration::from_millis(1),
+                                )
+                                .await;
+                                let host_loc = pruner
+                                    .ring
+                                    .connection_manager
+                                    .prune_alive_connection(host_addr)
+                                    .expect("host pruned");
+                                pruner.ring.connection_manager.record_close(host_addr, true);
+                                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                                assert!(pruner.ring.connection_manager.add_connection(
+                                    host_loc,
+                                    host_addr,
+                                    rejoining.pub_key().clone(),
+                                    false,
+                                ));
+                            });
+                            Answer::PeerDisconnectedAfter(SILENT_DISCONNECT_AFTER)
+                        } else {
+                            Answer::Reply(found_with_code(msg, instance_id))
+                        }
+                    } else {
+                        Answer::Reply(not_found(msg, instance_id))
+                    };
+                    Step {
+                        hop: Some(peer),
+                        answer,
+                    }
+                },
+            );
+
+            let outcome = drive_client_get_inner(
+                &op_manager,
+                Transaction::new::<GetMsg>(),
+                instance_id,
+                false,
+                false,
+                false,
+            )
+            .await
+            .expect("driver returns an outcome");
+            assert!(matches!(outcome, DriverOutcome::Publish(Ok(_))));
+            assert_eq!(
+                op_manager.ring.get_lost_route_wait_metrics().snapshot(),
+                GetLostRouteWaitTotals {
+                    waits_started: 1,
+                    peer_back: 1,
+                    not_back: 0,
+                    success_after_wait: 1,
+                },
+                "peer returning and answering Found must count started=1, peer_back=1, not_back=0, success=1"
+            );
+        }
+
+        // Case B: silent first hop never returns; post-wait fallback peer
+        // (5th peer, never asked during the 4 normal attempts) answers Found.
+        {
+            let (op_manager, rx, _, _guards) =
+                op_manager_with_peers("get-wait-counters-fallback-ok", 5).await;
+            let instance_id = coded_id();
+            let own = op_manager.ring.connection_manager.get_own_addr().unwrap();
+            let mut order = Vec::new();
+            for _ in 0..5 {
+                let mut skip = order.clone();
+                skip.push(own);
+                let next = op_manager
+                    .ring
+                    .k_closest_potentially_hosting(
+                        crate::router::dataset::DecisionLog::Unlogged,
+                        &instance_id,
+                        skip.as_slice(),
+                        1,
+                    )
+                    .into_iter()
+                    .next()
+                    .expect("ring peer");
+                order.push(addr(&next));
+            }
+            let silent_addr = order[0];
+            let fallback_addr = order[4];
+            let view = op_manager.clone();
+            serve_attempts(
+                op_manager.clone(),
+                rx,
+                crate::message::TransactionType::Get,
+                move |_, msg, _| {
+                    if !is_request(msg) {
+                        return Step {
+                            hop: None,
+                            answer: Answer::DropWaiter,
+                        };
+                    }
+                    let (peer, peer_addr) =
+                        loopback_relay_pick(&view, msg).expect("relay candidate");
+                    let answer = if peer_addr == silent_addr {
+                        let pruner = view.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(
+                                SILENT_DISCONNECT_AFTER - std::time::Duration::from_millis(1),
+                            )
+                            .await;
+                            let _pruned = pruner
+                                .ring
+                                .connection_manager
+                                .prune_alive_connection(silent_addr);
+                            pruner
+                                .ring
+                                .connection_manager
+                                .record_close(silent_addr, true);
+                        });
+                        Answer::PeerDisconnectedAfter(SILENT_DISCONNECT_AFTER)
+                    } else if peer_addr == fallback_addr {
+                        Answer::Reply(found_with_code(msg, instance_id))
+                    } else {
+                        Answer::Reply(not_found(msg, instance_id))
+                    };
+                    Step {
+                        hop: Some(peer),
+                        answer,
+                    }
+                },
+            );
+
+            let outcome = drive_client_get_inner(
+                &op_manager,
+                Transaction::new::<GetMsg>(),
+                instance_id,
+                false,
+                false,
+                false,
+            )
+            .await
+            .expect("driver returns an outcome");
+            assert!(matches!(outcome, DriverOutcome::Publish(Ok(_))));
+            assert_eq!(
+                op_manager.ring.get_lost_route_wait_metrics().snapshot(),
+                GetLostRouteWaitTotals {
+                    waits_started: 1,
+                    peer_back: 0,
+                    not_back: 1,
+                    success_after_wait: 1,
+                },
+                "fallback peer answering Found after not-back must count started=1, peer_back=0, not_back=1, success=1"
+            );
+        }
+    }
+
+    /// #6722: `GetLostRouteWaitMetrics` does not count `success_after_wait` on
+    /// NotFound outcomes, counts `not_back` whether or not a fallback peer is
+    /// left, and records zero waits when no wait starts (no lost route, sub-op
+    /// GET, or lost peer already re-linked and answered NotFound).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn lost_route_wait_counters_track_not_found_and_non_wait_paths() {
+        use Scripted as S;
+
+        // Peer returns and answers NotFound -> started=1, peer_back=1, success=0.
+        let run = run_scripted_ring(
+            "get-wait-counters-back-nf",
+            vec![
+                vec![S::SilentDisconnect, S::NotFound],
+                vec![S::NotFound],
+                vec![S::NotFound],
+            ],
+            RingSetup {
+                rejoins_after: Some(std::time::Duration::from_secs(30)),
+                ..RingSetup::default()
+            },
+        )
+        .await;
+        assert!(!run.done);
+        assert_eq!(
+            run.op_manager.ring.get_lost_route_wait_metrics().snapshot(),
+            GetLostRouteWaitTotals {
+                waits_started: 1,
+                peer_back: 1,
+                not_back: 0,
+                success_after_wait: 0,
+            }
+        );
+
+        // Peer does not return and no fallback peer is left (all other peers
+        // already answered NotFound) -> started=1, not_back=1, success=0.
+        let run = run_scripted_ring(
+            "get-wait-counters-not-back-no-fallback",
+            vec![
+                vec![S::SilentDisconnectForGood],
+                vec![S::NotFound],
+                vec![S::NotFound],
+            ],
+            RingSetup::default(),
+        )
+        .await;
+        assert!(!run.done);
+        assert_eq!(
+            run.op_manager.ring.get_lost_route_wait_metrics().snapshot(),
+            GetLostRouteWaitTotals {
+                waits_started: 1,
+                peer_back: 0,
+                not_back: 1,
+                success_after_wait: 0,
+            }
+        );
+
+        // Peer does not return and fallback peer (5th peer, unasked during the
+        // 4 normal attempts) answers NotFound -> started=1, not_back=1, success=0.
+        let run = run_scripted_ring(
+            "get-wait-counters-not-back-fallback-nf",
+            vec![
+                vec![S::SilentDisconnectForGood],
+                vec![S::NotFound],
+                vec![S::NotFound],
+                vec![S::NotFound],
+                vec![S::NotFound],
+            ],
+            RingSetup::default(),
+        )
+        .await;
+        assert!(!run.done);
+        assert_eq!(
+            run.hops.len(),
+            5,
+            "4 normal attempts plus 1 post-wait fallback attempt: {:?}",
+            run.hops
+        );
+        assert_eq!(
+            run.op_manager.ring.get_lost_route_wait_metrics().snapshot(),
+            GetLostRouteWaitTotals {
+                waits_started: 1,
+                peer_back: 0,
+                not_back: 1,
+                success_after_wait: 0,
+            }
+        );
+
+        // Lost peer already re-linked on a new address and answered NotFound
+        // before exhaustion -> pre-filter drops it, so no wait is counted.
+        let run = run_scripted_ring(
+            "get-wait-counters-already-answered",
+            vec![
+                vec![S::SilentDisconnect, S::NotFound],
+                vec![S::NotFound],
+                vec![S::NotFound],
+            ],
+            RingSetup {
+                rejoins_after: Some(std::time::Duration::ZERO),
+                rejoin_on_new_addr: true,
+                ..RingSetup::default()
+            },
+        )
+        .await;
+        assert!(!run.done);
+        assert_eq!(
+            run.op_manager.ring.get_lost_route_wait_metrics().snapshot(),
+            GetLostRouteWaitTotals::default(),
+            "already-answered rebound peer must not increment waits_started"
+        );
+
+        // Sub-op GET does not wait and records zero counters.
+        let run = run_scripted_ring(
+            "get-wait-counters-sub-op",
+            vec![
+                vec![S::SilentDisconnect],
+                vec![S::NotFound],
+                vec![S::NotFound],
+            ],
+            RingSetup {
+                sub_op_target: Some(0),
+                ..RingSetup::default()
+            },
+        )
+        .await;
+        assert!(!run.done);
+        assert_eq!(
+            run.op_manager.ring.get_lost_route_wait_metrics().snapshot(),
+            GetLostRouteWaitTotals::default(),
+            "sub-op GET must never increment lost-route wait counters"
+        );
+
+        // Normal client GET succeeding without waiting records zero counters.
+        let (op_manager, rx, peers, _guards) =
+            op_manager_with_peers("get-wait-counters-normal-ok", 2).await;
+        let instance_id = coded_id();
+        let hop = peers[0].clone();
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |_, msg, _| {
+                if !is_request(msg) {
+                    return Step {
+                        hop: None,
+                        answer: Answer::DropWaiter,
+                    };
+                }
+                Step {
+                    hop: Some(hop.clone()),
+                    answer: Answer::Reply(found_with_code(msg, instance_id)),
+                }
+            },
+        );
+        let outcome = drive_client_get_inner(
+            &op_manager,
+            Transaction::new::<GetMsg>(),
+            instance_id,
+            false,
+            false,
+            false,
+        )
+        .await
+        .expect("driver returns an outcome");
+        assert!(matches!(outcome, DriverOutcome::Publish(Ok(_))));
+        assert_eq!(
+            op_manager.ring.get_lost_route_wait_metrics().snapshot(),
+            GetLostRouteWaitTotals::default(),
+            "normal GET success without waiting must not increment success_after_wait"
+        );
+    }
+
+    /// #6722: `GetLostRouteWaitTotals::fill_router_snapshot` copies every
+    /// counter into `RouterSnapshotInfo` and `emit_router_snapshot_telemetry`
+    /// invokes it.
+    #[test]
+    fn lost_route_wait_totals_fill_router_snapshot_and_are_wired() {
+        let totals = GetLostRouteWaitTotals {
+            waits_started: 11,
+            peer_back: 4,
+            not_back: 7,
+            success_after_wait: 3,
+        };
+        let mut snapshot = crate::router::Router::new(&[]).snapshot();
+        totals.fill_router_snapshot(&mut snapshot);
+        assert_eq!(snapshot.get_lost_route_waits_started_total, Some(11));
+        assert_eq!(snapshot.get_lost_route_wait_peer_back_total, Some(4));
+        assert_eq!(snapshot.get_lost_route_wait_not_back_total, Some(7));
+        assert_eq!(snapshot.get_lost_route_wait_success_total, Some(3));
+
+        let ring_src = include_str!("../../ring.rs");
+        assert!(
+            ring_src.contains(
+                "ring.get_lost_route_wait_metrics()\n                    .snapshot()\n                    .fill_router_snapshot(&mut snapshot);"
+            ),
+            "emit_router_snapshot_telemetry must populate RouterSnapshotInfo with GET lost-route wait counters"
         );
     }
 

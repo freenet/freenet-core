@@ -4852,6 +4852,22 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         snapshot.ghost_ring_entries_same_key_relocated_total,
                     ),
                     (
+                        "get_lost_route_waits_started_total",
+                        snapshot.get_lost_route_waits_started_total,
+                    ),
+                    (
+                        "get_lost_route_wait_peer_back_total",
+                        snapshot.get_lost_route_wait_peer_back_total,
+                    ),
+                    (
+                        "get_lost_route_wait_not_back_total",
+                        snapshot.get_lost_route_wait_not_back_total,
+                    ),
+                    (
+                        "get_lost_route_wait_success_total",
+                        snapshot.get_lost_route_wait_success_total,
+                    ),
+                    (
                         "hosting_offer_declined_total",
                         snapshot.hosting_offer_declined_total,
                     ),
@@ -6247,6 +6263,10 @@ mod tests {
         info.ghost_ring_entries_removed_after_dial_failed_total = Some(37);
         info.ghost_ring_entries_removed_on_replace_total = Some(38);
         info.ghost_ring_entries_same_key_relocated_total = Some(39);
+        info.get_lost_route_waits_started_total = Some(40);
+        info.get_lost_route_wait_peer_back_total = Some(41);
+        info.get_lost_route_wait_not_back_total = Some(42);
+        info.get_lost_route_wait_success_total = Some(43);
         let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info.clone())));
         for (key, want) in [
             ("ring_connections", 21),
@@ -6269,11 +6289,15 @@ mod tests {
             ("ghost_ring_entries_removed_after_dial_failed_total", 37),
             ("ghost_ring_entries_removed_on_replace_total", 38),
             ("ghost_ring_entries_same_key_relocated_total", 39),
+            ("get_lost_route_waits_started_total", 40),
+            ("get_lost_route_wait_peer_back_total", 41),
+            ("get_lost_route_wait_not_back_total", 42),
+            ("get_lost_route_wait_success_total", 43),
         ] {
             assert_eq!(json[key], want, "{key} must reach the OTLP body");
         }
 
-        // Bincode roundtrip with populated ghost fields.
+        // Bincode roundtrip with populated ghost and GET lost-route wait fields.
         let event = EventKind::RouterSnapshot(Box::new(info.clone()));
         let encoded = bincode::serialize(&event).expect("bincode serialize RouterSnapshot");
         let decoded: EventKind =
@@ -6281,25 +6305,90 @@ mod tests {
         assert_eq!(
             bincode::serialize(&decoded).expect("re-encode"),
             encoded,
-            "RouterSnapshot bincode encoding with ghost fields must roundtrip identically"
+            "RouterSnapshot bincode encoding with appended counters must roundtrip identically"
+        );
+        let EventKind::RouterSnapshot(snap) = decoded else {
+            panic!("expected RouterSnapshot, got {decoded:?}");
+        };
+        assert_eq!(snap.ghost_ring_entries_same_key_relocated_total, Some(39));
+        assert_eq!(snap.get_lost_route_waits_started_total, Some(40));
+        assert_eq!(snap.get_lost_route_wait_peer_back_total, Some(41));
+        assert_eq!(snap.get_lost_route_wait_not_back_total, Some(42));
+        assert_eq!(snap.get_lost_route_wait_success_total, Some(43));
+
+        // Wire-order / old-layout bincode reader compatibility (#6722):
+        // The 4 GET lost-route wait fields must be strictly appended after
+        // `ghost_ring_entries_same_key_relocated_total`. Setting them to `Some`
+        // only extends the trailing bytes and leaves the entire prior prefix
+        // byte-for-byte identical, so an old-layout bincode reader (which uses
+        // bincode's default `allow_trailing_bytes`) still decodes every earlier
+        // field cleanly from a new-layout payload.
+        let mut baseline = info.clone();
+        baseline.get_lost_route_waits_started_total = None;
+        baseline.get_lost_route_wait_peer_back_total = None;
+        baseline.get_lost_route_wait_not_back_total = None;
+        baseline.get_lost_route_wait_success_total = None;
+        let baseline_bytes = bincode::serialize(&EventKind::RouterSnapshot(Box::new(baseline)))
+            .expect("bincode serialize baseline RouterSnapshot");
+        assert!(
+            baseline_bytes.ends_with(&[0u8; 4]),
+            "the 4 appended GET lost-route wait Option<u64> fields must encode as 4 trailing zero tag bytes when None"
+        );
+        // Anchor: `ghost_ring_entries_same_key_relocated_total = Some(39)` sits
+        // immediately before those 4 trailing zero tag bytes (1-byte tag `1` +
+        // 8-byte little-endian `39`).
+        let anchor_start = baseline_bytes.len() - 4 - 9;
+        assert_eq!(
+            &baseline_bytes[anchor_start..anchor_start + 9],
+            &[1u8, 39, 0, 0, 0, 0, 0, 0, 0],
+            "the 4 GET lost-route wait fields must immediately follow ghost_ring_entries_same_key_relocated_total"
+        );
+        // Every byte before the 4 new fields is identical between baseline and
+        // populated encodings, and the trailing 36 bytes decode cleanly as the
+        // 4 populated Option<u64> values.
+        let prefix_len = baseline_bytes.len() - 4;
+        assert_eq!(
+            &encoded[..prefix_len],
+            &baseline_bytes[..prefix_len],
+            "appending GET lost-route wait fields must not perturb any earlier bincode bytes"
+        );
+        let tail: (Option<u64>, Option<u64>, Option<u64>, Option<u64>) =
+            bincode::deserialize(&encoded[prefix_len..])
+                .expect("trailing bytes must decode as the 4 GET lost-route wait counters");
+        assert_eq!(tail, (Some(40), Some(41), Some(42), Some(43)));
+        // Exercise bincode::deserialize with extra appended trailing bytes
+        // (matching what an old-layout reader executes on a newer record).
+        let mut with_future_tail = encoded.clone();
+        with_future_tail.extend_from_slice(&[1u8, 99, 0, 0, 0, 0, 0, 0, 0]);
+        let decoded_from_longer: EventKind = bincode::deserialize(&with_future_tail)
+            .expect("old-layout bincode reader must ignore strictly-appended trailing bytes");
+        assert_eq!(
+            bincode::serialize(&decoded_from_longer).expect("re-encode"),
+            encoded,
+            "old-layout bincode reader must decode all known fields identically"
         );
 
         // JSON backwards compatibility: stripping the 3 appended ghost fields
-        // decodes cleanly to `None` while preserving existing ghost fields.
+        // and the 4 appended GET lost-route wait fields decodes cleanly to
+        // `None` while preserving earlier fields.
         let mut raw_val = serde_json::to_value(&info).expect("serialize RouterSnapshotInfo");
         let obj = raw_val.as_object_mut().expect("JSON object");
         for key in [
             "ghost_ring_entries_removed_after_dial_failed_total",
             "ghost_ring_entries_removed_on_replace_total",
             "ghost_ring_entries_same_key_relocated_total",
+            "get_lost_route_waits_started_total",
+            "get_lost_route_wait_peer_back_total",
+            "get_lost_route_wait_not_back_total",
+            "get_lost_route_wait_success_total",
         ] {
             assert!(
                 obj.remove(key).is_some(),
                 "expected {key} in serialized JSON"
             );
         }
-        let legacy: crate::router::RouterSnapshotInfo =
-            serde_json::from_value(raw_val).expect("legacy JSON missing new ghost fields");
+        let legacy: crate::router::RouterSnapshotInfo = serde_json::from_value(raw_val)
+            .expect("legacy JSON missing new ghost and GET lost-route wait fields");
         assert_eq!(legacy.ghost_ring_entries_removed_total, Some(35));
         assert_eq!(legacy.ghost_ring_entries_removed_by_sweep_total, Some(36));
         assert_eq!(
@@ -6308,6 +6397,20 @@ mod tests {
         );
         assert_eq!(legacy.ghost_ring_entries_removed_on_replace_total, None);
         assert_eq!(legacy.ghost_ring_entries_same_key_relocated_total, None);
+        assert_eq!(legacy.get_lost_route_waits_started_total, None);
+        assert_eq!(legacy.get_lost_route_wait_peer_back_total, None);
+        assert_eq!(legacy.get_lost_route_wait_not_back_total, None);
+        assert_eq!(legacy.get_lost_route_wait_success_total, None);
+
+        // JSON forwards compatibility: unknown trailing fields are ignored.
+        let mut future_val = serde_json::to_value(&info).expect("serialize RouterSnapshotInfo");
+        future_val.as_object_mut().expect("JSON object").insert(
+            "future_appended_counter_total".to_string(),
+            serde_json::json!(77),
+        );
+        let decoded_future: crate::router::RouterSnapshotInfo =
+            serde_json::from_value(future_val).expect("JSON reader must ignore unknown fields");
+        assert_eq!(decoded_future.get_lost_route_wait_success_total, Some(43));
     }
 
     /// Pin: the link-loss gauges and decision counters (`ring::link_quality`)

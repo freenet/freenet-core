@@ -1589,6 +1589,25 @@ pub(crate) struct RouterSnapshotInfo {
     /// `serde(default)`.
     #[serde(default)]
     pub ghost_ring_entries_same_key_relocated_total: Option<u64>,
+    /// Client GETs that entered the lost-route wait for a first hop closed for
+    /// silence (#6637, #6722). Appended last with `serde(default)`: the event
+    /// log is bincode, so field order is wire order.
+    #[serde(default)]
+    pub get_lost_route_waits_started_total: Option<u64>,
+    /// Lost-route waits that ended because a lost first hop became a routing
+    /// candidate again (#6637, #6722). Appended last with `serde(default)`.
+    #[serde(default)]
+    pub get_lost_route_wait_peer_back_total: Option<u64>,
+    /// Lost-route waits that hit the wait deadline without any lost first hop
+    /// returning (#6637, #6722), whether or not a fallback peer was available.
+    /// Appended last with `serde(default)`.
+    #[serde(default)]
+    pub get_lost_route_wait_not_back_total: Option<u64>,
+    /// Client GETs that waited for a lost route and then succeeded with a
+    /// client-visible `Ok` response (#6637, #6722). Appended last with
+    /// `serde(default)`.
+    #[serde(default)]
+    pub get_lost_route_wait_success_total: Option<u64>,
 }
 
 /// Plain-data lognormality check for one hierarchical log stage (#4485).
@@ -4526,6 +4545,10 @@ impl Router {
             ghost_ring_entries_removed_after_dial_failed_total: None,
             ghost_ring_entries_removed_on_replace_total: None,
             ghost_ring_entries_same_key_relocated_total: None,
+            get_lost_route_waits_started_total: None,
+            get_lost_route_wait_peer_back_total: None,
+            get_lost_route_wait_not_back_total: None,
+            get_lost_route_wait_success_total: None,
         }
     }
 

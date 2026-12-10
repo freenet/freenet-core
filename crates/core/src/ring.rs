@@ -508,6 +508,10 @@ pub(crate) struct Ring {
     /// observe whether the placement migration is firing and whether it actually
     /// pulls hosting closer to each contract's key.
     placement_migration_metrics: Arc<placement_migration_metrics::PlacementMigrationMetrics>,
+    /// Per-node client GET lost-route wait counters (#6637, #6722): waits
+    /// started, peer-back, not-back, and client-visible successes after a wait.
+    /// Kept per-node on `Ring` so simulations and parallel tests stay isolated.
+    get_lost_route_wait_metrics: crate::operations::get::op_ctx_task::GetLostRouteWaitMetrics,
     /// Shutdown signal for the long-lived background tasks spawned in
     /// [`Ring::new`]. Triggered once on node teardown (via
     /// [`Ring::trigger_shutdown`], fired from `ShutdownTeardown::drop`).
@@ -981,6 +985,8 @@ impl Ring {
             placement_migration_metrics: Arc::new(
                 placement_migration_metrics::PlacementMigrationMetrics::default(),
             ),
+            get_lost_route_wait_metrics:
+                crate::operations::get::op_ctx_task::GetLostRouteWaitMetrics::default(),
             shutdown,
         };
 
@@ -1168,6 +1174,14 @@ impl Ring {
     #[inline]
     pub(crate) fn contract_exec_metrics(&self) -> &contract_exec_metrics::ContractExecMetrics {
         &self.contract_exec_metrics
+    }
+
+    /// Per-node client GET lost-route wait counters (#6637, #6722).
+    #[inline]
+    pub(crate) fn get_lost_route_wait_metrics(
+        &self,
+    ) -> &crate::operations::get::op_ctx_task::GetLostRouteWaitMetrics {
+        &self.get_lost_route_wait_metrics
     }
 
     /// Signal the long-lived background tasks (spawned in [`Ring::new`]) to
@@ -2430,6 +2444,9 @@ impl Ring {
                 snapshot.put_underconnected_forward_total =
                     Some(crate::operations::relay_admission::put_underconnected_forward_total());
                 crate::node::ghost_removal_totals().fill_router_snapshot(&mut snapshot);
+                ring.get_lost_route_wait_metrics()
+                    .snapshot()
+                    .fill_router_snapshot(&mut snapshot);
             }
 
             // Packet loss on this node's links (`link_quality`).
@@ -2941,6 +2958,10 @@ impl Ring {
                 hosting_forwarded_get_not_hosted_total = forwarded_get_not_hosted_total,
                 hosting_forwarded_get_not_hosted_by_bucket =
                     %forwarded_get_not_hosted_by_bucket,
+                get_lost_route_waits_started_total = ?snapshot.get_lost_route_waits_started_total,
+                get_lost_route_wait_peer_back_total = ?snapshot.get_lost_route_wait_peer_back_total,
+                get_lost_route_wait_not_back_total = ?snapshot.get_lost_route_wait_not_back_total,
+                get_lost_route_wait_success_total = ?snapshot.get_lost_route_wait_success_total,
                 "router_snapshot"
             );
 
