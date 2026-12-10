@@ -1516,72 +1516,101 @@ Raise it only when required by compatibility or network health: either to cut
 off versions that cannot rejoin by themselves (such as 0.2.120 and 0.2.121,
 which cannot detect updates, #5221) or to establish a protocol-bridge floor once
 the fleet has moved past it (such as 0.2.157, `FORMAT_2_BRIDGE_MIN_FLOOR`,
-required before shipping 1.0.0 with wire format 2; measure that with the
-`gateway_joins` count below). Set it to the lowest release
-that satisfies the requirement, and no higher.
+which 1.0.0 with wire format 2 requires; that raise is done and
+`min-compatible-version` is 0.2.157, so this procedure serves later raises).
+Set it to the lowest release that satisfies the requirement, and no higher.
 
 Before raising it:
 
 - **Count what it cuts.** It is a single threshold, so it also refuses every
   older release. Count the peers below the new value from the gateways'
-  `gateway_joins` record, not from fleet telemetry: node telemetry is opt-in, so
-  the peers a floor cuts off are the ones least likely to report.
-  `gateway_joins` is a field of the hourly `join_versions` event (#5940,
+  `gateway_joins` record, not from fleet telemetry: node telemetry is opt-in
+  for 1.0 (#6516), so the peers a floor cuts off are the ones least likely to
+  report. `gateway_joins` is a field of the hourly `join_versions` event (#5940,
   `crates/core/src/transport/join_versions.rs`). Each gateway counts every
   successful inbound handshake by the joiner's version, whether or not the
-  joiner has telemetry on, and uploads the counts once an hour. Run, on nova:
+  joiner has telemetry on, and uploads the counts once an hour. Run, on nova,
+  with the project gateways as the only reporters:
 
   ```bash
+  set -o pipefail
   sudo sh -c 'nice -n 19 ionice -c3 cat /mnt/media/freenet-telemetry/logs-*.jsonl \
       /mnt/media/freenet-telemetry/logs.jsonl' \
-    | nice -n 19 scripts/gateway_joins_below_floor.sh --since-hours 72 <new-floor>
+    | nice -n 19 scripts/gateway_joins_below_floor.sh \
+        --reporter @5.9.111.215:31337 --reporter @5.9.111.215:31338 <new-floor>
   ```
 
-  The collector keeps raw logs for about 3 days (see the
-  `freenet-telemetry-monitor` skill), so 72 hours is the longest window
-  available. The files are about 5 GB each and about 30 GB a day, and the script
-  filters with `grep`, so a 72-hour run reads about 90 GB: start it in the
-  background at low priority, and for a quicker read of recent data replace
-  `cat` of all files with `tail -c 5G` of `logs.jsonl` and a shorter
-  `--since-hours`. The
-  script prints one row per version (`handshakes`, the number of `"<5"` cells,
-  and `max_handshakes`), then `SUMMARY` lines. Read them as follows:
+  Read the output in this order:
+
+  - **Is there data?** The script exits 3 and prints `NO_DATA` when it finds no
+    `gateway_joins` cells. That means no data (a failed read, a collector gap,
+    gateways with telemetry off, a `--reporter` that matches nothing), not zero
+    peers below the floor. Do not raise a floor on it.
+  - **How much time does it cover?** The `span` row is the observed first and
+    last event time. The collector keeps raw logs only until 20 rotated files
+    of about 5 GB are replaced, which measured about 35 hours of data at about
+    70 GB a day (`freenet-telemetry-monitor` skill). Check the span: it is
+    usually well under the 72 hours the old default implied. `--since-hours N`
+    only narrows the input. Once `join_versions` is added to the
+    shadow-telemetry archive (`EVENT_TYPES` in `extract-shadow-telemetry.py`;
+    it is not there today), the longer history is in
+    `/mnt/media/freenet-telemetry-shadow/shadow-*.jsonl.gz`.
+  - **Who reported?** One `reporter` row per `peer_id` and `service.version`,
+    with the number of records. Any node can upload a `join_versions` event with
+    any `gateway_joins`, and the script counts every reporter it is not told to
+    filter. A live check found a reporter at a non-project address among the
+    cells. Use `--reporter` with the project gateways' addresses (above), and
+    treat a different reporter set as a reason to look, not as data. The
+    script rejects cells that are not a non-negative whole number or `"<5"` and
+    reports how many (`skipped_invalid_cells`), along with unparseable lines and
+    records without a timestamp.
+  - **The counts.** `below_floor_handshakes` is what the new floor would cut;
+    `at_or_above_handshakes` is what it keeps; `below_share_of_handshakes` is
+    the share cut, as a minimum and a maximum. There is no fixed threshold:
+    record the share in the PR, as the 0.2.157 raise did for active peers
+    (96.24% already at or above it).
+
+  How to read the counts:
 
   - **Handshakes, not nodes.** A node adds one handshake each time it joins a
     gateway, so a restart or a reconnect counts again. A version with many
-    handshakes may be a few nodes that keep reconnecting. The figure is an
-    upper bound on the nodes that rejoined in the window, and a node that stays
-    connected for the whole window adds nothing. A version with zero handshakes
-    in the window has no node that rejoined in that time, which does not show
-    that no node runs it.
+    handshakes may be a few nodes that keep reconnecting. A node that stays
+    connected for the whole window adds nothing, so zero handshakes for a
+    version means no node of it rejoined in the window, not that none exists.
   - **The `"<5"` bucket.** A cell with 1 to 4 handshakes (one version, one
     gateway, one transport, one hour) is reported as `"<5"`. `min` counts such
     a cell as 1 and `max` as 4. Decide on `max`.
-  - **`below_floor_handshakes`** is what the new floor would cut. Compare it
-    with `at_or_above_handshakes`: the share cut is about `below / (below +
-    at_or_above)`, by handshakes. There is no fixed threshold. Record the
-    share in the PR, as the 0.2.157 raise did for active peers (96.24% already
-    at or above it).
-  - **`older`, `unknown`, `newer`.** `older` is any version outside the labelled
-    windows (the gateway's own series back 31 patches, plus, when its floor is
-    in an earlier series, the floor's series forward 31 patches). It can be
-    below the new floor or above it, so the script does not count it as below.
-    If it is non-zero, work out which side it falls on before raising the
-    floor. `unknown` is a joiner whose version the gateway did not learn.
+  - **`older` and `newer`.** `older` is outside the labelled windows (the
+    reporter's own series back 31 patches, plus, when its floor is in an earlier
+    series, that floor's series forward 31 patches); `newer` is above the
+    reporter. The script resolves them from the reporter's own
+    `service.version`. For a floor in the reporter's series at or above the
+    start of its window, every `older` peer is below the floor, and every
+    `newer` peer is at or above it when the floor is not above the reporter. A
+    gateway that lags the floor (its version below the new floor) can see
+    `newer` peers that are below it, and a floor below the reporter's window
+    can sit inside `older`; those stay in `unresolved_older_handshakes` and
+    `unresolved_newer_handshakes`, which the share's minimum and maximum
+    treat as either side. If they are large, work out which side they fall on
+    before raising the floor. `unknown` is a joiner whose version the gateway
+    did not learn.
   - **Only peers that can join today.** A gateway refuses a joiner below its
-    own floor, so `gateway_joins` shows nothing for versions below the floor the
-    gateways already run. Those peers are already cut off, so the count answers
-    the question for a new floor at or above the current one.
+    own floor in the handshake, before the join is counted
+    (`connection_handler.rs`, the `is_compatible` check precedes
+    `record_gateway_join`), so `gateway_joins` shows nothing below the floor
+    the reporting gateway runs. Those peers are already cut off. A gateway still
+    on an older release has an older floor and does count them. The count
+    therefore answers the question for a new floor at or above the current one.
 
-  Blind spots: only nodes that join through the project's gateways are
-  counted. A node that bootstraps only through a third-party gateway, or that
-  has not rejoined in the window, is invisible. Anyone who completes handshakes
-  with a gateway can inflate `gateway_joins` under a version of their choosing,
-  so a small count of an odd version is not evidence of a real peer population.
-  The `join_versions` event is not in the shadow-telemetry archive, so data
-  older than the raw retention is gone; to keep a longer series, add
-  `join_versions` to `EVENT_TYPES` in `extract-shadow-telemetry.py` and deploy
-  it as that script's header describes.
+  Blind spots: only joins through the gateways you filtered to are counted. A
+  node that bootstraps only through a third-party gateway, or that has not
+  rejoined in the span, is invisible. Anyone who completes handshakes with a
+  gateway can inflate its counts under a version of their choosing, so a small
+  count of an odd version is not evidence of a real peer population. The
+  procedure also needs the project gateways to keep telemetry on: the reporter
+  does not start when `telemetry.enabled` is false
+  (`spawn_join_versions_reporter_if_enabled`), so the opt-in change in #6516
+  must leave the gateways' telemetry on, or this count disappears.
 
   Optional cross-checks, not inputs to the decision: the `neighbours` field of
   the same event (live connections by version, reported only by nodes with

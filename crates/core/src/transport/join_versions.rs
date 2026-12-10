@@ -70,6 +70,10 @@ pub(crate) const JOIN_VERSIONS_INTERVAL: Duration = Duration::from_secs(3600);
 /// compatible, and keeps the label set small.
 pub(crate) const EXACT_WINDOW: u16 = 32;
 
+/// The telemetry event type this module emits. `scripts/gateway_joins_below_floor.sh`
+/// selects on it (pinned by a test below).
+pub(crate) const JOIN_VERSIONS_EVENT_TYPE: &str = "join_versions";
+
 /// Gateway-join counts below this are reported as `"<5"`.
 const SMALL_COUNT_FLOOR: u64 = 5;
 
@@ -426,7 +430,7 @@ fn spawn_join_versions_reporter(
                 connection_manager.live_neighbour_versions(),
             );
             crate::tracing::telemetry::send_standalone_event_with_peer_id(
-                "join_versions",
+                JOIN_VERSIONS_EVENT_TYPE,
                 &local_peer_id.get(),
                 event,
             );
@@ -684,5 +688,68 @@ mod tests {
                 .sum::<u64>(),
             1
         );
+    }
+
+    /// `scripts/gateway_joins_below_floor.sh` reads this event out of the
+    /// collector log. It names the event type, the `gateway_joins` key, the
+    /// `"<5"` suppression marker and the three non-version labels as string
+    /// literals, so a rename here would leave the script reading nothing and
+    /// reporting "no data" (or, before that check, zero). Pin each name the
+    /// script depends on against what the emitter really produces.
+    #[test]
+    fn the_floor_count_script_reads_what_the_emitter_writes() {
+        let script = include_str!("../../../../scripts/gateway_joins_below_floor.sh");
+
+        let mut joins = [[0; BUCKET_SLOTS]; JoinTransport::ALL.len()];
+        joins[JoinTransport::LegacyIntro.index()] = counts(&[
+            ((0, 2, 157), 1),
+            ((0, 2, 156), 9),
+            ((0, 2, 100), 12),
+            ((9, 9, 9), 6),
+        ]);
+        joins[JoinTransport::LegacyIntro.index()][UNKNOWN_SLOT] = 2;
+        joins[JoinTransport::Native.index()] = counts(&[((0, 2, 157), 7)]);
+        let json = join_versions_json(OWN, Some(&joins), &[0; BUCKET_SLOTS]);
+
+        for literal in [
+            JOIN_VERSIONS_EVENT_TYPE,
+            "gateway_joins",
+            "<5",
+            "older",
+            "newer",
+            "unknown",
+            "service.version",
+            "event_type",
+            "peer_id",
+        ] {
+            assert!(
+                script.contains(&format!("\"{literal}\"")),
+                "the floor-count script no longer names {literal:?}"
+            );
+        }
+
+        let by_transport = json["gateway_joins"]
+            .as_object()
+            .expect("gateway_joins is an object keyed by transport");
+        assert_eq!(by_transport.len(), 2, "both transports are emitted");
+        let mut saw = std::collections::BTreeSet::new();
+        for buckets in by_transport.values() {
+            for (label, value) in buckets.as_object().expect("buckets are an object") {
+                let is_version = label.split('.').count() == 3
+                    && label.split('.').all(|p| p.parse::<u16>().is_ok());
+                assert!(
+                    is_version || ["older", "newer", "unknown"].contains(&label.as_str()),
+                    "label {label:?} is neither X.Y.Z nor one the script resolves"
+                );
+                assert!(
+                    value == "<5" || value.as_u64().is_some(),
+                    "cell {value:?} is neither \"<5\" nor a non-negative integer"
+                );
+                saw.insert(label.clone());
+            }
+        }
+        for label in ["older", "newer", "unknown"] {
+            assert!(saw.contains(label), "fixture did not exercise {label}");
+        }
     }
 }

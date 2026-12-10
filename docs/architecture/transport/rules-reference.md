@@ -583,9 +583,11 @@ no addresses; in `gateway_joins` a count of 1 to 4 is reported as `"<5"`, and
 zero counts are omitted in both maps. Transport `legacy_intro` is today's UDP
 handshake; `native` is a QUIC-native join, counted by a gateway when its
 native dial gives a connection (zero in production until native connects
-are on). `scripts/gateway_joins_below_floor.sh` reads `gateway_joins` for the
-minimum-compatible-version raise procedure in docs/RELEASING.md. It is not a `KnownShadowRollup`: its admission and drop
+are on). It is not a `KnownShadowRollup`: its admission and drop
 counts are in the per-type `tel_t` row like any other event.
+`scripts/gateway_joins_below_floor.sh` reads `gateway_joins` for the
+minimum-compatible-version raise procedure in docs/RELEASING.md; a Rust test in
+`join_versions.rs` pins the names it depends on.
 
 ### Shadow demand / queue / OS-counter / class telemetry (Phase 1.6)
 
