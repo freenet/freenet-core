@@ -529,16 +529,26 @@ check_path() {
     esac
 }
 
-# Name to show in follow-up instructions for the installed binary $1: the bare
-# command when its directory is on PATH, otherwise the full path (a bare
-# `freenet` would fail with "command not found").
+# Name to show in follow-up instructions for the installed binary $1 (an
+# absolute path). The bare command is shown only when `freenet` on PATH
+# resolves to exactly this binary: if the install dir is not on PATH a bare
+# `freenet` fails with "command not found", and if an older copy (e.g. from
+# `cargo install`) comes earlier on PATH it would run that one instead.
+# Otherwise the full path is shown, single-quoted when it contains characters
+# a shell would split or expand, so the line can be pasted as is.
 freenet_cmd() {
-    cmd_dir=${1%/*}
-    if check_path "$cmd_dir"; then
-        echo "freenet"
-    else
-        echo "$1"
+    if [ "$(command -v freenet 2>/dev/null || true)" = "$1" ]; then
+        printf '%s\n' freenet
+        return 0
     fi
+    case "$1" in
+        *[!A-Za-z0-9_./+-]*)
+            printf "'%s'\n" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+            ;;
+        *)
+            printf '%s\n' "$1"
+            ;;
+    esac
 }
 
 # Provide shell-specific PATH instructions
@@ -875,6 +885,30 @@ register_linux_url_handler() {
             esac
         fi
     fi
+}
+
+# Closing instructions printed at the end of every install, for the install
+# dir $1. The comments are on their own lines rather than after the commands so
+# a pasted line carries no `# ...` (zsh does not treat `#` as a comment in an
+# interactive shell unless `interactivecomments` is set).
+print_closing_hints() {
+    freenet_bin=$(freenet_cmd "$1/freenet")
+    echo ""
+    echo "To run Freenet manually instead:"
+    echo "  $freenet_bin network"
+    echo ""
+    echo "Once running, open http://127.0.0.1:7509/ to view your Freenet dashboard."
+    echo ""
+    echo "To uninstall Freenet completely, run:"
+    echo "  $freenet_bin uninstall"
+    echo "If that does not work, use:"
+    echo "  curl -fsSL https://freenet.org/uninstall.sh | sh"
+    echo ""
+    echo "Do NOT prefix either command with 'sudo'. This installer placed Freenet"
+    echo "under $1, which belongs to your user. Under sudo the command"
+    echo "would either not be found or run as root against root's files, and"
+    echo "leave your install untouched. Only use sudo if you originally installed"
+    echo "with 'freenet service install --system'."
 }
 
 # Install a supervised service for the freenet binary "$1", choosing system vs
@@ -1432,21 +1466,7 @@ main() {
         fi
     fi
 
-    freenet_bin=$(freenet_cmd "$install_dir/freenet")
-    echo ""
-    echo "To run Freenet manually instead:"
-    echo "  $freenet_bin network"
-    echo ""
-    echo "Once running, open http://127.0.0.1:7509/ to view your Freenet dashboard."
-    echo ""
-    echo "To uninstall Freenet completely:"
-    echo "  $freenet_bin uninstall                                       # preferred"
-    echo "  curl -fsSL https://freenet.org/uninstall.sh | sh        # fallback"
-    echo ""
-    echo "Do NOT prefix either command with 'sudo'. This installer placed Freenet"
-    echo "under $install_dir, which is typically not on sudo's PATH - sudo would"
-    echo "fail with 'command not found' and leave your install untouched. Only"
-    echo "use sudo if you originally installed with 'freenet service install --system'."
+    print_closing_hints "$install_dir"
     echo ""
     echo "For more information, visit: https://freenet.org"
 }
