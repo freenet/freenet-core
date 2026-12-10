@@ -3209,8 +3209,18 @@ async fn garbage_cleanup_task(
     loop {
         crate::deterministic_select! {
             tx = new_transactions.recv() => {
-                if let Some(tx) = tx {
-                    ttl_set.insert(Reverse(tx));
+                match tx {
+                    Some(tx) => {
+                        ttl_set.insert(Reverse(tx));
+                    }
+                    // Every `OpManager` (each holds a sender) has been dropped,
+                    // so nothing is left to clean up for. `recv()` would return
+                    // `None` immediately on every later poll, so staying in the
+                    // loop would spin at 100% CPU (#6766).
+                    None => {
+                        tracing::debug!("OpManager dropped; garbage cleanup task exiting");
+                        break;
+                    }
                 }
             },
             _ = tick.tick() => {
@@ -7386,6 +7396,65 @@ mod tests {
         );
 
         op_manager.ring.trigger_shutdown();
+    }
+
+    /// #6766: once every `OpManager` (and so every `new_transactions`
+    /// sender) is dropped, `garbage_cleanup_task` must exit. Before the fix
+    /// `recv()` returned `None` on every poll and the loop never broke, so
+    /// the task spun at 100% CPU and the monitor never saw it exit; on this
+    /// `current_thread` runtime that also starved every other task. The
+    /// timeout is real time on purpose: a paused clock never auto-advances
+    /// while a task keeps the runtime busy, so the unfixed loop would hang
+    /// the test instead of failing it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn garbage_cleanup_task_exits_when_op_manager_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_args = crate::config::ConfigArgs {
+            id: Some("gc-exits-on-drop".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            config_paths: crate::config::ConfigPathsArgs {
+                config_dir: Some(dir.path().to_path_buf()),
+                data_dir: Some(dir.path().to_path_buf()),
+                log_dir: Some(dir.path().to_path_buf()),
+            },
+            ..Default::default()
+        };
+        let node_config = crate::node::NodeConfig::new(config_args.build().await.expect("Config"))
+            .await
+            .expect("NodeConfig");
+
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = mpsc::channel(16);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        {
+            let op_manager = OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("OpManager::new");
+            // Exercise the receive arm once before the channel closes.
+            op_manager
+                .new_transactions
+                .try_send(Transaction::new::<crate::operations::get::GetMsg>())
+                .expect("queue a transaction");
+        }
+
+        let exit = tokio::time::timeout(Duration::from_secs(10), task_monitor.wait_for_any_exit())
+            .await
+            .expect("garbage_cleanup_task must exit once every OpManager is dropped (#6766)");
+        let msg = exit.to_string();
+        assert!(
+            msg.contains("'garbage_cleanup'") && msg.contains("exited"),
+            "expected the garbage_cleanup task to be the one that exited, got: {msg}"
+        );
     }
 }
 
