@@ -31,3 +31,6 @@ mod egress_cap;
 mod established_cleanup;
 
 mod handshake_bounds;
+
+/// A restart handshake pending on an established address.
+mod restart_handshake;
