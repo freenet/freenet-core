@@ -3216,9 +3216,10 @@ async fn garbage_cleanup_task(
                     // Every `OpManager` (each holds a sender) has been dropped,
                     // so nothing is left to clean up for. `recv()` would return
                     // `None` immediately on every later poll, so staying in the
-                    // loop would spin at 100% CPU (#6766).
+                    // loop would spin at 100% CPU (#6766). Stop the loop and
+                    // park below.
                     None => {
-                        tracing::debug!("OpManager dropped; garbage cleanup task exiting");
+                        tracing::debug!("OpManager dropped; garbage cleanup loop ending (parking)");
                         break;
                     }
                 }
@@ -3437,6 +3438,11 @@ async fn garbage_cleanup_task(
             },
         }
     }
+    // Do NOT return: this task is registered with `BackgroundTaskMonitor`,
+    // whose `wait_for_any_exit` treats a clean return as a fatal "task exited
+    // unexpectedly". Per the #4292 convention a monitored task whose work has
+    // ended parks on a future that never completes and holds no CPU.
+    std::future::pending::<()>().await;
 }
 
 #[cfg(test)]
@@ -7399,62 +7405,106 @@ mod tests {
     }
 
     /// #6766: once every `OpManager` (and so every `new_transactions`
-    /// sender) is dropped, `garbage_cleanup_task` must exit. Before the fix
-    /// `recv()` returned `None` on every poll and the loop never broke, so
-    /// the task spun at 100% CPU and the monitor never saw it exit; on this
-    /// `current_thread` runtime that also starved every other task. The
-    /// timeout is real time on purpose: a paused clock never auto-advances
-    /// while a task keeps the runtime busy, so the unfixed loop would hang
-    /// the test instead of failing it.
-    #[tokio::test(flavor = "current_thread")]
-    async fn garbage_cleanup_task_exits_when_op_manager_is_dropped() {
-        let dir = tempfile::tempdir().unwrap();
-        let config_args = crate::config::ConfigArgs {
-            id: Some("gc-exits-on-drop".to_string()),
-            mode: Some(crate::contract::OperationMode::Local),
-            config_paths: crate::config::ConfigPathsArgs {
-                config_dir: Some(dir.path().to_path_buf()),
-                data_dir: Some(dir.path().to_path_buf()),
-                log_dir: Some(dir.path().to_path_buf()),
-            },
-            ..Default::default()
-        };
-        let node_config = crate::node::NodeConfig::new(config_args.build().await.expect("Config"))
-            .await
-            .expect("NodeConfig");
+    /// sender) is dropped, `garbage_cleanup_task` must neither spin nor
+    /// return. Before the fix `recv()` returned `None` on every poll and the
+    /// loop never broke, so the task spun at 100% CPU. Returning instead
+    /// would trip `BackgroundTaskMonitor::wait_for_any_exit`, which treats a
+    /// clean return as a fatal exit (#4292), so the task must park.
+    ///
+    /// Spinning is detected with a paused clock: tokio advances it only when
+    /// no task is runnable, so the long `sleep` below completes only if the
+    /// cleanup task has stopped polling. A spinning task keeps the runtime
+    /// busy forever, so the runtime runs on its own thread and this thread
+    /// fails the test when it does not finish within the real-time limit.
+    #[test]
+    fn garbage_cleanup_task_parks_without_spinning_when_op_manager_is_dropped() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let runner = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("runtime");
+            let outcome = rt.block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let config_args = crate::config::ConfigArgs {
+                    id: Some("gc-parks-on-drop".to_string()),
+                    mode: Some(crate::contract::OperationMode::Local),
+                    config_paths: crate::config::ConfigPathsArgs {
+                        config_dir: Some(dir.path().to_path_buf()),
+                        data_dir: Some(dir.path().to_path_buf()),
+                        log_dir: Some(dir.path().to_path_buf()),
+                    },
+                    ..Default::default()
+                };
+                let node_config =
+                    crate::node::NodeConfig::new(config_args.build().await.expect("Config"))
+                        .await
+                        .expect("NodeConfig");
 
-        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
-        let (ops_ch_channel, _ch_channel, _wait_for_event) =
-            crate::contract::contract_handler_channel();
-        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
-        let (result_router_tx, _result_router_rx) = mpsc::channel(16);
-        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
-        {
-            let op_manager = OpManager::new(
-                notification_tx,
-                ops_ch_channel,
-                &node_config,
-                crate::tracing::DynamicRegister::new(vec![]),
-                connection_manager,
-                result_router_tx,
-                &task_monitor,
-            )
-            .expect("OpManager::new");
-            // Exercise the receive arm once before the channel closes.
-            op_manager
-                .new_transactions
-                .try_send(Transaction::new::<crate::operations::get::GetMsg>())
-                .expect("queue a transaction");
+                let (_notification_rx, notification_tx) =
+                    crate::node::event_loop_notification_channel();
+                let (ops_ch_channel, _ch_channel, _wait_for_event) =
+                    crate::contract::contract_handler_channel();
+                let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+                let (result_router_tx, _result_router_rx) = mpsc::channel(16);
+                let task_monitor =
+                    crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+                {
+                    let op_manager = OpManager::new(
+                        notification_tx,
+                        ops_ch_channel,
+                        &node_config,
+                        crate::tracing::DynamicRegister::new(vec![]),
+                        connection_manager,
+                        result_router_tx,
+                        &task_monitor,
+                    )
+                    .expect("OpManager::new");
+                    // Exercise the receive arm once before the channel closes.
+                    op_manager
+                        .new_transactions
+                        .try_send(Transaction::new::<crate::operations::get::GetMsg>())
+                        .expect("queue a transaction");
+                }
+
+                // Completes only once no task is runnable (see the doc comment).
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+
+                match tokio::time::timeout(
+                    Duration::from_secs(600),
+                    task_monitor.wait_for_any_exit(),
+                )
+                .await
+                {
+                    Err(_elapsed) => Ok(()),
+                    Ok(exit) => Err(format!(
+                        "a monitored task exited after the OpManager was dropped; \
+                         garbage_cleanup_task must park, not return (#4292): {exit}"
+                    )),
+                }
+            });
+            // The receiver is gone only if the test thread already failed
+            // on its timeout, so there is no one left to report to.
+            if done_tx.send(outcome).is_err() {
+                eprintln!("test thread stopped waiting before the runtime finished");
+            }
+        });
+
+        match done_rx.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => panic!("{msg}"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
+                "the runtime never went idle after the OpManager was dropped: \
+                 garbage_cleanup_task is spinning on a closed channel (#6766)"
+            ),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if let Err(panic) = runner.join() {
+                    std::panic::resume_unwind(panic);
+                }
+                panic!("runtime thread ended without reporting an outcome");
+            }
         }
-
-        let exit = tokio::time::timeout(Duration::from_secs(10), task_monitor.wait_for_any_exit())
-            .await
-            .expect("garbage_cleanup_task must exit once every OpManager is dropped (#6766)");
-        let msg = exit.to_string();
-        assert!(
-            msg.contains("'garbage_cleanup'") && msg.contains("exited"),
-            "expected the garbage_cleanup task to be the one that exited, got: {msg}"
-        );
     }
 }
 
