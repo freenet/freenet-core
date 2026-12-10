@@ -330,9 +330,11 @@ mod tests {
 
     #[test]
     fn a_waiter_gets_the_memory_when_a_worker_ends() {
-        let rss = Arc::new(AtomicU64::new(GIB));
+        let rss = Arc::new(AtomicU64::new(825 * MIB));
         let b = budget(2 * GIB, &rss, 2);
-        // Headroom 0.8 GiB: one worker fits at the headroom.
+        // Headroom ~1018 MiB: above every thread-scaled floor (<= 1008 MiB)
+        // and below the 1 GiB ceiling, so one worker takes the whole headroom
+        // and a second must wait until it ends.
         let first = b.acquire_worker(SHORT).expect("granted");
         let b2 = b.clone();
         let waiter = std::thread::spawn(move || b2.acquire_worker(Duration::from_secs(10)));

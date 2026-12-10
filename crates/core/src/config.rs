@@ -266,10 +266,12 @@ pub struct ConfigArgs {
     /// (a module is skipped when another dry-run check is running or memory is
     /// short); no outcome changes. `enforce` refuses what the check refuses.
     /// Delegate code is covered in `enforce` only on a node run with
-    /// `--hosted-mode`. `enforce` needs a service memory limit of about 2.34 GiB
-    /// or more (or none): on a smaller limit the node cannot spare a worker
-    /// beside its own memory, the startup check marks isolation degraded, and
-    /// compiles are not checked. Linux only; other platforms ignore it. A value
+    /// `--hosted-mode`. `enforce` needs a service memory limit of about 2.29 to
+    /// 2.76 GiB or more depending on active compile threads (~2.45 GiB on
+    /// standard 2-core service units), or none: on a smaller limit the node
+    /// cannot spare a worker beside its own memory, the startup check marks
+    /// isolation degraded, and compiles are not checked. Linux only; other
+    /// platforms ignore it. A value
     /// set here or through the environment is written to config.toml and counts
     /// as a choice from then on: the node does not follow a later change of the
     /// default until the key is removed from the file.
@@ -5433,7 +5435,9 @@ pub enum OtelAuthMode {
 /// decided, without changing any outcome. `off` compiles without the check.
 /// Linux only; other platforms behave as `off`.
 ///
-/// `enforce` needs a service memory limit of about 2.34 GiB or more, or none.
+/// `enforce` needs a service memory limit of about 2.29 to 2.76 GiB or more
+/// depending on active compile threads (~2.45 GiB on standard 2-core service
+/// units), or none.
 /// Under a smaller limit the startup probe marks isolation degraded and the
 /// node compiles without the check (see `wasm_runtime::engine::compile_worker`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]

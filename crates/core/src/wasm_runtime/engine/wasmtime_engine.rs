@@ -70,8 +70,8 @@
 //!   optimizer folds) to 5-25% more on the rest (one noisy 4-thread run of the
 //!   if/else module read 40% more). Peak VmData on the four measured was within
 //!   1%. The costliest took 11 s CPU at `Speed` against the worker's 30 s cap,
-//!   and the largest VmData peak was 366 MiB at `Speed` (370 MiB at `None`)
-//!   against its 624 MiB floor (`compile_worker::caps`).
+//!   and the largest VmData peak was 366 MiB at `Speed` (370 MiB at `None`),
+//!   well inside the worker data floor (`compile_worker::caps`).
 //!
 //! Security: `Speed` is the configuration wasmtime ships by default and fuzzes
 //! most. Contracts keep explicit bounds checks under a 256 MiB reservation,
@@ -317,6 +317,9 @@ fn compile_coalesced(
     })
 }
 
+/// Maximum number of threads in the compile pool.
+pub(crate) const MAX_COMPILE_THREADS: usize = 4;
+
 /// Threads of the pool every compile runs on: the cores, at most 4. wasmtime
 /// compiles a module's functions in parallel and each thread holds one
 /// function's compiler state, so the pool size, not the machine's core count,
@@ -324,7 +327,7 @@ fn compile_coalesced(
 pub(crate) fn compile_threads() -> usize {
     std::thread::available_parallelism()
         .map_or(1, |n| n.get())
-        .clamp(1, 4)
+        .clamp(1, MAX_COMPILE_THREADS)
 }
 
 /// The pool all compiles share, or why it could not be started.

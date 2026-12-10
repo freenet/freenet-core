@@ -10,6 +10,8 @@
 
 use std::path::Path;
 
+use crate::wasm_runtime::engine::wasmtime_engine::{MAX_COMPILE_THREADS, compile_threads};
+
 /// CPU time one module may use in the worker, all threads summed. It is a
 /// little over 2.5 times the most any contract or delegate artifact in use
 /// needed, measured in a debug-profile test binary on a loaded host. That
@@ -22,17 +24,47 @@ pub(crate) const DEFAULT_CPU_MS: u64 = 30_000;
 /// also the node's operation time limit, so a longer wait could not help a
 /// request anyway.
 pub(crate) const DEFAULT_WALL_MS: u64 = 60_000;
-/// The least `RLIMIT_DATA` a worker is given: 1.5 times the most private
-/// writable memory any contract or delegate artifact in use needed to compile.
-/// A start with less headroom than this is not attempted, because an artifact
-/// that nodes carry could then be refused for want of memory the node could
-/// have spared. Measured at `OptLevel::None`. At `OptLevel::Speed` (#6688), peak
-/// VmData with 4 compile threads was about 6-16% lower on deployed artifacts and
-/// within 1% on synthetic modules shaped against the compile limits (the
-/// largest, 366 MiB, inside this floor).
-pub(crate) const DEFAULT_DATA_FLOOR_BYTES: u64 = 624 << 20;
+/// The least `RLIMIT_DATA` a worker is given at full 4-thread compile
+/// parallelism: 1.5 times the worst private writable memory any deployed
+/// contract or delegate artifact needed to compile.
+///
+/// Measured on shipped release binaries (`x86_64-unknown-linux-musl` and
+/// `aarch64-unknown-linux-musl` under `qemu-aarch64`, `OptLevel::Speed`,
+/// mimalloc v3 with `MIMALLOC_ARENA_EAGER_COMMIT=0`; #6660). Because mimalloc
+/// v3 decommits on Linux via `madvise(MADV_DONTNEED)` without
+/// `mprotect(PROT_NONE)`, committed slices remain charged to `VmData` /
+/// `RLIMIT_DATA` for the life of the worker, and peak `RLIMIT_DATA` scales
+/// linearly with active compile threads (`358 MiB` at 1T, `477 MiB` at 2T,
+/// `555 MiB` at 3T, `645 MiB` at 4T on `x86_64-musl` for the heaviest live
+/// deployed artifact in `Bounded` mode; `aarch64-musl` mimalloc peak commit was
+/// ~12-27 MiB higher on the heaviest artifacts, implying ~657 MiB at 4T).
+///
+/// [`Policy::default`] scales the active floor to [`compile_threads`] via
+/// [`data_floor_for_threads`] so 1-core and 2-core hosts (including standard
+/// `CPUQuota=200%` systemd units) do not pay the 4-thread floor.
+pub(crate) const DEFAULT_DATA_FLOOR_BYTES: u64 = data_floor_for_threads(MAX_COMPILE_THREADS);
+
+/// Minimum `RLIMIT_DATA` for a worker running `threads` compile threads
+/// (clamped to `1..=MAX_COMPILE_THREADS`): 1.5 times the thread-scaled worst
+/// real need `(288 + 96 * t) MiB`, giving 576 / 720 / 864 / 1008 MiB for
+/// 1 / 2 / 3 / 4 threads (each at least 1.5x the measured peak and within
+/// [`DEFAULT_DATA_CEILING_BYTES`]).
+pub(crate) const fn data_floor_for_threads(threads: usize) -> u64 {
+    const BASE_NEED_MIB: u64 = 288;
+    const PER_THREAD_NEED_MIB: u64 = 96;
+    const MIB: u64 = 1 << 20;
+    let clamped = if threads < 1 {
+        1
+    } else if threads > MAX_COMPILE_THREADS {
+        MAX_COMPILE_THREADS
+    } else {
+        threads
+    } as u64;
+    (BASE_NEED_MIB + PER_THREAD_NEED_MIB * clamped) * 3 / 2 * MIB
+}
 /// The most memory one worker is ever given.
 pub(crate) const DEFAULT_DATA_CEILING_BYTES: u64 = 1 << 30;
+const _: () = assert!(DEFAULT_DATA_FLOOR_BYTES <= DEFAULT_DATA_CEILING_BYTES);
 /// Most workers that run at once.
 pub(crate) const MAX_GATE: usize = 2;
 
@@ -250,15 +282,23 @@ pub(crate) struct Policy {
     pub max_gate: usize,
 }
 
-impl Default for Policy {
-    fn default() -> Self {
+impl Policy {
+    /// Production policy sized for `threads` active compile threads
+    /// (`1..=MAX_COMPILE_THREADS`).
+    pub(crate) const fn for_threads(threads: usize) -> Self {
         Self {
             cpu_ms: DEFAULT_CPU_MS,
             wall_ms: DEFAULT_WALL_MS,
-            data_floor: DEFAULT_DATA_FLOOR_BYTES,
+            data_floor: data_floor_for_threads(threads),
             data_ceiling: DEFAULT_DATA_CEILING_BYTES,
             max_gate: MAX_GATE,
         }
+    }
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self::for_threads(compile_threads())
     }
 }
 
@@ -481,32 +521,74 @@ mod tests {
 
     #[test]
     fn the_cap_is_the_whole_headroom_up_to_the_ceiling() {
-        let p = Policy::default();
-        // 8 GiB unit, 1 GiB node: plenty, so the ceiling.
-        assert_eq!(worker_cap(&p, 8 * GIB, GIB, 0), Some(p.data_ceiling));
-        // The default 2 GiB unit with a 600 MiB node: about 1.2 GiB usable, so
-        // one worker at the ceiling (no division by four).
-        assert_eq!(worker_cap(&p, 2 * GIB, 600 * MIB, 0), Some(p.data_ceiling));
-        // The same unit with a 1.1 GiB node: the headroom itself, above the floor.
-        let cap = worker_cap(&p, 2 * GIB, 1100 * MIB, 0).expect("above the floor");
-        assert!(cap >= p.data_floor && cap < p.data_ceiling, "{cap}");
-        assert_eq!(cap, usable(2 * GIB) - 1100 * MIB);
-        // A node so large that less than the floor is left: no worker.
-        assert_eq!(worker_cap(&p, 2 * GIB, 1500 * MIB, 0), None);
-        // Nothing left at all, and no underflow.
-        assert_eq!(worker_cap(&p, 2 * GIB, 3 * GIB, 0), None);
-        // What other workers reserved is not available.
-        assert_eq!(
-            worker_cap(&p, 8 * GIB, GIB, 7 * GIB),
-            None,
-            "7 GiB reserved of 6.2 usable"
-        );
+        for threads in 1..=MAX_COMPILE_THREADS {
+            let p = Policy::for_threads(threads);
+            // 8 GiB unit, 1 GiB node: plenty, so the ceiling.
+            assert_eq!(worker_cap(&p, 8 * GIB, GIB, 0), Some(p.data_ceiling));
+            // A 2 GiB unit with a 600 MiB node: ~1.2 GiB usable, so one worker
+            // at the ceiling (no division by four).
+            assert_eq!(worker_cap(&p, 2 * GIB, 600 * MIB, 0), Some(p.data_ceiling));
+            // Headroom strictly between floor and ceiling: granted as-is.
+            let target_free = p.data_floor + (p.data_ceiling - p.data_floor) / 2;
+            let node_rss = usable(2 * GIB) - target_free;
+            let cap = worker_cap(&p, 2 * GIB, node_rss, 0).expect("above the floor");
+            assert!(cap >= p.data_floor && cap < p.data_ceiling, "{cap}");
+            assert_eq!(cap, usable(2 * GIB) - node_rss);
+            // One byte below the floor: no worker.
+            assert_eq!(
+                worker_cap(&p, 2 * GIB, usable(2 * GIB) - p.data_floor + 1, 0),
+                None
+            );
+            // A node so large that less than the floor is left: no worker.
+            assert_eq!(worker_cap(&p, 2 * GIB, 1500 * MIB, 0), None);
+            // Nothing left at all, and no underflow.
+            assert_eq!(worker_cap(&p, 2 * GIB, 3 * GIB, 0), None);
+            // What other workers reserved is not available.
+            assert_eq!(
+                worker_cap(&p, 8 * GIB, GIB, 7 * GIB),
+                None,
+                "7 GiB reserved of 6.2 usable"
+            );
+        }
         assert_eq!(available(4 * GIB, GIB, GIB), usable(4 * GIB) - 2 * GIB);
     }
 
     #[test]
     fn the_floor_is_one_and_a_half_times_the_worst_real_need() {
-        assert_eq!(DEFAULT_DATA_FLOOR_BYTES, 416 * MIB * 3 / 2);
+        // Measured worst real deployed artifact RLIMIT_DATA peaks on shipped
+        // x86_64-unknown-linux-musl release builds (OptLevel::Speed, mimalloc
+        // with MIMALLOC_ARENA_EAGER_COMMIT=0, Bounded mode) per thread count,
+        // plus the implied 4-thread aarch64-musl peak (~657 MiB).
+        let measured_worst_mib = [(1, 358u64), (2, 477), (3, 555), (4, 657)];
+        let mut prev = 0;
+        for (threads, peak_mib) in measured_worst_mib {
+            let floor = data_floor_for_threads(threads);
+            assert!(
+                floor * 2 >= peak_mib * MIB * 3,
+                "{threads}T floor ({} MiB) must be at least 1.5x the measured peak ({peak_mib} MiB)",
+                floor / MIB
+            );
+            assert!(floor <= DEFAULT_DATA_CEILING_BYTES);
+            assert!(floor > prev, "floor must grow with thread count");
+            prev = floor;
+        }
+        assert_eq!(data_floor_for_threads(0), data_floor_for_threads(1));
+        assert_eq!(data_floor_for_threads(1), 576 * MIB);
+        assert_eq!(data_floor_for_threads(2), 720 * MIB);
+        assert_eq!(data_floor_for_threads(3), 864 * MIB);
+        assert_eq!(data_floor_for_threads(4), 1008 * MIB);
+        assert_eq!(
+            data_floor_for_threads(16),
+            data_floor_for_threads(MAX_COMPILE_THREADS)
+        );
+        assert_eq!(
+            DEFAULT_DATA_FLOOR_BYTES,
+            data_floor_for_threads(MAX_COMPILE_THREADS)
+        );
+        assert_eq!(
+            Policy::default().data_floor,
+            data_floor_for_threads(compile_threads())
+        );
     }
 
     #[test]
