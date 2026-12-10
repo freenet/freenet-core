@@ -889,6 +889,7 @@ impl OpManager {
             Arc::new(crate::util::CompactDashSet::new());
         let active_relay_connect_txs: Arc<DashMap<Transaction, SocketAddr>> =
             Arc::new(crate::util::compact_dashmap());
+        let broadcast_dedup_cache = Arc::new(crate::operations::update::BroadcastDedupCache::new());
 
         // Verify-soon checks of this node's own originated UPDATEs (#6143).
         // Started here so every node builder gets it; the task reaches the
@@ -923,6 +924,7 @@ impl OpManager {
                     active_relay_put_txs.clone(),
                     active_relay_subscribe_txs.clone(),
                     active_relay_connect_txs.clone(),
+                    broadcast_dedup_cache.clone(),
                 )
                 .instrument(garbage_span),
             ),
@@ -1022,7 +1024,7 @@ impl OpManager {
                 crate::node::network_bridge::broadcast_payload_mix::PayloadMix::new(),
             ),
             interest_manager,
-            broadcast_dedup_cache: Arc::new(crate::operations::update::BroadcastDedupCache::new()),
+            broadcast_dedup_cache,
             stream_offers: Arc::new(
                 crate::operations::update::stream_offer::StreamOfferRegistry::new(),
             ),
@@ -3192,6 +3194,7 @@ async fn garbage_cleanup_task(
     active_relay_put_txs: Arc<crate::util::CompactDashSet<Transaction>>,
     active_relay_subscribe_txs: Arc<crate::util::CompactDashSet<Transaction>>,
     active_relay_connect_txs: Arc<DashMap<Transaction, SocketAddr>>,
+    broadcast_dedup_cache: Arc<crate::operations::update::BroadcastDedupCache>,
 ) {
     const CLEANUP_INTERVAL: Duration = Duration::from_secs(5);
     /// How often to clean up stale contract_waiters entries (every N ticks).
@@ -3345,6 +3348,7 @@ async fn garbage_cleanup_task(
                     pending_contract_fetches.retain(|_, ts| {
                         now_ms.saturating_sub(*ts) < cooldown_ms * 2
                     });
+                    broadcast_dedup_cache.sweep_expired(tokio::time::Instant::now());
                 }
 
                 let old_missing = std::mem::take(&mut delayed);

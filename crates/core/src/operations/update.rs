@@ -60,6 +60,9 @@ struct DedupEntry {
 /// Maximum entries per contract in the dedup cache.
 const DEDUP_MAX_ENTRIES_PER_CONTRACT: usize = 64;
 
+/// Maximum distinct contracts tracked simultaneously in the dedup cache.
+const DEDUP_MAX_CONTRACTS: usize = 8192;
+
 /// TTL for dedup entries — entries older than this are evicted.
 const DEDUP_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -89,6 +92,17 @@ impl BroadcastDedupCache {
         now: Instant,
     ) -> bool {
         let delta_hash = Self::payload_hash(payload_bytes, is_delta);
+
+        // Enforce an upper bound on distinct contracts so burst traffic cannot
+        // grow the outer map without limit between periodic sweeps. Sweep
+        // expired entries first; if still at capacity, fail open (return false
+        // so the update is still processed and post-merge dedup handles it).
+        if !self.entries.contains_key(key) && self.entries.len() >= DEDUP_MAX_CONTRACTS {
+            self.sweep_expired(now);
+            if self.entries.len() >= DEDUP_MAX_CONTRACTS {
+                return false;
+            }
+        }
 
         let mut entry = self.entries.entry(*key).or_default();
         let queue = entry.value_mut();
@@ -137,6 +151,32 @@ impl BroadcastDedupCache {
         }
         // Do not hold the shard guard into `remove_if`: it takes the same shard.
         self.entries.remove_if(key, |_, queue| queue.is_empty());
+    }
+
+    /// Remove all dedup entries for a contract (e.g. when evicted from hosting).
+    pub fn remove_contract(&self, key: &ContractKey) {
+        self.entries.remove(key);
+    }
+
+    /// Drop expired dedup entries across all contracts and remove contracts
+    /// whose queues become empty. Returns the number of contract entries removed.
+    pub fn sweep_expired(&self, now: Instant) -> usize {
+        let mut removed_contracts = 0usize;
+        self.entries.retain(|_, queue| {
+            while let Some(front) = queue.front() {
+                if now.duration_since(front.inserted_at) > DEDUP_TTL {
+                    queue.pop_front();
+                } else {
+                    break;
+                }
+            }
+            let keep = !queue.is_empty();
+            if !keep {
+                removed_contracts += 1;
+            }
+            keep
+        });
+        removed_contracts
     }
 
     fn payload_hash(payload_bytes: &[u8], is_delta: bool) -> u64 {
@@ -4687,5 +4727,62 @@ mod broadcast_dedup_forget_tests {
         assert!(!cache.check_and_insert(&a, b"x", true, now));
         cache.forget(&a, b"x", true);
         assert!(!cache.entries.contains_key(&a));
+    }
+
+    #[test]
+    fn sweep_expired_removes_idle_contracts_and_keeps_fresh_ones() {
+        let cache = BroadcastDedupCache::new();
+        let t0 = Instant::now();
+        let a = key(10);
+        let b = key(11);
+        assert!(!cache.check_and_insert(&a, b"old", true, t0));
+        let t_mid = t0 + super::DEDUP_TTL;
+        assert!(!cache.check_and_insert(&b, b"fresh", true, t_mid));
+        assert_eq!(cache.entries.len(), 2);
+
+        // Just past TTL for `a`, while `b` is still fresh.
+        let t_sweep = t0 + super::DEDUP_TTL + std::time::Duration::from_secs(1);
+        assert_eq!(cache.sweep_expired(t_sweep), 1);
+        assert!(!cache.entries.contains_key(&a));
+        assert!(cache.entries.contains_key(&b));
+
+        // After `b` also expires, the map shrinks back to 0.
+        let t_after = t_mid + super::DEDUP_TTL + std::time::Duration::from_secs(1);
+        assert_eq!(cache.sweep_expired(t_after), 1);
+        assert_eq!(cache.entries.len(), 0);
+    }
+
+    #[test]
+    fn remove_contract_drops_evicted_contract_immediately() {
+        let cache = BroadcastDedupCache::new();
+        let now = Instant::now();
+        let a = key(12);
+        assert!(!cache.check_and_insert(&a, b"payload", true, now));
+        assert_eq!(cache.entries.len(), 1);
+        cache.remove_contract(&a);
+        assert_eq!(cache.entries.len(), 0);
+    }
+
+    #[test]
+    fn check_and_insert_caps_distinct_contracts_and_sweeps_expired() {
+        let cache = BroadcastDedupCache::new();
+        let t0 = Instant::now();
+        for i in 0..(super::DEDUP_MAX_CONTRACTS + 25) {
+            let mut id_bytes = [0u8; 32];
+            id_bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            let k = ContractKey::from_id_and_code(
+                ContractInstanceId::new(id_bytes),
+                CodeHash::new([0x55; 32]),
+            );
+            assert!(!cache.check_and_insert(&k, b"p", true, t0));
+        }
+        assert_eq!(cache.entries.len(), super::DEDUP_MAX_CONTRACTS);
+
+        // Once expired, inserting a new contract sweeps stale entries and shrinks.
+        let t_later = t0 + super::DEDUP_TTL + std::time::Duration::from_secs(1);
+        let fresh = key(200);
+        assert!(!cache.check_and_insert(&fresh, b"p", true, t_later));
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.entries.contains_key(&fresh));
     }
 }

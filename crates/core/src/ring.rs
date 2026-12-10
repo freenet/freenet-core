@@ -1510,6 +1510,31 @@ impl Ring {
         state.current_backoff = (state.current_backoff * 2).min(Self::MAX_CONTRACT_CONNECT_BACKOFF);
     }
 
+    /// Drop `contract_connect_backoff` entries for contracts no longer hosted
+    /// locally, preventing evicted contracts from remaining in the map forever.
+    fn prune_contract_connect_backoff(&self, hosted: &[ContractKey]) {
+        let mut backoff = self.contract_connect_backoff.lock();
+        if backoff.is_empty() {
+            return;
+        }
+        if hosted.is_empty() {
+            backoff.clear();
+            return;
+        }
+        let hosted_set: std::collections::HashSet<&ContractKey> = hosted.iter().collect();
+        backoff.retain(|k, _| hosted_set.contains(k));
+    }
+
+    /// Periodic wrapper that avoids querying `hosting_contract_keys()` when
+    /// `contract_connect_backoff` is already empty.
+    fn prune_stale_contract_connect_backoff(&self) {
+        if self.contract_connect_backoff.lock().is_empty() {
+            return;
+        }
+        let hosted = self.hosting_contract_keys();
+        self.prune_contract_connect_backoff(&hosted);
+    }
+
     /// Periodic task: when this peer is a subscription root for a contract,
     /// initiate a CONNECT toward the contract's ring location to merge
     /// disconnected subscription subtrees.
@@ -1540,6 +1565,7 @@ impl Ring {
             }
 
             let contracts = ring.hosting_contract_keys();
+            ring.prune_contract_connect_backoff(&contracts);
             if contracts.is_empty() {
                 continue;
             }
@@ -1704,6 +1730,7 @@ impl Ring {
             ring.stranded_recovery_limiter.cleanup();
             ring.contract_ban_list.cleanup();
             ring.broken_invariants.cleanup();
+            ring.prune_stale_contract_connect_backoff();
         }
     }
 
@@ -9234,6 +9261,63 @@ mod k_closest_source_tests {
             ring.hosting_manager.resident_overhead_budget_bytes() > desktop_capped_budget,
             "a desktop peer's hosting budget must not be capped by the 512 MiB desktop profile"
         );
+        ring.trigger_shutdown();
+    }
+
+    #[tokio::test]
+    async fn contract_connect_backoff_prunes_evicted_contracts() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = crate::config::ConfigArgs {
+            mode: Some(crate::contract::OperationMode::Local),
+            config_paths: crate::config::ConfigPathsArgs {
+                config_dir: Some(dir.path().to_path_buf()),
+                data_dir: Some(dir.path().to_path_buf()),
+                log_dir: Some(dir.path().to_path_buf()),
+            },
+            ..Default::default()
+        };
+        let cfg = args.build().await.unwrap();
+        let node_cfg = crate::node::NodeConfig::new(cfg).await.unwrap();
+        let (_event_loop_rx, event_loop_tx) = crate::node::event_loop_notification_channel();
+        let conn_mgr = crate::ring::ConnectionManager::new(&node_cfg);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let ring = crate::ring::Ring::new(
+            &node_cfg,
+            event_loop_tx,
+            crate::tracing::DynamicRegister::new(vec![]),
+            false,
+            conn_mgr,
+            &task_monitor,
+        )
+        .expect("build Ring");
+
+        let kept = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+            freenet_stdlib::prelude::ContractInstanceId::new([1u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([1u8; 32]),
+        );
+        let evicted = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+            freenet_stdlib::prelude::ContractInstanceId::new([2u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([2u8; 32]),
+        );
+
+        ring.record_contract_connect_attempt(&kept);
+        ring.record_contract_connect_attempt(&evicted);
+        assert_eq!(ring.contract_connect_backoff.lock().len(), 2);
+
+        // Pruning against the currently hosted set drops evicted contracts
+        // while keeping active ones.
+        ring.prune_contract_connect_backoff(&[kept]);
+        {
+            let backoff = ring.contract_connect_backoff.lock();
+            assert_eq!(backoff.len(), 1);
+            assert!(backoff.contains_key(&kept));
+            assert!(!backoff.contains_key(&evicted));
+        }
+
+        // When no contracts are hosted, pruning empties the map completely.
+        ring.prune_stale_contract_connect_backoff();
+        assert_eq!(ring.contract_connect_backoff.lock().len(), 0);
+
         ring.trigger_shutdown();
     }
 

@@ -516,6 +516,12 @@ fn peer_interest_hash_view_bytes(view: &Arc<PeerInterestHashView>) -> usize {
 /// which is safe.
 const RESYNC_THROTTLE_CACHE_SIZE: usize = 4096;
 
+/// Bounded capacity for proactive summary-notification throttle timestamps.
+const SUMMARY_NOTIFY_THROTTLE_CACHE_SIZE: usize = 4096;
+
+/// Minimum interval between proactive summary notifications for the same contract.
+const SUMMARY_NOTIFY_MIN_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Bound on the number of peers tracked by the periodic summary rotation
 /// cursor (#5155; every peer since #5238, not just the full-bytes minority).
 /// Keyed by remote peer, so it MUST be bounded — see the per-key-collection
@@ -1455,9 +1461,10 @@ pub struct InterestManager<T: TimeSource> {
 
     /// Throttle timestamps for proactive summary notifications.
     /// After applying a broadcast update, we notify interested peers of our new summary
-    /// so they can skip sending us data we already have. This DashMap tracks the last
-    /// notification time per contract to avoid flooding (minimum 100ms interval).
-    summary_notify_timestamps: DashMap<ContractKey, Instant>,
+    /// so they can skip sending us data we already have. Bounded LRU so unhosted or
+    /// churned contract keys cannot grow it without limit; expired entries (>100ms)
+    /// are also pruned during periodic interest sweeps.
+    summary_notify_timestamps: Mutex<LruCache<ContractKey, Instant>>,
 
     /// Deferred interest removals for disconnected peers.
     ///
@@ -1669,7 +1676,10 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             full_state_sends: AtomicU64::new(0),
             delta_bytes_saved: AtomicU64::new(0),
             resync_requests_received: AtomicU64::new(0),
-            summary_notify_timestamps: crate::util::compact_dashmap(),
+            summary_notify_timestamps: Mutex::new(LruCache::sparse(
+                NonZeroUsize::new(SUMMARY_NOTIFY_THROTTLE_CACHE_SIZE)
+                    .expect("SUMMARY_NOTIFY_THROTTLE_CACHE_SIZE must be > 0"),
+            )),
             pending_removals: crate::util::compact_decision_dashmap(),
             resync_retry_slots: Arc::new(AtomicUsize::new(0)),
             resync_request_throttle: Mutex::new(LruCache::sparse(
@@ -3109,19 +3119,14 @@ impl<T: TimeSource + Sync> InterestManager<T> {
     /// are applied in rapid succession.
     pub fn should_send_summary_notification(&self, contract: &ContractKey) -> bool {
         let now = self.time_source.now();
-        let min_interval = Duration::from_millis(100);
-
-        let mut entry = self.summary_notify_timestamps.entry(*contract).or_insert(
-            // Use a timestamp far in the past so the first check always succeeds
-            now - min_interval - Duration::from_millis(1),
-        );
-
-        if now.duration_since(*entry.value()) >= min_interval {
-            *entry.value_mut() = now;
-            true
-        } else {
-            false
+        let mut timestamps = self.summary_notify_timestamps.lock();
+        if let Some(&last) = timestamps.peek(contract) {
+            if now.saturating_duration_since(last) < SUMMARY_NOTIFY_MIN_INTERVAL {
+                return false;
+            }
         }
+        timestamps.put(*contract, now);
+        true
     }
 
     /// RESERVE the per-(contract, target) queue-full `ResyncRequest` throttle
@@ -3624,6 +3629,19 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             self.remove_peer_interest_for(contract, peer, InterestRemovalCause::TtlExpiry);
         }
 
+        // Prune expired proactive summary-notification throttle entries from
+        // the LRU tail (oldest timestamps first).
+        {
+            let mut timestamps = self.summary_notify_timestamps.lock();
+            while let Some((_, &ts)) = timestamps.peek_lru() {
+                if now.saturating_duration_since(ts) >= SUMMARY_NOTIFY_MIN_INTERVAL {
+                    timestamps.pop_lru();
+                } else {
+                    break;
+                }
+            }
+        }
+
         if !expired.is_empty() {
             tracing::debug!(
                 expired_count = expired.len(),
@@ -3956,7 +3974,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         if !has_peer_interest && !has_local_interest {
             self.unindex_contract_hash(contract);
             // Clean up summary notification timestamp when no interest remains
-            self.summary_notify_timestamps.remove(contract);
+            self.summary_notify_timestamps.lock().pop(contract);
         }
     }
 
@@ -13378,5 +13396,46 @@ mod tests {
         );
         mgr.unregister_local_hosting(&k2);
         assert_eq!(mgr.current_interest_hashes_digest(), (0, 0));
+    }
+
+    #[test]
+    fn summary_notify_timestamps_is_bounded_and_swept_for_unhosted_contracts() {
+        let (mgr, time) = make_manager();
+        let count = SUMMARY_NOTIFY_THROTTLE_CACHE_SIZE + 104;
+        let mut last_key = None;
+        for i in 0..count {
+            let mut id_bytes = [0u8; 32];
+            id_bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            let key = ContractKey::from_id_and_code(
+                ContractInstanceId::new(id_bytes),
+                CodeHash::new([0xAA; 32]),
+            );
+            assert!(mgr.should_send_summary_notification(&key));
+            last_key = Some(key);
+        }
+
+        // Throttle must still suppress immediate duplicates for a recent key.
+        let recent = last_key.unwrap();
+        assert!(!mgr.should_send_summary_notification(&recent));
+
+        // Unhosted contracts never hit `cleanup_contract_if_no_interest`, so
+        // the map must still enforce an upper bound on distinct contracts.
+        assert!(
+            mgr.summary_notify_timestamps.lock().len() <= SUMMARY_NOTIFY_THROTTLE_CACHE_SIZE,
+            "summary_notify_timestamps grew to {} without bound",
+            mgr.summary_notify_timestamps.lock().len()
+        );
+
+        // Once the 100ms throttle window elapses, the periodic interest sweep
+        // must reclaim expired timestamps so the structure shrinks back to 0.
+        time.advance_time(Duration::from_millis(150));
+        mgr.sweep_expired_interests();
+        assert_eq!(
+            mgr.summary_notify_timestamps.lock().len(),
+            0,
+            "sweep_expired_interests must prune expired summary_notify_timestamps"
+        );
+        // After expiry, the same key is allowed again.
+        assert!(mgr.should_send_summary_notification(&recent));
     }
 }
