@@ -11482,15 +11482,16 @@ mod tests {
     /// Deterministic 5-node topology (`G`, `O`, `A`, `M`, `H`):
     /// - `O` (`+0.49`) connects only to `{A, G}` (partitioned from `M` and `H`).
     /// - `A` (`+0.10`) connects to `{O, M, G}` (partitioned from `H`).
-    /// - `M` (`-0.04`) and `H` (`+0.01`) are closest to `key_loc`; `H` PUTs a
-    ///   1 MiB incompressible state with valid WASM code (so GETs use the
-    ///   piped `ResponseCodeHashStreaming` path).
+    /// - `M` (`-0.04`) and `H` (`+0.01`) are closest to `key_loc`; `M` PUTs a
+    ///   1 MiB incompressible state with valid WASM code (which descends to `H`
+    ///   and stops there, so GETs use the piped `ResponseCodeHashStreaming`
+    ///   path).
     /// - `O`'s first GET routes to its closest neighbor `A` (`0.10 < 0.30`),
     ///   which forwards to `M` (`0.04 < 0.30`). After 256 KiB of QUIC data has
     ///   crossed `A <-> M`, that link permanently drops all QUIC datagrams,
     ///   cancelling `A`'s inbound stream and its piped stream to `O` while
     ///   `O <-> A` remains connected.
-    /// - `O` must detect the cancelled stream, exclude `A` from
+    /// - `O` must detect the cancelled stream, exclude `A` via
     ///   `first_hop_exclusions`, re-issue the GET through `G -> H`, and store
     ///   the full 1 MiB state.
     #[test]

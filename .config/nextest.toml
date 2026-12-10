@@ -40,6 +40,13 @@ filter = "test(large_get_body_outlasting_relay_deadline_succeeds_through_relays_
 slow-timeout = { period = "300s", terminate-after = 2 }
 retries = 0
 
+# #6756: deterministic 5-node Turmoil simulation (fixed seed) cutting a relay
+# link mid-stream during a 1 MiB piped code-hash GET. No retries: deterministic
+# runs should fail immediately rather than being retried.
+[[profile.ci.overrides]]
+filter = "test(large_get_survives_mid_stream_relay_drop_6756)"
+retries = 0
+
 # #6237 merge-budget sims (non_settling_contract_is_bounded_by_merge_budget and
 # its _streaming variant): a 12-node / 2-gateway Turmoil simulation of 300
 # iterations with a quarter of contracts made non-settling, each run alone in a
