@@ -14206,8 +14206,8 @@ shutdown-drain-secs = 42
     #[tokio::test]
     async fn report_redaction_classifies_every_emitted_key() {
         use report_redaction::{
-            KNOWN_REDACTED_CONFIG_KEYS, REDACTED, SAFE_CONFIG_KEYS, normalize_config_key,
-            redact_config,
+            KNOWN_REDACTED_CONFIG_KEYS, LOCAL_ONLY_ADDRESS_KEYS, REDACTED, SAFE_CONFIG_KEYS,
+            normalize_config_key, redact_config,
         };
         let temp_dir = tempfile::tempdir().unwrap();
         let base = clap_bare_args(temp_dir.path()).build().await.unwrap();
@@ -14222,15 +14222,20 @@ shutdown-drain-secs = 42
             KNOWN_REDACTED_CONFIG_KEYS.iter().map(|(k, _)| *k).collect();
 
         for key in &emitted_keys {
-            let safe = SAFE_CONFIG_KEYS.contains(&key.as_str());
-            let redacted = known_redacted.contains(&key.as_str());
-            assert!(
-                safe != redacted,
-                "`{key}` must be in exactly one of SAFE_CONFIG_KEYS and \
-                 KNOWN_REDACTED_CONFIG_KEYS (safe: {safe}, redacted: {redacted})"
+            let classes = [
+                SAFE_CONFIG_KEYS.contains(&key.as_str()),
+                LOCAL_ONLY_ADDRESS_KEYS.contains(&key.as_str()),
+                known_redacted.contains(&key.as_str()),
+            ];
+            assert_eq!(
+                classes.iter().filter(|c| **c).count(),
+                1,
+                "`{key}` must be in exactly one of SAFE_CONFIG_KEYS, \
+                 LOCAL_ONLY_ADDRESS_KEYS and KNOWN_REDACTED_CONFIG_KEYS \
+                 (in: {classes:?})"
             );
         }
-        for key in SAFE_CONFIG_KEYS {
+        for key in SAFE_CONFIG_KEYS.iter().chain(LOCAL_ONLY_ADDRESS_KEYS) {
             assert!(
                 emitted_keys.iter().any(|k| k == key),
                 "allowlisted `{key}` is not a key the node writes"
