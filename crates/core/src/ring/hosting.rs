@@ -155,6 +155,14 @@ pub(crate) const WRITE_ADMISSION_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 // `recompute_effective_budget` for when deletion lags).
 const _: () = assert!(WRITE_ADMISSION_HEADROOM_BYTES < SHRINK_PACE_MIN_STEP_BYTES);
 
+// Any single state must fit in the headroom (#4868). With at least
+// `SHRINK_PACE_MIN_FREE_DISK_BYTES` free, once the sweep's evictions have been
+// reclaimed and on-disk usage is back within the disk budget, a full-state
+// repair of a refused growth then fits, though other writes can still take the
+// room first. A larger state limit or a smaller headroom would leave a contract
+// whose growth can never be repaired on a node at its budget.
+const _: () = assert!(crate::wasm_runtime::MAX_STATE_SIZE as u64 <= WRITE_ADMISSION_HEADROOM_BYTES);
+
 /// The state budget to install this sweep: `target`, raised so that at most
 /// one pace step of hosted state is shed per sweep when `target` is below what
 /// the node holds.
@@ -1890,10 +1898,16 @@ impl HostingManager {
     /// hosted or unhosted by a hosting-cache read just after the verdict (a
     /// contract evicted or admitted in between gets the other label). A
     /// refused relayed UPDATE is dropped and, while the local copy exists, the
-    /// full-state heal that would repair it goes through this same gate, so on
-    /// a node held at its budget a copy can stay stale until something else
-    /// frees room. A shrinking or size-holding write is admitted and not
-    /// counted.
+    /// full-state heal that would repair it goes through this same gate. With
+    /// at least [`SHRINK_PACE_MIN_FREE_DISK_BYTES`] free, the heal fits once
+    /// the sweep's evictions are deleted and on-disk usage is back within the
+    /// disk budget, because any single state's growth fits in the write
+    /// headroom. Until then it is refused: evicted state whose deletion is
+    /// deferred or fails still counts here. With less free disk the gate is
+    /// the budget itself and eviction holds state there, so a heal whose growth
+    /// exceeds the room the sweep leaves is refused on every tick and the copy
+    /// stays stale (#4868, open). A shrinking or size-holding write is admitted
+    /// and not counted.
     pub(crate) fn admit_state_update(
         &self,
         key: &ContractKey,
@@ -12583,6 +12597,132 @@ mod shrink_pacing_tests {
             before.difference(&after).next().is_some(),
             "an unsubscribed copy must have been shed to make room"
         );
+    }
+
+    /// #4868: on a node held at its disk budget, contracts that keep growing
+    /// must converge. Growth lands within the write headroom until the
+    /// headroom is used up; the next growing UPDATE is refused and, being a
+    /// relayed UPDATE, dropped. The repair is a full-state resync of the same
+    /// size, which goes through the same gate. Once the maintenance tick has
+    /// shed lower-value copies AND their deletion has reached the disk
+    /// tracker, that repair must be admitted. Before the headroom (#6650) the
+    /// gate sat at the budget and eviction held state at the budget, so the
+    /// repair was refused at every tick and the copy stayed stale.
+    ///
+    /// Scope: this holds only while the mount has
+    /// [`SHRINK_PACE_MIN_FREE_DISK_BYTES`] free. Below that the gate is the
+    /// budget itself and a repair larger than the slack the sweep leaves is
+    /// refused on every tick.
+    ///
+    /// Every state stays within `MAX_STATE_SIZE`, which the executor checks
+    /// before this gate, so one contract cannot use the whole headroom: the
+    /// refusal needs several contracts growing within one sweep interval.
+    #[tokio::test]
+    async fn a_refused_growth_heals_after_the_next_sweep_on_a_node_at_its_cap() {
+        let dir = crate::util::tests::get_temp_dir();
+        let cap = GIB;
+        let available = 100 * GIB;
+        let max_state = crate::wasm_runtime::MAX_STATE_SIZE as u64;
+        // Each grown state is under the executor's size limit.
+        let grown = max_state - 10 * MIB;
+        // 102 contracts of 10 MiB: 1020 MiB held, 4 MiB under the cap.
+        let manager = restored_node(&dir, 102, cap).await;
+        manager.seed_disk_tracker_for_test(
+            manager
+                .hosting_contract_keys()
+                .into_iter()
+                .map(|k| (k, CONTRACT_BYTES)),
+        );
+        assert_eq!(
+            manager.recompute_effective_budget(available),
+            Some(cap),
+            "not shrinking: the cap is installed"
+        );
+
+        // Mid-ranked contracts this node's client subscribes to, so the sweep
+        // must shed unsubscribed copies rather than them (recency alone would
+        // not keep a mid-ranked contract).
+        let growing: Vec<ContractKey> = (50..55).map(key).collect();
+        for k in &growing {
+            assert!(manager.is_hosting_contract(k));
+            manager.add_client_subscription(k.id(), crate::client_events::ClientId::next());
+        }
+
+        // What `Ring::commit_state_write` does after an admitted UPDATE.
+        let commit = |k: &ContractKey, size: u64| {
+            let generation = manager.bump_state_generation(k);
+            manager.refresh_cache_after_write(k, generation, size);
+            manager.record_state_write(k, size);
+        };
+
+        // Grow one contract after another until the gate refuses one: 4 MiB
+        // of slack plus 64 MiB of headroom admits two growths of 30 MiB.
+        let mut admitted = 0;
+        let refused = growing
+            .iter()
+            .copied()
+            .find(|k| {
+                if manager.admit_state_update(k, grown).is_ok() {
+                    commit(k, grown);
+                    admitted += 1;
+                    false
+                } else {
+                    true
+                }
+            })
+            .expect("the gate must refuse growth once the headroom is used");
+        assert_eq!(
+            admitted, 2,
+            "a node at its cap admits growth up to the write headroom"
+        );
+        assert_eq!(manager.refused_growth_counts().hosted, 1);
+        let refused_before_heal = manager.refused_growth_counts().total;
+
+        // The maintenance tick sheds copies to bring state back to the cap.
+        let swept = manager.sweep_expired_hosting();
+        assert!(
+            !swept.expired.is_empty(),
+            "the sweep must shed copies to bring state back to the cap"
+        );
+        for (evicted, _) in &swept.expired {
+            assert!(
+                !growing.contains(evicted),
+                "a subscribed contract must be kept"
+            );
+        }
+        manager
+            .recompute_effective_budget(available)
+            .expect("seeded tracker");
+        // Reclamation runs on the executor after the sweep, so until it
+        // completes the evicted bytes still count and a repair waits.
+        assert!(
+            manager.admit_state_update(&refused, grown).is_err(),
+            "before the evicted bytes are deleted the repair is still refused"
+        );
+        let refused_before_heal = refused_before_heal + 1;
+
+        // Reclamation deletes the evicted state.
+        for (evicted, _) in &swept.expired {
+            manager.record_state_removed(evicted);
+        }
+
+        // The repair: a full-state resync carrying the refused state.
+        assert!(
+            manager.admit_state_update(&refused, grown).is_ok(),
+            "the heal for a refused growth must be admitted once eviction is reclaimed"
+        );
+        assert_eq!(
+            manager.refused_growth_counts().total,
+            refused_before_heal,
+            "the admitted heal must not be counted as refused"
+        );
+        commit(&refused, grown);
+        manager.sweep_expired_hosting();
+        for k in &growing {
+            assert!(manager.is_hosting_contract(k));
+        }
+        assert_eq!(manager.hosting_contract_size(&refused), grown);
+        assert!(held_bytes(&manager) <= cap, "the cap still holds");
     }
 
     /// A refused growth is counted once in the total, and also in the hosted
