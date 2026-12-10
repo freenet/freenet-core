@@ -833,13 +833,23 @@ impl ConfigArgs {
                                     match toml::Value::Table(stripped.clone()).try_into::<Config>()
                                     {
                                         Ok(config) => (config, stripped, stale_only),
-                                        Err(_) => (
-                                            toml::Value::Table(table.clone())
-                                                .try_into::<Config>()
-                                                .map_err(invalid_data)?,
-                                            table,
-                                            UnsetKeys::none(),
-                                        ),
+                                        Err(_) => match toml::Value::Table(table.clone())
+                                            .try_into::<Config>()
+                                        {
+                                            Ok(config) => (config, table, UnsetKeys::none()),
+                                            // The file does not parse at all.
+                                            // Report the error from the text,
+                                            // which carries its line and
+                                            // column; the table-level parse
+                                            // loses them.
+                                            Err(error) => {
+                                                return Err(invalid_data(
+                                                    toml::from_str::<Config>(&content)
+                                                        .err()
+                                                        .unwrap_or(error),
+                                                ));
+                                            }
+                                        },
                                     }
                                 }
                             }
