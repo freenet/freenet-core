@@ -46,9 +46,11 @@ upstream reply); GET/PUT/SUBSCRIBE share the retry driver. GET's
 client and sub-op drivers enter the loop via
 `get/op_ctx_task.rs::drive_get_with_assembly_retry`, which treats a
 post-terminal stream-assembly failure as a retryable attempt failure
-(#4345) — post-terminal side effects that can fail retryably belong in
-such a wrapper, never inside the loop's Terminal arm (pinned by
-`drive_retry_loop_terminal_arm_does_not_call_advance`).
+(#4345) and grants a bounded stream-recovery budget
+(`MAX_STREAM_ASSEMBLY_RETRIES`, `STREAM_RECOVERY_ROUTING_BUDGET`) plus
+first-hop exclusion for failed streams (#6756): post-terminal side effects
+that can fail retryably belong in such a wrapper, never inside the loop's
+Terminal arm (pinned by `drive_retry_loop_terminal_arm_does_not_call_advance`).
 
 ## Route-outcome labelling (#5657)
 
@@ -129,28 +131,33 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     labelling, so it does not follow the kill switch: with retry diversity
     (#5660) the loopback relay's pick often differs from `current_target`, and
     the stream is registered under the hop it actually came from.
-  → GET retry diversity (#5660): the peers that answered NotFound in this
-    operation are excluded from the originator-loopback relay's own
-    first-hop pick only, handed over through `AttemptHopRegistry`, and are
-    never carried in the forwarded visited bloom. A relay also answers
-    NotFound when its own downstream send fails or its connection drops, so a
-    whole-path exclusion could cut a single-host contract off behind one
-    flapping peer. If the exclusions leave no candidate, the relay ignores
-    them. Once the driver's own guesses run out (rings of three peers or
-    fewer), `advance` chooses each remaining attempt's first hop itself and
-    pins it for the loopback relay (`fallback_target`), so the router's
-    ranking cannot reorder the choice. Every connected peer that failed once
-    without answering NotFound gets its second attempt before any
-    never-asked peer is tried, earliest-asked first: so with two such peers
-    and one attempt left the earlier-asked one wins, and with two such peers
-    a never-asked peer, even one that connected late, can go unasked. The
+  → GET retry diversity (#5660, #6756): the peers that answered NotFound in
+    this operation, as well as first hops whose streamed reply failed assembly
+    or code resolution (`failed_stream_hops`), are included in
+    `first_hop_exclusions()` (omitting an intentionally pinned fallback hop so
+    the relay's pin-not-excluded invariant holds) and handed to the
+    originator-loopback relay through `AttemptHopRegistry`; they are never
+    carried in the forwarded visited bloom. A relay also answers NotFound when
+    its own downstream send fails or its connection drops, so a whole-path
+    exclusion could cut a single-host contract off behind one flapping peer.
+    If the exclusions leave no candidate, the relay ignores them. Once the
+    driver's own guesses run out (rings of `retry_limit` peers or fewer: up to
+    3 for normal GETs, and up to 9 during bounded stream-assembly recovery),
+    `advance` chooses each remaining attempt's first hop itself and pins it
+    for the loopback relay (`fallback_target`), so the router's ranking cannot
+    reorder the choice. `fallback_target` picks in three tiers: (1) connected
+    peers that failed once without answering NotFound and without failing a
+    stream (earliest-asked first), (2) never-asked ring peers (excluding
+    `asked_hops` and `failed_stream_hops`), and (3) transient
+    `failed_stream_hops` (excluding `PayloadInvalid` and `Deserialize`) with
+    fewer than `FALLBACK_MAX_ASKS_PER_PEER` attempts as a last resort. The
     relay honours the pin only while the peer passes `first_hop_candidate`
     (connected and not transient; readiness is not enforced). A peer given
-    `FALLBACK_MAX_ASKS_PER_PEER` attempts is not chosen again and is
-    excluded from the relay's own pick, so after the guesses run out the
-    fallback re-asks each peer at most once. A local infra retry (a
-    callback dropped on this node, within `MAX_INFRA_RETRIES`) does not
-    count as an attempt on the peer; one beyond that budget does.
+    `FALLBACK_MAX_ASKS_PER_PEER` attempts is not chosen again and is excluded
+    from the relay's own pick, so after the guesses run out the fallback
+    re-asks each peer at most once. A local infra retry (a callback dropped on
+    this node, within `MAX_INFRA_RETRIES`) does not count as an attempt on the
+    peer; one beyond that budget does.
   → A client GET whose first hop's connection was closed for silence while
     it held an attempt (#6637) does not end when its retries run out.
     "Closed for silence" is recorded at the prune sites in `ring.rs`
@@ -171,7 +178,8 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     third attempt), or the GET ends if there is none. Attempts after the
     wait time out by the budget (`attempt_timeout`); such a cut-short
     timeout is not blamed on its hop (`blames_timed_out_hop`), and `advance`
-    ends the GET once less than `LOST_ROUTE_MIN_ATTEMPT` is left. Sub-op
+    (as well as `advance_after_stream_failure`) ends the GET once less than
+    `LOST_ROUTE_MIN_ATTEMPT` is left. Sub-op
     GETs never wait. This is what lets a GET survive the native dark-path
     rule closing the path to a silent single host: its other retries go to
     peers whose paths to that host are closing too, and each answers

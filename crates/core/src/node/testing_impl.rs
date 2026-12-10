@@ -11476,6 +11476,275 @@ mod tests {
         );
     }
 
+    /// #6756 (a): a large streamed GET survives a relay link going silent
+    /// mid-stream and completes via an alternative route.
+    ///
+    /// Deterministic 5-node topology (`G`, `O`, `A`, `M`, `H`):
+    /// - `O` (`+0.49`) connects only to `{A, G}` (partitioned from `M` and `H`).
+    /// - `A` (`+0.10`) connects to `{O, M, G}` (partitioned from `H`).
+    /// - `M` (`-0.04`) and `H` (`+0.01`) are closest to `key_loc`; `M` PUTs a
+    ///   1 MiB incompressible state with valid WASM code (which descends to `H`
+    ///   and stops there, so GETs use the piped `ResponseCodeHashStreaming`
+    ///   path).
+    /// - `O`'s first GET routes to its closest neighbor `A` (`0.10 < 0.30`),
+    ///   which forwards to `M` (`0.04 < 0.30`). After 256 KiB of QUIC data has
+    ///   crossed `A <-> M`, that link permanently drops all QUIC datagrams,
+    ///   cancelling `A`'s inbound stream and its piped stream to `O` while
+    ///   `O <-> A` remains connected.
+    /// - `O` must detect the cancelled stream, exclude `A` via
+    ///   `first_hop_exclusions`, re-issue the GET through `G -> H`, and store
+    ///   the full 1 MiB state.
+    #[test]
+    fn large_get_survives_mid_stream_relay_drop_6756() {
+        use crate::simulation::{FaultConfig, Partition};
+        const SEED: u64 = 0x6756_A000_0001;
+        const STATE_BYTES: usize = 1 << 20;
+        const CUT_AFTER_BYTES: u64 = 256 * 1024;
+        const NETWORK: &str = "large-get-mid-stream-drop-6756";
+
+        crate::config::GlobalRng::set_seed(SEED);
+
+        // Incompressible payload so wire compression cannot shrink it below
+        // CUT_AFTER_BYTES.
+        let mut x: u64 = 0x5EED_6756 | 1;
+        let mut state = Vec::with_capacity(STATE_BYTES + 8);
+        while state.len() < STATE_BYTES {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            state.extend_from_slice(&x.to_le_bytes());
+        }
+        state.truncate(STATE_BYTES);
+
+        // Valid WASM module without debug sections so holders answer with
+        // `ResponseCodeHashStreaming` piped through relays (0.2.175 path).
+        const PAD: usize = 128 * 1024;
+        let mut module = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let name = b"pad";
+        let section_len = 1 + name.len() + PAD;
+        module.push(0x00);
+        let mut n = section_len;
+        loop {
+            let byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                module.push(byte);
+                break;
+            }
+            module.push(byte | 0x80);
+        }
+        module.push(name.len() as u8);
+        module.extend_from_slice(name);
+        module.extend(std::iter::repeat_n(0xA7u8, PAD));
+        assert!(crate::contract::wasm_is_valid_without_debug_sections(&module).is_ok());
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            Arc::new(ContractCode::from(module)),
+            Parameters::from(vec![0x56]),
+        )));
+        let key = contract.key();
+        let key_loc = Location::from(&key).as_f64();
+        let wrap = |v: f64| v.rem_euclid(1.0);
+
+        let gw_locs = [wrap(key_loc - 0.30)];
+        // 1 = Requester (O), 2 = RelayA (A), 3 = MidRelay (M), 4 = Holder (H)
+        let node_locs = [
+            wrap(key_loc + 0.49),
+            wrap(key_loc + 0.10),
+            wrap(key_loc - 0.04),
+            wrap(key_loc + 0.01),
+        ];
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (sim, gw, requester, relay_a, mid_relay, holder) = rt.block_on(async {
+            let mut sim = SimNetwork::new_with_peer_locations(
+                NETWORK, 10, 7, 6, 5, SEED, &gw_locs, &node_locs,
+            )
+            .await;
+            sim.with_udp_connect();
+            sim.enable_gateway_ack_version();
+            sim.with_streaming_threshold(64 * 1024);
+            sim.with_connect_backoff_base(Duration::from_secs(1));
+            sim.with_controlled_op_interval(Duration::from_secs(30));
+            sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
+
+            let labels = labels_in_order(&sim);
+            for label in &labels {
+                sim.with_node_transport_quic(label, "prefer");
+                sim.with_node_quic_data_percent(label, 100);
+            }
+            sim.with_quic_idle_timeout(Duration::from_secs(60));
+
+            let gw = NodeLabel::gateway(NETWORK, 0);
+            let requester = NodeLabel::node(NETWORK, 1);
+            let relay_a = NodeLabel::node(NETWORK, 2);
+            let mid_relay = NodeLabel::node(NETWORK, 3);
+            let holder = NodeLabel::node(NETWORK, 4);
+
+            // Prevent under-connected PUT forwarding from pushing the PUT past
+            // MidRelay onto RelayA/Requester before the GET even runs.
+            sim.with_node_relay_ready_connections(&holder, 2);
+            sim.with_node_relay_ready_connections(&mid_relay, 2);
+            sim.with_node_relay_ready_connections(&relay_a, 2);
+            sim.with_node_relay_ready_connections(&gw, 2);
+
+            let addr = |label: &NodeLabel| sim.node_address(label).expect("peer address");
+            let (a_o, a_a, a_m, a_h) = (
+                addr(&requester),
+                addr(&relay_a),
+                addr(&mid_relay),
+                addr(&holder),
+            );
+
+            // Fix the graph: O connects only to {A, G}; A connects only to
+            // {O, M, G} (not H).
+            sim.with_fault_injection(
+                FaultConfig::builder()
+                    .fixed_latency(Duration::from_millis(20))
+                    .partition(
+                        Partition::new(
+                            [a_o].into_iter().collect(),
+                            [a_m, a_h].into_iter().collect(),
+                        )
+                        .permanent(0),
+                    )
+                    .partition(
+                        Partition::new([a_a].into_iter().collect(), [a_h].into_iter().collect())
+                            .permanent(0),
+                    )
+                    .build(),
+            );
+            sim.wait_for_links_before_ops(
+                vec![
+                    (requester.clone(), relay_a.clone()),
+                    (requester.clone(), gw.clone()),
+                    (relay_a.clone(), mid_relay.clone()),
+                    (mid_relay.clone(), holder.clone()),
+                    (gw.clone(), holder.clone()),
+                ],
+                Duration::from_secs(120),
+            );
+            // Silence the relay_a <-> mid_relay link mid-stream after 256 KiB.
+            sim.drop_quic_datagrams_between_after(
+                &relay_a,
+                &mid_relay,
+                Duration::ZERO,
+                CUT_AFTER_BYTES,
+            );
+            (sim, gw, requester, relay_a, mid_relay, holder)
+        });
+        drop(rt);
+
+        let warm_up = SimOperation::create_test_contract(0x6D);
+        let operations = vec![
+            // Warm up QUIC data paths before the large transfer.
+            ScheduledOperation::new(
+                mid_relay.clone(),
+                SimOperation::Put {
+                    contract: warm_up,
+                    state: vec![1; 64],
+                    subscribe: false,
+                },
+            ),
+            // Originate PUT from MidRelay (-0.04) so it descends to Holder
+            // (+0.01) and terminates there without touching RelayA or
+            // Requester before the GET runs.
+            ScheduledOperation::new(
+                mid_relay.clone(),
+                SimOperation::Put {
+                    contract,
+                    state: state.clone(),
+                    subscribe: false,
+                },
+            ),
+            ScheduledOperation::new(
+                requester.clone(),
+                SimOperation::Get {
+                    contract_id: *key.id(),
+                    return_contract_code: false,
+                    subscribe: false,
+                },
+            ),
+        ];
+
+        let result = sim.run_controlled_simulation(
+            SEED,
+            operations,
+            Duration::from_secs(450),
+            Duration::from_secs(90),
+        );
+        assert!(
+            result.turmoil_result.is_ok(),
+            "simulation failed: {:?}",
+            result.turmoil_result.err()
+        );
+        let requester_retries = result
+            .node_rings
+            .get(&requester)
+            .map(|ring| {
+                ring.relay_code_hash_streams
+                    .get_assembly_retries
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .unwrap_or(0);
+        let relay_a_piped = result
+            .node_rings
+            .get(&relay_a)
+            .map(|ring| {
+                ring.relay_code_hash_streams
+                    .piped
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .unwrap_or(0);
+        let gw_piped = result
+            .node_rings
+            .get(&gw)
+            .map(|ring| {
+                ring.relay_code_hash_streams
+                    .piped
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .unwrap_or(0);
+        let holder_got = result
+            .node_storages
+            .get(&holder)
+            .and_then(|s| s.get_stored_state(&key))
+            .map(|s| s.as_ref() == state.as_slice());
+        let got = result
+            .node_storages
+            .get(&requester)
+            .and_then(|s| s.get_stored_state(&key))
+            .map(|s| s.as_ref() == state.as_slice());
+
+        assert_eq!(
+            holder_got,
+            Some(true),
+            "premise: Holder must store the PUT state so the alternative G -> H route can serve it"
+        );
+        assert_eq!(
+            relay_a_piped, 1,
+            "first GET attempt must stream through RelayA once before the cut without re-piping it \
+             (relay_a_piped={relay_a_piped}, gw_piped={gw_piped}, mid_relay={mid_relay:?})"
+        );
+        assert_eq!(
+            requester_retries, 1,
+            "mid-stream relay drop must trigger one stream-assembly recovery retry on requester \
+             (requester_retries={requester_retries}, relay_a_piped={relay_a_piped}, gw_piped={gw_piped})"
+        );
+        assert!(
+            gw_piped >= 1,
+            "recovery retry must switch to alternative route via gateway instead of stalling on RelayA \
+             (gw_piped={gw_piped}, relay_a_piped={relay_a_piped}, requester_retries={requester_retries})"
+        );
+        assert_eq!(
+            got,
+            Some(true),
+            "requester must receive the full 1 MiB state via the alternative route after RelayA's mid-stream drop"
+        );
+    }
+
     #[tokio::test]
     async fn new_with_peer_locations_places_gateways_and_nodes_deterministically() {
         let ring_dist = |a: f64, b: f64| {
