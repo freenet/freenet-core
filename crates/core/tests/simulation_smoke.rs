@@ -16,6 +16,34 @@ use freenet::dev_tool::SimNetwork;
 use std::collections::HashMap;
 use std::time::Duration;
 
+/// The simulation hooks (fault-delivery callback, NAT model and the rest) are
+/// compiled only with the library's `testing` feature. A `simulation_tests`
+/// build without it runs every fault-injection test against a fault-free
+/// network, so `simulation_tests` must imply `testing`.
+#[test]
+fn simulation_build_enables_the_testing_feature() {
+    assert!(
+        freenet::TESTING_FEATURE,
+        "simulation_tests was built without the `testing` feature"
+    );
+}
+
+/// CI always passes `simulation_tests,testing`, so the runtime check above
+/// cannot see the implication being dropped from the manifest. Pin it there.
+#[test]
+fn simulation_tests_feature_implies_testing_in_the_manifest() {
+    let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("read crates/core/Cargo.toml");
+    let line = manifest
+        .lines()
+        .find(|l| l.trim_start().starts_with("simulation_tests ="))
+        .expect("the simulation_tests feature is declared");
+    assert!(
+        line.contains("\"testing\""),
+        "simulation_tests must list \"testing\": {line}"
+    );
+}
+
 /// Helper to let tokio tasks run and process network messages.
 ///
 /// SimulationSocket uses VirtualTime internally for message delivery scheduling.
