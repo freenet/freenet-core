@@ -1648,9 +1648,10 @@ fn next_free_sim_port(peer_seed: u64, taken: &HashSet<u16>) -> u16 {
 
 /// For each target ring location, find a distinct IPv6-loopback port whose
 /// `Location::from_address((::1, port))` is closest (in ring distance) to that
-/// target. Used by [`SimNetwork::new_with_node_locations`] to place nodes at
-/// chosen locations without decoupling a peer's advertised location from its
-/// address-derived one.
+/// target. Used by [`SimNetwork::new_with_node_locations`] and
+/// [`SimNetwork::new_with_peer_locations`] to place peers at chosen locations
+/// without decoupling a peer's advertised location from its address-derived
+/// one.
 ///
 /// Ports are unique across the returned vector (a port already chosen for an
 /// earlier target is skipped for later targets), so the resulting peers occupy
@@ -1914,7 +1915,8 @@ pub struct SimNetwork {
     /// `Location::from_address(&addr)`, a pure function of the loopback port, so
     /// choosing the port chooses the location *consistently* (the address-derived
     /// location and the advertised `own_location` stay equal, exactly as the
-    /// default port path keeps them). Build via `new_with_node_locations`.
+    /// default port path keeps them). Build via `new_with_node_locations` or
+    /// `new_with_peer_locations`.
     node_port_override: Option<Vec<u16>>,
     /// QUIC datagram drop rules added by `drop_quic_datagrams_between`, kept
     /// here so replacing the fault injector (`with_fault_injection`,
@@ -2036,6 +2038,10 @@ impl SimNetwork {
     /// does not depend on where a seed's random gateway happens to land.
     /// Gateway and regular-node ports are allocated in one pass so all peer
     /// addresses remain distinct.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `gateway_target_locations` or `node_target_locations` is empty.
     #[allow(clippy::too_many_arguments)]
     pub async fn new_with_peer_locations(
         name: &str,
@@ -2050,6 +2056,7 @@ impl SimNetwork {
         let gateways = gateway_target_locations.len();
         let nodes = node_target_locations.len();
         assert!(gateways > 0, "should have at least one gateway");
+        assert!(nodes > 0, "should have at least one node");
         let combined: Vec<f64> = gateway_target_locations
             .iter()
             .chain(node_target_locations.iter())
@@ -2088,6 +2095,10 @@ impl SimNetwork {
         nat: Option<SimNat>,
     ) -> Self {
         assert!(nodes > 0);
+        debug_assert!(
+            nat.is_none() || (gateway_port_override.is_none() && node_port_override.is_none()),
+            "loopback_ports_for_locations targets [::1]:port, incompatible with SimNat ULA IPs"
+        );
 
         // Seed GlobalRng for deterministic location generation
         // This ensures Location::random() calls in config_gateways/config_nodes are deterministic
@@ -4489,7 +4500,8 @@ impl SimNetwork {
                 );
             }
             // Use an explicit per-node port when the test requested specific
-            // ring locations (see `new_with_node_locations`); otherwise the
+            // ring locations (see `new_with_node_locations` /
+            // `new_with_peer_locations`); otherwise the
             // deterministic derived port. Either way location is computed from
             // the address below, so it stays consistent with what other peers
             // compute from this peer's address.
@@ -11462,5 +11474,81 @@ mod tests {
              (piping relays: {piping_relays}, received: {received}, piped: {piped}, \
              served inline: {code_served_inline})"
         );
+    }
+
+    #[tokio::test]
+    async fn new_with_peer_locations_places_gateways_and_nodes_deterministically() {
+        let ring_dist = |a: f64, b: f64| {
+            let d = (a - b).abs();
+            d.min(1.0 - d)
+        };
+        let gw_targets = [0.10, 0.60];
+        let node_targets = [0.10, 0.35, 0.85];
+
+        let sim_a = SimNetwork::new_with_peer_locations(
+            "peer-locs-a",
+            10,
+            7,
+            6,
+            4,
+            0x1111,
+            &gw_targets,
+            &node_targets,
+        )
+        .await;
+        let sim_b = SimNetwork::new_with_peer_locations(
+            "peer-locs-b",
+            10,
+            7,
+            6,
+            4,
+            0x9999,
+            &gw_targets,
+            &node_targets,
+        )
+        .await;
+
+        let locs_a = sim_a.get_peer_locations();
+        let locs_b = sim_b.get_peer_locations();
+        assert_eq!(locs_a.len(), gw_targets.len() + node_targets.len());
+        assert_eq!(
+            locs_a, locs_b,
+            "peer locations must be independent of the simulation seed"
+        );
+
+        let all_targets: Vec<f64> = gw_targets.into_iter().chain(node_targets).collect();
+        for (idx, (&achieved, &target)) in locs_a.iter().zip(all_targets.iter()).enumerate() {
+            assert!(
+                ring_dist(achieved, target) < 1e-3,
+                "peer {idx}: achieved location {achieved} too far from target {target}"
+            );
+        }
+
+        // Single-pass port allocation keeps addresses distinct even when a
+        // gateway and a regular node share the exact same target (0.10).
+        let addrs_a: HashSet<SocketAddr> = sim_a.all_node_addresses().values().copied().collect();
+        assert_eq!(
+            addrs_a.len(),
+            all_targets.len(),
+            "all gateways and nodes must receive distinct addresses"
+        );
+        let addrs_b: HashSet<SocketAddr> = sim_b.all_node_addresses().values().copied().collect();
+        assert_eq!(addrs_a, addrs_b);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "should have at least one gateway")]
+    async fn new_with_peer_locations_panics_without_gateways() {
+        let _ =
+            SimNetwork::new_with_peer_locations("peer-locs-no-gw", 10, 7, 6, 4, 1, &[], &[0.25])
+                .await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "should have at least one node")]
+    async fn new_with_peer_locations_panics_without_nodes() {
+        let _ =
+            SimNetwork::new_with_peer_locations("peer-locs-no-nodes", 10, 7, 6, 4, 1, &[0.25], &[])
+                .await;
     }
 }

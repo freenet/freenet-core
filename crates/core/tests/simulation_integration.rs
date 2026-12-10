@@ -29793,6 +29793,8 @@ fn no_reachable_peer_fails(network: &'static str, seed: u64, streaming: bool, un
 
 /// What a deterministic streamed-PUT stop-rule simulation left behind.
 struct PutStopCloserRun {
+    /// Whether the gateway hosts the contract.
+    gw_hosts: bool,
     /// Whether the nearest-to-key node hosts the contract.
     nearest_hosts: bool,
     /// Whether the relay node hosts the contract.
@@ -29809,30 +29811,30 @@ struct PutStopCloserRun {
 
 /// Runs a 300 KiB streamed PUT on a fixed 6-peer topology (1 gateway + 5
 /// regular nodes) where every non-partitioned edge is verified by
-/// `wait_for_links_before_ops` before the PUT fires:
+/// `wait_for_links_before_ops` before the PUT fires. Exact edge set (enforced
+/// by permanent partitions at t = 0):
 ///
-/// ```text
-///   O (0.48) --- G (0.46) --- R (0.15) --- N (0.02)
-///      \            |  \     /  |  \      /
-///       \-----------+   F1(0.30) F2(0.35)
-/// ```
-///
-/// Exact edge set (enforced by permanent partitions at t = 0):
-/// - `O` connects only to `{G, R}`.
-/// - `F1` connects only to `{G, R}`.
-/// - `F2` connects only to `{G, R}`.
-/// - `N` connects only to `{G, R}`.
-/// - `G` and `R` connect to all five other peers.
+/// - `O` (`+0.49`) connects only to `{G, R}`.
+/// - `F1` (`+0.25`) connects only to `{G, R}`.
+/// - `F2` (`-0.35`) connects only to `{G, R}`.
+/// - `N` (`+0.02`) connects only to `{G, R}`.
+/// - `G` (`+0.42`) and `R` (`-0.15`) connect to all five other peers.
 ///
 /// With `cost_window = None` (control), the PUT takes `O -> R -> N` and stops
 /// at `N`. With `cost_window = Some(3)` (forced cost pick: farthest of the 3
 /// geometrically closest candidates), the PUT takes `O -> G -> F1 -> R`, so
-/// when it descends into `R` (`0.15 < 0.30`), `skip_list = {O, G, F1, R}`
+/// when it descends into `R` (`0.15 < 0.25`), `skip_list = {O, G, F1, R}`
 /// leaves `R` with exactly two candidates: `N` (`0.02`, strictly closer) and
 /// `F2` (`0.35`, strictly farther). The forced cost pick chooses `F2`; the
 /// strictly-closer override in `Ring::descended_closest_potentially_hosting`
 /// must replace `F2` with `N` so the streamed PUT continues to `N` instead of
 /// stopping at `R`.
+///
+/// Coverage given up relative to the old 24-node random mesh: ranking among
+/// multiple strictly-closer peers after narrowing (here `narrowed` has size 1,
+/// `[N]`; multi-closer ranking is covered by the `ring.rs` unit tests) and
+/// organic multi-hop 1.2 MB streaming pressure (covered by
+/// `test_every_origins_second_large_put_starts`).
 fn run_put_stop_closer_sim(seed: u64, cost_window: Option<usize>) -> PutStopCloserRun {
     use freenet::dev_tool::{Location, NodeLabel, ScheduledOperation, SimNetwork, SimOperation};
     use freenet::simulation::{FaultConfig, Partition};
@@ -29972,9 +29974,12 @@ fn run_put_stop_closer_sim(seed: u64, cost_window: Option<usize>) -> PutStopClos
         .expect("wait_for_links_before_ops must populate link_wait")
         .assert_formed();
 
-    // Per-thread counter: relies on `create_runtime` being current_thread.
-    // Every peer has >= 2 links with max 6 (floor ceil(6/3) = 2), so no peer
-    // is under-connected and every stop is the P3' stop rule's own.
+    // Per-thread counter: `run_controlled_simulation` drives Turmoil
+    // synchronously on the calling thread, so increments from every simulated
+    // peer land on this thread. Regular nodes keep `Ring::DEFAULT_MIN_CONNECTIONS`
+    // (25) with max 6, giving floor `ceil(min(25, 6) / 3) = 2` (gateway has
+    // min 6, max 6, floor 2). Every peer has >= 2 links, so no peer is
+    // under-connected and every stop is the P3' stop rule's own.
     assert_eq!(
         freenet::dev_tool::put_underconnected_forward_total_this_thread(),
         forwards_before,
@@ -29988,6 +29993,7 @@ fn run_put_stop_closer_sim(seed: u64, cost_window: Option<usize>) -> PutStopClos
     host_distances.sort_by(f64::total_cmp);
 
     PutStopCloserRun {
+        gw_hosts: result.is_node_hosting(&gw, &contract_key),
         nearest_hosts: result.is_node_hosting(&nearest, &contract_key),
         relay_hosts: result.is_node_hosting(&relay, &contract_key),
         far1_hosts: result.is_node_hosting(&far1, &contract_key),
@@ -30008,33 +30014,39 @@ fn run_put_stop_closer_sim(seed: u64, cost_window: Option<usize>) -> PutStopClos
 #[test_log::test]
 fn test_streamed_put_continues_while_a_closer_peer_exists() {
     const SEED: u64 = 0x6D57_0016;
-    let seed = SEED;
 
-    let control = run_put_stop_closer_sim(seed, None);
+    let control = run_put_stop_closer_sim(SEED, None);
     assert!(
-        control.nearest_hosts && control.relay_hosts && !control.far1_hosts && !control.far2_hosts,
-        "seed={seed:x}: control run must route O -> R -> N (hosts {:?})",
-        control.host_distances
+        control.nearest_hosts
+            && control.relay_hosts
+            && !control.gw_hosts
+            && !control.far1_hosts
+            && !control.far2_hosts,
+        "seed={SEED:x}: control run must route O -> R -> N (hosts {:?}, gw_hosts={})",
+        control.host_distances,
+        control.gw_hosts
     );
 
-    let forced = run_put_stop_closer_sim(seed, Some(3));
+    let forced = run_put_stop_closer_sim(SEED, Some(3));
     eprintln!(
-        "seed={seed:x}: forced PUT hosts at {:?} (nearest={}, relay={}, far1={}, far2={})",
+        "seed={SEED:x}: forced PUT hosts at {:?} (gw={}, nearest={}, relay={}, far1={}, far2={})",
         forced.host_distances,
+        forced.gw_hosts,
         forced.nearest_hosts,
         forced.relay_hosts,
         forced.far1_hosts,
         forced.far2_hosts
     );
     assert!(
-        forced.far1_hosts && forced.relay_hosts,
-        "seed={seed:x}: premise: forced cost pick must steer the PUT through G -> F1 -> R \
-         (hosts {:?})",
-        forced.host_distances
+        forced.gw_hosts && forced.far1_hosts && forced.relay_hosts,
+        "seed={SEED:x}: premise: forced cost pick must steer the PUT through G -> F1 -> R \
+         (hosts {:?}, gw_hosts={})",
+        forced.host_distances,
+        forced.gw_hosts
     );
     assert!(
         forced.nearest_hosts && !forced.far2_hosts,
-        "seed={seed:x}: the PUT stopped at relay (or went to far2) while nearest was connected: \
+        "seed={SEED:x}: the PUT stopped at relay (or went to far2) while nearest was connected: \
          hosts {:?}",
         forced.host_distances
     );
@@ -30046,9 +30058,12 @@ enum UnderconnectedMode {
     /// Floor half of `put_is_underconnected`: `min = 12, max = 12` gives floor
     /// `ceil(12 / 3) = 4`, while `U` has 3 links (`{O, G, B}`).
     BelowFloor,
-    /// Readiness half of `put_is_underconnected`: `min = 13, max = 4` gives
-    /// floor `ceil(4 / 3) = 2` (satisfied by `U`'s 3 links), while
-    /// `relay_ready_connections = 5` keeps `U` still joining (`3 < 5`).
+    /// Readiness half of `put_is_underconnected`: `U` keeps the default `max = 6`
+    /// (floor `ceil(min(25, 6) / 3) = 2 <= 3` links, so the floor half is
+    /// satisfied), while `relay_ready_connections = 5` keeps `U` still joining
+    /// (`3 < 5`). `B` sets `relay_ready_connections = 1` so `B` advertises
+    /// `ReadyState(true)` to `U` immediately and can never trail `G` across the
+    /// 60 s `OPTIMISTIC_READY_TIMEOUT` boundary.
     BelowReadiness,
     /// Well-connected control: `max = 6` gives floor `2 <= 3` links and
     /// readiness gate disabled, so `U` must claim terminus and stop the PUT.
@@ -30057,6 +30072,7 @@ enum UnderconnectedMode {
 
 /// What [`run_put_stop_underconnected_sim`] left behind.
 struct PutStopUnderconnectedRun {
+    gw_hosts: bool,
     nearest_hosts: bool,
     relay_hosts: bool,
     bridge_hosts: bool,
@@ -30065,24 +30081,24 @@ struct PutStopUnderconnectedRun {
 }
 
 /// Runs a 300 KiB streamed PUT on a fixed 5-peer topology (1 gateway + 4
-/// regular nodes) where `U` (`0.15`) is partitioned from `N` (`0.02`), so every
-/// neighbour of `U` (`B` at `0.30`, `G` at `0.46`, `O` at `0.48`) is strictly
-/// farther from the key than `U`:
+/// regular nodes) where `U` (`-0.15`) is partitioned from `N` (`+0.02`), so
+/// every neighbour of `U` (`B` at `+0.28`, `G` at `-0.38`, `O` at `+0.49`) is
+/// strictly farther from the key than `U`:
 ///
 /// ```text
-///   O (0.48) --- U (0.15) --- B (0.30) --- N (0.02)
+///   O (0.49) --- U (0.15) --- B (0.28) --- N (0.02)
 ///       \           |            |           /
-///        +----------+-- G (0.46)-+----------+
+///        +----------+-- G (0.38)-+----------+
 /// ```
 ///
 /// Exact edge set (enforced by permanent partitions at t = 0):
-/// - `O` connects only to `{G, U}`.
-/// - `U` connects only to `{O, G, B}` (3 links, none closer than `U`).
-/// - `B` connects to `{U, G, N}`.
-/// - `N` connects to `{B, G}`.
-/// - `G` connects to all four nodes.
+/// - `O` (`+0.49`) connects only to `{G, U}`.
+/// - `U` (`-0.15`) connects only to `{O, G, B}` (3 links, none closer than `U`).
+/// - `B` (`+0.28`) connects to `{U, G, N}`.
+/// - `N` (`+0.02`) connects to `{B, G}`.
+/// - `G` (`-0.38`) connects to all four nodes.
 ///
-/// The PUT always starts `O -> U` (`0.15 < 0.48`, descended). Because none of
+/// The PUT always starts `O -> U` (`0.15 < 0.49`, descended). Because none of
 /// `U`'s neighbours is closer than `U`, the geometric stop rule always fires at
 /// `U`:
 /// - Under [`UnderconnectedMode::BelowFloor`] and
@@ -30092,6 +30108,11 @@ struct PutStopUnderconnectedRun {
 /// - Under [`UnderconnectedMode::WellConnectedControl`], `U` is not
 ///   under-connected, so `U` claims terminus (`fired == 0`) and `N` does not
 ///   host.
+///
+/// Coverage given up relative to the old 24-node sparse mesh: neighbour-side
+/// readiness exclusion on `O` (`O` keeps `min_ready_connections = 0` so it
+/// deterministically enters `U` rather than bypassing `U` via `G`; neighbour
+/// readiness filtering is covered by the `connection_manager.rs` unit tests).
 fn run_put_stop_underconnected_sim(
     seed: u64,
     mode: UnderconnectedMode,
@@ -30161,8 +30182,12 @@ fn run_put_stop_underconnected_sim(
             sim.with_node_connection_limits(&relay, 12, 12);
         }
         UnderconnectedMode::BelowReadiness => {
-            sim.with_node_connection_limits(&relay, 13, 4);
             sim.with_node_relay_ready_connections(&relay, 5);
+            // `B` and `N` advertise ReadyState(true) on their first link so `U`
+            // sees `B` (and `B` sees `N`) as ready immediately, before `G`
+            // could ever cross the 60 s optimistic readiness timeout.
+            sim.with_node_relay_ready_connections(&bridge, 1);
+            sim.with_node_relay_ready_connections(&nearest, 1);
         }
         UnderconnectedMode::WellConnectedControl => {}
     }
@@ -30236,6 +30261,7 @@ fn run_put_stop_underconnected_sim(
     host_distances.sort_by(f64::total_cmp);
 
     PutStopUnderconnectedRun {
+        gw_hosts: result.is_node_hosting(&gw, &contract_key),
         nearest_hosts: result.is_node_hosting(&nearest, &contract_key),
         relay_hosts: result.is_node_hosting(&relay, &contract_key),
         bridge_hosts: result.is_node_hosting(&bridge, &contract_key),
@@ -30256,55 +30282,64 @@ fn run_put_stop_underconnected_sim(
 #[test_log::test]
 fn test_streamed_put_does_not_stop_at_an_under_connected_relay() {
     const SEED: u64 = 0x6D57_0003;
-    let seed = SEED;
 
-    let floor_run = run_put_stop_underconnected_sim(seed, UnderconnectedMode::BelowFloor);
+    let floor_run = run_put_stop_underconnected_sim(SEED, UnderconnectedMode::BelowFloor);
     eprintln!(
-        "seed={seed:x} [floor]: hosts {:?}, fired={}",
-        floor_run.host_distances, floor_run.fired
+        "seed={SEED:x} [floor]: hosts {:?}, gw_hosts={}, fired={}",
+        floor_run.host_distances, floor_run.gw_hosts, floor_run.fired
     );
     assert_eq!(
         floor_run.fired, 1,
-        "seed={seed:x} [floor]: U is below the connection floor and must suppress the stop once"
+        "seed={SEED:x} [floor]: U is below the connection floor and must suppress the stop once"
     );
     assert!(
-        floor_run.relay_hosts && floor_run.bridge_hosts && floor_run.nearest_hosts,
-        "seed={seed:x} [floor]: PUT must forward past under-connected U through B to N \
-         (hosts {:?})",
-        floor_run.host_distances
+        floor_run.relay_hosts
+            && floor_run.bridge_hosts
+            && floor_run.nearest_hosts
+            && !floor_run.gw_hosts,
+        "seed={SEED:x} [floor]: PUT must forward past under-connected U through B to N \
+         (hosts {:?}, gw_hosts={})",
+        floor_run.host_distances,
+        floor_run.gw_hosts
     );
 
-    let ready_run = run_put_stop_underconnected_sim(seed, UnderconnectedMode::BelowReadiness);
+    let ready_run = run_put_stop_underconnected_sim(SEED, UnderconnectedMode::BelowReadiness);
     eprintln!(
-        "seed={seed:x} [ready]: hosts {:?}, fired={}",
-        ready_run.host_distances, ready_run.fired
+        "seed={SEED:x} [ready]: hosts {:?}, gw_hosts={}, fired={}",
+        ready_run.host_distances, ready_run.gw_hosts, ready_run.fired
     );
     assert_eq!(
         ready_run.fired, 1,
-        "seed={seed:x} [ready]: U is below its readiness threshold and must suppress the stop once"
+        "seed={SEED:x} [ready]: U is below its readiness threshold and must suppress the stop once"
     );
     assert!(
-        ready_run.relay_hosts && ready_run.bridge_hosts && ready_run.nearest_hosts,
-        "seed={seed:x} [ready]: PUT must forward past still-joining U through B to N (hosts {:?})",
-        ready_run.host_distances
+        ready_run.relay_hosts
+            && ready_run.bridge_hosts
+            && ready_run.nearest_hosts
+            && !ready_run.gw_hosts,
+        "seed={SEED:x} [ready]: PUT must forward past still-joining U through B to N \
+         (hosts {:?}, gw_hosts={})",
+        ready_run.host_distances,
+        ready_run.gw_hosts
     );
 
-    let control = run_put_stop_underconnected_sim(seed, UnderconnectedMode::WellConnectedControl);
+    let control = run_put_stop_underconnected_sim(SEED, UnderconnectedMode::WellConnectedControl);
     eprintln!(
-        "seed={seed:x} [control]: hosts {:?}, fired={}",
-        control.host_distances, control.fired
+        "seed={SEED:x} [control]: hosts {:?}, gw_hosts={}, fired={}",
+        control.host_distances, control.gw_hosts, control.fired
     );
-    // Per-thread counter: relies on `create_runtime` being current_thread,
-    // otherwise this `== 0` would be vacuous.
+    // Per-thread counter: `run_controlled_simulation` drives Turmoil
+    // synchronously on the calling thread, so `== 0` sees every peer's counts.
     assert_eq!(
         control.fired, 0,
-        "seed={seed:x} [control]: no relay is under-connected, so the rule must not fire"
+        "seed={SEED:x} [control]: no relay is under-connected, so the rule must not fire"
     );
     assert!(
-        control.relay_hosts && !control.bridge_hosts && !control.nearest_hosts,
-        "seed={seed:x} [control]: on the same topology, a well-connected U must stop the PUT \
-         via the terminus guard (hosts {:?})",
-        control.host_distances
+        control.relay_hosts && !control.gw_hosts && !control.bridge_hosts && !control.nearest_hosts,
+        "seed={SEED:x} [control]: on the same topology, a well-connected U must stop the PUT \
+         via the terminus guard (hosts {:?}, gw_hosts={})",
+        control.host_distances,
+        control.gw_hosts
     );
 }
 
