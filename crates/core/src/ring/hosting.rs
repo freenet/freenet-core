@@ -838,7 +838,8 @@ pub struct SubscribedContractSnapshot {
 /// `ClientId`, because only it is removed by a client disconnect. The delegate
 /// half is a count, not a set of keys: it is written only by
 /// [`HostingManager::add_delegate_subscription`] and
-/// [`HostingManager::remove_delegate_subscription`], which the delegate
+/// [`HostingManager::remove_delegate_subscription`] (or its batch form
+/// `remove_delegate_subscriptions`), which the delegate
 /// interest hold calls when it is recorded and when it is released
 /// (`contract::record_delegate_demand`), so the count always equals the number
 /// of holds this node has outstanding for the contract.
@@ -2683,7 +2684,9 @@ impl HostingManager {
     ///
     /// Called only by `contract::record_delegate_demand`, paired one-for-one
     /// with the delegate interest hold it records; the hold's release calls
-    /// [`Self::remove_delegate_subscription`]. Not idempotent, deliberately: it
+    /// [`Self::remove_delegate_subscription`], or
+    /// [`Self::remove_delegate_subscriptions`] when `UnregisterDelegate`
+    /// discharges a delegate's holds together. Not idempotent, deliberately: it
     /// counts holds, and a node holds at most one per `(contract, delegate)`.
     pub(crate) fn add_delegate_subscription(&self, contract: &ContractKey) {
         let delegates = {
@@ -2703,28 +2706,82 @@ impl HostingManager {
     /// [`Self::add_delegate_subscription`]. Saturates at zero, so a release
     /// that finds nothing (an eviction teardown already cleared the entry) is a
     /// no-op.
+    ///
+    /// A caller releasing several contracts in a row (`UnregisterDelegate`, up
+    /// to `MAX_CONTRACT_SUBSCRIPTIONS_PER_DELEGATE`) must not loop over this
+    /// method: use [`Self::remove_delegate_subscriptions`], which holds the
+    /// Tier-0 ceiling once for the whole batch (#6745).
     pub(crate) fn remove_delegate_subscription(&self, contract: &ContractKey) {
-        let became_empty = match self.client_subscriptions.get_mut(contract.id()) {
-            Some(mut entry) => {
-                entry.delegates = entry.delegates.saturating_sub(1);
-                entry.is_empty()
-            }
-            None => return,
-        };
-        if became_empty {
-            self.client_subscriptions
-                .remove_if(contract.id(), |_, subscribers| subscribers.is_empty());
+        // One contract is a batch of one: it drops at most one contract into
+        // Tier 0, so the `> 1` threshold in the batch path never raises
+        // `tier0_count_cap` for it. Sharing one body keeps the two from drifting.
+        self.remove_delegate_subscriptions(std::slice::from_ref(contract));
+    }
+
+    /// Release a batch of delegate subscriptions, each registered by
+    /// [`Self::add_delegate_subscription`], as ONE hosting event (#6745).
+    ///
+    /// Does what releasing each contract singly would, except that the Tier-0
+    /// count ceiling is held once for the whole batch when more than one hosted
+    /// contract became unsubscribed, the same as
+    /// `remove_client_from_all_subscriptions` and
+    /// `expire_stale_downstream_subscribers`. Without the hold, an
+    /// `UnregisterDelegate` on a node at its Tier-0 bound drops every contract
+    /// the delegate held into Tier 0 together and the next sweep sheds the
+    /// excess unpaced (the cliff #6737's batch hold prevents).
+    ///
+    /// `hosting_cache.write()` is held from the first release to the hold, so
+    /// no concurrent writer can shed the newly unsubscribed excess before the
+    /// ceiling is raised. Lock order is `hosting_cache` -> `client_subscriptions`
+    /// / `downstream_subscribers`, as in the other batch paths.
+    pub(crate) fn remove_delegate_subscriptions(&self, contracts: &[ContractKey]) {
+        if contracts.is_empty()
+            || !contracts.iter().any(|c| {
+                self.client_subscriptions
+                    .get(c.id())
+                    .is_some_and(|e| e.delegates > 0)
+            })
+        {
+            return;
         }
-        debug!(
-            contract = %contract,
-            became_empty,
-            "remove_delegate_subscription: released"
-        );
-        // Same hook as a client disconnect: the contract may just have stopped
-        // being in use. A single delegate release drops at most one contract,
-        // so it never creates a bulk-eviction cliff and does not raise
-        // `tier0_count_cap`.
-        if self.maybe_record_abandonment_in_memory(contract) {
+        let mut to_persist = Vec::new();
+        {
+            let mut cache = self.hosting_cache.write();
+            let mut hosted_newly_unsubscribed = 0usize;
+            for contract in contracts {
+                let became_empty = match self.client_subscriptions.get_mut(contract.id()) {
+                    Some(mut entry) if entry.delegates > 0 => {
+                        entry.delegates -= 1;
+                        entry.is_empty()
+                    }
+                    Some(_) | None => continue,
+                };
+                if became_empty {
+                    self.client_subscriptions
+                        .remove_if(contract.id(), |_, subscribers| subscribers.is_empty());
+                }
+                debug!(
+                    contract = %contract,
+                    became_empty,
+                    "remove_delegate_subscriptions: released"
+                );
+                if became_empty && !self.contract_in_use(contract) && cache.contains(contract) {
+                    hosted_newly_unsubscribed += 1;
+                    let had_entry = cache
+                        .get(contract)
+                        .is_some_and(|e| e.abandoned_at.is_none());
+                    cache.record_abandonment(contract);
+                    if had_entry {
+                        cache.take_access_persist_due(contract, Duration::ZERO);
+                        to_persist.push(*contract);
+                    }
+                }
+            }
+            if hosted_newly_unsubscribed > 1 {
+                self.hold_excess_tier0_count_locked(&mut cache);
+            }
+        }
+        for contract in &to_persist {
             self.persist_last_access_ms(contract, None, None);
         }
     }
@@ -4354,7 +4411,8 @@ impl HostingManager {
         }
     }
 
-    /// If a batch of subscription expirations or a client disconnect pushed
+    /// If a batch of subscription expirations, a client disconnect, or a batch
+    /// delegate unregistration (`remove_delegate_subscriptions`) pushed
     /// Tier-0 count above the installed ceiling, raise the installed ceiling up
     /// to `min(current_tier0, MAX_RUNTIME_TIER0_HOLD_CAP)` so a mid-minute
     /// write does not bulk-shed the newly-unsubscribed excess before the next
@@ -13187,6 +13245,240 @@ mod shrink_pacing_tests {
         manager.sweep_expired_hosting();
         assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
         assert_eq!(manager.tier0_contract_count(), target_cap);
+    }
+
+    /// #6745: a batch delegate release that drops more than one hosted
+    /// contract into Tier 0 holds the ceiling once, like a client disconnect;
+    /// a batch that drops only one does not (no inflation past the target).
+    #[test]
+    fn batch_delegate_release_holds_tier0_ceiling_only_for_multiple_contracts() {
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        let manager = HostingManager::with_time_source(100 * GIB, std::sync::Arc::new(clock));
+        let target_cap = 4u64;
+        let peer = crate::ring::interest::PeerKey(
+            crate::transport::TransportKeypair::new().public().clone(),
+        );
+
+        let host_delegate_subscribed = |range: std::ops::Range<u32>| -> Vec<ContractKey> {
+            manager.configure_tier0_count_cap_for_test(u64::MAX, false);
+            let keys: Vec<_> = range.map(key).collect();
+            for k in &keys {
+                manager.add_delegate_subscription(k);
+                manager.record_contract_access(*k, 1, AccessType::Put, HostingCause::ClientPut);
+            }
+            manager.configure_tier0_count_cap_for_test(target_cap, false);
+            keys
+        };
+
+        // Pre-fill Tier 0 to `target_cap` so every non-hold assertion below runs
+        // strictly above `target_cap` (where `hold_excess_tier0_count_locked`
+        // would raise the cap if the `> 1`, `None => continue`, `contract_in_use`,
+        // or `cache.contains` guards were missing).
+        manager.configure_tier0_count_cap_for_test(target_cap, false);
+        let pre_tier0: Vec<_> = (200..204u32).map(key).collect();
+        for k in &pre_tier0 {
+            manager.record_contract_access(*k, 1, AccessType::Put, HostingCause::ClientPut);
+        }
+        assert_eq!(manager.tier0_contract_count(), target_cap);
+
+        // One contract above bound: no hold, entry removed, and abandonment is recorded.
+        let one = host_delegate_subscribed(0..1);
+        manager.remove_delegate_subscriptions(&one);
+        assert!(!manager.client_subscriptions.contains_key(one[0].id()));
+        assert_eq!(manager.tier0_contract_count(), target_cap + 1);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+        assert!(
+            manager
+                .hosting_cache
+                .read()
+                .get(&one[0])
+                .unwrap()
+                .abandoned_at
+                .is_some()
+        );
+
+        // Empty batch while above bound: a no-op.
+        manager.remove_delegate_subscriptions(&[]);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+
+        // Exact boundary (`hosted_newly_unsubscribed == 2`): raises the ceiling.
+        let two = host_delegate_subscribed(2..4);
+        let tier0_before_two = manager.tier0_contract_count();
+        manager.remove_delegate_subscriptions(&two);
+        assert_eq!(manager.tier0_contract_count(), tier0_before_two + 2);
+        assert_eq!(
+            manager.hosting_cache_stats().tier0_count_cap,
+            tier0_before_two + 2
+        );
+        for k in &two {
+            assert!(!manager.client_subscriptions.contains_key(k.id()));
+            assert!(
+                manager
+                    .hosting_cache
+                    .read()
+                    .get(k)
+                    .unwrap()
+                    .abandoned_at
+                    .is_some()
+            );
+        }
+
+        // Many contracts: ceiling held at the new Tier-0 count, nothing shed
+        // yet, and the sweep steps it down by one pace step, not to the target.
+        let many = host_delegate_subscribed(10..30);
+        manager.remove_delegate_subscriptions(&many);
+        let tier0 = manager.tier0_contract_count();
+        assert_eq!(tier0, tier0_before_two + 2 + 20);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, tier0);
+        assert!(many.iter().all(|k| !manager.contract_in_use(k)));
+        assert!(
+            many.iter()
+                .all(|k| !manager.client_subscriptions.contains_key(k.id()))
+        );
+        manager.sweep_expired_hosting();
+        let paced = super::paced_tier0_count_cap(target_cap, tier0);
+        assert!(paced > target_cap);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, paced);
+        assert_eq!(manager.tier0_contract_count(), paced);
+
+        // A contract another delegate still subscribes to is not unsubscribed,
+        // so it is neither counted for the hold nor marked abandoned.
+        let shared = host_delegate_subscribed(40..42);
+        let tier0_before = manager.tier0_contract_count();
+        assert!(tier0_before > target_cap);
+        manager.add_delegate_subscription(&shared[0]);
+        manager.remove_delegate_subscriptions(&shared);
+        assert!(manager.contract_in_use(&shared[0]));
+        assert!(!manager.contract_in_use(&shared[1]));
+        assert!(
+            manager
+                .hosting_cache
+                .read()
+                .get(&shared[0])
+                .unwrap()
+                .abandoned_at
+                .is_none()
+        );
+        assert!(
+            manager
+                .hosting_cache
+                .read()
+                .get(&shared[1])
+                .unwrap()
+                .abandoned_at
+                .is_some()
+        );
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+        assert_eq!(manager.tier0_contract_count(), tier0_before + 1);
+
+        // A 2-key batch where one contract still has a downstream subscriber
+        // (`became_empty == true` but `contract_in_use == true`): only 1 became
+        // unsubscribed, so no hold and no abandonment on the downstream-backed key.
+        let ds_pair = host_delegate_subscribed(50..52);
+        assert_eq!(
+            manager.add_downstream_subscriber(&ds_pair[0], peer),
+            super::AddSubscriberOutcome::NewAdd
+        );
+        let tier0_before_ds = manager.tier0_contract_count();
+        manager.remove_delegate_subscriptions(&ds_pair);
+        assert!(manager.contract_in_use(&ds_pair[0]));
+        assert!(!manager.contract_in_use(&ds_pair[1]));
+        assert!(
+            manager
+                .hosting_cache
+                .read()
+                .get(&ds_pair[0])
+                .unwrap()
+                .abandoned_at
+                .is_none()
+        );
+        assert!(
+            manager
+                .hosting_cache
+                .read()
+                .get(&ds_pair[1])
+                .unwrap()
+                .abandoned_at
+                .is_some()
+        );
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+        assert_eq!(manager.tier0_contract_count(), tier0_before_ds + 1);
+
+        // A 2-key batch where one key is subscribed in `client_subscriptions`
+        // but not hosted (`!cache.contains`): only 1 hosted contract became
+        // unsubscribed, so no hold.
+        let hosted_one = host_delegate_subscribed(60..61);
+        let unhosted = key(61);
+        manager.add_delegate_subscription(&unhosted);
+        let tier0_before_uh = manager.tier0_contract_count();
+        manager.remove_delegate_subscriptions(&[unhosted, hosted_one[0]]);
+        assert!(!manager.contract_in_use(&unhosted));
+        assert!(!manager.contract_in_use(&hosted_one[0]));
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+        assert_eq!(manager.tier0_contract_count(), tier0_before_uh + 1);
+
+        // A hosted Tier-0 key with NO subscription entry is skipped (`None => continue`),
+        // not counted alongside `shared[0]` (which actually becomes Tier 0 here).
+        let hosted_no_sub = hosted_one[0];
+        assert!(manager.is_hosting_contract(&hosted_no_sub));
+        let tier0_before_ghost = manager.tier0_contract_count();
+        manager.remove_delegate_subscriptions(&[hosted_no_sub, shared[0]]);
+        assert!(!manager.contract_in_use(&shared[0]));
+        assert!(
+            manager
+                .hosting_cache
+                .read()
+                .get(&shared[0])
+                .unwrap()
+                .abandoned_at
+                .is_some()
+        );
+        assert_eq!(manager.tier0_contract_count(), tier0_before_ghost + 1);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+
+        // Duplicate keys in one slice for a single-delegate contract count once,
+        // not twice, so no hold.
+        let dup = host_delegate_subscribed(70..71);
+        let tier0_before_dup = manager.tier0_contract_count();
+        manager.remove_delegate_subscriptions(&[dup[0], dup[0]]);
+        assert!(!manager.contract_in_use(&dup[0]));
+        assert_eq!(manager.tier0_contract_count(), tier0_before_dup + 1);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+
+        // Co-resident WebSocket client + 1 delegate on `ws_pair[0]`: releasing
+        // both leaves `ws_pair[0]` in use (not abandoned), counts only `ws_pair[1]`
+        // (no hold), and a saturated follow-up delegate release is a strict no-op.
+        let ws_pair = host_delegate_subscribed(72..74);
+        let ws_client = crate::client_events::ClientId::next();
+        manager.add_client_subscription(ws_pair[0].id(), ws_client);
+        let tier0_before_ws = manager.tier0_contract_count();
+        manager.remove_delegate_subscriptions(&ws_pair);
+        assert!(manager.contract_in_use(&ws_pair[0]));
+        assert!(manager.client_subscriptions.contains_key(ws_pair[0].id()));
+        assert!(!manager.client_subscriptions.contains_key(ws_pair[1].id()));
+        assert!(
+            manager
+                .hosting_cache
+                .read()
+                .get(&ws_pair[0])
+                .unwrap()
+                .abandoned_at
+                .is_none()
+        );
+        assert!(!manager.contract_in_use(&ws_pair[1]));
+        assert_eq!(manager.tier0_contract_count(), tier0_before_ws + 1);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+        // Bypass the pre-check by pairing WS-only `ws_pair[0]` (`delegates == 0`)
+        // with a live 1-delegate contract so the inner `Some(_) => continue` arm
+        // runs directly without underflow or double-counting.
+        let extra = host_delegate_subscribed(74..75);
+        manager.remove_delegate_subscriptions(&[ws_pair[0], extra[0]]);
+        assert!(manager.contract_in_use(&ws_pair[0]));
+        assert!(manager.client_subscriptions.contains_key(ws_pair[0].id()));
+        assert!(!manager.contract_in_use(&extra[0]));
+        assert!(!manager.client_subscriptions.contains_key(extra[0].id()));
+        assert_eq!(manager.tier0_contract_count(), tier0_before_ws + 2);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
     }
 
     /// Runtime batch subscription drops that push Tier-0 count past
