@@ -761,8 +761,14 @@ fn docker_checked(args: &[&str]) -> std::result::Result<String, String> {
     }
 }
 
+/// False only when docker says the container does not exist. Any other
+/// failure (a daemon error) counts as existing, so a node whose logs could not
+/// be read is still reported.
 fn container_exists(name: &str) -> bool {
-    docker_checked(&["inspect", "--type", "container", name]).is_ok()
+    match docker_checked(&["inspect", "--type", "container", name]) {
+        Ok(_) => true,
+        Err(e) => !e.contains("No such"),
+    }
 }
 
 /// Copy the node's log directory out of its container into `dest`. `docker cp`
@@ -771,6 +777,11 @@ fn container_exists(name: &str) -> bool {
 /// log files copied.
 fn copy_node_logs(container: &str, dest: &Path) -> usize {
     let _ = std::fs::remove_dir_all(dest);
+    // `docker cp` creates `dest` only if its parent exists. The guard's rescue
+    // runs before `write_artifacts` has created the scenario directory.
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let src = format!("{container}:{NODE_LOG_DIR}");
     let out = docker_checked(&["cp", &src, &dest.display().to_string()]);
     let copied = count_main_logs(dest);
@@ -830,7 +841,7 @@ fn scenario_artifact_dir(scenario: &str) -> Option<PathBuf> {
 /// because it removes the containers as soon as the network fails to form, and
 /// with them the only copy of the nodes' logs (#6611). `write_artifacts` copies
 /// the logs out first; this guard then removes what the harness left. If the
-/// test unwinds before `write_artifacts` ran (a panic), the guard copies the
+/// test unwinds or is cancelled before `write_artifacts` ran, the guard copies the
 /// logs to `rescue` itself before removing anything. Every resource the harness
 /// creates is named with the scenario's prefix: gateway, peer and NAT router
 /// containers, the public network and one network per NAT. A guard that never
