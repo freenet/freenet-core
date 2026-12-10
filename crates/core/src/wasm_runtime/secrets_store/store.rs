@@ -5335,14 +5335,38 @@ mod test {
         store.register_delegate(delegate.key().clone(), cipher, nonce)?;
 
         let secret_id = SecretsId::new(vec![19]);
+        let secret_id_2 = SecretsId::new(vec![20]);
         store.store_secret(
             delegate.key(),
             &secret_id,
             SecretScope::Local,
-            Zeroizing::new(b"local-val".to_vec()),
+            Zeroizing::new(b"local-val-1".to_vec()),
+        )?;
+        store.store_secret(
+            delegate.key(),
+            &secret_id_2,
+            SecretScope::Local,
+            Zeroizing::new(b"local-val-2".to_vec()),
         )?;
         assert!(store.key_to_secret_part.contains_key(delegate.key()));
+        // Removing one of two local secrets must keep the remaining secret indexed.
         store.remove_secret(delegate.key(), &secret_id, SecretScope::Local)?;
+        assert_eq!(
+            store.key_to_secret_part.get(delegate.key()).map(|e| e
+                .value()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()),
+            Some(vec![*secret_id_2.hash()]),
+            "removing one of two local secrets must retain the remaining secret in memory"
+        );
+        assert_eq!(
+            store.db.get_secrets_index(delegate.key())?,
+            Some(vec![*secret_id_2.hash()]),
+            "removing one of two local secrets must retain the remaining secret in ReDb"
+        );
+        // Removing the last local secret must delete both the map entry and the ReDb row.
+        store.remove_secret(delegate.key(), &secret_id_2, SecretScope::Local)?;
         assert!(
             !store.key_to_secret_part.contains_key(delegate.key()),
             "removing the last local secret must remove the map entry rather than keeping an empty HashSet"
@@ -5361,13 +5385,48 @@ mod test {
                 id: &user_id,
                 dek_secret: &dek,
             },
-            Zeroizing::new(b"user-val".to_vec()),
+            Zeroizing::new(b"user-val-1".to_vec()),
+        )?;
+        store.store_secret(
+            delegate.key(),
+            &secret_id_2,
+            SecretScope::User {
+                id: &user_id,
+                dek_secret: &dek,
+            },
+            Zeroizing::new(b"user-val-2".to_vec()),
         )?;
         let map_key = (delegate.key().clone(), user_id);
         assert!(store.user_key_to_secret_part.contains_key(&map_key));
+        // Removing one of two user secrets must keep the remaining secret indexed.
         store.remove_secret(
             delegate.key(),
             &secret_id,
+            SecretScope::User {
+                id: &user_id,
+                dek_secret: &dek,
+            },
+        )?;
+        assert_eq!(
+            store.user_key_to_secret_part.get(&map_key).map(|e| e
+                .value()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()),
+            Some(vec![*secret_id_2.hash()]),
+            "removing one of two user secrets must retain the remaining secret in memory"
+        );
+        assert_eq!(
+            store
+                .db
+                .get_user_secrets_index(delegate.key(), user_id.as_bytes())?,
+            Some(vec![*secret_id_2.hash()]),
+            "removing one of two user secrets must retain the remaining secret in ReDb"
+        );
+        // Removing the last user secret must delete both the map entry and the ReDb row.
+        store.remove_secret(
+            delegate.key(),
+            &secret_id_2,
             SecretScope::User {
                 id: &user_id,
                 dek_secret: &dek,

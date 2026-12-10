@@ -5312,6 +5312,16 @@ mod tests {
         let (tx, rx) = mpsc::channel(16);
         api.proxy_server_request = rx;
 
+        // Pre-existing live client L stays connected across client B's NewConnection.
+        let (l_tx, mut l_rx) = mpsc::channel(4);
+        tx.send(ClientConnection::NewConnection {
+            callbacks: l_tx,
+            assigned_token: None,
+            evict: None,
+        })
+        .await
+        .unwrap();
+
         // Client A receives NewId, then aborts/times out BEFORE creating
         // DisconnectOnDrop (dropping its receiver without sending Disconnect).
         let (a_tx, mut a_rx) = mpsc::channel(4);
@@ -5325,14 +5335,17 @@ mod tests {
 
         let (b_tx, mut b_rx) = mpsc::channel(4);
         let client = async {
-            let Some(HostCallbackResult::NewId { .. }) = a_rx.recv().await else {
+            let Some(HostCallbackResult::NewId { id: id_l }) = l_rx.recv().await else {
+                panic!("client L must receive NewId");
+            };
+            let Some(HostCallbackResult::NewId { id: id_a }) = a_rx.recv().await else {
                 panic!("client A must receive NewId");
             };
             // Client A drops its callback receiver without sending Disconnect.
             drop(a_rx);
 
             // Client B connects and cleanly disconnects; processing B's
-            // NewConnection must prune A's now-closed sender.
+            // NewConnection must prune A's now-closed sender while keeping L.
             tx.send(ClientConnection::NewConnection {
                 callbacks: b_tx,
                 assigned_token: None,
@@ -5354,9 +5367,10 @@ mod tests {
             })
             .await
             .unwrap();
+            (id_l, id_a)
         };
 
-        let (res, ()) = tokio::join!(
+        let (res, (id_l, id_a)) = tokio::join!(
             tokio::time::timeout(Duration::from_secs(2), api.recv()),
             client
         );
@@ -5366,8 +5380,13 @@ mod tests {
             ClientRequest::Disconnect { .. }
         ));
         assert!(
-            api.response_channels.is_empty(),
+            !api.response_channels.contains_key(&id_a),
             "client A's closed response channel must be pruned on subsequent NewConnection"
         );
+        assert!(
+            api.response_channels.contains_key(&id_l) && api.response_channels.len() == 1,
+            "pre-existing live client L must survive retain on subsequent NewConnection"
+        );
+        drop(l_rx);
     }
 }

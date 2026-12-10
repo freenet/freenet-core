@@ -7019,6 +7019,22 @@ mod tests {
     async fn new_connection_reaps_closed_websocket_response_channels() {
         let (mut proxy, _router) = WebSocketProxy::create_router(axum::Router::new());
 
+        // Pre-existing live client L must remain registered across retain.
+        let (cb_tx_l, mut cb_rx_l) =
+            mpsc::channel::<HostCallbackResult>(crate::server::CLIENT_RESPONSE_CHANNEL_CAPACITY);
+        proxy
+            .internal_proxy_recv(ClientConnection::NewConnection {
+                callbacks: cb_tx_l,
+                assigned_token: None,
+                evict: None,
+            })
+            .await
+            .expect("NewConnection L must not error");
+        let Some(HostCallbackResult::NewId { id: id_l }) = cb_rx_l.recv().await else {
+            panic!("NewId must be delivered to client L");
+        };
+        assert!(proxy.response_channels.contains_key(&id_l));
+
         let (cb_tx_a, mut cb_rx_a) =
             mpsc::channel::<HostCallbackResult>(crate::server::CLIENT_RESPONSE_CHANNEL_CAPACITY);
         proxy
@@ -7051,6 +7067,10 @@ mod tests {
         };
 
         assert!(
+            proxy.response_channels.contains_key(&id_l),
+            "pre-existing live client L must survive retain on subsequent NewConnection"
+        );
+        assert!(
             !proxy.response_channels.contains_key(&id_a),
             "closed response channel for client A must be reaped on subsequent NewConnection"
         );
@@ -7058,6 +7078,8 @@ mod tests {
             proxy.response_channels.contains_key(&id_b),
             "live response channel for client B must remain registered"
         );
+        drop(cb_rx_l);
+        drop(cb_rx_b);
     }
 
     /// Regression for #3275 (production WS-proxy wiring).
