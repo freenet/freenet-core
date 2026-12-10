@@ -69,6 +69,7 @@ pub(crate) async fn start_client_put(
     htl: usize,
     subscribe: bool,
     blocking_subscribe: bool,
+    client_put_permit: Option<crate::client_events::client_put_admission::ClientPutPermit>,
 ) -> Result<Transaction, OpError> {
     // Phase 7 egress self-block (#4300): refuse to originate a PUT for
     // a contract this node has banned, BEFORE spawning the driver. The
@@ -114,7 +115,12 @@ pub(crate) async fn start_client_put(
     // concurrent relay SUBSCRIBE on this node waits for it (#6513). Passed
     // into `run_client_put` so it drops before `maybe_subscribe_child` (which
     // can block for minutes under `blocking_subscribe`).
-    let inflight_put_guard = op_manager.track_inflight_put(*contract.key().id());
+    let mut inflight_put_guard = op_manager.track_inflight_put(*contract.key().id());
+    // The client's streaming-PUT permit (#6679) is released with this guard:
+    // before the follow-up subscription, or when the driver ends.
+    if let Some(permit) = client_put_permit {
+        inflight_put_guard.hold_client_put_permit(permit);
+    }
     GlobalExecutor::spawn(async move {
         let _inflight_guard = inflight_guard;
         // Lets the streaming phases extend this op's shutdown-drain
@@ -885,10 +891,7 @@ async fn drive_client_put_inner(
     // Keeping the estimate inline (rather than threading a `bool` out
     // of `compute_put_attempt_timeout`) makes the streaming decision
     // visible at the driver-construction call site.
-    let payload_size_estimate = value
-        .size()
-        .saturating_add(contract.data().len())
-        .saturating_add(contract.params().size());
+    let payload_size_estimate = client_put_payload_size(&value, &contract);
     let is_streaming = crate::operations::should_use_streaming(
         op_manager.streaming_threshold,
         payload_size_estimate,
@@ -1790,10 +1793,7 @@ enum PutProbeOutcome {
 /// Bytes a full-state PUT ships: the state plus the contract's code and
 /// parameters.
 fn full_state_put_bytes(value: &WrappedState, contract: &ContractContainer) -> u64 {
-    value
-        .size()
-        .saturating_add(contract.data().len())
-        .saturating_add(contract.params().size()) as u64
+    client_put_payload_size(value, contract) as u64
 }
 
 /// Whether a holder-found summary-first PUT ships its full state through the
@@ -1970,11 +1970,19 @@ fn compute_put_attempt_timeout(
     value: &WrappedState,
     contract: &ContractContainer,
 ) -> std::time::Duration {
-    let payload_size_estimate = value
+    let payload_size_estimate = client_put_payload_size(value, contract);
+    crate::operations::streaming_aware_attempt_timeout(streaming_threshold, payload_size_estimate)
+}
+
+/// The payload size a client PUT's streaming decision is made on: state plus
+/// contract code plus parameters. One definition, shared by the driver's
+/// timeout and retry budget and by the client-side streaming-PUT admission
+/// (#6679), so all of them agree on which PUTs stream.
+pub(crate) fn client_put_payload_size(value: &WrappedState, contract: &ContractContainer) -> usize {
+    value
         .size()
         .saturating_add(contract.data().len())
-        .saturating_add(contract.params().size());
-    crate::operations::streaming_aware_attempt_timeout(streaming_threshold, payload_size_estimate)
+        .saturating_add(contract.params().size())
 }
 
 // --- Peer advance ---
@@ -19512,6 +19520,7 @@ mod relay_probe_admission_tests {
             3,
             false,
             false,
+            None,
         )
         .await
         .expect("start_client_put starts");
