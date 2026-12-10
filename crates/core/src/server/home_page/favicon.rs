@@ -37,7 +37,7 @@ pub fn build_favicon_data_uri(snap: &Option<network_status::NetworkStatusSnapsho
 ///
 /// Derived from the same snapshot fields as [`build_favicon_data_uri`] — no
 /// new state is invented at render time. Priority mirrors the favicon:
-/// 1. `(N) Dashboard` — connected (any open connections; matches the
+/// 1. `Freenet: N peers` — connected (any open connections; matches the
 ///    favicon's "connected wins" precedence over lingering failures/NAT
 ///    issues from before the connection was established).
 /// 2. `⚠ Dashboard` — unable to connect / major error (`HealthLevel::Trouble`,
@@ -50,7 +50,11 @@ pub fn build_favicon_data_uri(snap: &Option<network_status::NetworkStatusSnapsho
 ///    connecting/degraded with zero open connections and no failures).
 pub fn build_dashboard_title(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
     match snap {
-        Some(s) if s.open_connections > 0 => format!("({}) Dashboard", s.open_connections),
+        Some(s) if s.open_connections > 0 => {
+            // Spelled out: a bare "(N)" reads as an unread-notification badge.
+            let n = s.open_connections;
+            format!("Freenet: {n} {}", if n == 1 { "peer" } else { "peers" })
+        }
         Some(s)
             if s.health == network_status::HealthLevel::Trouble || s.nat_stats.looks_blocked() =>
         {

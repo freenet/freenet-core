@@ -1673,18 +1673,17 @@ mod tests {
         snap.open_connections = 4;
         assert_eq!(
             build_dashboard_title(&Some(snap)),
-            "(4) Dashboard",
+            "Freenet: 4 peers",
             "connected state must show the open connection count"
         );
     }
 
     #[test]
     fn title_shows_connection_count_boundary_one() {
-        // Boundary: exactly one connection still uses the count form, not a
-        // singular/plural variant — the format is purely numeric.
+        // Boundary: exactly one connection uses the singular form.
         let mut snap = base_snapshot();
         snap.open_connections = 1;
-        assert_eq!(build_dashboard_title(&Some(snap)), "(1) Dashboard");
+        assert_eq!(build_dashboard_title(&Some(snap)), "Freenet: 1 peer");
     }
 
     #[test]
@@ -1749,7 +1748,7 @@ mod tests {
         snap.health = HealthLevel::Trouble;
         snap.nat_stats.attempts = 5;
         snap.nat_stats.successes = 0;
-        assert_eq!(build_dashboard_title(&Some(snap)), "(2) Dashboard");
+        assert_eq!(build_dashboard_title(&Some(snap)), "Freenet: 2 peers");
     }
 
     #[test]
@@ -1765,7 +1764,7 @@ mod tests {
             address: "1.2.3.4:1234".parse().unwrap(),
             reason_html: "Timeout".to_string(),
         });
-        assert_eq!(build_dashboard_title(&Some(snap)), "(3) Dashboard");
+        assert_eq!(build_dashboard_title(&Some(snap)), "Freenet: 3 peers");
     }
 
     #[test]

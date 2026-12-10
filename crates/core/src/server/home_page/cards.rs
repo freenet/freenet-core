@@ -216,7 +216,7 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
     // External address info (shown once discovered via NAT traversal)
     let external_addr_html = if let Some(addr) = snap.external_address {
         format!(
-            r#"<p class="external-addr">External address: <code>{ip}</code> &mdash; UDP port: <code>{port}</code></p>"#,
+            r#"<p class="external-addr">External address: <code>{ip}</code> &mdash; UDP port: <code>{port}</code></p><p class="muted-hint">Peers you connect to can see your IP address, and the Peers list below shows theirs. Freenet is not an anonymity network. <a href="https://freenet.org/about/faq/#does-freenet-provide-anonymity-like-tor-or-i2p" target="_blank" rel="noopener noreferrer">Learn more</a>.</p>"#,
             ip = addr.ip(),
             port = addr.port(),
         )
@@ -462,12 +462,17 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         };
 
         format!(
-            r#"<p class="nat-stat{class}">NAT hole punching: {s}/{a} successful{recent} {verdict}</p>{extra}"#,
+            r#"<p class="nat-stat{class}">NAT hole punching: {s}/{a} successful{recent} {verdict}</p>{note}{extra}"#,
             class = class,
             s = snap.nat_stats.successes,
             a = snap.nat_stats.attempts,
             recent = recent,
             verdict = verdict,
+            note = if all_failed {
+                ""
+            } else {
+                r#"<p class="muted-hint">Failed attempts are normal: many peers sit behind routers that block unsolicited connections, and your node keeps trying others.</p>"#
+            },
             extra = extra,
         )
     } else if snap.open_connections == 0 {
@@ -1326,7 +1331,7 @@ pub fn build_ring_svg(
             svg,
             "<g class=\"ring-self\"><title>You (loc {own_loc:.4})</title><circle cx=\"{ox:.1}\" cy=\"{oy:.1}\" r=\"6\" class=\"you-dot\"/><text x=\"{lx:.1}\" y=\"{ly:.1}\" text-anchor=\"middle\" class=\"you-label\">YOU</text></g>",
             lx = ox,
-            ly = oy + 18.0,
+            ly = oy + 20.0,
         )
         .ok();
     }

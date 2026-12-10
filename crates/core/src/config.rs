@@ -5271,7 +5271,10 @@ pub const LEGACY_TELEMETRY_ENDPOINT: &str = "http://nova.locut.us:4318";
 pub struct TelemetryArgs {
     /// Send telemetry to help improve Freenet. On by default during alpha.
     /// It covers operation timing and network topology. Contract content is
-    /// never included.
+    /// never included. To turn it off, set the environment variable
+    /// `FREENET_TELEMETRY_ENABLED=false` or put `telemetry-enabled = false` in
+    /// config.toml. The flag itself takes no value, so `--telemetry-enabled=false`
+    /// does not work.
     #[arg(
         long = "telemetry-enabled",
         env = "FREENET_TELEMETRY_ENABLED",
