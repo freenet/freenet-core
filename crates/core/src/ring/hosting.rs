@@ -12585,6 +12585,99 @@ mod shrink_pacing_tests {
         );
     }
 
+    /// #4868: on a node held at its disk budget, a contract that keeps growing
+    /// must converge. Growth lands within the write headroom until the
+    /// headroom is used up; the next growing UPDATE is refused and, being a
+    /// relayed UPDATE, dropped. The repair is a full-state resync of the same
+    /// size, which goes through the same gate. After the maintenance tick
+    /// (sweep, reclaim, recompute) has shed lower-value copies, that repair
+    /// must be admitted. Before the headroom (#6650) the gate sat at the
+    /// budget and eviction held state at the budget, so the repair was
+    /// refused at every tick and the copy stayed stale.
+    #[tokio::test]
+    async fn a_refused_growth_heals_after_the_next_sweep_on_a_node_at_its_cap() {
+        let dir = crate::util::tests::get_temp_dir();
+        let cap = GIB;
+        let available = 100 * GIB;
+        // 102 contracts of 10 MiB: 1020 MiB held, 4 MiB under the cap.
+        let manager = restored_node(&dir, 102, cap).await;
+        manager.seed_disk_tracker_for_test(
+            manager
+                .hosting_contract_keys()
+                .into_iter()
+                .map(|k| (k, CONTRACT_BYTES)),
+        );
+        assert_eq!(
+            manager.recompute_effective_budget(available),
+            Some(cap),
+            "not shrinking: the cap is installed"
+        );
+
+        // The growing contract is one this node's client subscribes to, so
+        // the sweep sheds unsubscribed copies rather than it.
+        let growing = key(0);
+        assert!(manager.is_hosting_contract(&growing));
+        manager.add_client_subscription(growing.id(), crate::client_events::ClientId::next());
+
+        // What `Ring::commit_state_write` does after an admitted UPDATE.
+        let commit = |size: u64| {
+            let generation = manager.bump_state_generation(&growing);
+            manager.refresh_cache_after_write(&growing, generation, size);
+            manager.record_state_write(&growing, size);
+        };
+
+        // Grow by 16 MiB per UPDATE until the gate refuses one.
+        const STEP: u64 = 16 * MIB;
+        let mut size = CONTRACT_BYTES;
+        let mut admitted = 0;
+        let refused_size = loop {
+            let next = size + STEP;
+            if manager.admit_state_update(&growing, next).is_err() {
+                break next;
+            }
+            commit(next);
+            size = next;
+            admitted += 1;
+            assert!(admitted < 100, "the gate must refuse growth eventually");
+        };
+        assert!(
+            admitted >= 1,
+            "a node at its cap must admit growth within the write headroom"
+        );
+        assert_eq!(manager.refused_growth_counts().hosted, 1);
+        let refused_before_heal = manager.refused_growth_counts().total;
+
+        // The maintenance tick: sweep, reclaim what it evicted, recompute.
+        let swept = manager.sweep_expired_hosting();
+        assert!(
+            !swept.expired.is_empty(),
+            "the sweep must shed copies to bring state back to the cap"
+        );
+        for (evicted, _) in &swept.expired {
+            assert_ne!(evicted, &growing, "the subscribed contract must be kept");
+            manager.record_state_removed(evicted);
+        }
+        manager
+            .recompute_effective_budget(available)
+            .expect("seeded tracker");
+
+        // The repair: a full-state resync carrying the refused state.
+        assert!(
+            manager.admit_state_update(&growing, refused_size).is_ok(),
+            "the heal for a refused growth must be admitted after the sweep"
+        );
+        assert_eq!(
+            manager.refused_growth_counts().total,
+            refused_before_heal,
+            "the admitted heal must not be counted as refused"
+        );
+        commit(refused_size);
+        manager.sweep_expired_hosting();
+        assert!(manager.is_hosting_contract(&growing));
+        assert_eq!(manager.hosting_contract_size(&growing), refused_size);
+        assert!(held_bytes(&manager) <= cap, "the cap still holds");
+    }
+
     /// A refused growth is counted once in the total, and also in the hosted
     /// subset only when the contract is in the hosting cache. An admitted
     /// write (a shrink) is counted in neither (#4868).
