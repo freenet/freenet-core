@@ -216,15 +216,19 @@ async fn test_operations_blocked_before_join() -> anyhow::Result<()> {
     }
     .boxed_local();
 
+    // Build the contract before the test deadline starts (#6602): the first
+    // `load_contract` in a process runs a synchronous `cargo build`, which on a
+    // cold or lock-contended target dir takes minutes.
+    let contract = load_contract("test-contract-integration", vec![].into())?;
+    let state = WrappedState::from(freenet::test_utils::create_empty_todo_list());
+
     let test = tokio::time::timeout(Duration::from_secs(120), async move {
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         let mut client = connect_to_ws(peer_ws_port).await?;
         info!("Connected to peer (gateway NOT started yet)");
 
-        let contract = load_contract("test-contract-integration", vec![].into())?;
         let key = contract.key();
-        let state = WrappedState::from(freenet::test_utils::create_empty_todo_list());
 
         info!("Testing operations before join...");
 
