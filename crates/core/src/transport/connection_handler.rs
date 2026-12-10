@@ -200,6 +200,31 @@ const INBOUND_CHANNEL_CAPACITY: usize = 2048;
 /// admitting a joiner, or any peer accepting a restarted peer).
 const GATEWAY_HANDSHAKE_CHANNEL_CAPACITY: usize = 100;
 
+/// How long a handshake task (`gateway_connection`) waits, after sending its
+/// ack, for a packet under the inbound key the ack carried.
+const GATEWAY_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Packets from an address with a pending restart handshake that the listener
+/// may try under the handshake's inbound key before handing them to the
+/// established session, as a burst. The budget refills at
+/// [`RESTART_TRIAL_REFILL_PER_SEC`]; a packet that arrives while it is empty
+/// goes to the established session without a try. So one pending restart
+/// costs the listener at most `RESTART_TRIAL_BURST` +
+/// `RESTART_TRIAL_REFILL_PER_SEC` x 5 s extra symmetric decrypts over its
+/// deadline ([`GATEWAY_HANDSHAKE_DEADLINE`]). A replacement starts with a
+/// fresh burst and takes the address's 1/s intro slot, so any one-second
+/// window, which can hold the replaced handshake's burst and the new one's,
+/// sees at most 2 x `RESTART_TRIAL_BURST` + `RESTART_TRIAL_REFILL_PER_SEC`
+/// such decrypts from an address. Traffic from the address below the refill rate never
+/// empties the budget, so the remote's answer under that key is tried;
+/// sustained traffic above it while a restart is pending can leave the
+/// answer untried.
+const RESTART_TRIAL_BURST: u32 = 16;
+
+/// Refill rate of the restart trial budget ([`RESTART_TRIAL_BURST`]), in
+/// packets per second.
+const RESTART_TRIAL_REFILL_PER_SEC: u64 = 200;
+
 /// Minimum interval between asymmetric decryption attempts for the same address.
 /// Prevents CPU exhaustion from attackers sending intro-sized packets.
 /// Note: X25519 decryption is ~100x faster than RSA-2048, so this is very conservative.
@@ -1688,7 +1713,7 @@ impl<S: Socket> OutboundConnectionHandler<S> {
             is_gateway,
             socket_listener: socket,
             this_peer_keypair: keypair,
-            connections: ConnectionStateManager::new(time_source.clone()),
+            connections: ConnectionStateManager::new(time_source.clone()).for_gateway(is_gateway),
             connection_handler: conn_handler_receiver,
             new_connection_notifier: new_connection_sender,
             this_addr: socket_addr,
@@ -1966,7 +1991,7 @@ impl<S: Socket> OutboundConnectionHandler<S, crate::simulation::VirtualTime> {
             is_gateway,
             socket_listener: socket,
             this_peer_keypair: keypair,
-            connections: ConnectionStateManager::new(time_source.clone()),
+            connections: ConnectionStateManager::new(time_source.clone()).for_gateway(is_gateway),
             connection_handler: conn_handler_receiver,
             new_connection_notifier: new_connection_sender,
             this_addr: socket_addr,
@@ -2261,6 +2286,11 @@ enum ConnectionState<S, T: TimeSource> {
         /// Cancels the handshake task when it is evicted. `None` only in
         /// unit tests that start a handshake without a task.
         abort: Option<tokio::task::AbortHandle>,
+        /// Set when this was a restart handshake whose established session
+        /// ended first: when the session ended. If the handshake then fails,
+        /// a non-gateway puts the address back in `RecentlyClosed` from that
+        /// time, as if the session had just ended without it.
+        session_closed_at_nanos: Option<u64>,
     },
     /// Outbound NAT traversal handshake in progress.
     NatTraversal {
@@ -2270,10 +2300,105 @@ enum ConnectionState<S, T: TimeSource> {
     /// Connection fully established with symmetric encryption.
     Established {
         inbound_packet_sender: mpsc::Sender<InboundPacket>,
+        /// A handshake started by a valid intro on this address (the remote
+        /// may have restarted). The session above keeps running until the
+        /// handshake completes with a packet under its inbound key, and is
+        /// replaced only then; if the handshake fails, it is dropped and the
+        /// session continues. At most one per address.
+        restart: Option<Box<PendingRestart>>,
     },
     /// Connection recently closed - drains in-flight packets.
     /// Allows new intro packets for reconnection.
     RecentlyClosed { closed_at_nanos: u64 },
+}
+
+/// A handshake pending on an established address (see
+/// [`ConnectionState::Established`]). Counted with the pending gateway
+/// handshakes (`gw_pending`) under the same `seq`.
+struct PendingRestart {
+    packet_sender: mpsc::Sender<PacketData<UnknownEncryption>>,
+    seq: u64,
+    abort: Option<tokio::task::AbortHandle>,
+    /// The inbound key sent in this handshake's ack. A packet under it belongs
+    /// to the handshake; any other packet goes to the established session.
+    inbound_key: Aes128Gcm,
+    /// `inbound_key` as bytes, to answer a repeat of the same intro with the
+    /// same key ([`ConnectionStateManager::repeated_restart_intro`]).
+    inbound_key_bytes: [u8; 16],
+    /// The remote's key carried by the intro that started this handshake.
+    /// Every resend of one intro carries the same key.
+    intro_key: [u8; 16],
+    /// Whether a packet under `inbound_key` has gone to the handshake. Once
+    /// one has, the remote holds this handshake's keys and the handshake is
+    /// not replaced.
+    answered: bool,
+    /// Packets that may still be tried under `inbound_key`
+    /// ([`RESTART_TRIAL_BURST`]).
+    trial_tokens: u32,
+    /// When `trial_tokens` was last refilled.
+    trials_refilled_at_nanos: u64,
+}
+
+impl PendingRestart {
+    /// Take one try under `inbound_key` from the refilling budget
+    /// ([`RESTART_TRIAL_BURST`], [`RESTART_TRIAL_REFILL_PER_SEC`]).
+    fn take_trial(&mut self, now_nanos: u64) -> bool {
+        const NANOS_PER_SEC: u64 = 1_000_000_000;
+        let elapsed = now_nanos.saturating_sub(self.trials_refilled_at_nanos);
+        let refill = elapsed.saturating_mul(RESTART_TRIAL_REFILL_PER_SEC) / NANOS_PER_SEC;
+        if refill > 0 {
+            let refill = refill.min(u64::from(RESTART_TRIAL_BURST)) as u32;
+            self.trial_tokens = (self.trial_tokens + refill).min(RESTART_TRIAL_BURST);
+            if self.trial_tokens == RESTART_TRIAL_BURST {
+                self.trials_refilled_at_nanos = now_nanos;
+            } else {
+                self.trials_refilled_at_nanos +=
+                    u64::from(refill) * NANOS_PER_SEC / RESTART_TRIAL_REFILL_PER_SEC;
+            }
+        }
+        if self.trial_tokens == 0 {
+            return false;
+        }
+        self.trial_tokens -= 1;
+        true
+    }
+
+    /// This handshake as an ordinary gateway handshake, for when the
+    /// established session it was pending on has ended (at `closed_at_nanos`).
+    fn into_gateway_handshake<S, T: TimeSource>(
+        self: Box<Self>,
+        closed_at_nanos: u64,
+    ) -> ConnectionState<S, T> {
+        let PendingRestart {
+            packet_sender,
+            seq,
+            abort,
+            ..
+        } = *self;
+        ConnectionState::GatewayHandshake {
+            packet_sender,
+            seq,
+            abort,
+            session_closed_at_nanos: Some(closed_at_nanos),
+        }
+    }
+}
+
+impl<S, T: TimeSource> ConnectionState<S, T> {
+    /// The `seq` of the handshake this state holds: a gateway handshake, or a
+    /// restart handshake pending on an established address.
+    fn handshake_seq(&self) -> Option<u64> {
+        match self {
+            ConnectionState::GatewayHandshake { seq, .. } => Some(*seq),
+            ConnectionState::Established {
+                restart: Some(restart),
+                ..
+            } => Some(restart.seq),
+            ConnectionState::Established { restart: None, .. }
+            | ConnectionState::NatTraversal { .. }
+            | ConnectionState::RecentlyClosed { .. } => None,
+        }
+    }
 }
 
 /// Result of `ConnectionStateManager::try_send_nat_traversal` —
@@ -2298,6 +2423,10 @@ struct ConnectionStateManager<S, T: TimeSource> {
     /// here; an entry whose state has gone is skipped and removed when met.
     gw_pending: BTreeMap<u64, SocketAddr>,
     next_gw_seq: u64,
+    /// Whether this node is a gateway. Only a non-gateway accepts a restart
+    /// intro on a `RecentlyClosed` address, so only a non-gateway restores
+    /// one when a restart handshake outlives its session and then fails.
+    is_gateway: bool,
     time_source: T,
 }
 
@@ -2363,6 +2492,76 @@ mod gw_intro_test_counts {
     }
 }
 
+/// Test-only: addresses whose pending restart handshake went on as an
+/// ordinary handshake because the listener saw their session had ended
+/// (`mark_closed`), so a test can tell that path from a plain replacement.
+#[cfg(test)]
+mod restart_handoff_test_counts {
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::sync::{LazyLock, Mutex};
+
+    static COUNTS: LazyLock<Mutex<HashMap<SocketAddr, u64>>> = LazyLock::new(Default::default);
+
+    pub(super) fn add(remote: SocketAddr) {
+        *COUNTS.lock().unwrap().entry(remote).or_default() += 1;
+    }
+
+    pub(super) fn get(remote: SocketAddr) -> u64 {
+        COUNTS.lock().unwrap().get(&remote).copied().unwrap_or(0)
+    }
+}
+
+/// Test-only: per remote address, how many repeated restart intros were
+/// answered with the pending handshake's ack.
+#[cfg(test)]
+mod restart_ack_resend_test_counts {
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::sync::{LazyLock, Mutex};
+
+    static COUNTS: LazyLock<Mutex<HashMap<SocketAddr, u64>>> = LazyLock::new(Default::default);
+
+    pub(super) fn add(remote: SocketAddr) {
+        *COUNTS.lock().unwrap().entry(remote).or_default() += 1;
+    }
+
+    pub(super) fn get(remote: SocketAddr) -> u64 {
+        COUNTS.lock().unwrap().get(&remote).copied().unwrap_or(0)
+    }
+}
+
+/// Test-only: per remote address, how many session keys and gateway ramp
+/// slots intros from it have taken.
+#[cfg(test)]
+mod intro_cost_test_counts {
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::sync::{LazyLock, Mutex};
+
+    /// (session keys, ramp slots)
+    static COUNTS: LazyLock<Mutex<HashMap<SocketAddr, (u64, u64)>>> =
+        LazyLock::new(Default::default);
+
+    pub(super) fn add_key(remote: SocketAddr) {
+        COUNTS.lock().unwrap().entry(remote).or_default().0 += 1;
+    }
+
+    pub(super) fn add_ramp_slot(remote: SocketAddr) {
+        COUNTS.lock().unwrap().entry(remote).or_default().1 += 1;
+    }
+
+    /// (session keys, ramp slots) taken by intros from `remote`.
+    pub(super) fn get(remote: SocketAddr) -> (u64, u64) {
+        COUNTS
+            .lock()
+            .unwrap()
+            .get(&remote)
+            .copied()
+            .unwrap_or((0, 0))
+    }
+}
+
 /// Record `event` in its own counter of `metrics`.
 fn record_gw_intro(metrics: &super::metrics::TransportMetrics, event: GwIntroEvent) {
     match event {
@@ -2376,14 +2575,19 @@ fn record_gw_intro(metrics: &super::metrics::TransportMetrics, event: GwIntroEve
     }
 }
 
-/// How a new gateway handshake fits the pending bound. Admission never
-/// refuses: at [`GW_MAX_PENDING_HANDSHAKES`] it evicts the oldest pending
-/// handshake.
+/// How a new gateway handshake fits the pending bound. At
+/// [`GW_MAX_PENDING_HANDSHAKES`] it evicts the oldest pending handshake that
+/// may be evicted; a restart handshake the remote has answered may not.
 #[derive(Debug, PartialEq, Eq)]
 enum GatewayAdmission {
     Admit,
-    /// [`GW_MAX_PENDING_HANDSHAKES`] are pending: evict the oldest overall.
+    /// [`GW_MAX_PENDING_HANDSHAKES`] are pending: evict the oldest evictable
+    /// one.
     EvictOldest(SocketAddr),
+    /// [`GW_MAX_PENDING_HANDSHAKES`] are pending and every one is an answered
+    /// restart handshake: the new handshake is refused. Each of those ends
+    /// when its task next runs, so this lasts at most that long.
+    Refuse,
 }
 
 /// Addresses that sent an intro with an incompatible version, and when. Holds
@@ -2399,6 +2603,13 @@ fn outdated_peer_table() -> lru::LruCache<SocketAddr, u64> {
 fn decrypt_intro(secret: &TransportSecretKey, intro: &[u8]) -> Option<Vec<u8>> {
     let plain = secret.decrypt(intro).ok()?;
     (plain.len() >= PROTOC_VERSION.len() + 16).then_some(plain)
+}
+
+/// The remote's key carried by a decrypted intro ([`decrypt_intro`]).
+fn intro_outbound_key(plain: &[u8]) -> Option<[u8; 16]> {
+    plain
+        .get(PROTOC_VERSION.len()..PROTOC_VERSION.len() + 16)
+        .and_then(|k| <[u8; 16]>::try_from(k).ok())
 }
 
 /// Whether a decrypted intro (see [`decrypt_intro`]) carries a protocol
@@ -2467,8 +2678,26 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
             ),
             gw_pending: BTreeMap::new(),
             next_gw_seq: 0,
+            is_gateway: true,
             time_source,
         }
+    }
+
+    /// Set whether this node is a gateway (the default for [`Self::new`]).
+    fn for_gateway(mut self, is_gateway: bool) -> Self {
+        self.is_gateway = is_gateway;
+        self
+    }
+
+    /// Whether `addr` is established with a restart handshake pending.
+    fn has_pending_restart(&self, addr: &SocketAddr) -> bool {
+        matches!(
+            self.states.get(addr),
+            Some(ConnectionState::Established {
+                restart: Some(_),
+                ..
+            })
+        )
     }
 
     /// Get immutable reference to current state for routing decisions.
@@ -2514,10 +2743,11 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
     /// pending there.
     fn gateway_handshake_addr(&self, seq: u64) -> Option<SocketAddr> {
         let addr = *self.gw_pending.get(&seq)?;
-        matches!(
-            self.states.get(&addr),
-            Some(ConnectionState::GatewayHandshake { seq: held, .. }) if *held == seq
-        )
+        (self
+            .states
+            .get(&addr)
+            .and_then(ConnectionState::handshake_seq)
+            == Some(seq))
         .then_some(addr)
     }
 
@@ -2526,19 +2756,34 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
         self.gw_pending.len()
     }
 
-    /// The oldest pending gateway handshake. Drops index entries whose
-    /// handshake has gone (they are skipped, so the count stays exact).
+    /// The oldest pending gateway handshake that may be evicted. A restart
+    /// handshake the remote has answered is skipped: the remote already uses
+    /// its keys, so evicting it would leave the session unusable until the
+    /// idle timeout, and it ends when its task next runs. Drops index entries
+    /// whose handshake has gone (so the count stays exact). `None` if every
+    /// pending handshake is an answered restart.
     fn oldest_gateway_handshake(&mut self) -> Option<SocketAddr> {
-        while let Some((&seq, &addr)) = self.gw_pending.first_key_value() {
-            if matches!(
-                self.states.get(&addr),
-                Some(ConnectionState::GatewayHandshake { seq: s, .. }) if *s == seq
-            ) {
-                return Some(addr);
+        let mut gone = Vec::new();
+        let mut oldest = None;
+        for (&seq, &addr) in &self.gw_pending {
+            match self.states.get(&addr) {
+                Some(
+                    state @ ConnectionState::Established {
+                        restart: Some(restart),
+                        ..
+                    },
+                ) if state.handshake_seq() == Some(seq) && restart.answered => {}
+                Some(state) if state.handshake_seq() == Some(seq) => {
+                    oldest = Some(addr);
+                    break;
+                }
+                _ => gone.push(seq),
             }
+        }
+        for seq in gone {
             self.gw_pending.remove(&seq);
         }
-        None
+        oldest
     }
 
     /// How a new gateway handshake fits the pending bound.
@@ -2546,18 +2791,45 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
     /// with [`Self::evict_gateway_handshake`].
     fn gateway_admission(&mut self) -> GatewayAdmission {
         if self.gateway_pending() >= GW_MAX_PENDING_HANDSHAKES {
-            if let Some(oldest) = self.oldest_gateway_handshake() {
-                return GatewayAdmission::EvictOldest(oldest);
-            }
+            return match self.oldest_gateway_handshake() {
+                Some(oldest) => GatewayAdmission::EvictOldest(oldest),
+                // Dead index entries were dropped, so the count may now be
+                // under the bound.
+                None if self.gateway_pending() < GW_MAX_PENDING_HANDSHAKES => {
+                    GatewayAdmission::Admit
+                }
+                None => GatewayAdmission::Refuse,
+            };
         }
         GatewayAdmission::Admit
+    }
+
+    /// [`Self::gateway_admission`] for a handshake from `addr`. A restart
+    /// handshake that replaces the one pending at `addr` leaves the count
+    /// unchanged, so it is admitted without evicting another.
+    fn gateway_admission_for(&mut self, addr: &SocketAddr) -> GatewayAdmission {
+        if self.has_pending_restart(addr) {
+            return GatewayAdmission::Admit;
+        }
+        self.gateway_admission()
     }
 
     /// End the pending gateway handshake at `addr`: remove its state and
     /// cancel its task. A task that had already finished still delivers its
     /// result; that result carries the evicted handshake's `seq`, so it cannot
-    /// complete or fail a later handshake from the same address.
+    /// complete or fail a later handshake from the same address. A restart
+    /// handshake on an established address is removed the same way, and the
+    /// established session is kept.
     fn evict_gateway_handshake(&mut self, addr: &SocketAddr) {
+        if let Some(ConnectionState::Established { restart, .. }) = self.states.get_mut(addr) {
+            if let Some(restart) = restart.take() {
+                self.gw_pending.remove(&restart.seq);
+                if let Some(abort) = restart.abort {
+                    abort.abort();
+                }
+            }
+            return;
+        }
         if !matches!(
             self.states.get(addr),
             Some(ConnectionState::GatewayHandshake { .. })
@@ -2659,8 +2931,26 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
     ) -> Result<bool, ()> {
         if let Some(ConnectionState::Established {
             inbound_packet_sender,
-        }) = self.states.get(addr)
+            restart,
+        }) = self.states.get_mut(addr)
         {
+            // While a restart handshake is pending, a packet under its inbound
+            // key is the remote's answer to that handshake; every other packet
+            // still belongs to the established session. Packets are tried
+            // within a refilling budget (`RESTART_TRIAL_BURST`).
+            if let Some(restart) = restart
+                && restart.take_trial(self.time_source.now_nanos())
+                && packet.try_decrypt_sym(&restart.inbound_key).is_ok()
+            {
+                restart.answered = true;
+                // Full: the handshake already has more than it can use.
+                // Closed: the handshake has ended and its result is on the
+                // way.
+                if restart.packet_sender.try_send(packet).is_err() {
+                    tracing::trace!(peer_addr = %addr, "Restart handshake busy or done, dropping packet");
+                }
+                return Ok(true);
+            }
             // Stamped with the listener's clock, which its connections share,
             // so telemetry can tell when the packet arrived even if the
             // connection task takes it later (`InboundPacket`).
@@ -2801,6 +3091,7 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
                 packet_sender,
                 seq,
                 abort,
+                session_closed_at_nanos: None,
             },
         );
         self.gw_pending.insert(seq, addr);
@@ -2823,12 +3114,13 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
 
         match self.states.entry(addr) {
             Entry::Occupied(mut entry) => {
-                if let ConnectionState::GatewayHandshake { seq: held, .. } = entry.get()
-                    && *held == seq
-                {
+                if entry.get().handshake_seq() == Some(seq) {
                     self.gw_pending.remove(&seq);
+                    // For a restart handshake this replaces the established
+                    // session: dropping its sender ends it.
                     entry.insert(ConnectionState::Established {
                         inbound_packet_sender,
+                        restart: None,
                     });
                     true
                 } else {
@@ -2840,15 +3132,118 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
     }
 
     /// Fail gateway handshake `seq`: remove its state if the address still
-    /// holds it (see [`Self::complete_gateway_handshake`]).
+    /// holds it (see [`Self::complete_gateway_handshake`]). A failed restart
+    /// handshake leaves the established session untouched. On a non-gateway,
+    /// a restart handshake whose session ended first leaves the address
+    /// `RecentlyClosed` from when the session ended, as it would have been
+    /// without the handshake.
     fn fail_gateway_handshake(&mut self, addr: &SocketAddr, seq: u64) {
-        if matches!(
-            self.states.get(addr),
-            Some(ConnectionState::GatewayHandshake { seq: held, .. }) if *held == seq
-        ) {
-            self.gw_pending.remove(&seq);
-            self.states.remove(addr);
+        if let Some(ConnectionState::Established { restart, .. }) = self.states.get_mut(addr) {
+            if restart.as_ref().is_some_and(|r| r.seq == seq) {
+                *restart = None;
+                self.gw_pending.remove(&seq);
+            }
+            return;
         }
+        let Some(ConnectionState::GatewayHandshake {
+            seq: held,
+            session_closed_at_nanos,
+            ..
+        }) = self.states.get(addr)
+        else {
+            return;
+        };
+        if *held != seq {
+            return;
+        }
+        let restore = session_closed_at_nanos.filter(|_| !self.is_gateway);
+        self.gw_pending.remove(&seq);
+        match restore {
+            Some(closed_at_nanos) => {
+                self.states
+                    .insert(*addr, ConnectionState::RecentlyClosed { closed_at_nanos });
+            }
+            None => {
+                self.states.remove(addr);
+            }
+        }
+    }
+
+    /// If `addr` has a restart handshake pending that was started by an
+    /// intro carrying `intro_key`, the inbound key that handshake's ack
+    /// carries. A repeat of that intro is answered with the same key
+    /// instead of replacing the handshake, so whichever answer reaches the
+    /// remote first completes it.
+    fn repeated_restart_intro(&self, addr: &SocketAddr, intro_key: &[u8; 16]) -> Option<[u8; 16]> {
+        match self.states.get(addr) {
+            Some(ConnectionState::Established {
+                restart: Some(restart),
+                ..
+            }) if restart.intro_key == *intro_key => Some(restart.inbound_key_bytes),
+            _ => None,
+        }
+    }
+
+    /// Whether the restart handshake pending at `addr` has been answered: a
+    /// packet under its key has reached it, so its result is on the way and
+    /// it is not replaced (see [`Self::start_restart_handshake`]).
+    fn restart_answered(&self, addr: &SocketAddr) -> bool {
+        matches!(
+            self.states.get(addr),
+            Some(ConnectionState::Established {
+                restart: Some(restart),
+                ..
+            }) if restart.answered
+        )
+    }
+
+    /// Start a restart handshake on the established session at `addr`,
+    /// keeping the session until the handshake completes (see
+    /// [`ConnectionState::Established`]). Only succeeds if `addr` is
+    /// established. A restart handshake already pending there is replaced,
+    /// unless a packet under its key has already reached it: its task is
+    /// cancelled and its pending-count entry is taken over by the new one, so
+    /// an address holds at most one. `intro_key` is the remote's key from the
+    /// intro. Returns the handshake's `seq`, as
+    /// [`Self::start_gateway_handshake`] does.
+    fn start_restart_handshake(
+        &mut self,
+        addr: SocketAddr,
+        packet_sender: mpsc::Sender<PacketData<UnknownEncryption>>,
+        abort: Option<tokio::task::AbortHandle>,
+        inbound_key_bytes: [u8; 16],
+        intro_key: [u8; 16],
+    ) -> Option<u64> {
+        let now_nanos = self.time_source.now_nanos();
+        let Some(ConnectionState::Established { restart, .. }) = self.states.get_mut(&addr) else {
+            return None;
+        };
+        // The remote has answered the pending handshake, so it holds that
+        // handshake's keys; its result is on the way.
+        if restart.as_ref().is_some_and(|r| r.answered) {
+            return None;
+        }
+        if let Some(replaced) = restart.take() {
+            self.gw_pending.remove(&replaced.seq);
+            if let Some(abort) = replaced.abort {
+                abort.abort();
+            }
+        }
+        let seq = self.next_gw_seq;
+        *restart = Some(Box::new(PendingRestart {
+            packet_sender,
+            seq,
+            abort,
+            inbound_key: Aes128Gcm::new(&inbound_key_bytes.into()),
+            inbound_key_bytes,
+            intro_key,
+            answered: false,
+            trial_tokens: RESTART_TRIAL_BURST,
+            trials_refilled_at_nanos: now_nanos,
+        }));
+        self.gw_pending.insert(seq, addr);
+        self.next_gw_seq += 1;
+        Some(seq)
     }
 
     /// Start NAT traversal.
@@ -2870,6 +3265,20 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
                 true
             }
             Entry::Occupied(mut entry) => {
+                if let ConnectionState::Established { restart, .. } = entry.get_mut()
+                    && let Some(restart) = restart.take()
+                {
+                    // A restart handshake is pending: the higher layer is done
+                    // with the old session, so the handshake goes on as an
+                    // ordinary one (as in `mark_closed`), and the dial is
+                    // refused as during any gateway handshake.
+                    tracing::debug!(
+                        peer_addr = %addr,
+                        "Rejecting NAT traversal - restart handshake already in progress"
+                    );
+                    entry.insert(restart.into_gateway_handshake(now));
+                    return false;
+                }
                 match entry.get() {
                     ConnectionState::Established { .. } => {
                         // Higher layer requested new connection, clear existing one
@@ -2933,6 +3342,7 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
                 if matches!(entry.get(), ConnectionState::NatTraversal { .. }) {
                     let old = entry.insert(ConnectionState::Established {
                         inbound_packet_sender,
+                        restart: None,
                     });
                     if let ConnectionState::NatTraversal { result_sender, .. } = old {
                         return Some(result_sender);
@@ -2969,7 +3379,19 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
     )]
     fn mark_closed(&mut self, addr: &SocketAddr) {
         match self.states.remove(addr) {
-            Some(ConnectionState::Established { .. }) => {
+            Some(ConnectionState::Established {
+                restart: Some(restart),
+                ..
+            }) => {
+                // The old session is gone; its pending restart handshake
+                // goes on as an ordinary handshake under the same `seq`.
+                let now = self.time_source.now_nanos();
+                self.states
+                    .insert(*addr, restart.into_gateway_handshake(now));
+                #[cfg(test)]
+                restart_handoff_test_counts::add(*addr);
+            }
+            Some(ConnectionState::Established { restart: None, .. }) => {
                 self.states.insert(
                     *addr,
                     ConnectionState::RecentlyClosed {
@@ -3011,8 +3433,15 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
         ) {
             if let Some(ConnectionState::Established {
                 inbound_packet_sender,
+                restart,
             }) = self.states.remove(addr)
             {
+                if let Some(restart) = restart {
+                    self.gw_pending.remove(&restart.seq);
+                    if let Some(abort) = restart.abort {
+                        abort.abort();
+                    }
+                }
                 return Some(inbound_packet_sender);
             }
         }
@@ -3051,6 +3480,7 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
                 if *addr != new_addr {
                     if let ConnectionState::Established {
                         inbound_packet_sender,
+                        restart: None,
                     } = state
                     {
                         if inbound_packet_sender.is_closed() {
@@ -3091,10 +3521,16 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
             }
             ConnectionState::Established {
                 inbound_packet_sender,
+                restart,
             } => {
                 if inbound_packet_sender.is_closed() {
-                    *state = ConnectionState::RecentlyClosed {
-                        closed_at_nanos: now,
+                    // As in `mark_closed`: a pending restart handshake goes
+                    // on as an ordinary handshake.
+                    *state = match restart.take() {
+                        Some(restart) => restart.into_gateway_handshake(now),
+                        None => ConnectionState::RecentlyClosed {
+                            closed_at_nanos: now,
+                        },
                     };
                 }
                 true
@@ -3119,10 +3555,7 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
         // them (none today) would otherwise only go when met as the oldest.
         let states = &self.states;
         self.gw_pending.retain(|seq, addr| {
-            matches!(
-                states.get(addr),
-                Some(ConnectionState::GatewayHandshake { seq: s, .. }) if s == seq
-            )
+            states.get(addr).and_then(ConnectionState::handshake_seq) == Some(*seq)
         });
     }
 }
@@ -3378,38 +3811,41 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                             if let Some(state) = self.connections.get_state(&remote_addr) {
                                 match state {
                                     ConnectionState::Established { .. } => {
-                                        // Check for new identity (peer restart): a valid
-                                        // intro packet on an established connection means the remote
-                                        // restarted and is attempting to reconnect (possibly reusing
-                                        // an existing NAT hole). Tearing down the stale session
-                                        // lets the new handshake proceed. Rate-limited to 1/sec per
-                                        // IP:port to bound asymmetric decryption work.
-                                        let restart_intro = if self.is_gateway {
-                                            gateway_restart = self.gateway_restart_candidate(remote_addr, &packet_data);
-                                            None
-                                        } else {
-                                            self.restart_intro(remote_addr, &packet_data)
-                                        };
-
-                                        if let Some(intro) = restart_intro {
-                                            tracing::info!(
-                                                peer_addr = %remote_addr,
-                                                "Detected peer restart (new intro on established connection). Resetting session."
-                                            );
-                                            self.connections.clear_rate_limit(&remote_addr);
-                                            self.connections.remove_established(&remote_addr);
-                                            // Non-gateway: accept the restarted peer's intro
-                                            // using a server-side handshake (same as gateways).
-                                            // This lets the restarted peer reconnect directly
-                                            // via an existing NAT hole without full gateway
-                                            // re-bootstrap.
-                                            if let Some(task) = self.accept_restarted_peer(intro, remote_addr) {
-                                                gw_connection_tasks.push(task);
+                                        // The listener decides every intro for an
+                                        // established address; none reaches the
+                                        // session. A valid intro may mean the remote
+                                        // restarted and is reconnecting (possibly
+                                        // through the existing NAT hole), so it starts
+                                        // a handshake, rate-limited to 1/sec per
+                                        // IP:port. The session is kept until that
+                                        // handshake completes with a packet under the
+                                        // inbound key sent in its ack, and replaced
+                                        // only then. A repeat of the pending
+                                        // handshake's intro is answered with its ack;
+                                        // a valid intro carrying a different key
+                                        // replaces it.
+                                        if packet_data.is_intro_packet() {
+                                            // A gateway decides on the intro path
+                                            // below, under the gateway intro bounds.
+                                            let restart_intro = if self.is_gateway {
+                                                gateway_restart = self.gateway_restart_candidate(remote_addr, &packet_data);
+                                                None
+                                            } else {
+                                                self.restart_intro(remote_addr, &packet_data)
+                                            };
+                                            if let Some(intro) = restart_intro {
+                                                tracing::info!(
+                                                    peer_addr = %remote_addr,
+                                                    "Detected possible peer restart (new intro on established connection). Starting a handshake; the session is kept until it completes."
+                                                );
+                                                if let Some(task) = self.accept_restarted_peer(intro, remote_addr) {
+                                                    gw_connection_tasks.push(task);
+                                                }
+                                                continue;
                                             }
-                                            continue;
-                                        } else if gateway_restart {
-                                            // Gateway: the intro path below decides, and
-                                            // ends this session only if it admits the intro.
+                                            if !gateway_restart {
+                                                continue;
+                                            }
                                         } else {
                                             match self.connections.try_send_established(&remote_addr, packet_data) {
                                                 Ok(true) => continue,
@@ -3504,11 +3940,15 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                             // first sweep after `RECENTLY_CLOSED_DURATION`
                                             // has passed (sweeps run every
                                             // `RATE_LIMIT_CLEANUP_INTERVAL`).
+                                            // The 1/s slot `restart_intro` recorded is
+                                            // kept (not cleared here or by
+                                            // `accept_restarted_peer`), so a late copy
+                                            // of this intro does not start a restart
+                                            // on the new session.
                                             tracing::info!(
                                                 peer_addr = %remote_addr,
                                                 "Detected peer restart (new intro on recently closed connection). Resetting session."
                                             );
-                                            self.connections.clear_rate_limit(&remote_addr);
                                             self.connections.remove_recently_closed(&remote_addr);
                                             if let Some(task) = self.accept_restarted_peer(intro, remote_addr) {
                                                 gw_connection_tasks.push(task);
@@ -3601,6 +4041,21 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                 if (gateway_restart || outdated_intro) && !intro_is_compatible(&intro) {
                                     continue;
                                 }
+                                // A repeat of a pending restart's intro is answered
+                                // by that handshake; it takes no ramp slot or key.
+                                if gateway_restart && self.answer_repeated_restart_intro(&intro, remote_addr) {
+                                    continue;
+                                }
+                                // A different intro, once the pending restart has been
+                                // answered, is dropped: that handshake is not replaced,
+                                // so this one would take a ramp slot and a key for
+                                // nothing.
+                                if gateway_restart && self.connections.restart_answered(&remote_addr) {
+                                    continue;
+                                }
+                                let Some(intro_key) = intro_outbound_key(&intro) else {
+                                    continue;
+                                };
                                 if outdated_intro {
                                     tracing::info!(peer_addr = %remote_addr, "Outdated peer upgraded. Allowing reconnection.");
                                     outdated_peer.pop(&remote_addr);
@@ -3610,7 +4065,11 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                 // Bound handshakes in progress by evicting the oldest.
                                 // Decided before the ramp and carried out only once the
                                 // ramp admits.
-                                let admission = self.connections.gateway_admission();
+                                let admission = self.connections.gateway_admission_for(&remote_addr);
+                                if admission == GatewayAdmission::Refuse {
+                                    tracing::debug!(peer_addr = %remote_addr, "Gateway intro dropped: every pending handshake is an answered restart");
+                                    continue;
+                                }
 
                                 // Global rate limit: prevent thundering herd after gateway restart.
                                 // Gradually ramps up connection acceptance rate over 2 minutes.
@@ -3627,23 +4086,26 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                 }
                                 if let Some((start, _)) = ramp {
                                     self.connections.take_ramp_slot(remote_addr, start);
+                                    #[cfg(test)]
+                                    intro_cost_test_counts::add_ramp_slot(remote_addr);
                                 }
                                 let Some(inbound_key_bytes) = self.accepted_keys.next() else {
                                     self.count_gw_intro(GwIntroEvent::NoSessionKey);
                                     tracing::debug!(peer_addr = %remote_addr, "Gateway intro dropped: no session key available");
                                     continue;
                                 };
+                                #[cfg(test)]
+                                intro_cost_test_counts::add_key(remote_addr);
 
                                 if gateway_restart {
                                     tracing::info!(
                                         peer_addr = %remote_addr,
-                                        "Detected peer restart (new intro on established connection). Resetting session."
+                                        "Detected possible peer restart (new intro on established connection). Starting a handshake; the session is kept until it completes."
                                     );
-                                    self.connections.remove_established(&remote_addr);
                                 }
                                 // A late or duplicated copy of this intro, arriving once
-                                // the session is up, is passed to the session for the
-                                // next second instead of restarting it.
+                                // the session is up, is dropped for the next second
+                                // instead of starting a restart handshake.
                                 self.connections.record_asym_attempt(remote_addr);
                                 if let GatewayAdmission::EvictOldest(oldest) = admission {
                                     self.count_gw_intro(GwIntroEvent::Eviction);
@@ -3661,10 +4123,17 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                         tracing::debug!(peer_addr = %remote_addr, error = %error, "Gateway connection error");
                                         (error, remote_addr)
                                     }));
-                                // `start_gateway_handshake` is the authority on whether
-                                // the address can take a handshake; the checks above
-                                // make a refusal here unexpected, not impossible to add.
-                                let Some(seq) = self.connections.start_gateway_handshake(remote_addr, packets_sender, Some(task.abort_handle())) else {
+                                // `start_restart_handshake` and `start_gateway_handshake`
+                                // are the authority on whether the address can take a
+                                // handshake. The checks above, including the one for an
+                                // answered restart, are made before a ramp slot or key
+                                // is taken, so a refusal here is not expected.
+                                let started = if gateway_restart {
+                                    self.connections.start_restart_handshake(remote_addr, packets_sender, Some(task.abort_handle()), inbound_key_bytes, intro_key)
+                                } else {
+                                    self.connections.start_gateway_handshake(remote_addr, packets_sender, Some(task.abort_handle()))
+                                };
+                                let Some(seq) = started else {
                                     task.abort();
                                     continue;
                                 };
@@ -4023,10 +4492,10 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
 
     /// Non-gateway: the plaintext of `packet_data` if it is a valid,
     /// compatible intro from a peer we hold (or just held) a session with,
-    /// which means the peer restarted and is reconnecting, possibly through an
-    /// existing NAT hole. Rate-limited to one asymmetric decryption per second
-    /// per `IP:port`. A gateway decides this on its intro path instead (see
-    /// [`Self::gateway_restart_candidate`]).
+    /// which means the peer may have restarted and be reconnecting, possibly
+    /// through an existing NAT hole. Rate-limited to one asymmetric decryption
+    /// per second per `IP:port`. A gateway decides this on its intro path
+    /// instead (see [`Self::gateway_restart_candidate`]).
     fn restart_intro(
         &mut self,
         remote_addr: SocketAddr,
@@ -4043,8 +4512,9 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
     /// Gateway: whether an intro on an established session may go on to the
     /// gateway intro path as a possible restart. Rate-limited to one per
     /// second per `IP:port`; the intro path then applies the global bounds,
-    /// decrypts once, and ends the old session only if it admits the new
-    /// handshake.
+    /// decrypts once, and, if it admits the intro, starts a restart handshake
+    /// beside the session. The session is replaced only when that handshake
+    /// completes.
     fn gateway_restart_candidate(
         &mut self,
         remote_addr: SocketAddr,
@@ -4060,19 +4530,82 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
         true
     }
 
+    /// If `intro` repeats the intro that started the restart handshake
+    /// pending at `remote_addr` (a joiner resends one intro, unchanged, until
+    /// it hears an answer), send that handshake's ack again and return true.
+    /// The handshake is kept, so whichever of its acks reaches the remote
+    /// first completes it. The ack is sent from its own task, so the listener
+    /// loop never waits on the socket; the caller has already applied the
+    /// address's 1/s limit.
+    fn answer_repeated_restart_intro(&mut self, intro: &[u8], remote_addr: SocketAddr) -> bool {
+        let Some(intro_key) = intro_outbound_key(intro) else {
+            return false;
+        };
+        let Some(inbound_key_bytes) = self
+            .connections
+            .repeated_restart_intro(&remote_addr, &intro_key)
+        else {
+            return false;
+        };
+        let remote_protoc_version = intro
+            .get(..PROTOC_VERSION.len())
+            .and_then(|v| <[u8; 8]>::try_from(v).ok())
+            .and_then(|v| version_cmp::is_compatible(&PROTOC_VERSION, &v).ok())
+            .map(|info| info.version);
+        let outbound_key = Aes128Gcm::new(&intro_key.into());
+        let ack = match build_success_ack(
+            &outbound_key,
+            inbound_key_bytes,
+            remote_addr,
+            remote_protoc_version,
+            self.ack_version_floor(),
+            self.advertised_version,
+        ) {
+            Ok(ack) => ack,
+            Err(error) => {
+                tracing::debug!(peer_addr = %remote_addr, %error, "Could not build a restart ack");
+                return true;
+            }
+        };
+        tracing::debug!(peer_addr = %remote_addr, "Repeated restart intro: answering with the pending handshake's ack");
+        #[cfg(test)]
+        restart_ack_resend_test_counts::add(remote_addr);
+        let socket = self.socket_listener.clone();
+        GlobalExecutor::spawn(async move {
+            if let Err(err) = socket.send_to(&ack.prepared_send(), remote_addr).await {
+                tracing::debug!(peer_addr = %remote_addr, error = %err, "Failed to resend restart ack");
+            }
+        });
+        true
+    }
+
     /// Non-gateway: accept a restarted peer's intro with a server-side
     /// handshake (as a gateway would), so it can reconnect directly through an
-    /// existing NAT hole without a full gateway re-bootstrap. Returns the
-    /// handshake task for the caller to track.
+    /// existing NAT hole without a full gateway re-bootstrap. On an established
+    /// address the session is kept until the handshake completes (see
+    /// [`ConnectionState::Established`]). Returns the handshake task for the
+    /// caller to track.
     fn accept_restarted_peer(
         &mut self,
         intro: Vec<u8>,
         remote_addr: SocketAddr,
     ) -> Option<GwHandshakeTask<S, T>> {
-        if !self.connections.can_start_gateway_handshake(&remote_addr) {
+        let established = self.connections.is_established(&remote_addr);
+        if established && self.answer_repeated_restart_intro(&intro, remote_addr) {
             return None;
         }
+        // A different intro, once the pending restart has been answered, is
+        // dropped before it takes a key: that handshake is not replaced.
+        if established && self.connections.restart_answered(&remote_addr) {
+            return None;
+        }
+        if !established && !self.connections.can_start_gateway_handshake(&remote_addr) {
+            return None;
+        }
+        let intro_key = intro_outbound_key(&intro)?;
         let inbound_key_bytes = self.accepted_keys.next()?;
+        #[cfg(test)]
+        intro_cost_test_counts::add_key(remote_addr);
         let (gw_ongoing_connection, packets_sender) =
             self.gateway_connection(intro, remote_addr, inbound_key_bytes);
         let task = GlobalExecutor::spawn(
@@ -4083,14 +4616,28 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                     (error, remote_addr)
                 }),
         );
-        let Some(seq) = self.connections.start_gateway_handshake(
-            remote_addr,
-            packets_sender,
-            Some(task.abort_handle()),
-        ) else {
+        let started = if established {
+            self.connections.start_restart_handshake(
+                remote_addr,
+                packets_sender,
+                Some(task.abort_handle()),
+                inbound_key_bytes,
+                intro_key,
+            )
+        } else {
+            self.connections.start_gateway_handshake(
+                remote_addr,
+                packets_sender,
+                Some(task.abort_handle()),
+            )
+        };
+        let Some(seq) = started else {
             task.abort();
             return None;
         };
+        // The address's 1/s slot was recorded by `restart_intro` before the
+        // decrypt, and nothing on this path clears it, so a late copy of this
+        // intro is dropped for the next second whichever way this returns.
         Some(tag_gateway_task(task, seq))
     }
 
@@ -4165,7 +4712,6 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
         GatewayConnectionFuture<S, T>,
         mpsc::Sender<PacketData<UnknownEncryption>>,
     ) {
-        let secret = self.this_peer_keypair.secret.clone();
         let bandwidth_limit = self.bandwidth_limit;
         let global_bandwidth = self.global_bandwidth.clone();
         let _ledbat_min_ssthresh = self.ledbat_min_ssthresh;
@@ -4276,11 +4822,16 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
             // is dropped and counted, and the wait continues until the
             // deadline. An ack from an earlier attempt, under the old key, is
             // dropped the same way. While this wait runs, further intros from
-            // the address are ignored as duplicates, so a joiner whose ack was
-            // lost or rejected can start a new handshake only after the
-            // deadline. The sleep is cancelable: a handshake that completes
-            // leaves no wakeup behind on a virtual clock.
-            let deadline_nanos = time_source.now_nanos() + Duration::from_secs(5).as_nanos() as u64;
+            // the address are ignored as duplicates (on an established
+            // address a repeat is answered by a pending restart handshake and
+            // a different intro may replace it; see
+            // `ConnectionStateManager::start_restart_handshake`), so a joiner
+            // whose ack was lost or rejected can otherwise start a new
+            // handshake only after the deadline. The sleep is cancelable: a
+            // handshake that completes leaves no wakeup behind on a virtual
+            // clock.
+            let deadline_nanos =
+                time_source.now_nanos() + GATEWAY_HANDSHAKE_DEADLINE.as_nanos() as u64;
             let mut deadline_sleep = time_source.sleep_until_cancelable(deadline_nanos);
             loop {
                 let timeout_result = crate::deterministic_select! {
@@ -4394,7 +4945,6 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                 bandwidth_limit: effective_bw_limit,
                 my_address: None,
                 remote_protoc_version,
-                transport_secret_key: secret,
                 congestion_controller,
                 token_bucket,
                 socket,
@@ -4840,8 +5390,6 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                                     // and genuinely told us
                                                     // nothing (#5161).
                                                     remote_protoc_version,
-                                                    transport_secret_key: transport_secret_key
-                                                        .clone(),
                                                     congestion_controller,
                                                     token_bucket,
                                                     socket: socket.clone(),
@@ -5028,7 +5576,6 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                         inbound_symmetric_key_bytes: inbound_sym_key_bytes,
                                         my_address: None,
                                         remote_protoc_version,
-                                        transport_secret_key: transport_secret_key.clone(),
                                         congestion_controller,
                                         token_bucket,
                                         socket: socket.clone(),
@@ -11471,6 +12018,749 @@ pub mod mock_transport {
                     "premise: an unacknowledged message is resent within the same span"
                 );
                 Ok(())
+            }
+
+            /// Intros on an established address: the listener decides each one,
+            /// and a handshake one starts replaces the session only once it
+            /// completes.
+            mod established_intro {
+                use super::*;
+
+                type Conn = PeerConnection<MockSocket, VirtualTime>;
+
+                /// A data packet the scripted remote sends under `key`.
+                fn data(key: [u8; 16], id: u32, body: &'static [u8]) -> Vec<u8> {
+                    SymmetricMessage::serialize_msg_to_packet_data(
+                        id,
+                        SymmetricMessagePayload::ShortMessage {
+                            payload: bytes::Bytes::from_static(body),
+                        },
+                        &cipher(key),
+                        vec![],
+                    )
+                    .expect("encrypt")
+                    .data()
+                    .to_vec()
+                }
+
+                /// Whether `conn` delivers `body` as its next message.
+                async fn delivers(conn: &mut Conn, body: &[u8]) -> bool {
+                    matches!(
+                        tokio::time::timeout(WAIT, conn.recv()).await,
+                        Ok(Ok(m)) if m == body
+                    )
+                }
+
+                /// Whether `conn` has ended (its `recv()` fails).
+                async fn ended(conn: &mut Conn) -> bool {
+                    matches!(tokio::time::timeout(WAIT, conn.recv()).await, Ok(Err(_)))
+                }
+
+                /// Whether any datagram queued for `remote` is a success ack
+                /// under `key`.
+                fn acked_under(remote: &mut ScriptedRemote, key: [u8; 16]) -> bool {
+                    let mut found = false;
+                    while let Ok(packet) = remote.inbound.try_recv() {
+                        if let Some(msg) = open(packet.data, key) {
+                            found |= ack_ok_parts(&msg.payload).is_some();
+                        }
+                    }
+                    found
+                }
+
+                /// Sends one new intro to `to` from the scripted remote, after
+                /// moving the clock past the 1/s limit, and waits for its
+                /// answer. Returns (inbound key in the answer, key the intro
+                /// carried). The intro is sent once, so there is exactly one
+                /// answer to wait for.
+                async fn restart_answered(
+                    remote: &mut ScriptedRemote,
+                    vt: &VirtualTime,
+                    to_pub: &TransportPublicKey,
+                    to: SocketAddr,
+                ) -> Option<([u8; 16], [u8; 16])> {
+                    let (intro, key) = join_intro(to_pub);
+                    vt.advance(Duration::from_secs(2));
+                    remote.send(to, &intro);
+                    await_ack(remote, key, WAIT)
+                        .await
+                        .map(|answer| (answer, key))
+                }
+
+                /// A gateway holding an established session with the scripted
+                /// joiner.
+                async fn gateway_session(
+                    remote: &mut ScriptedRemote,
+                    channels: &Channels,
+                    vt: VirtualTime,
+                ) -> anyhow::Result<(
+                    mpsc::Receiver<Conn>,
+                    Conn,
+                    SocketAddr,
+                    OutboundConnectionHandler<MockSocket, VirtualTime>,
+                    TransportPublicKey,
+                    [u8; 16],
+                    [u8; 16],
+                )> {
+                    let (mut gw_conns, gw_addr, gw, gw_pub, gw_key, joiner_key) =
+                        gateway_waiting_for_ack(remote, channels, vt).await?;
+                    let ack = SymmetricMessage::ack_ok(&cipher(gw_key), joiner_key, gw_addr)?;
+                    remote.send(gw_addr, ack.data());
+                    let conn = tokio::time::timeout(WAIT, gw_conns.recv())
+                        .await?
+                        .expect("the gateway hands over the connection");
+                    Ok((gw_conns, conn, gw_addr, gw, gw_pub, gw_key, joiner_key))
+                }
+
+                /// A non-gateway peer holding an established session with the
+                /// scripted remote, which it dialled. Returns the peer's
+                /// inbound-connection receiver (restarts are delivered there),
+                /// the session, the peer's key and address, and the session's
+                /// keys (the peer's inbound key, the remote's).
+                async fn peer_session(
+                    remote: &mut ScriptedRemote,
+                    channels: &Channels,
+                    vt: VirtualTime,
+                ) -> anyhow::Result<(
+                    mpsc::Receiver<Conn>,
+                    Conn,
+                    OutboundConnectionHandler<MockSocket, VirtualTime>,
+                    TransportPublicKey,
+                    SocketAddr,
+                    [u8; 16],
+                    [u8; 16],
+                )> {
+                    let (peer_pub, (mut peer, inbound_conns), peer_addr) =
+                        create_mock_peer_internal_vt(
+                            PacketDropPolicy::ReceiveAll,
+                            PacketDelayPolicy::NoDelay,
+                            false,
+                            channels.clone(),
+                            None,
+                            Some(vt),
+                        )
+                        .await?;
+                    let conn = peer
+                        .connect(remote.keypair.public().clone(), remote.addr)
+                        .await;
+                    let conn = tokio::spawn(conn);
+                    let intro = remote.recv().await;
+                    let decrypted = PacketData::<_, MAX_PACKET_SIZE>::from_buf(&intro)
+                        .try_decrypt_asym(remote.keypair.secret())
+                        .expect("the first packet is the peer's intro");
+                    let (_, peer_key) =
+                        split_asym_intro_payload(decrypted.data()).expect("well-formed intro");
+                    let (our_intro, remote_key) = join_intro(&peer_pub);
+                    remote.send(peer_addr, &our_intro);
+                    let ack = SymmetricMessage::ack_ok(&cipher(peer_key), remote_key, peer_addr)?;
+                    remote.send(peer_addr, ack.data());
+                    let conn = established(conn).await;
+                    Ok((
+                        inbound_conns,
+                        conn,
+                        peer,
+                        peer_pub,
+                        peer_addr,
+                        peer_key,
+                        remote_key,
+                    ))
+                }
+
+                /// An intro on an established gateway session that the listener
+                /// declines (here: within a second of the last one) is dropped
+                /// at the listener: the session never sees it, so nothing
+                /// answers it. One within the limit is still answered.
+                #[tokio::test]
+                async fn a_declined_intro_never_reaches_the_gateway_session() -> anyhow::Result<()>
+                {
+                    let vt = VirtualTime::new();
+                    let channels: Channels = Arc::new(crate::util::compact_dashmap());
+                    let mut remote = ScriptedRemote::new(&channels);
+                    let (_gw_conns, mut conn, gw_addr, _gw, gw_pub, gw_key, joiner_key) =
+                        gateway_session(&mut remote, &channels, vt.clone()).await?;
+
+                    acked_under(&mut remote, joiner_key);
+                    // The join recorded the address's 1/s slot, so these are
+                    // declined. The data packet after them shows the session
+                    // has processed everything sent before it.
+                    for _ in 0..5 {
+                        let (intro, _) = join_intro(&gw_pub);
+                        remote.send(gw_addr, &intro);
+                    }
+                    remote.send(gw_addr, &data(gw_key, 1, b"marker"));
+                    assert!(delivers(&mut conn, b"marker").await);
+                    assert!(
+                        !acked_under(&mut remote, joiner_key),
+                        "a declined intro must not be answered by the session"
+                    );
+                    assert_eq!(
+                        conn.undecryptable_dropped(),
+                        0,
+                        "a declined intro must be dropped at the listener"
+                    );
+
+                    // Within the limit: the listener answers it.
+                    assert!(
+                        restart_answered(&mut remote, &vt, &gw_pub, gw_addr)
+                            .await
+                            .is_some(),
+                        "an intro within the limit is answered"
+                    );
+                    Ok(())
+                }
+
+                /// The same on a non-gateway peer.
+                #[tokio::test]
+                async fn a_declined_intro_never_reaches_the_peer_session() -> anyhow::Result<()> {
+                    let vt = VirtualTime::new();
+                    let channels: Channels = Arc::new(crate::util::compact_dashmap());
+                    let mut remote = ScriptedRemote::new(&channels);
+                    let (_inbound, mut conn, _peer, peer_pub, peer_addr, peer_key, remote_key) =
+                        peer_session(&mut remote, &channels, vt.clone()).await?;
+                    // The handshake's own acks.
+                    acked_under(&mut remote, remote_key);
+                    // The remote's own intro recorded the 1/s slot.
+                    let (intro, _) = join_intro(&peer_pub);
+                    remote.send(peer_addr, &intro);
+                    remote.send(peer_addr, &data(peer_key, 1, b"marker"));
+                    assert!(delivers(&mut conn, b"marker").await);
+                    assert!(
+                        !acked_under(&mut remote, remote_key),
+                        "a declined intro must not be answered by the session"
+                    );
+                    assert_eq!(
+                        conn.undecryptable_dropped(),
+                        0,
+                        "a declined intro must be dropped at the listener"
+                    );
+                    Ok(())
+                }
+
+                /// A valid intro on an established gateway session from a
+                /// sender that never completes the handshake: the session keeps
+                /// working while the handshake is pending and after it times
+                /// out, and a late answer to it completes nothing.
+                #[tokio::test]
+                async fn an_unfinished_restart_leaves_the_gateway_session_working()
+                -> anyhow::Result<()> {
+                    let vt = VirtualTime::new();
+                    let channels: Channels = Arc::new(crate::util::compact_dashmap());
+                    let mut remote = ScriptedRemote::new(&channels);
+                    let (mut gw_conns, mut conn, gw_addr, _gw, gw_pub, gw_key, _) =
+                        gateway_session(&mut remote, &channels, vt.clone()).await?;
+
+                    let (pending_key, pending_intro_key) =
+                        restart_answered(&mut remote, &vt, &gw_pub, gw_addr)
+                            .await
+                            .expect("the gateway answers the intro");
+                    remote.send(gw_addr, &data(gw_key, 1, b"during"));
+                    assert!(
+                        delivers(&mut conn, b"during").await,
+                        "the session must keep working while the handshake is pending"
+                    );
+
+                    // Past the handshake's deadline.
+                    vt.advance(GATEWAY_HANDSHAKE_DEADLINE + Duration::from_secs(1));
+                    remote.send(gw_addr, &data(gw_key, 2, b"after"));
+                    assert!(
+                        delivers(&mut conn, b"after").await,
+                        "the session must outlive the unfinished handshake"
+                    );
+                    let late =
+                        SymmetricMessage::ack_ok(&cipher(pending_key), pending_intro_key, gw_addr)?;
+                    remote.send(gw_addr, late.data());
+                    remote.send(gw_addr, &data(gw_key, 3, b"still"));
+                    assert!(delivers(&mut conn, b"still").await);
+                    assert!(
+                        gw_conns.try_recv().is_err(),
+                        "the ended handshake's answer must complete nothing"
+                    );
+                    Ok(())
+                }
+
+                /// A restart that completes the handshake replaces the gateway
+                /// session at once: the new session is delivered and the old
+                /// one ends.
+                #[tokio::test]
+                async fn a_completed_restart_replaces_the_gateway_session() -> anyhow::Result<()> {
+                    let vt = VirtualTime::new();
+                    let channels: Channels = Arc::new(crate::util::compact_dashmap());
+                    let mut remote = ScriptedRemote::new(&channels);
+                    let (mut gw_conns, mut conn, gw_addr, _gw, gw_pub, _, _) =
+                        gateway_session(&mut remote, &channels, vt.clone()).await?;
+
+                    let (new_key, intro_key) = restart_answered(&mut remote, &vt, &gw_pub, gw_addr)
+                        .await
+                        .expect("the gateway answers the intro");
+                    let ack = SymmetricMessage::ack_ok(&cipher(new_key), intro_key, gw_addr)?;
+                    remote.send(gw_addr, ack.data());
+                    let mut new_conn = tokio::time::timeout(WAIT, gw_conns.recv())
+                        .await?
+                        .expect("the restarted session is delivered");
+                    assert!(ended(&mut conn).await, "the old session ends");
+                    remote.send(gw_addr, &data(new_key, 1, b"new"));
+                    assert!(delivers(&mut new_conn, b"new").await);
+                    Ok(())
+                }
+
+                /// If the session ends while a restart handshake is pending, the
+                /// handshake goes on and completes as an ordinary one.
+                #[tokio::test]
+                async fn a_restart_outlives_a_session_that_ends_first() -> anyhow::Result<()> {
+                    let vt = VirtualTime::new();
+                    let channels: Channels = Arc::new(crate::util::compact_dashmap());
+                    let mut remote = ScriptedRemote::new(&channels);
+                    let (mut gw_conns, conn, gw_addr, _gw, gw_pub, gw_key, _) =
+                        gateway_session(&mut remote, &channels, vt.clone()).await?;
+
+                    let (new_key, intro_key) = restart_answered(&mut remote, &vt, &gw_pub, gw_addr)
+                        .await
+                        .expect("the gateway answers the intro");
+                    // The session ends; the listener notices on its next packet,
+                    // which it handles before the ack sent after it (one
+                    // ordered inbound queue).
+                    let handed_on = restart_handoff_test_counts::get(remote.addr);
+                    drop(conn);
+                    remote.send(gw_addr, &data(gw_key, 1, b"late"));
+                    let ack = SymmetricMessage::ack_ok(&cipher(new_key), intro_key, gw_addr)?;
+                    remote.send(gw_addr, ack.data());
+                    let mut new_conn = tokio::time::timeout(WAIT, gw_conns.recv())
+                        .await?
+                        .expect("the restarted session is delivered");
+                    assert_eq!(
+                        restart_handoff_test_counts::get(remote.addr),
+                        handed_on + 1,
+                        "the handshake went on as an ordinary one after the session ended"
+                    );
+                    remote.send(gw_addr, &data(new_key, 1, b"new"));
+                    assert!(delivers(&mut new_conn, b"new").await);
+                    Ok(())
+                }
+
+                /// Once a pending restart has gone on as an ordinary handshake
+                /// (its session ended), a repeat of its intro is dropped as for
+                /// any gateway handshake: it is not answered again and takes
+                /// no key, and the handshake still completes.
+                #[tokio::test]
+                async fn a_repeated_intro_is_dropped_once_the_restart_is_ordinary()
+                -> anyhow::Result<()> {
+                    let vt = VirtualTime::new();
+                    let channels: Channels = Arc::new(crate::util::compact_dashmap());
+                    let mut remote = ScriptedRemote::new(&channels);
+                    let (mut gw_conns, conn, gw_addr, _gw, gw_pub, gw_key, _) =
+                        gateway_session(&mut remote, &channels, vt.clone()).await?;
+
+                    let (intro, intro_key) = join_intro(&gw_pub);
+                    vt.advance(Duration::from_secs(2));
+                    remote.send(gw_addr, &intro);
+                    let new_key = await_ack(&mut remote, intro_key, WAIT)
+                        .await
+                        .expect("the intro is answered");
+                    let handed_on = restart_handoff_test_counts::get(remote.addr);
+                    drop(conn);
+                    remote.send(gw_addr, &data(gw_key, 1, b"late"));
+                    // Past the 1/s limit, within the handshake's deadline.
+                    vt.advance(Duration::from_millis(1500));
+                    let resent = restart_ack_resend_test_counts::get(remote.addr);
+                    let taken = intro_cost_test_counts::get(remote.addr);
+                    remote.send(gw_addr, &intro);
+                    let ack = SymmetricMessage::ack_ok(&cipher(new_key), intro_key, gw_addr)?;
+                    remote.send(gw_addr, ack.data());
+                    let mut new_conn = tokio::time::timeout(WAIT, gw_conns.recv())
+                        .await?
+                        .expect("the handshake completes");
+                    assert_eq!(
+                        restart_handoff_test_counts::get(remote.addr),
+                        handed_on + 1,
+                        "the restart went on as an ordinary handshake"
+                    );
+                    assert_eq!(
+                        restart_ack_resend_test_counts::get(remote.addr),
+                        resent,
+                        "the repeat is not answered from the restart"
+                    );
+                    assert_eq!(
+                        intro_cost_test_counts::get(remote.addr),
+                        taken,
+                        "the repeat takes no key or ramp slot"
+                    );
+                    remote.send(gw_addr, &data(new_key, 1, b"new"));
+                    assert!(delivers(&mut new_conn, b"new").await);
+                    Ok(())
+                }
+
+                /// A newer valid intro carrying a different key replaces a
+                /// restart handshake that has not completed, so the remote's
+                /// next intro is answered without waiting for the first
+                /// handshake's deadline, and its handshake replaces the
+                /// session well within that deadline.
+                #[tokio::test]
+                async fn a_newer_intro_replaces_an_unfinished_gateway_restart() -> anyhow::Result<()>
+                {
+                    let vt = VirtualTime::new();
+                    let channels: Channels = Arc::new(crate::util::compact_dashmap());
+                    let mut remote = ScriptedRemote::new(&channels);
+                    let (mut gw_conns, mut conn, gw_addr, _gw, gw_pub, _, _) =
+                        gateway_session(&mut remote, &channels, vt.clone()).await?;
+
+                    let (stale_key, stale_intro_key) =
+                        restart_answered(&mut remote, &vt, &gw_pub, gw_addr)
+                            .await
+                            .expect("the gateway answers the first intro");
+                    let first_answered = vt.now_nanos();
+                    let (new_key, intro_key) = restart_answered(&mut remote, &vt, &gw_pub, gw_addr)
+                        .await
+                        .expect("a newer intro is answered while the first is pending");
+                    assert!(
+                        Duration::from_nanos(vt.now_nanos() - first_answered)
+                            < GATEWAY_HANDSHAKE_DEADLINE,
+                        "answered before the first handshake's deadline"
+                    );
+                    // The replaced handshake's answer (to a different intro)
+                    // completes nothing.
+                    let late =
+                        SymmetricMessage::ack_ok(&cipher(stale_key), stale_intro_key, gw_addr)?;
+                    remote.send(gw_addr, late.data());
+                    let ack = SymmetricMessage::ack_ok(&cipher(new_key), intro_key, gw_addr)?;
+                    remote.send(gw_addr, ack.data());
+                    let mut new_conn = tokio::time::timeout(WAIT, gw_conns.recv())
+                        .await?
+                        .expect("the newer restart is delivered");
+                    assert!(ended(&mut conn).await, "the old session ends");
+                    remote.send(gw_addr, &data(new_key, 1, b"new"));
+                    assert!(delivers(&mut new_conn, b"new").await);
+                    assert!(
+                        gw_conns.try_recv().is_err(),
+                        "only one session is delivered"
+                    );
+                    Ok(())
+                }
+
+                /// A joiner resends one intro, unchanged, until it hears an
+                /// answer. A resend arriving after the 1/s limit, with the
+                /// first answer still on its way, is answered with the same
+                /// handshake's key instead of replacing it, so an ack under
+                /// the FIRST answer's key completes the restart.
+                async fn a_repeated_intro_keeps_the_pending_restart_on(
+                    gateway: bool,
+                ) -> anyhow::Result<()> {
+                    let vt = VirtualTime::new();
+                    let channels: Channels = Arc::new(crate::util::compact_dashmap());
+                    let mut remote = ScriptedRemote::new(&channels);
+                    // The handler is kept alive for the test's length.
+                    let (mut sessions, mut conn, to, _handler, to_pub) = if gateway {
+                        let (gw_conns, conn, gw_addr, gw, gw_pub, _, _) =
+                            gateway_session(&mut remote, &channels, vt.clone()).await?;
+                        (gw_conns, conn, gw_addr, gw, gw_pub)
+                    } else {
+                        let (inbound, conn, peer, peer_pub, peer_addr, _, _) =
+                            peer_session(&mut remote, &channels, vt.clone()).await?;
+                        (inbound, conn, peer_addr, peer, peer_pub)
+                    };
+                    let (intro, intro_key) = join_intro(&to_pub);
+                    vt.advance(Duration::from_secs(2));
+                    remote.send(to, &intro);
+                    let first = await_ack(&mut remote, intro_key, WAIT)
+                        .await
+                        .expect("the intro is answered");
+                    let resent = restart_ack_resend_test_counts::get(remote.addr);
+                    vt.advance(Duration::from_millis(1500));
+                    remote.send(to, &intro);
+                    let second = await_ack(&mut remote, intro_key, WAIT)
+                        .await
+                        .expect("the repeat is answered");
+                    assert_eq!(second, first, "the repeat is answered with the same key");
+                    assert_eq!(
+                        restart_ack_resend_test_counts::get(remote.addr),
+                        resent + 1,
+                        "answered from the pending handshake"
+                    );
+                    let ack = SymmetricMessage::ack_ok(&cipher(first), intro_key, to)?;
+                    remote.send(to, ack.data());
+                    let mut new_conn = tokio::time::timeout(WAIT, sessions.recv())
+                        .await?
+                        .expect("the restart completes on the first answer's key");
+                    assert!(ended(&mut conn).await, "the old session ends");
+                    remote.send(to, &data(first, 1, b"new"));
+                    assert!(delivers(&mut new_conn, b"new").await);
+                    Ok(())
+                }
+
+                #[tokio::test]
+                async fn a_repeated_intro_keeps_the_pending_gateway_restart() -> anyhow::Result<()>
+                {
+                    a_repeated_intro_keeps_the_pending_restart_on(true).await
+                }
+
+                #[tokio::test]
+                async fn a_repeated_intro_keeps_the_pending_peer_restart() -> anyhow::Result<()> {
+                    a_repeated_intro_keeps_the_pending_restart_on(false).await
+                }
+
+                /// Once a pending restart has been answered (a packet under its
+                /// key has reached it), an intro carrying a different key is
+                /// dropped before it takes a ramp slot or a session key: it is
+                /// not answered, and the answered handshake completes.
+                async fn an_answered_restart_drops_a_different_intro_on(
+                    gateway: bool,
+                ) -> anyhow::Result<()> {
+                    let vt = VirtualTime::new();
+                    let channels: Channels = Arc::new(crate::util::compact_dashmap());
+                    let mut remote = ScriptedRemote::new(&channels);
+                    // The handler is kept alive for the test's length.
+                    let (mut sessions, mut conn, to, _handler, to_pub) = if gateway {
+                        let (gw_conns, conn, gw_addr, gw, gw_pub, _, _) =
+                            gateway_session(&mut remote, &channels, vt.clone()).await?;
+                        (gw_conns, conn, gw_addr, gw, gw_pub)
+                    } else {
+                        let (inbound, conn, peer, peer_pub, peer_addr, _, _) =
+                            peer_session(&mut remote, &channels, vt.clone()).await?;
+                        (inbound, conn, peer_addr, peer, peer_pub)
+                    };
+                    let (new_key, intro_key) = restart_answered(&mut remote, &vt, &to_pub, to)
+                        .await
+                        .expect("the intro is answered");
+                    // Past the 1/s limit, within the handshake's deadline.
+                    vt.advance(Duration::from_millis(1500));
+                    let (other_intro, other_key) = join_intro(&to_pub);
+                    let taken = intro_cost_test_counts::get(remote.addr);
+                    // Both are queued before the listener runs, so it reads
+                    // the intro while the handshake is answered and not yet
+                    // complete.
+                    let ack = SymmetricMessage::ack_ok(&cipher(new_key), intro_key, to)?;
+                    remote.send(to, ack.data());
+                    remote.send(to, &other_intro);
+                    let mut new_conn = tokio::time::timeout(WAIT, sessions.recv())
+                        .await?
+                        .expect("the answered restart completes");
+                    assert_eq!(
+                        intro_cost_test_counts::get(remote.addr),
+                        taken,
+                        "the different intro takes no session key or ramp slot"
+                    );
+                    assert!(ended(&mut conn).await, "the old session ends");
+                    remote.send(to, &data(new_key, 1, b"new"));
+                    assert!(delivers(&mut new_conn, b"new").await);
+                    assert!(
+                        await_ack(&mut remote, other_key, Duration::from_millis(500))
+                            .await
+                            .is_none(),
+                        "the different intro is not answered"
+                    );
+                    Ok(())
+                }
+
+                #[tokio::test]
+                async fn an_answered_gateway_restart_drops_a_different_intro() -> anyhow::Result<()>
+                {
+                    an_answered_restart_drops_a_different_intro_on(true).await
+                }
+
+                #[tokio::test]
+                async fn an_answered_peer_restart_drops_a_different_intro() -> anyhow::Result<()> {
+                    an_answered_restart_drops_a_different_intro_on(false).await
+                }
+
+                /// [`a_newer_intro_replaces_an_unfinished_gateway_restart`] on
+                /// a non-gateway peer.
+                #[tokio::test]
+                async fn a_newer_intro_replaces_an_unfinished_peer_restart() -> anyhow::Result<()> {
+                    let vt = VirtualTime::new();
+                    let channels: Channels = Arc::new(crate::util::compact_dashmap());
+                    let mut remote = ScriptedRemote::new(&channels);
+                    let (mut inbound, mut conn, _peer, peer_pub, peer_addr, _, _) =
+                        peer_session(&mut remote, &channels, vt.clone()).await?;
+
+                    restart_answered(&mut remote, &vt, &peer_pub, peer_addr)
+                        .await
+                        .expect("the peer answers the first intro");
+                    let first_answered = vt.now_nanos();
+                    let (new_key, intro_key) =
+                        restart_answered(&mut remote, &vt, &peer_pub, peer_addr)
+                            .await
+                            .expect("a newer intro is answered while the first is pending");
+                    assert!(
+                        Duration::from_nanos(vt.now_nanos() - first_answered)
+                            < GATEWAY_HANDSHAKE_DEADLINE
+                    );
+                    let ack = SymmetricMessage::ack_ok(&cipher(new_key), intro_key, peer_addr)?;
+                    remote.send(peer_addr, ack.data());
+                    let mut new_conn = tokio::time::timeout(WAIT, inbound.recv())
+                        .await?
+                        .expect("the newer restart is delivered");
+                    assert!(ended(&mut conn).await, "the old session ends");
+                    remote.send(peer_addr, &data(new_key, 1, b"new"));
+                    assert!(delivers(&mut new_conn, b"new").await);
+                    Ok(())
+                }
+
+                /// A non-gateway accepts a restart intro on an address whose
+                /// session has ended, and keeps that intro's 1/s slot, so a
+                /// copy of the same intro arriving once the new session is up
+                /// is dropped instead of starting a restart beside it.
+                #[tokio::test]
+                async fn a_late_copy_of_a_reconnect_intro_starts_no_restart() -> anyhow::Result<()>
+                {
+                    let vt = VirtualTime::new();
+                    let channels: Channels = Arc::new(crate::util::compact_dashmap());
+                    let mut remote = ScriptedRemote::new(&channels);
+                    let (mut inbound, conn, _peer, peer_pub, peer_addr, peer_key, _) =
+                        peer_session(&mut remote, &channels, vt.clone()).await?;
+                    // The session ends and the listener notices on the next
+                    // packet, leaving the address recently closed.
+                    drop(conn);
+                    remote.send(peer_addr, &data(peer_key, 1, b"late"));
+
+                    let (intro, key) = join_intro(&peer_pub);
+                    vt.advance(Duration::from_secs(2));
+                    remote.send(peer_addr, &intro);
+                    let new_key = await_ack(&mut remote, key, WAIT)
+                        .await
+                        .expect("the peer accepts the reconnect");
+                    let ack = SymmetricMessage::ack_ok(&cipher(new_key), key, peer_addr)?;
+                    remote.send(peer_addr, ack.data());
+                    let mut new_conn = tokio::time::timeout(WAIT, inbound.recv())
+                        .await?
+                        .expect("the reconnected session is delivered");
+                    acked_under(&mut remote, key);
+
+                    remote.send(peer_addr, &intro);
+                    remote.send(peer_addr, &data(new_key, 1, b"marker"));
+                    assert!(delivers(&mut new_conn, b"marker").await);
+                    assert!(
+                        !acked_under(&mut remote, key),
+                        "the late copy must not start a restart"
+                    );
+                    Ok(())
+                }
+
+                /// A hole punch whose first ack to the dialling peer is lost
+                /// still forms: the remote sends one intro, the peer's retry
+                /// timer sends its ack again under the remote's key, and the
+                /// peer completes on the remote's answer to that later ack.
+                /// Nothing here relies on an established session answering an
+                /// intro. This pins existing behaviour of an outbound
+                /// handshake in progress; it is not a regression test for the
+                /// established-address intro handling.
+                #[tokio::test]
+                async fn a_hole_punch_forms_when_the_first_ack_is_lost() -> anyhow::Result<()> {
+                    let vt = VirtualTime::new();
+                    let channels: Channels = Arc::new(crate::util::compact_dashmap());
+                    let mut remote = ScriptedRemote::new(&channels);
+                    // The helper reads (and so discards) the peer's first ack.
+                    let (conn, peer_addr, _peer, peer_key, remote_key) =
+                        peer_waiting_for_completion_at(&mut remote, &channels, vt.clone()).await?;
+                    let mut acked = None;
+                    for _ in 0..10 {
+                        vt.advance(Duration::from_millis(250));
+                        if let Some(key) =
+                            await_ack(&mut remote, remote_key, Duration::from_millis(200)).await
+                        {
+                            acked = Some(key);
+                            break;
+                        }
+                    }
+                    assert_eq!(acked, Some(peer_key), "the peer acks again");
+                    let ack = SymmetricMessage::ack_ok(&cipher(peer_key), remote_key, peer_addr)?;
+                    remote.send(peer_addr, ack.data());
+                    let mut conn = established(conn).await;
+                    remote.send(peer_addr, &data(peer_key, 1, b"formed"));
+                    assert!(delivers(&mut conn, b"formed").await);
+                    Ok(())
+                }
+
+                /// The other side of a lost final ack: the peer has completed
+                /// on the remote's ack, its one answer is lost, and the remote
+                /// sends its ack again. The established session answers it
+                /// under the remote's key, so the remote completes too.
+                #[tokio::test]
+                async fn a_lost_final_ack_is_answered_by_the_session() -> anyhow::Result<()> {
+                    let vt = VirtualTime::new();
+                    let channels: Channels = Arc::new(crate::util::compact_dashmap());
+                    let mut remote = ScriptedRemote::new(&channels);
+                    let (_peer_pub, mut peer, peer_addr) = create_mock_peer_with_virtual_time(
+                        PacketDropPolicy::ReceiveAll,
+                        PacketDelayPolicy::NoDelay,
+                        channels.clone(),
+                        vt.clone(),
+                    )
+                    .await?;
+                    let conn = peer
+                        .connect(remote.keypair.public().clone(), remote.addr)
+                        .await;
+                    let conn = tokio::spawn(conn);
+                    let intro = remote.recv().await;
+                    let decrypted = PacketData::<_, MAX_PACKET_SIZE>::from_buf(&intro)
+                        .try_decrypt_asym(remote.keypair.secret())
+                        .expect("the first packet is the peer's intro");
+                    let (_, peer_key) =
+                        split_asym_intro_payload(decrypted.data()).expect("well-formed intro");
+                    let mut remote_key = [0u8; 16];
+                    GlobalRng::fill_bytes(&mut remote_key);
+                    let ack = SymmetricMessage::ack_ok(&cipher(peer_key), remote_key, peer_addr)?;
+                    remote.send(peer_addr, ack.data());
+                    let mut conn = established(conn).await;
+                    // The peer's answer, which the remote never sees.
+                    assert!(
+                        acked_under(&mut remote, remote_key),
+                        "premise: the peer answers the first ack"
+                    );
+                    remote.send(peer_addr, ack.data());
+                    remote.send(peer_addr, &data(peer_key, 1, b"marker"));
+                    assert!(delivers(&mut conn, b"marker").await);
+                    assert!(
+                        acked_under(&mut remote, remote_key),
+                        "the session answers the repeated ack"
+                    );
+                    Ok(())
+                }
+
+                /// [`an_unfinished_restart_leaves_the_gateway_session_working`]
+                /// and [`a_completed_restart_replaces_the_gateway_session`] on a
+                /// non-gateway peer, one after the other.
+                #[tokio::test]
+                async fn a_peer_session_is_replaced_only_by_a_completed_restart()
+                -> anyhow::Result<()> {
+                    let vt = VirtualTime::new();
+                    let channels: Channels = Arc::new(crate::util::compact_dashmap());
+                    let mut remote = ScriptedRemote::new(&channels);
+                    let (mut inbound, mut conn, _peer, peer_pub, peer_addr, peer_key, _) =
+                        peer_session(&mut remote, &channels, vt.clone()).await?;
+
+                    restart_answered(&mut remote, &vt, &peer_pub, peer_addr)
+                        .await
+                        .expect("the peer answers the intro");
+                    remote.send(peer_addr, &data(peer_key, 1, b"during"));
+                    assert!(
+                        delivers(&mut conn, b"during").await,
+                        "the session must keep working while the handshake is pending"
+                    );
+                    vt.advance(GATEWAY_HANDSHAKE_DEADLINE + Duration::from_secs(1));
+
+                    // The unfinished handshake has ended; this one completes.
+                    let (new_key, intro_key) =
+                        restart_answered(&mut remote, &vt, &peer_pub, peer_addr)
+                            .await
+                            .expect("a fresh intro is answered");
+                    remote.send(peer_addr, &data(peer_key, 2, b"after"));
+                    assert!(
+                        delivers(&mut conn, b"after").await,
+                        "the session must outlive the unfinished handshake"
+                    );
+                    assert!(
+                        inbound.try_recv().is_err(),
+                        "nothing replaced the session yet"
+                    );
+                    let ack = SymmetricMessage::ack_ok(&cipher(new_key), intro_key, peer_addr)?;
+                    remote.send(peer_addr, ack.data());
+                    let mut new_conn = tokio::time::timeout(WAIT, inbound.recv())
+                        .await?
+                        .expect("the restarted session is delivered");
+                    assert!(ended(&mut conn).await, "the old session ends");
+                    remote.send(peer_addr, &data(new_key, 1, b"new"));
+                    assert!(delivers(&mut new_conn, b"new").await);
+                    Ok(())
+                }
             }
         }
     }

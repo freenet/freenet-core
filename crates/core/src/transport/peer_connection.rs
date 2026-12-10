@@ -9,8 +9,6 @@ use parking_lot::RwLock;
 
 use crate::config::GlobalExecutor;
 use crate::simulation::{RealTime, TimeSource, TimeSourceInterval};
-use crate::transport::connection_handler::NAT_TRAVERSAL_MAX_ATTEMPTS;
-use crate::transport::crypto::TransportSecretKey;
 use crate::transport::packet_data::UnknownEncryption;
 use crate::transport::sent_packet_tracker::MESSAGE_CONFIRMATION_TIMEOUT;
 use aes_gcm::Aes128Gcm;
@@ -171,7 +169,6 @@ pub(crate) struct RemoteConnection<S = super::UdpSocket, T: TimeSource = RealTim
     /// path was ALWAYS `None`, because the gateway's `AckConnection` carried no
     /// version and the joiner never parses an intro packet from it.
     pub(super) remote_protoc_version: Option<(u8, u8, u16)>,
-    pub(super) transport_secret_key: TransportSecretKey,
     /// Congestion controller (FixedRate by default; BBR and LEDBAT++ are selectable)
     pub(super) congestion_controller: Arc<CongestionController<T>>,
     /// Token bucket rate limiter - smooths packet pacing based on congestion controller rate
@@ -324,6 +321,8 @@ type InboundStreamResult = Result<(StreamId, SerializedMessage), StreamId>;
 #[cfg(test)]
 #[derive(Debug, Default)]
 struct TelemetryTestCounts {
+    /// Packets dropped because they do not decrypt under the session key.
+    undecryptable_dropped: u32,
     transfers_acked: u32,
     abandoned: u32,
     retransmissions: u32,
@@ -402,12 +401,9 @@ pub struct PeerConnection<S = super::UdpSocket, T: TimeSource = RealTime> {
     inbound_stream_futures:
         FuturesUnordered<JoinHandle<(InboundStreamResult, Arc<inbound_budget::LegacyStreamToken>)>>,
     outbound_stream_futures: FuturesUnordered<JoinHandle<OutboundStreamResult>>,
-    failure_count: usize,
     /// Packets that decrypted but did not decode, over this connection's life.
     /// The first one is logged at WARN so it is visible in release builds.
     undecodable_count: u64,
-    /// First failure time as nanoseconds since time_source epoch
-    first_failure_time_nanos: Option<u64>,
     /// Last packet report time as nanoseconds since time_source epoch
     last_packet_report_time_nanos: u64,
     /// Last rate update time as nanoseconds since time_source epoch.
@@ -1579,9 +1575,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             inbound_streams: Default::default(),
             inbound_stream_futures: FuturesUnordered::new(),
             outbound_stream_futures: FuturesUnordered::new(),
-            failure_count: 0,
             undecodable_count: 0,
-            first_failure_time_nanos: None,
             last_packet_report_time_nanos: now_nanos,
             last_rate_update_nanos: None,
             last_applied_bandwidth_state: (None, false),
@@ -1744,6 +1738,13 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         self.quic_path.as_ref()?.data_route()
     }
 
+    /// Test-only: packets this session dropped because they do not decrypt
+    /// under its key.
+    #[cfg(test)]
+    pub(crate) fn undecryptable_dropped(&self) -> u32 {
+        self.telemetry_test_counts.undecryptable_dropped
+    }
+
     /// Receive the next complete inbound message.
     ///
     /// Deliberately not `#[instrument]`ed, and neither is `send`: the span was
@@ -1756,8 +1757,6 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         let kill_connection_after = self.time_source.connection_idle_timeout();
         let kill_connection_after_nanos = kill_connection_after.as_nanos() as u64;
 
-        const FAILURE_TIME_WINDOW: Duration = Duration::from_secs(30);
-        const FAILURE_TIME_WINDOW_NANOS: u64 = FAILURE_TIME_WINDOW.as_nanos() as u64;
         loop {
             if self.stalled_fragment.is_some() {
                 self.deliver_stalled_fragment().await?;
@@ -1798,127 +1797,26 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                 inbound = self.remote_conn.inbound_packet_recv.recv() => {
                     let InboundPacket { packet: packet_data, queued_nanos } =
                         inbound.ok_or_else(|| TransportError::ConnectionClosed(self.remote_addr()))?;
-                    self.last_received_nanos = self.time_source.now_nanos();
-
-                    // Debug logging for intro packets
-                    if packet_data.is_intro_packet() {
+                    // Only an authenticated packet is evidence the remote is
+                    // alive: an undecryptable one neither refreshes the idle
+                    // timer nor counts toward closing the session. A session
+                    // that stops receiving authenticated packets is ended by
+                    // the idle timeout. Intro packets never reach a session:
+                    // the listener decides every intro for an established
+                    // address, so one arriving here is just undecryptable.
+                    let Ok(decrypted) = packet_data.try_decrypt_sym(&self.remote_conn.inbound_symmetric_key) else {
                         tracing::debug!(
                             peer_addr = %self.remote_conn.remote_addr,
-                            packet_bytes = ?&packet_data.data()[..std::cmp::min(32, packet_data.data().len())], // First 32 bytes
                             packet_len = packet_data.data().len(),
-                            "Received intro packet"
+                            "Dropping a packet that does not decrypt under the session key"
                         );
-                    }
-
-                    let Ok(decrypted) = packet_data.try_decrypt_sym(&self.remote_conn.inbound_symmetric_key).inspect_err(|error| {
-                        tracing::debug!(
-                            error = %error,
-                            peer_addr = %self.remote_conn.remote_addr,
-                            packet_len = packet_data.data().len(),
-                            packet_first_bytes = ?&packet_data.data()[..std::cmp::min(32, packet_data.data().len())],
-                            "Failed to decrypt packet, might be an intro packet or a partial packet"
-                        );
-                    }) else {
-                        // Check if this is an intro packet (X25519 encrypted) by examining packet type
-                        if packet_data.is_intro_packet() {
-                            tracing::debug!(
-                                peer_addr = %self.remote_conn.remote_addr,
-                                "Attempting to decrypt intro packet"
-                            );
-
-                            // Try to decrypt as intro packet
-                            match self.remote_conn.transport_secret_key.decrypt(packet_data.data()) {
-                                Ok(_decrypted_intro) => {
-                                    // Authenticated by asymmetric decryption (peer
-                                    // restart-detection path; success means the
-                                    // sender encrypted to our public key, it does
-                                    // not identify the sender). Meter as a normal
-                                    // received packet — bytes still represent real
-                                    // authenticated traffic on the wire (#3999).
-                                    super::TRANSPORT_METRICS.record_packet_received(
-                                        self.remote_conn.remote_addr,
-                                        packet_data.data().len() as u64,
-                                    );
-                                    tracing::debug!(
-                                        peer_addr = %self.remote_conn.remote_addr,
-                                        "Successfully decrypted intro packet, sending ACK"
-                                    );
-
-                                    // Send ACK response for intro packet
-                                    let ack_packet = SymmetricMessage::ack_ok(
-                                        &self.remote_conn.outbound_symmetric_key,
-                                        self.remote_conn.inbound_symmetric_key_bytes,
-                                        self.remote_conn.remote_addr,
-                                    );
-
-                                    if let Ok(ack) = ack_packet {
-                                        if let Err(send_err) = self.remote_conn
-                                            .socket
-                                            .send_to(ack.data(), self.remote_conn.remote_addr)
-                                            .await
-                                        {
-                                            tracing::warn!(
-                                                peer_addr = %self.remote_conn.remote_addr,
-                                                error = ?send_err,
-                                                "Failed to send ACK for intro packet"
-                                            );
-                                        } else {
-                                            tracing::debug!(
-                                                peer_addr = %self.remote_conn.remote_addr,
-                                                "Successfully sent ACK for intro packet"
-                                            );
-                                        }
-                                    } else {
-                                        tracing::warn!(
-                                            peer_addr = %self.remote_conn.remote_addr,
-                                            "Failed to create ACK packet for intro"
-                                        );
-                                    }
-
-                                    // Continue to next packet
-                                    continue;
-                                }
-                                Err(decrypt_err) => {
-                                    tracing::trace!(
-                                        peer_addr = %self.remote_conn.remote_addr,
-                                        error = ?decrypt_err,
-                                        "Packet with intro type marker failed decryption"
-                                    );
-                                }
-                            }
+                        #[cfg(test)]
+                        {
+                            self.telemetry_test_counts.undecryptable_dropped += 1;
                         }
-                        let now_nanos = self.time_source.now_nanos();
-                        if let Some(first_failure_time_nanos) = self.first_failure_time_nanos {
-                            if now_nanos.saturating_sub(first_failure_time_nanos) <= FAILURE_TIME_WINDOW_NANOS {
-                                self.failure_count += 1;
-                            } else {
-                                // Reset the failure count and time window
-                                self.failure_count = 1;
-                                self.first_failure_time_nanos = Some(now_nanos);
-                            }
-                        } else {
-                            // Initialize the failure count and time window
-                            self.failure_count = 1;
-                            self.first_failure_time_nanos = Some(now_nanos);
-                        }
-
-                        if self.failure_count > NAT_TRAVERSAL_MAX_ATTEMPTS {
-                            tracing::warn!(
-                                peer_addr = %self.remote_conn.remote_addr,
-                                failure_count = self.failure_count,
-                                max_attempts = NAT_TRAVERSAL_MAX_ATTEMPTS,
-                                "Dropping connection due to repeated decryption failures"
-                            );
-                            // Drop the connection (implement the logic to drop the connection here)
-                            return Err(TransportError::ConnectionClosed(self.remote_addr()));
-                        }
-
-                        tracing::trace!(
-                            peer_addr = %self.remote_conn.remote_addr,
-                            "Ignoring packet"
-                        );
                         continue;
                     };
+                    self.last_received_nanos = self.time_source.now_nanos();
                     // Post-authentication wire-byte accounting for the local
                     // dashboard. Doing this before the symmetric-decrypt
                     // gate would let an attacker spoof UDP packets from many
@@ -6539,7 +6437,6 @@ mod tests {
     /// the ack would hang rather than assert.
     #[tokio::test]
     async fn duplicate_v2_ack_on_established_connection_is_answered_with_legacy_ack() {
-        use crate::transport::crypto::TransportKeypair;
         use crate::transport::packet_data::PacketData;
         use crate::transport::symmetric_message::SymmetricMessagePayload;
         use crate::util::time_source::SharedMockTimeSource;
@@ -6552,7 +6449,6 @@ mod tests {
         let mut key = [0u8; 16];
         crate::config::GlobalRng::fill_bytes(&mut key);
         let cipher = Aes128Gcm::new(&key.into());
-        let keypair = TransportKeypair::new();
 
         let sent_tracker = Arc::new(parking_lot::Mutex::new(
             SentPacketTracker::new_with_time_source(time_source.clone()),
@@ -6582,7 +6478,6 @@ mod tests {
             inbound_symmetric_key_bytes: key,
             my_address: None,
             remote_protoc_version: Some((0, 2, 120)),
-            transport_secret_key: keypair.secret,
             congestion_controller,
             token_bucket,
             socket,
@@ -6671,7 +6566,6 @@ mod tests {
     /// 3. Multiple time advances don't affect the stored value
     #[tokio::test]
     async fn last_received_nanos_is_persistent_field() {
-        use crate::transport::crypto::TransportKeypair;
         use crate::util::time_source::SharedMockTimeSource;
 
         let time_source = SharedMockTimeSource::new();
@@ -6681,8 +6575,6 @@ mod tests {
         let mut key = [0u8; 16];
         crate::config::GlobalRng::fill_bytes(&mut key);
         let cipher = Aes128Gcm::new(&key.into());
-
-        let keypair = TransportKeypair::new();
 
         let sent_tracker = Arc::new(parking_lot::Mutex::new(
             SentPacketTracker::new_with_time_source(time_source.clone()),
@@ -6714,7 +6606,6 @@ mod tests {
             inbound_symmetric_key_bytes: key,
             my_address: None,
             remote_protoc_version: None,
-            transport_secret_key: keypair.secret,
             congestion_controller,
             token_bucket,
             socket,
@@ -6763,7 +6654,6 @@ mod tests {
     /// counting. This test pins both halves.
     #[tokio::test]
     async fn recv_records_packet_metrics_post_authentication() {
-        use crate::transport::crypto::TransportKeypair;
         use crate::transport::packet_data::PacketData;
         use crate::transport::symmetric_message::SymmetricMessagePayload;
         use crate::util::time_source::SharedMockTimeSource;
@@ -6778,7 +6668,6 @@ mod tests {
         let mut key = [0u8; 16];
         crate::config::GlobalRng::fill_bytes(&mut key);
         let cipher = Aes128Gcm::new(&key.into());
-        let keypair = TransportKeypair::new();
 
         let sent_tracker = Arc::new(parking_lot::Mutex::new(
             SentPacketTracker::new_with_time_source(time_source.clone()),
@@ -6809,7 +6698,6 @@ mod tests {
             inbound_symmetric_key_bytes: key,
             my_address: None,
             remote_protoc_version: None,
-            transport_secret_key: keypair.secret,
             congestion_controller,
             token_bucket,
             socket,
@@ -6894,7 +6782,6 @@ mod tests {
     /// start fresh.
     #[tokio::test]
     async fn peer_connection_drop_removes_per_peer_stats_and_reconnect_starts_fresh() {
-        use crate::transport::crypto::TransportKeypair;
         use crate::util::time_source::SharedMockTimeSource;
 
         let remote_addr = SocketAddr::new(Ipv4Addr::new(10, 99, 99, 104).into(), 50104);
@@ -6904,7 +6791,6 @@ mod tests {
             let mut key = [0u8; 16];
             crate::config::GlobalRng::fill_bytes(&mut key);
             let cipher = Aes128Gcm::new(&key.into());
-            let keypair = TransportKeypair::new();
             let sent_tracker = Arc::new(parking_lot::Mutex::new(
                 SentPacketTracker::new_with_time_source(time_source.clone()),
             ));
@@ -6933,7 +6819,6 @@ mod tests {
                 inbound_symmetric_key_bytes: key,
                 my_address: None,
                 remote_protoc_version: None,
-                transport_secret_key: keypair.secret,
                 congestion_controller,
                 token_bucket,
                 socket,
@@ -6995,7 +6880,6 @@ mod tests {
     // `current_thread` runtime the test's own task never runs again).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_stamp_advances_only_on_an_authenticated_packet() {
-        use crate::transport::crypto::TransportKeypair;
         use crate::transport::packet_data::PacketData;
         use crate::transport::symmetric_message::SymmetricMessagePayload;
         use crate::util::time_source::SharedMockTimeSource;
@@ -7007,7 +6891,6 @@ mod tests {
         let mut key = [0u8; 16];
         crate::config::GlobalRng::fill_bytes(&mut key);
         let cipher = Aes128Gcm::new(&key.into());
-        let keypair = TransportKeypair::new();
         let remote_conn = RemoteConnection {
             outbound_symmetric_key: cipher.clone(),
             remote_addr,
@@ -7020,7 +6903,6 @@ mod tests {
             inbound_symmetric_key_bytes: key,
             my_address: None,
             remote_protoc_version: None,
-            transport_secret_key: keypair.secret,
             congestion_controller:
                 crate::transport::congestion_control::CongestionControlConfig::default()
                     .build_arc_with_time_source(time_source.clone()),
@@ -7123,7 +7005,6 @@ mod tests {
     /// `Delivered` once its last fragment has left the socket.
     #[tokio::test]
     async fn observed_send_reports_short_and_stream_and_the_streams_fate() {
-        use crate::transport::crypto::TransportKeypair;
         use crate::util::time_source::SharedMockTimeSource;
 
         let time_source = SharedMockTimeSource::new();
@@ -7132,7 +7013,6 @@ mod tests {
         let mut key = [0u8; 16];
         crate::config::GlobalRng::fill_bytes(&mut key);
         let cipher = Aes128Gcm::new(&key.into());
-        let keypair = TransportKeypair::new();
         let sent_tracker = Arc::new(parking_lot::Mutex::new(
             SentPacketTracker::new_with_time_source(time_source.clone()),
         ));
@@ -7161,7 +7041,6 @@ mod tests {
             inbound_symmetric_key_bytes: key,
             my_address: None,
             remote_protoc_version: None,
-            transport_secret_key: keypair.secret,
             congestion_controller,
             token_bucket,
             socket,
@@ -7260,7 +7139,6 @@ mod tests {
     /// for site ~1091 is the natural follow-up to this PR.
     #[tokio::test]
     async fn connection_survives_burst_of_transient_send_failures() {
-        use crate::transport::crypto::TransportKeypair;
         use crate::util::time_source::SharedMockTimeSource;
 
         let time_source = SharedMockTimeSource::new();
@@ -7270,7 +7148,6 @@ mod tests {
         let mut key = [0u8; 16];
         crate::config::GlobalRng::fill_bytes(&mut key);
         let cipher = Aes128Gcm::new(&key.into());
-        let keypair = TransportKeypair::new();
 
         let sent_tracker = Arc::new(parking_lot::Mutex::new(
             SentPacketTracker::new_with_time_source(time_source.clone()),
@@ -7305,7 +7182,6 @@ mod tests {
             inbound_symmetric_key_bytes: key,
             my_address: None,
             remote_protoc_version: None,
-            transport_secret_key: keypair.secret,
             congestion_controller,
             token_bucket,
             socket,
@@ -7437,7 +7313,6 @@ mod tests {
         socket: Arc<S>,
     ) -> (PeerConnection<S, crate::simulation::VirtualTime>, Aes128Gcm) {
         use crate::simulation::VirtualTime;
-        use crate::transport::crypto::TransportKeypair;
 
         // `VirtualTime` returns `supports_keepalive() == false`, so no
         // keepalive task spawns and tests never race a background Ping.
@@ -7448,7 +7323,6 @@ mod tests {
         let mut key = [0u8; 16];
         crate::config::GlobalRng::fill_bytes(&mut key);
         let cipher = Aes128Gcm::new(&key.into());
-        let keypair = TransportKeypair::new();
 
         let sent_tracker = Arc::new(parking_lot::Mutex::new(
             SentPacketTracker::new_with_time_source(time_source.clone()),
@@ -7477,7 +7351,6 @@ mod tests {
             inbound_symmetric_key_bytes: key,
             my_address: None,
             remote_protoc_version: None,
-            transport_secret_key: keypair.secret,
             congestion_controller,
             token_bucket,
             socket,
@@ -7867,7 +7740,6 @@ mod tests {
         mpsc::Sender<InboundPacket>,
     ) {
         use crate::simulation::RealTime;
-        use crate::transport::crypto::TransportKeypair;
 
         let time_source = RealTime::new();
         let (inbound_tx, inbound_rx) = mpsc::channel(16);
@@ -7875,7 +7747,6 @@ mod tests {
         let mut key = [0u8; 16];
         crate::config::GlobalRng::fill_bytes(&mut key);
         let cipher = Aes128Gcm::new(&key.into());
-        let keypair = TransportKeypair::new();
 
         let sent_tracker = Arc::new(parking_lot::Mutex::new(
             SentPacketTracker::new_with_time_source(time_source.clone()),
@@ -7906,7 +7777,6 @@ mod tests {
             inbound_symmetric_key_bytes: key,
             my_address: None,
             remote_protoc_version: None,
-            transport_secret_key: keypair.secret,
             congestion_controller,
             token_bucket,
             socket,
@@ -8259,7 +8129,6 @@ mod tests {
     /// moved by at least one.
     #[tokio::test]
     async fn pong_records_rtt_sample_from_keepalive_cycle() {
-        use crate::transport::crypto::TransportKeypair;
         use crate::transport::packet_data::PacketData;
         use crate::transport::symmetric_message::SymmetricMessagePayload;
         use crate::util::time_source::SharedMockTimeSource;
@@ -8272,7 +8141,6 @@ mod tests {
         let mut key = [0u8; 16];
         crate::config::GlobalRng::fill_bytes(&mut key);
         let cipher = Aes128Gcm::new(&key.into());
-        let keypair = TransportKeypair::new();
 
         let sent_tracker = Arc::new(parking_lot::Mutex::new(
             SentPacketTracker::new_with_time_source(time_source.clone()),
@@ -8303,7 +8171,6 @@ mod tests {
             inbound_symmetric_key_bytes: key,
             my_address: None,
             remote_protoc_version: None,
-            transport_secret_key: keypair.secret,
             congestion_controller,
             token_bucket,
             socket,

@@ -178,14 +178,14 @@ The gateway's response packet creates the "expected inbound" entry in the peer's
 **Scenario:** Peer restarts and generates new identity keys, but reconnects from same IP
 
 **Detection:**
-1. Receive intro packet from known IP but with different public key
-2. Recognize IP mismatch with expected identity
-3. Close old connection
-4. Accept new connection with new identity
+1. Receive a valid intro packet on an address with an established session (at most one decrypt per second per address; on a gateway, under the gateway intro bounds)
+2. Start a new handshake, answering with a fresh inbound key, and keep the old session running
+3. When the peer completes the handshake with a packet under that key, replace the old session with the new one
+4. If the handshake fails or times out, the old session continues unchanged; a repeat of the same intro is answered by the pending handshake, and a valid intro carrying a different key replaces it
 
-**Purpose:** Allows nodes to restart and rejoin network without manual intervention, while maintaining security (new keys = new identity).
+**Purpose:** Allows nodes to restart and rejoin network without manual intervention. A session is replaced only once the new handshake is authenticated.
 
-**Code Reference:** `crates/core/src/transport/connection_handler.rs:752-760`
+**Code Reference:** `ConnectionState::Established` (`restart`) and the listener's `Established` arm in `crates/core/src/transport/connection_handler.rs`
 
 ## Error Handling
 

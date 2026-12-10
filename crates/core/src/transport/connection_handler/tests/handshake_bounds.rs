@@ -443,11 +443,12 @@ fn method_body<'a>(src: &'a str, signature: &str) -> &'a str {
 /// The listener's gateway branch applies every bound, in this order: cheap
 /// drops first, a full ramp window and the group's ramp share before any
 /// token is spent, demotion before the global decrypt bucket, the group
-/// charge before the decrypt, the admission plan before the ramp, and the session
-/// teardown (for a restart) and eviction only once the ramp admitted and a
-/// session key was drawn, and the address's restart slot recorded once the
-/// handshake is admitted. A source scrape bounded to the listener method,
-/// because the listener loop owns the sockets and tasks; comments are
+/// charge before the decrypt, the admission plan before the ramp, eviction
+/// only once the ramp admitted and a session key was drawn, and the address's
+/// restart slot recorded once the handshake is admitted. A restart never ends
+/// the session here: it starts a handshake beside it. A source scrape bounded
+/// to the listener method, because the listener loop owns the sockets and
+/// tasks; comments are
 /// stripped and each step must start a line, so a commented-out step fails.
 /// A step listed twice must appear exactly twice, in the listed places.
 /// The listener tests below check the behaviour.
@@ -486,21 +487,26 @@ fn gateway_listener_applies_the_bounds_in_order() {
         "self.connections.charge_intro(remote_addr);",
         "let Some(intro) = decrypt_intro(&self.this_peer_keypair.secret, packet_data.data()) else {",
         "if (gateway_restart || outdated_intro) && !intro_is_compatible(&intro) {",
+        "if gateway_restart && self.answer_repeated_restart_intro(&intro, remote_addr) {",
+        "if gateway_restart && self.connections.restart_answered(&remote_addr) {",
+        "let Some(intro_key) = intro_outbound_key(&intro) else {",
         "outdated_peer.pop(&remote_addr);",
-        "let admission = self.connections.gateway_admission();",
+        "let admission = self.connections.gateway_admission_for(&remote_addr);",
+        "if admission == GatewayAdmission::Refuse {",
         "if !self.gw_rate_limiter.accept_in(ramp) {",
         "self.count_gw_intro(GwIntroEvent::RampRefusedAfterDecrypt);",
         "self.connections.take_ramp_slot(remote_addr, start);",
         "let Some(inbound_key_bytes) = self.accepted_keys.next() else {",
         "self.count_gw_intro(GwIntroEvent::NoSessionKey);",
-        "if gateway_restart {",
-        "self.connections.remove_established(&remote_addr);",
         "self.connections.record_asym_attempt(remote_addr);",
         "if let GatewayAdmission::EvictOldest(oldest) = admission {",
         "self.count_gw_intro(GwIntroEvent::Eviction);",
         "self.connections.evict_gateway_handshake(&oldest);",
         "let (gw_ongoing_connection, packets_sender) = self.gateway_connection(intro, remote_addr, inbound_key_bytes);",
-        "let Some(seq) = self.connections.start_gateway_handshake(remote_addr, packets_sender, Some(task.abort_handle())) else {",
+        "let started = if gateway_restart {",
+        "self.connections.start_restart_handshake(remote_addr, packets_sender, Some(task.abort_handle()), inbound_key_bytes, intro_key)",
+        "self.connections.start_gateway_handshake(remote_addr, packets_sender, Some(task.abort_handle()))",
+        "let Some(seq) = started else {",
     ];
     let mut last = None;
     for (i, step) in steps.iter().enumerate() {
@@ -525,6 +531,10 @@ fn gateway_listener_applies_the_bounds_in_order() {
     assert!(
         !branch.contains("is_rate_limited"),
         "an intro from an unknown address is not throttled per IP:port"
+    );
+    assert!(
+        !branch.contains("remove_established"),
+        "an intro must not end an established session"
     );
     // Besides the gateway branch, the listener decrypts only an intro from an
     // outdated address that does not go to that branch (a non-gateway, or an
@@ -1194,13 +1204,14 @@ mod listener {
 
     /// A new intro on an established session (a restarted peer) goes through
     /// the global decrypt bucket, at most once per second per address, and
-    /// the old session ends only when the new handshake is admitted. With the
+    /// the old session ends only when the new handshake completes. With the
     /// bucket empty the intro is not decrypted and the session survives; a
-    /// second intro inside the same second is passed to the session even with
-    /// the bucket refilled; an intro with an incompatible version leaves the
-    /// session too. Once admitted, a valid intro replaces the session.
+    /// second intro inside the same second is dropped even with the bucket
+    /// refilled; an intro with an incompatible version leaves the session
+    /// too. An admitted intro starts a handshake beside the session, and the
+    /// completed handshake replaces it.
     #[tokio::test]
-    async fn a_restart_intro_takes_a_token_and_ends_the_session_only_on_admit() {
+    async fn a_restart_intro_takes_a_token_and_ends_the_session_only_on_completion() {
         let mut gw = Gw::past_ramp().await;
         let peer = addr("198.51.100.20:4000");
         let mut first = Joiner::new(&gw, peer);
@@ -1264,19 +1275,24 @@ mod listener {
             .gateway_key()
             .expect("the restart is admitted once the bucket refills");
         assert!(
-            session.inbound_closed(),
-            "the admitted restart ends the old session"
+            !session.inbound_closed(),
+            "an admitted restart keeps the old session until it completes"
         );
         restarted.complete(&mut gw, key);
         gw.settle().await;
         let accepted: Vec<_> = gw.accepted().iter().map(|c| c.remote_addr()).collect();
         assert_eq!(accepted, vec![peer]);
+        assert!(
+            session.inbound_closed(),
+            "the completed restart ends the old session"
+        );
     }
 
     /// A restart intro the ramp refuses leaves the session in place: during
     /// the restart ramp (5 joins per second), with the window's slots taken by
     /// other groups, a restarted peer's intro is refused before decrypt, and
-    /// the old session survives until a later window admits it.
+    /// the old session survives until a later window admits it and the
+    /// handshake completes.
     #[tokio::test]
     async fn a_restart_intro_the_ramp_refuses_keeps_the_session() {
         let mut gw = Gw::start().await;
@@ -1307,16 +1323,17 @@ mod listener {
         gw.advance(Duration::from_millis(1100)).await;
         restarted.send_intro(&mut gw);
         gw.settle().await;
-        assert!(
-            restarted.gateway_key().is_some(),
-            "the next window admits it"
-        );
+        let key = restarted.gateway_key().expect("the next window admits it");
+        assert!(!session.inbound_closed());
+        restarted.complete(&mut gw, key);
+        gw.settle().await;
+        assert_eq!(gw.accepted().len(), 1);
         assert!(session.inbound_closed());
     }
 
     /// A copy of a joiner's intro that arrives after its session is up
-    /// (reordered or duplicated on the path) is passed to the session: it
-    /// does not start a new handshake or end the session.
+    /// (reordered or duplicated on the path) is dropped: it does not start a
+    /// new handshake or end the session.
     #[tokio::test]
     async fn a_late_copy_of_the_join_intro_keeps_the_session() {
         let mut gw = Gw::past_ramp().await;

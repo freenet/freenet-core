@@ -175,7 +175,7 @@ Alice                                                Bob
 - A sender group (IPv4 address, IPv6 /64) that caused 32 decrypts in 10 s is demoted: it may use the upper half of the bucket, and one token per second below it
 - During the restart ramp an intro arriving once the window's slots are taken is refused before decrypt, and each sender group takes at most half of each window (at least one slot), demoted or not; a group can therefore be refused for the rest of a window
 - At most 1024 pending handshakes; at the limit the oldest is evicted
-- Restart intros on an established session, and intros from an address recently refused for its version: at most one per second per IP:port, then the bounds above (an intro from such an address that would not reach the gateway intro path, because the node is not a gateway or holds a live state for the address, takes a decrypt token instead and is routed as usual once compatible)
+- Restart intros on an established session, and intros from an address recently refused for its version: at most one per second per IP:port, then the bounds above. A restart intro starts a handshake beside the session, which is kept until that handshake is authenticated; a repeat of the same intro is answered by the pending restart handshake, and an intro carrying a different key replaces it (an intro from such an address that would not reach the gateway intro path, because the node is not a gateway or holds a live state for the address, takes a decrypt token instead and is routed as usual once compatible)
 - Expired entries cleaned up every 60 seconds
 
 **Limits of these bounds:**

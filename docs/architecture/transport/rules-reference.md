@@ -670,7 +670,7 @@ NAT traversal:
   1. Send multiple intro packets — `NAT_TRAVERSAL_MAX_ATTEMPTS` (40 in release builds, 10 under `cfg(test)`) at a ~250 ms cadence (200 ms receive wait + 50 ms `INITIAL_INTERVAL`), capped by a 3 s `overall_deadline` (so ~12 attempts at production settings)
   2. Use exponential backoff: 50ms → 300ms → 1s → 5s
   3. First relay observes external address (ObservedAddress msg)
-  4. Gateway intros from unknown addresses: a global decrypt bucket (400/s, burst 100) before any X25519 decrypt; a group (IPv4 address, IPv6 /64; in `test`/`testing` builds a loopback or unspecified sender is its own group per socket address, because every simulation node shares `::1` and would otherwise be one group held to half of each ramp window) that has caused 32 decrypts in 10 s is demoted (it takes a token only from the upper half of the bucket, plus one per second below it; demotion never stops a group entirely); during the restart ramp an intro arriving once the window's slots are taken is refused before decrypt, and each group takes at most half of each window, so a group can be refused for the rest of a window; at most 1024 pending handshakes, evicting the oldest at the limit. An intro from an address recently refused for its version takes the same path, after a 1/s per-IP:port limit, when the gateway has no state (or only a closed one) at the address; otherwise (a non-gateway, or a gateway with a live state such as a NAT traversal there) it is decrypted after that limit and a decrypt token, and a compatible one clears the entry and is routed as usual
+  4. Gateway intros from unknown addresses: a global decrypt bucket (400/s, burst 100) before any X25519 decrypt; a group (IPv4 address, IPv6 /64; in `test`/`testing` builds a loopback or unspecified sender is its own group per socket address, because every simulation node shares `::1` and would otherwise be one group held to half of each ramp window) that has caused 32 decrypts in 10 s is demoted (it takes a token only from the upper half of the bucket, plus one per second below it; demotion never stops a group entirely); during the restart ramp an intro arriving once the window's slots are taken is refused before decrypt, and each group takes at most half of each window, so a group can be refused for the rest of a window; at most 1024 pending handshakes, evicting the oldest at the limit (never a restart handshake the remote has answered; if only those are pending, the new one is refused). An intro from an address recently refused for its version takes the same path, after a 1/s per-IP:port limit, when the gateway has no state (or only a closed one) at the address; otherwise (a non-gateway, or a gateway with a live state such as a NAT traversal there) it is decrypted after that limit and a decrypt token, and a compatible one clears the entry and is routed as usual
   5. Gateway ramp-up: 5/s for 30s, 20/s for 2min, unlimited after (per path; native admission has its own ramp, see "WHEN admitting native joiners")
      (prevents thundering herd after gateway restart)
 
@@ -708,32 +708,108 @@ a joiner, or any peer accepting a restarted peer via accept_restarted_peer):
   → Same rule as the hole-punch arm: completes only on a packet under the
     attempt's inbound key; any other packet is dropped and counted in
     `handshake_unauthenticated_dropped` and the wait continues.
-  → The deadline (5 s) is fixed when the wait starts and the sleep is
+  → The deadline (5 s, GATEWAY_HANDSHAKE_DEADLINE) is fixed when the wait starts and the sleep is
     created once, so dropped packets never extend it.
   → While the wait runs the listener ignores further intros from the
-    address as duplicates (uncounted). Packets the listener drops because
+    address as duplicates (uncounted), except on an established address,
+    where a pending restart answers a repeat of its intro and a different
+    intro may replace it (below). Packets the listener drops because
     the handshake's channel is full (GATEWAY_HANDSHAKE_CHANNEL_CAPACITY)
     are not counted either.
   → On a gateway, a joiner whose ack was lost or rejected starts a new
     handshake only after the deadline, and an eviction at the
     pending-handshake cap still ends the wait early.
-  → On the restart path (non-gateway) there is no pending cap: a restart
-    needs an established or recently closed connection at the address, so
-    there is at most one such wait per address. A failed wait clears the
-    address, so the remote reconnects through CONNECT rather than another
-    intro, as before. If the intro was a late copy rather than a real restart, the
-    remote's old-session packets during the wait are counted in
-    `handshake_unauthenticated_dropped` too.
+  → On the restart path (non-gateway) these waits are tracked in the
+    pending-handshake count (`gw_pending`) as on a gateway, but no cap is
+    applied to them: a restart needs an established or recently closed
+    connection at the address, so there is at most one such wait per
+    address. A failed wait on a recently
+    closed address clears it, so the remote reconnects through CONNECT
+    rather than another intro; on an established address it leaves the
+    session as it was. A restart wait that outlived its session (below) and
+    then fails puts the address back in RecentlyClosed from when the
+    session ended, so a restarted peer can still reconnect directly while
+    that entry lasts (until the next sweep). The 1/s slot is recorded when
+    the intro arrives, before the decrypt, and the reconnect path never
+    clears it, so a late copy of the intro is dropped rather than starting
+    a restart on the new session.
 
 Restart detection (all peers, not just gateways):
-  → If an intro packet arrives on an established connection, attempt
-    asymmetric decryption (at most once per second per IP:port; on a
-    gateway, also through the gateway intro bounds, and the stale session
-    ends only once the new handshake is admitted). For a second after a
-    gateway admits a handshake, further intros from that address go to
-    the session.
-  → If valid: the remote peer restarted. Tear down stale session and
-    accept a fresh handshake (server-side, same as gateway_connection).
+  → The listener decides every intro for an established address; the
+    session never receives one and never decrypts asymmetrically.
+  → An intro on an established address is decrypted at most once per
+    second per IP:port (on a gateway, also through the gateway intro
+    bounds). The 1/s slot is taken, before any decrypt, by the first
+    intro-typed packet to arrive in it; on a gateway, only by one of at
+    least GW_MIN_INTRO_LEN bytes. Others are dropped. For a second after a
+    gateway admits a handshake, further intros from that address are
+    dropped.
+  → If valid and compatible: the remote may have restarted. Start a
+    server-side handshake (same as gateway_connection) and KEEP the
+    session until the new handshake is authenticated. The state is
+    `Established` with `restart: Some(PendingRestart)`, at most one per
+    address, counted (on a gateway) toward the 1024 pending handshakes
+    under its own `seq`.
+  → A joiner resends one intro, unchanged, until it hears an answer. A
+    valid intro carrying the SAME key as the pending restart's intro is a
+    repeat: the listener sends that handshake's ack again (same inbound
+    key, from its own task) and keeps the handshake, so whichever ack
+    reaches the remote first completes it. The first ack completes the
+    restart when the round trip is under the joiner's 3 s attempt
+    deadline; a lost ack is recovered by a repeat's ack when the round
+    trip is under about 2 s. Beyond that, the joiner's next attempt (a new
+    intro) recovers.
+  → A valid intro carrying a DIFFERENT key (same 1/s limit and, on a
+    gateway, the same bounds) REPLACES the pending restart: the old task
+    is cancelled and the new handshake takes over its pending-count entry,
+    so the replacement evicts no other handshake. A restart the remote has
+    already answered (a packet under its key reached it) is not replaced:
+    a different intro then is dropped before it takes a ramp slot or a
+    session key. Nor is it evicted at the pending-handshake bound: the
+    oldest other handshake is, and if every pending handshake is an
+    answered restart the new one is refused (each ends when its task next
+    runs).
+  → The fast restart path answers the intro admitted in the address's 1/s
+    slot. Otherwise the old session ends at the idle timeout (120 s) and
+    the peer reconnects through CONNECT.
+  → While it is pending, the listener tries packets from the address under
+    the inbound key from the handshake's ack, within a budget of
+    RESTART_TRIAL_BURST (16) refilling at RESTART_TRIAL_REFILL_PER_SEC
+    (200/s): one that decrypts goes to the handshake, every other packet
+    to the session, and a packet that arrives while the budget is empty
+    goes to the session untried. One pending restart therefore costs at
+    most 16 + 200 x 5 s extra symmetric decrypts over its deadline. A
+    replacement starts with a fresh burst and replacements take the 1/s
+    slot, so any one-second window, which can hold the replaced burst and
+    the new one, sees at most 2 x 16 + 200 such decrypts from an address.
+    Traffic from the address below 200 packets/s never empties the budget,
+    so the remote's answer is tried; sustained traffic above 200 packets/s
+    from the address while a restart is pending can leave the answer
+    untried, and the old session then ends at the idle timeout as above.
+  → A dial to the address (start_nat_traversal) while a restart is pending
+    is refused, and the restart goes on as an ordinary GatewayHandshake,
+    as when the session ends first: the remote is about to use the
+    restart's keys.
+  → The swap happens when the handshake completes with a packet under that
+    key (the same proof `traverse_nat` completion uses):
+    complete_gateway_handshake replaces the session's sender, which ends
+    the old session, and the new one is delivered. A legitimate restart
+    reconnects one round trip after its intro.
+  → A handshake that fails, times out (5 s) or is evicted leaves the
+    session untouched. If the session ends first (mark_closed, sweep), the
+    handshake continues as an ordinary GatewayHandshake.
+  → No intro is ever forwarded to an established session. A hole-punch
+    intro is built once per attempt, so every resend is identical, and
+    this side becomes established only on a packet the remote sends after
+    it stopped sending intros, so a remote still sending intros never
+    holds the session's keys. Lost handshake packets are recovered by the
+    ack paths instead: the side that answered an intro resends its ack on
+    its retry timer, an established session answers a repeated connection
+    ack once, and, while a restart is pending on an established address, a
+    lost restart ack is recovered by the remote's next resend of its intro,
+    answered with the pending handshake's ack. Once the restart has become
+    an ordinary GatewayHandshake (the session ended, or a dial was
+    refused), repeated intros are dropped as for any gateway handshake.
   → This lets restarted peers reconnect via existing NAT holes without
     full gateway re-bootstrap (#3671).
 ```
