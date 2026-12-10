@@ -18178,46 +18178,81 @@ mod route_attempt_driver_tests {
         assert_eq!(snapshot.get_lost_route_wait_success_total, Some(3));
 
         let ring_src = include_str!("../../ring.rs");
+        // Slice to production code only (anchor on the first top-level test
+        // module, matching `ring.rs::production_source`).
+        let cutoff = ring_src
+            .find("\n#[cfg(test)]\nmod ")
+            .expect("ring.rs must have a top-level #[cfg(test)] mod section");
+        let prod_src = &ring_src[..cutoff];
+        // Strip comments first, then brace-balance while ignoring string/char
+        // literals so braces inside comments or strings cannot desync slicing.
+        let prod_code = crate::contract::source_pin_util::strip_comments(prod_src);
         let sig = "async fn emit_router_snapshot_telemetry(";
-        let start = ring_src
+        let start = prod_code
             .find(sig)
-            .expect("emit_router_snapshot_telemetry must exist in ring.rs");
-        let after_sig = &ring_src[start..];
+            .expect("emit_router_snapshot_telemetry must exist in production ring.rs");
+        let after_sig = &prod_code[start..];
         let body_open = after_sig.find('{').expect("function opening brace");
+        let body_bytes = after_sig.as_bytes();
         let mut depth = 0usize;
+        let mut i = body_open;
         let mut body_end = None;
-        for (idx, ch) in after_sig[body_open..].char_indices() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
+        while i < body_bytes.len() {
+            match body_bytes[i] {
+                b'"' => {
+                    i += 1;
+                    while i < body_bytes.len() {
+                        if body_bytes[i] == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if body_bytes[i] == b'"' {
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                b'{' => depth += 1,
+                b'}' => {
                     depth -= 1;
                     if depth == 0 {
-                        body_end = Some(body_open + idx + 1);
+                        body_end = Some(i + 1);
                         break;
                     }
                 }
                 _ => {}
             }
+            i += 1;
         }
         let fn_body = &after_sig[body_open..body_end.expect("matching closing brace")];
-        let stripped = crate::contract::source_pin_util::strip_comments(fn_body);
-        let compact: String = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
-        let no_ws: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
+        let no_ws: String = fn_body.chars().filter(|c| !c.is_whitespace()).collect();
+
+        let fill_pos = no_ws
+            .find("ring.get_lost_route_wait_metrics().snapshot().fill_router_snapshot(&mutsnapshot);")
+            .expect("emit_router_snapshot_telemetry must populate RouterSnapshotInfo with GET lost-route wait counters");
+        let emit_pos = no_ws
+            .find("NetEventLog::router_snapshot(&ring,snapshot)")
+            .expect("emit_router_snapshot_telemetry must emit NetEventLog::router_snapshot");
+        let info_marker = no_ws
+            .find(",\"router_snapshot\");")
+            .expect("emit_router_snapshot_telemetry must emit the router_snapshot INFO log");
+        let info_start = no_ws[..info_marker]
+            .rfind("tracing::info!(")
+            .expect("router_snapshot log must be emitted via tracing::info!");
         assert!(
-            no_ws.contains(
-                "ring.get_lost_route_wait_metrics().snapshot().fill_router_snapshot(&mutsnapshot);"
-            ),
-            "emit_router_snapshot_telemetry must populate RouterSnapshotInfo with GET lost-route wait counters"
+            fill_pos < info_start && fill_pos < emit_pos,
+            "fill_router_snapshot must run before both the router_snapshot INFO log and NetEventLog::router_snapshot"
         );
+        let info_call = &no_ws[info_start..info_marker];
         for field in [
-            "get_lost_route_waits_started_total = ?snapshot.get_lost_route_waits_started_total",
-            "get_lost_route_wait_peer_back_total = ?snapshot.get_lost_route_wait_peer_back_total",
-            "get_lost_route_wait_not_back_total = ?snapshot.get_lost_route_wait_not_back_total",
-            "get_lost_route_wait_success_total = ?snapshot.get_lost_route_wait_success_total",
+            "get_lost_route_waits_started_total=?snapshot.get_lost_route_waits_started_total",
+            "get_lost_route_wait_peer_back_total=?snapshot.get_lost_route_wait_peer_back_total",
+            "get_lost_route_wait_not_back_total=?snapshot.get_lost_route_wait_not_back_total",
+            "get_lost_route_wait_success_total=?snapshot.get_lost_route_wait_success_total",
         ] {
             assert!(
-                compact.contains(field),
-                "emit_router_snapshot_telemetry must log `{field}` on the router_snapshot INFO line"
+                info_call.contains(field),
+                "emit_router_snapshot_telemetry must log `{field}` inside tracing::info!(..., \"router_snapshot\")"
             );
         }
     }

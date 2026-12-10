@@ -2004,11 +2004,25 @@ mod tests {
 
         // Also verify forward/downgrade compatibility end-to-end through
         // `LogFile::read_all_events`: a `NetLogMessage` whose `RouterSnapshot`
-        // carries extra strictly-appended trailing bytes (modeling a newer node
-        // appending fields after `get_lost_route_wait_success_total`) still
-        // decodes cleanly because `NetLogMessage::kind` is last and bincode
-        // allows trailing bytes.
-        let (mut future_header, mut future_bytes) = LogFile::encode_log(&good)?;
+        // carries populated GET lost-route wait counters plus extra
+        // strictly-appended trailing bytes (modeling a newer node appending
+        // fields after `get_lost_route_wait_success_total`) still decodes
+        // cleanly with all known fields intact because `NetLogMessage::kind`
+        // is last and bincode allows trailing bytes.
+        let future_peer_id = PeerId::random();
+        let (mut future_header, mut future_bytes) = {
+            let mut snap = router.snapshot();
+            snap.get_lost_route_waits_started_total = Some(10);
+            snap.get_lost_route_wait_peer_back_total = Some(11);
+            snap.get_lost_route_wait_not_back_total = Some(12);
+            snap.get_lost_route_wait_success_total = Some(13);
+            LogFile::encode_log(&NetLogMessage {
+                tx,
+                datetime: chrono::Utc::now() + chrono::Duration::seconds(5),
+                peer_id: future_peer_id.clone(),
+                kind: EventKind::RouterSnapshot(Box::new(snap)),
+            })?
+        };
         future_bytes.extend_from_slice(&[1u8, 99, 0, 0, 0, 0, 0, 0, 0]);
         DefaultEndian::write_u32(&mut future_header, future_bytes.len() as u32);
 
@@ -2031,6 +2045,22 @@ mod tests {
             3,
             "the pre-upgrade RouterSnapshot records are skipped, while current and future-tail records are read"
         );
+        assert_eq!(
+            [
+                events[0].peer_id.clone(),
+                events[1].peer_id.clone(),
+                events[2].peer_id.clone(),
+            ],
+            [good.peer_id.clone(), future_peer_id, good.peer_id.clone(),],
+            "surviving records must be [good, future, good] in order"
+        );
+        let EventKind::RouterSnapshot(ref future_snap) = events[1].kind else {
+            panic!("expected RouterSnapshot for future-tail record");
+        };
+        assert_eq!(future_snap.get_lost_route_waits_started_total, Some(10));
+        assert_eq!(future_snap.get_lost_route_wait_peer_back_total, Some(11));
+        assert_eq!(future_snap.get_lost_route_wait_not_back_total, Some(12));
+        assert_eq!(future_snap.get_lost_route_wait_success_total, Some(13));
         Ok(())
     }
 

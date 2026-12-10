@@ -1610,10 +1610,10 @@ pub(crate) struct RouterSnapshotInfo {
     #[serde(default)]
     pub get_lost_route_wait_not_back_total: Option<u64>,
     /// Client GETs that waited for a lost route and then succeeded with a
-    /// client-visible `Ok` response (#6637, #6722), after either a `peer_back`
-    /// or a `not_back` post-wait fallback attempt (so this counter can exceed
-    /// `get_lost_route_wait_peer_back_total`). Appended last with
-    /// `serde(default)`.
+    /// client-visible `GetResponse` (contract state delivered) (#6637, #6722),
+    /// after either a `peer_back` or a `not_back` post-wait fallback attempt
+    /// (so this counter can exceed `get_lost_route_wait_peer_back_total`).
+    /// Appended last with `serde(default)`.
     #[serde(default)]
     pub get_lost_route_wait_success_total: Option<u64>,
 }
