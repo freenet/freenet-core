@@ -53,8 +53,9 @@
 //! Do not run it while anything else on the host uses `freenet-nat-*` containers:
 //! the harness removes stale ones at startup. `FREENET_MIXED_ARTIFACT_DIR`
 //! receives per-scenario reports and each node's log directory, copied out
-//! before the containers are removed; a scenario fails if any node's logs
-//! cannot be collected, so the artifact can always diagnose a failure (#6611).
+//! before the containers are removed. When it is set, a scenario fails if any
+//! running or stopped node left no main log to collect, so a failure in CI
+//! always comes with the nodes' logs (#6611). A killed test process loses them.
 //! The nodes log at the level of `RUST_LOG`; at `error` alone their files stay
 //! empty, which that check reports.
 //!
@@ -750,22 +751,49 @@ fn node_misc_log(container: &str) -> String {
     format!("{files}\n{}", docker(&["logs", container]))
 }
 
+/// Run docker, returning its stdout on success and stdout plus stderr on
+/// failure, so a caller can tell an empty answer from a daemon error.
+fn docker_checked(args: &[&str]) -> std::result::Result<String, String> {
+    match Command::new("docker").args(args).output() {
+        Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
+        Ok(o) => Err(String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned()),
+        Err(e) => Err(format!("docker {args:?} failed to start: {e}")),
+    }
+}
+
+fn container_exists(name: &str) -> bool {
+    docker_checked(&["inspect", "--type", "container", name]).is_ok()
+}
+
 /// Copy the node's log directory out of its container into `dest`. `docker cp`
 /// also works on a stopped container, which is what a container is once the
-/// harness has given up on the network. Returns the number of non-empty files
-/// copied.
+/// harness has given up on the network. Returns the number of non-empty main
+/// log files copied.
 fn copy_node_logs(container: &str, dest: &Path) -> usize {
     let _ = std::fs::remove_dir_all(dest);
     let src = format!("{container}:{NODE_LOG_DIR}");
-    let out = docker(&["cp", &src, &dest.display().to_string()]);
-    let copied = count_nonempty_files(dest);
+    let out = docker_checked(&["cp", &src, &dest.display().to_string()]);
+    let copied = count_main_logs(dest);
     if copied == 0 {
-        eprintln!("no node log copied from {src}: {}", out.trim());
+        eprintln!(
+            "no non-empty main log copied from {src}: {}",
+            match &out {
+                Ok(o) | Err(o) => o.trim(),
+            }
+        );
     }
     copied
 }
 
-fn count_nonempty_files(dir: &Path) -> usize {
+/// The node's main log (`freenet.<date-hour>.log`), as opposed to its
+/// `freenet.error.*` log, which holds only warnings and errors and so cannot
+/// show how a connection got as far as it did.
+fn is_main_log(file_name: &str) -> bool {
+    file_name.starts_with("freenet.") && !file_name.contains(".error.")
+}
+
+/// Non-empty main log files under `dir`, at any depth.
+fn count_main_logs(dir: &Path) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
@@ -774,12 +802,26 @@ fn count_nonempty_files(dir: &Path) -> usize {
         .map(|e| {
             let path = e.path();
             if path.is_dir() {
-                count_nonempty_files(&path)
+                count_main_logs(&path)
             } else {
-                usize::from(e.metadata().map(|m| m.len() > 0).unwrap_or(false))
+                let main = is_main_log(&e.file_name().to_string_lossy());
+                usize::from(main && e.metadata().map(|m| m.len() > 0).unwrap_or(false))
             }
         })
         .sum()
+}
+
+/// Where one node's copied log directory goes in the scenario's artifact dir.
+fn node_log_dest(dir: &Path, n: &Node<'_>) -> PathBuf {
+    let tag = format!("{}-{}", n.name, n.build.label().replace(['@', '\''], "-"));
+    dir.join(format!("{tag}.logs"))
+}
+
+/// The scenario's artifact directory, if the run asked for artifacts.
+fn scenario_artifact_dir(scenario: &str) -> Option<PathBuf> {
+    std::env::var("FREENET_MIXED_ARTIFACT_DIR")
+        .ok()
+        .map(|d| PathBuf::from(d).join(scenario))
 }
 
 /// Removes every container and network of one scenario when dropped.
@@ -787,43 +829,63 @@ fn count_nonempty_files(dir: &Path) -> usize {
 /// The harness is told not to clean up on drop (`cleanup_on_drop = false`),
 /// because it removes the containers as soon as the network fails to form, and
 /// with them the only copy of the nodes' logs (#6611). `write_artifacts` copies
-/// the logs out first; this guard then removes what the harness left. Every
-/// resource the harness creates is named with the scenario's prefix: gateway,
-/// peer and NAT router containers, the public network and one network per NAT.
-/// A guard that never runs (the process is killed) is covered by the harness's
-/// own startup sweep of stale `freenet-nat-*` resources.
+/// the logs out first; this guard then removes what the harness left. If the
+/// test unwinds before `write_artifacts` ran (a panic), the guard copies the
+/// logs to `rescue` itself before removing anything. Every resource the harness
+/// creates is named with the scenario's prefix: gateway, peer and NAT router
+/// containers, the public network and one network per NAT. A guard that never
+/// runs (the process is killed) is covered by the harness's own startup sweep
+/// of stale `freenet-nat-*` resources, and then the logs are lost.
 struct ScenarioCleanup {
     prefix: String,
+    /// (container, destination) for each node's logs.
+    rescue: Vec<(String, PathBuf)>,
+    logs_copied: bool,
 }
 
 impl Drop for ScenarioCleanup {
     fn drop(&mut self) {
-        let filter = format!("name={}-", self.prefix);
-        let containers = docker(&["ps", "-aq", "--filter", &filter]);
-        let ids: Vec<&str> = containers.split_whitespace().collect();
-        if !ids.is_empty() {
-            let mut args = vec!["rm", "-f"];
-            args.extend(&ids);
-            docker(&args);
+        if !self.logs_copied {
+            for (container, dest) in &self.rescue {
+                copy_node_logs(container, dest);
+            }
         }
-        let networks = docker(&["network", "ls", "-q", "--filter", &filter]);
-        let ids: Vec<&str> = networks.split_whitespace().collect();
-        if !ids.is_empty() {
-            let mut args = vec!["network", "rm"];
+        let filter = format!("name={}-", self.prefix);
+        for (list, remove) in [
+            (vec!["ps", "-aq", "--filter", &filter], vec!["rm", "-f"]),
+            (
+                vec!["network", "ls", "-q", "--filter", &filter],
+                vec!["network", "rm"],
+            ),
+        ] {
+            let ids = match docker_checked(&list) {
+                Ok(ids) => ids,
+                Err(e) => {
+                    eprintln!("cleanup of {}: docker {list:?} failed: {e}", self.prefix);
+                    continue;
+                }
+            };
+            let ids: Vec<&str> = ids.split_whitespace().collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let mut args = remove.clone();
             args.extend(&ids);
-            docker(&args);
+            if let Err(e) = docker_checked(&args) {
+                eprintln!("cleanup of {}: docker {remove:?} failed: {e}", self.prefix);
+            }
         }
     }
 }
 
-/// Write the scenario report and every node's logs. Returns the nodes whose log
-/// directory could not be collected; empty when every node's logs were saved,
-/// or when no artifact directory is configured (nothing was asked for).
+/// Write the scenario report and every node's logs. Returns the nodes whose
+/// main log could not be collected; empty when every node's logs were saved, or
+/// when no artifact directory is configured (`FREENET_MIXED_ARTIFACT_DIR`
+/// unset: nothing was asked for, and nothing is checked).
 fn write_artifacts(report: &Report, nodes: &[Node<'_>], outcome: &Result<()>) -> Vec<String> {
-    let Ok(dir) = std::env::var("FREENET_MIXED_ARTIFACT_DIR") else {
+    let Some(dir) = scenario_artifact_dir(report.scenario) else {
         return Vec::new();
     };
-    let dir = PathBuf::from(dir).join(report.scenario);
     let _ = std::fs::create_dir_all(&dir);
     let summary = json!({
         "scenario": report.scenario,
@@ -846,10 +908,16 @@ fn write_artifacts(report: &Report, nodes: &[Node<'_>], outcome: &Result<()>) ->
     );
     let mut missing = Vec::new();
     for n in nodes {
-        let tag = format!("{}-{}", n.name, n.build.label().replace(['@', '\''], "-"));
-        if copy_node_logs(&n.container, &dir.join(format!("{tag}.logs"))) == 0 {
+        let dest = node_log_dest(&dir, n);
+        // A container that was never created (the network failed before it
+        // started) has no logs to lose; the build error already says why.
+        if copy_node_logs(&n.container, &dest) == 0 && container_exists(&n.container) {
             missing.push(n.container.clone());
         }
+        let tag = dest
+            .file_stem()
+            .map(|t| t.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let _ = std::fs::write(
             dir.join(format!("{tag}.docker.log")),
             node_misc_log(&n.container),
@@ -896,9 +964,6 @@ async fn run_scenario(spec: Spec<'_>) -> Result<()> {
     // after `write_artifacts` has copied the logs out (#6611).
     config.cleanup_on_drop = false;
     let prefix = config.name_prefix.clone();
-    let _cleanup = ScenarioCleanup {
-        prefix: prefix.clone(),
-    };
     let all: Vec<&Build> = std::iter::once(spec.gateway)
         .chain(spec.peers.iter().copied())
         .collect();
@@ -934,6 +999,21 @@ async fn run_scenario(spec: Spec<'_>) -> Result<()> {
         });
     }
 
+    // Declared before `network`, so it drops after it: the logs are copied
+    // and the containers removed only once the harness is done with them.
+    let mut cleanup = ScenarioCleanup {
+        prefix: prefix.clone(),
+        rescue: scenario_artifact_dir(spec.name)
+            .map(|dir| {
+                nodes
+                    .iter()
+                    .map(|n| (n.container.clone(), node_log_dest(&dir, n)))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        logs_copied: false,
+    };
+
     let ratio = expect_connected.iter().filter(|c| **c).count() as f64 / all.len() as f64;
     // The default binary is unused when every node is overridden, and the
     // gateway is overridden below, so the first peer's binary is a harmless default.
@@ -963,6 +1043,7 @@ async fn run_scenario(spec: Spec<'_>) -> Result<()> {
             let err = anyhow!("step=connect: the network did not form: {e}");
             let outcome = Err(anyhow!("{err:#}"));
             let missing = write_artifacts(&report, &nodes, &outcome);
+            cleanup.logs_copied = true;
             return require_node_logs(Err(err), &missing);
         }
     };
@@ -974,6 +1055,7 @@ async fn run_scenario(spec: Spec<'_>) -> Result<()> {
     let outcome = run_checks(&mut report, &nodes, &expect_connected).await;
 
     let missing = write_artifacts(&report, &nodes, &outcome);
+    cleanup.logs_copied = true;
     require_node_logs(outcome, &missing)
 }
 
@@ -1458,22 +1540,20 @@ mod tests {
     }
 
     /// Empty log files are what `RUST_LOG=error` produced in the failing run, so
-    /// they must not count as collected logs; nested files must.
+    /// they must not count as collected logs; nor may the error log, which
+    /// holds only warnings and errors. A non-empty main log at any depth counts.
     #[test]
-    fn only_nonempty_files_count_as_logs() {
-        let dir = std::env::temp_dir().join(format!(
-            "mixed-version-logcount-{}-{}",
-            std::process::id(),
-            rand::random::<u32>()
-        ));
+    fn only_nonempty_main_logs_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
         std::fs::create_dir_all(dir.join("nested")).unwrap();
-        assert_eq!(count_nonempty_files(&dir), 0);
-        std::fs::write(dir.join("freenet.log"), b"").unwrap();
-        std::fs::write(dir.join("nested/freenet.error.log"), b"").unwrap();
-        assert_eq!(count_nonempty_files(&dir), 0);
-        std::fs::write(dir.join("nested/freenet.2026-12-10-01.log"), b"x").unwrap();
-        assert_eq!(count_nonempty_files(&dir), 1);
-        assert_eq!(count_nonempty_files(&dir.join("absent")), 0);
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(count_main_logs(dir), 0);
+        std::fs::write(dir.join("freenet.2026-12-10-01.log"), b"").unwrap();
+        std::fs::write(dir.join("freenet.error.2026-12-10-01.log"), b"x").unwrap();
+        std::fs::write(dir.join("stop-note.txt"), b"x").unwrap();
+        assert_eq!(count_main_logs(dir), 0);
+        std::fs::write(dir.join("nested/freenet.2026-12-10-02.log"), b"x").unwrap();
+        assert_eq!(count_main_logs(dir), 1);
+        assert_eq!(count_main_logs(&dir.join("absent")), 0);
     }
 }
