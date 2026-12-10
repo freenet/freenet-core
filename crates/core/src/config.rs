@@ -1280,7 +1280,7 @@ impl ConfigArgs {
             // `--is-gateway` is a plain on/off flag: when absent we can't tell
             // "not a gateway" from "flag not passed", so only let the file turn
             // it ON. A saved gateway then stays a gateway on a bare restart (the
-            // telemetry flags below have the same limitation).
+            // reference-ping and iface-tx flags below have the same limitation).
             if cfg.is_gateway {
                 self.network_api.is_gateway = true;
             }
@@ -1421,12 +1421,12 @@ impl ConfigArgs {
             self.max_blocking_threads
                 .get_or_insert(cfg.max_blocking_threads);
             self.config_paths.merge(cfg.config_paths.as_ref().clone());
-            // Merge telemetry config - CLI args override file config
-            // Note: enabled defaults to true via clap, so we only override
-            // if the config file explicitly sets it to false
-            if !cfg.telemetry.enabled {
-                self.telemetry.enabled = false;
-            }
+            // Bidirectional, like `otel-telemetry-enabled` below: `None` means
+            // neither the CLI nor `FREENET_TELEMETRY_ENABLED` chose, so the
+            // file's value applies either way. A pre-format-3 file's `true`
+            // (the default every such release wrote) was read as unset, so
+            // `cfg` holds the serde default here, which is the same value.
+            self.telemetry.enabled.get_or_insert(cfg.telemetry.enabled);
             // The legacy endpoint is a written default only in a file below
             // `PRESENCE_CONFIG_FORMAT` (#6675).
             if self.telemetry.endpoint.is_none()
@@ -2079,7 +2079,10 @@ impl ConfigArgs {
             config_read_fallback,
             persist_failed: None,
             telemetry: TelemetryConfig {
-                enabled: self.telemetry.enabled,
+                enabled: self
+                    .telemetry
+                    .enabled
+                    .unwrap_or_else(default_telemetry_enabled),
                 endpoint: self
                     .telemetry
                     .endpoint
@@ -5271,17 +5274,35 @@ pub const LEGACY_TELEMETRY_ENDPOINT: &str = "http://nova.locut.us:4318";
 pub struct TelemetryArgs {
     /// Send telemetry to help improve Freenet. On by default during alpha.
     /// It covers operation timing and network topology. Contract content is
-    /// never included. To turn it off, set the environment variable
-    /// `FREENET_TELEMETRY_ENABLED=false` or put `telemetry-enabled = false` in
-    /// config.toml. The flag itself takes no value, so `--telemetry-enabled=false`
-    /// does not work.
+    /// never included.
+    ///
+    /// `--telemetry-enabled` alone turns it on; `--telemetry-enabled=false`
+    /// turns it off. Leaving it out keeps what `FREENET_TELEMETRY_ENABLED` or
+    /// the config file set.
+    // `Option` with no `default_value`, like `otel-telemetry-enabled`: with a
+    // default, "not given" and "given as the default" are indistinguishable
+    // after parsing, so the file could only ever move the value AWAY from the
+    // default and an explicit CLI/env choice of the default lost to the file.
+    // `None` resolves to `default_telemetry_enabled()` in `build()`.
+    //
+    // `require_equals` (unlike the otel flag): the flag took no value before,
+    // so `--telemetry-enabled local` must keep reading `local` as the mode
+    // rather than failing to parse it as this flag's value.
     #[arg(
+        id = "telemetry_enabled",
         long = "telemetry-enabled",
         env = "FREENET_TELEMETRY_ENABLED",
-        default_value = "true"
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set
     )]
-    #[serde(rename = "telemetry-enabled", default = "default_telemetry_enabled")]
-    pub enabled: bool,
+    #[serde(
+        rename = "telemetry-enabled",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enabled: Option<bool>,
 
     /// Telemetry endpoint URL (OTLP/HTTP format)
     #[arg(long = "telemetry-endpoint", env = "FREENET_TELEMETRY_ENDPOINT")]
@@ -5337,7 +5358,7 @@ pub struct TelemetryArgs {
 impl Default for TelemetryArgs {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: None,
             endpoint: None,
             transport_snapshot_interval_secs: None,
             reference_ping_enabled: false,
@@ -11069,6 +11090,171 @@ shutdown-drain-secs = 42
             !args.build().await.unwrap().otel.enabled,
             "--otel-telemetry-enabled=false must override config.toml"
         );
+    }
+
+    /// `--telemetry-enabled` takes an optional value given with `=`: bare means
+    /// on, `=true`/`=false` say which. `require_equals` keeps the bare form
+    /// from swallowing the token after it, so `--telemetry-enabled local`
+    /// still reads `local` as the mode, as it did when the flag took no value.
+    #[test]
+    fn telemetry_flag_accepts_a_value_and_stays_usable_bare() {
+        use clap::Parser;
+        for (argv, want) in [
+            (&["freenet", "--telemetry-enabled"][..], true),
+            (&["freenet", "--telemetry-enabled=true"][..], true),
+            (&["freenet", "--telemetry-enabled=false"][..], false),
+        ] {
+            let parsed = ConfigArgs::try_parse_from(argv)
+                .unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"));
+            assert_eq!(parsed.telemetry.enabled, Some(want), "{argv:?}");
+        }
+        let followed = ConfigArgs::try_parse_from(["freenet", "--telemetry-enabled", "local"])
+            .expect("a bare flag followed by the mode must parse");
+        assert_eq!(followed.telemetry.enabled, Some(true));
+        assert!(
+            matches!(followed.mode, Some(OperationMode::Local)),
+            "the token after a bare --telemetry-enabled is the mode, not its value"
+        );
+    }
+
+    const TELEMETRY_CHILD_ENV: &str = "FREENET_TEST_TELEMETRY_ENABLED_CASE";
+    const TELEMETRY_CHILD_TEST: &str =
+        "config::tests::telemetry_enabled_precedence_is_cli_then_env_then_file_then_default";
+
+    /// `telemetry-enabled` resolves CLI, then `FREENET_TELEMETRY_ENABLED`, then
+    /// config.toml, then the default (true), in BOTH directions, and is written
+    /// to config.toml only when chosen.
+    ///
+    /// Each case runs in a child process (a re-exec of the test binary filtered
+    /// to this test) so `FREENET_TELEMETRY_ENABLED` is set or cleared there and
+    /// no other test in this process sees it.
+    ///
+    /// Case fields: `file` (`none`, `true`, `false`, or `legacy-true`: a file
+    /// below `PRESENCE_CONFIG_FORMAT` holding the default every such release
+    /// wrote), `env` (`unset`, `true`, `false`), `cli` (`absent`, `bare`,
+    /// `=true`, `=false`), the resolved value, and the `telemetry-enabled` the
+    /// node writes back (`-` for no key).
+    #[tokio::test]
+    async fn telemetry_enabled_precedence_is_cli_then_env_then_file_then_default() {
+        if let Some(case) = std::env::var_os(TELEMETRY_CHILD_ENV) {
+            let case = case.into_string().unwrap();
+            let fields: Vec<&str> = case.split(',').collect();
+            let [file, _env, cli, expect, written] = fields[..] else {
+                panic!("bad case {case:?}");
+            };
+            let temp_dir = tempfile::tempdir().unwrap();
+            let dir = temp_dir.path().to_str().unwrap().to_string();
+            let argv = |cli: &str| {
+                let mut argv = vec![
+                    "freenet".to_string(),
+                    "local".to_string(),
+                    format!("--config-dir={dir}"),
+                    format!("--data-dir={dir}"),
+                    format!("--log-dir={dir}"),
+                ];
+                match cli {
+                    "absent" => {}
+                    "bare" => argv.push("--telemetry-enabled".into()),
+                    "=true" | "=false" => argv.push(format!("--telemetry-enabled{cli}")),
+                    other => panic!("bad cli {other:?}"),
+                }
+                argv
+            };
+            let parse = |argv: Vec<String>| {
+                <ConfigArgs as clap::Parser>::try_parse_from(argv)
+                    .unwrap_or_else(|e| panic!("{case}: parse failed: {e}"))
+            };
+            let config_path = temp_dir.path().join("config.toml");
+            if file != "none" {
+                // A real file for every other setting, written by this build
+                // with the CLI and environment ignored, then edited.
+                let mut seed_args = parse(argv("absent"));
+                seed_args.telemetry = Default::default();
+                seed_args.build().await.unwrap();
+                let mut table: toml::Table =
+                    toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+                let value = match file {
+                    "true" => true,
+                    "false" => false,
+                    "legacy-true" => {
+                        table.remove(CONFIG_FORMAT_KEY);
+                        true
+                    }
+                    other => panic!("bad file {other:?}"),
+                };
+                table.insert("telemetry-enabled".into(), toml::Value::Boolean(value));
+                std::fs::write(&config_path, toml::to_string(&table).unwrap()).unwrap();
+            }
+            let built = parse(argv(cli)).build().await.unwrap();
+            assert_eq!(
+                built.telemetry.enabled.to_string(),
+                expect,
+                "{case}: resolved telemetry.enabled"
+            );
+            let table: toml::Table =
+                toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+            assert_eq!(
+                table
+                    .get("telemetry-enabled")
+                    .map_or("-".to_string(), ToString::to_string),
+                written,
+                "{case}: telemetry-enabled written to config.toml"
+            );
+            return;
+        }
+        let exe = if cfg!(target_os = "linux") {
+            std::path::PathBuf::from("/proc/self/exe")
+        } else {
+            std::env::current_exe().expect("test binary path")
+        };
+        // file, env, cli, resolved, written
+        let cases = [
+            // Default: on, and a node that chose nothing writes nothing.
+            "none,unset,absent,true,-",
+            // The file alone, both ways.
+            "true,unset,absent,true,true",
+            "false,unset,absent,false,false",
+            // A pre-format-3 file's `true` is the default those releases
+            // wrote, not a choice: it resolves to the default and is dropped.
+            "legacy-true,unset,absent,true,-",
+            // The CLI beats the file, both ways.
+            "false,unset,bare,true,-",
+            "false,unset,=true,true,-",
+            "true,unset,=false,false,false",
+            // The environment beats the file, both ways.
+            "true,false,absent,false,false",
+            "false,true,absent,true,-",
+            // The environment alone.
+            "none,false,absent,false,false",
+            "none,true,absent,true,-",
+            // The CLI beats the environment.
+            "none,false,=true,true,-",
+            "none,true,=false,false,false",
+        ];
+        for case in cases {
+            let env = case.split(',').nth(1).unwrap();
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", "--test-threads=1", TELEMETRY_CHILD_TEST])
+                .env(TELEMETRY_CHILD_ENV, case);
+            if env == "unset" {
+                cmd.env_remove("FREENET_TELEMETRY_ENABLED");
+            } else {
+                cmd.env("FREENET_TELEMETRY_ENABLED", env);
+            }
+            let output = cmd.output().expect("re-exec the test binary");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "{case}: child failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            // libtest exits 0 when its filter matches nothing: fail closed on a
+            // rename.
+            assert!(
+                stdout.contains("1 passed"),
+                "the child must have run {TELEMETRY_CHILD_TEST}.\nstdout:\n{stdout}"
+            );
+        }
     }
 
     #[tokio::test]
