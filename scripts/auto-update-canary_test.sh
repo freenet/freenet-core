@@ -1233,6 +1233,182 @@ WAIT_CASE_BUDGET=10 WAIT_CASE_REACHABLE="no yes no" wait_case "connected on one 
 WAIT_CASE_BUDGET=10 WAIT_CASE_POLL=1 wait_case "polls at the poll interval, not the budget" 1 11 \
     "GitHub never reported v0.2.122 as latest" 0.2.121
 
+# --- Gate B's stale-read window (v0.2.176, 2026-12-10) -----------------------
+# The latest-release wait saw v0.2.176 on three consecutive probes, and the
+# node's own request one second later got 0.2.175 from another CDN edge. The
+# node logged `latest=0.2.175`, the equality check called it "compared against
+# the WRONG release", and Gate B failed a healthy release with its second
+# attempt unused. A re-run 15 minutes later passed.
+#
+# The window must let THAT case through and nothing else:
+#   - a stale read followed by the right answer passes;
+#   - the previous version on every boot until the window is used up fails,
+#     saying detection never converged;
+#   - any other wrong version fails on the boot that reported it.
+#
+# Driven through the real `cmd_selfupdate` with the previous release at 0.2.175,
+# so the equality check is armed (prev_emits_latest_seen). The `gate_b_case`
+# driver above hardcodes 0.2.121, where it is not. A fake clock, as in
+# `wait_case`: each node boot costs STALE_CASE_BOOT_SECS and each poll sleep
+# its argument, so boot counts are exact.
+# shellcheck disable=SC2034
+B176_STALE='2026-12-10T16:39:40.000000Z  INFO freenet: Startup update check against GitHub current="0.2.175" jitter_secs=7
+2026-12-10T16:39:41.418801Z  INFO freenet::commands::auto_update: Startup update check: GitHub reports latest release latest=0.2.175
+2026-12-10T16:39:41.500000Z  INFO freenet: Startup update check complete: staying on the current version current="0.2.175"'
+# shellcheck disable=SC2034
+B176_UPDATES='2026-12-10T16:39:40.000000Z  INFO freenet: Startup update check against GitHub current="0.2.175" jitter_secs=7
+2026-12-10T16:39:41.418801Z  INFO freenet::commands::auto_update: Startup update check: GitHub reports latest release latest=0.2.176
+2026-12-10T16:39:41.500000Z  INFO freenet: Startup check: newer version on GitHub, triggering auto-update new_version=0.2.176'
+# Neither the previous nor the expected version: a truncating comparator.
+# shellcheck disable=SC2034
+B176_TRUNCATED='2026-12-10T16:39:40.000000Z  INFO freenet: Startup update check against GitHub current="0.2.175" jitter_secs=7
+2026-12-10T16:39:41.418801Z  INFO freenet::commands::auto_update: Startup update check: GitHub reports latest release latest=0.2.17
+2026-12-10T16:39:41.500000Z  INFO freenet: Startup update check complete: staying on the current version current="0.2.175"'
+# shellcheck disable=SC2034
+B176_FETCH_FAIL='2026-12-10T16:39:40.000000Z  INFO freenet: Startup update check against GitHub current="0.2.175" jitter_secs=12
+2026-12-10T16:39:40.500000Z  WARN freenet::commands::auto_update: Startup update check: failed to fetch latest version: error sending request. Continuing with current binary.'
+# shellcheck disable=SC2034
+B176_PENDING='2026-12-10T16:39:40.000000Z  INFO freenet: Startup update check against GitHub current="0.2.175" jitter_secs=7'
+
+stale_case() {
+    # stale_case <desc> <want-rc> <want-boots> <runner-reachable> \
+    #            <want-message-substring> <spec...>
+    # Each <spec> is "<node-exit>:<fixture-variable-name>", one per node boot
+    # (not per attempt: the window boots again inside one attempt). Past the
+    # end, the last spec repeats. Env: STALE_CASE_ATTEMPTS (default 2),
+    # STALE_CASE_ANSWERS (releases/latest answers in order, last repeating,
+    # default 0.2.176), STALE_CASE_BOOT_SECS (default 30).
+    local desc="$1" want_rc="$2" want_boots="$3" reachable="$4" want_msg="$5"
+    shift 5
+    CANARY_STUB_SCRIPT=("$@")
+    CANARY_STUB_ATTEMPT=0
+    local got_rc got_boots out err errfile stale_probe_file
+    errfile="$(mktemp "$TMPROOT/stale.XXXXXX")"
+    # Not named `probes`: wait_for_release_to_be_latest has a local of that
+    # name, and this stub runs inside it, so dynamic scoping would hand the
+    # stub the wait's probe COUNT instead of this file.
+    stale_probe_file="$(mktemp "$TMPROOT/staleprobes.XXXXXX")"
+    out="$(
+        CANARY_ATTEMPTS="${STALE_CASE_ATTEMPTS:-2}"
+        CANARY_RETRY_SLEEP=0
+        # The production defaults for the window and the wait cadence, set
+        # explicitly so the boot counts below do not drift with a retune.
+        CANARY_STALE_LATEST_WINDOW_SECS=150
+        CANARY_LATEST_CONFIRMATIONS=3
+        CANARY_LATEST_POLL_SECS=5
+        CANARY_LATEST_WAIT_SECS=300
+        FAKE_NOW=1000
+        canary_now() { printf '%s' "$FAKE_NOW"; }
+        sleep() { FAKE_NOW=$(( FAKE_NOW + $1 )); }
+        curl() { :; }
+        tar()  { :; }
+        run_node_until_check() {
+            # A window that never closes would boot forever. Stop at 40 boots
+            # and report them, so that mutation fails this case with a count
+            # instead of hanging the suite.
+            if [[ "$CANARY_STUB_ATTEMPT" -ge 40 ]]; then
+                printf '%s %s' 99 "$CANARY_STUB_ATTEMPT"
+                exit 0
+            fi
+            FAKE_NOW=$(( FAKE_NOW + ${STALE_CASE_BOOT_SECS:-30} ))
+            run_node_until_check_stub "$@"
+        }
+        resolve_expected_latest() {
+            local n a
+            n=$(( $(wc -l < "$stale_probe_file") + 1 ))
+            echo x >> "$stale_probe_file"
+            # shellcheck disable=SC2086  # deliberate word split of the list
+            set -- ${STALE_CASE_ANSWERS:-0.2.176}
+            if [[ "$n" -le "$#" ]]; then a="${!n}"; else a="${!#}"; fi
+            printf '%s' "$a"
+        }
+        if [[ "$reachable" == yes ]]; then
+            runner_can_reach_github() { return 0; }
+        else
+            runner_can_reach_github() { return 1; }
+        fi
+        # The previous release: reports 0.2.175 until `update` "installs"
+        # 0.2.176, the way make_fake_prev in the lifecycle test does.
+        local bin="$CANARY_WORKDIR/selfupdate/bin/freenet"
+        rm -rf "$CANARY_WORKDIR/selfupdate"
+        mkdir -p "$CANARY_WORKDIR/selfupdate/bin"
+        cat > "$bin" <<'FAKE'
+#!/usr/bin/env bash
+ver_file="$0.version"
+case "${1:-}" in
+    update) echo 0.2.176 > "$ver_file"; exit 0 ;;
+    *) echo "Freenet version: $(cat "$ver_file" 2>/dev/null || echo 0.2.175) (deadbeefcafe)"; exit 0 ;;
+esac
+FAKE
+        chmod +x "$bin"
+        cmd_selfupdate 0.2.175 0.2.176 2>"$errfile" >/dev/null
+        printf '%s %s' "$?" "$CANARY_STUB_ATTEMPT"
+    )"
+    got_rc="${out%% *}"
+    got_boots="${out##* }"
+    err="$(cat "$errfile")"
+    rm -f "$errfile" "$stale_probe_file"
+    if [[ "$got_rc" != "$want_rc" || "$got_boots" != "$want_boots" ]]; then
+        echo "FAIL - Gate B stale read: $desc" >&2
+        echo "         got exit $got_rc after $got_boots boot(s); wanted exit $want_rc after $want_boots" >&2
+        echo "         stderr: ${err:-<nothing>}" >&2
+        FAILURES=$((FAILURES + 1))
+    elif [[ "$err" != *"$want_msg"* ]]; then
+        echo "FAIL - Gate B stale read: $desc (exit $got_rc correct, but the operator sees the wrong text)" >&2
+        echo "         wanted a message containing: $want_msg" >&2
+        echo "         got: ${err:-<nothing on stderr>}" >&2
+        FAILURES=$((FAILURES + 1))
+    else
+        echo "ok   - Gate B stale read: $desc"
+    fi
+}
+
+# (a) The v0.2.176 incident: one stale read, then the right answer. Passes, and
+# the stale boot does not use up the indeterminate budget: one attempt is
+# enough.
+STALE_CASE_ATTEMPTS=1 stale_case "one stale read, then the new release -> PASS" 0 2 yes \
+    "STALE READ?: the node logged latest='0.2.175'" "0:B176_STALE" "42:B176_UPDATES"
+# Twice stale, then right, still inside the window.
+stale_case "two stale reads, then the new release -> PASS" 0 3 yes \
+    "v0.2.175 reported 0.2.175 as latest (stale boot 2" "0:B176_STALE" "0:B176_STALE" "42:B176_UPDATES"
+# (b) A node that reports its own version on every boot. Boots at 30s each and
+# a 10s re-probe (3 answers, 5s apart) between them: the window starts after
+# boot 1, retries at 0, 40, 80 and 120s into it, and the check after boot 5
+# (160s) finds it used up.
+stale_case "the previous version on every boot -> FAIL, never converged" 1 5 yes \
+    "detection never converged: v0.2.175 reported its own version (0.2.175) as the latest release on 5 boot(s) over 160s" \
+    "0:B176_STALE"
+# ...and the window is counted in time, not boots: slower boots, fewer of them.
+STALE_CASE_BOOT_SECS=100 stale_case "slow boots use the window up in fewer boots" 1 3 yes \
+    "detection never converged" "0:B176_STALE"
+# (c) Neither previous nor expected: a hard failure on the boot that saw it,
+# with a spare spec it must not reach.
+stale_case "a truncated version -> immediate FAIL, not retried" 1 1 yes \
+    "the node compared against the WRONG release: it logged latest='0.2.17'" \
+    "0:B176_TRUNCATED" "42:B176_UPDATES"
+# ...including after a stale read: the window only ever retries the previous
+# version.
+stale_case "stale, then a truncated version -> FAIL on the second boot" 1 2 yes \
+    "the node compared against the WRONG release: it logged latest='0.2.17'" \
+    "0:B176_STALE" "0:B176_TRUNCATED" "42:B176_UPDATES"
+# The re-probe is a real wait: if GitHub goes back to the previous tag for the
+# rest of the window, the gate fails on that, loudly, and does not boot again.
+# Answers: 3 for the first wait, then 0.2.175 for good.
+STALE_CASE_ANSWERS="0.2.176 0.2.176 0.2.176 0.2.175" stale_case \
+    "GitHub reverts to the previous tag during the re-probe -> FAIL, no second boot" 1 1 yes \
+    "GitHub never reported v0.2.176 as latest within" "0:B176_STALE" "42:B176_UPDATES"
+# (d) The indeterminate classification is untouched. A stale boot is not folded
+# into it: two fetch failures after it are still two of two, and with the
+# runner offline still the quiet 75.
+stale_case "stale, then GitHub unreachable twice -> 75, counts unchanged" 75 3 no \
+    "could not reach GitHub on 2 of 2 attempt(s), and this runner cannot reach it either" \
+    "0:B176_STALE" "0:B176_FETCH_FAIL" "0:B176_FETCH_FAIL"
+# ...and the latch still holds: an unexplained indeterminate after a stale read
+# stays loud whatever follows.
+stale_case "stale, then no outcome, then a port collision -> loud (the latch)" 1 3 no \
+    "at least one attempt started the update check and never logged an outcome" \
+    "0:B176_STALE" "0:B176_PENDING" "43:"
+
 # --- Gate A END TO END, driven per attempt ----------------------------------
 # The Gate A counterpart of the block above, sharing its stub. Two properties
 # cannot be observed anywhere else:
@@ -1608,6 +1784,42 @@ gate_a_case "a parse failure still outranks the exit-42 observer" \
 gate_a_case "...and the exit-42 diagnosis is NOT also emitted over it" \
     "Freenet version: 0.2.123 (deadbeefcafe)" 0.2.122 1 1 \
     '!downgrade-and-restart loop' "42:BROKEN:CLEAN_OUT" "0:SEEN_OK:CLEAN_OUT"
+
+# Gate A has no stale-read window. `CANARY_STALE_LATEST` is Gate B's input to
+# `assert_detection_healthy`, and a value inherited from the environment (a
+# local run after a Gate B run, an exported debug setting) must not turn a
+# Gate A mismatch into exit 3, which the attempt loop does not treat as a
+# failure. cmd_preflight clears it; this case fails if that line is removed.
+# A spare spec it must not reach, per the rule above.
+CANARY_STALE_LATEST=0.2.12 gate_a_case "an inherited CANARY_STALE_LATEST does not soften Gate A" \
+    "Freenet version: 0.2.123 (deadbeefcafe)" 0.2.122 1 1 \
+    "the node compared against the WRONG release: it logged latest='0.2.12'" \
+    "0:SEEN_TRUNCATED" "0:SEEN_OK"
+
+# The rc=3 verdict itself, on the pure function: only for exactly the value
+# named, and never without it.
+stale_rc_case() {
+    # stale_rc_case <desc> <stale-latest> <fixture-variable> <want-rc>
+    local desc="$1" stale="$2" fixture="$3" want="$4" dir got
+    dir="$(mktemp -d "$TMPROOT/stalerc.XXXXXX")"
+    printf '%s\n' "${!fixture}" > "$dir/freenet.2026-12-10-16.log"
+    CANARY_EXPECTED_LATEST=0.2.176 CANARY_STALE_LATEST="$stale" \
+        assert_detection_healthy "$dir" >/dev/null 2>&1
+    got=$?
+    if [[ "$got" == "$want" ]]; then
+        echo "ok   - assert_detection_healthy: $desc"
+    else
+        echo "FAIL - assert_detection_healthy: $desc (rc $got, wanted $want)" >&2
+        FAILURES=$((FAILURES + 1))
+    fi
+}
+stale_rc_case "previous version, CANARY_STALE_LATEST set -> 3" 0.2.175 B176_STALE 3
+stale_rc_case "previous version, CANARY_STALE_LATEST unset -> 1" "" B176_STALE 1
+stale_rc_case "truncated version, CANARY_STALE_LATEST set -> 1" 0.2.175 B176_TRUNCATED 1
+stale_rc_case "expected version, CANARY_STALE_LATEST set -> 0" 0.2.175 B176_UPDATES 0
+# A caller passing the expected version as the stale one must not make the
+# expected version a stale read; it matches first and passes.
+stale_rc_case "stale value equal to expected never yields 3" 0.2.176 B176_STALE 1
 
 # The pure predicate underneath all of that.
 fatal_out_case() {

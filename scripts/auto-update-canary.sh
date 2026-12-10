@@ -426,6 +426,27 @@ CANARY_LATEST_WAIT_SECS="$(sanitise_positive_int "${CANARY_LATEST_WAIT_SECS:-300
 CANARY_LATEST_POLL_SECS="$(sanitise_positive_int "${CANARY_LATEST_POLL_SECS:-5}" 5)"
 CANARY_LATEST_CONFIRMATIONS="$(sanitise_positive_int "${CANARY_LATEST_CONFIRMATIONS:-3}" 3)"
 
+# Gate B only: how long, counted from the FIRST boot that reported a stale
+# latest, Gate B keeps re-probing releases/latest and booting a fresh node when
+# the node says the latest release is the PREVIOUS one (the version it is
+# running) instead of the one just published.
+#
+# The wait above cannot remove this case on its own. On v0.2.176 (2026-12-10)
+# the wait saw v0.2.176 on three consecutive probes, and the node's single
+# startup request one second later still got 0.2.175 from another CDN edge.
+# gw1 read the same URL in the same second and got 0.2.176, and a re-run 15
+# minutes later passed end to end. Without this window that read failed the
+# release as "compared against the WRONG release", with the second attempt
+# unused.
+#
+# The window is bounded so that a node whose detection is really broken in a
+# way that reports its own version still fails: when the window is used up,
+# Gate B fails with "never converged". A node that reports any OTHER wrong
+# version (a constant, a truncated tag) is not a stale read and fails at once,
+# as before. The job-timeout check in `release_canary_wiring_test.sh` includes
+# this budget.
+CANARY_STALE_LATEST_WINDOW_SECS="$(sanitise_positive_int "${CANARY_STALE_LATEST_WINDOW_SECS:-150}" 150)"
+
 log()  { printf '%s\n' "$*"; }
 fail() { printf '::error::%s\n' "$*" >&2; }
 # An UNVERIFIED result, not a detected fault. Deliberately not `::error::`:
@@ -652,7 +673,9 @@ trap cleanup EXIT
 # auto-update-canary_test.sh, which drives it with both a green and a red
 # fixture; a canary nobody has ever seen go red is not a canary).
 #
-# Exit: 0 healthy, 1 broken, 2 indeterminate (GitHub unreachable -- infra, retry)
+# Exit: 0 healthy, 1 broken, 2 indeterminate (GitHub unreachable -- infra, retry),
+#       3 the node reported CANARY_STALE_LATEST (Gate B only; never returned
+#         when that variable is empty, so Gate A sees only 0, 1 and 2)
 # ---------------------------------------------------------------------------
 assert_detection_healthy() {
   local logdir="$1"
@@ -758,6 +781,19 @@ assert_detection_healthy() {
     seen="${seen_line##*latest=}"
     seen="${seen%% *}"
     seen="$(printf '%s' "$seen" | tr -d '"'"'"'\r')"
+    # Gate B only: `CANARY_STALE_LATEST` is the previous release's version,
+    # set by cmd_selfupdate and by nothing else (cmd_preflight clears it). A
+    # node reporting exactly that version may have read a stale CDN edge, so
+    # return 3 and let the caller re-probe within its bounded window. Any
+    # other mismatch falls through to the hard failure below.
+    if [ "$seen" != "$CANARY_EXPECTED_LATEST" ] \
+       && [ -n "${CANARY_STALE_LATEST:-}" ] \
+       && [ "$CANARY_STALE_LATEST" != "$CANARY_EXPECTED_LATEST" ] \
+       && [ "$seen" = "$CANARY_STALE_LATEST" ]; then
+      note "STALE READ?: the node logged latest='$seen', which is the release it is running, while the expected latest is '$CANARY_EXPECTED_LATEST'. This is what a stale releases/latest answer looks like, and also what a node that always reports its own version looks like; the caller decides which."
+      printf '%s\n' "$seen_line" >&2
+      return 3
+    fi
     if [ "$seen" != "$CANARY_EXPECTED_LATEST" ]; then
       fail "the node compared against the WRONG release: it logged latest='$seen' but GitHub's latest published release is '$CANARY_EXPECTED_LATEST'. Detection is silently broken -- it did not fail to parse, it parsed the wrong thing, which is why every other check above passed. A constant-returning or truncating version_from_tag looks exactly like this."
       printf '%s\n' "$seen_line" >&2
@@ -1545,6 +1581,64 @@ gate_b_unverified_class() {
   esac
 }
 
+# gate_b_stale_read_retry <prev-version> <expected-version>
+#
+# Gate B only. Called after a boot in which the node reported <prev-version>
+# (the release it is running) as latest, where <expected-version> was
+# expected: `assert_detection_healthy` returned 3. Decides whether to boot
+# again.
+#
+# Two explanations produce that log, and one boot cannot tell them apart:
+#   - a stale releases/latest answer. The CDN behind it is eventually
+#     consistent, and one request can land on an edge that still serves the
+#     previous tag even after several probes saw the new one (v0.2.176,
+#     2026-12-10: three probes named v0.2.176, the node's request one second
+#     later got 0.2.175, and a re-run 15 minutes later passed);
+#   - detection that is broken in a way that always yields the running
+#     version (comparing against itself, or reading the wrong field).
+# Only the second persists. So retry, but only inside a fixed window counted
+# from the FIRST stale verdict of the run, and fail hard when it is used up.
+# A broken node therefore still turns the gate red, about
+# CANARY_STALE_LATEST_WINDOW_SECS later than before.
+#
+# Before each retry it re-runs the latest-release wait, so the next boot
+# starts only after GitHub again names <expected-version> on
+# CANARY_LATEST_CONFIRMATIONS consecutive probes. The wait's budget is what
+# is left of the window, raised to the minimum a streak needs
+# (CANARY_LATEST_POLL_SECS x (CANARY_LATEST_CONFIRMATIONS - 1)), so a fresh
+# CDN can always confirm. A wait failure is returned as-is (1 loud, 75
+# environmental), exactly as for the first wait.
+#
+# What this cannot launder: it is reached only for rc=3, which
+# `assert_detection_healthy` returns only when the observed latest equals
+# CANARY_STALE_LATEST exactly. A truncated, constant or otherwise different
+# version is still rc=1 and ends the gate on the first boot. rc=2 and its
+# latch (`saw_unexplained`) are untouched: a stale boot is not folded into
+# that classification, and an indeterminate attempt after a stale boot is
+# folded exactly as it was before.
+#
+# Updates the caller's `stale_since` and `stale_boots`. Returns 0 to boot
+# again, non-zero to end the gate with that code.
+gate_b_stale_read_retry() {
+  local prev="$1" expected="$2" now elapsed remaining budget min_budget wait_rc=0
+  stale_boots=$((stale_boots + 1))
+  now="$(canary_now)"
+  [ -n "$stale_since" ] || stale_since="$now"
+  elapsed=$(( now - stale_since ))
+  remaining=$(( CANARY_STALE_LATEST_WINDOW_SECS - elapsed ))
+  if [ "$remaining" -le 0 ]; then
+    fail "detection never converged: v$prev reported its own version ($prev) as the latest release on $stale_boots boot(s) over ${elapsed}s, while GitHub's releases/latest was confirmed to name v$expected before each boot. A stale CDN answer clears within that window (CANARY_STALE_LATEST_WINDOW_SECS=${CANARY_STALE_LATEST_WINDOW_SECS}s), so this is most likely a node whose detection always yields the version it is running, and every node on v$prev would stay put. The node's last log lines are above."
+    return 1
+  fi
+  min_budget=$(( CANARY_LATEST_POLL_SECS * (CANARY_LATEST_CONFIRMATIONS - 1) ))
+  [ "$min_budget" -ge 1 ] || min_budget=1
+  budget="$remaining"
+  [ "$budget" -ge "$min_budget" ] || budget="$min_budget"
+  note "v$prev reported $prev as latest (stale boot $stale_boots, ${elapsed}s into the ${CANARY_STALE_LATEST_WINDOW_SECS}s stale-read window). Treating it as a possible stale CDN answer: re-checking releases/latest, then booting a fresh node."
+  CANARY_LATEST_WAIT_SECS="$budget" wait_for_release_to_be_latest "$expected" || wait_rc=$?
+  return "$wait_rc"
+}
+
 # ---------------------------------------------------------------------------
 # Gate A: preflight -- BLOCKS publication.
 #
@@ -1556,6 +1650,9 @@ cmd_preflight() {
   local binary="$1"
   local work="$CANARY_WORKDIR/preflight"
   mkdir -p "$work"
+  # Gate A has no stale-read retry: any mismatch is a hard failure. Clear the
+  # Gate B variable so an inherited value cannot turn one into exit 3.
+  local CANARY_STALE_LATEST=""
 
   log "=== Gate A: auto-update pre-flight on the binary about to ship ==="
   # Captured rather than just printed: the version is now an INPUT to the gate
@@ -1787,6 +1884,9 @@ cmd_preflight() {
 # ---------------------------------------------------------------------------
 cmd_selfupdate() {
   local prev_version="$1" expected_version="$2"
+  # Empty until the equality check is armed below. Local, so it never leaks
+  # into Gate A when both commands run in one shell (the tests do this).
+  local CANARY_STALE_LATEST=""
   local work="$CANARY_WORKDIR/selfupdate"
   mkdir -p "$work"
 
@@ -1840,6 +1940,10 @@ cmd_selfupdate() {
   # marker -- see MARKER_LATEST_SEEN_SINCE.
   if prev_emits_latest_seen "$prev_version"; then
     export CANARY_EXPECTED_LATEST="$expected_version"
+    # Lets `assert_detection_healthy` tell a node that read the previous
+    # release (possibly a stale CDN answer) from one that read anything else.
+    # Only set when the equality check is armed; see gate_b_stale_read_retry.
+    CANARY_STALE_LATEST="$prev_version"
   else
     unset CANARY_EXPECTED_LATEST
     note "NOTE: v$prev_version predates the observed-latest log line (#5236, first emitted by v$MARKER_LATEST_SEEN_SINCE), so Gate B's positive-equality check is SKIPPED. It arms itself once the previous release is v$MARKER_LATEST_SEEN_SINCE or newer; no action needed."
@@ -1896,51 +2000,74 @@ cmd_selfupdate() {
   # variable" abort, which exits 1 and takes the LOUD path -- safe, but the
   # operator gets a shell error where a verdict should be.
   local attempt rc=1 env_cause="" attempt_cause="" saw_unexplained=0 github_attempts=0
+  # Stale-read window state, read and updated by gate_b_stale_read_retry.
+  # `stale_since` is the time of the FIRST stale verdict in this run and is
+  # never reset, so the window bounds the whole run, not each attempt.
+  local stale_since="" stale_boots=0
   for attempt in $(seq 1 "$CANARY_ATTEMPTS"); do
     log "--- attempt $attempt/$CANARY_ATTEMPTS ---"
-    rm -rf "${work:?}/home" "${work:?}/cfg" "${work:?}/data" \
-           "${work:?}/logs" "${work:?}/tmp" "${work:?}/cache"
-    # Distinct ports per attempt, as Gate A does, so a collision that caused the
-    # retry cannot cause the next one too.
-    CANARY_NETWORK_PORT=$((CANARY_NETWORK_PORT + 1))
-    CANARY_WS_PORT=$((CANARY_WS_PORT + 1))
-    run_node_until_check "$work/bin/freenet" "$work"
+    # Boots the node once, and again only while the node reports the previous
+    # release as latest and the stale-read window has time left (rc=3, see
+    # CANARY_STALE_LATEST_WINDOW_SECS). Every other verdict leaves this inner
+    # loop on the first boot, so the attempt budget and the fold below see
+    # exactly what they saw before the window existed.
+    while :; do
+      rm -rf "${work:?}/home" "${work:?}/cfg" "${work:?}/data" \
+             "${work:?}/logs" "${work:?}/tmp" "${work:?}/cache"
+      # Distinct ports per attempt, as Gate A does, so a collision that caused the
+      # retry cannot cause the next one too.
+      CANARY_NETWORK_PORT=$((CANARY_NETWORK_PORT + 1))
+      CANARY_WS_PORT=$((CANARY_WS_PORT + 1))
+      run_node_until_check "$work/bin/freenet" "$work"
 
-    # Classified BEFORE the log assertion, for the same reason as in Gate A: the
-    # assertion never consults NODE_EXIT, so a node that died on a port
-    # collision without an update-check line reads as "the startup update check
-    # never ran" -- an auto-update fault reported for another process holding a
-    # port.
-    if [ "$NODE_EXIT" = "$EXIT_CODE_ALREADY_RUNNING" ]; then
-      note "INDETERMINATE: the node exited $EXIT_CODE_ALREADY_RUNNING (another instance already holds ports $CANARY_NETWORK_PORT/$CANARY_WS_PORT). A port collision on this host -- another canary run, or a local node -- not an auto-update fault."
-      rc=2
-      attempt_cause=ports
-    else
-      # The two-sided log assertion first: it LOCALISES the failure. If detection
-      # is broken the version check below would also fail, but with a far less
-      # useful message.
-      assert_detection_healthy "$work/logs"
-      rc=$?
-      # Which KIND of indeterminate THIS attempt was. Deliberately per-attempt
-      # and NOT the run's answer: the fold below decides that, and it latches.
-      #
-      # (This comment used to read "recorded from the LAST attempt", which was
-      # true of the last-writer-wins version and became false when the latch
-      # landed. A reviewer read the tree, read this line, and correctly
-      # concluded the bug was still present -- from the comment, not the code.
-      # A stale comment on a fixed bug costs a review round.)
-      #
-      # Only the node saying outright that it could not reach GitHub is a
-      # CANDIDATE for the quiet path; "the check started and never logged an
-      # outcome" is not, because a hung updater produces exactly that.
-      # Candidacy is not the verdict -- see `gate_b_unverified_class`, which
-      # demands corroboration on top.
-      if [ "$rc" -eq 2 ] && node_could_not_reach_github "$work/logs"; then
-        attempt_cause=github
+      # Classified BEFORE the log assertion, for the same reason as in Gate A: the
+      # assertion never consults NODE_EXIT, so a node that died on a port
+      # collision without an update-check line reads as "the startup update check
+      # never ran" -- an auto-update fault reported for another process holding a
+      # port.
+      if [ "$NODE_EXIT" = "$EXIT_CODE_ALREADY_RUNNING" ]; then
+        note "INDETERMINATE: the node exited $EXIT_CODE_ALREADY_RUNNING (another instance already holds ports $CANARY_NETWORK_PORT/$CANARY_WS_PORT). A port collision on this host -- another canary run, or a local node -- not an auto-update fault."
+        rc=2
+        attempt_cause=ports
       else
-        attempt_cause=""
+        # The two-sided log assertion first: it LOCALISES the failure. If detection
+        # is broken the version check below would also fail, but with a far less
+        # useful message.
+        assert_detection_healthy "$work/logs"
+        rc=$?
+        # Which KIND of indeterminate THIS attempt was. Deliberately per-attempt
+        # and NOT the run's answer: the fold below decides that, and it latches.
+        #
+        # (This comment used to read "recorded from the LAST attempt", which was
+        # true of the last-writer-wins version and became false when the latch
+        # landed. A reviewer read the tree, read this line, and correctly
+        # concluded the bug was still present -- from the comment, not the code.
+        # A stale comment on a fixed bug costs a review round.)
+        #
+        # Only the node saying outright that it could not reach GitHub is a
+        # CANDIDATE for the quiet path; "the check started and never logged an
+        # outcome" is not, because a hung updater produces exactly that.
+        # Candidacy is not the verdict -- see `gate_b_unverified_class`, which
+        # demands corroboration on top.
+        if [ "$rc" -eq 2 ] && node_could_not_reach_github "$work/logs"; then
+          attempt_cause=github
+        else
+          attempt_cause=""
+        fi
       fi
-    fi
+
+      [ "$rc" -eq 3 ] || break
+      # A stale read is not an indeterminate and is not folded below: it is
+      # either retried here or ends the gate here. Keep its evidence first,
+      # because the next boot wipes the tree.
+      dump_node_evidence "$work"
+      local stale_rc=0
+      gate_b_stale_read_retry "$prev_version" "$expected_version" || stale_rc=$?
+      if [ "$stale_rc" -ne 0 ]; then
+        return "$stale_rc"
+      fi
+      log "--- attempt $attempt/$CANARY_ATTEMPTS, boot after a stale read ($stale_boots so far) ---"
+    done
 
     # Fold this attempt into the run-level classification, STICKY BY STRENGTH
     # rather than by recency:

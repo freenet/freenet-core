@@ -1430,7 +1430,9 @@ jobs:
     # own defaults and fails if this no longer holds it. A job killed by the
     # timeout carries no classification and takes the loud path, which is safe
     # but says nothing useful.
-    timeout-minutes: 35
+    # 35 -> 45 for the stale-read window (v0.2.176, CANARY_STALE_LATEST_WINDOW_SECS):
+    # the window, one more latest-release wait overrun and one more node boot.
+    timeout-minutes: 45
     needs: attach-to-release
     # Not for a recovery un-draft of an OLDER tag (made_latest == 'false'):
     # nodes follow /releases/latest, which stays on the newer release, so there
