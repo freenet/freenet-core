@@ -16,6 +16,32 @@ use freenet::dev_tool::SimNetwork;
 use std::collections::HashMap;
 use std::time::Duration;
 
+/// The simulation hooks (fault-delivery callback, NAT model and the rest) are
+/// compiled only with the library's `testing` feature. A `simulation_tests`
+/// build without it runs every fault-injection test against a fault-free
+/// network, so `simulation_tests` must imply `testing`. Checked at compile
+/// time: a build without it fails here instead of running fault-free.
+const _: () = assert!(
+    freenet::TESTING_FEATURE,
+    "simulation_tests was built without the `testing` feature"
+);
+
+/// CI always passes `simulation_tests,testing`, so the compile-time check above
+/// cannot see the implication being dropped from the manifest. Pin it there.
+#[test]
+fn simulation_tests_feature_implies_testing_in_the_manifest() {
+    let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("read crates/core/Cargo.toml");
+    let manifest: toml::Table = manifest.parse().expect("parse crates/core/Cargo.toml");
+    let implied = manifest["features"]["simulation_tests"]
+        .as_array()
+        .expect("the simulation_tests feature is an array");
+    assert!(
+        implied.iter().any(|f| f.as_str() == Some("testing")),
+        "simulation_tests must list \"testing\": {implied:?}"
+    );
+}
+
 /// Helper to let tokio tasks run and process network messages.
 ///
 /// SimulationSocket uses VirtualTime internally for message delivery scheduling.
