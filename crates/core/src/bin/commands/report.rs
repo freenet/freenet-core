@@ -9,6 +9,7 @@ use clap::Args;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use freenet::config::ConfigPaths;
+use freenet::config::report_redaction::{CONFIG_OMITTED, REDACTED, redact_config};
 use freenet::tracing::tracer::get_log_dir;
 use freenet::util::os_trust::{OsTrustSummary, add_os_root_certificates};
 use freenet_stdlib::client_api::{
@@ -49,10 +50,12 @@ const WS_RETRY_ATTEMPTS: u32 = 1;
 /// bind) doesn't silently drop the diagnostics.
 const LOOPBACK_HOSTS: &[&str] = &["127.0.0.1", "[::1]"];
 /// Appended to upload failures. Private, not the public Matrix room: the saved
-/// report holds the node's config and recent logs (peer addresses included).
+/// report holds the node's redacted config and recent logs (peer addresses
+/// included).
 const SEND_LOCALLY_HINT: &str = "To send it another way, re-run with `--local <PATH>` \
      to save it to a file and send that file privately to a Freenet developer, \
-     e.g. as a direct message on Matrix (it contains your config and recent logs)";
+     e.g. as a direct message on Matrix (it contains your redacted config and recent \
+     logs, which include peer IP addresses)";
 
 #[derive(Args, Debug, Clone)]
 pub struct ReportCommand {
@@ -72,8 +75,10 @@ pub struct ReportCommand {
     #[arg(long, default_value = DEFAULT_REPORT_SERVER)]
     pub server: String,
 
-    /// Upload without asking for confirmation. Needed when stdin is not a
+    /// Upload without asking for confirmation. Needed when there is no
     /// terminal (scripts, CI), where the report is otherwise not uploaded.
+    /// Without a terminal the problem-description prompt is skipped too;
+    /// pass `--message` to include one.
     #[arg(long, short = 'y')]
     pub yes: bool,
 }
@@ -92,20 +97,56 @@ enum UploadGate {
     Refuse,
 }
 
-fn upload_gate(yes: bool, stdin_is_terminal: bool) -> UploadGate {
+/// `interactive` is whether both stdin (the answer) and stderr (the summary
+/// and the question) are terminals. Checking stdin alone would let
+/// `report 2>file` wait on a question the user cannot see.
+fn upload_gate(yes: bool, interactive: bool) -> UploadGate {
     if yes {
         UploadGate::SkipPrompt
-    } else if stdin_is_terminal {
+    } else if interactive {
         UploadGate::Ask
     } else {
         UploadGate::Refuse
     }
 }
 
-const NON_INTERACTIVE_REFUSAL: &str = "Not uploading: stdin is not a terminal, so there is no \
-     way to confirm what the report sends (hostname, recent logs, redacted config and live \
+const NON_INTERACTIVE_REFUSAL: &str = "Not uploading: stdin or stderr is not a terminal, so \
+     there is no way to confirm what the report sends (hostname, recent logs, redacted config and live \
      node diagnostics). Re-run with `--yes` to upload without confirmation, or with \
      `--local <PATH>` to save the report to a file instead.";
+
+/// Whether `run` refuses before collecting anything: only an upload needs
+/// confirmation, so `--local` is never refused.
+fn refused_before_collecting(local: bool, gate: UploadGate) -> bool {
+    !local && gate == UploadGate::Refuse
+}
+
+/// What `run` does with the collected report.
+#[derive(Debug, PartialEq, Eq)]
+enum Delivery<'a> {
+    SaveLocal(&'a Path),
+    Upload,
+    NotUploaded,
+}
+
+/// `--local` saves without asking; otherwise the upload goes ahead only if
+/// [`upload_confirmed`] says so.
+fn delivery<'a>(
+    local: Option<&'a Path>,
+    gate: UploadGate,
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    server: &str,
+) -> Result<Delivery<'a>> {
+    if let Some(path) = local {
+        return Ok(Delivery::SaveLocal(path));
+    }
+    Ok(if upload_confirmed(gate, reader, writer, server)? {
+        Delivery::Upload
+    } else {
+        Delivery::NotUploaded
+    })
+}
 
 /// Whether to upload, per `gate`: `--yes` uploads without reading anything,
 /// an interactive run asks, and a run with no way to ask is refused.
@@ -151,8 +192,9 @@ pub struct DiagnosticReport {
     pub version_info: VersionInfo,
     /// Log file contents
     pub logs: LogContents,
-    /// Config file contents (if available), redacted by [`redact_config`]:
-    /// every key is kept, values of keys not known to be safe are replaced.
+    /// Config file contents (if available), redacted by [`redact_config`]
+    /// in [`sanitize_report`]: every key is kept, values of keys not known to
+    /// be safe are replaced.
     pub config: Option<String>,
     /// Network status (if node is running and responded successfully)
     pub network_status: Option<String>,
@@ -221,8 +263,9 @@ impl ReportCommand {
         build_timestamp: &str,
         config_dirs: Arc<ConfigPaths>,
     ) -> Result<()> {
-        let gate = upload_gate(self.yes, io::stdin().is_terminal());
-        if self.local.is_none() && gate == UploadGate::Refuse {
+        let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
+        let gate = upload_gate(self.yes, interactive);
+        if refused_before_collecting(self.local.is_some(), gate) {
             anyhow::bail!(NON_INTERACTIVE_REFUSAL);
         }
 
@@ -240,24 +283,30 @@ impl ReportCommand {
         // Print summary
         self.print_summary(&report);
 
-        // Handle local save or upload
-        if let Some(ref path) = self.local {
-            self.save_local(&report, path)?;
-        } else {
-            if !upload_confirmed(
-                gate,
-                &mut io::stdin().lock(),
-                &mut io::stdout(),
-                &self.server,
-            )? {
+        // The question goes to stderr, with the summary, so it is seen even
+        // when stdout is redirected.
+        match delivery(
+            self.local.as_deref(),
+            gate,
+            &mut io::stdin().lock(),
+            &mut io::stderr(),
+            &self.server,
+        )? {
+            Delivery::SaveLocal(path) => self.save_local(&report, path)?,
+            Delivery::Upload => {
+                let rt = tokio::runtime::Runtime::new()?;
+                rt.block_on(self.upload_report(&report))?;
+            }
+            Delivery::NotUploaded => {
                 println!("Report not uploaded.");
+                if let Some(message) = &report.user_message {
+                    println!("Your description, so it is not lost:");
+                    println!("{message}");
+                }
                 println!(
                     "To keep a copy instead, re-run with `--local <PATH>` to save it to a file."
                 );
-                return Ok(());
             }
-            let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(self.upload_report(&report))?;
         }
 
         Ok(())
@@ -287,31 +336,32 @@ impl ReportCommand {
         };
 
         let logs = self.collect_logs(config_dirs.log_dir().map(Path::to_path_buf))?;
-        // The raw config is read only to find the WS API port; the report
-        // carries the redacted copy (see `redact_config`).
+        // The raw config is read here to find the WS API port; it is redacted
+        // by `sanitize_report` below, before the report is returned.
         let raw_config = self.collect_config(&config_dirs.config_dir());
         let (network_status, network_status_error) = match self.collect_network_status(&raw_config)
         {
             Ok(diag) => (Some(diag), None),
             Err(e) => (None, Some(e)),
         };
-        let config = raw_config.as_deref().map(redact_config);
         let auto_update_status = super::rollback::update_cooldown_summary(version);
         let user_message = self.get_user_message()?;
 
         let client_timestamp = chrono::Utc::now().to_rfc3339();
 
-        Ok(DiagnosticReport {
+        let mut report = DiagnosticReport {
             client_timestamp,
             system_info,
             version_info,
             logs,
-            config,
+            config: raw_config,
             network_status,
             network_status_error,
             auto_update_status,
             user_message,
-        })
+        };
+        sanitize_report(&mut report, dirs::home_dir().as_deref());
+        Ok(report)
     }
 
     fn collect_logs(&self, log_dir: Option<PathBuf>) -> Result<LogContents> {
@@ -400,8 +450,10 @@ impl ReportCommand {
             return Ok(Some(msg.clone()));
         }
 
-        // Check for --no-message flag
-        if self.no_message {
+        // --no-message, or no terminal to type on (a `--yes` script, a
+        // `--local` run from cron): reading stdin would hang or swallow input
+        // never meant as a description.
+        if !self.prompts_for_description(io::stdin().is_terminal()) {
             return Ok(None);
         }
 
@@ -436,13 +488,21 @@ impl ReportCommand {
         }
     }
 
+    /// Whether to ask for a problem description: not when one was given or
+    /// declined on the command line, and not without a terminal.
+    fn prompts_for_description(&self, stdin_is_terminal: bool) -> bool {
+        self.message.is_none() && !self.no_message && stdin_is_terminal
+    }
+
+    /// On stderr, beside the confirmation question, so both are seen even
+    /// when stdout is redirected.
     fn print_summary(&self, report: &DiagnosticReport) {
         for line in summary_lines(report) {
-            println!("{line}");
+            eprintln!("{line}");
         }
     }
 
-    fn save_local(&self, report: &DiagnosticReport, path: &PathBuf) -> Result<()> {
+    fn save_local(&self, report: &DiagnosticReport, path: &Path) -> Result<()> {
         let json = serde_json::to_string_pretty(report)?;
         fs::write(path, &json).context("Failed to write report to file")?;
         println!();
@@ -556,15 +616,14 @@ fn summary_lines(report: &DiagnosticReport) -> Vec<String> {
         report.logs.main_log_original_size_bytes + report.logs.error_log_original_size_bytes;
     if original_size > filtered_size {
         lines.push(format!(
-            "  - Logs: {} (last {} min of {} on disk; they include peer IP addresses, \
-             peer ids and contract keys)",
+            "  - Logs: {} (last {} min of {} on disk; {LOG_CONTENTS})",
             format_bytes(filtered_size),
             LOG_RETENTION_MINUTES,
             format_bytes(original_size)
         ));
     } else {
         lines.push(format!(
-            "  - Logs: {} (they include peer IP addresses, peer ids and contract keys)",
+            "  - Logs: {} ({LOG_CONTENTS})",
             format_bytes(filtered_size)
         ));
     }
@@ -576,6 +635,9 @@ fn summary_lines(report: &DiagnosticReport) -> Vec<String> {
     }
 
     match &report.config {
+        Some(config) if config == CONFIG_OMITTED => {
+            lines.push("  - Config: found, but not valid TOML, so it is left out".to_string())
+        }
         Some(config) => lines.push(format!(
             "  - Config: {} ({} values redacted: addresses, ports, paths, keys, hosts and \
              any setting not known to be safe)",
@@ -586,8 +648,9 @@ fn summary_lines(report: &DiagnosticReport) -> Vec<String> {
     }
     match (&report.network_status, &report.network_status_error) {
         (Some(diag), _) => lines.push(format!(
-            "  - Node diagnostics: {} (node running; includes its peer id, listening \
-             address and connected peers' addresses)",
+            "  - Node diagnostics: {} (node running; includes its peer id, ring location, \
+             public listening address, connected peers' addresses, and the keys of the \
+             contracts it is subscribed to, which can identify e.g. River rooms)",
             format_bytes(diag.len() as u64)
         )),
         (None, Some(err)) => lines.push(format!("  - Node status: unreachable ({err})")),
@@ -605,129 +668,53 @@ fn summary_lines(report: &DiagnosticReport) -> Vec<String> {
     lines
 }
 
-/// Replaces the value of every config key not known to be safe.
-const REDACTED: &str = "<redacted>";
+/// What the logs line of the summary says they contain.
+const LOG_CONTENTS: &str = "they include peer IP addresses, peer ids, contract keys and \
+     file paths, with your home directory shown as ~";
 
-/// Config keys whose values are uploaded as-is, spelled kebab-case
-/// (`normalize_config_key` maps the underscore spellings onto these).
-///
-/// An ALLOWLIST, not a denylist: a key missing from here is redacted. A new
-/// config field therefore stays out of reports until someone decides it is
-/// safe, rather than leaking until someone notices it is not. The cost of a
-/// missed safe key is a less useful report; the cost of a missed secret is
-/// a credential on a server. Every entry is a tuning number, a mode or a
-/// flag; none is an address, port reachable from outside, path, host name,
-/// URL or key. Not here, deliberately: `network-port`, `public_port` and
-/// `public_network_address` (with the uploader's IP they identify the
-/// peer), `location` (stable ring position of the peer), `blocked_addresses`,
-/// `allowed-host`, `allowed-source-cidrs`, `custom-domain-targets`,
-/// `identity-handoff-*` (hosts and domains), `transport_keypair`, `nonce`,
-/// `cipher` and every `*_dir` / `event_log` (paths to key material, and home
-/// directories carry the user name), `telemetry-endpoint` and
-/// `otel-endpoint` (URLs that can carry credentials).
-const SAFE_CONFIG_KEYS: &[&str] = &[
-    "mode",
-    "log-level",
-    "is-gateway",
-    "max-blocking-threads",
-    "max-hosting-storage",
-    "hosting-disk-pct",
-    "max-hosting-disk",
-    "hosting-mem-share",
-    "per-user-secret-quota",
-    "per-user-inactive-ttl",
-    "inactive-user-sweep-interval",
-    "module-cache-budget-bytes",
-    "compile-isolation",
-    "config-format",
-    "enable-event-log",
-    "shutdown-drain-secs",
-    "bandwidth-limit",
-    "total-bandwidth-limit",
-    "min-bandwidth-per-connection",
-    "event-loop-channel-capacity",
-    "transient-budget",
-    "transient-ttl-secs",
-    "min-number-of-connections",
-    "max-number-of-connections",
-    "streaming-threshold",
-    "ledbat-min-ssthresh",
-    "congestion-control",
-    "bbr-startup-rate",
-    "transport-quic",
-    "quic-max-paths",
-    "quic-data-percent",
-    "quic-ignore-crash-breaker",
-    "skip-load-from-network",
-    "ws-api-port",
-    "token-ttl-seconds",
-    "token-cleanup-interval-seconds",
-    "hosted-mode",
-    "per-user-op-rate-limit",
-    "per-user-op-burst",
-    "per-user-export-min-interval-secs",
-    "hosted-max-active-users",
-    "telemetry-enabled",
-    "transport-snapshot-interval-secs",
-    "reference-ping-enabled",
-    "iface-tx-enabled",
-    "otel-telemetry-enabled",
-    "otel-auth-mode",
-];
-
-/// Bind addresses kept only when they say nothing about the machine: a
-/// loopback or unspecified (`0.0.0.0`, `::`) address is kept, since which of
-/// those a node binds explains many "cannot connect" reports; any other
-/// address is redacted.
-const LOCAL_ONLY_ADDRESS_KEYS: &[&str] = &["network-address", "ws-api-address"];
-
-fn normalize_config_key(key: &str) -> String {
-    key.trim().to_ascii_lowercase().replace('_', "-")
-}
-
-/// The config as it goes into a report: every key kept, so the report shows
-/// what the operator set, and every value replaced by [`REDACTED`] unless its
-/// key is in [`SAFE_CONFIG_KEYS`] (or [`LOCAL_ONLY_ADDRESS_KEYS`] with a
-/// local address). Only top-level keys are judged; every value inside a
-/// nested table is redacted, since a key name there says nothing about what
-/// the table is. Comments are dropped by the round trip, and a file that
-/// does not parse as TOML is left out entirely, because there is then no
-/// way to tell its values apart.
-fn redact_config(raw: &str) -> String {
-    let mut table: toml::Table = match raw.parse() {
-        Ok(table) => table,
-        Err(_) => {
-            return "# config.toml could not be parsed as TOML, so it was left out of this \
-                    report"
-                .to_string();
-        }
+/// Everything that leaves the machine is made safe here, on the one report
+/// both `--local` and the upload use: the config is redacted
+/// ([`redact_config`]), and the home directory is rewritten to `~` in every
+/// free-text field the node or updater wrote, since paths under it carry the
+/// user name (the node logs its database and cache paths at INFO on every
+/// start). The user's own description is left as typed.
+fn sanitize_report(report: &mut DiagnosticReport, home: Option<&Path>) {
+    report.config = report.config.as_deref().map(redact_config);
+    let Some(home) = home.and_then(Path::to_str) else {
+        return;
     };
-    for (key, value) in table.iter_mut() {
-        let key = normalize_config_key(key);
-        let keep = SAFE_CONFIG_KEYS.contains(&key.as_str())
-            || (LOCAL_ONLY_ADDRESS_KEYS.contains(&key.as_str())
-                && value
-                    .as_str()
-                    .and_then(|v| v.parse::<std::net::IpAddr>().ok())
-                    .is_some_and(|ip| ip.is_loopback() || ip.is_unspecified()));
-        if !keep {
-            redact_value(value);
+    for field in [
+        &mut report.logs.main_log,
+        &mut report.logs.error_log,
+        &mut report.logs.wrapper_log,
+        &mut report.network_status,
+        &mut report.network_status_error,
+        &mut report.auto_update_status,
+        &mut report.config,
+    ] {
+        if let Some(text) = field {
+            *text = scrub_home(text, home);
         }
     }
-    toml::to_string(&table).unwrap_or_else(|_| {
-        "# config.toml could not be re-serialized after redaction, so it was left out of \
-         this report"
-            .to_string()
-    })
+    report.logs.main_log_size_bytes = report.logs.main_log.as_ref().map_or(0, |l| l.len() as u64);
+    report.logs.error_log_size_bytes = report.logs.error_log.as_ref().map_or(0, |l| l.len() as u64);
 }
 
-/// Replaces a value with [`REDACTED`], keeping the keys of a table.
-fn redact_value(value: &mut toml::Value) {
-    if let toml::Value::Table(table) = value {
-        table.iter_mut().for_each(|(_, v)| redact_value(v));
-    } else {
-        *value = toml::Value::String(REDACTED.to_string());
+/// `text` with `home` replaced by `~`, in the spellings a log can carry it:
+/// as is, with `\` doubled (Rust `Debug` and JSON escaping of a Windows
+/// path) and with `/` separators. A home of `/` or shorter is left alone,
+/// since rewriting it would mangle every path.
+fn scrub_home(text: &str, home: &str) -> String {
+    let home = home.trim_end_matches(['/', '\\']);
+    if home.len() < 2 {
+        return text.to_string();
     }
+    let mut out = text.to_string();
+    if home.contains('\\') {
+        out = out.replace(&home.replace('\\', "\\\\"), "~");
+        out = out.replace(&home.replace('\\', "/"), "~");
+    }
+    out.replace(home, "~")
 }
 
 /// Context for a failed send, with the trust summary only when it explains the
@@ -1207,6 +1194,7 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use freenet::config::report_redaction::SAFE_CONFIG_KEYS;
 
     /// tests/tls_native_roots.rs proves `add_os_root_certificates` makes a
     /// client trust a TLS-intercepting proxy's CA, and that the real rejection
@@ -2245,7 +2233,7 @@ stack backtrace:
             ),
             "{collect}"
         );
-        assert!(collect.contains("network_status_error,auto_update_status,user_message,})"));
+        assert!(collect.contains("network_status_error,auto_update_status,user_message,};"));
         // Printed in the summary: behaviour, not source.
         let mut report = sample_report();
         assert!(
@@ -2262,7 +2250,7 @@ stack backtrace:
         let src = include_str!("report.rs").replace("\r\n", "\n");
         let print = item_code(&src, "    fn print_summary(", "\n    }\n");
         assert!(
-            print.contains("forlineinsummary_lines(report){println!(\"{line}\");}"),
+            print.contains("forlineinsummary_lines(report){eprintln!(\"{line}\");}"),
             "{print}"
         );
         assert!(
@@ -2433,18 +2421,161 @@ stack backtrace:
         assert!(!out.contains("hunter2") && !out.contains("alice"), "{out}");
     }
 
-    /// The report carries the redacted config; the raw one is used only to
-    /// find the WS port. Bounded to `collect_report`.
+    /// `collect_report` reads the config once, and the report it returns has
+    /// been through `sanitize_report`. Bounded to `collect_report`; what
+    /// `sanitize_report` does to the payload is
+    /// `the_uploaded_payload_carries_no_secret_or_home_path`.
     #[test]
-    fn the_report_carries_the_redacted_config() {
+    fn the_report_is_sanitized_before_collect_report_returns_it() {
         let src = include_str!("report.rs").replace("\r\n", "\n");
         let collect = item_code(&src, "    fn collect_report(", "\n    }\n");
+        assert_eq!(collect.matches("collect_config(").count(), 1, "{collect}");
+        assert!(collect.contains("config:raw_config,"), "{collect}");
         assert!(
-            collect.contains("letconfig=raw_config.as_deref().map(redact_config);"),
+            collect.ends_with("sanitize_report(&mutreport,dirs::home_dir().as_deref());Ok(report)"),
             "{collect}"
         );
-        assert_eq!(collect.matches("raw_config").count(), 3, "{collect}");
+        assert_eq!(collect.matches("Ok(").count(), 2, "{collect}");
     }
+
+    /// The sentinel secrets a sample report is seeded with, as a node would
+    /// write them: config values, and the home directory in log lines.
+    const HOME: &str = "/home/sentinel-user";
+
+    fn report_with_secrets() -> DiagnosticReport {
+        let mut report = sample_report();
+        report.config = Some(
+            "mode = \"network\"\n\
+             transport_keypair = \"/home/sentinel-user/.local/share/freenet/keypair\"\n\
+             public_network_address = \"198.51.100.77\"\n\
+             public_port = 31777\n\
+             otel-endpoint = \"https://otel.example/?token=SENTINEL-TOKEN\"\n\
+             future-secret = \"SENTINEL-FUTURE\"\n"
+                .to_string(),
+        );
+        report.logs.main_log = Some(
+            "2026-12-10T00:00:00Z INFO Loading contract store \
+             db_path=/home/sentinel-user/.local/share/freenet/db\n"
+                .to_string(),
+        );
+        report.logs.main_log_size_bytes = 999;
+        report.logs.error_log =
+            Some("WARN cache at /home/sentinel-user/.cache/freenet failed\n".to_string());
+        report.logs.wrapper_log = Some("update to /home/sentinel-user/bin failed".to_string());
+        report.auto_update_status =
+            Some("failed: /home/sentinel-user/.local/bin/freenet busy".to_string());
+        report
+    }
+
+    /// Takes one request, returns its body through the channel, and answers
+    /// with a valid report code.
+    async fn capturing_server() -> (String, tokio::sync::oneshot::Receiver<Vec<u8>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/reports", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = tokio::io::BufReader::new(stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).await.unwrap();
+            let reply = "{\"code\":\"ABC123\"}";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{reply}",
+                reply.len()
+            );
+            stream
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+            tx.send(body).unwrap();
+        });
+        (url, rx)
+    }
+
+    /// What actually leaves the machine: the report is sanitized as
+    /// `collect_report` does, uploaded through the real upload path, and the
+    /// gzipped body the server receives is searched for every sentinel.
+    #[tokio::test]
+    async fn the_uploaded_payload_carries_no_secret_or_home_path() {
+        use std::io::Read;
+        let mut report = report_with_secrets();
+        sanitize_report(&mut report, Some(Path::new(HOME)));
+        let (url, body) = capturing_server().await;
+        let command = ReportCommand {
+            local: None,
+            message: None,
+            no_message: true,
+            server: url,
+            yes: true,
+        };
+        command
+            .upload_report_with(&report, reqwest::Client::builder().no_proxy())
+            .await
+            .unwrap();
+        let mut json = String::new();
+        flate2::read::GzDecoder::new(&body.await.unwrap()[..])
+            .read_to_string(&mut json)
+            .unwrap();
+        for sentinel in [
+            "sentinel-user",
+            "198.51.100.77",
+            "31777",
+            "SENTINEL-TOKEN",
+            "SENTINEL-FUTURE",
+        ] {
+            assert!(!json.contains(sentinel), "{sentinel} uploaded:\n{json}");
+        }
+        // Still useful: keys kept, safe values kept, paths kept under ~.
+        let uploaded: DiagnosticReport = serde_json::from_str(&json).unwrap();
+        let config = uploaded.config.unwrap();
+        for kept in ["mode = \"network\"", "transport_keypair", "future-secret"] {
+            assert!(config.contains(kept), "{kept} missing:\n{config}");
+        }
+        let main_log = uploaded.logs.main_log.unwrap();
+        assert!(
+            main_log.contains("db_path=~/.local/share/freenet/db"),
+            "{main_log}"
+        );
+        assert_eq!(uploaded.logs.main_log_size_bytes, main_log.len() as u64);
+    }
+
+    #[test]
+    fn the_home_directory_is_rewritten_in_every_spelling() {
+        assert_eq!(
+            scrub_home("db=/home/al/db cache=/home/al/", "/home/al/"),
+            "db=~/db cache=~/"
+        );
+        let windows = r"C:\Users\Al";
+        assert_eq!(
+            scrub_home(
+                r#"a=C:\Users\Al\db b="C:\\Users\\Al\\x" c=C:/Users/Al/y"#,
+                windows
+            ),
+            r#"a=~\db b="~\\x" c=~/y"#
+        );
+        // A root home would rewrite every path, so it is left alone.
+        assert_eq!(scrub_home("/var/log/x", "/"), "/var/log/x");
+        // No home: the config is still redacted.
+        let mut report = report_with_secrets();
+        sanitize_report(&mut report, None);
+        assert!(!report.config.unwrap().contains("198.51.100.77"));
+    }
+
+    /// The whole node config, seeded field by field, is classified in
+    /// `config::tests::report_redaction_classifies_every_emitted_key`.
 
     #[test]
     fn the_summary_names_every_part_and_counts_redactions() {
@@ -2523,10 +2654,111 @@ stack backtrace:
         );
         let src = include_str!("report.rs").replace("\r\n", "\n");
         let run = item_code(&src, "    pub fn run(", "\n    }\n");
-        let refuse = run.find("UploadGate::Refuse").expect("early refusal");
+        let refuse = run
+            .find("refused_before_collecting(self.local.is_some(),gate)")
+            .expect("early refusal");
         let collect = run.find("self.collect_report(").expect("collection");
         assert!(refuse < collect, "{run}");
-        assert!(run.contains("upload_confirmed(gate,"), "{run}");
+        assert!(
+            run.contains("delivery(self.local.as_deref(),gate,"),
+            "{run}"
+        );
+        assert!(refused_before_collecting(false, UploadGate::Refuse));
+        assert!(!refused_before_collecting(true, UploadGate::Refuse));
+        assert!(!refused_before_collecting(false, UploadGate::Ask));
+        assert!(!refused_before_collecting(false, UploadGate::SkipPrompt));
+    }
+
+    fn deliver<'a>(
+        local: Option<&'a Path>,
+        gate: UploadGate,
+        input: &str,
+    ) -> (Delivery<'a>, String) {
+        let mut out = Vec::new();
+        let delivery = delivery(
+            local,
+            gate,
+            &mut io::Cursor::new(input.as_bytes()),
+            &mut out,
+            "https://reports.example/api",
+        )
+        .unwrap();
+        (delivery, String::from_utf8(out).unwrap())
+    }
+
+    /// Declining does not upload; `--local` saves without asking, whatever
+    /// the gate, and never uploads.
+    #[test]
+    fn decline_does_not_upload_and_local_never_asks() {
+        assert_eq!(
+            deliver(None, UploadGate::Ask, "n\n").0,
+            Delivery::NotUploaded
+        );
+        assert_eq!(
+            deliver(None, UploadGate::Ask, "\n").0,
+            Delivery::NotUploaded
+        );
+        assert_eq!(deliver(None, UploadGate::Ask, "y\n").0, Delivery::Upload);
+        assert_eq!(
+            deliver(None, UploadGate::SkipPrompt, "n\n").0,
+            Delivery::Upload
+        );
+        let path = Path::new("/tmp/report.json");
+        for gate in [UploadGate::Ask, UploadGate::SkipPrompt, UploadGate::Refuse] {
+            let (delivery, prompt) = deliver(Some(path), gate, "y\n");
+            assert_eq!(delivery, Delivery::SaveLocal(path), "{gate:?}");
+            assert!(prompt.is_empty(), "{prompt}");
+        }
+        let src = include_str!("report.rs").replace("\r\n", "\n");
+        let run = item_code(&src, "    pub fn run(", "\n    }\n");
+        assert!(
+            run.contains("Delivery::Upload=>{letrt=tokio::runtime::Runtime::new()?;rt.block_on(self.upload_report(&report))?;}"),
+            "{run}"
+        );
+        assert_eq!(run.matches("upload_report(").count(), 1, "{run}");
+    }
+
+    /// The description prompt reads stdin only on a terminal, so a `--yes`
+    /// script never waits on it.
+    #[test]
+    fn the_description_prompt_needs_a_terminal() {
+        let command = |message: Option<&str>, no_message| ReportCommand {
+            local: None,
+            message: message.map(str::to_string),
+            no_message,
+            server: String::new(),
+            yes: true,
+        };
+        assert!(command(None, false).prompts_for_description(true));
+        assert!(!command(None, false).prompts_for_description(false));
+        assert!(!command(None, true).prompts_for_description(true));
+        assert!(!command(Some("x"), false).prompts_for_description(true));
+    }
+
+    #[test]
+    fn yes_parses_in_both_spellings() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            report: ReportCommand,
+        }
+        use clap::Parser;
+        for args in [["report", "--yes"], ["report", "-y"]] {
+            assert!(Cli::try_parse_from(args).unwrap().report.yes, "{args:?}");
+        }
+        assert!(!Cli::try_parse_from(["report"]).unwrap().report.yes);
+    }
+
+    #[test]
+    fn an_omitted_config_is_reported_as_left_out() {
+        let mut report = sample_report();
+        report.config = Some(redact_config("not = toml = at all"));
+        let summary = summary_lines(&report).join("\n");
+        assert!(
+            summary.contains("not valid TOML, so it is left out"),
+            "{summary}"
+        );
+        assert!(!summary.contains("values redacted"), "{summary}");
     }
 
     /// Serialization must round-trip the new `network_status_error` field
