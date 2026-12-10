@@ -502,8 +502,11 @@ async fn drive_client_get_inner(
 ) -> Result<DriverOutcome, OpError> {
     // Anchor monotonic local start time on `client_tx` before any attempt mints
     // a per-attempt wire tx so `GetEvent::ClientTerminal.elapsed_ms` always
-    // reflects the full client operation duration (#6514).
-    op_manager.ring.record_tx_start(client_tx);
+    // reflects the full client operation duration (#6514). Held until this
+    // function returns, which is after every terminal event it emits, so a
+    // GET that outlives the start-time map's retention still reports its
+    // real duration (a 23 min GET reported 0).
+    let _tx_start_pin = op_manager.ring.pin_tx_start(client_tx);
     let htl = op_manager.ring.max_hops_to_live;
 
     // Pre-select initial target for the driver's retry state. Actual
@@ -4273,8 +4276,9 @@ async fn drive_sub_op_get(
     demand_origin: crate::ring::DemandOrigin,
 ) -> SubOpGetOutcome {
     // Anchor monotonic local start time on `tx` before per-attempt wire txs are
-    // minted so sub-op `GetEvent::ClientTerminal.elapsed_ms` is accurate (#6514).
-    op_manager.ring.record_tx_start(tx);
+    // minted so sub-op `GetEvent::ClientTerminal.elapsed_ms` is accurate (#6514),
+    // and hold it until the terminal event, however long the GET runs.
+    let _tx_start_pin = op_manager.ring.pin_tx_start(tx);
     let mut driver = sub_op_driver(op_manager, tx, instance_id, initial_target, pinned_only);
 
     let (loop_result, streaming_assembly) = drive_get_with_assembly_retry(

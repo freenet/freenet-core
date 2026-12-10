@@ -3061,31 +3061,92 @@ mod monotonic_elapsed_ms_tests {
         assert_eq!(put_elapsed_ms, 55);
     }
 
+    /// A driver that runs longer than the start-time map's retention (10 to
+    /// 20 min, less when a generation fills) must still report its real
+    /// duration. Field case: a 28.9 MB sub-op GET that took 23 min 47 s
+    /// reported `elapsed_ms 0`, which reads as an instant completion and
+    /// pulls every latency figure built on it toward zero.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn get_terminal_reports_elapsed_for_a_driver_that_outlives_retention() {
+        let (op_manager, _keep_alive) =
+            test_op_manager("elapsed-outlives-retention", Some(25208)).await;
+        let client_tx = Transaction::new::<GetMsg>();
+        let instance_id = ContractInstanceId::new([0x68; 32]);
+
+        // The driver pins its start for as long as it runs.
+        let pin = op_manager.ring.pin_tx_start(client_tx);
+        tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+        // Unrelated traffic rotates the generations meanwhile.
+        op_manager
+            .ring
+            .record_tx_start(Transaction::new::<GetMsg>());
+        tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+        op_manager
+            .ring
+            .record_tx_start(Transaction::new::<GetMsg>());
+        tokio::time::sleep(Duration::from_secs(3 * 60 + 47)).await;
+
+        let term_log = NetEventLog::get_terminal(
+            &client_tx,
+            &op_manager.ring,
+            instance_id,
+            None,
+            GetTerminalOutcome::TimeoutExhausted,
+            true,
+            true,
+            4,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("get_terminal log");
+        let EventKind::Get(GetEvent::ClientTerminal { elapsed_ms, .. }) = term_log.kind else {
+            panic!("expected ClientTerminal");
+        };
+        assert_eq!(elapsed_ms, (23 * 60 + 47) * 1000);
+
+        // Once the driver ends, the pin goes and the map's ordinary retention
+        // applies again; a pinned tx never outlives its driver.
+        drop(pin);
+        assert_eq!(op_manager.ring.tx_elapsed_ms_opt(client_tx), None);
+        assert_eq!(op_manager.ring.live_tx_tracker.pinned_tx_starts_len(), 0);
+    }
+
     /// Source-scrape guard for #6514: every client operation driver entry point
-    /// must anchor `record_tx_start` on its client transaction ID before
-    /// summary-first probing or per-attempt wire txs are minted.
+    /// must anchor its start time on its client transaction ID before
+    /// summary-first probing or per-attempt wire txs are minted, and must
+    /// PIN it (hold it for the whole run) so the terminal event reports the
+    /// real duration past the start-time map's retention.
     #[test]
     fn client_drivers_anchor_client_tx_start_time_at_entry() {
+        // A driver that emits an `elapsed_ms`-carrying event on its client
+        // tx late in its run (GET `get_terminal`, PUT `put_success`,
+        // SUBSCRIBE `subscribe_timeout`) pins the start for the whole run.
+        // UPDATE emits only `update_request`, at its start, which carries no
+        // `elapsed_ms`, so it only records the start.
+        let pin_client = "let _tx_start_pin = op_manager.ring.pin_tx_start(client_tx);";
         let cases: &[(&str, &str, &str)] = &[
             (
                 include_str!("../operations/get/op_ctx_task.rs"),
                 "async fn drive_client_get_inner(",
-                "op_manager.ring.record_tx_start(client_tx);",
+                pin_client,
             ),
             (
                 include_str!("../operations/get/op_ctx_task.rs"),
                 "async fn drive_sub_op_get(",
-                "op_manager.ring.record_tx_start(tx);",
+                "let _tx_start_pin = op_manager.ring.pin_tx_start(tx);",
             ),
             (
                 include_str!("../operations/put/op_ctx_task.rs"),
                 "async fn drive_client_put_inner(",
-                "op_manager.ring.record_tx_start(client_tx);",
+                pin_client,
             ),
             (
                 include_str!("../operations/subscribe/op_ctx_task.rs"),
                 "async fn drive_client_subscribe_inner(",
-                "op_manager.ring.record_tx_start(client_tx);",
+                pin_client,
             ),
             (
                 include_str!("../operations/update/op_ctx_task.rs"),
@@ -3095,11 +3156,12 @@ mod monotonic_elapsed_ms_tests {
         ];
         for (source, fn_header, expected_call) in cases {
             let body = extract_brace_block(source, fn_header);
-            // Must appear near the top of the driver body (before probing/forwarding).
+            // Must appear near the top of the driver body (before probing or
+            // forwarding), as a statement: a commented-out call does not count.
             let brace = body.find('{').expect("fn opening brace");
-            let prefix = &body[brace..body.len().min(brace + 300)];
+            let prefix = &body[brace..body.len().min(brace + 600)];
             assert!(
-                prefix.contains(expected_call),
+                prefix.lines().any(|line| line.trim() == *expected_call),
                 "{fn_header} must anchor start time via `{expected_call}` at entry (#6514)"
             );
         }

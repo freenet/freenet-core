@@ -429,9 +429,11 @@ async fn drive_client_put_inner(
     mut inflight_put_guard: Option<crate::node::InflightPutGuard>,
 ) -> Result<DriverOutcome, OpError> {
     // Anchor monotonic local start time on `client_tx` before summary-first
-    // probing or per-attempt wire txs run so `PutSuccess` and `PutFailure`
-    // measure the full client PUT duration (#6514).
-    op_manager.ring.record_tx_start(client_tx);
+    // probing or per-attempt wire txs run (#6514), and hold it for the whole
+    // run, so the originator's `put_success` (`finalize_put_at_originator`,
+    // keyed on `client_tx`) reports the real duration past the start-time
+    // map's retention.
+    let _tx_start_pin = op_manager.ring.pin_tx_start(client_tx);
     let key = contract.key();
 
     // Always send through send_and_await so process_message handles
