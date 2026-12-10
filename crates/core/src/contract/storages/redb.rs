@@ -652,6 +652,17 @@ fn redb_write_error_is_poison(e: &redb::Error) -> bool {
 static POISON_RECOVERY_TRIGGERED: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// A contract-index row as read by [`ReDb::contract_index_entry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractIndexEntry {
+    /// No row for the instance.
+    Absent,
+    /// A row holding a 32-byte code hash.
+    Valid(CodeHash),
+    /// A row whose value is not a 32-byte code hash.
+    Malformed,
+}
+
 /// ReDb wraps a redb Database in Arc for thread-safe sharing.
 /// redb supports MVCC (multiple concurrent readers, single writer) internally,
 /// so multiple clones of ReDb can safely access the same database.
@@ -1980,6 +1991,42 @@ impl ReDb {
                 None => Ok(None),
             }
         })
+    }
+
+    /// The index row for `instance_id`, telling a row whose value is not a
+    /// 32-byte code hash apart from an absent row. [`Self::get_contract_index`]
+    /// reports such a row as an `Io(InvalidData)` error, which a caller cannot
+    /// tell apart from a read failure without matching on the error kind.
+    pub fn contract_index_entry(
+        &self,
+        instance_id: &ContractInstanceId,
+    ) -> Result<ContractIndexEntry, redb::Error> {
+        self.read_guarded(|txn| {
+            let tbl = txn.open_table(CONTRACT_INDEX_TABLE)?;
+            Ok(match tbl.get(instance_id.as_ref())? {
+                Some(v) => match <[u8; 32]>::try_from(v.value()) {
+                    Ok(bytes) => ContractIndexEntry::Valid(CodeHash::from(&bytes)),
+                    Err(_) => ContractIndexEntry::Malformed,
+                },
+                None => ContractIndexEntry::Absent,
+            })
+        })
+    }
+
+    /// Write a raw contract-index row, bypassing the 32-byte value shape, so
+    /// tests can build the malformed rows the read paths must handle.
+    #[cfg(test)]
+    pub(crate) fn insert_raw_contract_index_row(
+        &self,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), redb::Error> {
+        let txn = self.begin_write()?;
+        {
+            let mut tbl = txn.open_table(CONTRACT_INDEX_TABLE)?;
+            tbl.insert(key, value)?;
+        }
+        Self::commit_guarded(txn)
     }
 
     /// Remove a contract index entry

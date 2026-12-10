@@ -186,8 +186,9 @@ impl Executor<Runtime> {
         // persist `key.code_hash()` into the hosting-metadata row used to
         // reconstruct the `ContractKey` on restart (`storages/redb.rs`,
         // `storages/sqlite.rs`). A placeholder hash there yields a hosting-cache
-        // key whose code half is zeros, so a later `remove_contract` computes
-        // the blob path from zeros and never reclaims the real `.wasm`.
+        // key whose code half is zeros. (`remove_contract` resolves the code
+        // hash from the contract index, so eviction still reclaims the real
+        // `.wasm`; the wrong hash in the durable row is what this prevents.)
         //
         // `unwrap_or` keeps the caller's key when nothing resolves, which does
         // NOT fully close that hole: local mode has no `code_blob_stored` gate
