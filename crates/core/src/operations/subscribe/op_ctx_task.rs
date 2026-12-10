@@ -613,11 +613,12 @@ async fn drive_client_subscribe_inner(
     is_renewal: bool,
     first_hop: Option<PeerKeyLocation>,
 ) -> Result<DriverOutcome, OpError> {
-    // Anchor monotonic local start time on `client_tx` at driver entry so
-    // `SubscribeSuccess`, `SubscribeNotFound`, and `SubscribeTimeout` measure
-    // the full client subscribe duration (#6514).
-    // Held for the driver's whole run so its terminal event reports the
-    // real duration past the start-time map's retention.
+    // Anchor monotonic local start time on `client_tx` at driver entry (#6514)
+    // and hold it for the whole run, so `SubscribeTimeout`, the one event this
+    // driver emits on `client_tx` that reads it, reports the real duration
+    // past the start-time map's retention. `SubscribeSuccess` and
+    // `SubscribeNotFound` come from the inbound reply, keyed on the attempt tx,
+    // so they measure one attempt, not the whole subscribe.
     let _tx_start_pin = op_manager.ring.pin_tx_start(client_tx);
     // Decide: local-completion, give up, or send to the network.
     // `prepare_initial_request` uses `client_tx` for its visited-peers

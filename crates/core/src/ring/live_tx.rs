@@ -69,11 +69,11 @@ impl TxStartTimes {
             return;
         }
         self.record_start(tx, now);
+        // Read the start through `elapsed`, so a pin adopts only a start the
+        // ordinary lookup would still report (same age bound).
         let start = self
-            .current
-            .get(&tx)
-            .or_else(|| self.previous.get(&tx))
-            .copied()
+            .elapsed(tx, now)
+            .and_then(|since| now.checked_sub(since))
             .unwrap_or(now);
         self.pinned.insert(tx, (start, 1));
     }

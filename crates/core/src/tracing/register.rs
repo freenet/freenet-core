@@ -3121,20 +3121,17 @@ mod monotonic_elapsed_ms_tests {
     /// real duration past the start-time map's retention.
     #[test]
     fn client_drivers_anchor_client_tx_start_time_at_entry() {
-        // The client-GET pin lives in `run_client_get`, which emits the
-        // terminal event after `drive_client_get` returns. The other drivers
-        // emit theirs before returning, so their own entry holds the pin.
+        // A driver that emits an `elapsed_ms`-carrying event on its client
+        // tx late in its run (GET `get_terminal`, PUT `put_success`,
+        // SUBSCRIBE `subscribe_timeout`) pins the start for the whole run.
+        // UPDATE emits only `update_request`, at its start, which carries no
+        // `elapsed_ms`, so it only records the start.
         let pin_client = "let _tx_start_pin = op_manager.ring.pin_tx_start(client_tx);";
         let cases: &[(&str, &str, &str)] = &[
             (
                 include_str!("../operations/get/op_ctx_task.rs"),
-                "async fn run_client_get(",
-                pin_client,
-            ),
-            (
-                include_str!("../operations/get/op_ctx_task.rs"),
                 "async fn drive_client_get_inner(",
-                "op_manager.ring.record_tx_start(client_tx);",
+                pin_client,
             ),
             (
                 include_str!("../operations/get/op_ctx_task.rs"),
@@ -3154,7 +3151,7 @@ mod monotonic_elapsed_ms_tests {
             (
                 include_str!("../operations/update/op_ctx_task.rs"),
                 "async fn drive_client_update(",
-                pin_client,
+                "op_manager.ring.record_tx_start(client_tx);",
             ),
         ];
         for (source, fn_header, expected_call) in cases {
