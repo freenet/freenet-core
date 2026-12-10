@@ -4337,6 +4337,13 @@ impl Ring {
             .configure_tier0_count_cap_for_test(cap, hold_existing);
     }
 
+    /// Test helper: this node's hosting manager, for tests in other modules
+    /// that drive a path end to end and then read the hosting state.
+    #[cfg(test)]
+    pub(crate) fn hosting_manager_for_test(&self) -> &hosting::HostingManager {
+        &self.hosting_manager
+    }
+
     #[cfg(test)]
     pub(crate) fn trigger_cost_eviction_for_test(&self, key: &ContractKey) -> usize {
         let mut snap = hosting::ContractCostSnapshot {
@@ -5623,6 +5630,12 @@ impl Ring {
     /// hold's release closure.
     pub(crate) fn remove_delegate_subscription(&self, contract: &ContractKey) {
         self.hosting_manager.remove_delegate_subscription(contract)
+    }
+
+    /// Batch form of [`Self::remove_delegate_subscription`] (#6745).
+    pub(crate) fn remove_delegate_subscriptions(&self, contracts: &[ContractKey]) {
+        self.hosting_manager
+            .remove_delegate_subscriptions(contracts)
     }
 
     /// Remove a client from all its subscriptions (used when client disconnects).

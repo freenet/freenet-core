@@ -1058,20 +1058,49 @@ fn contract_op_response_msg(
 /// `.claude/rules/bug-prevention-patterns.md`.
 ///
 /// `Weak`, not `Arc`: the hold map is a process global, and a strong reference
-/// there would keep a shut-down node's `OpManager` alive for the life of the
-/// process. In the in-process multi-node harness that means every node ever
-/// built. A hold that cannot upgrade has nothing left to release, because the
-/// `InterestManager` it would decrement went with the `OpManager`.
+/// there would keep a shut-down node alive for the life of the process. In the
+/// in-process multi-node harness that means every node ever built. Downgrading
+/// `interest_manager` and `ring` directly (both `Arc`-shared across
+/// `OpManager::clone()`) ties the closure to the node itself rather than a
+/// single `Arc<OpManager>` wrapper. A hold that cannot upgrade has nothing left
+/// to release, because the node's `InterestManager` and `Ring` are gone.
 pub(crate) fn delegate_interest_release_closure(
     op_manager: &std::sync::Arc<crate::node::OpManager>,
 ) -> crate::wasm_runtime::delegate_interest::InterestRelease {
-    let weak = std::sync::Arc::downgrade(op_manager);
+    let interest_manager = std::sync::Arc::downgrade(&op_manager.interest_manager);
+    let ring = std::sync::Arc::downgrade(&op_manager.ring);
     std::sync::Arc::new(move |key: &ContractKey| {
-        if let Some(op_manager) = weak.upgrade() {
-            op_manager.interest_manager.remove_local_client(key);
-            // The hosting half of the same demand (#4669): see
-            // `record_delegate_demand`, which registered it with the hold.
-            op_manager.ring.remove_delegate_subscription(key);
+        if let Some(interest_manager) = interest_manager.upgrade() {
+            interest_manager.remove_local_client(key);
+        }
+        // The hosting half of the same demand (#4669): see
+        // `record_delegate_demand`, which registered it with the hold.
+        if let Some(ring) = ring.upgrade() {
+            ring.remove_delegate_subscription(key);
+        }
+    })
+}
+
+/// The batch form of [`delegate_interest_release_closure`], for
+/// `UnregisterDelegate`'s discharge of every hold a delegate has (#6745).
+///
+/// Gives back the same two halves for each key, but the hosting half goes
+/// through `Ring::remove_delegate_subscriptions`, which holds the Tier-0 count
+/// ceiling once for the whole batch when more than one hosted contract becomes
+/// unsubscribed.
+pub(crate) fn delegate_interest_batch_release_closure(
+    op_manager: &std::sync::Arc<crate::node::OpManager>,
+) -> crate::wasm_runtime::delegate_interest::InterestBatchRelease {
+    let interest_manager = std::sync::Arc::downgrade(&op_manager.interest_manager);
+    let ring = std::sync::Arc::downgrade(&op_manager.ring);
+    std::sync::Arc::new(move |keys: &[ContractKey]| {
+        if let Some(interest_manager) = interest_manager.upgrade() {
+            for key in keys {
+                interest_manager.remove_local_client(key);
+            }
+        }
+        if let Some(ring) = ring.upgrade() {
+            ring.remove_delegate_subscriptions(keys);
         }
     })
 }
@@ -1109,11 +1138,12 @@ pub(crate) fn record_delegate_demand(
     key: ContractKey,
 ) -> bool {
     op_manager.ring.add_delegate_subscription(&key);
-    if crate::wasm_runtime::delegate_interest::record(
+    if crate::wasm_runtime::delegate_interest::record_batched(
         contract_id,
         delegate_key.clone(),
         key,
         delegate_interest_release_closure(op_manager),
+        Some(delegate_interest_batch_release_closure(op_manager)),
         op_manager.node_identity,
     ) {
         true
@@ -1172,7 +1202,7 @@ where
 /// would otherwise cost one permanently unreleasable refcount.
 ///
 /// Releases only for `(Subscribe, Subscribed)`, the same evidence
-/// `delegate_interest::record` gates on, so it can never decrement interest a
+/// `delegate_interest::record_batched` gates on, so it can never decrement interest a
 /// different subscriber holds. Installs no subscription-registry hook: the
 /// delegate is not told it is subscribed, and nothing advertises a delivery
 /// path that will not be served.
@@ -7185,7 +7215,7 @@ where
         //
         // Dropping the resume drops `contract_ops` with it, so
         // `apply_resolved_contract_op` never runs and
-        // `delegate_interest::record` never runs. But a `Subscribed` outcome
+        // `delegate_interest::record_batched` never runs. But a `Subscribed` outcome
         // means `run_executor_subscribe` ALREADY called `add_local_client` —
         // on the network path via `finalize_originator_subscribe`, or directly
         // on the local-hit path. With no hold recorded, `release_delegate` and
@@ -15940,6 +15970,91 @@ mod hol_4391_tests {
         released("a single release after a refused repeat");
     }
 
+    /// #6745: `UnregisterDelegate` discharges every hold a delegate has in a
+    /// row, which is a batch for hosting purposes. When it drops several
+    /// hosted contracts into Tier 0 at once on a node at its Tier-0 bound, the
+    /// manager must hold the count ceiling once (as client disconnect and lease
+    /// expiry do, #6737) so the next sweep paces the shedding. Releasing the
+    /// holds one at a time never raised the ceiling, and the sweep shed the
+    /// whole excess in one step.
+    #[tokio::test]
+    async fn unregistering_a_delegate_holds_the_tier0_ceiling_for_the_batch() {
+        use crate::wasm_runtime::delegate_interest;
+        use freenet_stdlib::prelude::CodeHash;
+
+        let _guard = TEST_GUARD.lock().await;
+        let (op_manager, _guards) = build_op_manager("d6745-batch").await;
+        let hosting = op_manager.ring.hosting_manager_for_test();
+        let dkey = DelegateKey::new([0x67; 32], CodeHash::new([0x67; 32]));
+        let key_of = |i: u8| {
+            ContractKey::from_id_and_code(
+                freenet_stdlib::prelude::ContractInstanceId::new([i; 32]),
+                CodeHash::new([0x68; 32]),
+            )
+        };
+        let target_cap = 4u64;
+        let delegate_contracts = 10u8;
+
+        // Take the delegate's demand BEFORE hosting, as a live subscribe does,
+        // so each contract is hosted as subscribed (not Tier 0). Record through
+        // a transient `Arc::new((*op_manager).clone())` wrapper and drop it
+        // immediately so this also guards that the release closures downgrade
+        // `interest_manager` and `ring` directly rather than `Weak<OpManager>`.
+        op_manager
+            .ring
+            .configure_tier0_count_cap_for_test(u64::MAX, false);
+        {
+            let transient_op = Arc::new((*op_manager).clone());
+            for i in 0..delegate_contracts {
+                let key = key_of(0x80 + i);
+                op_manager.interest_manager.add_local_client(&key);
+                assert!(record_delegate_demand(&transient_op, *key.id(), &dkey, key));
+                hosting.record_contract_access(
+                    key,
+                    1,
+                    crate::ring::AccessType::Put,
+                    crate::ring::HostingCause::ClientPut,
+                );
+            }
+        }
+        op_manager
+            .ring
+            .configure_tier0_count_cap_for_test(target_cap, false);
+        assert_eq!(hosting.tier0_contract_count(), 0);
+        assert_eq!(hosting.hosting_cache_stats().tier0_count_cap, target_cap);
+
+        delegate_interest::release_delegate(&dkey);
+
+        assert_eq!(
+            hosting.tier0_contract_count(),
+            u64::from(delegate_contracts),
+            "every contract the delegate held must now be unsubscribed, or \
+             this test proves nothing about the hold"
+        );
+        assert_eq!(
+            hosting.hosting_cache_stats().tier0_count_cap,
+            u64::from(delegate_contracts),
+            "UnregisterDelegate must hold the Tier-0 ceiling at the current \
+             count, so the sweep paces the excess down instead of shedding it \
+             all at once (#6745)"
+        );
+        for i in 0..delegate_contracts {
+            let key = key_of(0x80 + i);
+            assert!(
+                !op_manager.interest_manager.has_local_interest(&key),
+                "the batch release must still give back every interest refcount"
+            );
+            assert!(!op_manager.ring.contract_in_use(&key));
+        }
+        // A sweep paces the excess down by one step rather than shedding to `target_cap`.
+        hosting.sweep_expired_hosting();
+        let after_sweep = hosting.tier0_contract_count();
+        assert!(
+            after_sweep > target_cap && after_sweep < u64::from(delegate_contracts),
+            "sweep must pace excess down gradually (got {after_sweep}, target {target_cap})"
+        );
+    }
+
     /// #4669 + hosting invariant 3: when subscriber-primary eviction sheds a
     /// contract a delegate holds, the eviction consumer's
     /// `operations::sync_interest_for_evicted_in_use` must release THIS node's
@@ -16250,7 +16365,7 @@ mod hol_4391_tests {
     /// — the `PARK_TTL` backstop ended it without consuming the off-loop task's
     /// guard, so that guard's resume still arrives —
     /// `handle_delegate_resume` returns early and `apply_resolved_contract_op`
-    /// never runs, so `delegate_interest::record` never runs either. Nothing
+    /// never runs, so `delegate_interest::record_batched` never runs either. Nothing
     /// could then discharge it: both release functions work from the hold map,
     /// which has no entry for that pair.
     ///

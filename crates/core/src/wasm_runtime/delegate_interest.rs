@@ -50,8 +50,10 @@
 //!   would release the wrong node's interest under the in-process multi-node
 //!   test harness, where these globals are already shared (#4824).
 //!
-//! The closure captures a `Weak<OpManager>`, so a hold never keeps a shut-down
-//! node's `OpManager` alive; a hold that cannot upgrade has nothing left to
+//! The closure captures `Weak<InterestManager>` and `Weak<Ring>` directly
+//! (both `Arc`-shared across `OpManager::clone()`), so a hold never keeps a
+//! shut-down node alive and cannot be invalidated by a dropped transient
+//! `Arc<OpManager>` wrapper; a hold that cannot upgrade has nothing left to
 //! release and is simply dropped.
 //!
 //! # What is recorded, and what deliberately is not
@@ -81,9 +83,20 @@ use freenet_stdlib::prelude::{ContractInstanceId, ContractKey, DelegateKey};
 /// needs no `crate::ring` or `crate::node` dependency.
 pub type InterestRelease = Arc<dyn Fn(&ContractKey) + Send + Sync>;
 
+/// Releases SEVERAL holds of one node as a single hosting event (#6745): the
+/// same two halves as [`InterestRelease`] for every key, but the hosting side
+/// treats them as a batch (one Tier-0 ceiling hold for the whole set, not one
+/// per contract). Used by [`release_delegate`], which discharges up to
+/// `MAX_CONTRACT_SUBSCRIPTIONS_PER_DELEGATE` holds in a row; see
+/// `contract::delegate_interest_batch_release_closure`.
+pub type InterestBatchRelease = Arc<dyn Fn(&[ContractKey]) + Send + Sync>;
+
 struct Hold {
     key: ContractKey,
     release: InterestRelease,
+    /// Batch form of `release`, if the recorder supplied one. A hold without
+    /// it is discharged one at a time.
+    batch_release: Option<InterestBatchRelease>,
 }
 
 /// In-process identity of the node that took a hold (#5542 findings M3/F4 and
@@ -125,22 +138,48 @@ pub(crate) type NodeIdentity = usize;
 /// exactly the door it closed. Putting the node in the VALUE keeps every
 /// pair-keyed lookup total: remove the pair and every node's hold for it is
 /// discharged.
-static DELEGATE_INTEREST_HOLDS: std::sync::LazyLock<
-    DashMap<(ContractInstanceId, DelegateKey), std::collections::HashMap<NodeIdentity, Hold>>,
-> = std::sync::LazyLock::new(crate::util::compact_dashmap);
+type HoldMap =
+    DashMap<(ContractInstanceId, DelegateKey), std::collections::HashMap<NodeIdentity, Hold>>;
+
+static DELEGATE_INTEREST_HOLDS: std::sync::LazyLock<HoldMap> =
+    std::sync::LazyLock::new(crate::util::compact_dashmap);
+
+fn record_batched_in(
+    holds_map: &HoldMap,
+    contract: ContractInstanceId,
+    delegate: DelegateKey,
+    key: ContractKey,
+    release: InterestRelease,
+    batch_release: Option<InterestBatchRelease>,
+    node: NodeIdentity,
+) -> bool {
+    let mut holds = holds_map.entry((contract, delegate)).or_default();
+    match holds.entry(node) {
+        std::collections::hash_map::Entry::Occupied(_) => false,
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(Hold {
+                key,
+                release,
+                batch_release,
+            });
+            true
+        }
+    }
+}
 
 /// Record that one local-interest refcount was taken for
-/// `(contract, delegate)`, and how to give it back.
+/// `(contract, delegate)`, and how to give it back, with an optional batch
+/// form (`batch_release`) so [`release_delegate`] can release all of a node's
+/// holds for one delegate as a single hosting event (#6745).
 ///
 /// Idempotent per (pair, node): recording twice for the SAME node keeps ONE
 /// obligation, matching that caller's own guarantee that it increments at most
 /// once per pair (the `already_subscribed` gate plus the in-round
 /// de-duplication). A DIFFERENT node recording the same pair gets its own
-/// obligation, because it took its own refcount on its own `InterestManager` —
-/// collapsing the two is how the second one leaked. If that
-/// guarantee were ever broken, holding one obligation for two increments leaks
-/// — which is the safe direction, since the alternative is releasing interest
-/// that was never taken.
+/// obligation, because it took its own refcount on its own `InterestManager`:
+/// collapsing the two is how the second one leaked. If that guarantee were ever
+/// broken, holding one obligation for two increments leaks, which is the safe
+/// direction, since the alternative is releasing interest that was never taken.
 ///
 /// Returns `true` if this call recorded a NEW obligation, `false` if this node
 /// already held one for the pair. Since #5493 a `false` is reachable: the
@@ -148,6 +187,33 @@ static DELEGATE_INTEREST_HOLDS: std::sync::LazyLock<
 /// refcount off-loop, and a live re-subscribe from the delegate can take its
 /// own in the same window. A caller that sees `false` holds a refcount no hold
 /// accounts for and must give it back, or it leaks.
+///
+/// `batch_release` (when `Some`) must do exactly what `release` does for each
+/// key, and all `batch_release` closures recorded under the same `NodeIdentity`
+/// must be interchangeable with the same lifetime (since [`release_delegate`]
+/// invokes one `batch_release` closure per node with all of that node's batched
+/// keys).
+pub(crate) fn record_batched(
+    contract: ContractInstanceId,
+    delegate: DelegateKey,
+    key: ContractKey,
+    release: InterestRelease,
+    batch_release: Option<InterestBatchRelease>,
+    node: NodeIdentity,
+) -> bool {
+    record_batched_in(
+        &DELEGATE_INTEREST_HOLDS,
+        contract,
+        delegate,
+        key,
+        release,
+        batch_release,
+        node,
+    )
+}
+
+/// Test-only shorthand for [`record_batched`] without a batch release closure.
+#[cfg(test)]
 pub(crate) fn record(
     contract: ContractInstanceId,
     delegate: DelegateKey,
@@ -155,16 +221,7 @@ pub(crate) fn record(
     release: InterestRelease,
     node: NodeIdentity,
 ) -> bool {
-    let mut holds = DELEGATE_INTEREST_HOLDS
-        .entry((contract, delegate))
-        .or_default();
-    match holds.entry(node) {
-        std::collections::hash_map::Entry::Occupied(_) => false,
-        std::collections::hash_map::Entry::Vacant(slot) => {
-            slot.insert(Hold { key, release });
-            true
-        }
-    }
+    record_batched(contract, delegate, key, release, None, node)
 }
 
 /// Whether THIS node already holds an interest obligation for
@@ -192,26 +249,62 @@ pub(crate) fn holds(
         .is_some_and(|holds| holds.contains_key(&node))
 }
 
-/// Release every hold taken for `delegate`, across all contracts.
-///
-/// Called from `UnregisterDelegate`, which drops the delegate from every
-/// subscription entry.
-pub(crate) fn release_delegate(delegate: &DelegateKey) {
+fn release_delegate_from(holds_map: &HoldMap, delegate: &DelegateKey) {
     // Collect first: `retain` holds shard locks, and a release closure reaches
     // into `InterestManager`, which takes its own locks. Doing that under a
     // DashMap shard guard is how lock-order inversions get built.
     let mut discharged = Vec::new();
-    DELEGATE_INTEREST_HOLDS.retain(|(_, holder), holds| {
+    holds_map.retain(|(_, holder), holds| {
         if holder == delegate {
-            discharged.extend(holds.values().map(|hold| (hold.key, hold.release.clone())));
+            discharged.extend(
+                std::mem::take(holds)
+                    .into_iter()
+                    .map(|(node, hold)| (node, hold.key, hold.release, hold.batch_release)),
+            );
             false
         } else {
             true
         }
     });
-    for (key, release) in discharged {
+    // This is a batch for hosting purposes (#6745): up to
+    // `MAX_CONTRACT_SUBSCRIPTIONS_PER_DELEGATE` contracts drop out of local
+    // demand together, so each node's holds go back in ONE batch call, which
+    // lets the hosting manager hold its Tier-0 ceiling once. Holds that
+    // carry no batch form are released one at a time.
+    let mut batches: std::collections::BTreeMap<
+        NodeIdentity,
+        (InterestBatchRelease, Vec<ContractKey>),
+    > = std::collections::BTreeMap::new();
+    let mut singles = Vec::new();
+    for (node, key, release, batch_release) in discharged {
+        match batch_release {
+            Some(batch) => batches
+                .entry(node)
+                .or_insert_with(|| (batch, Vec::new()))
+                .1
+                .push(key),
+            None => singles.push((node, key, release)),
+        }
+    }
+    for (batch, mut keys) in batches.into_values() {
+        keys.sort_by(|a, b| a.id().as_bytes().cmp(b.id().as_bytes()));
+        batch(&keys);
+    }
+    singles.sort_by(|(n1, k1, _), (n2, k2, _)| {
+        n1.cmp(n2)
+            .then_with(|| k1.id().as_bytes().cmp(k2.id().as_bytes()))
+    });
+    for (_, key, release) in singles {
         release(&key);
     }
+}
+
+/// Release every hold taken for `delegate`, across all contracts.
+///
+/// Called from `UnregisterDelegate`, which drops the delegate from every
+/// subscription entry.
+pub(crate) fn release_delegate(delegate: &DelegateKey) {
+    release_delegate_from(&DELEGATE_INTEREST_HOLDS, delegate);
 }
 
 /// Release the hold taken for exactly ONE `(contract, delegate)` pair, leaving
@@ -355,37 +448,76 @@ mod tests {
     /// pass identically whether `release(&key)` sits inside the `retain` body or
     /// after it.
     ///
-    /// This closes that by having the closure probe the map it was released
-    /// from. `try_get` reports `Locked` rather than blocking, so moving the
-    /// call back inside `retain` makes this FAIL rather than deadlock — a
-    /// hanging test would be a worse guard than none.
+    /// This closes that by having both the single and batch release closures
+    /// probe a private hold map they were released from. Using a private
+    /// `HoldMap` avoids spurious `Locked` results from parallel tests calling
+    /// `retain` on the process-global map, while `try_get` reports `Locked`
+    /// rather than blocking so moving either call back inside `retain` makes
+    /// this FAIL deterministically rather than deadlock.
     #[test]
     fn a_release_closure_runs_with_no_shard_lock_held() {
+        let map: Arc<HoldMap> = Arc::new(crate::util::compact_dashmap());
         let d = delegate(180);
-        let k = key(181);
-        let pair = (*k.id(), d.clone());
-        let saw_locked: Arc<Mutex<Option<bool>>> = Default::default();
+        let k_single = key(181);
+        let k_batch = key(182);
+        let single_pair = (*k_single.id(), d.clone());
+        let batch_pair = (*k_batch.id(), d.clone());
+        let single_saw_absent: Arc<Mutex<Option<bool>>> = Default::default();
+        let batch_saw_absent: Arc<Mutex<Option<bool>>> = Default::default();
 
-        let probe = saw_locked.clone();
+        let single_map = map.clone();
+        let single_probe = single_saw_absent.clone();
         let release: InterestRelease = Arc::new(move |_k: &ContractKey| {
             // Same shard as the entry being released, since it is the same key.
-            let locked = matches!(
-                DELEGATE_INTEREST_HOLDS.try_get(&pair),
-                dashmap::try_result::TryResult::Locked
+            let absent = matches!(
+                single_map.try_get(&single_pair),
+                dashmap::try_result::TryResult::Absent
             );
-            *probe.lock().unwrap() = Some(locked);
+            *single_probe.lock().unwrap() = Some(absent);
         });
-        record(*k.id(), d.clone(), k, release, NODE_A);
+        let batch_map = map.clone();
+        let batch_probe = batch_saw_absent.clone();
+        let batch_release: InterestBatchRelease = Arc::new(move |_ks: &[ContractKey]| {
+            let absent = matches!(
+                batch_map.try_get(&batch_pair),
+                dashmap::try_result::TryResult::Absent
+            );
+            *batch_probe.lock().unwrap() = Some(absent);
+        });
+        assert!(record_batched_in(
+            &map,
+            *k_single.id(),
+            d.clone(),
+            k_single,
+            release.clone(),
+            None,
+            NODE_A,
+        ));
+        assert!(record_batched_in(
+            &map,
+            *k_batch.id(),
+            d.clone(),
+            k_batch,
+            release,
+            Some(batch_release),
+            NODE_A,
+        ));
 
-        release_delegate(&d);
+        release_delegate_from(&map, &d);
 
         assert_eq!(
-            *saw_locked.lock().unwrap(),
-            Some(false),
-            "the release closure must run AFTER `retain` has released its shard \
-             lock. `Some(true)` means it ran under the guard, which is the \
-             lock-order inversion the collect-first step exists to prevent; \
-             `None` means the closure never ran and this test proved nothing"
+            *single_saw_absent.lock().unwrap(),
+            Some(true),
+            "the single release closure must run AFTER `retain` has removed the \
+             entry and released its shard lock. `Some(false)` means it saw the \
+             shard locked or the entry still present; `None` means the closure \
+             never ran and this test proved nothing"
+        );
+        assert_eq!(
+            *batch_saw_absent.lock().unwrap(),
+            Some(true),
+            "the batch release closure must run AFTER `retain` has removed the \
+             entry and released its shard lock"
         );
     }
 
@@ -429,10 +561,10 @@ mod tests {
     fn releasing_a_contract_for_one_node_leaves_other_nodes_holds() {
         let (release_a, seen_a) = recorder();
         let (release_b, seen_b) = recorder();
-        let d1 = delegate(230);
-        let d2 = delegate(231);
-        let k = key(232);
-        let elsewhere = key(233);
+        let d1 = delegate(184);
+        let d2 = delegate(185);
+        let k = key(186);
+        let elsewhere = key(187);
         record(*k.id(), d1.clone(), k, release_a.clone(), NODE_A);
         record(*k.id(), d2.clone(), k, release_a.clone(), NODE_A);
         record(*elsewhere.id(), d1.clone(), elsewhere, release_a, NODE_A);
@@ -632,8 +764,9 @@ mod tests {
             .find("fn delegate_network_op_banned<CH>(")
             .expect("record_delegate_demand must be followed by delegate_network_op_banned")];
         for required in [
-            "delegate_interest::record(",
+            "delegate_interest::record_batched(",
             "delegate_interest_release_closure(",
+            "delegate_interest_batch_release_closure(",
             "ring.add_delegate_subscription(",
         ] {
             assert!(
@@ -651,9 +784,9 @@ mod tests {
             .split("fn delegate_interest_release_closure(")
             .nth(1)
             .expect("delegate_interest_release_closure must exist");
-        let closure = &closure[..closure.find("fn record_delegate_demand(").expect(
-            "delegate_interest_release_closure must be followed by record_delegate_demand",
-        )];
+        let closure = &closure[..closure
+            .find("fn delegate_interest_batch_release_closure(")
+            .expect("delegate_interest_release_closure must be followed by its batch form")];
         assert!(
             closure.contains("remove_local_client"),
             "the release closure must actually call `remove_local_client`; \
@@ -667,6 +800,148 @@ mod tests {
              removal, channel-closed cleanup, the per-delegate cap) leaves the \
              contract `contract_in_use` with no subscription behind it"
         );
+        assert!(
+            closure.contains("Arc::downgrade(&op_manager.interest_manager)")
+                && closure.contains("Arc::downgrade(&op_manager.ring)"),
+            "the release closure must downgrade `interest_manager` and `ring` directly \
+             so dropped `Arc<OpManager>` clones cannot invalidate a live node's callback"
+        );
+        // The batch form (#6745) must give back the same two halves, with the
+        // hosting half through the batch entry point that holds the Tier-0
+        // ceiling once. It is a hand-written twin of the closure above, so pin
+        // it the same way.
+        let batch = contract
+            .split("fn delegate_interest_batch_release_closure(")
+            .nth(1)
+            .expect("delegate_interest_batch_release_closure must exist");
+        let batch = &batch[..batch.find("fn record_delegate_demand(").expect(
+            "delegate_interest_batch_release_closure must be followed by record_delegate_demand",
+        )];
+        assert!(
+            batch.contains("remove_local_client"),
+            "the batch release closure must give back every interest refcount"
+        );
+        assert!(
+            batch.contains("ring.remove_delegate_subscriptions("),
+            "the batch release closure must release the hosting-side demand \
+             through the batch entry point, so the Tier-0 ceiling is held once \
+             for the whole UnregisterDelegate (#6745)"
+        );
+        assert!(
+            batch.contains("Arc::downgrade(&op_manager.interest_manager)")
+                && batch.contains("Arc::downgrade(&op_manager.ring)"),
+            "the batch release closure must downgrade `interest_manager` and `ring` \
+             directly so one dropped `Arc<OpManager>` clone cannot drop a live node's \
+             whole batch"
+        );
+    }
+
+    /// #6745: `release_delegate` hands each node's batch-capable holds to that
+    /// node's batch release in ONE deterministic call (including when two nodes
+    /// hold the same `(contract, delegate)` pair), never mixes nodes, and still
+    /// releases a hold with no batch form one key at a time.
+    #[test]
+    fn release_delegate_batches_per_node_and_falls_back_without_a_batch_form() {
+        type BatchEvent = (NodeIdentity, Vec<ContractKey>);
+
+        let d = delegate(190);
+        // Six keys for NODE_A recorded in descending order so dropping
+        // `sort_by` has only a 1/720 chance of matching the sorted expectation.
+        let node_a_sorted = [key(191), key(192), key(195), key(196), key(197), key(198)];
+        let k_shared = node_a_sorted[0];
+        let k_b_only = key(193);
+        let k_single_lo = key(194);
+        let k_single_hi = key(199);
+        let extra_nodes: [NodeIdentity; 4] = [0xC, 0xD, 0xE, 0xF];
+        let single_calls: Arc<Mutex<Vec<(NodeIdentity, ContractKey)>>> = Arc::default();
+        let batch_events: Arc<Mutex<Vec<BatchEvent>>> = Arc::default();
+        let single_for = |node: NodeIdentity| -> InterestRelease {
+            let log = single_calls.clone();
+            Arc::new(move |k: &ContractKey| log.lock().unwrap().push((node, *k)))
+        };
+        let batch_for = |node: NodeIdentity| -> InterestBatchRelease {
+            let log = batch_events.clone();
+            Arc::new(move |ks: &[ContractKey]| log.lock().unwrap().push((node, ks.to_vec())))
+        };
+        let batch_a_fn = batch_for(NODE_A);
+        let batch_b_fn = batch_for(NODE_B);
+
+        // Insert higher NodeIdentity values first so dropping `BTreeMap` for a
+        // HashMap or insertion-order map fails with probability >= 719/720.
+        for &node in extra_nodes.iter().rev() {
+            assert!(record_batched(
+                *k_shared.id(),
+                d.clone(),
+                k_shared,
+                single_for(node),
+                Some(batch_for(node)),
+                node,
+            ));
+        }
+        // Node B: two batch-capable holds (one sharing `k_shared` with Node A),
+        // inserted in reverse order, plus non-batch holds in descending `(node, key)`
+        // order so `singles.sort_by` is verified too.
+        for &k in &[k_b_only, k_shared] {
+            assert!(record_batched(
+                *k.id(),
+                d.clone(),
+                k,
+                single_for(NODE_B),
+                Some(batch_b_fn.clone()),
+                NODE_B,
+            ));
+        }
+        for &(node, k) in &[
+            (NODE_B, k_single_hi),
+            (NODE_B, k_single_lo),
+            (NODE_A, k_single_hi),
+            (NODE_A, k_single_lo),
+        ] {
+            assert!(record(*k.id(), d.clone(), k, single_for(node), node));
+        }
+        // Node A: six batch-capable holds inserted in reverse order.
+        for &k in node_a_sorted.iter().rev() {
+            assert!(record_batched(
+                *k.id(),
+                d.clone(),
+                k,
+                single_for(NODE_A),
+                Some(batch_a_fn.clone()),
+                NODE_A,
+            ));
+        }
+
+        release_delegate(&d);
+
+        let mut expected_batches = vec![
+            (NODE_A, node_a_sorted.to_vec()),
+            (NODE_B, vec![k_shared, k_b_only]),
+        ];
+        expected_batches.extend(extra_nodes.into_iter().map(|n| (n, vec![k_shared])));
+        assert_eq!(
+            *batch_events.lock().unwrap(),
+            expected_batches,
+            "each node receives one deterministically ordered batch in NodeIdentity order"
+        );
+        assert_eq!(
+            *single_calls.lock().unwrap(),
+            vec![
+                (NODE_A, k_single_lo),
+                (NODE_A, k_single_hi),
+                (NODE_B, k_single_lo),
+                (NODE_B, k_single_hi),
+            ],
+            "holds without a batch form release singly in deterministic (node, key) order"
+        );
+        for k in node_a_sorted
+            .into_iter()
+            .chain([k_b_only, k_single_lo, k_single_hi])
+        {
+            assert!(
+                !DELEGATE_INTEREST_HOLDS.contains_key(&(*k.id(), d.clone())),
+                "every hold is discharged"
+            );
+        }
     }
 
     /// Every site that takes a delegate's `add_local_client` refcount must
@@ -674,8 +949,8 @@ mod tests {
     /// subscription feeds the SAME local-subscription count a WebSocket
     /// client's does on every path: live network subscribe, live subscribe to
     /// a local contract, and the boot-time restore. A site calling
-    /// `delegate_interest::record` directly would take interest but no hosting
-    /// demand, which is the pre-#4669 bug on one path.
+    /// `delegate_interest::record_batched` directly would take interest but no
+    /// hosting demand, which is the pre-#4669 bug on one path.
     #[test]
     fn every_delegate_demand_site_goes_through_record_delegate_demand() {
         use crate::contract::source_pin_util::strip_comments;
@@ -696,10 +971,17 @@ mod tests {
         );
         let restore = prod(&restore, "#[cfg(test)]\nmod tests {");
         assert_eq!(
-            contract.matches("delegate_interest::record(").count(),
+            contract
+                .matches("delegate_interest::record_batched(")
+                .count(),
             1,
-            "contract.rs must call `delegate_interest::record` exactly once, \
+            "contract.rs must call `delegate_interest::record_batched` exactly once, \
              inside `record_delegate_demand`"
+        );
+        assert_eq!(
+            contract.matches("delegate_interest::record(").count(),
+            0,
+            "contract.rs must not call test-only `delegate_interest::record`"
         );
         assert_eq!(
             contract.matches("record_delegate_demand(").count(),
@@ -708,7 +990,7 @@ mod tests {
              path must all use `record_delegate_demand`"
         );
         assert!(
-            !restore.contains("delegate_interest::record("),
+            !restore.contains("delegate_interest::record"),
             "the boot-time restore must not record a hold directly"
         );
         assert!(
