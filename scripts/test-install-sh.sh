@@ -853,9 +853,18 @@ cmd_spaces=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" FC_TMP="$FC_TMP" sh -eu
 ' 2>&1)
 check_eq "freenet_cmd: single-quotes a path with spaces" "'$FC_TMP/My Apps/bin/freenet'" "$cmd_spaces"
 
-# The quoted form must run when pasted into a shell.
-spaces_rc=$(sh -c "$cmd_spaces" >/dev/null 2>&1; echo $?)
-check_eq "freenet_cmd: the quoted path with spaces runs when pasted" "0" "$spaces_rc"
+# The quoted form must run when pasted into a shell. Only run it if it is the
+# quoted path, and with a minimal PATH, so a regression to a bare `freenet` can
+# never start a freenet installed on the host.
+case "$cmd_spaces" in
+    "'$FC_TMP/"*)
+        spaces_rc=$(env -i PATH=/usr/bin:/bin sh -c "$cmd_spaces" >/dev/null 2>&1; echo $?)
+        check_eq "freenet_cmd: the quoted path with spaces runs when pasted" "0" "$spaces_rc"
+        ;;
+    *)
+        fail "freenet_cmd: the quoted path with spaces runs when pasted" "not a quoted path: $cmd_spaces"
+        ;;
+esac
 
 # shellcheck disable=SC2016
 cmd_quote=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
@@ -886,9 +895,30 @@ case "$closing_off" in
     *"  $FC_TMP/bin/freenet network"*"  $FC_TMP/bin/freenet uninstall"*) pass "print_closing_hints: full path in the run and uninstall lines when not on PATH" ;;
     *) fail "print_closing_hints: full path in the run and uninstall lines when not on PATH" "got: $closing_off" ;;
 esac
-case "$closing_off" in
-    *"uninstall  "*"#"*|*"network  "*"#"*) fail "print_closing_hints: no trailing comment on a command line" "got: $closing_off" ;;
-    *) pass "print_closing_hints: no trailing comment on a command line" ;;
+trailing_comment=$(printf '%s\n' "$closing_off" | grep -E '(network|uninstall|\| sh)[[:space:]]+#' || true)
+check_eq "print_closing_hints: no trailing comment on a command line" "" "$trailing_comment"
+
+# A backslash in the install dir must survive into the printed line (dash's
+# echo would turn \t into a tab).
+# shellcheck disable=SC2016
+closing_bs=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    PATH="/usr/bin:/bin"
+    print_closing_hints "/opt/a\tb"
+' 2>&1)
+case "$closing_bs" in
+    *"  '/opt/a\tb/freenet' network"*) pass "print_closing_hints: backslash in the path is printed literally" ;;
+    *) fail "print_closing_hints: backslash in the path is printed literally" "got: $closing_bs" ;;
+esac
+
+# shellcheck disable=SC2016
+sys_hint=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    print_service_success system "/opt/My Apps/freenet" start
+' 2>&1)
+case "$sys_hint" in
+    *"Start it with: sudo '/opt/My Apps/freenet' service start --system"*) pass "print_service_success (system): quotes a path with spaces" ;;
+    *) fail "print_service_success (system): quotes a path with spaces" "got: $sys_hint" ;;
 esac
 
 # shellcheck disable=SC2016
