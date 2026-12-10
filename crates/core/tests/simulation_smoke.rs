@@ -19,16 +19,14 @@ use std::time::Duration;
 /// The simulation hooks (fault-delivery callback, NAT model and the rest) are
 /// compiled only with the library's `testing` feature. A `simulation_tests`
 /// build without it runs every fault-injection test against a fault-free
-/// network, so `simulation_tests` must imply `testing`.
-#[test]
-fn simulation_build_enables_the_testing_feature() {
-    assert!(
-        freenet::TESTING_FEATURE,
-        "simulation_tests was built without the `testing` feature"
-    );
-}
+/// network, so `simulation_tests` must imply `testing`. Checked at compile
+/// time: a build without it fails here instead of running fault-free.
+const _: () = assert!(
+    freenet::TESTING_FEATURE,
+    "simulation_tests was built without the `testing` feature"
+);
 
-/// CI always passes `simulation_tests,testing`, so the runtime check above
+/// CI always passes `simulation_tests,testing`, so the compile-time check above
 /// cannot see the implication being dropped from the manifest. Pin it there.
 #[test]
 fn simulation_tests_feature_implies_testing_in_the_manifest() {
