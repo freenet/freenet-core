@@ -592,6 +592,7 @@ impl Executor<Runtime> {
                 // both callers, the fresh install and the re-store from a fetched
                 // copy. Reset before the write; clearing early only loses skips.
                 op_manager.ring.applied_payloads.reset(&key);
+                op_manager.broadcast_dedup_cache.remove_contract(&key);
             }
             if let Err(err) = self
                 .state_store
@@ -682,6 +683,7 @@ impl Executor<Runtime> {
                     // The state is gone: no recorded payload describes what a
                     // later install will hold (`crate::ring::applied_payloads`).
                     op_manager.ring.applied_payloads.reset(key);
+                    op_manager.broadcast_dedup_cache.remove_contract(key);
                 }
                 Ok(())
             }

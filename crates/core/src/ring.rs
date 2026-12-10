@@ -1510,6 +1510,57 @@ impl Ring {
         state.current_backoff = (state.current_backoff * 2).min(Self::MAX_CONTRACT_CONNECT_BACKOFF);
     }
 
+    /// Drop `contract_connect_backoff` entries for contracts no longer hosted
+    /// locally, preventing evicted contracts from remaining in the map forever.
+    fn prune_contract_connect_backoff(&self, hosted: &[ContractKey]) {
+        if hosted.is_empty() {
+            let mut backoff = self.contract_connect_backoff.lock();
+            backoff.clear();
+            return;
+        }
+        if self.contract_connect_backoff.lock().is_empty() {
+            return;
+        }
+        // Build the hosted lookup set outside the mutex to keep the critical
+        // section minimal on nodes hosting thousands of contracts.
+        let hosted_set: std::collections::HashSet<&ContractKey> = hosted.iter().collect();
+        self.contract_connect_backoff
+            .lock()
+            .retain(|k, _| hosted_set.contains(k));
+    }
+
+    /// Periodic wrapper that checks only the keys present in `contract_connect_backoff`
+    /// against `is_hosting_contract`, avoiding both cloning the full hosted set and
+    /// racing a concurrent `record_contract_connect_attempt` on a newly hosted contract.
+    fn prune_stale_contract_connect_backoff(&self) {
+        let candidates: Vec<(ContractKey, Instant)> = {
+            let backoff = self.contract_connect_backoff.lock();
+            if backoff.is_empty() {
+                return;
+            }
+            backoff
+                .iter()
+                .map(|(k, state)| (*k, state.last_attempt))
+                .collect()
+        };
+        let stale: Vec<(ContractKey, Instant)> = candidates
+            .into_iter()
+            .filter(|(k, _)| !self.is_hosting_contract(k))
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        let mut backoff = self.contract_connect_backoff.lock();
+        for (key, seen_at) in stale {
+            if backoff
+                .get(&key)
+                .is_some_and(|state| state.last_attempt == seen_at)
+            {
+                backoff.remove(&key);
+            }
+        }
+    }
+
     /// Periodic task: when this peer is a subscription root for a contract,
     /// initiate a CONNECT toward the contract's ring location to merge
     /// disconnected subscription subtrees.
@@ -1540,6 +1591,7 @@ impl Ring {
             }
 
             let contracts = ring.hosting_contract_keys();
+            ring.prune_contract_connect_backoff(&contracts);
             if contracts.is_empty() {
                 continue;
             }
@@ -1704,6 +1756,7 @@ impl Ring {
             ring.stranded_recovery_limiter.cleanup();
             ring.contract_ban_list.cleanup();
             ring.broken_invariants.cleanup();
+            ring.prune_stale_contract_connect_backoff();
         }
     }
 
@@ -9235,6 +9288,112 @@ mod k_closest_source_tests {
             "a desktop peer's hosting budget must not be capped by the 512 MiB desktop profile"
         );
         ring.trigger_shutdown();
+    }
+
+    #[tokio::test]
+    async fn contract_connect_backoff_prunes_evicted_contracts() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = crate::config::ConfigArgs {
+            mode: Some(crate::contract::OperationMode::Local),
+            config_paths: crate::config::ConfigPathsArgs {
+                config_dir: Some(dir.path().to_path_buf()),
+                data_dir: Some(dir.path().to_path_buf()),
+                log_dir: Some(dir.path().to_path_buf()),
+            },
+            ..Default::default()
+        };
+        let cfg = args.build().await.unwrap();
+        let node_cfg = crate::node::NodeConfig::new(cfg).await.unwrap();
+        let (_event_loop_rx, event_loop_tx) = crate::node::event_loop_notification_channel();
+        let conn_mgr = crate::ring::ConnectionManager::new(&node_cfg);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let ring = crate::ring::Ring::new(
+            &node_cfg,
+            event_loop_tx,
+            crate::tracing::DynamicRegister::new(vec![]),
+            false,
+            conn_mgr,
+            &task_monitor,
+        )
+        .expect("build Ring");
+
+        let kept = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+            freenet_stdlib::prelude::ContractInstanceId::new([1u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([1u8; 32]),
+        );
+        let evicted = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+            freenet_stdlib::prelude::ContractInstanceId::new([2u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([2u8; 32]),
+        );
+
+        // Early-return no-op when backoff map is empty.
+        ring.prune_stale_contract_connect_backoff();
+        ring.prune_contract_connect_backoff(&[kept]);
+        assert_eq!(ring.contract_connect_backoff.lock().len(), 0);
+
+        // Register `kept` in HostingManager so `hosting_contract_keys()` returns it
+        // while `evicted` is absent.
+        ring.hosting_manager.record_contract_access(
+            kept,
+            1024,
+            crate::ring::hosting::AccessType::Put,
+            crate::ring::hosting::HostingCause::TransitPut,
+        );
+        assert!(ring.hosting_contract_keys().contains(&kept));
+
+        ring.record_contract_connect_attempt(&kept);
+        ring.record_contract_connect_attempt(&evicted);
+        assert_eq!(ring.contract_connect_backoff.lock().len(), 2);
+
+        // `prune_stale_contract_connect_backoff` checks real hosting membership
+        // and must retain `kept` while dropping `evicted`.
+        ring.prune_stale_contract_connect_backoff();
+        {
+            let backoff = ring.contract_connect_backoff.lock();
+            assert_eq!(backoff.len(), 1);
+            assert!(backoff.contains_key(&kept));
+            assert!(!backoff.contains_key(&evicted));
+        }
+        assert!(ring.is_in_contract_connect_backoff(&kept));
+
+        // Passing an empty hosted slice clears all remaining entries.
+        ring.prune_contract_connect_backoff(&[]);
+        assert_eq!(ring.contract_connect_backoff.lock().len(), 0);
+
+        ring.trigger_shutdown();
+    }
+
+    #[test]
+    fn contract_connect_backoff_prune_is_wired_into_periodic_loops() {
+        let src = production_source();
+        let directed_body = extract_fn_body(
+            src,
+            "async fn contract_directed_connects(ring: Arc<Self>, interval: Duration) {",
+        );
+        let directed_lines: Vec<&str> = directed_body.lines().map(str::trim).collect();
+        let prune_at = directed_lines
+            .iter()
+            .position(|l| *l == "ring.prune_contract_connect_backoff(&contracts);")
+            .expect("contract_directed_connects must prune contract_connect_backoff");
+        let empty_skip_at = directed_lines
+            .iter()
+            .position(|l| l.starts_with("if contracts.is_empty()"))
+            .expect("contract_directed_connects checks contracts.is_empty()");
+        assert!(
+            prune_at < empty_skip_at,
+            "prune_contract_connect_backoff must run before the empty-contracts skip"
+        );
+
+        let cleanup_body = extract_fn_body(
+            src,
+            "async fn periodic_ring_cleanup_loop(ring: Arc<Self>) {",
+        );
+        assert!(
+            cleanup_body
+                .lines()
+                .any(|l| l.trim() == "ring.prune_stale_contract_connect_backoff();"),
+            "periodic_ring_cleanup_loop must call prune_stale_contract_connect_backoff"
+        );
     }
 
     /// PR #4734 Fix 1: the periodic hosting sweep must retract the local hosting
