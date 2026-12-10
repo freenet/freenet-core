@@ -907,7 +907,7 @@ closing_bs=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
     print_closing_hints "/opt/a\tb"
 ' 2>&1)
 case "$closing_bs" in
-    *"  '/opt/a\tb/freenet' network"*) pass "print_closing_hints: backslash in the path is printed literally" ;;
+    *"  '/opt/a\tb/freenet' network"*"  '/opt/a\tb/freenet' uninstall"*) pass "print_closing_hints: backslash in the path is printed literally" ;;
     *) fail "print_closing_hints: backslash in the path is printed literally" "got: $closing_bs" ;;
 esac
 
@@ -941,7 +941,7 @@ case "$main_body" in
     *) fail "main: prints closing hints via print_closing_hints" "main() does not call print_closing_hints" ;;
 esac
 case "$main_body" in
-    *'echo "  freenet '*) fail "main: no bare 'freenet' command hints" "found an inline bare freenet hint in main()" ;;
+    *"freenet network"*|*"freenet uninstall"*|*"freenet service "*) fail "main: no bare 'freenet' command hints" "found an inline freenet command hint in main()" ;;
     *) pass "main: no bare 'freenet' command hints" ;;
 esac
 

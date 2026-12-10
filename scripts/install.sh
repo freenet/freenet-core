@@ -531,7 +531,8 @@ check_path() {
 
 # Print $1 as a single shell word that can be pasted as is: unchanged when it
 # holds only safe characters, otherwise single-quoted (an embedded ' becomes
-# '\'').
+# '\''). A trailing newline in $1 is lost to the command substitution; install
+# paths do not end in one.
 shell_word() {
     case "$1" in
         *[!A-Za-z0-9_./+-]*)
@@ -894,9 +895,9 @@ register_linux_url_handler() {
 }
 
 # Closing instructions printed at the end of every install, for the install
-# dir $1. The comments are on their own lines rather than after the commands so
-# a pasted line carries no `# ...` (zsh does not treat `#` as a comment in an
-# interactive shell unless `interactivecomments` is set).
+# dir $1. No command line carries a trailing `# ...` comment, so a pasted line
+# runs as is (zsh does not treat `#` as a comment in an interactive shell
+# unless `interactivecomments` is set).
 print_closing_hints() {
     freenet_bin=$(freenet_cmd "$1/freenet")
     # printf, not echo: dash's echo would expand backslashes in the path.
@@ -911,9 +912,10 @@ print_closing_hints() {
     echo "If that does not work, use:"
     echo "  curl -fsSL https://freenet.org/uninstall.sh | sh"
     echo ""
-    echo "Do NOT prefix either command with 'sudo' unless you installed Freenet"
-    echo "as a system service. Under sudo, freenet may not be found, or may act on"
-    echo "root's files instead of yours and leave your install untouched."
+    echo "Do NOT prefix these commands with 'sudo'. This installer placed Freenet"
+    printf '%s\n' "under $1, which is typically not on sudo's PATH, and under sudo"
+    echo "it would act on root's files instead of yours. Only use sudo if you"
+    echo "originally installed with 'freenet service install --system'."
 }
 
 # Install a supervised service for the freenet binary "$1", choosing system vs
