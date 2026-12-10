@@ -810,6 +810,35 @@ path_empty_rc=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
 ' >/dev/null 2>&1; echo $?)
 check_eq "check_path: returns 1 cleanly when PATH is empty" "0" "$path_empty_rc"
 
+# ── freenet_cmd: follow-up commands must work when the install dir is not on PATH ──
+
+# shellcheck disable=SC2016
+cmd_on_path=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    PATH="/usr/bin:/tmp/freenet-test-bin:/bin"
+    freenet_cmd "/tmp/freenet-test-bin/freenet"
+' 2>&1)
+check_eq "freenet_cmd: bare command when the install dir is on PATH" "freenet" "$cmd_on_path"
+
+# shellcheck disable=SC2016
+cmd_off_path=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    PATH="/usr/bin:/bin"
+    freenet_cmd "/tmp/freenet-test-bin/freenet"
+' 2>&1)
+check_eq "freenet_cmd: full path when the install dir is not on PATH" "/tmp/freenet-test-bin/freenet" "$cmd_off_path"
+
+# shellcheck disable=SC2016
+svc_hint=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    PATH="/usr/bin:/bin"
+    print_service_success user /tmp/freenet-test-bin/freenet start
+' 2>&1)
+case "$svc_hint" in
+    *"Start it with: /tmp/freenet-test-bin/freenet service start"*) pass "print_service_success: uses the full path when not on PATH" ;;
+    *) fail "print_service_success: uses the full path when not on PATH" "got: $svc_hint" ;;
+esac
+
 # ── parse_tag_from_release_url & get_latest_version ────────────────────────
 
 got_tag=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
