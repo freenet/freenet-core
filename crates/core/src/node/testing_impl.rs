@@ -1904,6 +1904,9 @@ pub struct SimNetwork {
     /// as write-only.
     #[allow(dead_code)]
     shared_rings: HashMap<NodeLabel, Arc<parking_lot::Mutex<Option<Arc<crate::ring::Ring>>>>>,
+    /// Optional explicit loopback ports for gateways, indexed by gateway order
+    /// (`0..number_of_gateways`). Build via [`Self::new_with_peer_locations`].
+    gateway_port_override: Option<Vec<u16>>,
     /// Optional explicit loopback ports for regular nodes, indexed by
     /// regular-node order (i.e. `node_no - number_of_gateways`). When present,
     /// `config_nodes` uses these instead of `allocate_deterministic_port`, which
@@ -1979,6 +1982,7 @@ impl SimNetwork {
             seed,
             None,
             None,
+            None,
         )
         .await
     }
@@ -2020,7 +2024,50 @@ impl SimNetwork {
             max_connections,
             min_connections,
             seed,
+            None,
             Some(ports),
+            None,
+        )
+        .await
+    }
+
+    /// Like [`new_with_node_locations`](Self::new_with_node_locations), but
+    /// also places each gateway at a chosen ring location so a test's geometry
+    /// does not depend on where a seed's random gateway happens to land.
+    /// Gateway and regular-node ports are allocated in one pass so all peer
+    /// addresses remain distinct.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_peer_locations(
+        name: &str,
+        ring_max_htl: usize,
+        rnd_if_htl_above: usize,
+        max_connections: usize,
+        min_connections: usize,
+        seed: u64,
+        gateway_target_locations: &[f64],
+        node_target_locations: &[f64],
+    ) -> Self {
+        let gateways = gateway_target_locations.len();
+        let nodes = node_target_locations.len();
+        assert!(gateways > 0, "should have at least one gateway");
+        let combined: Vec<f64> = gateway_target_locations
+            .iter()
+            .chain(node_target_locations.iter())
+            .copied()
+            .collect();
+        let mut all_ports = loopback_ports_for_locations(&combined);
+        let node_ports = all_ports.split_off(gateways);
+        Self::new_inner(
+            name,
+            gateways,
+            nodes,
+            ring_max_htl,
+            rnd_if_htl_above,
+            max_connections,
+            min_connections,
+            seed,
+            Some(all_ports),
+            Some(node_ports),
             None,
         )
         .await
@@ -2036,6 +2083,7 @@ impl SimNetwork {
         max_connections: usize,
         min_connections: usize,
         seed: u64,
+        gateway_port_override: Option<Vec<u16>>,
         node_port_override: Option<Vec<u16>>,
         nat: Option<SimNat>,
     ) -> Self {
@@ -2112,6 +2160,7 @@ impl SimNetwork {
             connect_backoff_base_override: None,
             gateway_version_probe_interval_override: None,
             shared_rings: HashMap::new(),
+            gateway_port_override,
             node_port_override,
             quic_datagram_drops: Vec::new(),
             fault_injector_installs: 0,
@@ -2167,6 +2216,7 @@ impl SimNetwork {
             max_connections,
             min_connections,
             seed,
+            None,
             None,
             Some(nat),
         )
@@ -4227,8 +4277,13 @@ impl SimNetwork {
         let mut configs = Vec::with_capacity(num.into());
         for node_no in 0..num.into() {
             let label = NodeLabel::gateway(&self.name, node_no);
-            // Use deterministic port for simulation instead of querying system
-            let port = self.allocate_deterministic_port(node_no);
+            // Use an explicit per-gateway port when the test requested specific
+            // ring locations (see `new_with_peer_locations`); otherwise the
+            // deterministic derived port.
+            let port = match &self.gateway_port_override {
+                Some(ports) => ports[node_no],
+                None => self.allocate_deterministic_port(node_no),
+            };
             let keypair = crate::transport::TransportKeypair::new();
             let ip = self.sim_ip(node_no);
             let addr: SocketAddr = (ip, port).into();
