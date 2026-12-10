@@ -1074,6 +1074,11 @@ p:last-child {
   font-size: 9px;
   font-weight: 500;
   letter-spacing: 0.05em;
+  /* Halo in the canvas colour so arcs and nearby peer dots do not strike
+   * through the letters. */
+  paint-order: stroke;
+  stroke: var(--fn-canvas);
+  stroke-width: 3px;
 }
 .ring-legend {
   display: flex;
