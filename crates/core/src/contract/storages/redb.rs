@@ -663,6 +663,52 @@ pub enum ContractIndexEntry {
     Malformed,
 }
 
+/// The rows of an index table, read by `load_all_contract_index` or
+/// `load_all_delegate_index`.
+///
+/// A corrupted index row (a key or value of the wrong length) does not stop
+/// the other rows from loading. It is reported in `corrupted` and left in
+/// ReDb: a later valid write for the same key replaces it, and until then it
+/// stays available for inspection.
+#[derive(Debug)]
+pub struct IndexRows<T> {
+    pub rows: Vec<T>,
+    pub corrupted: Vec<CorruptedIndexRow>,
+}
+
+/// A corrupted index row: its raw key, the length of its value, and the code
+/// hash the value names when only the key has the wrong length.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorruptedIndexRow {
+    pub key: Vec<u8>,
+    pub value_len: usize,
+    /// `Some` when the value is a 32-byte code hash (only the key is bad).
+    pub code_hash: Option<CodeHash>,
+}
+
+impl<T> IndexRows<T> {
+    /// How many corrupted rows `describe_corrupted` lists individually.
+    const DESCRIBED_ROWS: usize = 16;
+
+    /// The first corrupted rows, as hex key and value length, for a log line.
+    pub fn describe_corrupted(&self) -> String {
+        let mut out = self
+            .corrupted
+            .iter()
+            .take(Self::DESCRIBED_ROWS)
+            .map(|row| format!("{} (value {} bytes)", hex::encode(&row.key), row.value_len))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if self.corrupted.len() > Self::DESCRIBED_ROWS {
+            out.push_str(&format!(
+                ", and {} more",
+                self.corrupted.len() - Self::DESCRIBED_ROWS
+            ));
+        }
+        out
+    }
+}
+
 /// ReDb wraps a redb Database in Arc for thread-safe sharing.
 /// redb supports MVCC (multiple concurrent readers, single writer) internally,
 /// so multiple clones of ReDb can safely access the same database.
@@ -2013,8 +2059,8 @@ impl ReDb {
         })
     }
 
-    /// Write a raw contract-index row, bypassing the 32-byte value shape, so
-    /// tests can build the malformed rows the read paths must handle.
+    /// Write a raw contract-index row, bypassing the key and value shapes, so
+    /// tests can build the corrupted rows the read paths must handle.
     #[cfg(test)]
     pub(crate) fn insert_raw_contract_index_row(
         &self,
@@ -2042,34 +2088,34 @@ impl ReDb {
         Self::commit_guarded(txn)
     }
 
-    /// Load all contract index entries
+    /// Load all contract index entries. A corrupted index row is skipped,
+    /// reported in [`IndexRows::corrupted`] and left in ReDb.
     pub fn load_all_contract_index(
         &self,
-    ) -> Result<Vec<(ContractInstanceId, CodeHash)>, redb::Error> {
+    ) -> Result<IndexRows<(ContractInstanceId, CodeHash)>, redb::Error> {
         self.read_guarded(|txn| {
             let tbl = txn.open_table(CONTRACT_INDEX_TABLE)?;
 
-            let mut result = Vec::new();
+            let mut rows = Vec::new();
+            let mut corrupted = Vec::new();
             for entry in tbl.iter()? {
                 let (key, value) = entry?;
-                let key_bytes: [u8; 32] = key.value().try_into().map_err(|_| {
-                    redb::Error::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "Invalid ContractInstanceId length",
-                    ))
-                })?;
-                let value_bytes: [u8; 32] = value.value().try_into().map_err(|_| {
-                    redb::Error::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "Invalid CodeHash length",
-                    ))
-                })?;
-                result.push((
-                    ContractInstanceId::new(key_bytes),
-                    CodeHash::from(&value_bytes),
-                ));
+                match (
+                    <[u8; 32]>::try_from(key.value()),
+                    <[u8; 32]>::try_from(value.value()),
+                ) {
+                    (Ok(key_bytes), Ok(value_bytes)) => rows.push((
+                        ContractInstanceId::new(key_bytes),
+                        CodeHash::from(&value_bytes),
+                    )),
+                    (_, value_bytes) => corrupted.push(CorruptedIndexRow {
+                        key: key.value().to_vec(),
+                        value_len: value.value().len(),
+                        code_hash: value_bytes.ok().map(|v| CodeHash::from(&v)),
+                    }),
+                }
             }
-            Ok(result)
+            Ok(IndexRows { rows, corrupted })
         })
     }
 
@@ -2135,33 +2181,53 @@ impl ReDb {
         Self::commit_guarded(txn)
     }
 
-    /// Load all delegate index entries
-    pub fn load_all_delegate_index(&self) -> Result<Vec<(DelegateKey, CodeHash)>, redb::Error> {
+    /// Load all delegate index entries. A corrupted index row is skipped,
+    /// reported in [`IndexRows::corrupted`] and left in ReDb.
+    pub fn load_all_delegate_index(
+        &self,
+    ) -> Result<IndexRows<(DelegateKey, CodeHash)>, redb::Error> {
         self.read_guarded(|txn| {
             let tbl = txn.open_table(DELEGATE_INDEX_TABLE)?;
 
-            let mut result = Vec::new();
+            let mut rows = Vec::new();
+            let mut corrupted = Vec::new();
             for entry in tbl.iter()? {
                 let (key, value) = entry?;
                 let key_bytes = key.value();
-                if key_bytes.len() != 64 {
-                    continue; // Skip malformed entries
-                }
+                let value_bytes = <[u8; 32]>::try_from(value.value());
+                let (64, Ok(value_bytes)) = (key_bytes.len(), value_bytes) else {
+                    corrupted.push(CorruptedIndexRow {
+                        key: key_bytes.to_vec(),
+                        value_len: value.value().len(),
+                        code_hash: value_bytes.ok().map(|v| CodeHash::from(&v)),
+                    });
+                    continue;
+                };
                 let delegate_key_bytes: [u8; 32] = key_bytes[..32].try_into().unwrap();
                 let code_hash_bytes: [u8; 32] = key_bytes[32..].try_into().unwrap();
-                let value_bytes: [u8; 32] = value.value().try_into().map_err(|_| {
-                    redb::Error::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "Invalid CodeHash length",
-                    ))
-                })?;
 
                 let delegate_key =
                     DelegateKey::new(delegate_key_bytes, CodeHash::from(&code_hash_bytes));
-                result.push((delegate_key, CodeHash::from(&value_bytes)));
+                rows.push((delegate_key, CodeHash::from(&value_bytes)));
             }
-            Ok(result)
+            Ok(IndexRows { rows, corrupted })
         })
+    }
+
+    /// Write a raw delegate-index row, bypassing the key and value shapes, so
+    /// tests can build the corrupted rows the read paths must handle.
+    #[cfg(test)]
+    pub(crate) fn insert_raw_delegate_index_row(
+        &self,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), redb::Error> {
+        let txn = self.begin_write()?;
+        {
+            let mut tbl = txn.open_table(DELEGATE_INDEX_TABLE)?;
+            tbl.insert(key, value)?;
+        }
+        Self::commit_guarded(txn)
     }
 
     // ==================== Secrets Index Methods ====================
