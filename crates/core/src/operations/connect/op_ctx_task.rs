@@ -2440,9 +2440,8 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
                         && initial_ttl >= 2
                         && initial_uphill_budget >= MIN_REJECTED_FALLBACK_UPHILL_BUDGET
                         && initial_visited_bits <= MAX_REJECTED_FALLBACK_VISITED_BITS;
-                    if let Some(accept) =
-                        state.accept_rejected_joiner(&make_env(op_manager), rejected_backed)
-                    {
+                    let env = make_env(op_manager);
+                    if let Some(accept) = state.accept_rejected_joiner(&env, rejected_backed) {
                         tracing::info!(
                             tx = %incoming_tx,
                             failed_peer = ?failed_peer,
@@ -11331,43 +11330,9 @@ mod driver_timing_tests {
     #[test]
     fn drive_relay_connect_drops_estimator_clone_before_await() {
         // Pin that every `connect_forward_estimator.read().clone()` inside
-        // `drive_relay_connect` is scoped inside a synchronous block whose
-        // ACTUAL enclosing lexical block (tracked by balanced brace depth,
-        // skipping comments/strings) ends before any `.await`.
-        fn strip_comments_and_strings(src: &str) -> String {
-            let bytes = src.as_bytes();
-            let mut out = String::with_capacity(src.len());
-            let mut i = 0;
-            while i < bytes.len() {
-                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                    while i < bytes.len() && bytes[i] != b'\n' {
-                        i += 1;
-                    }
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    out.push('"');
-                    i += 1;
-                    while i < bytes.len() {
-                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                            i += 2;
-                            continue;
-                        }
-                        if bytes[i] == b'"' {
-                            out.push('"');
-                            i += 1;
-                            break;
-                        }
-                        i += 1;
-                    }
-                    continue;
-                }
-                out.push(bytes[i] as char);
-                i += 1;
-            }
-            out
-        }
-
+        // `drive_relay_connect_with_env` is scoped inside a synchronous block
+        // whose ACTUAL enclosing lexical block (tracked by balanced brace depth,
+        // skipping comments and literals) ends before any `.await`.
         fn slice_to_enclosing_block_end(after: &str) -> &str {
             let mut depth: i32 = 0;
             for (idx, ch) in after.char_indices() {
@@ -11386,7 +11351,7 @@ mod driver_timing_tests {
         }
 
         let src = include_str!("op_ctx_task.rs");
-        let prod = strip_comments_and_strings(
+        let prod = crate::contract::source_pin_util::strip_comments_and_literals(
             src.split("#[cfg(test)]")
                 .next()
                 .expect("op_ctx_task.rs has #[cfg(test)]"),
@@ -11396,12 +11361,13 @@ mod driver_timing_tests {
             .expect("drive_relay_connect_with_env exists");
         let open_brace = prod[fn_start..]
             .find('{')
-            .expect("drive_relay_connect has body")
+            .expect("drive_relay_connect_with_env has body")
             + fn_start
             + 1;
         let fn_body = slice_to_enclosing_block_end(&prod[open_brace..]);
 
         let needle = "connect_forward_estimator.read().clone()";
+        let call_needle = concat!("state.", "handle_request(");
         let mut search_from = 0;
         let mut clone_sites = 0;
         while let Some(pos) = fn_body[search_from..].find(needle) {
@@ -11414,8 +11380,8 @@ mod driver_timing_tests {
                 "estimator clone #{clone_sites} must be dropped before any `.await` in its enclosing lexical block"
             );
             assert!(
-                enclosing.contains("state.handle_request("),
-                "estimator clone #{clone_sites} must only live across state.handle_request"
+                enclosing.contains(call_needle),
+                "estimator clone #{clone_sites} must only live across handle_request"
             );
             search_from = abs + needle.len();
         }

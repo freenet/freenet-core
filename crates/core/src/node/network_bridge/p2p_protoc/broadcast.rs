@@ -273,6 +273,24 @@ impl P2pConnManager {
         }
     }
 
+    /// Returns `true` when an `is_retry` event arrives for a contract that was
+    /// already evicted under cap saturation or whose retry entry has expired
+    /// past `BROADCAST_RETRY_TTL`. Treating it as exhausted prevents an infinite
+    /// ~1 Hz retry loop under `>= MAX_BROADCAST_STREAK_ENTRIES + 1` saturation.
+    fn should_abort_stale_or_evicted_retry(
+        retries: &HashMap<freenet_stdlib::prelude::ContractKey, (u8, Instant)>,
+        key: &freenet_stdlib::prelude::ContractKey,
+        is_retry: bool,
+        now: Instant,
+    ) -> bool {
+        if !is_retry {
+            return false;
+        }
+        retries
+            .get(key)
+            .is_none_or(|(_, ts)| now.saturating_duration_since(*ts) >= Self::BROADCAST_RETRY_TTL)
+    }
+
     /// Advance a per-contract retry counter if it has not reached
     /// `MAX_BROADCAST_RETRIES`, resetting stale counters older than
     /// `BROADCAST_RETRY_TTL`. Returns `Some(attempt)` to schedule, or `None`
@@ -508,7 +526,12 @@ impl P2pConnManager {
             // cap saturation or expired past BROADCAST_RETRY_TTL, treat retries
             // as exhausted instead of re-inserting at attempt 1 (which would
             // loop indefinitely at ~1 Hz when >= 257 contracts saturate the map).
-            let next_attempt = if is_retry && !self.broadcast_retries.contains_key(&key) {
+            let next_attempt = if Self::should_abort_stale_or_evicted_retry(
+                &self.broadcast_retries,
+                &key,
+                is_retry,
+                now,
+            ) {
                 None
             } else {
                 Self::bound_broadcast_retries_map(&mut self.broadcast_retries, &key, now);
@@ -1903,5 +1926,36 @@ mod broadcast_fanout_cost_pin_tests {
             "stale entry past BROADCAST_RETRY_TTL must reset counter to 1"
         );
         assert_eq!(count, 1);
+
+        // Stale or evicted `is_retry` must abort (return true -> fall through to stash)
+        // rather than re-inserting at attempt 1 and looping at 1 Hz under saturation.
+        let evicted_k = make_key(777);
+        assert!(
+            P2pConnManager::should_abort_stale_or_evicted_retry(&retries, &evicted_k, true, t0),
+            "evicted key on is_retry=true must abort retry loop"
+        );
+        assert!(
+            !P2pConnManager::should_abort_stale_or_evicted_retry(&retries, &evicted_k, false, t0),
+            "fresh non-retry broadcast must proceed"
+        );
+        retries.insert(evicted_k, (1, t0));
+        assert!(
+            !P2pConnManager::should_abort_stale_or_evicted_retry(
+                &retries,
+                &evicted_k,
+                true,
+                t0 + Duration::from_secs(5),
+            ),
+            "in-flight unexpired retry must continue"
+        );
+        assert!(
+            P2pConnManager::should_abort_stale_or_evicted_retry(
+                &retries,
+                &evicted_k,
+                true,
+                t0 + P2pConnManager::BROADCAST_RETRY_TTL,
+            ),
+            "expired-but-unswept entry on is_retry=true must abort instead of resetting"
+        );
     }
 }
