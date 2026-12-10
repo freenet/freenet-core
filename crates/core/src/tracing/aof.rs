@@ -2002,11 +2002,22 @@ mod tests {
         prev_bytes.truncate(prev_bytes.len() - 4);
         DefaultEndian::write_u32(&mut prev_header, prev_bytes.len() as u32);
 
+        // Also verify forward/downgrade compatibility end-to-end through
+        // `LogFile::read_all_events`: a `NetLogMessage` whose `RouterSnapshot`
+        // carries extra strictly-appended trailing bytes (modeling a newer node
+        // appending fields after `get_lost_route_wait_success_total`) still
+        // decodes cleanly because `NetLogMessage::kind` is last and bincode
+        // allows trailing bytes.
+        let (mut future_header, mut future_bytes) = LogFile::encode_log(&good)?;
+        future_bytes.extend_from_slice(&[1u8, 99, 0, 0, 0, 0, 0, 0, 0]);
+        DefaultEndian::write_u32(&mut future_header, future_bytes.len() as u32);
+
         let mut payload = Vec::new();
         for (h, b) in [
             (good_header, good_bytes.clone()),
             (old_header, old_bytes),
             (prev_header, prev_bytes),
+            (future_header, future_bytes),
             (good_header, good_bytes),
         ] {
             payload.extend_from_slice(&h);
@@ -2017,8 +2028,8 @@ mod tests {
         let events = LogFile::read_all_events(&log_path).await?;
         assert_eq!(
             events.len(),
-            2,
-            "the pre-upgrade RouterSnapshot record is skipped, its neighbours are read"
+            3,
+            "the pre-upgrade RouterSnapshot records are skipped, while current and future-tail records are read"
         );
         Ok(())
     }
