@@ -1457,6 +1457,15 @@ impl Ring {
             .record_tx_start(tx, self.time_source.now());
     }
 
+    /// Record `tx`'s start and keep it while the returned pin lives. Operation
+    /// drivers hold it across their run so the terminal event's `elapsed_ms`
+    /// is the real duration even past the start-time map's 10 to 20 minute
+    /// retention.
+    pub(crate) fn pin_tx_start(&self, tx: Transaction) -> live_tx::TxStartPin {
+        self.live_tx_tracker
+            .pin_tx_start(tx, self.time_source.now())
+    }
+
     /// Local monotonic milliseconds elapsed since `tx` was first seen on this
     /// node, or `None` if `tx` was never recorded locally (#6707).
     pub(crate) fn tx_elapsed_ms_opt(&self, tx: Transaction) -> Option<u64> {

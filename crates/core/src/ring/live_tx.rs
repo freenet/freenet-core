@@ -35,6 +35,14 @@ struct TxStartTimes {
     rotated_at: Option<Instant>,
     retention: Duration,
     max_per_gen: usize,
+    /// Start times of transactions whose driver is still running, with the
+    /// number of live [`TxStartPin`]s for each. The generations above drop an
+    /// entry after 10 to 20 minutes (sooner when a generation fills), but a
+    /// GET with stream recovery, or any op over a slow link, can run longer.
+    /// Its terminal event then found no start and reported `elapsed_ms 0`.
+    /// An entry here lives exactly as long as the driver's pin, so it is
+    /// bounded by the number of running drivers.
+    pinned: HashMap<Transaction, (Instant, usize)>,
 }
 
 impl TxStartTimes {
@@ -45,6 +53,37 @@ impl TxStartTimes {
             rotated_at: None,
             retention,
             max_per_gen,
+            pinned: HashMap::new(),
+        }
+    }
+
+    /// Record `tx` like [`Self::record_start`] and hold its start time until
+    /// the matching [`Self::unpin`]. The pinned start is the first sighting:
+    /// an existing generation entry or pin wins over `now`.
+    fn pin(&mut self, tx: Transaction, now: Instant) {
+        if tx == *Transaction::NULL {
+            return;
+        }
+        if let Some((_, count)) = self.pinned.get_mut(&tx) {
+            *count += 1;
+            return;
+        }
+        self.record_start(tx, now);
+        let start = self
+            .current
+            .get(&tx)
+            .or_else(|| self.previous.get(&tx))
+            .copied()
+            .unwrap_or(now);
+        self.pinned.insert(tx, (start, 1));
+    }
+
+    fn unpin(&mut self, tx: Transaction) {
+        if let Some((_, count)) = self.pinned.get_mut(&tx) {
+            *count -= 1;
+            if *count == 0 {
+                self.pinned.remove(&tx);
+            }
         }
     }
 
@@ -92,6 +131,11 @@ impl TxStartTimes {
         if tx == *Transaction::NULL {
             return None;
         }
+        // A running driver's start is held until it ends, however long that
+        // is, so the age bound below does not apply to it.
+        if let Some((start, _)) = self.pinned.get(&tx) {
+            return Some(now.saturating_duration_since(*start));
+        }
         let rotated = self.rotated_at?;
         let since_rotation = now.saturating_duration_since(rotated);
         let max_age = self.retention.saturating_mul(2);
@@ -112,6 +156,21 @@ impl TxStartTimes {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.current.len() + self.previous.len()
+    }
+}
+
+/// Keeps a transaction's start time for telemetry `elapsed_ms` while held.
+/// Returned by [`LiveTransactionTracker::pin_tx_start`]; dropping it releases
+/// the start time to the ordinary two-generation retention.
+#[must_use = "the start time is kept only while the pin is held"]
+pub(crate) struct TxStartPin {
+    tx_start_times: Arc<Mutex<TxStartTimes>>,
+    tx: Transaction,
+}
+
+impl Drop for TxStartPin {
+    fn drop(&mut self) {
+        self.tx_start_times.lock().unpin(self.tx);
     }
 }
 
@@ -221,6 +280,25 @@ impl LiveTransactionTracker {
     /// preserve the original start timestamp.
     pub(crate) fn record_tx_start(&self, tx: Transaction, now: Instant) {
         self.tx_start_times.lock().record_start(tx, now);
+    }
+
+    /// Record `tx`'s start and keep it for as long as the returned pin lives.
+    ///
+    /// An operation driver holds the pin across its whole run, including the
+    /// emission of its terminal event, so that event reports the real
+    /// duration however long the run took. Without it the start falls out of
+    /// the generations after 10 to 20 minutes and the event reports 0.
+    pub(crate) fn pin_tx_start(&self, tx: Transaction, now: Instant) -> TxStartPin {
+        self.tx_start_times.lock().pin(tx, now);
+        TxStartPin {
+            tx_start_times: self.tx_start_times.clone(),
+            tx,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pinned_tx_starts_len(&self) -> usize {
+        self.tx_start_times.lock().pinned.len()
     }
 
     /// Return the local monotonic duration since `tx` was first recorded, or
@@ -636,6 +714,60 @@ mod tests {
         assert_eq!(
             tracker.tx_elapsed(tx, t0 + Duration::from_millis(125)),
             Some(Duration::from_millis(125))
+        );
+    }
+
+    /// A pinned start survives capacity rotation and the age bound, keeps the
+    /// first sighting, nests (the last pin releases), and ignores NULL.
+    #[test]
+    fn pinned_tx_start_survives_rotation_and_releases_with_the_last_pin() {
+        let retention = Duration::from_secs(60);
+        let mut table = TxStartTimes::new(retention, 2);
+        let t0 = Instant::now();
+        let long = Transaction::new::<GetMsg>();
+
+        // First sighting before the pin wins over the pin's `now`.
+        table.record_start(long, t0);
+        table.pin(long, t0 + Duration::from_secs(5));
+        table.pin(long, t0 + Duration::from_secs(6));
+
+        // Fill and rotate the generations several times over, then go well
+        // past twice the retention.
+        for i in 0..10u64 {
+            table.record_start(Transaction::new::<GetMsg>(), t0 + Duration::from_secs(i));
+        }
+        let late = t0 + Duration::from_secs(1_000);
+        table.record_start(Transaction::new::<GetMsg>(), late);
+        assert_eq!(table.elapsed(long, late), Some(Duration::from_secs(1_000)));
+
+        // One of two pins released: still held.
+        table.unpin(long);
+        assert_eq!(table.elapsed(long, late), Some(Duration::from_secs(1_000)));
+        // The last pin released: ordinary retention again, long gone.
+        table.unpin(long);
+        assert_eq!(table.elapsed(long, late), None);
+        assert!(table.pinned.is_empty());
+        // An unmatched unpin is a no-op.
+        table.unpin(long);
+
+        table.pin(*Transaction::NULL, t0);
+        assert!(table.pinned.is_empty(), "NULL is never pinned");
+    }
+
+    #[test]
+    fn tx_start_pin_releases_on_drop() {
+        let tracker = LiveTransactionTracker::new();
+        let tx = Transaction::new::<GetMsg>();
+        let t0 = Instant::now();
+        {
+            let _pin = tracker.pin_tx_start(tx, t0);
+            assert_eq!(tracker.pinned_tx_starts_len(), 1);
+        }
+        assert_eq!(tracker.pinned_tx_starts_len(), 0);
+        // The ordinary entry recorded by the pin is still there.
+        assert_eq!(
+            tracker.tx_elapsed(tx, t0 + Duration::from_millis(10)),
+            Some(Duration::from_millis(10))
         );
     }
 

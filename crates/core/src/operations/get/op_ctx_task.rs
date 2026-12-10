@@ -300,6 +300,10 @@ async fn run_client_get(
     subscribe: bool,
     blocking_subscribe: bool,
 ) {
+    // Held until this function returns, past the terminal event below, so
+    // that event's `elapsed_ms` is the real duration even for a GET that
+    // outlives the start-time map's retention (a 23 min GET reported 0).
+    let _tx_start_pin = op_manager.ring.pin_tx_start(client_tx);
     // RAII guard: clears the ops.get entry that the originator
     // loopback pushes via legacy process_message::GetMsg::Request
     // (#4066; full rationale in .claude/rules/operations.md).
@@ -4273,8 +4277,9 @@ async fn drive_sub_op_get(
     demand_origin: crate::ring::DemandOrigin,
 ) -> SubOpGetOutcome {
     // Anchor monotonic local start time on `tx` before per-attempt wire txs are
-    // minted so sub-op `GetEvent::ClientTerminal.elapsed_ms` is accurate (#6514).
-    op_manager.ring.record_tx_start(tx);
+    // minted so sub-op `GetEvent::ClientTerminal.elapsed_ms` is accurate (#6514),
+    // and hold it until the terminal event, however long the GET runs.
+    let _tx_start_pin = op_manager.ring.pin_tx_start(tx);
     let mut driver = sub_op_driver(op_manager, tx, instance_id, initial_target, pinned_only);
 
     let (loop_result, streaming_assembly) = drive_get_with_assembly_retry(

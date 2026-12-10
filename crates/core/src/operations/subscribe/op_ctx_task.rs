@@ -616,7 +616,9 @@ async fn drive_client_subscribe_inner(
     // Anchor monotonic local start time on `client_tx` at driver entry so
     // `SubscribeSuccess`, `SubscribeNotFound`, and `SubscribeTimeout` measure
     // the full client subscribe duration (#6514).
-    op_manager.ring.record_tx_start(client_tx);
+    // Held for the driver's whole run so its terminal event reports the
+    // real duration past the start-time map's retention.
+    let _tx_start_pin = op_manager.ring.pin_tx_start(client_tx);
     // Decide: local-completion, give up, or send to the network.
     // `prepare_initial_request` uses `client_tx` for its visited-peers
     // bloom filter seed and telemetry; this is fine because the bloom

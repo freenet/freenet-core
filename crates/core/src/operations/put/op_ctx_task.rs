@@ -431,7 +431,9 @@ async fn drive_client_put_inner(
     // Anchor monotonic local start time on `client_tx` before summary-first
     // probing or per-attempt wire txs run so `PutSuccess` and `PutFailure`
     // measure the full client PUT duration (#6514).
-    op_manager.ring.record_tx_start(client_tx);
+    // Held for the driver's whole run so its terminal event reports the
+    // real duration past the start-time map's retention.
+    let _tx_start_pin = op_manager.ring.pin_tx_start(client_tx);
     let key = contract.key();
 
     // Always send through send_and_await so process_message handles
