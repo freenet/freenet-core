@@ -958,11 +958,13 @@ async fn run_scenario(spec: Spec<'_>) -> Result<()> {
     };
 
     // Names and expectations. Container names count the gateway first.
-    let mut config = DockerNatConfig::default();
     // The harness would remove the containers, and the logs inside them, the
     // moment the network fails to form. `ScenarioCleanup` removes them instead,
     // after `write_artifacts` has copied the logs out (#6611).
-    config.cleanup_on_drop = false;
+    let config = DockerNatConfig {
+        cleanup_on_drop: false,
+        ..DockerNatConfig::default()
+    };
     let prefix = config.name_prefix.clone();
     let all: Vec<&Build> = std::iter::once(spec.gateway)
         .chain(spec.peers.iter().copied())
