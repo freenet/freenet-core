@@ -2274,10 +2274,9 @@ impl P2pConnManager {
                 ctx.sweep_ghost_ring_entries(&mut state, last_stats_log)
                     .await;
 
-                // Periodic cleanup of pending_op_results: remove entries where the
-                // receiver has been dropped (closed sender). This is a safety net for
-                // transactions that complete without emitting TransactionCompleted/TimedOut
-                // events, preventing unbounded HashMap growth.
+                // Periodic cleanup (every 60s): reap closed pending_op_results
+                // senders, idle reply_sources, orphaned client waiters, and
+                // expired broadcast_retries to prevent unbounded growth.
                 const PENDING_OP_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
                 if state.last_pending_op_cleanup.elapsed() > PENDING_OP_CLEANUP_INTERVAL {
                     let cleanup_now = Instant::now();
@@ -9398,9 +9397,18 @@ pub(crate) mod tests {
             + event_loop[start..]
                 .find("\n                }\n")
                 .expect("end");
+        let cleanup_block = &event_loop[start..end];
         assert!(
-            event_loop[start..end].contains("dispatch::sweep_reply_sources(&mut state"),
+            cleanup_block.contains("dispatch::sweep_reply_sources(&mut state"),
             "the periodic cleanup sweeps reply sources"
+        );
+        assert!(
+            cleanup_block.contains("dispatch::sweep_client_waiters(&mut state"),
+            "the periodic cleanup sweeps client waiters"
+        );
+        assert!(
+            cleanup_block.contains("ctx.sweep_expired_broadcast_retries("),
+            "the periodic cleanup sweeps expired broadcast retries"
         );
     }
 

@@ -243,6 +243,8 @@ impl P2pConnManager {
         incoming: &freenet_stdlib::prelude::ContractKey,
         now: Instant,
     ) {
+        static BROADCAST_RETRY_EVICTIONS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
         if retries.contains_key(incoming) || retries.len() < Self::MAX_BROADCAST_STREAK_ENTRIES {
             return;
         }
@@ -257,7 +259,38 @@ impl P2pConnManager {
                 .map(|(k, _)| *k)
             {
                 retries.remove(&evict_key);
+                let total = BROADCAST_RETRY_EVICTIONS
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                if total == 1 || total.is_power_of_two() {
+                    tracing::info!(
+                        evictions_at_cap = total,
+                        cap = Self::MAX_BROADCAST_STREAK_ENTRIES,
+                        "broadcast_retries hit contract cap; evicted oldest entry"
+                    );
+                }
             }
+        }
+    }
+
+    /// Advance a per-contract retry counter if it has not reached
+    /// `MAX_BROADCAST_RETRIES`, resetting stale counters older than
+    /// `BROADCAST_RETRY_TTL`. Returns `Some(attempt)` to schedule, or `None`
+    /// when retries are exhausted.
+    fn advance_broadcast_retry_entry(
+        retry_count: &mut u8,
+        last_retry_at: &mut Instant,
+        now: Instant,
+    ) -> Option<u8> {
+        if now.saturating_duration_since(*last_retry_at) >= Self::BROADCAST_RETRY_TTL {
+            *retry_count = 0;
+        }
+        *last_retry_at = now;
+        if *retry_count < Self::MAX_BROADCAST_RETRIES {
+            *retry_count += 1;
+            Some(*retry_count)
+        } else {
+            None
         }
     }
 
@@ -471,16 +504,19 @@ impl P2pConnManager {
             }
 
             let now = Instant::now();
-            Self::bound_broadcast_retries_map(&mut self.broadcast_retries, &key, now);
-            let (retry_count, last_retry_at) =
-                self.broadcast_retries.entry(key).or_insert((0, now));
-            if now.saturating_duration_since(*last_retry_at) >= Self::BROADCAST_RETRY_TTL {
-                *retry_count = 0;
-            }
-            *last_retry_at = now;
-            if *retry_count < Self::MAX_BROADCAST_RETRIES {
-                *retry_count += 1;
-                let attempt = *retry_count;
+            // If this is a retry for a contract that was already evicted under
+            // cap saturation or expired past BROADCAST_RETRY_TTL, treat retries
+            // as exhausted instead of re-inserting at attempt 1 (which would
+            // loop indefinitely at ~1 Hz when >= 257 contracts saturate the map).
+            let next_attempt = if is_retry && !self.broadcast_retries.contains_key(&key) {
+                None
+            } else {
+                Self::bound_broadcast_retries_map(&mut self.broadcast_retries, &key, now);
+                let (retry_count, last_retry_at) =
+                    self.broadcast_retries.entry(key).or_insert((0, now));
+                Self::advance_broadcast_retry_entry(retry_count, last_retry_at, now)
+            };
+            if let Some(attempt) = next_attempt {
                 tracing::info!(
                     contract = %key,
                     self_addr = %self_addr,
@@ -1816,16 +1852,56 @@ mod broadcast_fanout_cost_pin_tests {
             !retries.contains_key(&make_key(0)),
             "oldest entry must be evicted at capacity"
         );
+        let newest_key = make_key(P2pConnManager::MAX_BROADCAST_STREAK_ENTRIES + 19);
         assert!(
-            retries.contains_key(&make_key(P2pConnManager::MAX_BROADCAST_STREAK_ENTRIES + 19)),
+            retries.contains_key(&newest_key),
             "newest entry must be retained"
         );
 
-        // Once BROADCAST_RETRY_TTL elapses, sweep shrinks the map back to 0.
+        // Updating an already-present key at capacity must not evict another key.
+        let before_len = retries.len();
+        let next_oldest = make_key(20);
+        P2pConnManager::bound_broadcast_retries_map(&mut retries, &newest_key, t0);
+        assert_eq!(retries.len(), before_len);
+        assert!(retries.contains_key(&next_oldest));
+
+        // Just before BROADCAST_RETRY_TTL elapses, fresh entries remain retained.
+        let t_just_before = t0 + Duration::from_millis(20) + P2pConnManager::BROADCAST_RETRY_TTL
+            - Duration::from_secs(1);
+        P2pConnManager::sweep_expired_broadcast_retries_map(&mut retries, t_just_before);
+        assert_eq!(retries.len(), P2pConnManager::MAX_BROADCAST_STREAK_ENTRIES);
+
+        // Once BROADCAST_RETRY_TTL elapses, bound_broadcast_retries_map sweeps
+        // expired entries first instead of keeping stale keys.
         let t_after = t0
             + Duration::from_millis((P2pConnManager::MAX_BROADCAST_STREAK_ENTRIES + 20) as u64)
             + P2pConnManager::BROADCAST_RETRY_TTL;
-        P2pConnManager::sweep_expired_broadcast_retries_map(&mut retries, t_after);
+        let fresh_key = make_key(9999);
+        P2pConnManager::bound_broadcast_retries_map(&mut retries, &fresh_key, t_after);
         assert_eq!(retries.len(), 0);
+
+        // Inline stale-counter reset: an exhausted entry aged past BROADCAST_RETRY_TTL
+        // resets to attempt 1 instead of staying permanently exhausted.
+        let mut count = P2pConnManager::MAX_BROADCAST_RETRIES;
+        let mut last_ts = t0;
+        assert_eq!(
+            P2pConnManager::advance_broadcast_retry_entry(
+                &mut count,
+                &mut last_ts,
+                t0 + Duration::from_secs(5),
+            ),
+            None,
+            "unexpired exhausted entry must return None"
+        );
+        assert_eq!(
+            P2pConnManager::advance_broadcast_retry_entry(
+                &mut count,
+                &mut last_ts,
+                t0 + Duration::from_secs(5) + P2pConnManager::BROADCAST_RETRY_TTL,
+            ),
+            Some(1),
+            "stale entry past BROADCAST_RETRY_TTL must reset counter to 1"
+        );
+        assert_eq!(count, 1);
     }
 }
