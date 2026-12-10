@@ -4628,27 +4628,229 @@ async fn handle_peer_channel_message(
     Ok(())
 }
 
+/// Reports the closure to the event loop, then ends the connection's
+/// outbound queue. `dropped` is the number of commands the listener already
+/// dropped after the close; the total is logged once, here.
 async fn notify_transport_closed(
     sender: &Sender<ConnEvent>,
+    rx: &mut PeerConnChannelRecv,
     remote_addr: SocketAddr,
     error: TransportError,
     connection_id: u64,
     reason: crate::tracing::DisconnectReason,
+    mut dropped: usize,
 ) {
-    if sender
-        .send(ConnEvent::TransportClosed {
-            remote_addr,
-            error,
-            connection_id,
-            reason,
-        })
-        .await
-        .is_err()
-    {
+    let event = ConnEvent::TransportClosed {
+        remote_addr,
+        error,
+        connection_id,
+        reason,
+    };
+    // The connection is closing, so commands taken while this waits are
+    // dropped (and counted) rather than sent.
+    if !hand_over_conn_event(event, sender, rx, None, &mut dropped).await {
         tracing::debug!(
             remote = %remote_addr,
             "[CONN_LIFECYCLE] conn_events receiver dropped before handling closure event"
         );
+    }
+    report_dropped_commands(rx, remote_addr, dropped);
+}
+
+/// Closes the connection's outbound queue, counts the commands still in it,
+/// and logs once how many outbound commands the listener dropped after it
+/// stopped: `dropped` taken earlier, plus these. Closing first means nothing
+/// new can be reserved after it (a permit reserved before can still send).
+fn report_dropped_commands(rx: &mut PeerConnChannelRecv, remote_addr: SocketAddr, dropped: usize) {
+    rx.close();
+    let mut dropped = dropped;
+    while rx.try_recv().is_ok() {
+        dropped += 1;
+    }
+    #[cfg(test)]
+    DROPPED_AFTER_CLOSE.with(|count| count.set(count.get() + dropped));
+    if dropped > 0 {
+        tracing::info!(
+            to = %remote_addr,
+            dropped,
+            "[CONN_LIFECYCLE] Dropped outbound commands after the listener stopped"
+        );
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Total that `report_dropped_commands` reported on this thread, for tests.
+    static DROPPED_AFTER_CLOSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The listener's means of sending the commands on its outbound queue, used
+/// while it waits for room in `conn_events`.
+struct OutboundSend<'a> {
+    conn: &'a mut Box<dyn PeerConnectionApi>,
+    remote_addr: SocketAddr,
+    outbound_mix: &'a Arc<crate::node::network_bridge::outbound_message_mix::OutboundMix>,
+    propagation: &'a crate::operations::update::propagation_stats::PropagationSink,
+    native_wire: NativeWire,
+    transient_send_failures: &'a mut u64,
+    /// Set when a command fails with an error that closes the connection (a
+    /// failed send, or a `DropConnection` / `ClosedChannel` command). The
+    /// listener ends once the event it was holding has been handed over.
+    closed_by: Option<TransportError>,
+    /// Set when a command taken after `closed_by` also fails. Commands after
+    /// the close get the same best-effort pass that
+    /// `drain_pending_before_shutdown` gives them: each is attempted until
+    /// one fails, and the rest are dropped.
+    drain_stopped: bool,
+}
+
+/// What `OutboundSend::send` did with a command.
+enum CommandFate {
+    Attempted,
+    Dropped,
+}
+
+impl OutboundSend<'_> {
+    async fn send(&mut self, msg: Either<NetMessage, ConnEvent>) -> CommandFate {
+        if self.drain_stopped {
+            return CommandFate::Dropped;
+        }
+        let result = handle_peer_channel_message(
+            self.conn,
+            msg,
+            self.outbound_mix,
+            self.propagation,
+            self.native_wire,
+        )
+        .await;
+        let Err(error) = result else {
+            return CommandFate::Attempted;
+        };
+        if self.closed_by.is_some() {
+            tracing::debug!(
+                to = %self.remote_addr,
+                ?error,
+                "[CONN_LIFECYCLE] Error sending after the connection closed (expected)"
+            );
+            self.drain_stopped = true;
+        } else if error.closes_connection() {
+            tracing::debug!(
+                to = %self.remote_addr,
+                error = %error,
+                "[CONN_LIFECYCLE] Connection closed after channel command"
+            );
+            self.closed_by = Some(error);
+        } else {
+            warn_transient_send_failure(self.remote_addr, &error, self.transient_send_failures);
+        }
+        CommandFate::Attempted
+    }
+}
+
+/// Hands `event` to the event loop through `conn_events`. Returns false if
+/// the event loop's receiver is gone.
+///
+/// While `conn_events` is full the listener keeps taking commands off its
+/// outbound queue `rx`: with `outbound` it sends them on the connection, in
+/// queue order, until `OutboundSend::drain_stopped` is set (a send after the
+/// close failed), after which it drops them; without `outbound` (the
+/// connection is closing) it drops them. Each drop is added to `dropped`,
+/// which the caller reports once when the connection's listener ends
+/// (`report_dropped_commands`). The event loop waits up to 500 ms for
+/// room in `rx` when it sends to this peer, so a listener that waited on
+/// `conn_events` alone would leave the two tasks each waiting on the other's
+/// queue.
+///
+/// Inbound order is kept because the listener reads nothing more from the
+/// connection until `event` is handed over. Outbound order is kept because
+/// commands are taken from `rx` one at a time and each is sent before the
+/// next is taken.
+///
+/// While it waits the listener sends but does not poll `conn.recv()`, so the
+/// transport's ACK and resend handling for this connection pauses for the
+/// length of one wait.
+///
+/// Residual: a send of a taken command runs inside the wait, and until it
+/// returns neither `reserve` nor `rx` is polled. A transport send that stalls
+/// (congestion) therefore stalls the listener and, through the 500 ms
+/// timeout, the event loop's sends to this peer for that long, as the
+/// listener's main loop already does. That wait no longer depends on
+/// `conn_events`.
+async fn hand_over_conn_event(
+    event: ConnEvent,
+    conn_events: &Sender<ConnEvent>,
+    rx: &mut PeerConnChannelRecv,
+    mut outbound: Option<&mut OutboundSend<'_>>,
+    dropped: &mut usize,
+) -> bool {
+    // Room now: hand the event over at once, as the old `send().await` did,
+    // without building a `reserve` future. Neither path draws from an RNG
+    // (the wait below uses a biased select), so this split is not what keeps
+    // simulation runs reproducible; it keeps the common path as cheap as
+    // before.
+    let event = match conn_events.try_reserve() {
+        Ok(permit) => {
+            permit.send(event);
+            return true;
+        }
+        Err(mpsc::error::TrySendError::Closed(())) => return false,
+        Err(mpsc::error::TrySendError::Full(())) => event,
+    };
+    // One `reserve` future for the whole wait, so this listener keeps its
+    // place among the tasks waiting for room in `conn_events`.
+    let reserve = conn_events.reserve();
+    tokio::pin!(reserve);
+    let mut queue_open = true;
+    loop {
+        if !queue_open {
+            // Nothing more can arrive on `rx`, so waiting here holds up no
+            // sender.
+            return match reserve.await {
+                Ok(permit) => {
+                    permit.send(event);
+                    true
+                }
+                Err(_) => false,
+            };
+        }
+        // Biased toward `reserve` so the event goes as soon as there is room.
+        // The `rx` arm cannot starve it: `reserve` is polled first on every
+        // pass, and its arm ends the wait. Cancellation: `reserve` is never
+        // dropped while waiting (it is pinned outside the loop) and
+        // `rx.recv()` is cancel-safe, so no command or permit is lost.
+        tokio::select! {
+            biased;
+            permit = reserve.as_mut() => {
+                return match permit {
+                    Ok(permit) => {
+                        permit.send(event);
+                        true
+                    }
+                    Err(_) => false,
+                };
+            }
+            msg = rx.recv() => match msg {
+                // Residual (see the doc comment): this send runs with
+                // `reserve` and `rx` unpolled until it returns.
+                Some(msg) => match outbound.as_deref_mut() {
+                    Some(out) => {
+                        if let CommandFate::Dropped = out.send(msg).await {
+                            *dropped += 1;
+                        }
+                    }
+                    None => {
+                        // Dropping a `StreamSend` drops its `completion_tx`,
+                        // which the broadcast queue reads as not delivered
+                        // and which releases its permit.
+                        drop(msg);
+                        *dropped += 1;
+                    }
+                },
+                // The event loop dropped the queue's sender. The listener's
+                // main loop sees the same and ends after this hand-over.
+                None => queue_open = false,
+            },
+        }
     }
 }
 
@@ -4702,6 +4904,11 @@ async fn drain_pending_before_shutdown(
 ///
 /// IMPORTANT: Before exiting on any error path, we drain pending messages to prevent
 /// loss of messages that arrived during the select! wait.
+///
+/// Every event for the event loop (an inbound message, the native first-frame
+/// report, the closure report) goes through `hand_over_conn_event`. When
+/// `conn_events` is full, the listener keeps taking commands off `rx` while it
+/// waits there, because the event loop in turn waits for room in `rx`.
 // One more than clippy's default since #6143 added the propagation sink; the
 // arguments are this task's whole state, each passed once by its one spawn site.
 #[allow(clippy::too_many_arguments)]
@@ -4784,12 +4991,14 @@ async fn peer_connection_listener(
                             .await;
                             notify_transport_closed(
                                 &conn_events,
+                                &mut rx,
                                 remote_addr,
                                 error,
                                 connection_id,
                                 crate::tracing::DisconnectReason::NetworkError(
                                     "outbound_command_failed".into(),
                                 ),
+                                0,
                             )
                             .await;
                             return;
@@ -4808,12 +5017,14 @@ async fn peer_connection_listener(
                     // Channel disconnected means no more messages can arrive
                     notify_transport_closed(
                         &conn_events,
+                        &mut rx,
                         remote_addr,
                         TransportError::ConnectionClosed(remote_addr),
                         connection_id,
                         crate::tracing::DisconnectReason::Explicit(
                             "listener_channel_closed".into(),
                         ),
+                        0,
                     )
                     .await;
                     return;
@@ -4844,10 +5055,12 @@ async fn peer_connection_listener(
                                 drain_pending_before_shutdown(&mut rx, &mut conn, remote_addr, &outbound_mix, &propagation, native_wire).await;
                                 notify_transport_closed(
                                     &conn_events,
+                                    &mut rx,
                                     remote_addr,
                                     error,
                                     connection_id,
                                     crate::tracing::DisconnectReason::NetworkError("outbound_command_failed".into()),
+                                    0,
                                 )
                                 .await;
                                 return;
@@ -4862,12 +5075,14 @@ async fn peer_connection_listener(
                         // Channel closed means no more messages can arrive
                         notify_transport_closed(
                             &conn_events,
+                            &mut rx,
                             remote_addr,
                             TransportError::ConnectionClosed(remote_addr),
                             connection_id,
                             crate::tracing::DisconnectReason::Explicit(
                                 "listener_channel_closed".into(),
                             ),
+                            0,
                         )
                         .await;
                         return;
@@ -4907,34 +5122,71 @@ async fn peer_connection_listener(
                             // may not dequeue it for a while, and the zombie sweep
                             // must already see this transport as in use (#5654).
                             zombie_sweep::record_link_use_request(&link_use, &net_message, Instant::now());
+                            // Hand the message over while still sending
+                            // outbound (see `hand_over_conn_event`).
+                            let mut outbound = OutboundSend {
+                                conn: &mut conn,
+                                remote_addr,
+                                outbound_mix: &outbound_mix,
+                                propagation: &propagation,
+                                native_wire,
+                                transient_send_failures: &mut transient_send_failures,
+                                closed_by: None,
+                                drain_stopped: false,
+                            };
+                            // Commands dropped after a close, reported once
+                            // when the listener ends.
+                            let mut dropped = 0;
+                            let mut delivered = true;
                             if first_frame_pending {
                                 first_frame_pending = false;
-                                if conn_events
-                                    .send(ConnEvent::NativeFirstFrame {
-                                        remote_addr,
-                                        connection_id,
-                                    })
-                                    .await
-                                    .is_err()
-                                {
-                                    return;
-                                }
+                                let first_frame = ConnEvent::NativeFirstFrame {
+                                    remote_addr,
+                                    connection_id,
+                                };
+                                delivered = hand_over_conn_event(first_frame, &conn_events, &mut rx, Some(&mut outbound), &mut dropped).await;
                             }
-                            if conn_events
-                                .send(ConnEvent::InboundMessage(IncomingMessage::with_remote(
+                            if delivered {
+                                let inbound = ConnEvent::InboundMessage(IncomingMessage::with_remote(
                                     net_message,
                                     remote_addr,
-                                )))
-                                .await
-                                .is_err()
-                            {
+                                ));
+                                delivered = hand_over_conn_event(inbound, &conn_events, &mut rx, Some(&mut outbound), &mut dropped).await;
+                            }
+                            let OutboundSend { closed_by, drain_stopped, .. } = outbound;
+                            if !delivered {
                                 tracing::debug!(
                                     from = %remote_addr,
                                     "[CONN_LIFECYCLE] conn_events receiver dropped; stopping listener"
                                 );
                                 // Drain pending messages - they may still be sendable even if
                                 // the conn_events channel is closed
-                                drain_pending_before_shutdown(&mut rx, &mut conn, remote_addr, &outbound_mix, &propagation, native_wire).await;
+                                if !drain_stopped {
+                                    drain_pending_before_shutdown(&mut rx, &mut conn, remote_addr, &outbound_mix, &propagation, native_wire).await;
+                                }
+                                report_dropped_commands(&mut rx, remote_addr, dropped);
+                                return;
+                            }
+                            // A command taken while waiting closed the
+                            // connection: end as the main loop does, after the
+                            // message. The commands still queued continue the
+                            // best-effort pass that began during the wait,
+                            // unless a send in it already failed. (A closed
+                            // outbound queue is found by the next `try_recv`.)
+                            if let Some(error) = closed_by {
+                                if !drain_stopped {
+                                    drain_pending_before_shutdown(&mut rx, &mut conn, remote_addr, &outbound_mix, &propagation, native_wire).await;
+                                }
+                                notify_transport_closed(
+                                    &conn_events,
+                                    &mut rx,
+                                    remote_addr,
+                                    error,
+                                    connection_id,
+                                    crate::tracing::DisconnectReason::NetworkError("outbound_command_failed".into()),
+                                    dropped,
+                                )
+                                .await;
                                 return;
                             }
                         }
@@ -4956,10 +5208,12 @@ async fn peer_connection_listener(
                             ));
                             notify_transport_closed(
                                 &conn_events,
+                                &mut rx,
                                 remote_addr,
                                 transport_error,
                                 connection_id,
                                 crate::tracing::DisconnectReason::NetworkError("undecodable_message".into()),
+                                0,
                             )
                             .await;
                             return;
@@ -4988,7 +5242,7 @@ async fn peer_connection_listener(
                         // Label the disconnect (see disconnect_reason_for_close).
                         let reason = disconnect_reason_for_close(conn.close_reason());
                         drain_pending_before_shutdown(&mut rx, &mut conn, remote_addr, &outbound_mix, &propagation, native_wire).await;
-                        notify_transport_closed(&conn_events, remote_addr, error, connection_id, reason).await;
+                        notify_transport_closed(&conn_events, &mut rx, remote_addr, error, connection_id, reason, 0).await;
                         return;
                     }
                 }
@@ -5175,6 +5429,13 @@ impl Drop for EventLoopTimer {
         crate::config::GlobalTestMetrics::record_event_loop_event(self.0.elapsed());
     }
 }
+
+// Declared here, after the production code:
+// `event_loop_checks_records_and_sweeps_reply_sources` takes this file's
+// production code to end at the first `#[cfg(test)]` line followed by a `mod`
+// line, so a declaration near the top of the file would cut it short.
+#[cfg(test)]
+mod listener_backpressure_tests;
 
 #[cfg(test)]
 mod ring_transport_desync_tests {

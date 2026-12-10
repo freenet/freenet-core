@@ -103,6 +103,22 @@ stalling the entire event loop. This has caused 6+ production deadlocks:
   `OTEventRegister` siblings were converted too. Observed on a 0.2.75 peer and
   corroborated by a real-user diagnostic report on 0.2.74.
 
+## Two queues waited on in a cycle, with a timeout on one side
+
+A timeout on one side bounds each wait, so this shape stalls rather than
+deadlocks, but it does not remove the cycle.
+
+- **Listener <-> event loop queue cycle** (Dec 2026): two bounded channels
+  whose end tasks each wait to send into the other's form a cycle.
+  `peer_connection_listener` waited on `conn_events.send().await` and took
+  nothing off its outbound queue meanwhile; the event loop waits up to
+  500 ms for room in that queue on every send to the peer. With
+  `conn_events` full, each waited on the other, and each send to that peer
+  then waited for the full timeout. Fix: a task that waits to
+  send must keep servicing the queue it receives from while it waits
+  (`hand_over_conn_event`: one pinned `reserve()` in a biased select with
+  `rx.recv()`).
+
 ## Exception: same-runtime internal consumers
 
 `.send().await` on a bounded channel is acceptable when **all** of the
