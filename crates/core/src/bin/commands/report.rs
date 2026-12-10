@@ -723,9 +723,10 @@ fn redact_config(raw: &str) -> String {
 
 /// Replaces a value with [`REDACTED`], keeping the keys of a table.
 fn redact_value(value: &mut toml::Value) {
-    match value {
-        toml::Value::Table(table) => table.iter_mut().for_each(|(_, v)| redact_value(v)),
-        other => *other = toml::Value::String(REDACTED.to_string()),
+    if let toml::Value::Table(table) = value {
+        table.iter_mut().for_each(|(_, v)| redact_value(v));
+    } else {
+        *value = toml::Value::String(REDACTED.to_string());
     }
 }
 
