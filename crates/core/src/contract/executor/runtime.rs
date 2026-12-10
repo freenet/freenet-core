@@ -2501,6 +2501,54 @@ mod remove_contract_tests {
         );
     }
 
+    /// Eviction reclaims the instance's own `.wasm` even when the key it is
+    /// handed carries another code hash. `ContractKey` equality ignores the
+    /// code hash, so the hosting cache can hold a key whose code half is not
+    /// the one the instance was stored under; reclaiming by that hash left the
+    /// real blob on disk with no index row referencing it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remove_contract_reclaims_the_indexed_wasm_when_the_key_names_other_code() {
+        let (mut executor, contracts_dir, _temp) = build_disk_executor("mixed-key").await;
+        let (container_a, key_a) = make_contract(0x71, 0x72);
+        let (container_b, key_b) = make_contract(0x73, 0x74);
+        let params_a = container_a.params();
+        for container in [container_a, container_b] {
+            executor
+                .runtime
+                .contract_store
+                .store_contract(container)
+                .expect("store contract code");
+        }
+        executor
+            .state_store
+            .store(key_a, WrappedState::new(b"a".to_vec()), params_a)
+            .await
+            .expect("store contract state");
+
+        let mixed_key = ContractKey::from_id_and_code(*key_a.id(), *key_b.code_hash());
+        let outcome = executor
+            .reclaim_contract_storage(&mixed_key)
+            .await
+            .expect("reclaim must succeed");
+        assert_eq!(outcome, ReclaimOutcome::Full);
+
+        assert!(
+            !wasm_path(&contracts_dir, &key_a).exists(),
+            "the instance's own WASM must be reclaimed, not orphaned"
+        );
+        assert!(
+            wasm_path(&contracts_dir, &key_b).exists(),
+            "the other instance's WASM must be untouched"
+        );
+        assert_eq!(
+            executor
+                .runtime
+                .contract_store
+                .code_hash_from_id(key_b.id()),
+            Some(*key_b.code_hash())
+        );
+    }
+
     /// Double eviction is idempotent: a second `remove_contract` on an
     /// already-reclaimed contract is a harmless no-op, not an error.
     #[tokio::test(flavor = "multi_thread")]

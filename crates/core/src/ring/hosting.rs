@@ -4971,10 +4971,10 @@ impl HostingManager {
                 // WRONG one there: local-mode UPDATE wrote the client's key
                 // verbatim, so `fdev update`'s all-zero placeholder landed here.
                 // Restoring that gives a hosting-cache key whose code half is
-                // zeros, and `ContractStore::remove_contract` derives the blob
-                // path from `key.code_hash()` — so eviction never reclaims the
-                // real `.wasm` and the row stays wrong across every subsequent
-                // restart. Resolving here repairs that corpus in place; the
+                // zeros, and the row stays wrong across every subsequent
+                // restart. (`ContractStore::remove_contract` resolves the code
+                // hash from its own index, so eviction still reclaims the real
+                // `.wasm`.) Resolving here repairs that corpus in place; the
                 // persisted hash remains the fallback for an instance the
                 // contract store has no row for.
                 let code_hash = code_hash_lookup(&instance_id)
@@ -5152,10 +5152,10 @@ impl HostingManager {
                 // WRONG one there: local-mode UPDATE wrote the client's key
                 // verbatim, so `fdev update`'s all-zero placeholder landed here.
                 // Restoring that gives a hosting-cache key whose code half is
-                // zeros, and `ContractStore::remove_contract` derives the blob
-                // path from `key.code_hash()` — so eviction never reclaims the
-                // real `.wasm` and the row stays wrong across every subsequent
-                // restart. Resolving here repairs that corpus in place; the
+                // zeros, and the row stays wrong across every subsequent
+                // restart. (`ContractStore::remove_contract` resolves the code
+                // hash from its own index, so eviction still reclaims the real
+                // `.wasm`.) Resolving here repairs that corpus in place; the
                 // persisted hash remains the fallback for an instance the
                 // contract store has no row for.
                 let code_hash = code_hash_lookup(&instance_id)
@@ -11518,9 +11518,9 @@ mod restore_code_hash_repair_tests {
     //! A pre-fix binary could put a WRONG hash there — local-mode UPDATE wrote
     //! the client's key verbatim, so `fdev update`'s all-zero placeholder
     //! landed in the row. Restoring that verbatim gives a hosting-cache key
-    //! whose code half is zeros, and `ContractStore::remove_contract` derives
-    //! the blob path from `key.code_hash()`, so eviction never reclaims the
-    //! real `.wasm` and the bad row survives every subsequent restart.
+    //! whose code half is zeros, and the bad row survives every subsequent
+    //! restart. (`ContractStore::remove_contract` resolves the code hash from
+    //! its own index, so eviction reclaims the real `.wasm` either way.)
     //!
     //! So the load path must prefer the contract store's instance->code row.
     //! These tests are the guard for that, and they need no WASM engine: the
@@ -11573,7 +11573,7 @@ mod restore_code_hash_repair_tests {
             restored.code_hash(),
             &CodeHash::new(REAL_CODE_HASH),
             "the persisted placeholder must be repaired from the contract index, \
-             or eviction computes the blob path from zeros and leaks the .wasm"
+             or the restored hosting-cache key keeps an all-zero code hash"
         );
     }
 
