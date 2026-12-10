@@ -52,6 +52,9 @@ use tokio::time::Instant;
 /// commits. The receive drivers check this cache first.
 pub(crate) struct BroadcastDedupCache {
     /// Per-contract dedup entries, newest at back, bounded by an O(1) LRU cap.
+    /// A single `parking_lot::Mutex<LruCache>` is safe on the receive hot path
+    /// because payload hashing, eviction drops, and cap logging all run outside
+    /// the lock, keeping critical sections to an O(1) lookup plus <=64 u64 comparisons.
     entries: Mutex<LruCache<ContractKey, VecDeque<DedupEntry>>>,
     /// Total contracts evicted due to hitting `DEDUP_MAX_CONTRACTS` (release visibility).
     evictions_at_cap: AtomicU64,
@@ -180,7 +183,8 @@ impl BroadcastDedupCache {
     /// Remove all dedup entries for a contract (e.g. when evicted from hosting
     /// or re-stored from a fetched state).
     pub fn remove_contract(&self, key: &ContractKey) {
-        self.entries.lock().pop(key);
+        let removed = self.entries.lock().pop(key);
+        drop(removed);
     }
 
     /// Drop expired dedup entries across all contracts and remove contracts
@@ -189,24 +193,32 @@ impl BroadcastDedupCache {
     /// `now` must come from the same `TimeSource` passed to `check_and_insert`
     /// (`interest_manager.now()`), so injected simulation clocks stay aligned.
     pub fn sweep_expired(&self, now: Instant) -> usize {
-        let mut entries = self.entries.lock();
         let mut emptied = Vec::new();
-        for (key, queue) in entries.iter_mut() {
-            while let Some(front) = queue.front() {
-                if now.saturating_duration_since(front.inserted_at) > DEDUP_TTL {
-                    queue.pop_front();
-                } else {
-                    break;
+        let mut dropped_queues = Vec::new();
+        {
+            let mut entries = self.entries.lock();
+            for (key, queue) in entries.iter_mut() {
+                while let Some(front) = queue.front() {
+                    if now.saturating_duration_since(front.inserted_at) > DEDUP_TTL {
+                        queue.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if queue.is_empty() {
+                    emptied.push(*key);
                 }
             }
-            if queue.is_empty() {
-                emptied.push(*key);
+            dropped_queues.reserve(emptied.len());
+            for key in &emptied {
+                if let Some(queue) = entries.pop(key) {
+                    dropped_queues.push(queue);
+                }
             }
         }
         let removed = emptied.len();
-        for key in emptied {
-            entries.pop(&key);
-        }
+        drop(dropped_queues);
+        drop(emptied);
         removed
     }
 
@@ -4842,32 +4854,53 @@ mod broadcast_dedup_forget_tests {
     fn check_and_insert_caps_distinct_contracts_via_lru_and_sweeps_to_zero() {
         let cache = BroadcastDedupCache::new();
         let t0 = Instant::now();
-        let overflow = 25usize;
-        let mut first_key = None;
-        let mut last_key = None;
-        for i in 0..(super::DEDUP_MAX_CONTRACTS + overflow) {
+        let make_key = |i: usize| {
             let mut id_bytes = [0u8; 32];
             id_bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
-            let k = ContractKey::from_id_and_code(
+            ContractKey::from_id_and_code(
                 ContractInstanceId::new(id_bytes),
                 CodeHash::new([0x55; 32]),
-            );
-            if i == 0 {
-                first_key = Some(k);
-            }
-            last_key = Some(k);
-            assert!(!cache.check_and_insert(&k, b"p", true, t0));
+            )
+        };
+
+        // Fill exactly to capacity.
+        for i in 0..super::DEDUP_MAX_CONTRACTS {
+            assert!(!cache.check_and_insert(&make_key(i), b"p", true, t0));
         }
         assert_eq!(cache.len(), super::DEDUP_MAX_CONTRACTS);
-        assert_eq!(cache.evictions_at_cap(), overflow as u64);
+        assert_eq!(cache.evictions_at_cap(), 0);
 
-        // Oldest contract was evicted by LRU; newest contract is retained and
-        // deduplicates repeats at capacity without incrementing evictions.
-        let oldest = first_key.unwrap();
-        let newest = last_key.unwrap();
-        assert!(!cache.entries.lock().contains(&oldest));
-        assert!(cache.check_and_insert(&newest, b"p", true, t0));
-        assert_eq!(cache.evictions_at_cap(), overflow as u64);
+        // Re-touch key 0 so LRU promotes it ahead of key 1 (distinguishes LRU from FIFO).
+        let promoted = make_key(0);
+        let lru_victim = make_key(1);
+        assert!(cache.check_and_insert(&promoted, b"p", true, t0));
+
+        // Insert one more distinct contract: key 1 must be evicted while key 0 survives.
+        let overflow_key = make_key(super::DEDUP_MAX_CONTRACTS);
+        assert!(!cache.check_and_insert(&overflow_key, b"p", true, t0));
+        assert_eq!(cache.len(), super::DEDUP_MAX_CONTRACTS);
+        assert_eq!(cache.evictions_at_cap(), 1);
+        assert!(
+            cache.entries.lock().contains(&promoted),
+            "re-touched key must survive LRU eviction"
+        );
+        assert!(
+            !cache.entries.lock().contains(&lru_victim),
+            "least-recently-used key must be evicted at capacity"
+        );
+        assert!(cache.check_and_insert(&overflow_key, b"p", true, t0));
+        assert_eq!(cache.evictions_at_cap(), 1);
+
+        // Per-contract queue cap (DEDUP_MAX_ENTRIES_PER_CONTRACT = 64):
+        // inserting 65 distinct payloads into one contract evicts the oldest payload.
+        for j in 0..=super::DEDUP_MAX_ENTRIES_PER_CONTRACT {
+            let payload = format!("payload-{j}");
+            assert!(!cache.check_and_insert(&promoted, payload.as_bytes(), true, t0));
+        }
+        assert!(
+            !cache.check_and_insert(&promoted, b"payload-0", true, t0),
+            "oldest payload must be evicted once per-contract queue exceeds cap"
+        );
 
         // Once expired, sweep_expired shrinks the cache back to 0.
         let t_later = t0 + super::DEDUP_TTL + std::time::Duration::from_secs(1);

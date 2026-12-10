@@ -1462,7 +1462,7 @@ pub struct InterestManager<T: TimeSource> {
     /// Throttle timestamps for proactive summary notifications.
     /// After applying a broadcast update, we notify interested peers of our new summary
     /// so they can skip sending us data we already have. Bounded LRU so unhosted or
-    /// churned contract keys cannot grow it without limit; expired entries (>100ms)
+    /// churned contract keys cannot grow it without limit; expired entries (>=100ms)
     /// are also pruned during periodic interest sweeps.
     summary_notify_timestamps: Mutex<LruCache<ContractKey, Instant>>,
 

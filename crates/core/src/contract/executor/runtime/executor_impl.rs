@@ -822,6 +822,9 @@ where
                                 if let Some(set) = &applied_payloads {
                                     set.reset(&key);
                                 }
+                                if let Some(op_manager) = &self.op_manager {
+                                    op_manager.broadcast_dedup_cache.remove_contract(&key);
+                                }
                                 self.stored_state_verified
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
@@ -1481,6 +1484,9 @@ where
             if recovery_performed {
                 if let Some(set) = &applied_payloads {
                     set.reset(&key);
+                }
+                if let Some(op_manager) = &self.op_manager {
+                    op_manager.broadcast_dedup_cache.remove_contract(&key);
                 }
             }
             // Forget the verified record before the write so a failed commit cannot

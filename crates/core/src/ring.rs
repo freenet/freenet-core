@@ -1529,14 +1529,36 @@ impl Ring {
             .retain(|k, _| hosted_set.contains(k));
     }
 
-    /// Periodic wrapper that avoids querying `hosting_contract_keys()` when
-    /// `contract_connect_backoff` is already empty.
+    /// Periodic wrapper that checks only the keys present in `contract_connect_backoff`
+    /// against `is_hosting_contract`, avoiding both cloning the full hosted set and
+    /// racing a concurrent `record_contract_connect_attempt` on a newly hosted contract.
     fn prune_stale_contract_connect_backoff(&self) {
-        if self.contract_connect_backoff.lock().is_empty() {
+        let candidates: Vec<(ContractKey, Instant)> = {
+            let backoff = self.contract_connect_backoff.lock();
+            if backoff.is_empty() {
+                return;
+            }
+            backoff
+                .iter()
+                .map(|(k, state)| (*k, state.last_attempt))
+                .collect()
+        };
+        let stale: Vec<(ContractKey, Instant)> = candidates
+            .into_iter()
+            .filter(|(k, _)| !self.is_hosting_contract(k))
+            .collect();
+        if stale.is_empty() {
             return;
         }
-        let hosted = self.hosting_contract_keys();
-        self.prune_contract_connect_backoff(&hosted);
+        let mut backoff = self.contract_connect_backoff.lock();
+        for (key, seen_at) in stale {
+            if backoff
+                .get(&key)
+                .is_some_and(|state| state.last_attempt == seen_at)
+            {
+                backoff.remove(&key);
+            }
+        }
     }
 
     /// Periodic task: when this peer is a subscription root for a contract,
@@ -9323,7 +9345,7 @@ mod k_closest_source_tests {
         ring.record_contract_connect_attempt(&evicted);
         assert_eq!(ring.contract_connect_backoff.lock().len(), 2);
 
-        // `prune_stale_contract_connect_backoff` reads real `hosting_contract_keys()`
+        // `prune_stale_contract_connect_backoff` checks real hosting membership
         // and must retain `kept` while dropping `evicted`.
         ring.prune_stale_contract_connect_backoff();
         {
@@ -9332,6 +9354,7 @@ mod k_closest_source_tests {
             assert!(backoff.contains_key(&kept));
             assert!(!backoff.contains_key(&evicted));
         }
+        assert!(ring.is_in_contract_connect_backoff(&kept));
 
         // Passing an empty hosted slice clears all remaining entries.
         ring.prune_contract_connect_backoff(&[]);
@@ -9347,11 +9370,14 @@ mod k_closest_source_tests {
             src,
             "async fn contract_directed_connects(ring: Arc<Self>, interval: Duration) {",
         );
-        let prune_at = directed_body
-            .find("ring.prune_contract_connect_backoff(&contracts);")
+        let directed_lines: Vec<&str> = directed_body.lines().map(str::trim).collect();
+        let prune_at = directed_lines
+            .iter()
+            .position(|l| *l == "ring.prune_contract_connect_backoff(&contracts);")
             .expect("contract_directed_connects must prune contract_connect_backoff");
-        let empty_skip_at = directed_body
-            .find("if contracts.is_empty()")
+        let empty_skip_at = directed_lines
+            .iter()
+            .position(|l| l.starts_with("if contracts.is_empty()"))
             .expect("contract_directed_connects checks contracts.is_empty()");
         assert!(
             prune_at < empty_skip_at,
@@ -9363,7 +9389,9 @@ mod k_closest_source_tests {
             "async fn periodic_ring_cleanup_loop(ring: Arc<Self>) {",
         );
         assert!(
-            cleanup_body.contains("ring.prune_stale_contract_connect_backoff();"),
+            cleanup_body
+                .lines()
+                .any(|l| l.trim() == "ring.prune_stale_contract_connect_backoff();"),
             "periodic_ring_cleanup_loop must call prune_stale_contract_connect_backoff"
         );
     }

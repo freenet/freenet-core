@@ -3340,8 +3340,8 @@ async fn garbage_cleanup_task(
                 }
 
 
-                // Periodically clean up stale pending_contract_fetches entries.
-                // Entries older than 2x cooldown are removed to prevent unbounded growth.
+                // Periodically clean up stale pending_contract_fetches and
+                // expired BroadcastDedupCache entries every 60s.
                 if tick_count % 12 == 0 {
                     let cooldown_ms = crate::operations::update::CONTRACT_FETCH_COOLDOWN_MS;
                     let now_ms = crate::config::GlobalSimulationTime::read_time_ms();
@@ -7350,9 +7350,10 @@ mod tests {
         );
         assert_eq!(op_manager.broadcast_dedup_cache.len(), 1);
 
-        // Advance tokio time past one 60s GC cycle WITHOUT advancing mock_time:
-        // garbage_cleanup_task must use the injected clock and keep `old_key`.
-        tokio::time::advance(Duration::from_secs(65)).await;
+        // Advance tokio time past TWO 60s GC cycles (125s -> tick 24 at T0 + 120s > DEDUP_TTL)
+        // WITHOUT advancing mock_time: if GC mistakenly used `tokio::time::Instant::now()`,
+        // tick 24 would see age 120s > 60s and prematurely evict `old_key`.
+        tokio::time::advance(Duration::from_secs(125)).await;
         tokio::task::yield_now().await;
         assert_eq!(
             op_manager.broadcast_dedup_cache.len(),
