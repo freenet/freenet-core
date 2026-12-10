@@ -519,6 +519,18 @@ mod tests {
         );
 
         let apps_slice = &html[apps_panel..diag_panel];
+        // Apps first: on a fresh install the import card (for users moving off
+        // a hosted node) is not the first thing to act on.
+        let apps_pos = apps_slice
+            .find("Apps and permissions")
+            .expect("apps card in the Apps panel");
+        let import_pos = apps_slice
+            .find("Import your data")
+            .expect("import card in the Apps panel");
+        assert!(
+            apps_pos < import_pos,
+            "the Apps and permissions card must come before Import your data"
+        );
         let diag_slice = &html[diag_panel..];
         assert!(
             apps_slice.contains("Freenet Links")
@@ -676,6 +688,42 @@ mod tests {
     };
     use crate::transport::metrics::TransportSnapshot;
     use std::net::SocketAddr;
+
+    #[test]
+    fn nat_failures_note_only_when_some_attempts_failed() {
+        const NOTE: &str = "Failed attempts are normal";
+        let html_for = |successes: u64, attempts: u64| {
+            let mut snap = base_snapshot();
+            snap.nat_stats.attempts = attempts as _;
+            snap.nat_stats.successes = successes as _;
+            build_status_card(&Some(snap))
+        };
+        assert!(html_for(3, 10).contains(NOTE), "some failures: note shown");
+        assert!(
+            !html_for(10, 10).contains(NOTE),
+            "no failures: the note would describe failures that did not happen"
+        );
+        let all_failed = html_for(0, 10);
+        assert!(
+            !all_failed.contains(NOTE),
+            "all failed: the port-forward advice applies instead"
+        );
+        assert!(all_failed.contains("nat-advice"));
+    }
+
+    #[test]
+    fn external_address_comes_with_the_ip_visibility_note() {
+        let mut snap = base_snapshot();
+        snap.external_address = Some("203.0.113.7:31337".parse().unwrap());
+        let html = build_status_card(&Some(snap));
+        assert!(html.contains("Peers you connect to can see your IP address"));
+        assert!(html.contains("not an anonymity network"));
+        let html = build_status_card(&Some(base_snapshot()));
+        assert!(
+            !html.contains("can see your IP address"),
+            "the note belongs with the external address line"
+        );
+    }
 
     #[test]
     fn compile_isolation_banners_say_exactly_what_is_happening() {

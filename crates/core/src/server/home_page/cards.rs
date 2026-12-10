@@ -468,7 +468,10 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
             a = snap.nat_stats.attempts,
             recent = recent,
             verdict = verdict,
-            note = if all_failed {
+            // Only when some attempts failed but not all: with no failures the
+            // note would describe something that did not happen, and when all
+            // failed the port-forward advice applies instead.
+            note = if all_failed || snap.nat_stats.successes >= snap.nat_stats.attempts {
                 ""
             } else {
                 r#"<p class="muted-hint">Failed attempts are normal: many peers sit behind routers that block unsolicited connections, and your node keeps trying others.</p>"#
