@@ -69,15 +69,10 @@ slow-timeout = { period = "300s", terminate-after = 2 }
 filter = "test(lattice_probe_does_not_grow_degree_with_uptime)"
 slow-timeout = { period = "300s", terminate-after = 2 }
 
-# PUT stop rule: 24-node simulations that each move a streamed state (the
-# first test two 1.2 MB runs, taking about 4 minutes locally; the
-# under-connected-relay test, three runs taking 4 to 7.5 minutes locally. Both
-# are close to or over the default 240s cap on a slower runner).
-# retries = 0: a deterministic simulation, and three attempts would use most of
-# the Simulation job.
+# PUT stop rule: deterministic 5- and 6-peer simulations (~3.5 s in debug).
+# retries = 0: deterministic simulations must not mask flakes via retry.
 [[profile.ci.overrides]]
 filter = "test(test_streamed_put_continues_while_a_closer_peer_exists) | test(test_streamed_put_does_not_stop_at_an_under_connected_relay)"
-slow-timeout = { period = "300s", terminate-after = 3 }
 retries = 0
 
 # Mixed-version interop (freenet-ping-app, mixed_version_test.rs). Each test
