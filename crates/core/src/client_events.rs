@@ -3770,9 +3770,10 @@ mod disconnect_and_refusal_tests {
         .await;
         assert_eq!(started_with_subscribe(other), vec![false]);
 
-        let small = h.op_manager.streaming_threshold;
+        // The streaming decision counts state plus contract code and
+        // parameters, so a state of the threshold's own size would stream.
         let _outcome = process_open_request(
-            OpenRequest::new(busy, Box::new(plain_put(small))),
+            OpenRequest::new(busy, Box::new(plain_put(1))),
             h.op_manager.clone(),
             None,
         )
@@ -3781,7 +3782,7 @@ mod disconnect_and_refusal_tests {
         assert_eq!(
             started_with_subscribe(busy),
             vec![false],
-            "a PUT at the streaming threshold does not stream and is not capped"
+            "a PUT below the streaming threshold is not capped"
         );
         drop(held);
     }
