@@ -2454,6 +2454,53 @@ mod remove_contract_tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reclaim_contract_storage_clears_corrupted_state_recovery_guard() {
+        let (mut executor, _contracts_dir, _temp) = build_disk_executor("recovery-guard").await;
+        let (container, key) = make_contract(0x51, 0x52);
+        let (_, other_key) = make_contract(0x53, 0x54);
+        let params = container.params();
+        let state = WrappedState::new(b"payload".to_vec());
+
+        executor
+            .runtime
+            .contract_store
+            .store_contract(container)
+            .expect("store contract code");
+        executor
+            .state_store
+            .store(key, state, params)
+            .await
+            .expect("store contract state");
+
+        {
+            let mut guard = executor
+                .recovery_guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.insert(key);
+            guard.insert(other_key);
+        }
+
+        executor
+            .reclaim_contract_storage(&key)
+            .await
+            .expect("reclaim must succeed");
+
+        let guard = executor
+            .recovery_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !guard.contains(&key),
+            "reclaim_contract_storage must remove evicted contract from recovery_guard"
+        );
+        assert!(
+            guard.contains(&other_key),
+            "unrelated contract must remain in recovery_guard"
+        );
+    }
+
     /// Double eviction is idempotent: a second `remove_contract` on an
     /// already-reclaimed contract is a harmless no-op, not an error.
     #[tokio::test(flavor = "multi_thread")]
