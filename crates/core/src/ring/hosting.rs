@@ -767,23 +767,20 @@ pub(crate) struct SubscriptionLease {
     pub expires_at: Instant,
     /// Most recent state update observed (for dashboard display).
     pub last_updated: Option<Instant>,
-    /// The lease is PROVISIONAL: no upstream is known to have registered us.
-    /// Either it was answered through the bootstrap-gateway
+    /// The lease is PROVISIONAL: it was answered through the bootstrap-gateway
     /// fallback of an empty-ring node, and a gateway that does not hold us as
     /// a ring connection cannot register us as its downstream subscriber, so
-    /// no UPDATE reaches us through it (#2524), or it was installed by a local
-    /// hit that answered a downstream from our own copy without contacting any
-    /// upstream (`subscribe_without_upstream`, #6579). `contracts_needing_renewal`
+    /// no UPDATE reaches us through it (#2524). `contracts_needing_renewal`
     /// renews a provisional lease early, through the ring (the renewal loop
     /// only runs with a ring connection), instead of waiting for it to near
     /// expiry.
     ///
     /// The mark persists until a genuine repair: a `Subscribed` from an
     /// upstream reached over the ring, or a root-satisfied renewal (a root has
-    /// no upstream). It is deliberately NOT aged out: a forwarded
-    /// host-formation calls `ring.subscribe`, which extends the lease without
-    /// clearing the mark, so an aged-out mark could leave a lease that never
-    /// gets an UPDATE and never re-subscribes upstream. Its cost is bounded by cadence
+    /// no upstream). It is deliberately NOT aged out: other paths keep the
+    /// lease alive (`ring.subscribe` from host-formation, on every downstream
+    /// renewal), so an aged-out mark would leave a lease that never gets an
+    /// UPDATE and never re-subscribes upstream. Its cost is bounded by cadence
     /// instead: see `provisional_attempted_at`.
     pub provisional: bool,
     /// When the renewal loop last considered this provisional lease. A
@@ -2349,46 +2346,31 @@ impl HostingManager {
     }
 
     /// Lease handling for a host that answered a downstream SUBSCRIBE from its
-    /// own copy (a local hit), where no upstream was contacted (#6579).
+    /// own copy (a local hit) without contacting any upstream, when the
+    /// renewal loop is meant to renew this contract toward the key (#6579,
+    /// #5892).
     ///
-    /// A live lease is left exactly as it is. Extending it here let downstream
-    /// renewals (about every 6 minutes against an 8-minute lease) keep the
-    /// lease from ever nearing expiry, so this host never renewed toward its
-    /// own upstream and its part of the update mesh never joined the hosts
-    /// nearer the key (#5892). With the lease untouched, the renewal loop
-    /// renews it upstream near expiry like any other in-use lease.
-    ///
-    /// With no live lease, one is installed and marked provisional: nothing
-    /// upstream has registered this node, so the renewal loop subscribes
-    /// toward the key at once (`provisional_renewal_due`). A `Subscribed` from
-    /// a ring upstream or a root-satisfied renewal clears the mark. Returns
-    /// whether a lease was installed.
+    /// A live lease is left as it is. Extending it on each downstream renewal
+    /// (about every 6 minutes against an 8-minute lease) kept it from ever
+    /// reaching the renewal window, so the host never renewed toward the key
+    /// and its part of the update mesh stayed apart from the hosts nearer the
+    /// key. With the lease untouched, the renewal loop renews it upstream near
+    /// expiry like any other in-use lease. With no live lease, a fresh one is
+    /// installed as [`Self::subscribe`] would. Returns whether a lease was
+    /// installed.
     pub fn subscribe_without_upstream(&self, contract: ContractKey) -> bool {
-        use dashmap::mapref::entry::Entry;
         let now = self.time_source.now();
-        let expires_at = now + SUBSCRIPTION_LEASE_DURATION;
-        match self.active_subscriptions.entry(contract) {
-            Entry::Occupied(e) if e.get().expires_at > now => false,
-            Entry::Occupied(mut e) => {
-                // An expired lease not yet swept: same as no lease. Keep
-                // `subscribed_since` / `last_updated` as `subscribe` does.
-                let lease = e.get_mut();
-                lease.expires_at = expires_at;
-                lease.provisional = true;
-                lease.provisional_attempted_at = None;
-                true
-            }
-            Entry::Vacant(e) => {
-                e.insert(SubscriptionLease {
-                    subscribed_since: now,
-                    expires_at,
-                    last_updated: None,
-                    provisional: true,
-                    provisional_attempted_at: None,
-                });
-                true
-            }
+        if self
+            .active_subscriptions
+            .get(&contract)
+            .is_some_and(|lease| lease.expires_at > now)
+        {
+            return false;
         }
+        // A concurrent `subscribe` between the check and here only extends the
+        // lease, which is what that caller wanted anyway.
+        self.subscribe(contract);
+        true
     }
 
     /// Record whether the subscription to `contract` was last answered through
@@ -6561,8 +6543,9 @@ mod tests {
     /// #2524: an unrepaired provisional lease is due early at most once per
     /// PROVISIONAL_RETRY_INTERVAL after the renewal loop considers it, and the
     /// mark never ages out: a lease kept alive by other `subscribe()` calls
-    /// (host-formation refreshes it on every downstream renewal) keeps being
-    /// retried at the cadence for as long as it stays unrepaired. Re-marking
+    /// (a forwarded host-formation refreshes it on every downstream renewal)
+    /// keeps being retried at the cadence for as long as it stays unrepaired.
+    /// Re-marking
     /// does not reset the cadence; a repair (clear) does.
     #[test]
     fn provisional_lease_retries_at_the_cadence_until_repaired() {
@@ -6609,6 +6592,48 @@ mod tests {
             vec![key],
             "a repair resets the cadence; a later bootstrap answer is due at once"
         );
+    }
+
+    /// #6579: `subscribe_without_upstream` leaves a live lease untouched and
+    /// installs a fresh one when there is none, or when the old one has
+    /// expired but not yet been swept.
+    #[test]
+    fn subscribe_without_upstream_never_extends_a_live_lease() {
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        let manager = HostingManager::with_time_source(
+            DEFAULT_HOSTING_BUDGET_BYTES,
+            std::sync::Arc::new(clock.clone()),
+        );
+        let key = make_contract_key(1);
+        let expiry = |m: &HostingManager| m.active_subscriptions.get(&key).map(|l| l.expires_at);
+
+        assert!(manager.subscribe_without_upstream(key), "vacant: installed");
+        let installed = expiry(&manager).expect("lease");
+        let since = manager
+            .active_subscriptions
+            .get(&key)
+            .unwrap()
+            .subscribed_since;
+
+        clock.advance_time(SUBSCRIPTION_LEASE_DURATION - Duration::from_secs(1));
+        assert!(!manager.subscribe_without_upstream(key), "live: untouched");
+        assert_eq!(expiry(&manager), Some(installed));
+
+        clock.advance_time(Duration::from_secs(2));
+        assert!(
+            manager.subscribe_without_upstream(key),
+            "expired: reinstalled"
+        );
+        let lease = manager.active_subscriptions.get(&key).unwrap();
+        assert_eq!(
+            lease.expires_at,
+            clock.current_time() + SUBSCRIPTION_LEASE_DURATION
+        );
+        assert_eq!(
+            lease.subscribed_since, since,
+            "kept as `subscribe` keeps it"
+        );
+        assert!(!lease.provisional);
     }
 
     // Removed: test_contracts_needing_renewal_includes_hosted was added in #3763

@@ -1118,7 +1118,9 @@ pub(crate) async fn register_downstream_subscriber_if_hosted(
 ///    match) register NOTHING and return, as in step 2.
 /// 4. On success: register the requester as our downstream subscriber, install
 ///    the local subscription lease (`ring.subscribe`) so we become a real host
-///    kept fresh in the update mesh (piece D: chain hops are real hosts), clear
+///    kept fresh in the update mesh (piece D: chain hops are real hosts; a
+///    local hit the renewal loop will renew only installs a lease when none is
+///    live, see `register_host`), clear
 ///    the pending-subscribe backoff, and announce hosting (idempotent backstop).
 ///
 /// Returns [`HostFormation::Registered`] when the requester was registered,
@@ -1309,14 +1311,16 @@ async fn register_host(
         pending.broadcast_removals(op_manager).await;
         return Err(UnadmittedCause::EvictedDuringRegistration);
     }
-    // A local hit (`upstream_peer` None) contacted no upstream, so it must not
-    // extend our own lease: downstream renewals would then keep it from ever
-    // nearing expiry and this host would never renew toward the key, leaving
-    // its part of the mesh cut off from the holders nearer the key (#6579,
-    // #5892). Without a live lease it installs a provisional one, which the
-    // renewal loop subscribes upstream at once. See
-    // `HostingManager::subscribe_without_upstream`.
-    if upstream_peer.is_none() {
+    // A local hit (`upstream_peer` None) contacted no upstream. When the
+    // renewal loop is meant to renew this contract toward the key (its strict
+    // gate, `reconcile_wants_renewal`), the hit must not extend our lease:
+    // downstream renewals would keep it out of the renewal window, this host
+    // would never renew toward the key, and its part of the mesh would stay
+    // cut off from the holders nearer the key (#6579, #5892). A host the gate
+    // would not renew keeps extending here as before, because the renewal
+    // loop will not renew it and the lease would otherwise lapse while it
+    // serves this downstream. See `HostingManager::subscribe_without_upstream`.
+    if upstream_peer.is_none() && op_manager.reconcile_wants_renewal(&key) {
         op_manager.ring.subscribe_without_upstream(key);
     } else {
         op_manager.ring.subscribe(key);
@@ -1999,10 +2003,14 @@ mod pr6636_subscribe_admission_tests {
     }
 
     /// Set up a node holding `key`'s state and code on disk, plus one peer to
-    /// act as the downstream requester.
+    /// act as the downstream requester. The contract is chosen so the
+    /// requester is strictly farther from its key than this node
+    /// (`requester_farther`), which makes the renewal loop's strict gate
+    /// (`reconcile_wants_renewal`) want this host renewed toward the key, or
+    /// strictly closer, which makes it not.
     async fn local_hit_fixture(
         node_id: &'static str,
-        seed: &'static [u8],
+        requester_farther: bool,
     ) -> (
         std::sync::Arc<OpManager>,
         ContractKey,
@@ -2012,7 +2020,30 @@ mod pr6636_subscribe_admission_tests {
     ) {
         let (op_manager, rx, peers, guards, store) =
             op_manager_with_peers_and_store(node_id, 1).await;
-        let contract = crate::operations::test_utils::make_test_contract(seed);
+        let my_location = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .expect("own location known");
+        let requester_location = peers[0].location().expect("requester location");
+        let contract = (0u32..1000)
+            .map(|i| {
+                crate::operations::test_utils::make_test_contract(
+                    format!("{node_id}-{i}").as_bytes(),
+                )
+            })
+            .find(|contract| {
+                let at = crate::ring::Location::from(&contract.key());
+                let mine = my_location.distance(at);
+                let theirs = requester_location.distance(at);
+                if requester_farther {
+                    theirs > mine
+                } else {
+                    theirs < mine
+                }
+            })
+            .expect("a contract with the wanted geometry");
         let key = contract.key();
         *store.lock() = Some((key, WrappedState::new(vec![3u8; 64])));
         crate::operations::route_attempt::driver_test_support::set_stored_contract(
@@ -2037,28 +2068,32 @@ mod pr6636_subscribe_admission_tests {
     }
 
     /// #6579 / #5892: a host answering downstream SUBSCRIBEs from its own copy
-    /// must not keep its own lease alive with them. Downstream renewals arrive
-    /// about every 6 minutes against an 8-minute lease, so extending the lease
-    /// on each one kept it from ever entering the 2-minute renewal window, and
-    /// the host never subscribed toward the key. In the field a gateway in that
-    /// state never received changes that a writer PUT to holders nearer the key.
+    /// must not keep its own lease alive with them when it is meant to renew
+    /// toward the key. Downstream renewals arrive about every 6 minutes
+    /// against an 8-minute lease, so extending the lease on each one kept it
+    /// from ever entering the 2-minute renewal window, and the host never
+    /// subscribed toward the key. A gateway in that state can miss changes
+    /// that a writer PUT to holders nearer the key.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn local_hit_does_not_extend_a_live_lease() {
         let (op_manager, key, requester, _rx, _guards) =
-            local_hit_fixture("sub-local-hit-live-lease", b"sub-local-hit-live").await;
+            local_hit_fixture("sub-local-hit-live-lease", true).await;
         op_manager.ring.subscribe(key);
         let original = lease_expiry(&op_manager, &key).expect("lease installed");
 
         // A downstream renewal arrives 5 minutes into the 8-minute lease.
         tokio::time::advance(std::time::Duration::from_secs(5 * 60)).await;
         answer_local_hit(&op_manager, key, requester).await;
+        assert!(
+            op_manager.reconcile_wants_renewal(&key),
+            "fixture: a strictly-farther downstream makes the host renewable"
+        );
 
         assert_eq!(
             lease_expiry(&op_manager, &key),
             Some(original),
             "a local hit contacted no upstream and must not extend our own lease"
         );
-        assert!(!op_manager.ring.is_subscription_provisional(&key));
 
         // Inside the renewal window the in-use host is due to renew upstream.
         tokio::time::advance(std::time::Duration::from_secs(90)).await;
@@ -2069,37 +2104,58 @@ mod pr6636_subscribe_admission_tests {
         );
     }
 
-    /// #6579: a local hit on a host with no lease installs one marked
-    /// provisional, so the renewal loop subscribes toward the key at once
-    /// instead of treating the host as already in the mesh.
+    /// #6579: a local hit on a host with no lease installs an ordinary one,
+    /// which the renewal loop renews toward the key near expiry. A later local
+    /// hit does not extend it.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn local_hit_without_lease_installs_provisional_lease_due_for_renewal() {
+    async fn local_hit_without_lease_installs_one_that_is_renewed_upstream() {
         let (op_manager, key, requester, _rx, _guards) =
-            local_hit_fixture("sub-local-hit-no-lease", b"sub-local-hit-none").await;
+            local_hit_fixture("sub-local-hit-no-lease", true).await;
         assert!(lease_expiry(&op_manager, &key).is_none());
 
         answer_local_hit(&op_manager, key, requester).await;
+        let installed = lease_expiry(&op_manager, &key)
+            .expect("the host must hold a lease once it serves a downstream subscriber");
+        assert!(!op_manager.ring.is_subscription_provisional(&key));
 
+        tokio::time::advance(std::time::Duration::from_secs(5 * 60)).await;
+        answer_local_hit(&op_manager, key, requester).await;
+        assert_eq!(lease_expiry(&op_manager, &key), Some(installed));
+        tokio::time::advance(std::time::Duration::from_secs(90)).await;
+        assert!(op_manager.ring.contracts_needing_renewal().contains(&key));
+    }
+
+    /// A host the renewal loop will not renew (its only downstream is closer
+    /// to the key, so the strict gate refuses) keeps extending its lease on a
+    /// local hit, as before #6579: otherwise the lease would lapse while the
+    /// host serves that downstream, with no upstream renewal to show for it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn local_hit_on_a_host_the_gate_will_not_renew_extends_the_lease() {
+        let (op_manager, key, requester, _rx, _guards) =
+            local_hit_fixture("sub-local-hit-gate-refuses", false).await;
+        op_manager.ring.subscribe(key);
+        let original = lease_expiry(&op_manager, &key).expect("lease installed");
+        tokio::time::advance(std::time::Duration::from_secs(5 * 60)).await;
+
+        answer_local_hit(&op_manager, key, requester).await;
         assert!(
-            op_manager.ring.is_subscribed(&key),
-            "the host must hold a lease once it serves a downstream subscriber"
+            !op_manager.reconcile_wants_renewal(&key),
+            "fixture: a downstream closer to the key does not make the host renewable"
         );
+
+        let renewed = lease_expiry(&op_manager, &key).expect("lease kept");
         assert!(
-            op_manager.ring.is_subscription_provisional(&key),
-            "no upstream registered us, so the lease must be provisional"
-        );
-        assert!(
-            op_manager.ring.contracts_needing_renewal().contains(&key),
-            "a provisional lease of an in-use contract is due for upstream renewal at once"
+            renewed > original,
+            "the lease must not lapse under the downstream"
         );
     }
 
-    /// Control for the two tests above: a forwarded subscribe whose upstream
+    /// Control for the tests above: a forwarded subscribe whose upstream
     /// answered still renews our lease, since that upstream registered us.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn forwarded_host_formation_still_extends_the_lease() {
         let (op_manager, key, requester, _rx, _guards) =
-            local_hit_fixture("sub-forwarded-extends", b"sub-forwarded-ext").await;
+            local_hit_fixture("sub-forwarded-extends", true).await;
         op_manager.ring.subscribe(key);
         let original = lease_expiry(&op_manager, &key).expect("lease installed");
         tokio::time::advance(std::time::Duration::from_secs(5 * 60)).await;

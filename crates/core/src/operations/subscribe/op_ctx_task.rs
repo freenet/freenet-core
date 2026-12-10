@@ -6034,8 +6034,8 @@ mod bootstrap_subscription_tests {
     }
 
     /// Codex's scenario: an unrepaired provisional lease kept alive by other
-    /// `ring.subscribe` calls (host-formation does this on every downstream
-    /// renewal) keeps its mark well past a lease duration, so the renewal loop
+    /// `ring.subscribe` calls (a forwarded host-formation does this on every
+    /// downstream renewal) keeps its mark well past a lease duration, so the renewal loop
     /// keeps attempting the upstream re-subscribe through the ring at the
     /// retry cadence. The first ring peer that answers `Subscribed` repairs it.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
