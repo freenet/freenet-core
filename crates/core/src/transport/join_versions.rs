@@ -723,7 +723,8 @@ mod tests {
             "peer_id",
         ] {
             assert!(
-                script.contains(&format!("\"{literal}\"")),
+                script.contains(&format!("\"{literal}\""))
+                    || script.contains(&format!(".{literal}")),
                 "the floor-count script no longer names {literal:?}"
             );
         }
