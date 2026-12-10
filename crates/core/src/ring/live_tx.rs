@@ -254,10 +254,24 @@ impl LiveTransactionTracker {
         // orphan window, errs toward over-counting — the safe direction for a
         // concurrency throttle (#4348 review).
         if let Some((_, txs)) = self.tx_per_peer.remove(&peer_addr) {
-            for tx in &txs {
-                self.peer_for_tx.remove(tx);
+            // Only remove and return transactions whose reverse index still
+            // points to this peer. If `tx` was rebound to another peer before
+            // `peer_addr` disconnected:
+            // (1) blindly removing `tx` from `peer_for_tx` would strand `tx` in
+            //     `tx_per_peer[new_peer]` until that peer disconnects; and
+            // (2) returning `tx` to callers would make `orphan_transaction`
+            //     prematurely tear down the driver waiting on `new_peer`.
+            let mut owned = Vec::with_capacity(txs.len());
+            for tx in txs {
+                if self
+                    .peer_for_tx
+                    .remove_if(&tx, |_, addr| *addr == peer_addr)
+                    .is_some()
+                {
+                    owned.push(tx);
+                }
             }
-            txs
+            owned
         } else {
             Vec::new()
         }
@@ -568,6 +582,36 @@ mod tests {
              (topology-coupling invariant for Ring::connection_maintenance)"
         );
         assert!(tracker.has_live_connection(addr2));
+    }
+
+    #[test]
+    fn prune_old_peer_after_rebind_preserves_new_peer_reverse_index() {
+        let tracker = LiveTransactionTracker::new();
+        let addr1: SocketAddr = "127.0.0.1:9003".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.1:9004".parse().unwrap();
+        let rebound_tx = Transaction::new::<GetMsg>();
+        let owned_tx = Transaction::new::<GetMsg>();
+
+        tracker.add_transaction(addr1, rebound_tx);
+        tracker.add_transaction(addr1, owned_tx);
+        // Rebind rebound_tx to addr2 (e.g. retry on alternate route).
+        tracker.add_transaction(addr2, rebound_tx);
+
+        // Old peer disconnects while rebound_tx is still live on addr2:
+        // only owned_tx is returned as orphaned; rebound_tx stays live on addr2.
+        let pruned = tracker.prune_transactions_from_peer(addr1);
+        assert_eq!(pruned, vec![owned_tx]);
+        assert!(!tracker.has_live_connection(addr1));
+        assert!(tracker.has_live_connection(addr2));
+
+        // Now rebound_tx finishes: addr2's reverse index must still exist so tx is
+        // removed from tx_per_peer[addr2] rather than leaking until addr2 drops.
+        tracker.remove_finished_transaction(rebound_tx);
+        assert!(
+            !tracker.has_live_connection(addr2),
+            "rebound peer must be cleaned up when tx finishes after old peer pruned"
+        );
+        assert_eq!(tracker.active_transaction_count(), 0);
     }
 
     #[test]

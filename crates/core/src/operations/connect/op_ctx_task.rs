@@ -1980,11 +1980,6 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
     // disconnects feed synthetic retries and never back the first-hop fallback.
     let mut saw_downstream_rejected = false;
 
-    // Snapshot the estimator so the driver works on a stable read; the
-    // `record_forward_outcome`-equivalent below writes back via the
-    // RwLock, matching legacy semantics at connect.rs:1545.
-    let estimator = op_manager.connect_forward_estimator.read().clone();
-
     let initial_pre_budget = (state.request.ttl, state.request.uphill_budget);
     // Initial Request handling. Admission RAII guard scope is held only
     // across the decision (handle_request + initial outbound emits) so
@@ -2029,7 +2024,11 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
             .recent_relay_connect_requests
             .record(incoming_tx, op_manager.ring.time_source.now());
 
+        // Snapshot the estimator inside this synchronous block so the cloned
+        // IsotonicEstimator is dropped BEFORE any `.await` instead of being
+        // pinned inside the async future for the full 60s OPERATION_TTL loop.
         let env = make_env(op_manager);
+        let estimator = op_manager.connect_forward_estimator.read().clone();
         let now = Instant::now();
         state.handle_request(&env, &recency, &mut forward_attempts, &estimator, now)
     };
@@ -2332,11 +2331,12 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
                 state.record_downstream_rejected();
 
                 let now = Instant::now();
-                let env = make_env(op_manager);
-                let estimator = op_manager.connect_forward_estimator.read().clone();
                 let retry_pre_budget = (state.request.ttl, state.request.uphill_budget);
-                let retry =
-                    state.handle_request(&env, &recency, &mut forward_attempts, &estimator, now);
+                let retry = {
+                    let env = make_env(op_manager);
+                    let estimator = op_manager.connect_forward_estimator.read().clone();
+                    state.handle_request(&env, &recency, &mut forward_attempts, &estimator, now)
+                };
 
                 let retry_forwarded = retry.forward.is_some();
                 let retry_accepted = retry.accept.is_some();
@@ -2440,6 +2440,7 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
                         && initial_ttl >= 2
                         && initial_uphill_budget >= MIN_REJECTED_FALLBACK_UPHILL_BUDGET
                         && initial_visited_bits <= MAX_REJECTED_FALLBACK_VISITED_BITS;
+                    let env = make_env(op_manager);
                     if let Some(accept) = state.accept_rejected_joiner(&env, rejected_backed) {
                         tracing::info!(
                             tx = %incoming_tx,
@@ -2673,11 +2674,12 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
                 state.response_forwarded = false;
                 state.record_connect_failed();
 
-                let env = make_env(op_manager);
-                let estimator = op_manager.connect_forward_estimator.read().clone();
                 let retry_pre_budget = (state.request.ttl, state.request.uphill_budget);
-                let retry =
-                    state.handle_request(&env, &recency, &mut forward_attempts, &estimator, now);
+                let retry = {
+                    let env = make_env(op_manager);
+                    let estimator = op_manager.connect_forward_estimator.read().clone();
+                    state.handle_request(&env, &recency, &mut forward_attempts, &estimator, now)
+                };
 
                 let retry_forwarded = retry.forward.is_some();
                 let retry_accepted = retry.accept.is_some();
@@ -11322,6 +11324,70 @@ mod driver_timing_tests {
         assert!(
             matches!(msg, ConnectMsg::Rejected { .. }),
             "ttl=1 must be refused by initial_ttl >= 2 even when max_ttl=1, got {msg:?}"
+        );
+    }
+
+    #[test]
+    fn drive_relay_connect_drops_estimator_clone_before_await() {
+        // Pin that every `connect_forward_estimator.read().clone()` inside
+        // `drive_relay_connect_with_env` is scoped inside a synchronous block
+        // whose ACTUAL enclosing lexical block (tracked by balanced brace depth,
+        // skipping comments and literals) ends before any `.await`.
+        fn slice_to_enclosing_block_end(after: &str) -> &str {
+            let mut depth: i32 = 0;
+            for (idx, ch) in after.char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        if depth == 0 {
+                            return &after[..idx];
+                        }
+                        depth -= 1;
+                    }
+                    _ => {}
+                }
+            }
+            panic!("unbalanced braces while scanning enclosing lexical block");
+        }
+
+        let src = include_str!("op_ctx_task.rs");
+        let prod = crate::contract::source_pin_util::strip_comments_and_literals(
+            src.split("#[cfg(test)]")
+                .next()
+                .expect("op_ctx_task.rs has #[cfg(test)]"),
+        );
+        let fn_start = prod
+            .find("async fn drive_relay_connect_with_env<")
+            .expect("drive_relay_connect_with_env exists");
+        let open_brace = prod[fn_start..]
+            .find('{')
+            .expect("drive_relay_connect_with_env has body")
+            + fn_start
+            + 1;
+        let fn_body = slice_to_enclosing_block_end(&prod[open_brace..]);
+
+        let needle = "connect_forward_estimator.read().clone()";
+        let call_needle = concat!("state.", "handle_request(");
+        let mut search_from = 0;
+        let mut clone_sites = 0;
+        while let Some(pos) = fn_body[search_from..].find(needle) {
+            let abs = search_from + pos;
+            clone_sites += 1;
+            let after = &fn_body[abs + needle.len()..];
+            let enclosing = slice_to_enclosing_block_end(after);
+            assert!(
+                !enclosing.contains(".await"),
+                "estimator clone #{clone_sites} must be dropped before any `.await` in its enclosing lexical block"
+            );
+            assert!(
+                enclosing.contains(call_needle),
+                "estimator clone #{clone_sites} must only live across handle_request"
+            );
+            search_from = abs + needle.len();
+        }
+        assert_eq!(
+            clone_sites, 3,
+            "expected 3 estimator clone sites (initial, Rejected retry, ConnectFailed retry)"
         );
     }
 }

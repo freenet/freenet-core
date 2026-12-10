@@ -2234,24 +2234,46 @@ struct UdpPacketsListener<S = UdpSocket, T: TimeSource = RealTime> {
     upgrade_site: super::quic::upgrade::driver::UpgradeSite,
 }
 
-type OngoingConnectionResult<S, T> = Option<
-    Result<
-        Result<
-            (
-                RemoteConnection<S, T>,
-                InboundRemoteConnection,
-                NatAttemptOrigin,
-            ),
-            (
-                TransportError,
-                SocketAddr,
-                Arc<NatAttemptObservation>,
-                NatAttemptOrigin,
-            ),
-        >,
-        tokio::task::JoinError,
-    >,
+type NatTaskOutput<S, T> = Result<
+    (
+        RemoteConnection<S, T>,
+        InboundRemoteConnection,
+        NatAttemptOrigin,
+    ),
+    (
+        TransportError,
+        SocketAddr,
+        Arc<NatAttemptObservation>,
+        NatAttemptOrigin,
+    ),
 >;
+
+/// A NAT traversal task, tagged with its `remote_addr` so a `JoinError`
+/// (panic or cancellation) can clean up `ConnectionState::NatTraversal`
+/// immediately without relying on `cleanup_expired` (which would race normal
+/// completion when `traverse_nat` drops `next_inbound`).
+type NatTraversalTask<S, T> = BoxFuture<
+    'static,
+    (
+        SocketAddr,
+        Result<NatTaskOutput<S, T>, tokio::task::JoinError>,
+    ),
+>;
+
+type OngoingConnectionResult<S, T> = Option<(
+    SocketAddr,
+    Result<NatTaskOutput<S, T>, tokio::task::JoinError>,
+)>;
+
+fn tag_nat_task<S: 'static, T: TimeSource>(
+    task: tokio::task::JoinHandle<NatTaskOutput<S, T>>,
+    remote_addr: SocketAddr,
+) -> NatTraversalTask<S, T>
+where
+    NatTaskOutput<S, T>: Send,
+{
+    task.map(move |res| (remote_addr, res)).boxed()
+}
 
 /// What a gateway handshake task returns.
 type GwTaskOutput<S, T> =
@@ -3372,6 +3394,30 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
         None
     }
 
+    /// Handle a `JoinError` (panic or cancellation) from a spawned NAT traversal
+    /// task: remove `ConnectionState::NatTraversal` for `remote_addr` and notify
+    /// the waiting caller immediately so the address is never stranded.
+    fn handle_nat_task_join_error(&mut self, remote_addr: &SocketAddr, is_cancelled: bool) {
+        let cause = if is_cancelled {
+            "connection task cancelled"
+        } else {
+            "connection task panicked"
+        };
+        if let Some(result_sender) = self.fail_nat_traversal(remote_addr) {
+            if result_sender
+                .send(Err(TransportError::ConnectionEstablishmentFailure {
+                    cause: cause.into(),
+                }))
+                .is_err()
+            {
+                tracing::debug!(
+                    peer_addr = %remote_addr,
+                    "NAT traversal caller already dropped before JoinError notification"
+                );
+            }
+        }
+    }
+
     /// Mark connection as closed. Only established connections enter the grace period.
     #[allow(
         clippy::collapsible_match,
@@ -4308,7 +4354,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                 },
                 // Handle completed NAT traversal handshakes
                 connection_handshake = connection_tasks.next(), if !connection_tasks.is_empty() => {
-                    let Some(res): OngoingConnectionResult<S, T> = connection_handshake else {
+                    let Some((remote_addr, res)): OngoingConnectionResult<S, T> = connection_handshake else {
                         unreachable!("connection_tasks.next() should only return None if empty, which is guarded");
                     };
                     // Issue #2725: Handle JoinError properly - tasks can be cancelled during
@@ -4317,18 +4363,23 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                     let task_result = match res {
                         Ok(inner) => inner,
                         Err(join_error) => {
-                            if join_error.is_cancelled() {
+                            let cancelled = join_error.is_cancelled();
+                            if cancelled {
                                 tracing::debug!(
+                                    peer_addr = %remote_addr,
                                     direction = "outbound",
                                     "Connection task was cancelled"
                                 );
                             } else {
                                 // Task panicked - log but don't propagate to avoid crashing handler
                                 tracing::error!(
+                                    peer_addr = %remote_addr,
                                     direction = "outbound",
                                     "Connection task panicked: {join_error}"
                                 );
                             }
+                            self.connections
+                                .handle_nat_task_join_error(&remote_addr, cancelled);
                             continue;
                         }
                     };
@@ -4465,7 +4516,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                         .map_err(move |err| (err, remote_addr, nat_observation, origin))
                         .instrument(span!(tracing::Level::DEBUG, "traverse_nat"))
                     );
-                    connection_tasks.push(task);
+                    connection_tasks.push(tag_nat_task(task, remote_addr));
                 },
                 _ = async {}, if {
                     let now_nanos = self.time_source.now_nanos();
@@ -12814,5 +12865,64 @@ mod native_dial_unavailable_tests {
         );
         let join = unavailable_dial("203.0.113.72:4401".parse().unwrap(), true).await;
         assert!(join.is_empty(), "a gateway join is not counted: {join:?}");
+    }
+
+    #[tokio::test]
+    async fn nat_task_join_error_cleans_up_state_and_cleanup_expired_preserves_normal_completion() {
+        let mut mgr: ConnectionStateManager<crate::transport::UdpSocket, RealTime> =
+            ConnectionStateManager::new(RealTime::new());
+        let panicked_addr: SocketAddr = "203.0.113.81:4401".parse().unwrap();
+        let completed_addr: SocketAddr = "203.0.113.82:4401".parse().unwrap();
+
+        let (panicked_tx, panicked_rx) = mpsc::channel(1);
+        let (panicked_res_tx, panicked_res_rx) = oneshot::channel();
+        assert!(mgr.start_nat_traversal(panicked_addr, panicked_tx, panicked_res_tx));
+
+        let (completed_tx, completed_rx) = mpsc::channel(1);
+        let (completed_res_tx, _completed_res_rx) = oneshot::channel();
+        assert!(mgr.start_nat_traversal(completed_addr, completed_tx, completed_res_tx));
+
+        // Simulate normal traverse_nat completion: its next_inbound receiver drops
+        // before connection_tasks.next() is polled. cleanup_expired MUST NOT reap
+        // completed_addr, or complete_nat_traversal would drop a live connection.
+        drop(completed_rx);
+        mgr.cleanup_expired();
+        assert!(
+            mgr.states.contains_key(&completed_addr),
+            "cleanup_expired must preserve NatTraversal until connection_tasks.next() drains it"
+        );
+
+        // Simulate a traverse_nat JoinError (panic) tagged via tag_nat_task:
+        // handle_nat_task_join_error removes state and notifies the caller.
+        drop(panicked_rx);
+        let panicked_task: tokio::task::JoinHandle<
+            NatTaskOutput<crate::transport::UdpSocket, RealTime>,
+        > = tokio::spawn(async { panic!("simulated traverse_nat panic") });
+        let (tagged_addr, join_res) = tag_nat_task(panicked_task, panicked_addr).await;
+        assert_eq!(tagged_addr, panicked_addr);
+        let join_err = match join_res {
+            Err(err) => err,
+            Ok(_) => panic!("panicked task must yield JoinError"),
+        };
+        mgr.handle_nat_task_join_error(&tagged_addr, join_err.is_cancelled());
+
+        assert!(
+            !mgr.states.contains_key(&panicked_addr),
+            "JoinError handler must remove NatTraversal state immediately"
+        );
+        let caller_err = panicked_res_rx
+            .await
+            .expect("caller must receive explicit TransportError, not RecvError");
+        assert!(
+            matches!(
+                caller_err,
+                Err(TransportError::ConnectionEstablishmentFailure { .. })
+            ),
+            "expected ConnectionEstablishmentFailure"
+        );
+        // After JoinError cleanup, a new NAT traversal to the same address is allowed.
+        let (retry_tx, _retry_rx) = mpsc::channel(1);
+        let (retry_res_tx, _retry_res_rx) = oneshot::channel();
+        assert!(mgr.start_nat_traversal(panicked_addr, retry_tx, retry_res_tx));
     }
 }

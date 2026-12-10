@@ -212,9 +212,105 @@ impl P2pConnManager {
     /// Base delay between broadcast retries (scaled by attempt number for linear backoff).
     const BROADCAST_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 
-    /// Maximum entries in the no-target streak tracker. Prevents unbounded growth
-    /// from network-influenced contract keys.
+    /// Maximum entries in the no-target streak tracker and `broadcast_retries`.
+    /// Prevents unbounded growth from network-influenced contract keys.
     const MAX_BROADCAST_STREAK_ENTRIES: usize = 256;
+
+    /// TTL after which a stale `broadcast_retries` entry (e.g. from a failed
+    /// detached retry notification) is expired and reclaimed. Well past the
+    /// 1s + 2s + 3s = 6s retry sequence.
+    const BROADCAST_RETRY_TTL: Duration = Duration::from_secs(60);
+
+    /// Sweep expired entries from `broadcast_retries`.
+    pub(super) fn sweep_expired_broadcast_retries(&mut self, now: Instant) {
+        Self::sweep_expired_broadcast_retries_map(&mut self.broadcast_retries, now);
+    }
+
+    fn sweep_expired_broadcast_retries_map(
+        retries: &mut HashMap<freenet_stdlib::prelude::ContractKey, (u8, Instant)>,
+        now: Instant,
+    ) {
+        retries.retain(|_, (_, last_retry_at)| {
+            now.saturating_duration_since(*last_retry_at) < Self::BROADCAST_RETRY_TTL
+        });
+    }
+
+    /// Enforce `MAX_BROADCAST_STREAK_ENTRIES` on `broadcast_retries` before
+    /// inserting a new key: sweep expired entries first, then deterministically
+    /// evict the oldest timestamp (tie-broken by contract ID bytes).
+    fn bound_broadcast_retries_map(
+        retries: &mut HashMap<freenet_stdlib::prelude::ContractKey, (u8, Instant)>,
+        incoming: &freenet_stdlib::prelude::ContractKey,
+        now: Instant,
+    ) {
+        static BROADCAST_RETRY_EVICTIONS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        if retries.contains_key(incoming) || retries.len() < Self::MAX_BROADCAST_STREAK_ENTRIES {
+            return;
+        }
+        Self::sweep_expired_broadcast_retries_map(retries, now);
+        if retries.len() >= Self::MAX_BROADCAST_STREAK_ENTRIES {
+            if let Some(evict_key) = retries
+                .iter()
+                .min_by(|(ka, (_, ta)), (kb, (_, tb))| {
+                    ta.cmp(tb)
+                        .then_with(|| ka.id().as_bytes().cmp(kb.id().as_bytes()))
+                })
+                .map(|(k, _)| *k)
+            {
+                retries.remove(&evict_key);
+                let total = BROADCAST_RETRY_EVICTIONS
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                if total == 1 || total.is_power_of_two() {
+                    tracing::info!(
+                        evictions_at_cap = total,
+                        cap = Self::MAX_BROADCAST_STREAK_ENTRIES,
+                        "broadcast_retries hit contract cap; evicted oldest entry"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when an `is_retry` event arrives for a contract that was
+    /// already evicted under cap saturation or whose retry entry has expired
+    /// past `BROADCAST_RETRY_TTL`. Treating it as exhausted prevents an infinite
+    /// ~1 Hz retry loop under `>= MAX_BROADCAST_STREAK_ENTRIES + 1` saturation.
+    fn should_abort_stale_or_evicted_retry(
+        retries: &HashMap<freenet_stdlib::prelude::ContractKey, (u8, Instant)>,
+        key: &freenet_stdlib::prelude::ContractKey,
+        is_retry: bool,
+        now: Instant,
+    ) -> bool {
+        if !is_retry {
+            return false;
+        }
+        retries
+            .get(key)
+            .is_none_or(|(_, ts)| now.saturating_duration_since(*ts) >= Self::BROADCAST_RETRY_TTL)
+    }
+
+    /// Advance a per-contract retry counter if it has not reached
+    /// `MAX_BROADCAST_RETRIES`, resetting stale counters older than
+    /// `BROADCAST_RETRY_TTL`. Returns `Some(attempt)` to schedule, or `None`
+    /// when retries are exhausted.
+    fn advance_broadcast_retry_entry(
+        retry_count: &mut u8,
+        last_retry_at: &mut Instant,
+        now: Instant,
+    ) -> Option<u8> {
+        if now.saturating_duration_since(*last_retry_at) >= Self::BROADCAST_RETRY_TTL {
+            *retry_count = 0;
+        }
+        *last_retry_at = now;
+        if *retry_count < Self::MAX_BROADCAST_RETRIES {
+            *retry_count += 1;
+            Some(*retry_count)
+        } else {
+            None
+        }
+    }
 
     /// Notify interested network peers about a state change.
     ///
@@ -425,10 +521,25 @@ impl P2pConnManager {
                 );
             }
 
-            let retry_count = self.broadcast_retries.entry(key).or_insert(0);
-            if *retry_count < Self::MAX_BROADCAST_RETRIES {
-                *retry_count += 1;
-                let attempt = *retry_count;
+            let now = Instant::now();
+            // If this is a retry for a contract that was already evicted under
+            // cap saturation or expired past BROADCAST_RETRY_TTL, treat retries
+            // as exhausted instead of re-inserting at attempt 1 (which would
+            // loop indefinitely at ~1 Hz when >= 257 contracts saturate the map).
+            let next_attempt = if Self::should_abort_stale_or_evicted_retry(
+                &self.broadcast_retries,
+                &key,
+                is_retry,
+                now,
+            ) {
+                None
+            } else {
+                Self::bound_broadcast_retries_map(&mut self.broadcast_retries, &key, now);
+                let (retry_count, last_retry_at) =
+                    self.broadcast_retries.entry(key).or_insert((0, now));
+                Self::advance_broadcast_retry_entry(retry_count, last_retry_at, now)
+            };
+            if let Some(attempt) = next_attempt {
                 tracing::info!(
                     contract = %key,
                     self_addr = %self_addr,
@@ -1730,6 +1841,121 @@ mod broadcast_fanout_cost_pin_tests {
              (fan-out dispatch + targeted stale-peer heal); dropping the message-\
              COUNT report re-opens the exact #4861 blind spot — a tiny-payload \
              storm that the byte axis cannot see"
+        );
+    }
+
+    #[test]
+    fn broadcast_retries_map_bounds_capacity_and_sweeps_expired() {
+        use super::P2pConnManager;
+        use std::collections::HashMap;
+        use std::time::Duration;
+        use tokio::time::Instant;
+
+        let mut retries = HashMap::new();
+        let t0 = Instant::now();
+        let make_key = |i: usize| {
+            let mut id_bytes = [0u8; 32];
+            id_bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            freenet_stdlib::prelude::ContractKey::from_id_and_code(
+                freenet_stdlib::prelude::ContractInstanceId::new(id_bytes),
+                freenet_stdlib::prelude::CodeHash::new([0x77; 32]),
+            )
+        };
+
+        // Fill past MAX_BROADCAST_STREAK_ENTRIES with staggered timestamps:
+        // oldest entries must be evicted deterministically.
+        for i in 0..(P2pConnManager::MAX_BROADCAST_STREAK_ENTRIES + 20) {
+            let key = make_key(i);
+            let ts = t0 + Duration::from_millis(i as u64);
+            P2pConnManager::bound_broadcast_retries_map(&mut retries, &key, ts);
+            retries.insert(key, (1, ts));
+        }
+        assert_eq!(retries.len(), P2pConnManager::MAX_BROADCAST_STREAK_ENTRIES);
+        assert!(
+            !retries.contains_key(&make_key(0)),
+            "oldest entry must be evicted at capacity"
+        );
+        let newest_key = make_key(P2pConnManager::MAX_BROADCAST_STREAK_ENTRIES + 19);
+        assert!(
+            retries.contains_key(&newest_key),
+            "newest entry must be retained"
+        );
+
+        // Updating an already-present key at capacity must not evict another key.
+        let before_len = retries.len();
+        let next_oldest = make_key(20);
+        P2pConnManager::bound_broadcast_retries_map(&mut retries, &newest_key, t0);
+        assert_eq!(retries.len(), before_len);
+        assert!(retries.contains_key(&next_oldest));
+
+        // Just before BROADCAST_RETRY_TTL elapses, fresh entries remain retained.
+        let t_just_before = t0 + Duration::from_millis(20) + P2pConnManager::BROADCAST_RETRY_TTL
+            - Duration::from_secs(1);
+        P2pConnManager::sweep_expired_broadcast_retries_map(&mut retries, t_just_before);
+        assert_eq!(retries.len(), P2pConnManager::MAX_BROADCAST_STREAK_ENTRIES);
+
+        // Once BROADCAST_RETRY_TTL elapses, bound_broadcast_retries_map sweeps
+        // expired entries first instead of keeping stale keys.
+        let t_after = t0
+            + Duration::from_millis((P2pConnManager::MAX_BROADCAST_STREAK_ENTRIES + 20) as u64)
+            + P2pConnManager::BROADCAST_RETRY_TTL;
+        let fresh_key = make_key(9999);
+        P2pConnManager::bound_broadcast_retries_map(&mut retries, &fresh_key, t_after);
+        assert_eq!(retries.len(), 0);
+
+        // Inline stale-counter reset: an exhausted entry aged past BROADCAST_RETRY_TTL
+        // resets to attempt 1 instead of staying permanently exhausted.
+        let mut count = P2pConnManager::MAX_BROADCAST_RETRIES;
+        let mut last_ts = t0;
+        assert_eq!(
+            P2pConnManager::advance_broadcast_retry_entry(
+                &mut count,
+                &mut last_ts,
+                t0 + Duration::from_secs(5),
+            ),
+            None,
+            "unexpired exhausted entry must return None"
+        );
+        assert_eq!(
+            P2pConnManager::advance_broadcast_retry_entry(
+                &mut count,
+                &mut last_ts,
+                t0 + Duration::from_secs(5) + P2pConnManager::BROADCAST_RETRY_TTL,
+            ),
+            Some(1),
+            "stale entry past BROADCAST_RETRY_TTL must reset counter to 1"
+        );
+        assert_eq!(count, 1);
+
+        // Stale or evicted `is_retry` must abort (return true -> fall through to stash)
+        // rather than re-inserting at attempt 1 and looping at 1 Hz under saturation.
+        let evicted_k = make_key(777);
+        assert!(
+            P2pConnManager::should_abort_stale_or_evicted_retry(&retries, &evicted_k, true, t0),
+            "evicted key on is_retry=true must abort retry loop"
+        );
+        assert!(
+            !P2pConnManager::should_abort_stale_or_evicted_retry(&retries, &evicted_k, false, t0),
+            "fresh non-retry broadcast must proceed"
+        );
+        retries.insert(evicted_k, (1, t0));
+        assert!(
+            !P2pConnManager::should_abort_stale_or_evicted_retry(
+                &retries,
+                &evicted_k,
+                true,
+                t0 + Duration::from_secs(5),
+            ),
+            "in-flight unexpired retry must continue"
+        );
+        assert!(
+            P2pConnManager::should_abort_stale_or_evicted_retry(
+                &retries,
+                &evicted_k,
+                true,
+                t0 + P2pConnManager::BROADCAST_RETRY_TTL,
+            ),
+            "expired-but-unswept entry on is_retry=true must abort instead of resetting"
         );
     }
 }
