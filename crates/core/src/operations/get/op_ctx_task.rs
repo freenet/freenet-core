@@ -19985,8 +19985,11 @@ mod route_attempt_driver_tests {
         let p0 = addr(&peers[0]);
 
         // Below LOST_ROUTE_MIN_ATTEMPT: exhausts without consuming a recovery
-        // slot or raising retry_limit, and clears first_hop_pin.
+        // slot or raising retry_limit, and clears first_hop_pin. Setting
+        // `retries = MAX_RETRIES` makes the `retry_limit == MAX_RETRIES`
+        // assertion independently falsifiable (otherwise `0 + 3 == 3`).
         let mut expired = driver_as_client(&op_manager, client_tx, instance_id);
+        expired.retries = MAX_RETRIES;
         expired.first_hop_pin = Some(addr(&peers[1]));
         expired.lost_route.attempts_end_by = Some(
             tokio::time::Instant::now() + LOST_ROUTE_MIN_ATTEMPT
@@ -20206,6 +20209,184 @@ mod route_attempt_driver_tests {
                     driver.terminal_hop.is_none(),
                     "{label}: exhausted recovery must clear terminal_hop"
                 );
+            }
+        }
+    }
+
+    /// #6756: for an inline `ResponseCodeHash` terminal (`CodeHashTerminal::Inline`),
+    /// `resolve_originator_code_hash` grants the stream-recovery budget on the
+    /// last routing attempt (`retries == MAX_RETRIES`) ONLY when the subsequent
+    /// `FetchCode` streamed WASM (`CodeResponseStreaming`) and aborted
+    /// mid-transfer (`Cancelled`), and NOT when `FetchCode` failed non-streaming
+    /// (`ClaimTimeout` timeout or `PayloadInvalid` missing code).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn inline_code_hash_grants_recovery_only_for_streamed_code_aborts() {
+        #[derive(Clone, Copy)]
+        enum CodeFetchFault {
+            StreamCancelled,
+            Timeout,
+            MissingCode,
+        }
+
+        for (label, param_byte, fault, expect_recovery) in [
+            (
+                "inline-codehash-stream-cancel-recovers",
+                0x61u8,
+                CodeFetchFault::StreamCancelled,
+                true,
+            ),
+            (
+                "inline-codehash-timeout-no-recovery",
+                0x62u8,
+                CodeFetchFault::Timeout,
+                false,
+            ),
+            (
+                "inline-codehash-missing-code-no-recovery",
+                0x63u8,
+                CodeFetchFault::MissingCode,
+                false,
+            ),
+        ] {
+            let (op_manager, rx, _peers, _guards) = op_manager_with_peers(label, 6).await;
+            let wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+            let code = Arc::new(ContractCode::from(wasm.clone()));
+            let params = Parameters::from(vec![param_byte; 8]);
+            let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(
+                WrappedContract::new(code, params.clone()),
+            ));
+            let key = contract.key();
+            let instance_id = *key.id();
+            let code_hash = *key.code_hash();
+            // Do NOT cache `code` in `recent_code` so `resolve_code_hash_contract`
+            // issues a wire `FetchCode` to the responding hop.
+
+            let view = op_manager.clone();
+            let request_hops = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let seen_requests = request_hops.clone();
+            let fetch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen_fetches = fetch_calls.clone();
+
+            serve_attempts(
+                op_manager.clone(),
+                rx,
+                crate::message::TransactionType::Get,
+                move |_i, msg, target| match msg {
+                    NetMessage::V1(NetMessageV1::Get(GetMsg::Request { id, .. })) => {
+                        let (peer, peer_addr) =
+                            loopback_relay_pick(&view, msg).expect("the relay finds a candidate");
+                        let req_idx = {
+                            let mut guard = seen_requests.lock();
+                            let idx = guard.len();
+                            guard.push(peer_addr);
+                            idx
+                        };
+                        let answer = if req_idx < MAX_RETRIES {
+                            Answer::Reply(not_found(msg, instance_id))
+                        } else {
+                            Answer::Reply(NetMessage::from(GetMsg::ResponseCodeHash {
+                                id: *id,
+                                instance_id,
+                                key,
+                                state: WrappedState::new(vec![4, 5, 6]),
+                                params: params.clone(),
+                                hop_count: 1,
+                            }))
+                        };
+                        Step {
+                            hop: Some(peer),
+                            answer,
+                        }
+                    }
+                    NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { id, .. })) => {
+                        let fetch_idx =
+                            seen_fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let peer_addr = target.expect("FetchCode targets a specific peer");
+                        let answer = if fetch_idx == 0 {
+                            match fault {
+                                CodeFetchFault::StreamCancelled => {
+                                    let sid = StreamId::next();
+                                    let handle =
+                                        crate::transport::peer_connection::streaming::StreamHandle::new(
+                                            sid,
+                                            wasm.len() as u64,
+                                        );
+                                    handle.cancel();
+                                    view.orphan_stream_registry()
+                                        .register_test_orphan(peer_addr, sid, handle);
+                                    Answer::Reply(NetMessage::from(GetMsg::CodeResponseStreaming {
+                                        id: *id,
+                                        code_hash,
+                                        stream_id: sid,
+                                        total_size: wasm.len() as u64,
+                                    }))
+                                }
+                                CodeFetchFault::Timeout => Answer::Never,
+                                CodeFetchFault::MissingCode => {
+                                    Answer::Reply(NetMessage::from(GetMsg::CodeResponse {
+                                        id: *id,
+                                        code_hash,
+                                        code: None,
+                                    }))
+                                }
+                            }
+                        } else {
+                            Answer::Reply(NetMessage::from(GetMsg::CodeResponse {
+                                id: *id,
+                                code_hash,
+                                code: Some(wasm.clone()),
+                            }))
+                        };
+                        Step { hop: None, answer }
+                    }
+                    _ => Step {
+                        hop: None,
+                        answer: Answer::DropWaiter,
+                    },
+                },
+            );
+
+            let client_tx = Transaction::new::<GetMsg>();
+            let mut driver = driver_as_client(&op_manager, client_tx, instance_id);
+            let (outcome, assembly) = run(&op_manager, client_tx, &mut driver).await;
+            let hops = request_hops.lock().clone();
+
+            if expect_recovery {
+                assert!(
+                    matches!(
+                        outcome,
+                        RetryLoopOutcome::Done(Terminal::InlineFound { .. })
+                    ),
+                    "{label}: streamed code cancel on last attempt must recover and succeed"
+                );
+                assert!(assembly.error.is_none(), "{label}: {:?}", assembly.error);
+                assert_eq!(driver.stream_assembly_retries, 1, "{label}");
+                assert_eq!(hops.len(), MAX_RETRIES + 2, "{label}: hops={hops:?}");
+                assert_ne!(
+                    hops[MAX_RETRIES + 1],
+                    hops[MAX_RETRIES],
+                    "{label}: recovery must switch away from the failed hop"
+                );
+            } else {
+                assert!(
+                    matches!(outcome, RetryLoopOutcome::Done(Terminal::Streaming { .. })),
+                    "{label}: exhausted code-hash failure must surface as operation error"
+                );
+                assert!(assembly.error.is_some(), "{label}");
+                assert_eq!(
+                    driver.stream_assembly_retries, 0,
+                    "{label}: non-stream FetchCode failure must not consume a stream recovery slot"
+                );
+                assert_eq!(
+                    driver.retry_limit, MAX_RETRIES,
+                    "{label}: non-stream FetchCode failure must not raise retry_limit"
+                );
+                assert_eq!(
+                    hops.len(),
+                    MAX_RETRIES + 1,
+                    "{label}: must exhaust without extra recovery attempts: {hops:?}"
+                );
+                assert!(driver.terminal_hop.is_none(), "{label}");
             }
         }
     }
