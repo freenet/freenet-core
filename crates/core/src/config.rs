@@ -5270,7 +5270,7 @@ pub const DEFAULT_TELEMETRY_ENDPOINT: &str = "http://telemetry.freenet.org:4318"
 /// value.
 pub const LEGACY_TELEMETRY_ENDPOINT: &str = "http://nova.locut.us:4318";
 
-#[derive(clap::Parser, Debug, Clone, Serialize, Deserialize)]
+#[derive(clap::Parser, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TelemetryArgs {
     /// Send telemetry to help improve Freenet. On by default during alpha.
     /// It covers operation timing and network topology. Contract content is
@@ -5353,18 +5353,6 @@ pub struct TelemetryArgs {
     )]
     #[serde(rename = "iface-tx-enabled", default = "default_iface_tx_enabled")]
     pub iface_tx_enabled: bool,
-}
-
-impl Default for TelemetryArgs {
-    fn default() -> Self {
-        Self {
-            enabled: None,
-            endpoint: None,
-            transport_snapshot_interval_secs: None,
-            reference_ping_enabled: false,
-            iface_tx_enabled: false,
-        }
-    }
 }
 
 fn default_telemetry_enabled() -> bool {
