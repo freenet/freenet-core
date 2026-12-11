@@ -9083,11 +9083,11 @@ mod tests {
                         if file.ends_with("tracing/telemetry.rs") && ident == "event_type" {
                             continue;
                         }
-                        assert_eq!(
-                            ident,
-                            "FLAG_TELEMETRY_EVENT",
-                            "{}: non-literal event type; add it to KNOWN_EVENT_TYPES \
-                             and to this test",
+                        assert!(
+                            ["FLAG_TELEMETRY_EVENT", "JOIN_VERSIONS_EVENT_TYPE"]
+                                .contains(&ident.as_str()),
+                            "{}: non-literal event type `{ident}`; add it to \
+                             KNOWN_EVENT_TYPES and to this test",
                             file.display()
                         );
                     }
@@ -9097,7 +9097,7 @@ mod tests {
         // Exact count of call sites with a literal event type (production and
         // test). A new producer changes it: bump it deliberately after giving
         // the event its own `KNOWN_EVENT_TYPES` row.
-        const EXPECTED_LITERAL_STANDALONE_CALLS: usize = 20;
+        const EXPECTED_LITERAL_STANDALONE_CALLS: usize = 19;
         assert_eq!(
             literal_names.len(),
             EXPECTED_LITERAL_STANDALONE_CALLS,
@@ -9115,6 +9115,10 @@ mod tests {
         }
         assert_ne!(
             event_type_index(crate::ring::FLAG_TELEMETRY_EVENT),
+            OTHER_EVENT_TYPE_INDEX
+        );
+        assert_ne!(
+            event_type_index(crate::transport::join_versions::JOIN_VERSIONS_EVENT_TYPE),
             OTHER_EVENT_TYPE_INDEX
         );
     }

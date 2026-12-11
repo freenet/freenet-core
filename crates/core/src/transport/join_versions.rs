@@ -613,6 +613,7 @@ mod tests {
         out
     }
 
+    #[cfg(unix)]
     fn counts_for(r: VersionRef, pairs: &[((u8, u8, u16), u64)]) -> BucketCounts {
         let mut out = [0; BUCKET_SLOTS];
         for (version, count) in pairs {
