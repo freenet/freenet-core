@@ -725,18 +725,13 @@ mod tests {
             return;
         }
 
-        // The reporter's own version is what the real envelope carries as
-        // `service.version`: this crate's version.
-        let own_version = env!("CARGO_PKG_VERSION");
-        let own: Vec<u16> = own_version
-            .split('.')
-            .map(|p| p.parse().expect("numeric version"))
-            .collect();
+        // A fixed fixture version, so the test does not depend on (and cannot
+        // underflow at) this crate's own version.
+        let own_version = "0.2.176";
         let me = VersionRef {
-            own: (own[0] as u8, own[1] as u8, own[2]),
-            floor: (own[0] as u8, own[1] as u8, own[2] - 20),
+            own: (0, 2, 176),
+            floor: (0, 2, 156),
         };
-        assert!(me.own.2 >= 60, "the fixture needs room below the own patch");
         let patch = |back: u16| (me.own.0, me.own.1, me.own.2 - back);
         let mut joins = [[0; BUCKET_SLOTS]; JoinTransport::ALL.len()];
         joins[JoinTransport::LegacyIntro.index()] = counts_for(
@@ -755,11 +750,21 @@ mod tests {
         // The envelope the telemetry reporter really uploads, with numeric
         // `timeUnixNano`, the `peer_id` and `event_type` attributes and the
         // resource's `service.version`.
-        let envelope = crate::tracing::telemetry::otlp_batch_for_standalone_event(
+        let mut envelope = crate::tracing::telemetry::otlp_batch_for_standalone_event(
             JOIN_VERSIONS_EVENT_TYPE,
             "gw@5.9.111.215:31337 (@ 0.5)",
             body,
         );
+        // The real resource names the reporter's version `service.version`
+        // (a rename fails here); pin its value to the fixture version.
+        let resource_attrs = envelope["resourceLogs"][0]["resource"]["attributes"]
+            .as_array_mut()
+            .expect("resource attributes");
+        let version_attr = resource_attrs
+            .iter_mut()
+            .find(|a| a["key"] == "service.version")
+            .expect("the real envelope carries service.version");
+        version_attr["value"]["stringValue"] = own_version.into();
         let dir = tempfile::tempdir().expect("tempdir");
         let log = dir.path().join("logs.jsonl");
         std::fs::write(&log, format!("{envelope}\n")).expect("write log");

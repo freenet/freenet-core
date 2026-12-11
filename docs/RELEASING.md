@@ -1571,7 +1571,8 @@ Before raising it:
   gateway's window then reads as unresolved rather than as below. The flat
   with-`resource` path is tested only on fixtures until such files exist. The
   two sources overlap in time; use one at a time, or the same handshakes count
-  twice.
+  twice. An archive file is written under a `.tmp` name and renamed when
+  complete, so a half-written file never matches the glob.
 
   Read the output in this order:
 
@@ -1596,13 +1597,23 @@ Before raising it:
     shows `duplicate_reporter_hours`, when one address has more than one record
     in the same clock hour (a gateway reports once an hour). It also rejects
     what the emitter cannot produce and counts it: a transport other than
-    `legacy_intro` or `native`, an exact version label outside the reporter's
-    window (its own series back 31 patches, or an earlier series) when the
-    reporter's version is known, a timestamp that is not positive or is more
-    than 5 minutes ahead of the clock, and unparseable lines. With `--reporter`,
-    any of `skipped_invalid_cells`, `skipped_records_bad_timestamp` or
-    `duplicate_reporter_hours` above zero makes the script exit 4 after printing:
-    the counts are then not the gateways' alone and must not be used. A
+    `legacy_intro` or `native`, more than 67 labels in a transport, a label that
+    is not a canonical X.Y.Z (no leading zeros, no trailing newline), an exact
+    label outside the reporter's window (its own series back 31 patches, or an
+    earlier series) when the reporter's version is known, a raw collector record
+    whose `service.version` is missing or not X.Y.Z (only a flat archive record
+    may lack it), a reporter's total for one clock hour above `--max-hour-total`
+    (default 50000: the largest real gateway hour in the archive since 2026-12-10
+    is 1253, so this is about 40 times that), a timestamp before `join_versions`
+    shipped (2026-11-12, #6199) or more than 5 minutes ahead of the clock, and
+    unparseable lines. Records identical in address, time and body (a retried
+    upload batch) count once; two different records from one address in one hour
+    are a duplicate hour. With `--reporter`, any of `skipped_invalid_cells`,
+    `skipped_records_bad_timestamp`, `skipped_records_bad_shape` or
+    `duplicate_reporter_hours` above zero makes the script exit 4 after printing
+    (checked before the no-data exit, so a record whose cells are all rejected
+    is exit 4, not 3): the counts are then not the gateways' alone and must not
+    be used. A
     `--reporter` that matched no record is warned about. These checks catch
     records a real gateway could not have written; a forgery that copies a real
     record's shape under a gateway's address still passes, because the `peer_id`

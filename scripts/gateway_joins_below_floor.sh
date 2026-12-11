@@ -28,6 +28,8 @@
 #                       them passes unless it duplicates an hour or breaks the emitter's shape.
 #   --max-cell N        reject a cell above N handshakes (default 100000 per
 #                       version, transport and hour, far above any real gateway)
+#   --max-hour-total N  reject a reporter's records for one hour whose cells total
+#                       more than N (default 50000; the largest real hour is 1253)
 #
 # Output is tab-separated: the observed time span, one row per reporter, one
 # row per version (handshakes, "<5" cells, largest count the cells could hide),
@@ -37,16 +39,24 @@
 # below the floor"), 4 when --reporter is given and the reporters' records are
 # not what a gateway emits (duplicate hour, rejected cell, bad timestamp: the
 # counts must not be used), other non-zero for read errors. Rejected as not
-# producible by the emitter: a transport other than legacy_intro or native, an
-# exact label outside a known reporter's window, a timestamp not positive or more
-# than 5 minutes after the clock.
+# producible by the emitter: a transport other than legacy_intro or native, more
+# than 67 labels in a transport, a non-canonical label, an exact label outside a
+# known reporter's window, a raw record without an X.Y.Z service.version, a reporter
+# hour total above --max-hour-total, a timestamp before 2026-11-12 (#6199) or more
+# than 5 minutes after the clock. Records identical in address, time and body (a
+# retried upload) count once.
 #
 # Env GATEWAY_JOINS_NOW_NS overrides the clock (tests).
 set -euo pipefail
 
-usage() { echo "usage: $0 [--since-hours N] [--reporter ADDR] [--max-cell N] <floor X.Y.Z> [collector-log ...]" >&2; exit 2; }
+usage() { echo "usage: $0 [--since-hours N] [--reporter ADDR] [--max-cell N] [--max-hour-total N] <floor X.Y.Z> [collector-log ...]" >&2; exit 2; }
 since_hours=""
 max_cell=100000
+# One reporter's total for one hour. The largest real figure seen (every gateway
+# record in the archive from 2026-12-10, 64 records) is 1253, so this default is
+# about 40 times that: far above any real gateway (about 14 handshakes a second,
+# sustained), and low enough that a forged record cannot move the share much.
+max_hour_total=50000
 reporters=()
 positional=()
 while (($# > 0)); do
@@ -54,6 +64,7 @@ while (($# > 0)); do
         --since-hours) (($# >= 2)) || usage; since_hours="$2"; shift 2 ;;
         --reporter) (($# >= 2)) || usage; reporters+=("${2#@}"); shift 2 ;;
         --max-cell) (($# >= 2)) || usage; max_cell="$2"; shift 2 ;;
+        --max-hour-total) (($# >= 2)) || usage; max_hour_total="$2"; shift 2 ;;
         --) shift; positional+=("$@"); break ;;
         --*) echo "unknown option $1" >&2; exit 2 ;;
         *) positional+=("$1"); shift ;;
@@ -70,11 +81,13 @@ if [[ -n "$since_hours" && ! "$since_hours" =~ ^[0-9]+$ ]]; then
     echo "--since-hours must be a whole number, got '$since_hours'" >&2
     exit 2
 fi
-if ! [[ "$max_cell" =~ ^[0-9]+$ ]]; then
-    echo "--max-cell must be a whole number, got '$max_cell'" >&2
+if ! [[ "$max_cell" =~ ^[0-9]+$ && "$max_hour_total" =~ ^[0-9]+$ ]]; then
+    echo "--max-cell and --max-hour-total must be whole numbers" >&2
     exit 2
 fi
 now_ns="${GATEWAY_JOINS_NOW_NS:-$(date +%s)000000000}"
+# join_versions shipped in #6199 (2026-11-12); no gateway record is older.
+ship_ns=1794441600000000000
 cutoff_ns=0
 if [[ -n "$since_hours" ]]; then
     cutoff_ns=$((now_ns - since_hours * 3600 * 1000000000))
@@ -104,9 +117,10 @@ read_inputs() {
 
 out=$(read_inputs \
     | filter '"join_versions"' | filter 'gateway_joins' \
-    | jq -Rrn --argjson cutoff "$cutoff_ns" --arg floor "$floor" --argjson reporters "$reporters_json" --argjson maxcell "$max_cell" --argjson now "$now_ns" '
+    | jq -Rrn --argjson cutoff "$cutoff_ns" --arg floor "$floor" --argjson reporters "$reporters_json" --argjson maxcell "$max_cell" --argjson maxhour "$max_hour_total" --argjson now "$now_ns" --argjson tmin "$ship_ns" '
   def ver: split(".") | map(tonumber);
-  def isver: test("^[0-9]+\\.[0-9]+\\.[0-9]+$");
+  def isver: test("^[0-9]+\\.[0-9]+\\.[0-9]+\\z")
+    and ((split(".") | map(tonumber | tostring) | join(".")) == .);
   def attr($k): [.attributes | arrays | .[] | objects | select(.key == $k) | .value | objects | .stringValue | strings][0];
   def addr: ((attr("peer_id") // "") | try capture("@(?<a>[^ ]+)").a catch null) // "?";
   def valid_count: type == "number" and . >= 0 and . == floor and . <= $maxcell;
@@ -117,14 +131,16 @@ out=$(read_inputs \
     objects
     | ((.resourceLogs | arrays | .[] | objects | (.resource // {}) as $res
          | .scopeLogs | arrays | .[] | objects | .logRecords | arrays | .[] | objects
-         | . + {resource: $res}),
-       select((has("resourceLogs") | not) and has("body")));
+         | . + {resource: $res, fmt: "raw"}),
+       (select((has("resourceLogs") | not) and has("body")) | . + {fmt: "flat"}));
   def own_of: [(.resource | objects | .attributes | arrays | .[] | objects
                 | select(.key == "service.version") | .value | objects | .stringValue | strings)][0] // "?";
   def pct(n; d):
     if d == 0 then "n/a"
     else (n * 100000 / d | round / 1000) as $v
-         | if $v == 0 and n > 0 then "<0.001%" else "\($v)%" end end;
+         | if $v == 0 and n > 0 then "<0.001%"
+           elif $v == 100 and n < d then ">99.999%"
+           else "\($v)%" end end;
   # What the emitter can produce: two transports, and, for a reporter whose
   # version is known, exact labels only inside its window (own series, own
   # patch back 31) or in an earlier series (the floor-series window, whose
@@ -136,6 +152,11 @@ out=$(read_inputs \
          | if ($v[0] < $o[0]) or ($v[0] == $o[0] and $v[1] < $o[1]) then true
            elif $v[0] == $o[0] and $v[1] == $o[1] then ($v[2] <= $o[2] and $v[2] >= ([$o[2] - 31, 0] | max))
            else false end end;
+  # One reporter and clock hour, and what a record adds to its total.
+  def rkey: if .addr == "?" then .peer else .addr end;
+  def hour: (.t / 3600000000000 | floor);
+  def rec_total:
+    [.body.gateway_joins | .[]? | objects | .[]? | (if . == "<5" then 4 elif type == "number" and . > 0 then . else 0 end)] | add // 0;
   ($floor | ver) as $F
   | [inputs | (try fromjson catch null)] as $lines
   | ($lines | map(select(. == null)) | length) as $bad_lines
@@ -144,16 +165,21 @@ out=$(read_inputs \
       | {t: (try (.timeUnixNano | tonumber) catch null),
          peer: (attr("peer_id") // "?"),
          addr: addr,
-         own: own_of,
+         own: own_of, fmt: .fmt,
          body: ([.body | objects | .stringValue | strings | try fromjson catch null | objects][0])}
       | select(.body != null and ((.body.gateway_joins? // null) | type) == "object") ] as $recs
   | ($recs | map(select((($reporters | length) == 0) or (.addr as $a | any($reporters[]; . == $a))))) as $sel
-  | ($sel | map(select(.t != null and .t > 0 and .t <= $now + 300000000000))) as $ok_ts
+  | ($sel | map(select(.t != null and .t >= $tmin and .t <= $now + 300000000000))) as $ok_ts
   | (($sel | length) - ($ok_ts | length)) as $no_ts
-  | ($ok_ts | map(select(.t >= $cutoff))) as $kept
+  | ($ok_ts | map(select(if .fmt == "raw" then (.own | isver) else (.own == "?" or (.own | isver)) end))) as $shaped
+  | (($ok_ts | length) - ($shaped | length)) as $bad_version
+  | ($shaped | unique_by([rkey, .t, .body])) as $dedup
+  | ($dedup | map(select(.t >= $cutoff)) | group_by([rkey, hour])) as $groups
+  | ($groups | map(select(length > 1)) | length) as $dup_hours
+  | ($groups | map(select((map(rec_total) | add) > $maxhour))) as $over
+  | ((($over | map(length) | add) // 0) + $bad_version) as $bad_shape
+  | ($groups | map(select((map(rec_total) | add) <= $maxhour)) | flatten(1)) as $kept
   | ($reporters | map(select(. as $r | ($kept | any(.addr == $r)) | not))) as $unmatched
-  | ($kept | group_by([(if .addr == "?" then .peer else .addr end), (.t / 3600000000000 | floor)])
-       | map(select(length > 1)) | length) as $dup_hours
   | def own_ver: if isver then ver else null end;
     # Resolve a label to below / at_or_above / unresolved for a reporter whose
     # own version is $o (null when unknown). See join_versions.rs: exact labels
@@ -171,7 +197,7 @@ out=$(read_inputs \
            then "below" else "unresolved_older" end)
       else "unresolved_" + $label end;
   [ $kept[] | .own as $ov | .peer as $pv | .body.gateway_joins | to_entries[]
-    | .key as $tk | (if ($tk | transport_ok) and ((.value | type) == "object") then .value | to_entries[]
+    | .key as $tk | (if ($tk | transport_ok) and ((.value | type) == "object") and ((.value | length) <= 67) then .value | to_entries[]
        else {key: "?", value: null} end)
     | {label: .key, own: $ov, peer: $pv,
        valid: ((.key | (isver or . == "older" or . == "newer" or . == "unknown"))
@@ -187,7 +213,7 @@ out=$(read_inputs \
     def hi($c): tot($c; .max);
     def line($name; $c): "SUMMARY\t\($name)\tmin=\(lo($c))\tmax=\(hi($c))";
     ($kept | map(.t)) as $ts
-  | if ($cs | length) == 0 then "NO_DATA\tcells=0\tkept_records=\($kept | length)\tskipped_records_bad_timestamp=\($no_ts)\tunparseable_lines=\($bad_lines)\tinvalid_cells=\($bad_cells)"
+  | if ($cs | length) == 0 then "NO_DATA\tcells=0\trecords=\($kept | length)\tskipped_lines=\($bad_lines)\tskipped_records_bad_timestamp=\($no_ts)\tskipped_records_bad_shape=\($bad_shape)\tskipped_invalid_cells=\($bad_cells)\tduplicate_reporter_hours=\($dup_hours)"
     else
   "span\t\(($ts | min) / 1e9 | todate)\t\(($ts | max) / 1e9 | todate)\trecords=\($kept | length)",
   "reporter\tservice_version\trecords\tcells",
@@ -198,7 +224,7 @@ out=$(read_inputs \
      | map({label: .[0].label, class: .[0].class, n: (map(.n) | add), small: (map(.small) | add)})
      | sort_by(if (.label | isver) then [0, (.label | ver), ""] else [1, [], .label] end, .class)[]
      | [.label, .n, .small, (.n + 4 * .small), .class] | @tsv),
-  "SUMMARY\tfloor=\($floor)\tcells=\($cs | length)\trecords=\($kept | length)\tskipped_lines=\($bad_lines)\tskipped_records_bad_timestamp=\($no_ts)\tskipped_invalid_cells=\($bad_cells)\tduplicate_reporter_hours=\($dup_hours)",
+  "SUMMARY\tfloor=\($floor)\tcells=\($cs | length)\trecords=\($kept | length)\tskipped_lines=\($bad_lines)\tskipped_records_bad_timestamp=\($no_ts)\tskipped_records_bad_shape=\($bad_shape)\tskipped_invalid_cells=\($bad_cells)\tduplicate_reporter_hours=\($dup_hours)",
   line("below_floor_handshakes"; "below"),
   line("at_or_above_handshakes"; "at_or_above"),
   line("unresolved_older_handshakes"; "unresolved_older"),
@@ -224,18 +250,20 @@ fi
 while IFS=$'\t' read -r _ r; do
     echo "warning: no gateway_joins record from --reporter $r" >&2
 done < <(grep -P '^UNMATCHED_REPORTER\t' <<<"$out" || true)
-if [[ "$out" == NO_DATA* ]]; then
-    echo "no gateway_joins data in the window: this is NOT a count of zero peers below the floor" >&2
-    exit 3
-fi
 # With --reporter the caller is gating on the project gateways' own records, which
 # the emitter writes once an hour in a fixed shape. Anything else under their
-# address (a second record in an hour, a cell or timestamp the emitter cannot
-# produce) means the figures are not theirs alone: do not exit 0 on them.
+# address (a second differing record in an hour, a record, cell or timestamp the
+# emitter cannot produce) means the figures are not theirs alone: do not exit 0 on
+# them. Checked before NO_DATA, so a record whose cells are all rejected is
+# reported as an anomaly rather than as an empty window.
 if ((${#reporters[@]} > 0)); then
-    anomalies=$(grep -P '^SUMMARY\tfloor=' <<<"$out" | grep -oE '(skipped_invalid_cells|skipped_records_bad_timestamp|duplicate_reporter_hours)=[0-9]+' | grep -v '=0$' || true)
+    anomalies=$(grep -P '^(SUMMARY\tfloor=|NO_DATA\t)' <<<"$out" | grep -oE '(skipped_invalid_cells|skipped_records_bad_timestamp|skipped_records_bad_shape|duplicate_reporter_hours)=[0-9]+' | grep -v '=0$' || true)
     if [[ -n "$anomalies" ]]; then
         echo "error: records under the --reporter addresses are not what a gateway emits ($(tr '\n' ' ' <<<"$anomalies")); the counts above must not be used" >&2
         exit 4
     fi
+fi
+if [[ "$out" == NO_DATA* ]]; then
+    echo "no gateway_joins data in the window: this is NOT a count of zero peers below the floor" >&2
+    exit 3
 fi
