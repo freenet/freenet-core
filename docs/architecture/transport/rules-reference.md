@@ -1898,23 +1898,27 @@ much loss to Cubic. Mechanism:
   when its median RTT is within thr = clamp(5% of min RTT, 2 ms, 4 ms) of the
   lowest round median in the last 10 s (round medians, not the minimum
   sample, so jitter that moves every sample does not read as a queue) AND
-  within LONG_SLACK (10 ms) of the lowest round median of the last
-  LONG_WINDOW (5 min, kept as 15 s chunks), so a queue that builds and
-  stays flat does not become the baseline. The long reference forgets on
-  purpose: a lasting rise in the base RTT (a route change, Wi-Fi to
-  cellular) reads as a queue only until the old base ages out, about
-  5 min, after which p0 is measured on the new base. Until then the
-  connection runs as Cubic, as the loss gate does after the same rise (its
-  minimum RTT is never forgotten, so it stays that way). A queue already
-  standing at the connection's first round, or standing flat for longer
-  than LONG_WINDOW, is not detected; its drops read as random loss, bounded
-  by the 6% cap and the per-round budget.
-- Units: sent and lost are counted in bytes and read as full-size datagrams
-  (bytes / MTU). quinn calls on_sent for every datagram, ACK-only ones
-  included, while lost bytes and acknowledgements cover ack-eliciting packets
-  only; an average of on_sent sizes made one lost 1200 B datagram count as up
-  to ~20 packets after a receive-heavy spell. A small ACK-only datagram now
-  adds only its bytes to a round's sent, a slight undercount of p0.
+  within LONG_SLACK (10 ms) of the lowest round median ever judged on the
+  connection, so a queue that builds and stays flat, however long, does not
+  become the baseline. That minimum is never forgotten, as the loss gate
+  never forgets its minimum RTT, so after a lasting rise in the base RTT
+  FloorGate is no worse than the loss gate: every round reads busy and the
+  connection runs as Cubic. quinn connection migration is off in Freenet, so
+  an address change (Wi-Fi to cellular) ends the connection and the next one
+  starts fresh; a lasting rise on the same addresses (a route change) is the
+  known limit shared with the loss gate. A queue already standing at the
+  connection's first round is not detected; its drops read as random loss,
+  bounded by the 6% cap and the per-round budget.
+- Units: sent and lost are read as full-size datagrams (bytes / MTU, sent at
+  the MTU in force when it was sent). quinn calls on_sent for every datagram,
+  ACK-only ones included, while lost bytes and acknowledgements cover
+  ack-eliciting packets only; an average of on_sent sizes made one lost
+  1200 B datagram count as up to ~20 packets after a receive-heavy spell. A
+  small ACK-only datagram now adds only a fraction of a datagram to a round's
+  sent, a slight undercount of p0. With small packets the 3-sigma margin,
+  counted in datagram equivalents, is more generous than for full-size
+  packets, and ten small lost packets give fewer veto samples than ten full
+  ones.
 - p0 is a decayed (0.97 per empty round) loss share over empty rounds, used
   once 100 packets are counted, capped at 6%. After 10 s with no empty round
   p0 is 0 and the totals start again at the next empty round. A round
@@ -1923,7 +1927,7 @@ much loss to Cubic. Mechanism:
   2 p0 x sent + 1 cap was measured and rejected (it doubled completion time
   at 2% random loss in the lab). What is not excused goes to Cubic as one
   congestion event, and Cubic cuts its window once per recovery period
-  whatever the byte count: any excess of a packet or more is a full Cubic
+  whatever the byte count: any excess at all is a full Cubic
   decrease ("partial" counts budget use, not a proportional response).
 - Policer veto: losses sitting at the top of the window (Mann-Whitney z >= 3.5
   over the last 384 samples, at least 8 lost and 16 delivered) hold p0 at 0

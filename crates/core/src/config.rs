@@ -2547,7 +2547,6 @@ pub struct Config {
     pub persist_failed: Option<String>,
 }
 
-/// Default graceful-shutdown drain window.
 /// `quic-floor-gate-percent` as set: the value when it is a whole number
 /// from 0 to 100, otherwise 0 (off), with a warning the first time `warned`
 /// is unset.
@@ -2571,6 +2570,7 @@ fn first_warning(warned: &AtomicBool) -> bool {
     !warned.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Default graceful-shutdown drain window.
 fn default_shutdown_drain_secs() -> u64 {
     30
 }
@@ -4090,8 +4090,9 @@ pub struct NetworkArgs {
     /// from this node's key and the peer's address. Applies only while the
     /// node may carry data on QUIC (`transport-quic` prefer with a data share
     /// above 0). Unset means the default (10). 0 turns FloorGate off, and so
-    /// does a value that cannot be read (`off`, `false`, `-1`, `100%`), with a
-    /// warning in the log.
+    /// does a value that cannot be read (`off`, `false`, `-1`, `100%`, or an
+    /// empty `FREENET_QUIC_FLOOR_GATE_PERCENT=`, which is read as set but
+    /// empty), with a warning in the log.
     #[arg(
         long = "quic-floor-gate-percent",
         env = "FREENET_QUIC_FLOOR_GATE_PERCENT",

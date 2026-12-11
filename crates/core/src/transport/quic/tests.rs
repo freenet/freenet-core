@@ -1068,7 +1068,13 @@ fn at_fifty_percent_each_connection_follows_its_own_selection() {
 /// transfer at 100% gives FloorGate loss events to decide, the node's
 /// `floor_*` counts receive exactly the change since the report was built
 /// (once, however often it reports), and the figures a transfer reads
-/// (`FiguresSource`, `path/transfer.rs`) carry the same counts and `p0`.
+/// (`FiguresSource`, `path/transfer.rs`) carry the same counts and `p0`
+/// reading. `p0` itself stays 0 here: the simulated link is too fast for
+/// FloorGate to judge a round (no empty or busy round is counted, also not
+/// after a 4 MiB lossless transfer), so its rise is covered by the
+/// estimator tests in `recycle/floor_gate/tests.rs`, not this one. At the
+/// end both ends and the report are dropped and both slot pools must return
+/// to empty.
 #[test]
 fn a_lossy_floor_gate_transfer_reports_its_decisions() {
     use super::path::transfer::FiguresSource;
@@ -1150,6 +1156,16 @@ fn a_lossy_floor_gate_transfer_reports_its_decisions() {
         assert_eq!(figures.controller, "cubic_floor");
         assert_eq!(figures.floor, Some((counts.read(), counts.p0_ppm())));
         drop(report);
+        // Nothing the transfer path or the report held may keep a slot: with
+        // the report gone and both ends dropped, both pools are empty.
+        drop((figures, client, server));
+        slots_settle(
+            &pair.time,
+            pair.a.floor.slots.clone(),
+            pair.b.floor.slots.clone(),
+            (0, 0),
+        )
+        .await;
     })
 }
 
