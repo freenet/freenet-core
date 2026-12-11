@@ -922,7 +922,13 @@ fn scrub_user_segments(text: &str) -> String {
         let shared = SHARED_PROFILE_NAMES
             .iter()
             .any(|name| rest.starts_with(name) && ends_segment(&rest[name.len()..]));
-        let name_len = segment_len(&text[name_start..]);
+        // Linux user names have no spaces; macOS and Windows profile names
+        // can ("John Smith"), so there the name runs to the next separator.
+        let name_len = if prefix == "/home/" {
+            segment_len(&text[name_start..])
+        } else {
+            profile_len(&text[name_start..], path_opener(&text[..at]))
+        };
         if shared || name_len == 0 {
             continue;
         }
@@ -933,6 +939,48 @@ fn scrub_user_segments(text: &str) -> String {
     }
     out.push_str(&text[copied..]);
     out
+}
+
+/// The quote or bracket that opened the path ending at the end of `before`,
+/// if any: the character just before the path's first character, looking
+/// back at most 512 characters.
+fn path_opener(before: &str) -> Option<char> {
+    before
+        .chars()
+        .rev()
+        .take(512)
+        .find(|&c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '`' | '=' | '(' | '[' | '{' | '<' | ',' | ';'
+                )
+        })
+        .filter(|c| matches!(c, '"' | '\'' | '`' | '(' | '[' | '{' | '<'))
+}
+
+/// Length of a macOS or Windows profile name at the start of `text`. Spaces
+/// are part of it: it runs to the next path separator. With no separator
+/// first, it runs to the character closing `opener` (the quote or bracket
+/// the path began with), a double quote, or the end of the line, and then
+/// trailing whitespace and punctuation are not part of it.
+fn profile_len(text: &str, opener: Option<char>) -> usize {
+    let closer = opener.map(|c| match c {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '<' => '>',
+        quote => quote,
+    });
+    let stop = text
+        .find(|c: char| matches!(c, '/' | '\\' | '"' | '\n' | '\r') || Some(c) == closer)
+        .unwrap_or(text.len());
+    if text[stop..].starts_with(['/', '\\']) {
+        return stop;
+    }
+    text[..stop]
+        .trim_end_matches(|c: char| c.is_whitespace() || is_trailing_punctuation(c))
+        .len()
 }
 
 /// `text` with user names taken out of paths: each of `homes` that names a
@@ -2943,6 +2991,60 @@ stack backtrace:
                 &[]
             ),
             r#""C:\\\\Users\\\\<user>\\\\x" "C:\\\\\\\\Users\\\\\\\\<user>""#
+        );
+    }
+
+    /// A macOS or Windows profile name with a space is removed whole:
+    /// unquoted, in a quoted path, JSON-escaped, and at the end of a line.
+    #[test]
+    fn a_profile_name_with_a_space_is_removed_whole() {
+        let text = concat!(
+            r"read C:\Users\John Smith\AppData\freenet",
+            "\n",
+            r#"path="C:\Users\John Smith\AppData" json={"dir":"C:\\Users\\John Smith\\x"}"#,
+            "\n",
+            "mac '/Users/Jane Doe/Library' (/Users/Jane Doe) dir /Users/Jane Doe.\n",
+            r"end C:\Users\John Smith",
+        );
+        let out = scrub_paths(text, &homes("/srv/someone-else"));
+        for surname in ["Smith", "Doe", "John", "Jane"] {
+            assert!(!out.contains(surname), "{surname} left in:\n{out}");
+        }
+        assert_eq!(
+            out,
+            concat!(
+                r"read C:\Users\<user>\AppData\freenet",
+                "\n",
+                r#"path="C:\Users\<user>\AppData" json={"dir":"C:\\Users\\<user>\\x"}"#,
+                "\n",
+                "mac '/Users/<user>/Library' (/Users/<user>) dir /Users/<user>.\n",
+                r"end C:\Users\<user>",
+            )
+        );
+        // A name with an apostrophe, outside quotes, stays whole too.
+        assert_eq!(
+            scrub_paths(r"C:\Users\Pat O'Brien\x", &[]),
+            r"C:\Users\<user>\x"
+        );
+    }
+
+    /// The user's own home with a space in it becomes ~ in the same places.
+    #[test]
+    fn an_own_home_with_a_space_becomes_tilde() {
+        let windows = r"C:\Users\John Smith";
+        assert_eq!(
+            scrub_paths(
+                r#"read C:\Users\John Smith\AppData path="C:\Users\John Smith\x" json="C:\\Users\\John Smith\\y" end C:\Users\John Smith"#,
+                &homes(windows)
+            ),
+            r#"read ~\AppData path="~\x" json="~\\y" end ~"#
+        );
+        assert_eq!(
+            scrub_paths(
+                "a=/Users/Jane Doe/Library '/Users/Jane Doe'",
+                &homes("/Users/Jane Doe")
+            ),
+            "a=~/Library '~'"
         );
     }
 
