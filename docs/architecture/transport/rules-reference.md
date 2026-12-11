@@ -1759,18 +1759,33 @@ much loss to Cubic. Mechanism:
   when its median RTT is within thr = clamp(5% of min RTT, 2 ms, 4 ms) of the
   lowest round median in the last 10 s (round medians, not the minimum
   sample, so jitter that moves every sample does not read as a queue) AND
-  within LONG_SLACK (10 ms) of the lowest round median the connection has
-  ever seen, so a queue that builds and stays flat does not become the
-  baseline. A queue already standing at the connection's first round is not
-  detected; its drops read as random loss, bounded by the 6% cap and the
-  per-round budget.
+  within LONG_SLACK (10 ms) of the lowest round median of the last
+  LONG_WINDOW (5 min, kept as 15 s chunks), so a queue that builds and
+  stays flat does not become the baseline. The long reference forgets on
+  purpose: a lasting rise in the base RTT (a route change, Wi-Fi to
+  cellular) reads as a queue only until the old base ages out, about
+  5 min, after which p0 is measured on the new base. Until then the
+  connection runs as Cubic, as the loss gate does after the same rise (its
+  minimum RTT is never forgotten, so it stays that way). A queue already
+  standing at the connection's first round, or standing flat for longer
+  than LONG_WINDOW, is not detected; its drops read as random loss, bounded
+  by the 6% cap and the per-round budget.
+- Units: sent and lost are counted in bytes and read as full-size datagrams
+  (bytes / MTU). quinn calls on_sent for every datagram, ACK-only ones
+  included, while lost bytes and acknowledgements cover ack-eliciting packets
+  only; an average of on_sent sizes made one lost 1200 B datagram count as up
+  to ~20 packets after a receive-heavy spell. A small ACK-only datagram now
+  adds only its bytes to a round's sent, a slight undercount of p0.
 - p0 is a decayed (0.97 per empty round) loss share over empty rounds, used
   once 100 packets are counted, capped at 6%. After 10 s with no empty round
   p0 is 0 and the totals start again at the next empty round. A round
   excuses at most p0 x sent + 3 sqrt(p0 x sent) lost packets; the rest pass
   to Cubic. In a small round that is a large share (2 of 10 at p0 6%); a
   2 p0 x sent + 1 cap was measured and rejected (it doubled completion time
-  at 2% random loss in the lab).
+  at 2% random loss in the lab). What is not excused goes to Cubic as one
+  congestion event, and Cubic cuts its window once per recovery period
+  whatever the byte count: any excess of a packet or more is a full Cubic
+  decrease ("partial" counts budget use, not a proportional response).
 - Policer veto: losses sitting at the top of the window (Mann-Whitney z >= 3.5
   over the last 384 samples, at least 8 lost and 16 delivered) hold p0 at 0
   for 20 s; nothing is learned while it holds.
@@ -1797,9 +1812,13 @@ buffer budget (`quic_window_budget_for`: memory / 16 less the pool, at most a
 quarter of it), so QUIC_CONNECTION_CHARGE_BYTES and the connection cap are
 unchanged and percent 0 costs nothing. The budget exists only while the node
 may carry QUIC data (`may_carry_data`), so a shadow node, or one with a data
-share of 0, runs the loss gate everywhere. The regression lab rows are
-`scripts/lab_floor_regression.sh` on the `lab/floor-gate-regression` branch
-(not on main).
+share of 0, runs the loss gate everywhere. `quic-floor-gate-percent` unset
+means the default; a value that is not a whole number from 0 to 100 means
+0 (off), with one WARN per process. The regression lab rows are
+`scripts/lab_floor_regression.sh` on the `lab/floor-gate-regression-v2`
+branch, not on main: it drives the `quic_lab` bench and lab hooks in the
+transport (about 6,700 lines on that branch), so it cannot land on its own.
+Run it from that branch with this tree's `floor_gate.rs` copied in.
 
 QUIC memory: every connection starts with a 16 KiB receive window and 4 uni
 streams (`config::INITIAL_RECEIVE_WINDOW_BYTES`, `INITIAL_UNI_STREAMS`): quinn
