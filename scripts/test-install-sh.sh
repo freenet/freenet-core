@@ -933,7 +933,7 @@ case "$closing_on" in
 esac
 
 # Closing output order: when a service started the node, the first line says
-# Freenet is running and where the dashboard is; then the PATH fix (only when
+# the service started and where the dashboard is; then the PATH fix (only when
 # the install dir is not on PATH); then the uninstall text.
 # shellcheck disable=SC2016
 closing_run_off=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" FC_TMP="$FC_TMP" SHELL=/bin/bash sh -eu -c '
@@ -943,8 +943,8 @@ closing_run_off=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" FC_TMP="$FC_TMP" S
 ' 2>&1)
 first_line=$(printf '%s\n' "$closing_run_off" | sed '/^[[:space:]]*$/d' | head -n 1)
 case "$first_line" in
-    *"Freenet service started. Open http://127.0.0.1:7509/"*) pass "print_closing_hints (running): first line says Freenet is running, with the dashboard URL" ;;
-    *) fail "print_closing_hints (running): first line says Freenet is running, with the dashboard URL" "first line: $first_line" ;;
+    *"Freenet service started. Open http://127.0.0.1:7509/"*) pass "print_closing_hints (running): first line says the service started, with the dashboard URL" ;;
+    *) fail "print_closing_hints (running): first line says the service started, with the dashboard URL" "first line: $first_line" ;;
 esac
 case "$closing_run_off" in
     *"Freenet service started"*"is not in your PATH"*"To uninstall Freenet completely"*) pass "print_closing_hints (running): order is running, PATH fix, uninstall" ;;
