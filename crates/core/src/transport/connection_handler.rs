@@ -163,7 +163,9 @@ pub(crate) mod native_version {
             // stands in for the urgent-update signal so no process-wide
             // flag is latched.
             for _ in 0..2 {
-                let _ = check_then(&HIGHEST, || {});
+                // No build of this crate is compatible with version 255.255,
+                // so this takes the rejecting arm, which reports it too.
+                assert!(check_then(&HIGHEST, || {}).is_err());
             }
             assert_eq!(
                 crate::transport::get_highest_seen_version(),

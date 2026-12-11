@@ -1517,7 +1517,7 @@ mod version_discovery_tests {
             let stop = stop.clone();
             move || {
                 report_peer_version((0, 1, 200));
-                let _ = started_tx.send(());
+                started_tx.send(()).unwrap();
                 while !stop.load(Ordering::Relaxed) {
                     report_peer_version((0, 1, 200));
                 }
