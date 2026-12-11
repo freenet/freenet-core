@@ -23,6 +23,9 @@ use crate::{
 };
 
 pub(crate) mod kek;
+/// Used by the `freenet` binary's `service report`; not a stable API.
+#[doc(hidden)]
+pub mod report_redaction;
 mod secret;
 pub use kek::{
     KEK_SIZE, KekBackend, KekBackendKind, KekError, ensure_kek_loaded, load_from_backend,
@@ -14628,6 +14631,80 @@ shutdown-drain-secs = 42
             hosting_disk_legacy_default: false, // #[serde(skip)] per-boot record
             config_read_fallback: None, // #[serde(skip)] per-boot record
             persist_failed: None,      // #[serde(skip)] per-boot record
+        }
+    }
+
+    /// `freenet service report` redaction (#6516), against every key the node
+    /// writes: each is classified on purpose (allowlisted, or listed as
+    /// redacted with a reason), no seeded identifying value survives, and
+    /// every allowlist entry is a key the node really writes, so a renamed
+    /// field cannot leave a dead entry behind while its new name goes
+    /// unreviewed.
+    #[tokio::test]
+    async fn report_redaction_classifies_every_emitted_key() {
+        use report_redaction::{
+            KNOWN_REDACTED_CONFIG_KEYS, LOCAL_ONLY_ADDRESS_KEYS, REDACTED, SAFE_CONFIG_KEYS,
+            normalize_config_key, redact_config,
+        };
+        let temp_dir = tempfile::tempdir().unwrap();
+        let base = clap_bare_args(temp_dir.path()).build().await.unwrap();
+        let seeded = config_with_every_field_seeded(&base);
+        let emitted = toml::to_string(&seeded).unwrap();
+        let emitted_keys: Vec<String> = toml::from_str::<toml::Table>(&emitted)
+            .unwrap()
+            .keys()
+            .map(|k| normalize_config_key(k))
+            .collect();
+        let known_redacted: Vec<&str> =
+            KNOWN_REDACTED_CONFIG_KEYS.iter().map(|(k, _)| *k).collect();
+
+        for key in &emitted_keys {
+            let classes = [
+                SAFE_CONFIG_KEYS.contains(&key.as_str()),
+                LOCAL_ONLY_ADDRESS_KEYS.contains(&key.as_str()),
+                known_redacted.contains(&key.as_str()),
+            ];
+            assert_eq!(
+                classes.iter().filter(|c| **c).count(),
+                1,
+                "`{key}` must be in exactly one of SAFE_CONFIG_KEYS, \
+                 LOCAL_ONLY_ADDRESS_KEYS and KNOWN_REDACTED_CONFIG_KEYS \
+                 (in: {classes:?})"
+            );
+        }
+        for key in SAFE_CONFIG_KEYS.iter().chain(LOCAL_ONLY_ADDRESS_KEYS) {
+            assert!(
+                emitted_keys.iter().any(|k| k == key),
+                "allowlisted `{key}` is not a key the node writes"
+            );
+        }
+
+        let out = redact_config(&emitted);
+        let table: toml::Table = toml::from_str(&out).unwrap();
+        for (key, value) in &table {
+            let key = normalize_config_key(key);
+            if known_redacted.contains(&key.as_str()) {
+                assert_eq!(value.as_str(), Some(REDACTED), "`{key}`:\n{out}");
+            }
+        }
+        let temp_path = temp_dir.path().to_string_lossy().to_string();
+        for seeded_value in [
+            "10.1.2.3",
+            "10.1.2.4",
+            "40001",
+            "40002",
+            "1.2.3.4",
+            "9.9.9.9",
+            "my-host",
+            "10.0.0.0/8",
+            "example.org",
+            "example.invalid",
+            temp_path.as_str(),
+        ] {
+            assert!(
+                !out.contains(seeded_value),
+                "`{seeded_value}` survived:\n{out}"
+            );
         }
     }
 

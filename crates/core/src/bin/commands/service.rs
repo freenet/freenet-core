@@ -136,7 +136,8 @@ pub enum ServiceCommand {
         #[arg(long)]
         err: bool,
     },
-    /// Generate and upload a diagnostic report for debugging
+    /// Generate a diagnostic report for debugging and, after asking, upload
+    /// it (the config is redacted, user names are taken out of paths)
     Report(ReportCommand),
     /// Register or remove the freenet:// link handler.
     ///
