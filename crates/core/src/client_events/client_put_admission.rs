@@ -259,10 +259,10 @@ impl ClientPutAdmission {
     /// Wait while `client_id` has a PUT of `key` waiting for a permit, so the
     /// client's later request for that contract does not overtake its PUT.
     /// Returns at once in the common case (no PUT of `key` queued).
-    pub(crate) async fn wait_for_queued_put(&self, client_id: ClientId, key: &ContractInstanceId) {
+    pub(crate) async fn wait_for_queued_put(&self, client_id: ClientId, key: ContractInstanceId) {
         loop {
             let queue_changed = match self.clients.get(&client_id) {
-                Some(slot) if slot.queued.contains_key(key) => slot.queue_changed.clone(),
+                Some(slot) if slot.queued.contains_key(&key) => slot.queue_changed.clone(),
                 _ => return,
             };
             let notified = queue_changed.notified();
@@ -271,7 +271,7 @@ impl ClientPutAdmission {
             // between the check above and the await below is not missed.
             notified.as_mut().enable();
             match self.clients.get(&client_id) {
-                Some(slot) if slot.queued.contains_key(key) => {}
+                Some(slot) if slot.queued.contains_key(&key) => {}
                 _ => return,
             }
             notified.await;
@@ -439,7 +439,7 @@ mod tests {
 
         // Nothing queued: returns at once.
         assert!(
-            adm.wait_for_queued_put(client, &key())
+            adm.wait_for_queued_put(client, key())
                 .now_or_never()
                 .is_some()
         );
@@ -447,20 +447,20 @@ mod tests {
         let mut put = Box::pin(adm.acquire(client, key()));
         assert!((&mut put).now_or_never().is_none());
 
-        let mut same = Box::pin(adm.wait_for_queued_put(client, &key()));
+        let mut same = Box::pin(adm.wait_for_queued_put(client, key()));
         assert!(
             (&mut same).now_or_never().is_none(),
             "a request for the queued PUT's contract must wait behind it"
         );
         let other_key = ContractInstanceId::new([2u8; 32]);
         assert!(
-            adm.wait_for_queued_put(client, &other_key)
+            adm.wait_for_queued_put(client, other_key)
                 .now_or_never()
                 .is_some(),
             "requests for other contracts are not held"
         );
         assert!(
-            adm.wait_for_queued_put(ClientId::next(), &key())
+            adm.wait_for_queued_put(ClientId::next(), key())
                 .now_or_never()
                 .is_some(),
             "other clients are not held"
@@ -485,7 +485,7 @@ mod tests {
 
         let mut put = Box::pin(adm.acquire(client, key()));
         assert!((&mut put).now_or_never().is_none());
-        let mut same = Box::pin(adm.wait_for_queued_put(client, &key()));
+        let mut same = Box::pin(adm.wait_for_queued_put(client, key()));
         assert!((&mut same).now_or_never().is_none());
         drop(put);
         assert!(
@@ -495,14 +495,14 @@ mod tests {
 
         let mut put = Box::pin(adm.acquire(client, key()));
         assert!((&mut put).now_or_never().is_none());
-        let mut same = Box::pin(adm.wait_for_queued_put(client, &key()));
+        let mut same = Box::pin(adm.wait_for_queued_put(client, key()));
         assert!((&mut same).now_or_never().is_none());
         adm.client_disconnected(client);
         assert!(same.now_or_never().is_some());
-        assert_eq!(
+        assert!(matches!(
             put.now_or_never().expect("woken by close"),
             Err(PutAdmissionError::ClientGone)
-        );
+        ));
     }
 
     #[test]

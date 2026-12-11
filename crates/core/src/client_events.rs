@@ -1127,7 +1127,7 @@ async fn process_open_request(
                         // same contract (#6679).
                         op_manager
                             .client_put_admission
-                            .wait_for_queued_put(client_id, key.id())
+                            .wait_for_queued_put(client_id, *key.id())
                             .await;
                         let peer_id = ensure_peer_ready(&op_manager)?;
 
@@ -1398,7 +1398,7 @@ async fn process_open_request(
                         // same contract (#6679).
                         op_manager
                             .client_put_admission
-                            .wait_for_queued_put(client_id, &key)
+                            .wait_for_queued_put(client_id, key)
                             .await;
                         // Try local cache before requiring ring join for non-subscribe GETs
                         // and non-blocking HTTP gateway GETs (no subscription_listener).
@@ -1789,7 +1789,7 @@ async fn process_open_request(
                         // same contract (#6679).
                         op_manager
                             .client_put_admission
-                            .wait_for_queued_put(client_id, &key)
+                            .wait_for_queued_put(client_id, key)
                             .await;
                         let peer_id = ensure_peer_ready(&op_manager)?;
 
@@ -4033,10 +4033,10 @@ mod disconnect_and_refusal_tests {
         );
 
         drop(held.pop());
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), put)
+        let _put_outcome = tokio::time::timeout(std::time::Duration::from_secs(30), put)
             .await
             .expect("the PUT is admitted once a permit is released");
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), same)
+        let _subscribe_outcome = tokio::time::timeout(std::time::Duration::from_secs(30), same)
             .await
             .expect("the SUBSCRIBE runs once the PUT is admitted");
         drop(held);
