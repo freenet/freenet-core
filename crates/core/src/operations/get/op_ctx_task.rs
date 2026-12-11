@@ -26214,7 +26214,7 @@ async fn fetch_remote_code_once_with_deadline(
 mod not_found_backoff_driver_tests {
     use super::*;
     use crate::message::MessageStats;
-    use crate::operations::not_found_backoff::BASE_WINDOW;
+    use crate::operations::not_found_backoff::{ARMED_BASE_WINDOW, ARMING_RECORDS, ARMING_SPAN};
     use crate::operations::route_attempt::driver_test_support::{
         Answer, Step, op_manager_with_peers_and_store, serve_attempts,
     };
@@ -26339,14 +26339,36 @@ mod not_found_backoff_driver_tests {
             .remaining(id, tokio::time::Instant::now())
     }
 
+    /// Run `ARMING_RECORDS` client GETs one second apart. Each must walk the
+    /// network (nothing is suppressed before the key arms); the last one
+    /// arms it.
+    async fn arm_with_gets(
+        op_manager: &Arc<OpManager>,
+        served: &AtomicUsize,
+        instance_id: ContractInstanceId,
+    ) {
+        for i in 0..ARMING_RECORDS {
+            if i > 0 {
+                tokio::time::advance(Duration::from_secs(1)).await;
+            }
+            let before = served.load(Ordering::SeqCst);
+            assert!(is_not_found(&client_get(op_manager, instance_id).await));
+            assert!(
+                served.load(Ordering::SeqCst) > before,
+                "GET {} reached the network",
+                i + 1
+            );
+        }
+        assert!(remaining(op_manager, &instance_id).is_some(), "armed");
+    }
+
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn repeated_client_gets_for_a_missing_key_are_answered_locally() {
         let (op_manager, rx, peers, _guards, _store) =
             op_manager_with_peers_and_store("nf-backoff-get", 4).await;
         let instance_id = ContractInstanceId::new([0x71u8; 32]);
         let served = serve(&op_manager, rx, peers, instance_id, |_| Net::NotFound);
-        let first = client_get(&op_manager, instance_id).await;
-        assert!(is_not_found(&first));
+        arm_with_gets(&op_manager, &served, instance_id).await;
         let walked = served.load(Ordering::SeqCst);
         assert!(walked >= 1);
         let second = client_get(&op_manager, instance_id).await;
@@ -26416,15 +26438,21 @@ mod not_found_backoff_driver_tests {
         let instance_id = ContractInstanceId::new([0x72u8; 32]);
         let served = serve(&op_manager, rx, peers, instance_id, |_| Net::NotFound);
 
-        let outcome = delegate_get(
-            &op_manager,
-            instance_id,
-            crate::ring::DemandOrigin::DelegateGet,
-        )
-        .await;
-        assert!(matches!(outcome, SubOpGetOutcome::NotFound(_)));
+        // The first two delegate GETs and the third, which arms the key,
+        // all walk.
+        for _ in 0..ARMING_RECORDS {
+            let before = served.load(Ordering::SeqCst);
+            let outcome = delegate_get(
+                &op_manager,
+                instance_id,
+                crate::ring::DemandOrigin::DelegateGet,
+            )
+            .await;
+            assert!(matches!(outcome, SubOpGetOutcome::NotFound(_)));
+            assert!(served.load(Ordering::SeqCst) > before, "walked");
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
         let walked = served.load(Ordering::SeqCst);
-        assert!(walked >= 1);
 
         // SUBSCRIBE attempts are never answered by this event loop, so a
         // subscribe that went to the network would run for minutes.
@@ -26440,8 +26468,8 @@ mod not_found_backoff_driver_tests {
         .expect("answered locally, at once");
         assert!(subscribe.is_err());
 
-        // The next cycle, still inside the first window (at least 24 s).
-        tokio::time::advance(Duration::from_secs(10)).await;
+        // The next cycle, still inside the first window (at least 8 s).
+        tokio::time::advance(Duration::from_secs(2)).await;
         let outcome = delegate_get(
             &op_manager,
             instance_id,
@@ -26461,10 +26489,12 @@ mod not_found_backoff_driver_tests {
             op_manager_with_peers_and_store("nf-backoff-sub-then-get", 4).await;
         let instance_id = ContractInstanceId::new([0x76u8; 32]);
         let served = serve(&op_manager, rx, peers, instance_id, |_| Net::NotFound);
-        op_manager
-            .ring
-            .not_found_backoff()
-            .record_not_found(instance_id, tokio::time::Instant::now());
+        for _ in 0..ARMING_RECORDS {
+            op_manager
+                .ring
+                .not_found_backoff()
+                .record_not_found(instance_id, tokio::time::Instant::now());
+        }
         assert!(is_not_found(&client_get(&op_manager, instance_id).await));
         assert_eq!(served.load(Ordering::SeqCst), 0);
     }
@@ -26485,8 +26515,10 @@ mod not_found_backoff_driver_tests {
             let served = serve(&op_manager, rx, peers, instance_id, |_| Net::Found);
             let backoff = op_manager.ring.not_found_backoff();
             let t0 = tokio::time::Instant::now();
-            backoff.record_not_found_with_jitter(instance_id, t0, 1.0);
-            tokio::time::advance(BASE_WINDOW + Duration::from_secs(1)).await;
+            for _ in 0..ARMING_RECORDS {
+                backoff.record_not_found_with_jitter(instance_id, t0, 1.0);
+            }
+            tokio::time::advance(ARMED_BASE_WINDOW + Duration::from_secs(1)).await;
 
             if delegate {
                 let outcome = delegate_get(
@@ -26504,15 +26536,147 @@ mod not_found_backoff_driver_tests {
                 );
             }
             assert!(served.load(Ordering::SeqCst) >= 1);
-            // Strike 2 would give twice the base window; a cleared key gives
-            // the base window again.
+            // An armed key's next record would give twice the base window; a
+            // cleared key starts over and suppresses nothing until it re-arms.
             let now = tokio::time::Instant::now();
+            for _ in 0..ARMING_RECORDS - 1 {
+                assert_eq!(
+                    backoff.record_not_found_with_jitter(instance_id, now, 1.0),
+                    Duration::ZERO,
+                    "{label}: the found GET cleared the key"
+                );
+            }
             assert_eq!(
                 backoff.record_not_found_with_jitter(instance_id, now, 1.0),
-                BASE_WINDOW,
+                ARMED_BASE_WINDOW,
                 "{label}: the found GET cleared the strikes"
             );
         }
+    }
+
+    /// River's invite accept (#6807 app-impact review): GETs of a room that
+    /// another node may still be publishing, waiting 3, 6 and 12 s after a
+    /// miss. A search takes about 4.5 s, so the GETs start at about 0, 7.5,
+    /// 18 and 34.5 s and their records land at 4.5, 12 and 22.5 s. The third
+    /// record arms the key (window at most 12 s); the fourth GET starts 12 s
+    /// later, so ALL FOUR reach the network, and a room that appears before
+    /// the fourth is found by it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_river_invite_ladder_reaches_the_network_on_its_first_four_gets() {
+        let (op_manager, rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("nf-backoff-river-ladder", 4).await;
+        let instance_id = *coded().key().id();
+        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = published.clone();
+        let served = serve(&op_manager, rx, peers, instance_id, move |_| {
+            if flag.load(Ordering::SeqCst) {
+                Net::Found
+            } else {
+                Net::NotFound
+            }
+        });
+        let mut starts_walked = Vec::new();
+        // GET 1 and 2 start at 0 and 7.5 s; each search is modelled as
+        // instant, so shift by the 4.5 s a search takes: the record lands at
+        // the search's end.
+        for (i, gap) in [0u64, 7_500, 10_500].into_iter().enumerate() {
+            tokio::time::advance(Duration::from_millis(gap)).await;
+            let before = served.load(Ordering::SeqCst);
+            assert!(is_not_found(&client_get(&op_manager, instance_id).await));
+            starts_walked.push(served.load(Ordering::SeqCst) > before);
+            assert!(starts_walked[i], "GET {} reached the network", i + 1);
+        }
+        assert!(
+            remaining(&op_manager, &instance_id).is_some(),
+            "the third miss armed the key"
+        );
+        // The room appears on the network, and GET 4 starts 12 s after the
+        // third record: the longest armed window (1.2 x 10 s) has ended.
+        published.store(true, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(12)).await;
+        let before = served.load(Ordering::SeqCst);
+        let outcome = client_get(&op_manager, instance_id).await;
+        assert!(served.load(Ordering::SeqCst) > before, "GET 4 searched");
+        assert!(
+            matches!(outcome, DriverOutcome::Publish(Ok(_))) && !is_not_found(&outcome),
+            "and found the room: {outcome:?}"
+        );
+        assert_eq!(op_manager.ring.not_found_backoff().suppressed_total(), 0);
+    }
+
+    /// riverctl's re-key anti-rollback asks for the same key twice in a row:
+    /// the second GET, right after one miss, must reach the network.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_immediate_duplicate_get_after_one_miss_reaches_the_network() {
+        let (op_manager, rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("nf-backoff-duplicate", 4).await;
+        let instance_id = ContractInstanceId::new([0x7au8; 32]);
+        let served = serve(&op_manager, rx, peers, instance_id, |_| Net::NotFound);
+        assert!(is_not_found(&client_get(&op_manager, instance_id).await));
+        let walked = served.load(Ordering::SeqCst);
+        assert!(walked >= 1);
+        assert!(is_not_found(&client_get(&op_manager, instance_id).await));
+        assert!(
+            served.load(Ordering::SeqCst) > walked,
+            "the duplicate GET searched again"
+        );
+        assert_eq!(op_manager.ring.not_found_backoff().suppressed_total(), 0);
+    }
+
+    /// Two misses and then a success: the key is forgotten, so the next miss
+    /// is the first again and nothing is suppressed until it re-arms.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn two_misses_then_a_success_reset_arming() {
+        let (op_manager, rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("nf-backoff-two-then-found", 4).await;
+        let instance_id = *coded().key().id();
+        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = published.clone();
+        let served = serve(&op_manager, rx, peers, instance_id, move |_| {
+            if flag.load(Ordering::SeqCst) {
+                Net::Found
+            } else {
+                Net::NotFound
+            }
+        });
+        for _ in 0..ARMING_RECORDS - 1 {
+            assert!(is_not_found(&client_get(&op_manager, instance_id).await));
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        published.store(true, Ordering::SeqCst);
+        let outcome = client_get(&op_manager, instance_id).await;
+        assert!(!is_not_found(&outcome), "{outcome:?}");
+        published.store(false, Ordering::SeqCst);
+        // Were the two earlier misses still counted, this one would arm.
+        // The found GET stored the contract locally, so ask the backoff
+        // directly, as the driver does after an exhausted search.
+        let backoff = op_manager.ring.not_found_backoff();
+        let now = tokio::time::Instant::now();
+        assert_eq!(
+            backoff.record_not_found_with_jitter(instance_id, now, 1.0),
+            Duration::ZERO,
+            "the first miss after a success is strike 1 again"
+        );
+        assert_eq!(remaining(&op_manager, &instance_id), None);
+        assert!(served.load(Ordering::SeqCst) >= ARMING_RECORDS);
+    }
+
+    /// Misses spread over more than the arming span never arm the key.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn three_misses_spread_over_more_than_the_span_do_not_arm() {
+        let (op_manager, rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("nf-backoff-spread", 4).await;
+        let instance_id = ContractInstanceId::new([0x7bu8; 32]);
+        let served = serve(&op_manager, rx, peers, instance_id, |_| Net::NotFound);
+        // Gaps of 70 s: the third record is 140 s after the first.
+        for i in 0..3 {
+            let before = served.load(Ordering::SeqCst);
+            assert!(is_not_found(&client_get(&op_manager, instance_id).await));
+            assert!(served.load(Ordering::SeqCst) > before, "GET {i} walked");
+            assert_eq!(remaining(&op_manager, &instance_id), None, "GET {i} armed");
+            tokio::time::advance(ARMING_SPAN.mul_f64(0.6)).await;
+        }
+        assert_eq!(op_manager.ring.not_found_backoff().suppressed_total(), 0);
     }
 
     /// A NotFound the node produced itself is not evidence about the

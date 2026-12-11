@@ -13,21 +13,30 @@
 //! # What this does
 //!
 //! After an originator GET or SUBSCRIBE for key K ends with conclusive
-//! evidence of absence, K is remembered for a window. Conclusive means every
+//! evidence of absence, K is counted. Conclusive means every
 //! attempt the search sent was answered by a genuine NotFound for K
 //! ([`AbsenceEvidence`]): a search in which any attempt timed out, failed to
 //! send, lost its peer, or got a reply for another key records nothing,
 //! whatever the other attempts said. Only attempts this node actually
 //! forwarded to a remote peer count: a NotFound the node produced itself
 //! because it had no peer to ask (an isolated node) is not evidence. GET and
-//! SUBSCRIBE apply the same rule. A later request for K from THIS node's
+//! SUBSCRIBE apply the same rule.
+//!
+//! A key is suppressed only once it has ARMED: [`ARMING_RECORDS`] (3)
+//! conclusive records for it, all inside [`ARMING_SPAN`] (120 s), with no
+//! success or clear between them. The first two records suppress nothing, so
+//! an app's own retry ladder (River's invite accept waits 3, 6, 12 and 20 s
+//! between GETs of a room another node may still be publishing; riverctl
+//! repeats a GET at once to guard against an older generation) reaches the
+//! network every time. Once armed, a later request for K from THIS node's
 //! clients or delegates within the window is answered NotFound locally,
-//! without sending anything. The window doubles on each NotFound recorded
-//! after the previous window ended, while the key is remembered
-//! ([`BASE_WINDOW`] up to [`MAX_WINDOW`]), with jitter, and the strike count
-//! starts over once the key has gone [`FORGET_AFTER`] without a NotFound. A
-//! NotFound recorded while the window is still running (a search that
-//! started before the window did) leaves the window as it is.
+//! without sending anything. The first window is [`ARMED_BASE_WINDOW`] (10 s),
+//! and the window doubles on each NotFound recorded after the previous window
+//! ended ([`MAX_WINDOW`] at most), with jitter. The 120 s span applies to
+//! arming only: an armed key stays armed, and the strike count starts over
+//! only once the key has gone [`FORGET_AFTER`] without a NotFound. A NotFound
+//! recorded while the window is still running (a search that started before
+//! the window did) leaves the window as it is.
 //!
 //! Concurrent SUBSCRIBEs for one key from this node are coalesced: one walks
 //! the network, the others wait for it to end (at most [`FOLLOWER_WAIT_MAX`])
@@ -67,9 +76,11 @@
 //!   be a NotFound (up to four for a GET, several for a SUBSCRIBE) makes a
 //!   record from overload alone unlikely, but not impossible.
 //! - A NotFound caused by a PUT still in flight on another node counts as
-//!   absence. The first window is [`BASE_WINDOW`] with jitter, 24 to 36 s, so
-//!   an app that asks for a contract a moment before another node finishes
-//!   PUTting it may wait that long. A PUT from this node clears the entry.
+//!   absence. Three such misses inside two minutes arm the key, and its first
+//!   window is [`ARMED_BASE_WINDOW`] with jitter, 8 to 12 s, so an app that
+//!   asks for a contract a moment before another node finishes PUTting it
+//!   waits at most that long after the third miss (and not at all for the
+//!   first two). A PUT from this node clears the entry.
 //! - The cache is per node, not per client: one local app's NotFound backs
 //!   off every local app asking for the same key.
 //! - A request answered locally emits no GET/SUBSCRIBE terminal telemetry
@@ -87,7 +98,7 @@
 //! # Bounds
 //!
 //! At most [`MAX_ENTRIES`] keys, each a fixed-size value (a strike count and
-//! two instants), so the map is bounded in bytes as well as entries. When
+//! four instants), so the map is bounded in bytes as well as entries. When
 //! full, entries whose window has ended are dropped first, then the entries
 //! whose windows end soonest, in a batch ([`EVICT_BATCH`]) so a full map
 //! does not cost a scan on every insert. Dropping a live entry is logged at
@@ -104,15 +115,26 @@ use tokio::time::Instant;
 use crate::config::GlobalRng;
 use crate::node::OpManager;
 
-/// Window after the first NotFound for a key.
-pub(crate) const BASE_WINDOW: Duration = Duration::from_secs(30);
+/// Conclusive NotFounds a key needs before it is suppressed at all. Records
+/// before the last one suppress nothing: an app that retries a lookup a few
+/// times (an invite accepted while the room is still being published, a
+/// duplicate GET that guards against an older generation) must reach the
+/// network every time.
+pub(crate) const ARMING_RECORDS: usize = 3;
+
+/// All [`ARMING_RECORDS`] must fall within this span for the key to arm.
+/// Applies to arming only: an armed key stays armed until [`FORGET_AFTER`].
+pub(crate) const ARMING_SPAN: Duration = Duration::from_secs(120);
+
+/// First window once a key has armed.
+pub(crate) const ARMED_BASE_WINDOW: Duration = Duration::from_secs(10);
 
 /// Longest window. Also the longest this node answers NotFound for a
 /// contract that was PUT elsewhere after the NotFound was recorded.
 pub(crate) const MAX_WINDOW: Duration = Duration::from_secs(240);
 
-/// A key with no NotFound recorded for this long starts again at
-/// [`BASE_WINDOW`].
+/// A key with no NotFound recorded for this long starts again from nothing:
+/// unarmed, with no records.
 pub(crate) const FORGET_AFTER: Duration = Duration::from_secs(2 * 240);
 
 /// Most keys remembered at once.
@@ -131,12 +153,32 @@ const JITTER: std::ops::Range<f64> = 0.8..1.2;
 
 #[derive(Clone, Copy, Debug)]
 struct Entry {
-    /// NotFounds recorded since the key was last forgotten.
+    /// True once [`ARMING_RECORDS`] conclusive NotFounds fell within
+    /// [`ARMING_SPAN`]. Nothing is suppressed before that.
+    armed: bool,
+    /// While unarmed: the (up to two) most recent records, oldest first; the
+    /// next one arms the key if it is within [`ARMING_SPAN`] of the first.
+    earlier: [Option<Instant>; ARMING_RECORDS - 1],
+    /// Once armed: windows applied so far (the arming record's is the first).
+    /// Zero while unarmed.
     strikes: u32,
     /// When the latest NotFound was recorded.
     last_not_found: Instant,
-    /// Requests before this instant are answered locally.
+    /// Requests before this instant are answered locally. Equal to
+    /// `last_not_found` while unarmed.
     until: Instant,
+}
+
+impl Entry {
+    fn fresh(now: Instant) -> Self {
+        Self {
+            armed: false,
+            earlier: [None; ARMING_RECORDS - 1],
+            strikes: 0,
+            last_not_found: now,
+            until: now,
+        }
+    }
 }
 
 /// What one originator search learned about whether its key exists. Fed by
@@ -197,34 +239,45 @@ impl Default for NotFoundBackoff {
 }
 
 impl NotFoundBackoff {
-    /// Window for the `strikes`-th consecutive NotFound, before jitter.
+    /// Window for the `strikes`-th window since the key armed (1 is the
+    /// arming record), before jitter.
     pub(crate) fn base_window(strikes: u32) -> Duration {
         let doublings = strikes.saturating_sub(1).min(16);
-        BASE_WINDOW
+        ARMED_BASE_WINDOW
             .saturating_mul(1u32 << doublings)
             .min(MAX_WINDOW)
     }
 
     /// Record a network NotFound for `id` at `now`, with a jitter multiplier
-    /// drawn from [`JITTER`]. Returns the window applied.
+    /// drawn from [`JITTER`]. Returns the window applied (zero while the key
+    /// is not armed).
     pub(crate) fn record_not_found(&self, id: ContractInstanceId, now: Instant) -> Duration {
         let jitter: f64 = GlobalRng::random_range(JITTER);
         self.record_not_found_with_jitter(id, now, jitter)
     }
 
     /// [`Self::record_not_found`] with the jitter multiplier given, for
-    /// tests. The window is `base_window(strikes) * jitter`, never more than
+    /// tests. A window is `base_window(strikes) * jitter`, never more than
     /// [`MAX_WINDOW`].
     ///
-    /// A NotFound recorded while `id`'s window is still running changes
-    /// neither the strike count nor the window, and returns the time left.
-    /// It does refresh `last_not_found`, which moves the [`FORGET_AFTER`]
-    /// horizon later: the key was still missing at that time.
-    /// Such a record comes from a search that started before the window did
-    /// (a coalesced SUBSCRIBE that waited out [`FOLLOWER_WAIT_MAX`], or one
-    /// that walked because the local store did not answer), so it is the
-    /// same absence the window already covers. Counting it would let N
-    /// concurrent searches push the window straight to [`MAX_WINDOW`].
+    /// The first [`ARMING_RECORDS`] - 1 records suppress nothing. The record
+    /// that completes [`ARMING_RECORDS`] inside [`ARMING_SPAN`] arms the key
+    /// and opens its first window ([`ARMED_BASE_WINDOW`]); a third record
+    /// outside the span slides the span forward instead. Once armed, each
+    /// record after the previous window ended doubles the window, and the
+    /// span no longer matters: only [`FORGET_AFTER`] without a NotFound ends
+    /// it, so a client retrying every 240 s cannot step out of suppression.
+    ///
+    /// A NotFound recorded while an armed key's window is still running
+    /// changes neither the strike count nor the window, and returns the time
+    /// left. It does refresh `last_not_found`, which moves the
+    /// [`FORGET_AFTER`] horizon later: the key was still missing at that
+    /// time. Such a record comes from a search that started before the
+    /// window did (a coalesced SUBSCRIBE that waited out
+    /// [`FOLLOWER_WAIT_MAX`], or one that walked because the local store did
+    /// not answer), so it is the same absence the window already covers.
+    /// Counting it would let N concurrent searches push the window straight
+    /// to [`MAX_WINDOW`].
     pub(crate) fn record_not_found_with_jitter(
         &self,
         id: ContractInstanceId,
@@ -234,30 +287,49 @@ impl NotFoundBackoff {
         if !self.entries.contains_key(&id) && self.entries.len() >= MAX_ENTRIES {
             self.evict_batch(now);
         }
-        let mut entry = self.entries.entry(id).or_insert(Entry {
-            strikes: 0,
-            last_not_found: now,
-            until: now,
-        });
-        if entry.strikes > 0 && now < entry.until {
+        let mut entry = self.entries.entry(id).or_insert(Entry::fresh(now));
+        if entry.armed && now < entry.until {
             entry.last_not_found = now;
             return entry.until - now;
         }
-        let strikes = if entry.strikes > 0
-            && now.saturating_duration_since(entry.last_not_found) < FORGET_AFTER
-        {
+        if now.saturating_duration_since(entry.last_not_found) >= FORGET_AFTER {
+            *entry = Entry::fresh(now);
+        }
+        let strikes = if entry.armed {
             entry.strikes.saturating_add(1)
         } else {
-            1
+            match entry.earlier {
+                [None, _] => {
+                    entry.earlier[0] = Some(now);
+                    0
+                }
+                [Some(_), None] => {
+                    entry.earlier[1] = Some(now);
+                    0
+                }
+                [Some(first), Some(second)] => {
+                    if now.saturating_duration_since(first) <= ARMING_SPAN {
+                        entry.armed = true;
+                        1
+                    } else {
+                        // Not three inside the span: slide it forward.
+                        entry.earlier = [Some(second), Some(now)];
+                        0
+                    }
+                }
+            }
         };
+        if strikes == 0 {
+            entry.last_not_found = now;
+            entry.until = now;
+            return Duration::ZERO;
+        }
         let window = Self::base_window(strikes)
             .mul_f64(jitter.clamp(JITTER.start, JITTER.end))
             .min(MAX_WINDOW);
-        *entry = Entry {
-            strikes,
-            last_not_found: now,
-            until: now + window,
-        };
+        entry.strikes = strikes;
+        entry.last_not_found = now;
+        entry.until = now + window;
         window
     }
 
@@ -568,14 +640,85 @@ mod tests {
         ContractInstanceId::new([b; 32])
     }
 
+    /// Record the [`ARMING_RECORDS`] NotFounds that arm `k`, one second
+    /// apart from `t0`. Returns the instant of the arming record and its
+    /// window.
+    fn arm(b: &NotFoundBackoff, k: ContractInstanceId, t0: Instant) -> (Instant, Duration) {
+        let mut last = (t0, Duration::ZERO);
+        for i in 0..ARMING_RECORDS as u64 {
+            let t = t0 + Duration::from_secs(i);
+            last = (t, b.record_not_found_with_jitter(k, t, 1.0));
+        }
+        last
+    }
+
     #[test]
     fn window_doubles_from_base_to_cap() {
         let got: Vec<u64> = (1..=8)
             .map(|s| NotFoundBackoff::base_window(s).as_secs())
             .collect();
-        assert_eq!(got, vec![30, 60, 120, 240, 240, 240, 240, 240]);
+        assert_eq!(got, vec![10, 20, 40, 80, 160, 240, 240, 240]);
         // No overflow at absurd strike counts.
         assert_eq!(NotFoundBackoff::base_window(u32::MAX), MAX_WINDOW);
+    }
+
+    /// The first two records suppress nothing; the third inside the span
+    /// arms the key.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_two_records_suppress_nothing_and_the_third_arms() {
+        let b = NotFoundBackoff::default();
+        let k = key(20);
+        let t0 = Instant::now();
+        for i in 0..2u64 {
+            let t = t0 + Duration::from_secs(i);
+            assert_eq!(b.record_not_found_with_jitter(k, t, 1.0), Duration::ZERO);
+            assert_eq!(b.remaining(&k, t), None, "record {} suppresses", i + 1);
+        }
+        let t2 = t0 + Duration::from_secs(2);
+        assert_eq!(
+            b.record_not_found_with_jitter(k, t2, 1.0),
+            ARMED_BASE_WINDOW
+        );
+        assert_eq!(b.remaining(&k, t2), Some(ARMED_BASE_WINDOW));
+    }
+
+    /// Three records that are not all inside the span never arm; a later
+    /// three that are, do.
+    #[tokio::test(start_paused = true)]
+    async fn three_records_spread_over_more_than_the_span_do_not_arm() {
+        let b = NotFoundBackoff::default();
+        let k = key(21);
+        let t0 = Instant::now();
+        let step = Duration::from_secs(70);
+        for i in 0..6u32 {
+            let t = t0 + step * i;
+            assert_eq!(b.record_not_found_with_jitter(k, t, 1.0), Duration::ZERO);
+            assert_eq!(b.remaining(&k, t), None);
+        }
+        // The span slides: the last record was 70 s after the one before it,
+        // so a record 1 s after it makes three inside 120 s (at -71, -1 and
+        // 0 s) and arms the key.
+        let t = t0 + step * 5 + Duration::from_secs(1);
+        assert_eq!(b.record_not_found_with_jitter(k, t, 1.0), ARMED_BASE_WINDOW);
+    }
+
+    /// The 120 s span is for arming only. A client retrying every
+    /// `MAX_WINDOW` stays armed and stays at the cap.
+    #[tokio::test(start_paused = true)]
+    async fn the_arming_span_does_not_disarm_an_armed_key() {
+        let b = NotFoundBackoff::default();
+        let k = key(22);
+        let t0 = Instant::now();
+        let (mut t, w) = arm(&b, k, t0);
+        assert_eq!(w, ARMED_BASE_WINDOW);
+        let mut windows = Vec::new();
+        for _ in 0..8 {
+            t += b.remaining(&k, t).expect("armed") + Duration::from_secs(1);
+            windows.push(b.record_not_found_with_jitter(k, t, 1.0).as_secs());
+        }
+        assert_eq!(windows, vec![20, 40, 80, 160, 240, 240, 240, 240]);
+        // Records are now more than ARMING_SPAN apart, and it stays armed.
+        assert!(b.remaining(&k, t).is_some());
     }
 
     #[tokio::test(start_paused = true)]
@@ -585,37 +728,40 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(b.remaining(&k, t0), None);
 
+        let (ta, w) = arm(&b, k, t0);
+        assert_eq!(w, Duration::from_secs(10));
+        assert_eq!(b.remaining(&k, ta), Some(Duration::from_secs(10)));
         assert_eq!(
-            b.record_not_found_with_jitter(k, t0, 1.0),
-            Duration::from_secs(30)
-        );
-        assert_eq!(b.remaining(&k, t0), Some(Duration::from_secs(30)));
-        assert_eq!(
-            b.remaining(&k, t0 + Duration::from_secs(29)),
+            b.remaining(&k, ta + Duration::from_secs(9)),
             Some(Duration::from_secs(1))
         );
-        assert_eq!(b.remaining(&k, t0 + Duration::from_secs(30)), None);
+        assert_eq!(b.remaining(&k, ta + Duration::from_secs(10)), None);
 
         // The client's next request after the window walks again and fails
         // again: the window doubles.
-        let t1 = t0 + Duration::from_secs(65);
+        let t1 = ta + Duration::from_secs(15);
         assert_eq!(
             b.record_not_found_with_jitter(k, t1, 1.0),
-            Duration::from_secs(60)
+            Duration::from_secs(20)
         );
-        let t2 = t1 + Duration::from_secs(65);
+        let t2 = t1 + Duration::from_secs(25);
         assert_eq!(
             b.record_not_found_with_jitter(k, t2, 1.0),
-            Duration::from_secs(120)
+            Duration::from_secs(40)
         );
-        let t3 = t2 + Duration::from_secs(130);
+        let t3 = t2 + Duration::from_secs(45);
         assert_eq!(
             b.record_not_found_with_jitter(k, t3, 1.0),
-            Duration::from_secs(240)
+            Duration::from_secs(80)
         );
-        let t4 = t3 + Duration::from_secs(250);
+        let t4 = t3 + Duration::from_secs(85);
         assert_eq!(
             b.record_not_found_with_jitter(k, t4, 1.0),
+            Duration::from_secs(160)
+        );
+        let t5 = t4 + Duration::from_secs(165);
+        assert_eq!(
+            b.record_not_found_with_jitter(k, t5, 1.0),
             MAX_WINDOW,
             "capped"
         );
@@ -629,25 +775,26 @@ mod tests {
         let b = NotFoundBackoff::default();
         let k = key(5);
         let t0 = Instant::now();
-        assert_eq!(b.record_not_found_with_jitter(k, t0, 1.0), BASE_WINDOW);
+        let (ta, w) = arm(&b, k, t0);
+        assert_eq!(w, ARMED_BASE_WINDOW);
         for s in 1..=4u64 {
-            let t = t0 + Duration::from_secs(s);
+            let t = ta + Duration::from_secs(s);
             assert_eq!(
                 b.record_not_found_with_jitter(k, t, 1.0),
-                BASE_WINDOW - Duration::from_secs(s),
+                ARMED_BASE_WINDOW - Duration::from_secs(s),
                 "a record inside the window returns the time left"
             );
             assert_eq!(b.entries.get(&k).map(|e| e.strikes), Some(1));
         }
         assert_eq!(
-            b.remaining(&k, t0 + BASE_WINDOW),
+            b.remaining(&k, ta + ARMED_BASE_WINDOW),
             None,
-            "the window still ends where the first record put it"
+            "the window still ends where the arming record put it"
         );
-        // The next record after the window ended is the second strike.
+        // The next record after the window ended is the second window.
         assert_eq!(
-            b.record_not_found_with_jitter(k, t0 + BASE_WINDOW, 1.0),
-            2 * BASE_WINDOW
+            b.record_not_found_with_jitter(k, ta + ARMED_BASE_WINDOW, 1.0),
+            2 * ARMED_BASE_WINDOW
         );
     }
 
@@ -656,13 +803,21 @@ mod tests {
         let b = NotFoundBackoff::default();
         let k = key(2);
         let t0 = Instant::now();
-        b.record_not_found_with_jitter(k, t0, 1.0);
-        b.record_not_found_with_jitter(k, t0 + Duration::from_secs(40), 1.0);
-        let later = t0 + Duration::from_secs(40) + FORGET_AFTER;
+        let (ta, _) = arm(&b, k, t0);
+        b.record_not_found_with_jitter(k, ta + Duration::from_secs(40), 1.0);
+        let later = ta + Duration::from_secs(40) + FORGET_AFTER;
         assert_eq!(
             b.record_not_found_with_jitter(k, later, 1.0),
-            BASE_WINDOW,
-            "a key quiet for FORGET_AFTER starts over at the base window"
+            Duration::ZERO,
+            "a key quiet for FORGET_AFTER is unarmed again"
+        );
+        assert_eq!(b.remaining(&k, later), None);
+        let t = later + Duration::from_secs(1);
+        assert_eq!(b.record_not_found_with_jitter(k, t, 1.0), Duration::ZERO);
+        assert_eq!(
+            b.record_not_found_with_jitter(k, t, 1.0),
+            ARMED_BASE_WINDOW,
+            "and starts over at the base window"
         );
     }
 
@@ -671,23 +826,31 @@ mod tests {
         let b = NotFoundBackoff::default();
         let t0 = Instant::now();
         // Out-of-range jitter is clamped.
-        assert_eq!(
-            b.record_not_found_with_jitter(key(3), t0, 0.0),
-            BASE_WINDOW.mul_f64(0.8)
-        );
-        assert_eq!(
-            b.record_not_found_with_jitter(key(4), t0, 9.0),
-            BASE_WINDOW.mul_f64(1.2)
-        );
+        for (n, jitter, want) in [(3u8, 0.0, 0.8), (4, 9.0, 1.2)] {
+            let k = key(n);
+            b.record_not_found_with_jitter(k, t0, 1.0);
+            b.record_not_found_with_jitter(k, t0, 1.0);
+            assert_eq!(
+                b.record_not_found_with_jitter(k, t0, jitter),
+                ARMED_BASE_WINDOW.mul_f64(want)
+            );
+        }
         // The real RNG path: every window within [0.8, 1.2) of base and never
-        // above the cap, whatever the strike count. Each key is recorded
-        // every 252 s: after its previous window (at most MAX_WINDOW) ended,
-        // so each record is a new strike, and before FORGET_AFTER.
+        // above the cap, whatever the strike count. Arm each key first, then
+        // record it every 252 s (4 keys, 63 s apart): after its previous
+        // window (at most MAX_WINDOW) ended, so each record is a new strike,
+        // and before FORGET_AFTER.
         let _seed = GlobalRng::seed_guard(0x6782);
+        let keys: Vec<_> = (0..4u8).map(|n| key(10 + n)).collect();
+        for k in &keys {
+            for _ in 0..ARMING_RECORDS {
+                b.record_not_found(*k, t0);
+            }
+        }
         for i in 0..200u32 {
-            let k = key(10 + (i % 4) as u8);
+            let k = keys[(i % 4) as usize];
             let before = b.entries.get(&k).map(|e| e.strikes).unwrap_or(0);
-            let w = b.record_not_found(k, t0 + Duration::from_secs(63 * u64::from(i)));
+            let w = b.record_not_found(k, t0 + Duration::from_secs(20 + 63 * u64::from(i)));
             let base = NotFoundBackoff::base_window(before + 1);
             assert!(w >= base.mul_f64(0.8), "{w:?} < 0.8 * {base:?}");
             assert!(w <= base.mul_f64(1.2), "{w:?} > 1.2 * {base:?}");
@@ -700,15 +863,16 @@ mod tests {
         let b = NotFoundBackoff::default();
         let k = key(5);
         let t0 = Instant::now();
-        b.record_not_found_with_jitter(k, t0, 1.0);
-        b.record_not_found_with_jitter(k, t0 + Duration::from_secs(31), 1.0);
+        let (ta, _) = arm(&b, k, t0);
+        b.record_not_found_with_jitter(k, ta + Duration::from_secs(11), 1.0);
         b.clear(&k);
-        assert_eq!(b.remaining(&k, t0 + Duration::from_secs(32)), None);
-        // And the next NotFound starts over at the base window.
+        assert_eq!(b.remaining(&k, ta + Duration::from_secs(12)), None);
+        // And the next NotFound starts over: unarmed, nothing suppressed.
         assert_eq!(
-            b.record_not_found_with_jitter(k, t0 + Duration::from_secs(33), 1.0),
-            BASE_WINDOW
+            b.record_not_found_with_jitter(k, ta + Duration::from_secs(13), 1.0),
+            Duration::ZERO
         );
+        assert_eq!(b.remaining(&k, ta + Duration::from_secs(13)), None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -720,14 +884,19 @@ mod tests {
             bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
             ContractInstanceId::new(bytes)
         };
-        // Entry i ends at t0 + i ms + 30 s: entry 0 ends soonest.
+        // Entry i arms at t0 + i ms and ends 10 s later: entry 0 ends soonest.
         for i in 0..MAX_ENTRIES {
-            b.record_not_found_with_jitter(id(i), t0 + Duration::from_millis(i as u64), 1.0);
+            for _ in 0..ARMING_RECORDS {
+                b.record_not_found_with_jitter(id(i), t0 + Duration::from_millis(i as u64), 1.0);
+            }
         }
         assert_eq!(b.len(), MAX_ENTRIES);
         let now = t0 + Duration::from_millis(MAX_ENTRIES as u64);
         b.record_not_found_with_jitter(id(MAX_ENTRIES), now, 1.0);
         assert_eq!(b.len(), MAX_ENTRIES - EVICT_BATCH + 1);
+        for _ in 1..ARMING_RECORDS {
+            b.record_not_found_with_jitter(id(MAX_ENTRIES), now, 1.0);
+        }
         assert_eq!(b.remaining(&id(0), now), None, "soonest-ending evicted");
         assert!(b.remaining(&id(MAX_ENTRIES - 1), now).is_some());
         assert!(b.remaining(&id(MAX_ENTRIES), now).is_some());
@@ -738,7 +907,9 @@ mod tests {
         // Fill again far in the future: everything old is forgettable and
         // goes first, all of it in one pass.
         for i in 0..(MAX_ENTRIES - len) {
-            b.record_not_found_with_jitter(id(10_000 + i), now, 1.0);
+            for _ in 0..ARMING_RECORDS {
+                b.record_not_found_with_jitter(id(10_000 + i), now, 1.0);
+            }
         }
         assert_eq!(b.len(), MAX_ENTRIES);
         let far = now + FORGET_AFTER + MAX_WINDOW;

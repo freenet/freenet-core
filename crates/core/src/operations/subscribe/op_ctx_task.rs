@@ -9502,7 +9502,7 @@ mod not_found_backoff_driver_tests {
     use super::*;
     use crate::message::MessageStats;
     use crate::operations::not_found_backoff::{
-        BASE_WINDOW, FOLLOWER_WAIT_MAX, Flight, MAX_WINDOW, NotFoundBackoff,
+        ARMED_BASE_WINDOW, ARMING_RECORDS, FOLLOWER_WAIT_MAX, Flight, MAX_WINDOW, NotFoundBackoff,
     };
     use crate::operations::route_attempt::driver_test_support::{
         Answer, Step, op_manager_with_peers_and_store, overload_client_lane, serve_attempts,
@@ -9622,6 +9622,44 @@ mod not_found_backoff_driver_tests {
             .remaining(id, tokio::time::Instant::now())
     }
 
+    /// Arm `instance_id` with real searches: `ARMING_RECORDS` client
+    /// SUBSCRIBEs one second apart, each of which must reach the network
+    /// (nothing is suppressed before the key arms).
+    async fn arm_with_searches(
+        op_manager: &Arc<OpManager>,
+        requests: &AtomicUsize,
+        instance_id: ContractInstanceId,
+    ) {
+        for i in 0..ARMING_RECORDS {
+            if i > 0 {
+                tokio::time::advance(Duration::from_secs(1)).await;
+            }
+            assert_eq!(
+                remaining(op_manager, &instance_id),
+                None,
+                "search {} is not suppressed",
+                i + 1
+            );
+            let (n, _) = requests_of(requests, client_subscribe(op_manager, instance_id)).await;
+            assert!(n >= 1, "search {} reached the network", i + 1);
+        }
+        assert!(
+            remaining(op_manager, &instance_id).is_some(),
+            "the {}th record armed the key",
+            ARMING_RECORDS
+        );
+    }
+
+    /// Record the NotFounds that arm `instance_id` directly, now.
+    fn arm_directly(op_manager: &OpManager, instance_id: ContractInstanceId) {
+        for _ in 0..ARMING_RECORDS {
+            op_manager
+                .ring
+                .not_found_backoff()
+                .record_not_found_with_jitter(instance_id, tokio::time::Instant::now(), 1.0);
+        }
+    }
+
     /// The incident shape: a delegate asks for a contract that was never
     /// PUT, again and again. Only the first request (and the first one after
     /// each window) walks the network; the rest are answered locally, the
@@ -9647,9 +9685,22 @@ mod not_found_backoff_driver_tests {
             first >= 2,
             "the first request searches the network: {first}"
         );
+        assert_eq!(
+            remaining(&op_manager, &instance_id),
+            None,
+            "record 1: not armed"
+        );
+        // Records 2 and 3 also walk; the third arms the key.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let (n, _) = requests_of(&requests, client_subscribe(&op_manager, instance_id)).await;
+        assert_eq!(n, first, "record 2 walks");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let (n, _) = requests_of(&requests, client_subscribe(&op_manager, instance_id)).await;
+        assert_eq!(n, first, "record 3 walks and arms");
 
-        // Ten more requests, a few seconds apart, all inside the first window.
-        for _ in 0..10 {
+        // Three more requests, two seconds apart, all inside the first window
+        // (at least 8 s).
+        for _ in 0..3 {
             tokio::time::advance(Duration::from_secs(2)).await;
             let (n, outcome) = requests_of(
                 &requests,
@@ -9666,9 +9717,9 @@ mod not_found_backoff_driver_tests {
                 "a repeat inside the window must not touch the network"
             );
         }
-        assert_eq!(op_manager.ring.not_found_backoff().suppressed_total(), 10);
+        assert_eq!(op_manager.ring.not_found_backoff().suppressed_total(), 3);
 
-        // Past the (jittered, at most 1.2 x 30 s) first window the next
+        // Past the (jittered, at most 1.2 x 10 s) first window the next
         // request searches again and the window doubles.
         tokio::time::advance(NotFoundBackoff::base_window(1).mul_f64(1.2)).await;
         let (n, _) = requests_of(&requests, client_subscribe(&op_manager, instance_id)).await;
@@ -9685,6 +9736,122 @@ mod not_found_backoff_driver_tests {
             panic!("expected a NotFound error, got {outcome:?}");
         };
         assert!(err.to_string().contains("not found"), "{err}");
+    }
+
+    /// The 2026-12-10 incident, replayed against the real gate and records for
+    /// an hour of virtual time. One client loops forever: a delegate GET
+    /// (4 attempts in about 4.5 s), then about 23 SUBSCRIBEs 1 to 2 s apart,
+    /// a cycle of about 65 s, never a PUT. The SUBSCRIBEs go through the real
+    /// driver; the GET leg applies the same gate and the same
+    /// `record_if_conclusive` call the GET driver does, with its 4 attempts
+    /// all NotFound (the SUBSCRIBE and GET drivers share this one cache, and
+    /// the GET drivers have their own driver tests in the get module).
+    ///
+    /// Before #6807 every request walked: about 27 network walks per 65 s
+    /// cycle, 1495 an hour. Armed suppression must arm within the first
+    /// cycle, climb to `MAX_WINDOW` and stay there.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_incident_loop_arms_in_the_first_cycle_and_settles_at_the_cap() {
+        use crate::operations::not_found_backoff::{
+            AbsenceEvidence, record_if_conclusive, suppress_if_recently_not_found,
+        };
+        let (op_manager, rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("nf-backoff-incident", 4).await;
+        let instance_id = ContractInstanceId::new([0x7cu8; 32]);
+        let requests = serve(&op_manager, rx, instance_id, |_| Net::NotFound);
+        let start = tokio::time::Instant::now();
+        let hour = Duration::from_secs(3600);
+        let mut walks = 0u32;
+        let mut get_walks = 0u32;
+        let mut walk_times: Vec<Duration> = Vec::new();
+        let mut armed_at: Option<Duration> = None;
+        let mut max_window = Duration::ZERO;
+        let mut cycle = 0u32;
+        while start.elapsed() < hour {
+            let cycle_start = tokio::time::Instant::now();
+            // The delegate GET: gated, then 4 conclusive NotFound attempts
+            // taking about 4.5 s.
+            if suppress_if_recently_not_found(&op_manager, instance_id)
+                .await
+                .is_none()
+            {
+                let mut evidence = AbsenceEvidence::default();
+                for _ in 0..4 {
+                    evidence.attempt_sent();
+                    evidence.not_found_reply();
+                }
+                tokio::time::advance(Duration::from_millis(4500)).await;
+                record_if_conclusive(&op_manager, instance_id, &evidence);
+                walks += 1;
+                get_walks += 1;
+                walk_times.push(start.elapsed());
+            }
+            // About 23 SUBSCRIBEs, 1 and 2 s apart alternately.
+            for i in 0..23u32 {
+                let (n, _) = requests_of(
+                    &requests,
+                    run_executor_subscribe(
+                        op_manager.clone(),
+                        instance_id,
+                        Transaction::new::<SubscribeMsg>(),
+                    ),
+                )
+                .await;
+                if n > 0 {
+                    walks += 1;
+                    walk_times.push(start.elapsed());
+                }
+                tokio::time::advance(Duration::from_secs(1 + u64::from(i % 2))).await;
+            }
+            if let Some(left) = remaining(&op_manager, &instance_id) {
+                max_window = max_window.max(left);
+                armed_at.get_or_insert(start.elapsed());
+            }
+            if cycle == 0 {
+                assert!(
+                    remaining(&op_manager, &instance_id).is_some()
+                        || op_manager.ring.not_found_backoff().suppressed_total() > 0,
+                    "armed within the first cycle"
+                );
+            }
+            // Pad the cycle to the incident's ~65 s.
+            let used = cycle_start.elapsed();
+            if used < Duration::from_secs(65) {
+                tokio::time::advance(Duration::from_secs(65) - used).await;
+            }
+            cycle += 1;
+        }
+        let first_cycle_walks = walk_times
+            .iter()
+            .filter(|t| **t < Duration::from_secs(65))
+            .count();
+        // Steady state: the last 40 minutes, once the window has reached the
+        // cap (it takes 10+20+40+80+160 s of windows to climb there).
+        let steady: Vec<_> = walk_times
+            .iter()
+            .filter(|t| **t >= Duration::from_secs(1200))
+            .collect();
+        let steady_span = (hour - Duration::from_secs(1200)).as_secs_f64();
+        let steady_per_hour = steady.len() as f64 * 3600.0 / steady_span;
+        eprintln!(
+            "INCIDENT_LOOP walks_per_hour={walks} (GET {get_walks}) first_cycle_walks={first_cycle_walks} \
+             steady_walks_per_hour={steady_per_hour:.1} max_window_seen={max_window:?} cycles={cycle}"
+        );
+        assert!(first_cycle_walks <= 8, "{first_cycle_walks}");
+        assert!(
+            max_window >= MAX_WINDOW.mul_f64(0.8),
+            "the window reached the cap: {max_window:?}"
+        );
+        // A walk at most every 0.8 x MAX_WINDOW once at the cap.
+        let gaps_ok = steady
+            .windows(2)
+            .all(|w| *w[1] - *w[0] >= MAX_WINDOW.mul_f64(0.8));
+        assert!(gaps_ok, "steady-state walks closer than 0.8 x the cap");
+        assert!(
+            steady_per_hour <= 3600.0 / (MAX_WINDOW.as_secs_f64() * 0.8) + 1.0,
+            "{steady_per_hour}"
+        );
+        assert!(walks <= 40, "{walks} walks an hour, against 1495 before");
     }
 
     /// A search that is not all NotFound proves nothing and records nothing:
@@ -9737,10 +9904,7 @@ mod not_found_backoff_driver_tests {
             op_manager_with_peers_and_store("nf-backoff-put", 4).await;
         let contract = crate::operations::test_utils::make_test_contract(&[4u8; 8]);
         let instance_id = *contract.key().id();
-        op_manager
-            .ring
-            .not_found_backoff()
-            .record_not_found_with_jitter(instance_id, tokio::time::Instant::now(), 1.0);
+        arm_directly(&op_manager, instance_id);
         assert!(remaining(&op_manager, &instance_id).is_some());
         crate::operations::put::op_ctx_task::start_client_put(
             op_manager.clone(),
@@ -9805,8 +9969,7 @@ mod not_found_backoff_driver_tests {
         let instance_id = *key.id();
         let requests = serve(&op_manager, rx, instance_id, |_| Net::NotFound);
 
-        let (first, _) = requests_of(&requests, client_subscribe(&op_manager, instance_id)).await;
-        assert!(first >= 1);
+        arm_with_searches(&op_manager, &requests, instance_id).await;
         let (n, _) = requests_of(&requests, client_subscribe(&op_manager, instance_id)).await;
         assert_eq!(n, 0, "suppressed while the contract is unknown");
 
@@ -9830,10 +9993,7 @@ mod not_found_backoff_driver_tests {
         let (op_manager, _rx, _peers, _guards, _store) =
             op_manager_with_peers_and_store(label, 4).await;
         let instance_id = ContractInstanceId::new([0x71u8; 32]);
-        op_manager
-            .ring
-            .not_found_backoff()
-            .record_not_found(instance_id, tokio::time::Instant::now());
+        arm_directly(&op_manager, instance_id);
         assert!(
             crate::operations::not_found_backoff::suppress_if_recently_not_found(
                 &op_manager,
@@ -9869,12 +10029,17 @@ mod not_found_backoff_driver_tests {
         let (mode, script) = switchable(Net::NotFound);
         let requests = serve(&op_manager, rx, instance_id, script);
 
-        // Drive the window to its cap: walk, wait out the window, repeat.
+        // Drive the window to its cap: walk, wait out the window, repeat. The
+        // first two records suppress nothing and the third arms (10 s), all
+        // inside the arming span; each later record doubles the window, and
+        // the cap is reached on the eighth.
+        arm_with_searches(&op_manager, &requests, instance_id).await;
         for _ in 0..6 {
+            tokio::time::advance(MAX_WINDOW).await;
             let (n, _) = requests_of(&requests, client_subscribe(&op_manager, instance_id)).await;
             assert!(n >= 1);
-            tokio::time::advance(MAX_WINDOW).await;
         }
+        tokio::time::advance(MAX_WINDOW).await;
         let (n, _) = requests_of(&requests, client_subscribe(&op_manager, instance_id)).await;
         assert!(n >= 1);
         let left = remaining(&op_manager, &instance_id).expect("recorded");
@@ -9902,16 +10067,23 @@ mod not_found_backoff_driver_tests {
     /// A successful SUBSCRIBE forgets the key: a later NotFound starts again
     /// at the base window instead of continuing the old strike count.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn a_successful_subscribe_resets_the_backoff_to_the_base_window() {
+    async fn a_successful_subscribe_resets_arming_and_the_window() {
         let (op_manager, rx, _peers, _guards, _store) =
             op_manager_with_peers_and_store("nf-backoff-reset", 4).await;
         let instance_id = ContractInstanceId::new([0x69u8; 32]);
         let (mode, script) = switchable(Net::NotFound);
         let requests = serve(&op_manager, rx, instance_id, script);
 
+        arm_with_searches(&op_manager, &requests, instance_id).await;
         let _ = client_subscribe(&op_manager, instance_id).await;
-        assert!(remaining(&op_manager, &instance_id).is_some(), "strike 1");
-        tokio::time::advance(BASE_WINDOW.mul_f64(1.2)).await;
+        tokio::time::advance(ARMED_BASE_WINDOW.mul_f64(1.2)).await;
+        let _ = client_subscribe(&op_manager, instance_id).await;
+        assert!(
+            remaining(&op_manager, &instance_id).expect("armed")
+                >= NotFoundBackoff::base_window(2).mul_f64(0.8),
+            "a later window has doubled"
+        );
+        tokio::time::advance(MAX_WINDOW).await;
 
         *mode.lock() = Net::Subscribed;
         let (n, outcome) = requests_of(&requests, client_subscribe(&op_manager, instance_id)).await;
@@ -9922,11 +10094,12 @@ mod not_found_backoff_driver_tests {
         );
 
         *mode.lock() = Net::NotFound;
-        let _ = client_subscribe(&op_manager, instance_id).await;
-        let left = remaining(&op_manager, &instance_id).expect("recorded again");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        arm_with_searches(&op_manager, &requests, instance_id).await;
+        let left = remaining(&op_manager, &instance_id).expect("armed again");
         assert!(
-            left <= BASE_WINDOW.mul_f64(1.2),
-            "the success cleared the strikes, so this is strike 1 again: {left:?}"
+            left <= ARMED_BASE_WINDOW.mul_f64(1.2),
+            "the success cleared the strikes, so this is the first window again: {left:?}"
         );
     }
 
@@ -9942,6 +10115,11 @@ mod not_found_backoff_driver_tests {
         let other = ContractInstanceId::new([0x6au8; 32]);
         let (one_walk, _) = requests_of(&requests, client_subscribe(&op_manager, other)).await;
         assert!(one_walk >= 2);
+
+        // Coalescing matters once a key is armed: the leader's record then
+        // suppresses the followers' re-check. Arm it, let the window end.
+        arm_directly(&op_manager, instance_id);
+        tokio::time::advance(ARMED_BASE_WINDOW.mul_f64(1.2)).await;
 
         let before = requests.load(Ordering::SeqCst);
         let outcomes =
