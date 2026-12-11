@@ -78,6 +78,14 @@ pub(crate) async fn start_client_put(
     // fails or silently succeeds. Mirrors the receive-side drop in
     // node.rs added by PR #4299.
     crate::operations::reject_if_contract_banned(&op_manager, contract.key().id())?;
+    // A local PUT of the key ends any NotFound backoff for it (#6782): this
+    // node's clients may ask for it again at once. This runs before the PUT
+    // is known to succeed; if it then fails, the next request searches once
+    // more and a conclusive NotFound records the key again.
+    op_manager
+        .ring
+        .not_found_backoff()
+        .clear(contract.key().id());
 
     tracing::debug!(
         tx = %client_tx,

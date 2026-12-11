@@ -2027,9 +2027,9 @@ mod tests {
 
         let tx = Transaction::new::<GetMsg>();
         let router = Router::new(&[]);
-        // Set the field immediately preceding the 22 appended Option fields to
+        // Set the field immediately preceding the 24 appended Option fields to
         // `Some(1)` so the trailing-bytes assertion pins exact tail placement
-        // (not just 22 zeroes absorbed by earlier None fields).
+        // (not just 24 zeroes absorbed by earlier None fields).
         let record = || {
             let mut snap = router.snapshot();
             snap.ghost_ring_entries_removed_by_sweep_total = Some(1);
@@ -2044,29 +2044,29 @@ mod tests {
         let good = record();
         let (good_header, good_bytes) = LogFile::encode_log(&good)?;
 
-        // Old layout == the new record minus its 22 trailing `None` option tags.
+        // Old layout == the new record minus its 24 trailing `None` option tags.
         let (mut old_header, mut old_bytes) = LogFile::encode_log(&record())?;
         assert!(
-            old_bytes.ends_with(&[0u8; 22]),
-            "the 22 trailing Option fields must encode as 22 trailing zero tag bytes"
+            old_bytes.ends_with(&[0u8; 24]),
+            "the 24 trailing Option fields must encode as 24 trailing zero tag bytes"
         );
-        // The byte immediately before the 22 trailing None tags is the last
+        // The byte immediately before the 24 trailing None tags is the last
         // byte of `ghost_ring_entries_removed_by_sweep_total = Some(1)` (little-
         // endian u64: `[1, 0, 0, 0, 0, 0, 0, 0]` preceded by tag `1`), so the
-        // 9-byte span right before the 22 trailing zeroes starts with `[1, 1]`.
-        let pre_tail_start = old_bytes.len() - 22 - 9;
+        // 9-byte span right before the 24 trailing zeroes starts with `[1, 1]`.
+        let pre_tail_start = old_bytes.len() - 24 - 9;
         assert_eq!(
             &old_bytes[pre_tail_start..pre_tail_start + 2],
             &[1u8, 1u8],
-            "the 22 trailing None tags must sit immediately after ghost_ring_entries_removed_by_sweep_total"
+            "the 24 trailing None tags must sit immediately after ghost_ring_entries_removed_by_sweep_total"
         );
-        old_bytes.truncate(old_bytes.len() - 22);
+        old_bytes.truncate(old_bytes.len() - 24);
         DefaultEndian::write_u32(&mut old_header, old_bytes.len() as u32);
 
         // Also verify strict tail placement after the immediately-prior field
         // (`ghost_ring_entries_same_key_relocated_total = Some(1)`), modeling a
         // record written by `origin/main` before the 4 GET lost-route wait
-        // fields were appended (#6722).
+        // fields were appended (#6723).
         let (mut prev_header, mut prev_bytes) = {
             let mut snap = router.snapshot();
             snap.ghost_ring_entries_same_key_relocated_total = Some(1);
@@ -2077,17 +2077,20 @@ mod tests {
                 kind: EventKind::RouterSnapshot(Box::new(snap)),
             })?
         };
+        // 6 trailing tags: the 4 GET lost-route wait fields plus
+        // `not_found_backoff_suppressed_total` and
+        // `not_found_backoff_inconclusive_total` (#6782), all appended after it.
         assert!(
-            prev_bytes.ends_with(&[0u8; 4]),
-            "the 4 appended GET lost-route wait Option fields must encode as 4 trailing zero tag bytes"
+            prev_bytes.ends_with(&[0u8; 6]),
+            "the 6 appended Option fields must encode as 6 trailing zero tag bytes"
         );
-        let prev_anchor_start = prev_bytes.len() - 4 - 9;
+        let prev_anchor_start = prev_bytes.len() - 6 - 9;
         assert_eq!(
             &prev_bytes[prev_anchor_start..prev_anchor_start + 2],
             &[1u8, 1u8],
-            "the 4 trailing None tags must sit immediately after ghost_ring_entries_same_key_relocated_total"
+            "the 6 trailing None tags must sit immediately after ghost_ring_entries_same_key_relocated_total"
         );
-        prev_bytes.truncate(prev_bytes.len() - 4);
+        prev_bytes.truncate(prev_bytes.len() - 6);
         DefaultEndian::write_u32(&mut prev_header, prev_bytes.len() as u32);
 
         // Also verify forward/downgrade compatibility end-to-end through
