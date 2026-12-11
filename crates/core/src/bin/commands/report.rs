@@ -932,10 +932,6 @@ fn scrub_user_segments(text: &str) -> String {
         if prefix == "/users/" && !starts_path(&text[..at]) {
             continue;
         }
-        let rest = &lower[name_start..];
-        let shared = SHARED_PROFILE_NAMES
-            .iter()
-            .any(|name| rest.starts_with(name) && ends_segment(&rest[name.len()..]));
         // Linux user names have no spaces; macOS and Windows profile names
         // can ("John Smith"), so there the name runs to the next separator.
         let name_len = if prefix == "/home/" {
@@ -943,6 +939,9 @@ fn scrub_user_segments(text: &str) -> String {
         } else {
             profile_len(&text[name_start..], path_opener(&text[..at]))
         };
+        // Only a whole name is a shared profile: "Public Jones" is a user.
+        let name = &lower[name_start..name_start + name_len];
+        let shared = SHARED_PROFILE_NAMES.contains(&name);
         if shared || name_len == 0 {
             continue;
         }
@@ -3119,6 +3118,21 @@ stack backtrace:
         assert!(is_profile_home("/Users/john"));
         assert!(!is_profile_home("/home/al"));
         assert!(!is_profile_home("/srv/users-x/al"));
+    }
+
+    /// A profile whose name only starts with a shared profile's name is a
+    /// user's, and is removed; the shared profiles themselves are kept.
+    #[test]
+    fn a_name_starting_with_a_shared_profile_name_is_removed() {
+        assert_eq!(
+            scrub_paths(
+                r"a C:\Users\Public Jones\AppData b /Users/Shared Smith/Library",
+                &[]
+            ),
+            r"a C:\Users\<user>\AppData b /Users/<user>/Library"
+        );
+        let kept = r"a C:\Users\Public\x b /Users/Shared/y c C:\Users\Public. d '/Users/Shared'";
+        assert_eq!(scrub_paths(kept, &[]), kept);
     }
 
     /// A `/home` home still ends at sentence punctuation and spaces.
