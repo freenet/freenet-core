@@ -26064,32 +26064,35 @@ fn test_quic_native_broken_acceptor_is_rescued_and_others_stay_native() {
 }
 
 /// A broken acceptor (see [`broken_acceptor_runs`]) keeps deciding native as
-/// its rescues accumulate. Four (seed, node) pairs from the sweep that reached
-/// three rescues, one of them with a native decision after the second: at
-/// least one must reach three rescues, and at least one must decide native
-/// after its second rescue, so a rule that demotes a node on its second rescue
-/// fails here. Measured in the `simulation_tests,testing` build, under this
-/// test's network name, re-swept for the client NotFound backoff (#6807),
-/// which changes the random traffic these runs carry (seeds
-/// 0x0059_40A5_0100..=0x012F x nodes 2..=9, 384 runs): 13 runs made 3
-/// rescues, and only 0114 node 5 made a native decision after the second
-/// (one). 0102 node 5, 010D node 3 and 0110 node 8 made 3 rescues with none.
-/// So the demotion check rests on one run; a re-sweep that finds more such
-/// runs should pin them too.
+/// its rescues accumulate. Five (seed, node) pairs from the sweep that each
+/// reached three rescues and decided native after the second: at least one
+/// must reach three rescues, and at least one must decide native after its
+/// second rescue, so a rule that demotes a node on its second rescue fails
+/// here. Measured in the `simulation_tests,testing` build, under this test's
+/// network name, re-swept for the client NotFound backoff (#6807), which
+/// changes the random traffic these runs carry (seeds
+/// 0x0059_40A5_0100..=0x01BF x nodes 2..=9, 1536 runs): 63 runs made 3 or
+/// more rescues, and 9 made a native decision after the second: 016C node 9,
+/// 0194 node 4 and 0199 node 2 (two each), and 0114 node 5, 014F node 2, 0156
+/// node 2, 015C node 5, 0176 node 8 and 017B node 7 (one each). Each pinned
+/// run alone shows the property, so a moved seed weakens the check rather
+/// than ending it.
 ///
-/// What this does NOT cover: a native decision after the third rescue (none
-/// of the swept runs had one: the mesh has settled by then), so a "demote on
+/// What this does NOT cover: a native decision after the third rescue (the
+/// sweep before #6807 found none, the mesh having settled by then; the #6807
+/// re-sweep did not count them), so a "demote on
 /// the third rescue" rule passes here. `rescues_in_either_role_never_turn_
 /// native_off` (connection lifecycle) covers that at the state level: ten
 /// rescues with distinct peers per round, as acceptor, as joiner, from a
 /// gateway join and from a ring peer, with native checked on after each round.
 #[test_log::test]
 fn test_quic_native_broken_acceptor_keeps_deciding_native() {
-    const PINNED: [(u64, usize); 4] = [
+    const PINNED: [(u64, usize); 5] = [
         (0x0059_40A5_0114, 5),
-        (0x0059_40A5_0102, 5),
-        (0x0059_40A5_010D, 3),
-        (0x0059_40A5_0110, 8),
+        (0x0059_40A5_016C, 9),
+        (0x0059_40A5_0194, 4),
+        (0x0059_40A5_0199, 2),
+        (0x0059_40A5_014F, 2),
     ];
     let runs = broken_acceptor_runs("native-broken-acceptor-pinned", PINNED);
     let rescues: Vec<usize> = runs.iter().map(|r| r.rescues).collect();
