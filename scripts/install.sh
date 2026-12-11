@@ -568,8 +568,9 @@ print_path_instructions() {
     # The line to add to a POSIX shell's config, and the argument for fish.
     # The default dir keeps the portable $HOME form; any other dir is named
     # as is, quoted when it holds characters a shell would split or expand.
-    # `append` is 1 when the line holds no single quote, so it can be shown
-    # inside a single-quoted `echo '...' >> ~/.bashrc` one-liner.
+    # `append` is 1 when the dir needs no quoting, so the line can be shown
+    # inside a single-quoted `echo '...' >> ~/.bashrc` one-liner; a quoted
+    # dir would nest quotes there, so the line to add is shown instead.
     append=1
     if [ -n "${HOME:-}" ] && [ "$dir" = "$HOME/.local/bin" ]; then
         # Literal text for the user to paste; must not expand here.
@@ -588,7 +589,16 @@ print_path_instructions() {
                 rc_line="export PATH=\"$word:\$PATH\""
                 ;;
         esac
-        fish_dir=$word
+        # fish reads \\ and \' as escapes inside single quotes, so it gets
+        # its own quoting rather than the POSIX '\'' form.
+        case "$dir" in
+            *[!A-Za-z0-9_./+-]*)
+                fish_dir="'$(printf '%s' "$dir" | sed -e 's/\\/\\\\/g' -e "s/'/\\\\'/g")'"
+                ;;
+            *)
+                fish_dir=$dir
+                ;;
+        esac
     fi
 
     warn "$dir is not in your PATH"

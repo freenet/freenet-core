@@ -775,12 +775,16 @@ follow_path_fix() {
     # shellcheck disable=SC2016
     env -i HOME="$PP_TMP/home" PATH=/usr/bin:/bin sh -c '. "$HOME/.bashrc"; printf "%s" "$PATH"'
 }
-for pp_dir in "/opt/freenet/bin" "/opt/My Apps/bin" "/opt/it's here/bin" "/opt/a\$b/bin"; do
+for pp_dir in "/opt/freenet/bin" "/opt/My Apps/bin" "/opt/it's here/bin" "/opt/a\$b/bin" '/opt/a\b/bin' '/opt/q"q/bin'; do
     for pp_shell in /bin/bash /bin/sh; do
         pp_path=$(follow_path_fix "$pp_dir" "$pp_shell")
-        case ":$pp_path:" in
-            *":$pp_dir:"*) pass "print_path_instructions ($pp_shell): following it puts $pp_dir on PATH" ;;
-            *) fail "print_path_instructions ($pp_shell): following it puts $pp_dir on PATH" "PATH after: $pp_path" ;;
+        # The dir is added AND the existing PATH is kept (a line that replaced
+        # PATH would break the user's shell).
+        pp_keeps=0
+        case ":$pp_path:" in *":/usr/bin:"*) pp_keeps=1 ;; esac
+        case ":$pp_path:$pp_keeps" in
+            *":$pp_dir:"*":1") pass "print_path_instructions ($pp_shell): following it puts $pp_dir on PATH and keeps PATH" ;;
+            *) fail "print_path_instructions ($pp_shell): following it puts $pp_dir on PATH and keeps PATH" "PATH after: $pp_path" ;;
         esac
     done
 done
@@ -815,6 +819,41 @@ pp_fish=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" HOME=/home/u SHELL=/usr/bi
 case "$pp_fish" in
     *"fish_add_path '/opt/My Apps/bin'"*) pass "print_path_instructions (fish): names the quoted install dir" ;;
     *) fail "print_path_instructions (fish): names the quoted install dir" "got: $pp_fish" ;;
+esac
+# fish reads \\ and \' as escapes inside single quotes, so its argument is
+# quoted differently; parse it with fish itself when fish is installed.
+if command -v fish >/dev/null 2>&1; then
+    # shellcheck disable=SC1003
+    for pp_dir in "/opt/My Apps/bin" "/opt/it's/bin" '/opt/a\b/bin' '/opt/end\' '/opt/x\'"'"'y'; do
+        # shellcheck disable=SC2016
+        pp_arg=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" HOME=/home/u SHELL=/usr/bin/fish sh -eu -c '
+            . "$INSTALL"
+            print_path_instructions "$1"
+        ' sh "$pp_dir" 2>&1 | sed -n 's/^  fish_add_path //p')
+        pp_parsed=$(fish --no-config -c "printf '%s' $pp_arg" 2>&1)
+        check_eq "print_path_instructions (fish): argument parses back to $pp_dir" "$pp_dir" "$pp_parsed"
+    done
+else
+    printf 'SKIP  print_path_instructions (fish): fish not installed, quoting not checked\n'
+fi
+# zsh gets the same one-liner as bash, with ~/.zshrc.
+# shellcheck disable=SC2016
+pp_zsh=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" HOME=/home/u SHELL=/bin/zsh sh -eu -c '
+    . "$INSTALL"
+    print_path_instructions /opt/freenet/bin
+' 2>&1)
+case "$pp_zsh" in
+    *"echo 'export PATH=\"/opt/freenet/bin:\$PATH\"' >> ~/.zshrc"*"source ~/.zshrc"*) pass "print_path_instructions (zsh): one-liner for ~/.zshrc" ;;
+    *) fail "print_path_instructions (zsh): one-liner for ~/.zshrc" "got: $pp_zsh" ;;
+esac
+# shellcheck disable=SC2016
+pp_zsh_q=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" HOME=/home/u SHELL=/bin/zsh sh -eu -c '
+    . "$INSTALL"
+    print_path_instructions "/opt/My Apps/bin"
+' 2>&1)
+case "$pp_zsh_q" in
+    *"adding this line to ~/.zshrc:"*"  export PATH='/opt/My Apps/bin':"*"source ~/.zshrc"*) pass "print_path_instructions (zsh): quoted dir gets the line for ~/.zshrc" ;;
+    *) fail "print_path_instructions (zsh): quoted dir gets the line for ~/.zshrc" "got: $pp_zsh_q" ;;
 esac
 rm -rf "$PP_TMP"
 
