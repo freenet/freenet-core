@@ -2755,7 +2755,10 @@ fi
 #   minimum a streak needs, poll x (confirmations - 1), and its last
 #   iteration can run one poll sleep, one probe (120) and one connect
 #   check (30) past its own deadline
-#   one more node boot at CANARY_TIMEOUT_SECS, the one started at the end
+#   one more retried step, started at the end: a node boot
+#   (CANARY_TIMEOUT_SECS) or a `freenet update` run (300, the estimate used
+#   above), whichever is longer. `freenet update` reads releases/latest too,
+#   and a stale answer there is retried inside the same window.
 # shellcheck disable=SC2016  # the inner script expands in the child, on purpose
 canary_defaults="$(env -i PATH="$PATH" HOME="${HOME:-/tmp}" bash -c '
     source "$1" >/dev/null 2>&1 || exit 1
@@ -2770,7 +2773,7 @@ if [[ -z "$gate_b_timeout_min" || -z "${_stale_window:-}" ]]; then
         "Without both, the check below cannot say whether the job can finish."
 else
     _worst=$(( 300 + _wait + _poll + 120 + 30 + _attempts * _timeout + (_attempts - 1) * _sleep + 30 + 300 + 300 + 60 \
-        + _stale_window + _poll * _confirm + 120 + 30 + _timeout ))
+        + _stale_window + _poll * _confirm + 120 + 30 + (_timeout > 300 ? _timeout : 300) ))
     if [[ $(( gate_b_timeout_min * 60 )) -ge "$_worst" ]]; then
         pass "Gate B's timeout-minutes ($gate_b_timeout_min) holds the canary's worst case (${_worst}s)"
     else

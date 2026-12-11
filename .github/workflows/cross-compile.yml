@@ -1431,7 +1431,8 @@ jobs:
     # timeout carries no classification and takes the loud path, which is safe
     # but says nothing useful.
     # 35 -> 45 for the stale-read window (v0.2.176, CANARY_STALE_LATEST_WINDOW_SECS):
-    # the window, one more latest-release wait overrun and one more node boot.
+    # the window, one more latest-release wait overrun, and one more retried
+    # node boot or `freenet update` run. Worst case 2560s, under 2700s.
     timeout-minutes: 45
     needs: attach-to-release
     # Not for a recovery un-draft of an OLDER tag (made_latest == 'false'):

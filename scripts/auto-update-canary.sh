@@ -292,6 +292,15 @@ RELEASES_LATEST_URL='https://github.com/freenet/freenet-core/releases/latest'
 # not an updater fault -- see where it is classified in the gate commands.
 EXIT_CODE_ALREADY_RUNNING=43
 
+# `freenet update`'s exit code for "nothing installed, already up to date"
+# (EXIT_CODE_ALREADY_UP_TO_DATE in crates/core/src/bin/commands/update.rs).
+# Gate B reads it as a possible stale releases/latest answer when the binary's
+# version did not change (gate_b_stale_read_retry), unless the output carries
+# MARKER_UPDATE_DISABLED, the #6664 exit that uses the same code. Both are
+# source-pinned in auto-update-canary_test.sh.
+EXIT_CODE_ALREADY_UP_TO_DATE=2
+MARKER_UPDATE_DISABLED='auto-update is disabled for this binary'
+
 # THIS SCRIPT's exit code for "the run was environmental; nothing was learned
 # about the updater". Gate B only. `cross-compile.yml` keys the WORDING of its
 # Matrix message off this, so the dev room stops being told the fleet may be
@@ -340,6 +349,16 @@ EXIT_UNVERIFIED_ENVIRONMENTAL=75
 # unreachable anyway because both ports move together. Gate B now has an attempt
 # loop of its own, so the stale arithmetic described that too.) The block still
 # earns its keep by keeping a run's ports away from a neighbouring run's.
+#
+# Gate B moves both ports on every BOOT, not every attempt: its stale-read
+# window (CANARY_STALE_LATEST_WINDOW_SECS) boots again inside one attempt. Each
+# such boot follows a re-check of releases/latest that takes at least
+# CANARY_LATEST_POLL_SECS x (CANARY_LATEST_CONFIRMATIONS - 1) (10s at the
+# defaults), so the 150s window allows at most about 15 extra boots, and in
+# practice 3 or 4, since a real boot takes far longer than that. The ports
+# then walk into the next run's block, which is harmless here for the reason
+# above: both move together, and a collision with a neighbour is retried as
+# environmental like any other.
 # Both stay overridable; the lifecycle test pins them.
 CANARY_PORT_BLOCK="${CANARY_PORT_BLOCK:-$(( 39000 + (RANDOM % 320) * 8 ))}"
 CANARY_NETWORK_PORT="${CANARY_NETWORK_PORT:-$CANARY_PORT_BLOCK}"
@@ -439,12 +458,27 @@ CANARY_LATEST_CONFIRMATIONS="$(sanitise_positive_int "${CANARY_LATEST_CONFIRMATI
 # release as "compared against the WRONG release", with the second attempt
 # unused.
 #
-# The window is bounded so that a node whose detection is really broken in a
-# way that reports its own version still fails: when the window is used up,
-# Gate B fails with "never converged". A node that reports any OTHER wrong
-# version (a constant, a truncated tag) is not a stale read and fails at once,
-# as before. The job-timeout check in `release_canary_wiring_test.sh` includes
-# this budget.
+# `freenet update` reads releases/latest too, so the same race can make the
+# staged install or the fallback install exit 2 ("already up to date") on the
+# previous version. Those retries use the same window: it is counted from the
+# FIRST stale read of the run, by the node or by `freenet update`, and is never
+# reset.
+#
+# The window is bounded so that a binary that always reads its own version
+# still fails: when the window is used up, Gate B fails with "never converged".
+# A node that reports any OTHER wrong version (a constant, a truncated tag) is
+# not a stale read and fails at once, as before. The job-timeout check in
+# `release_canary_wiring_test.sh` includes this budget.
+#
+# THE RESIDUAL, stated so nobody has to derive it. A binary that reads its own
+# version only SOMETIMES, with probability p per read, now passes whenever one
+# of its k reads inside the window comes out right: probability 1 - p^k. At the
+# defaults a real boot plus the re-check takes roughly 40s, so k is about 4 and
+# a 50% fault passes about 94% of the time. Before this window it passed 50% of
+# the time on the node read alone. That is the price of not failing healthy
+# releases on a CDN race, and it is why every pass that used the window emits a
+# `::warning::`: the same warning on consecutive releases is the signal that
+# separates the race (rare, random) from such a fault (every release).
 CANARY_STALE_LATEST_WINDOW_SECS="$(sanitise_positive_int "${CANARY_STALE_LATEST_WINDOW_SECS:-150}" 150)"
 
 log()  { printf '%s\n' "$*"; }
@@ -788,7 +822,6 @@ assert_detection_healthy() {
     # other mismatch falls through to the hard failure below.
     if [ "$seen" != "$CANARY_EXPECTED_LATEST" ] \
        && [ -n "${CANARY_STALE_LATEST:-}" ] \
-       && [ "$CANARY_STALE_LATEST" != "$CANARY_EXPECTED_LATEST" ] \
        && [ "$seen" = "$CANARY_STALE_LATEST" ]; then
       note "STALE READ?: the node logged latest='$seen', which is the release it is running, while the expected latest is '$CANARY_EXPECTED_LATEST'. This is what a stale releases/latest answer looks like, and also what a node that always reports its own version looks like; the caller decides which."
       printf '%s\n' "$seen_line" >&2
@@ -1355,6 +1388,14 @@ LATEST_PLAUSIBLE_LAG_SECS=120
 # What this removes is the node being asked about a release GitHub was not yet
 # serving, which proves nothing about the updater.
 #
+# It runs once before the first boot, and again before each retry after a
+# stale read (gate_b_stale_read_retry), with the rest of that window as its
+# budget. On a re-run CANARY_LATEST_WAIT_AFTER_BOOT is set: the messages then
+# say that v<prev> already ran instead of "the canary node was NOT started",
+# and the two environmental branches return 1 instead of 75, because a node
+# that read the previous release is an observation the quiet path must not
+# absorb.
+#
 # Returns:
 #   0  GitHub reports <expected-version> as latest.
 #   1  Loud, deliberately:
@@ -1388,6 +1429,17 @@ LATEST_PLAUSIBLE_LAG_SECS=120
 # update": the node has not been started when these fire.
 wait_for_release_to_be_latest() {
   local expected="$1" seen last_seen="" streak=0 probes=0 answered=0
+  # What the failure messages say about the node. Gate B's pre-boot wait has
+  # not started one; a re-check after a stale read (gate_b_stale_read_retry)
+  # has, and says so through CANARY_LATEST_WAIT_AFTER_BOOT. On that path the
+  # two environmental (75) branches return 1 instead: see that function.
+  local after_boot="${CANARY_LATEST_WAIT_AFTER_BOOT:-}"
+  local node_note="The canary node was NOT started, so this is not a verdict on the updater"
+  local node_clause=", and the canary node was NOT started"
+  if [ -n "$after_boot" ]; then
+    node_note="$after_boot"
+    node_clause=", and no further node or install was run. $after_boot"
+  fi
   local other_tags=0 last_other_at=-1
   # The TRAILING run of failed probes -- those after the last probe that
   # produced a tag -- and whether any connect check during that run succeeded.
@@ -1414,7 +1466,7 @@ wait_for_release_to_be_latest() {
         fi
       elif is_dotted_version "$seen" && is_dotted_version "$expected" \
            && version_at_least "$seen" "$expected"; then
-        fail "GitHub reports a NEWER release than the one this run was asked to verify: $RELEASES_LATEST_URL names '$seen', not v$expected. Propagation lag only ever serves an OLDER tag, so waiting cannot change this, and the canary node was NOT started. A node on the previous release would now go straight to v$seen, so this run cannot test the transition to v$expected. If this is a re-run of an old tag's workflow, that is the expected outcome; otherwise check which release is marked latest."
+        fail "GitHub reports a NEWER release than the one this run was asked to verify: $RELEASES_LATEST_URL names '$seen', not v$expected. Propagation lag only ever serves an OLDER tag, so waiting cannot change this${node_clause}. A node on the previous release would now go straight to v$seen, so this run cannot test the transition to v$expected. If this is a re-run of an old tag's workflow, that is the expected outcome; otherwise check which release is marked latest."
         return 1
       else
         streak=0
@@ -1447,10 +1499,14 @@ wait_for_release_to_be_latest() {
   if [ "$trail_fail" -gt 0 ]; then
     if [ "$answered" -eq 0 ]; then
       if [ "$trail_connected" -eq 1 ]; then
-        fail "GitHub never reported v$expected as latest: $RELEASES_LATEST_URL answered none of $probes probe(s) in ${waited}s with a release redirect, yet THIS RUNNER could connect to it during the wait. So the network was not simply down: most likely the endpoint the node reads is answering with something that is not a '/releases/tag/<tag>' redirect (an HTTP error, a rate limit, a page instead of a 302, or a new redirect shape), though an intermittent network can also produce this. The canary node was NOT started, so this is not a verdict on the updater -- but the node reads the same 302, so if this persists NO node can detect any release. Check the endpoint by hand: curl -sI $RELEASES_LATEST_URL"
+        fail "GitHub never reported v$expected as latest: $RELEASES_LATEST_URL answered none of $probes probe(s) in ${waited}s with a release redirect, yet THIS RUNNER could connect to it during the wait. So the network was not simply down: most likely the endpoint the node reads is answering with something that is not a '/releases/tag/<tag>' redirect (an HTTP error, a rate limit, a page instead of a 302, or a new redirect shape), though an intermittent network can also produce this. $node_note -- but the node reads the same 302, so if this persists NO node can detect any release. Check the endpoint by hand: curl -sI $RELEASES_LATEST_URL"
         return 1
       fi
-      fail "UNVERIFIED (ENVIRONMENTAL): no probe of $RELEASES_LATEST_URL produced a release tag in ${waited}s ($probes probe(s)), and after every one of them this runner also failed to connect to it, so it could not confirm that GitHub reports v$expected as latest, and the canary node was NOT started. v$expected has NOT been verified as reachable by auto-update -- this run is not evidence in either direction. Re-run the job."
+      if [ -n "$after_boot" ]; then
+        fail "GitHub never reported v$expected as latest again: no probe of $RELEASES_LATEST_URL produced a release tag in ${waited}s ($probes probe(s)), and this runner could not connect to it either. $after_boot. Re-run the job, and read the node evidence above if it recurs."
+        return 1
+      fi
+      fail "UNVERIFIED (ENVIRONMENTAL): no probe of $RELEASES_LATEST_URL produced a release tag in ${waited}s ($probes probe(s)), and after every one of them this runner also failed to connect to it, so it could not confirm that GitHub reports v$expected as latest${node_clause}. v$expected has NOT been verified as reachable by auto-update -- this run is not evidence in either direction. Re-run the job."
       return "$EXIT_UNVERIFIED_ENVIRONMENTAL"
     fi
     # An OLDER tag served long after publication lag could explain it -- at any
@@ -1458,14 +1514,18 @@ wait_for_release_to_be_latest() {
     # depend on which tag a flapping CDN happened to serve last. That answer is
     # the finding; the network going afterwards does not make it environmental.
     if [ "$last_other_at" -gt "$LATEST_PLAUSIBLE_LAG_SECS" ]; then
-      fail "GitHub never reported v$expected as latest: $RELEASES_LATEST_URL was still naming a different tag ${last_other_at}s into the wait (the cutoff for publication lag is ${LATEST_PLAUSIBLE_LAG_SECS}s, 2x the worst measured), before the last $trail_fail probe(s) failed; its last answer was '$last_seen'. The canary node was NOT started, so this is not a verdict on the updater, but until GitHub reports v$expected as latest NO node can auto-update to it. Check that the release is published, is not a prerelease, and is marked latest."
+      fail "GitHub never reported v$expected as latest: $RELEASES_LATEST_URL was still naming a different tag ${last_other_at}s into the wait (the cutoff for publication lag is ${LATEST_PLAUSIBLE_LAG_SECS}s, 2x the worst measured), before the last $trail_fail probe(s) failed; its last answer was '$last_seen'. $node_note, but until GitHub reports v$expected as latest NO node can auto-update to it. Check that the release is published, is not a prerelease, and is marked latest."
       return 1
     fi
     if [ "$trail_connected" -eq 1 ]; then
-      fail "GitHub never reported v$expected as latest: $RELEASES_LATEST_URL last named '$last_seen', then answered none of the last $trail_fail probe(s) with a release redirect (${waited}s in all), while THIS RUNNER could still connect to it. Most likely the endpoint started returning an error or a non-redirect. The canary node was NOT started, so this is not a verdict on the updater -- but the node reads the same 302, so if this persists NO node can detect any release. Check the endpoint by hand: curl -sI $RELEASES_LATEST_URL"
+      fail "GitHub never reported v$expected as latest: $RELEASES_LATEST_URL last named '$last_seen', then answered none of the last $trail_fail probe(s) with a release redirect (${waited}s in all), while THIS RUNNER could still connect to it. Most likely the endpoint started returning an error or a non-redirect. $node_note -- but the node reads the same 302, so if this persists NO node can detect any release. Check the endpoint by hand: curl -sI $RELEASES_LATEST_URL"
       return 1
     fi
-    fail "UNVERIFIED (ENVIRONMENTAL): $RELEASES_LATEST_URL last named '$last_seen', then this runner lost its connection to it: none of the last $trail_fail probe(s) produced a tag and the connect check failed after each (${waited}s in all). So it could not confirm that GitHub reports v$expected as latest, and the canary node was NOT started. v$expected has NOT been verified as reachable by auto-update -- this run is not evidence in either direction. Re-run the job."
+    if [ -n "$after_boot" ]; then
+      fail "GitHub never reported v$expected as latest again: $RELEASES_LATEST_URL last named '$last_seen', then this runner lost its connection to it ($trail_fail failed probe(s), ${waited}s in all). $after_boot. Re-run the job, and read the node evidence above if it recurs."
+      return 1
+    fi
+    fail "UNVERIFIED (ENVIRONMENTAL): $RELEASES_LATEST_URL last named '$last_seen', then this runner lost its connection to it: none of the last $trail_fail probe(s) produced a tag and the connect check failed after each (${waited}s in all). So it could not confirm that GitHub reports v$expected as latest${node_clause}. v$expected has NOT been verified as reachable by auto-update -- this run is not evidence in either direction. Re-run the job."
     return "$EXIT_UNVERIFIED_ENVIRONMENTAL"
   fi
 
@@ -1475,10 +1535,10 @@ wait_for_release_to_be_latest() {
     # Named it, but the budget ran out before the streak completed: it arrived
     # in the last few polls, or edges were flapping between tags for the whole
     # wait. Either way three consecutive answers never happened.
-    fail "GitHub never reported v$expected as latest on $CANARY_LATEST_CONFIRMATIONS consecutive probes within ${waited}s: the wait ended $streak answer(s) into a streak naming it at $RELEASES_LATEST_URL. Of $probes probe(s), $other_tags named a different tag and $(( probes - answered )) got no tag at all. GitHub began serving it only at the end of the budget, its CDN was flapping between tags, or probes were failing intermittently -- the counts say which. The canary node was NOT started, so this is not a verdict on the updater. Re-run the job; if it recurs, GitHub is not serving this release consistently."
+    fail "GitHub never reported v$expected as latest on $CANARY_LATEST_CONFIRMATIONS consecutive probes within ${waited}s: the wait ended $streak answer(s) into a streak naming it at $RELEASES_LATEST_URL. Of $probes probe(s), $other_tags named a different tag and $(( probes - answered )) got no tag at all. GitHub began serving it only at the end of the budget, its CDN was flapping between tags, or probes were failing intermittently -- the counts say which. $node_note. Re-run the job; if it recurs, GitHub is not serving this release consistently."
     return 1
   fi
-  fail "GitHub never reported v$expected as latest within ${waited}s: $RELEASES_LATEST_URL last named '${last_seen}' ($answered answer(s) from $probes probe(s)). The canary node was NOT started, so this is not a verdict on the updater -- but it is not a propagation blip either: publication lag has measured under a minute. Until GitHub reports v$expected as latest, NO node can auto-update to it. Check that the release is published, is not a prerelease, and is marked latest."
+  fail "GitHub never reported v$expected as latest within ${waited}s: $RELEASES_LATEST_URL last named '${last_seen}' ($answered answer(s) from $probes probe(s)). $node_note -- but it is not a propagation blip either: publication lag has measured under a minute. Until GitHub reports v$expected as latest, NO node can auto-update to it. Check that the release is published, is not a prerelease, and is marked latest."
   return 1
 }
 
@@ -1581,62 +1641,100 @@ gate_b_unverified_class() {
   esac
 }
 
-# gate_b_stale_read_retry <prev-version> <expected-version>
+# gate_b_stale_read_retry <prev-version> <expected-version> <kind>
 #
-# Gate B only. Called after a boot in which the node reported <prev-version>
-# (the release it is running) as latest, where <expected-version> was
-# expected: `assert_detection_healthy` returned 3. Decides whether to boot
+# Gate B only. Called when v<prev-version> has just read its OWN version as the
+# latest release, where <expected-version> was expected. <kind> says where:
+#   node      the node's startup check (`assert_detection_healthy` returned 3)
+#   install   the staged `freenet update` after exit 42 exited 2 ("already up
+#             to date") and left the binary on <prev-version>
+#   fallback  the same, for the second `freenet update` run without a staged
+#             download (#5790)
+# `freenet update` reads releases/latest again (`probe_latest_tag` in
+# update.rs), so the CDN race below reaches it too. On a stale answer it exits
+# 2 and discards the staged download. This decides whether to try that step
 # again.
 #
-# Two explanations produce that log, and one boot cannot tell them apart:
+# Two explanations produce a stale read, and one read cannot tell them apart:
 #   - a stale releases/latest answer. The CDN behind it is eventually
 #     consistent, and one request can land on an edge that still serves the
 #     previous tag even after several probes saw the new one (v0.2.176,
 #     2026-12-10: three probes named v0.2.176, the node's request one second
 #     later got 0.2.175, and a re-run 15 minutes later passed);
-#   - detection that is broken in a way that always yields the running
+#   - a v<prev-version> that is broken in a way that always yields the running
 #     version (comparing against itself, or reading the wrong field).
 # Only the second persists. So retry, but only inside a fixed window counted
-# from the FIRST stale verdict of the run, and fail hard when it is used up.
-# A broken node therefore still turns the gate red, about
-# CANARY_STALE_LATEST_WINDOW_SECS later than before.
+# from the FIRST stale read of the run (shared by all three kinds and never
+# reset), and fail hard when it is used up. A binary that always reads its own
+# version therefore still turns the gate red, about
+# CANARY_STALE_LATEST_WINDOW_SECS later than before. One that does so only
+# SOMETIMES can pass: see the residual stated with that knob.
 #
-# Before each retry it re-runs the latest-release wait, so the next boot
-# starts only after GitHub again names <expected-version> on
-# CANARY_LATEST_CONFIRMATIONS consecutive probes. The wait's budget is what
-# is left of the window, raised to the minimum a streak needs
-# (CANARY_LATEST_POLL_SECS x (CANARY_LATEST_CONFIRMATIONS - 1)), so a fresh
-# CDN can always confirm. A wait failure is returned as-is (1 loud, 75
-# environmental), exactly as for the first wait.
+# Before each retry it re-runs the latest-release wait, so the next try starts
+# only after GitHub again names <expected-version> on
+# CANARY_LATEST_CONFIRMATIONS consecutive probes. The wait's budget is what is
+# left of the window, raised to the minimum a streak needs
+# (CANARY_LATEST_POLL_SECS x (CANARY_LATEST_CONFIRMATIONS - 1)), so a fresh CDN
+# can still confirm when the window has only seconds left.
 #
-# What this cannot launder: it is reached only for rc=3, which
+# ANY wait failure here returns 1, never 75. The pre-boot wait may call a dead
+# network environmental because nothing has run yet. Here v<prev-version> has
+# already run and read the previous release, so a run that ends now holds a
+# specific unexplained observation and must not take the quiet path. For the
+# same reason the wait is told (CANARY_LATEST_WAIT_AFTER_BOOT) to stop saying
+# the node was not started.
+#
+# What this cannot launder: the node kind is reached only for rc=3, which
 # `assert_detection_healthy` returns only when the observed latest equals
-# CANARY_STALE_LATEST exactly. A truncated, constant or otherwise different
-# version is still rc=1 and ends the gate on the first boot. rc=2 and its
-# latch (`saw_unexplained`) are untouched: a stale boot is not folded into
-# that classification, and an indeterminate attempt after a stale boot is
-# folded exactly as it was before.
+# CANARY_STALE_LATEST exactly; a truncated, constant or otherwise different
+# version is still rc=1 and ends the gate on that boot. The install kinds are
+# reached only for exit 2 with the version unchanged and without the #6664
+# "auto-update is disabled" text; any other exit, or exit 2 with the version
+# changed, fails as before. rc=2 and its latch (`saw_unexplained`) are
+# untouched: a stale read is not folded into that classification, and an
+# indeterminate attempt after one is folded exactly as it was before.
 #
-# Updates the caller's `stale_since` and `stale_boots`. Returns 0 to boot
-# again, non-zero to end the gate with that code.
+# Updates the caller's `stale_since`, `stale_reads` and `stale_boots`.
+# Returns 0 to try again, 1 to end the gate.
 gate_b_stale_read_retry() {
-  local prev="$1" expected="$2" now elapsed remaining budget min_budget wait_rc=0
-  stale_boots=$((stale_boots + 1))
+  local prev="$1" expected="$2" kind="$3"
+  local now elapsed remaining budget min_budget what next headline
+  stale_reads=$((stale_reads + 1))
+  case "$kind" in
+    node)
+      stale_boots=$((stale_boots + 1))
+      what="the node's startup check reported its own version ($prev) as the latest release"
+      next="booting a fresh node"
+      headline="detection never converged"
+      ;;
+    install)
+      what="\`freenet update\` after exit 42 exited 2 (already up to date) and left the binary on $prev"
+      next="restoring the node's state, including its staged download, and running \`freenet update\` again"
+      headline="the installer's latest-release check never converged"
+      ;;
+    *)
+      what="\`freenet update\` without a staged download exited 2 (already up to date) and left the binary on $prev"
+      next="running \`freenet update\` again with a fresh HOME"
+      headline="the installer's latest-release check never converged"
+      ;;
+  esac
   now="$(canary_now)"
   [ -n "$stale_since" ] || stale_since="$now"
   elapsed=$(( now - stale_since ))
   remaining=$(( CANARY_STALE_LATEST_WINDOW_SECS - elapsed ))
   if [ "$remaining" -le 0 ]; then
-    fail "detection never converged: v$prev reported its own version ($prev) as the latest release on $stale_boots boot(s) over ${elapsed}s, while GitHub's releases/latest was confirmed to name v$expected before each boot. A stale CDN answer clears within that window (CANARY_STALE_LATEST_WINDOW_SECS=${CANARY_STALE_LATEST_WINDOW_SECS}s), so this is most likely a node whose detection always yields the version it is running, and every node on v$prev would stay put. The node's last log lines are above."
+    fail "$headline: v$prev read its own version ($prev) as the latest release $stale_reads time(s) over ${elapsed}s ($stale_boots node boot(s), $(( stale_reads - stale_boots )) \`freenet update\` run(s)); the last time, $what. GitHub's releases/latest was confirmed to name v$expected before each retry. A stale CDN answer clears within that window (CANARY_STALE_LATEST_WINDOW_SECS=${CANARY_STALE_LATEST_WINDOW_SECS}s), so this is most likely a v$prev that always sees its own version as latest, and every node on v$prev would stay put. The evidence is above."
     return 1
   fi
   min_budget=$(( CANARY_LATEST_POLL_SECS * (CANARY_LATEST_CONFIRMATIONS - 1) ))
   [ "$min_budget" -ge 1 ] || min_budget=1
   budget="$remaining"
   [ "$budget" -ge "$min_budget" ] || budget="$min_budget"
-  note "v$prev reported $prev as latest (stale boot $stale_boots, ${elapsed}s into the ${CANARY_STALE_LATEST_WINDOW_SECS}s stale-read window). Treating it as a possible stale CDN answer: re-checking releases/latest, then booting a fresh node."
-  CANARY_LATEST_WAIT_SECS="$budget" wait_for_release_to_be_latest "$expected" || wait_rc=$?
-  return "$wait_rc"
+  note "STALE READ: $what (stale read $stale_reads, ${elapsed}s into the ${CANARY_STALE_LATEST_WINDOW_SECS}s stale-read window). Treating it as a possible stale CDN answer: re-checking releases/latest, then $next."
+  # Read by wait_for_release_to_be_latest through dynamic scope.
+  local CANARY_LATEST_WAIT_AFTER_BOOT="Gate B had already run v$prev, which read its own version ($prev) as the latest release $stale_reads time(s) (the STALE READ lines above), so this is not a pre-boot wait failure and not environmental: v$expected has NOT been shown to be reachable from v$prev"
+  CANARY_LATEST_WAIT_SECS="$budget" wait_for_release_to_be_latest "$expected" || return 1
+  return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -2003,7 +2101,7 @@ cmd_selfupdate() {
   # Stale-read window state, read and updated by gate_b_stale_read_retry.
   # `stale_since` is the time of the FIRST stale verdict in this run and is
   # never reset, so the window bounds the whole run, not each attempt.
-  local stale_since="" stale_boots=0
+  local stale_since="" stale_reads=0 stale_boots=0
   for attempt in $(seq 1 "$CANARY_ATTEMPTS"); do
     log "--- attempt $attempt/$CANARY_ATTEMPTS ---"
     # Boots the node once, and again only while the node reports the previous
@@ -2061,11 +2159,7 @@ cmd_selfupdate() {
       # either retried here or ends the gate here. Keep its evidence first,
       # because the next boot wipes the tree.
       dump_node_evidence "$work"
-      local stale_rc=0
-      gate_b_stale_read_retry "$prev_version" "$expected_version" || stale_rc=$?
-      if [ "$stale_rc" -ne 0 ]; then
-        return "$stale_rc"
-      fi
+      gate_b_stale_read_retry "$prev_version" "$expected_version" node || return 1
       log "--- attempt $attempt/$CANARY_ATTEMPTS, boot after a stale read ($stale_boots so far) ---"
     done
 
@@ -2239,30 +2333,50 @@ cmd_selfupdate() {
   # The supervisor half of the contract, exactly as the systemd unit does it:
   # exit 42 -> `freenet update` -> restart onto the new binary.
   log "--- node requested an update (exit 42); running \`freenet update\` as the supervisor would ---"
-  if ! (
-    # shellcheck disable=SC2031  # deliberate: `freenet update` must read the
-    # same isolated state dir the node wrote, and nothing outside it.
-    export HOME="$work/home"
-    # `download_and_install` stages the downloaded tarball in
-    # `tempfile::tempdir()` (`update.rs`, and the macOS DMG path likewise),
-    # which follows TMPDIR. Without this the header's "both runs keep their
-    # FILES to their own temp directory" was true of Gate A only: Gate B wrote
-    # a release tarball into the ambient system temp dir. Safe for the swap --
-    # `replace_binary` copies to a `.freenet.new.tmp` beside the DESTINATION
-    # and renames there, so the atomic same-filesystem rename never involves
-    # TMPDIR. The directory itself is created with the rest of the workdir in
-    # `run_node_until_check`, which Gate B always runs before reaching here.
-    # shellcheck disable=SC2031  # deliberate, as for HOME above: this subshell
-    # sets its own copy; nothing outside it reads the change.
-    export TMPDIR="$work/tmp"
-    # stderr kept for the #5790 check below, and replayed either way.
-    "$work/bin/freenet" update --quiet 2>"$work/update.err"
-  ); then
+  # The node's HOME as the node left it, staged download included. If
+  # `freenet update` reads a stale releases/latest it exits 2 and deletes the
+  # staged download (`staged::discard` in update.rs). Restoring this copy
+  # before the retry makes the retry the same supervisor step from the same
+  # state, so the #5790 check below still asks whether the installer used the
+  # NODE's download. Retrying without it would let the installer download the
+  # release itself, and that check would then fail a healthy release.
+  rm -rf "${work:?}/home.as-left"
+  mkdir -p "$work/home"
+  cp -a "$work/home" "$work/home.as-left"
+  local update_rc
+  while :; do
+    update_rc=0
+    (
+      # shellcheck disable=SC2031  # deliberate: `freenet update` must read the
+      # same isolated state dir the node wrote, and nothing outside it.
+      export HOME="$work/home"
+      # `download_and_install` stages the downloaded tarball in
+      # `tempfile::tempdir()` (`update.rs`, and the macOS DMG path likewise),
+      # which follows TMPDIR. Without this the header's "both runs keep their
+      # FILES to their own temp directory" was true of Gate A only: Gate B wrote
+      # a release tarball into the ambient system temp dir. Safe for the swap --
+      # `replace_binary` copies to a `.freenet.new.tmp` beside the DESTINATION
+      # and renames there, so the atomic same-filesystem rename never involves
+      # TMPDIR. The directory itself is created with the rest of the workdir in
+      # `run_node_until_check`, which Gate B always runs before reaching here.
+      # shellcheck disable=SC2031  # deliberate, as for HOME above: this subshell
+      # sets its own copy; nothing outside it reads the change.
+      export TMPDIR="$work/tmp"
+      # stderr kept for the #5790 check below, and replayed either way.
+      "$work/bin/freenet" update --quiet 2>"$work/update.err"
+    ) || update_rc=$?
     cat "$work/update.err" >&2
+    [ "$update_rc" -ne 0 ] || break
+    if update_read_stale_latest "$update_rc" "$work/update.err" "$work/bin/freenet" "$prev_version"; then
+      gate_b_stale_read_retry "$prev_version" "$expected_version" install || return 1
+      rm -rf "${work:?}/home" "${work:?}/tmp"
+      cp -a "$work/home.as-left" "$work/home"
+      mkdir -p "$work/tmp"
+      continue
+    fi
     fail "\`freenet update\` failed -- the node asked for an update and the installer could not apply it."
     return 1
-  fi
-  cat "$work/update.err" >&2
+  done
 
   # #5790: the node's download is only worth anything if the installer uses it.
   # A grep of the file, not a pipe (see the SIGPIPE note on log_has).
@@ -2288,16 +2402,25 @@ cmd_selfupdate() {
   # staged download, so that path is still proven end to end.
   if [ "$staging_armed" -eq 1 ]; then
     log "--- once more without the staged download, so the installer's own download path is exercised too ---"
-    local fb="$work/fallback"
-    mkdir -p "$fb/bin" "$fb/home" "$fb/tmp"
-    cp "$work/prev-freenet" "$fb/bin/freenet"
-    if ! HOME="$fb/home" TMPDIR="$fb/tmp" \
-        "$fb/bin/freenet" update --quiet 2>"$work/update-fallback.err"; then
+    local fb="$work/fallback" fb_rc
+    while :; do
+      # Fresh every try, so a retry after a stale read starts from the same
+      # empty state as the first.
+      rm -rf "${fb:?}"
+      mkdir -p "$fb/bin" "$fb/home" "$fb/tmp"
+      cp "$work/prev-freenet" "$fb/bin/freenet"
+      fb_rc=0
+      HOME="$fb/home" TMPDIR="$fb/tmp" \
+        "$fb/bin/freenet" update --quiet 2>"$work/update-fallback.err" || fb_rc=$?
       cat "$work/update-fallback.err" >&2
+      [ "$fb_rc" -ne 0 ] || break
+      if update_read_stale_latest "$fb_rc" "$work/update-fallback.err" "$fb/bin/freenet" "$prev_version"; then
+        gate_b_stale_read_retry "$prev_version" "$expected_version" fallback || return 1
+        continue
+      fi
       fail "\`freenet update\` without a staged download failed: v$prev_version's own download path cannot install v$expected_version, and every node whose pre-exit download skipped or failed relies on it."
       return 1
-    fi
-    cat "$work/update-fallback.err" >&2
+    done
     if grep -aqF -- "$MARKER_INSTALLED_STAGED" "$work/update-fallback.err"; then
       fail "the no-staging install reported installing from a staged download it cannot have had (#5790) -- the fallback path was not exercised."
       return 1
@@ -2308,8 +2431,32 @@ cmd_selfupdate() {
     fi
   fi
 
+  # A pass that needed the stale-read window is still a pass, but each one is
+  # either the CDN race or a binary that sometimes reads its own version, and
+  # only a pattern across releases tells them apart. A `::warning::` puts it in
+  # the run summary so a recurrence is seen without reading the log.
+  if [ "$stale_reads" -gt 0 ]; then
+    warn "Gate B passed after $stale_reads stale read(s) of releases/latest by v$prev_version ($stale_boots node boot(s), $(( stale_reads - stale_boots )) \`freenet update\` run(s)), each followed by a re-check and a retry (CANARY_STALE_LATEST_WINDOW_SECS). Expected occasionally from GitHub's CDN. If this warning appears on consecutive releases, suspect detection or the installer on v$prev_version reading its own version some of the time, and read the STALE READ lines above."
+  fi
   log "OK: v$prev_version -> v$expected_version end-to-end (detect, exit 42, install)."
   return 0
+}
+
+# update_read_stale_latest <exit-code> <stderr-file> <binary> <prev-version>
+#
+# True when a Gate B `freenet update` run looks like it read a stale
+# releases/latest: it exited EXIT_CODE_ALREADY_UP_TO_DATE, the binary still
+# reports <prev-version>, and its output does not carry the #6664
+# auto-update-disabled text, which exits with the same code. Anything else
+# (another exit code, or exit 2 with the version changed) is not a stale read,
+# and the caller fails as before. `--quiet` suppresses the "already running the
+# latest version" line, so the version is the evidence.
+update_read_stale_latest() {
+  [ "$1" = "$EXIT_CODE_ALREADY_UP_TO_DATE" ] || return 1
+  if grep -aqF -- "$MARKER_UPDATE_DISABLED" "$2"; then
+    return 1
+  fi
+  [ "$("$3" --version | head -1 | awk '{print $3}')" = "$4" ]
 }
 
 usage() {
@@ -2332,7 +2479,8 @@ main() {
   case "${1:-}" in
     preflight)   [ $# -eq 2 ] || { usage; exit 64; }; cmd_preflight "$2" ;;
     selfupdate)  [ $# -eq 3 ] || { usage; exit 64; }; cmd_selfupdate "$2" "$3" ;;
-    assert-logs) [ $# -eq 2 ] || { usage; exit 64; }; assert_detection_healthy "$2" ;;
+    # Cleared so an inherited Gate B value cannot turn a mismatch into exit 3.
+    assert-logs) [ $# -eq 2 ] || { usage; exit 64; }; CANARY_STALE_LATEST="" assert_detection_healthy "$2" ;;
     *)           usage; exit 64 ;;
   esac
 }
