@@ -526,10 +526,20 @@ impl ReportCommand {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         options
             .open(path)
-            .and_then(|mut file| file.write_all(json.as_bytes()))
+            .and_then(|mut file| {
+                // `mode` applies only when the file is created; tighten an
+                // existing file too.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+                }
+                file.write_all(json.as_bytes())
+            })
             .context("Failed to write report to file")?;
         println!();
         println!("Report saved to: {}", path.display());
+        println!("{}", LOCAL_FILE_PERMISSIONS);
         Ok(())
     }
 
@@ -696,6 +706,13 @@ fn summary_lines(report: &DiagnosticReport) -> Vec<String> {
     lines
 }
 
+/// What `--local` says about who can read the saved file.
+#[cfg(unix)]
+const LOCAL_FILE_PERMISSIONS: &str = "The file is readable only by you (mode 0600).";
+#[cfg(not(unix))]
+const LOCAL_FILE_PERMISSIONS: &str =
+    "The file has your system's default permissions; keep it private, it holds your logs.";
+
 /// What the logs line of the summary says they contain. Promises `~` only
 /// when there was a home directory to rewrite.
 fn log_contents(home_rewritten: bool) -> &'static str {
@@ -779,6 +796,44 @@ fn is_path_boundary(c: char) -> bool {
         )
 }
 
+/// Punctuation that ends a path when nothing but a boundary follows it, as
+/// at the end of a sentence (`... in /home/al.`).
+fn is_trailing_punctuation(c: char) -> bool {
+    matches!(c, '.' | '!' | '?' | '*' | ',')
+}
+
+/// Whether a path segment ends where `rest` begins: at the end of the text,
+/// a [`is_path_boundary`] character, or trailing punctuation followed by
+/// either.
+fn ends_segment(rest: &str) -> bool {
+    let after_punctuation = rest.trim_start_matches(is_trailing_punctuation);
+    after_punctuation
+        .chars()
+        .next()
+        .is_none_or(is_path_boundary)
+}
+
+/// Length of the path segment at the start of `text`: up to the first
+/// boundary, without trailing punctuation.
+fn segment_len(text: &str) -> usize {
+    let end = text.find(is_path_boundary).unwrap_or(text.len());
+    text[..end].trim_end_matches(is_trailing_punctuation).len()
+}
+
+/// Whether an absolute path can start right after `before`: at the start
+/// of the text, or after whitespace, a quote, `=` or an opening bracket.
+/// Not after a letter or `/`, which would put it inside a URL or a deeper
+/// path (`/var/root` is not the home `/root`).
+fn starts_path(before: &str) -> bool {
+    before.chars().next_back().is_none_or(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | '=' | '(' | '[' | '{' | '<' | ',' | ';' | ':'
+            )
+    })
+}
+
 /// `home` without trailing separators, if it names a directory below the
 /// root. `/`, `C:\` and `C:` give nothing to rewrite: every path would match.
 fn usable_home(home: &str) -> Option<&str> {
@@ -787,9 +842,10 @@ fn usable_home(home: &str) -> Option<&str> {
     (last_separator + 1 < home.len()).then_some(home)
 }
 
-/// Replaces `needle` with `replacement` where it ends at a path boundary
-/// (so `/home/al` does not match inside `/home/alice`). ASCII
-/// case-insensitive when `ignore_case` (Windows paths).
+/// Replaces `needle` with `replacement` where it is a whole path prefix: it
+/// starts a path ([`starts_path`]) and ends a segment ([`ends_segment`]), so
+/// `/home/al` matches neither inside `/home/alice` nor inside `/x/home/al`.
+/// ASCII case-insensitive when `ignore_case` (Windows paths).
 fn replace_at_boundary(text: &str, needle: &str, replacement: &str, ignore_case: bool) -> String {
     let (haystack, needle_cmp) = if ignore_case {
         (text.to_ascii_lowercase(), needle.to_ascii_lowercase())
@@ -802,7 +858,7 @@ fn replace_at_boundary(text: &str, needle: &str, replacement: &str, ignore_case:
     while let Some(found) = haystack[from..].find(&needle_cmp) {
         let at = from + found;
         let end = at + needle_cmp.len();
-        if text[end..].chars().next().is_none_or(is_path_boundary) {
+        if starts_path(&text[..at]) && ends_segment(&text[end..]) {
             out.push_str(&text[copied..at]);
             out.push_str(replacement);
             copied = end;
@@ -815,58 +871,90 @@ fn replace_at_boundary(text: &str, needle: &str, replacement: &str, ignore_case:
     out
 }
 
-/// The directories whose next segment is a user name, lower-cased: Unix and
-/// macOS homes, and Windows profiles as written and with `\` doubled by
-/// `Debug` or JSON escaping.
-const USER_DIR_PREFIXES: &[&str] = &["/home/", "/users/", "\\users\\", "\\\\users\\\\"];
+/// The directories whose next segment is a user name, lower-cased. The
+/// Windows one matches at any escaping depth (`\Users\`, `\\Users\\`,
+/// `\\\\Users\\\\`): it is found inside each, and the separator run after it
+/// is skipped.
+const USER_DIR_PREFIXES: &[&str] = &["/home/", "/users/", "\\users\\"];
 
-/// Replaces the user-name segment after any [`USER_DIR_PREFIXES`] entry
-/// with `<user>`, whoever's it is (the node may run as another account than
-/// the one sending the report), matching the prefix case-insensitively.
+/// Profile directories under `/Users` and `C:\Users` that belong to no one.
+const SHARED_PROFILE_NAMES: &[&str] = &["shared", "public", "default", "all users"];
+
+/// Replaces the user-name segment after any [`USER_DIR_PREFIXES`] entry with
+/// `<user>`, whoever's it is (the node may run as another account than the
+/// one sending the report), matching the prefix case-insensitively. `/users/`
+/// counts only where it starts an absolute path, so a URL's `/users/` is
+/// left alone; [`SHARED_PROFILE_NAMES`] are kept. One pass: each prefix's
+/// next hit is cached and only searched again once the scan passes it.
 fn scrub_user_segments(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
+    let find_from = |prefix: &str, from: usize| lower[from..].find(prefix).map(|i| from + i);
+    let mut next: Vec<Option<usize>> = USER_DIR_PREFIXES.iter().map(|p| find_from(p, 0)).collect();
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
-    while let Some((at, prefix_len)) = USER_DIR_PREFIXES
-        .iter()
-        .filter_map(|prefix| {
-            lower[copied..]
-                .find(prefix)
-                .map(|i| (copied + i, prefix.len()))
-        })
-        .min()
-    {
-        let name_start = at + prefix_len;
-        let name_len = text[name_start..]
-            .find(is_path_boundary)
-            .unwrap_or(text.len() - name_start);
-        out.push_str(&text[copied..name_start]);
-        if name_len > 0 {
-            out.push_str("<user>");
+    let mut scan = 0;
+    loop {
+        for (hit, prefix) in next.iter_mut().zip(USER_DIR_PREFIXES) {
+            if hit.is_some_and(|at| at < scan) {
+                *hit = find_from(prefix, scan);
+            }
         }
+        let Some((index, at)) = next
+            .iter()
+            .enumerate()
+            .filter_map(|(i, hit)| hit.map(|at| (i, at)))
+            .min_by_key(|&(_, at)| at)
+        else {
+            break;
+        };
+        let prefix = USER_DIR_PREFIXES[index];
+        // Past the prefix, and past any further separators (escaping).
+        let name_start = at
+            + prefix.len()
+            + text[at + prefix.len()..]
+                .find(|c| c != '\\' && c != '/')
+                .unwrap_or(text.len() - at - prefix.len());
+        scan = at + 1;
+        if prefix == "/users/" && !starts_path(&text[..at]) {
+            continue;
+        }
+        let rest = &lower[name_start..];
+        let shared = SHARED_PROFILE_NAMES
+            .iter()
+            .any(|name| rest.starts_with(name) && ends_segment(&rest[name.len()..]));
+        let name_len = segment_len(&text[name_start..]);
+        if shared || name_len == 0 {
+            continue;
+        }
+        out.push_str(&text[copied..name_start]);
+        out.push_str("<user>");
         copied = name_start + name_len;
+        scan = copied;
     }
     out.push_str(&text[copied..]);
     out
 }
 
 /// `text` with user names taken out of paths: each of `homes` that names a
-/// directory ([`usable_home`]) becomes `~` where it ends at a path boundary,
+/// directory ([`usable_home`]) becomes `~` where it is a whole path prefix,
 /// in the spellings a log can carry it (as is, `\` doubled, `/` separators;
-/// case-insensitively for a Windows path), and then any other user's name
-/// under [`USER_DIR_PREFIXES`] becomes `<user>`.
+/// case-insensitively for a Windows path), longest first so a home that is
+/// a prefix of another spelling cannot split it; then any other user's
+/// name under [`USER_DIR_PREFIXES`] becomes `<user>`.
 fn scrub_paths(text: &str, homes: &[String]) -> String {
-    let mut out = text.to_string();
+    let mut spellings: Vec<(String, bool)> = Vec::new();
     for home in homes.iter().filter_map(|home| usable_home(home)) {
         let windows = home.contains('\\') || home.as_bytes().get(1) == Some(&b':');
-        let mut spellings = vec![home.to_string()];
+        spellings.push((home.to_string(), windows));
         if home.contains('\\') {
-            spellings.insert(0, home.replace('\\', "\\\\"));
-            spellings.push(home.replace('\\', "/"));
+            spellings.push((home.replace('\\', "\\\\"), windows));
+            spellings.push((home.replace('\\', "/"), windows));
         }
-        for spelling in spellings {
-            out = replace_at_boundary(&out, &spelling, "~", windows);
-        }
+    }
+    spellings.sort_by_key(|(spelling, _)| std::cmp::Reverse(spelling.len()));
+    let mut out = text.to_string();
+    for (spelling, windows) in spellings {
+        out = replace_at_boundary(&out, &spelling, "~", windows);
     }
     scrub_user_segments(&out)
 }
@@ -2801,6 +2889,89 @@ stack backtrace:
         assert_eq!(
             scrub_paths("/var/lib/freenet/db", &[]),
             "/var/lib/freenet/db"
+        );
+    }
+
+    /// Profile directories that belong to no one keep their names, and a
+    /// `/users/` that does not start an absolute path (a URL, a deeper
+    /// directory) is not a home directory.
+    #[test]
+    fn shared_profiles_and_non_home_users_paths_are_kept() {
+        let kept = r"C:\Users\Public\x C:\Users\Default\x C:\Users\All Users\x /Users/Shared/x c:\users\default user\x https://example.com/users/bob /data/users/bob";
+        assert_eq!(scrub_paths(kept, &[]), kept);
+        assert_eq!(
+            scrub_paths("(/Users/bob/x) '/Users/bob' x=/Users/bob", &[]),
+            "(/Users/<user>/x) '/Users/<user>' x=/Users/<user>"
+        );
+    }
+
+    /// The home must start a path as well as end one, and the longest
+    /// spelling is tried first.
+    #[test]
+    fn the_home_rewrite_needs_a_leading_boundary_and_prefers_the_longest_spelling() {
+        assert_eq!(
+            scrub_paths("/var/root/x /root/y", &homes("/root")),
+            "/var/root/x ~/y"
+        );
+        assert_eq!(
+            scrub_paths(
+                "db=/srv/al/data/db",
+                &["/srv/al".to_string(), "/srv/al/data".to_string()]
+            ),
+            "db=~/db"
+        );
+    }
+
+    /// Sentence punctuation after a path ends it, a dot inside a name does
+    /// not, and a Windows name is found at any escaping depth.
+    #[test]
+    fn trailing_punctuation_and_deep_escaping() {
+        assert_eq!(
+            scrub_paths(
+                "saved in /srv/al. Done, /srv/al! /srv/al.bak",
+                &homes("/srv/al")
+            ),
+            "saved in ~. Done, ~! /srv/al.bak"
+        );
+        assert_eq!(
+            scrub_paths("in /home/bob. Also /home/bob?, /home/j.smith/x", &[]),
+            "in /home/<user>. Also /home/<user>?, /home/<user>/x"
+        );
+        assert_eq!(
+            scrub_paths(
+                r#""C:\\\\Users\\\\bob\\\\x" "C:\\\\\\\\Users\\\\\\\\eve""#,
+                &[]
+            ),
+            r#""C:\\\\Users\\\\<user>\\\\x" "C:\\\\\\\\Users\\\\\\\\<user>""#
+        );
+    }
+
+    /// `--local` leaves the file owner-only, also when it already existed
+    /// with wider permissions.
+    #[cfg(unix)]
+    #[test]
+    fn a_local_report_is_owner_only_even_over_an_existing_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.json");
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let command = ReportCommand {
+            local: Some(path.clone()),
+            message: None,
+            no_message: true,
+            server: String::new(),
+            yes: false,
+        };
+        command.save_local(&sample_report(), &path).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("client_timestamp")
         );
     }
 
