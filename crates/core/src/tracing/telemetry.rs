@@ -9298,6 +9298,7 @@ mod tests {
         data.late_end_judged = (1137..1140).collect();
         data.short_dropped = (1140..1152).collect();
         data.floor_loss = (1152..1160).collect();
+        data.floor_pool_full = 1160;
         let want: std::collections::BTreeMap<String, u64> =
             snapshot.quic_data.keys().into_iter().collect();
         assert!(want.values().all(|value| *value != 0));

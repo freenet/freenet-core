@@ -249,9 +249,8 @@ fn persistent_congestion_and_unknown_losses_always_pass_whole() {
     assert_eq!(count(&state, FloorEvent::Untouched), 3);
 }
 
-/// What a round may excuse is bounded: past
-/// `min(p0 * sent + 3 * sqrt(p0 * sent), 2 * p0 * sent + 1)` in one round
-/// every further loss passes.
+/// What a round may excuse is bounded: past `p0 * sent + 3 * sqrt(p0 * sent)`
+/// in one round every further loss passes.
 #[test]
 fn a_round_excuses_no_more_than_its_budget() {
     let (mut state, end) = run(7, 50 * MS, 400, 100, flat, |_, rng| Fate {
@@ -266,7 +265,7 @@ fn a_round_excuses_no_more_than_its_budget() {
         state.on_sent(base + MS * i / 4, u64::from(MTU), 100_000);
     }
     let mean = p0 * 100.0;
-    let budget = (mean + 3.0 * mean.sqrt()).min(2.0 * mean + 1.0).floor() as u32;
+    let budget = (mean + 3.0 * mean.sqrt()).floor() as u32;
     let mut excused = 0;
     for i in 0..30u32 {
         if state
@@ -400,11 +399,13 @@ fn a_queue_standing_from_the_start_is_not_detected() {
     assert!(p0 <= f64::from(CEIL_PERMILLE) / 1000.0);
 }
 
-/// In a small round the share excused is bounded by `2 * p0 * sent + 1`: at
-/// `p0` 5% and 20 sent, the margin alone would excuse 4 of 20 (20%); the
-/// bound allows 3. Depends on the bound.
+/// A small round excuses exactly its three-sigma margin, no more and no
+/// less: at `p0` 5% and 20 sent that is 4 of 20 (20%). A tighter cap
+/// (`2 * p0 * sent + 1`, 3 of 20 here) was measured in the lab and doubled
+/// completion time at 2% random loss, so the margin is kept on purpose; a
+/// cap added later turns this red and has to be argued again.
 #[test]
-fn a_small_round_excuses_at_most_twice_its_expected_losses_plus_one() {
+fn a_small_round_excuses_exactly_its_margin() {
     let (mut state, end) = run(24, 50 * MS, 400, PER_ROUND, flat, |_, rng| Fate {
         extra: Duration::ZERO,
         lost: rng.chance(0.05),
@@ -429,13 +430,10 @@ fn a_small_round_excuses_at_most_twice_its_expected_losses_plus_one() {
     }
     let used = used.expect("a loss");
     let mean = used * 20.0;
-    let margin_only = (mean + 3.0 * mean.sqrt()).floor() as u32;
-    let bounded = (2.0 * mean + 1.0).floor() as u32;
-    assert!(
-        bounded < margin_only,
-        "premise: {bounded} < {margin_only}, p0 {used}"
-    );
-    assert_eq!(excused, bounded, "p0 {used} (measured {p0})");
+    let margin = (mean + 3.0 * mean.sqrt()).floor() as u32;
+    let capped = (2.0 * mean + 1.0).floor() as u32;
+    assert!(capped < margin, "premise: {capped} < {margin}, p0 {used}");
+    assert_eq!(excused, margin, "p0 {used} (measured {p0})");
 }
 
 /// After a quiet spell longer than `STALE` (idle, or a new path), the

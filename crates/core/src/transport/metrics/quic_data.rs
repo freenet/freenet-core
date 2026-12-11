@@ -31,7 +31,7 @@
 //! | `quic_streams_sampled_paths`, `quic_streams_open_ge_<n>`, `quic_streams_peak_max` | per path and period, the peak of inbound streams read at once: the paths sampled, those whose peak reached each level, and the highest peak |
 //! | `quic_gate_loss_<verdict>` | congestion events by the loss gate's verdict (`recycle::loss_gate`): passed to Cubic as `queue`, `share` (loss share above the ceiling), `persistent`, `ecn` (a congestion mark), `no_sample`, or `ignored` as random loss; summed over the node's paths up to each path's last tick. Over a path's life they sum to its `quic_congestion_events`; within one period they can differ by the events between the two reads of a tick |
 //! | `quic_floor_<label>` | FloorGate's decisions (`recycle::floor_gate`, on the connections `quic-floor-gate-percent` selects), summed over the node's paths up to each path's last tick: loss events `excused` in full, `partial`ly excused, `passed` with no budget left, `untouched` (persistent congestion, an ECN mark, a round no longer kept); `veto` (policer veto fired), `qcorr_cap` (the queue-correlation cap lowered the floor for a loss event); `empty_rounds` and `busy_rounds` judged. The first four sum to the FloorGate paths' `quic_congestion_events` over their lives |
-//! | `quic_floor_pool_full` | connections selected for FloorGate that found the node's pool of FloorGate slots (`floor_gate::FloorSlots`) full and ran the loss gate instead |
+//! | `quic_floorgate_pool_full` | connections selected for FloorGate that found the node's pool of FloorGate slots (`floor_gate::FloorSlots`) full and ran the loss gate instead |
 //! | `quic_gate_ended_queue_<bucket>` | paths that ended in the period after at least 20 gate verdicts, by the share of them passed as `queue`: `lt_10pct`, `lt_50pct`, `ge_50pct`. A path whose losses mostly read as a queue runs as plain Cubic, whether the queue is real or jitter |
 //! | `quic_carried_dark_episode_<label>` | the same, for the episodes of paths that carried data when the episode ended: a subset of `quic_dark_episode_<label>`, counted by the same decision |
 //! | `quic_dark_episode_<label>` | dark episodes on QUIC paths (`recycle::AckWatch`: packets outstanding, nothing acknowledged and nothing heard) by how they ended: `recovered_lt_5s`, `lt_10s`, `lt_30s`, `lt_120s`, `recovered_ge_120s`, `unrecovered` (the path closed, or nothing was outstanding any more), `cap_held` (the egress cap held this side's sends, so darkness could no longer be told), `closed_at_window` (the dark-path rule closed a path that carries data and has no UDP session, a native path). A path that carries no data, and since 0.2.159 a data path with a UDP session (`recycle::DARK_CLOSES_WITH_UDP`), is never closed by that rule, so its episodes run to their end (a data path with a UDP session counts the close the rule would have made in `quic_stall_would_close_dark`); read at the watch's 2 s ticks |
@@ -1598,7 +1598,7 @@ impl QuicDataSnapshot {
             ("quic_streams_peak_max", u64::from(*streams_open_max)),
             ("quic_send_resets", *send_resets),
             ("quic_path_ms", *path_ms),
-            ("quic_floor_pool_full", *floor_pool_full),
+            ("quic_floorgate_pool_full", *floor_pool_full),
             ("quic_send_resets_path_max", *send_resets_path_max),
             ("quic_budget_bytes", *budget_bytes),
             ("quic_budget_charged_bytes", *budget_charged),

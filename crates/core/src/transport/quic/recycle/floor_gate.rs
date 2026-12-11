@@ -50,10 +50,12 @@
 //!    [`STALE`] (idle, or a path change), and nothing is folded while the
 //!    policer veto holds.
 //! 4. **Budget**: per round, losses are excused up to
-//!    `min(p0 * sent + Z * sqrt(p0 * sent), 2 * p0 * sent + 1)` packets
-//!    ([`Z_MILLI`]); the rest goes to Cubic as a congestion event of
-//!    `excess * average packet` bytes. The second term bounds the share
-//!    excused in small rounds. Persistent congestion, an event with no lost
+//!    `p0 * sent + Z * sqrt(p0 * sent)` packets ([`Z_MILLI`]); the rest goes
+//!    to Cubic as a congestion event of `excess * average packet` bytes. In
+//!    a small round the margin is a large share (2 of 10 at `p0` 6%); a
+//!    tighter `2 * p0 * sent + 1` cap was measured and rejected (it doubled
+//!    completion time at 2% random loss in the lab, and still allowed 2 of
+//!    10). Persistent congestion, an event with no lost
 //!    bytes (an ECN mark) and a loss in a round no longer kept always pass
 //!    untouched.
 //! 5. **Policer veto**: a one-sided Mann-Whitney test of lost against
@@ -930,7 +932,7 @@ impl FloorState {
         let r = &mut self.rounds[i];
         let mean = p0 * f64::from(r.sent);
         let allowance = if p0 > 0.0 {
-            (mean + f64::from(Z_MILLI) / 1000.0 * mean.sqrt()).min(2.0 * mean + 1.0)
+            mean + f64::from(Z_MILLI) / 1000.0 * mean.sqrt()
         } else {
             0.0
         };

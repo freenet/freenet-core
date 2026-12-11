@@ -1767,8 +1767,10 @@ much loss to Cubic. Mechanism:
 - p0 is a decayed (0.97 per empty round) loss share over empty rounds, used
   once 100 packets are counted, capped at 6%. After 10 s with no empty round
   p0 is 0 and the totals start again at the next empty round. A round
-  excuses at most min(p0 x sent + 3 sqrt(p0 x sent), 2 p0 x sent + 1) lost
-  packets; the rest pass to Cubic.
+  excuses at most p0 x sent + 3 sqrt(p0 x sent) lost packets; the rest pass
+  to Cubic. In a small round that is a large share (2 of 10 at p0 6%); a
+  2 p0 x sent + 1 cap was measured and rejected (it doubled completion time
+  at 2% random loss in the lab).
 - Policer veto: losses sitting at the top of the window (Mann-Whitney z >= 3.5
   over the last 384 samples, at least 8 lost and 16 delivered) hold p0 at 0
   for 20 s; nothing is learned while it holds.
@@ -1785,7 +1787,7 @@ compression): #6641 and the PR that added it. Selection is per connection
 and per direction (BLAKE3 of own key and remote address), so the two ends of
 a connection may run different filters. Telemetry: controller `cubic_floor`,
 `floor_<label>` in a transfer's gate_verdicts and `floor_p0_ppm`, node-wide
-`quic_floor_<label>` and `quic_floor_pool_full`. Each FloorGate's state is
+`quic_floor_<label>` and `quic_floorgate_pool_full`. Each FloorGate's state is
 bounded by FLOOR_GATE_STATE_BYTES and held only by connections that run it.
 A node-wide pool of slots (`floor_gate::FloorSlots`,
 `quic::config::quic_floor_slots`: twice the selected share of the QUIC
