@@ -56,6 +56,10 @@
 //! Renewals and directed subscribes are not gated and do not record: both
 //! are sent by a node that already knows the contract exists.
 //!
+//! A SUBSCRIBE on a node with no peers to ask ends (`NoHostingPeers`) before
+//! it searches. That exit is deliberately not counted as an inconclusive
+//! search: no search ran, so there is nothing to count.
+//!
 //! # Limits that come with it
 //!
 //! - A relay also answers NotFound when it refuses a request for overload or
@@ -158,7 +162,8 @@ impl AbsenceEvidence {
     }
 
     /// True only when attempts were sent and every one of them was answered
-    /// by a NotFound. A timeout, a failed send, a lost peer or a wrong-key
+    /// by a NotFound. At least one attempt must have been sent: a search that
+    /// sent nothing (`sent == 0`) proves nothing. A timeout, a failed send, a lost peer or a wrong-key
     /// reply leaves an attempt without one, so the search proves nothing.
     pub(crate) fn is_conclusive(&self) -> bool {
         self.sent > 0 && self.not_found == self.sent
@@ -202,6 +207,8 @@ impl NotFoundBackoff {
     ///
     /// A NotFound recorded while `id`'s window is still running changes
     /// neither the strike count nor the window, and returns the time left.
+    /// It does refresh `last_not_found`, which moves the [`FORGET_AFTER`]
+    /// horizon later: the key was still missing at that time.
     /// Such a record comes from a search that started before the window did
     /// (a coalesced SUBSCRIBE that waited out [`FOLLOWER_WAIT_MAX`], or one
     /// that walked because the local store did not answer), so it is the

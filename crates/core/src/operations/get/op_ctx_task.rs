@@ -1805,11 +1805,12 @@ impl RetryDriver for GetRetryDriver<'_> {
 
     fn on_attempt_hop(&mut self, hop: Option<&PeerKeyLocation>) {
         self.first_hops.record_attempt(hop);
-        // Only an attempt the loopback relay forwarded to a remote peer is
-        // evidence about the network; see `on_not_found_hop`.
-        if hop.is_some() {
-            self.absence.attempt_sent();
-        }
+        // Every attempt counts as sent, whether or not a hop was recorded: a
+        // timeout can fire before the loopback relay records its hop (#5657),
+        // and that attempt must still keep the search inconclusive. Only a
+        // NotFound needs a recorded hop to count (`on_not_found_hop`), so a
+        // NotFound the node answered itself leaves the search inconclusive.
+        self.absence.attempt_sent();
         if let Some(addr) = hop.and_then(|h| h.socket_addr()) {
             match self.asked_hops.iter_mut().find(|(asked, _)| *asked == addr) {
                 Some((_, asks)) => *asks += 1,
@@ -26561,6 +26562,45 @@ mod not_found_backoff_driver_tests {
         }
     }
 
+    /// The NotFound that made the search look conclusive came from a peer, but
+    /// a later attempt timed out before the loopback relay recorded its hop
+    /// (#5657). That attempt got no NotFound, so the search records nothing.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_timeout_before_the_hop_was_recorded_keeps_the_search_inconclusive() {
+        let (op_manager, rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("nf-backoff-get-hopless-timeout", 4).await;
+        let instance_id = ContractInstanceId::new([0x7bu8; 32]);
+        let served = serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |i, msg, _| {
+                if i == 0 {
+                    Step {
+                        hop: Some(peers[0].clone()),
+                        answer: reply(msg, instance_id, Net::NotFound),
+                    }
+                } else {
+                    Step {
+                        hop: None,
+                        answer: reply(msg, instance_id, Net::Silent),
+                    }
+                }
+            },
+        );
+        let _ = client_get(&op_manager, instance_id).await;
+        assert!(
+            served.load(Ordering::SeqCst) >= 2,
+            "searched past the NotFound"
+        );
+        assert_eq!(
+            remaining(&op_manager, &instance_id),
+            None,
+            "a search with a timed-out attempt must not be recorded"
+        );
+        assert_eq!(op_manager.ring.not_found_backoff().inconclusive_total(), 1);
+    }
+
     /// The backoff records a GET as absent from what `on_not_found_hop`
     /// sees, which is every `AttemptOutcome::Retry`, minus wrong-key replies.
     /// That is correct only while a `GetMsg::Response{NotFound}` and a reply
@@ -26571,10 +26611,16 @@ mod not_found_backoff_driver_tests {
     fn get_retry_sources_are_only_not_found_and_wrong_key() {
         const FULL: &str = include_str!("op_ctx_task.rs");
         let prod = &FULL[..FULL.find("#[cfg(test)]").expect("test section")];
-        let body = |sig: &str| -> &str {
+        // The function's code with comment lines dropped, so a comment that
+        // mentions `AttemptOutcome::Retry` neither adds nor hides an arm.
+        let body = |sig: &str| -> String {
             let start = prod.find(sig).unwrap_or_else(|| panic!("{sig} missing"));
             let len = prod[start..].find("\n}\n").expect("fn end");
-            &prod[start..start + len]
+            prod[start..start + len]
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
         };
         let matching = body("fn classify_matching_key(");
         assert_eq!(
