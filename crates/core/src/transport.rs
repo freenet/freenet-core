@@ -68,9 +68,9 @@ pub fn clear_version_mismatch() {
 // URGENT_UPDATE_NEEDED is set when a remote's min_compatible > our version
 // (meaning we MUST update to remain connected).
 
-/// Highest version observed from any peer during handshake, with the number
-/// of handshakes that reported it.
-static HIGHEST_SEEN_VERSION: Mutex<Option<HighestSeenVersion>> = Mutex::new(None);
+/// Highest version observed from any peer during handshake. Every handshake
+/// in the process reports into this one instance.
+static HIGHEST_SEEN_VERSION: VersionTracker = VersionTracker::new();
 
 /// Set when a remote peer's min_compatible version exceeds our version,
 /// meaning we cannot connect to that peer without updating.
@@ -89,6 +89,61 @@ struct HighestSeenVersion {
     reporter_count: usize,
 }
 
+/// The highest peer version seen, with how many handshakes reported it.
+///
+/// A type rather than bare static state so tests can check the counting
+/// rules on their own instance: the process-wide instance is written by
+/// every handshake any test in the process makes (#6598).
+struct VersionTracker {
+    highest: Mutex<Option<HighestSeenVersion>>,
+}
+
+impl VersionTracker {
+    const fn new() -> Self {
+        Self {
+            highest: Mutex::new(None),
+        }
+    }
+
+    fn report(&self, version: (u8, u8, u16)) {
+        // Recover from mutex poisoning — version tracking is best-effort and
+        // must not permanently break if another thread panicked while holding it.
+        let mut guard = self.highest.lock().unwrap_or_else(|e| e.into_inner());
+
+        match *guard {
+            None => {
+                *guard = Some(HighestSeenVersion {
+                    version,
+                    reporter_count: 1,
+                });
+            }
+            Some(ref mut current) => {
+                if version > current.version {
+                    // New highest — reset count since this is a different version.
+                    *current = HighestSeenVersion {
+                        version,
+                        reporter_count: 1,
+                    };
+                } else if version == current.version {
+                    current.reporter_count = current.reporter_count.saturating_add(1);
+                }
+                // version < current: ignore
+            }
+        }
+    }
+
+    fn trusted_highest(&self) -> Option<(u8, u8, u16)> {
+        let guard = self.highest.lock().unwrap_or_else(|e| e.into_inner());
+        guard.and_then(|hsv| {
+            if hsv.reporter_count >= MIN_VERSION_REPORTERS {
+                Some(hsv.version)
+            } else {
+                None
+            }
+        })
+    }
+}
+
 /// Called on every successful handshake to track the highest version seen.
 ///
 /// Lightweight defense: at least `MIN_VERSION_REPORTERS` handshakes must
@@ -97,32 +152,7 @@ struct HighestSeenVersion {
 /// bypass this by reconnecting, but the real protection is that the update
 /// check task always verifies against GitHub before triggering exit-42.
 pub fn report_peer_version(version: (u8, u8, u16)) {
-    // Recover from mutex poisoning — version tracking is best-effort and
-    // must not permanently break if another thread panicked while holding it.
-    let mut guard = HIGHEST_SEEN_VERSION
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-
-    match *guard {
-        None => {
-            *guard = Some(HighestSeenVersion {
-                version,
-                reporter_count: 1,
-            });
-        }
-        Some(ref mut current) => {
-            if version > current.version {
-                // New highest — reset count since this is a different version.
-                *current = HighestSeenVersion {
-                    version,
-                    reporter_count: 1,
-                };
-            } else if version == current.version {
-                current.reporter_count = current.reporter_count.saturating_add(1);
-            }
-            // version < current: ignore
-        }
-    }
+    HIGHEST_SEEN_VERSION.report(version);
 }
 
 /// Get the highest version seen from peers, if enough peers have reported it.
@@ -131,25 +161,7 @@ pub fn report_peer_version(version: (u8, u8, u16)) {
 /// the same highest version. This prevents a single malicious peer from
 /// triggering update checks by advertising a fake high version.
 pub fn get_highest_seen_version() -> Option<(u8, u8, u16)> {
-    let guard = HIGHEST_SEEN_VERSION
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    guard.and_then(|hsv| {
-        if hsv.reporter_count >= MIN_VERSION_REPORTERS {
-            Some(hsv.version)
-        } else {
-            None
-        }
-    })
-}
-
-/// Reset version discovery state (test only).
-#[cfg(test)]
-fn reset_version_discovery() {
-    let mut guard = HIGHEST_SEEN_VERSION
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    *guard = None;
+    HIGHEST_SEEN_VERSION.trusted_highest()
 }
 
 /// Called when a version mismatch indicates we are too old
@@ -1423,58 +1435,89 @@ mod tests {
 #[cfg(test)]
 mod version_discovery_tests {
     use super::*;
-    use serial_test::serial;
 
-    // These tests mutate the process-global version-discovery statics
-    // (`HIGHEST_SEEN_VERSION` et al.), so they MUST NOT run concurrently with
-    // each other — an interleaved `report_peer_version` from a sibling test
-    // corrupts another's `get_highest_seen_version` read. `#[serial(...)]`
-    // enforces that (the module comment previously only *asked* for
-    // `--test-threads=1`, which the default multi-threaded runner ignores,
-    // making these tests flaky in the full suite).
+    // Each test checks the counting rules on its own `VersionTracker`. The
+    // process-wide instance behind `report_peer_version` is written by every
+    // handshake any test in the process makes, so a test reading it races
+    // every concurrent QUIC/UDP test under plain `cargo test` (#6598).
 
     #[test]
-    #[serial(version_discovery)]
     fn single_reporter_not_trusted() {
-        reset_version_discovery();
-        report_peer_version((0, 1, 153));
+        let tracker = VersionTracker::new();
+        tracker.report((0, 1, 153));
         // Only 1 reporter — should not be trusted yet
-        assert_eq!(get_highest_seen_version(), None);
+        assert_eq!(tracker.trusted_highest(), None);
     }
 
     #[test]
-    #[serial(version_discovery)]
     fn two_reporters_trusted() {
-        reset_version_discovery();
-        report_peer_version((0, 1, 153));
-        report_peer_version((0, 1, 153));
-        assert_eq!(get_highest_seen_version(), Some((0, 1, 153)));
+        let tracker = VersionTracker::new();
+        tracker.report((0, 1, 153));
+        tracker.report((0, 1, 153));
+        assert_eq!(tracker.trusted_highest(), Some((0, 1, 153)));
     }
 
     #[test]
-    #[serial(version_discovery)]
     fn higher_version_resets_count() {
-        reset_version_discovery();
-        report_peer_version((0, 1, 153));
-        report_peer_version((0, 1, 153)); // count=2, now trusted
-        assert_eq!(get_highest_seen_version(), Some((0, 1, 153)));
+        let tracker = VersionTracker::new();
+        tracker.report((0, 1, 153));
+        tracker.report((0, 1, 153)); // count=2, now trusted
+        assert_eq!(tracker.trusted_highest(), Some((0, 1, 153)));
 
         // New higher version resets count
-        report_peer_version((0, 1, 154));
+        tracker.report((0, 1, 154));
         // Only 1 reporter for 154 — not trusted yet
-        assert_eq!(get_highest_seen_version(), None);
+        assert_eq!(tracker.trusted_highest(), None);
 
-        report_peer_version((0, 1, 154));
-        assert_eq!(get_highest_seen_version(), Some((0, 1, 154)));
+        tracker.report((0, 1, 154));
+        assert_eq!(tracker.trusted_highest(), Some((0, 1, 154)));
     }
 
     #[test]
-    #[serial(version_discovery)]
     fn major_minor_bumps_accepted() {
-        reset_version_discovery();
-        report_peer_version((1, 0, 0));
-        report_peer_version((1, 0, 0));
-        assert_eq!(get_highest_seen_version(), Some((1, 0, 0)));
+        let tracker = VersionTracker::new();
+        tracker.report((1, 0, 0));
+        tracker.report((1, 0, 0));
+        assert_eq!(tracker.trusted_highest(), Some((1, 0, 0)));
+    }
+
+    #[test]
+    fn lower_version_is_ignored() {
+        let tracker = VersionTracker::new();
+        tracker.report((0, 1, 154));
+        tracker.report((0, 1, 153));
+        tracker.report((0, 1, 154));
+        assert_eq!(tracker.trusted_highest(), Some((0, 1, 154)));
+    }
+
+    /// #6598: the counting checks must not see handshakes from other tests.
+    /// This test supplies the competitor itself, a thread reporting a higher
+    /// version to the process-wide tracker the whole time, so the outcome
+    /// does not depend on which other tests happen to run alongside it.
+    #[test]
+    fn checks_are_isolated_from_process_wide_reports() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let reporter = std::thread::spawn({
+            let stop = stop.clone();
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    report_peer_version((0, 1, 200));
+                }
+            }
+        });
+
+        for _ in 0..10_000 {
+            let tracker = VersionTracker::new();
+            tracker.report((0, 1, 153));
+            tracker.report((0, 1, 153));
+            assert_eq!(tracker.trusted_highest(), Some((0, 1, 153)));
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        reporter.join().unwrap();
     }
 }
 
