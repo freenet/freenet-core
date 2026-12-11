@@ -31457,11 +31457,13 @@ fn run_local_hit_link_mesh(
 
 #[test_log::test]
 fn test_6579_explore() {
-    for (seed, nodes, max_c, min_c) in [
-        (0x6579_0001u64, 15usize, 10usize, 3usize),
-        (0x6579_0002, 24, 5, 3),
-        (0x6579_0003, 24, 5, 3),
-    ] {
+    let spec = std::env::var("FREENET_6579_SEEDS")
+        .unwrap_or_else(|_| "65790001:15:10:3,65790002:24:5:3,65790003:24:5:3".into());
+    for item in spec.split(',') {
+        let f: Vec<&str> = item.split(':').collect();
+        let seed = u64::from_str_radix(f[0], 16).unwrap();
+        let (nodes, max_c, min_c): (usize, usize, usize) =
+            (f[1].parse().unwrap(), f[2].parse().unwrap(), f[3].parse().unwrap());
         let subs: Vec<usize> = (1..=nodes).step_by(2).collect();
         let obs = run_local_hit_link_mesh(
             seed,
