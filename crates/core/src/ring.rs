@@ -512,6 +512,10 @@ pub(crate) struct Ring {
     /// started, peer-back, not-back, and client-visible successes after a wait.
     /// Kept per-node on `Ring` so simulations and parallel tests stay isolated.
     get_lost_route_wait_metrics: crate::operations::get::op_ctx_task::GetLostRouteWaitMetrics,
+    /// Per-node memory of keys the network just reported NotFound, so this
+    /// node's own clients cannot re-walk the network for them in a loop
+    /// (#6782). Per-node on `Ring` for the same reason as the metrics above.
+    not_found_backoff: crate::operations::not_found_backoff::NotFoundBackoff,
     /// Shutdown signal for the long-lived background tasks spawned in
     /// [`Ring::new`]. Triggered once on node teardown (via
     /// [`Ring::trigger_shutdown`], fired from `ShutdownTeardown::drop`).
@@ -987,6 +991,7 @@ impl Ring {
             ),
             get_lost_route_wait_metrics:
                 crate::operations::get::op_ctx_task::GetLostRouteWaitMetrics::default(),
+            not_found_backoff: crate::operations::not_found_backoff::NotFoundBackoff::default(),
             shutdown,
         };
 
@@ -1182,6 +1187,14 @@ impl Ring {
         &self,
     ) -> &crate::operations::get::op_ctx_task::GetLostRouteWaitMetrics {
         &self.get_lost_route_wait_metrics
+    }
+
+    /// Per-node NotFound backoff for originator GET/SUBSCRIBE (#6782).
+    #[inline]
+    pub(crate) fn not_found_backoff(
+        &self,
+    ) -> &crate::operations::not_found_backoff::NotFoundBackoff {
+        &self.not_found_backoff
     }
 
     /// Signal the long-lived background tasks (spawned in [`Ring::new`]) to
@@ -2509,6 +2522,7 @@ impl Ring {
                 ring.get_lost_route_wait_metrics()
                     .snapshot()
                     .fill_router_snapshot(&mut snapshot);
+                ring.not_found_backoff().fill_router_snapshot(&mut snapshot);
             }
 
             // Packet loss on this node's links (`link_quality`).
@@ -3024,6 +3038,10 @@ impl Ring {
                 get_lost_route_wait_peer_back_total = ?snapshot.get_lost_route_wait_peer_back_total,
                 get_lost_route_wait_not_back_total = ?snapshot.get_lost_route_wait_not_back_total,
                 get_lost_route_wait_success_total = ?snapshot.get_lost_route_wait_success_total,
+                not_found_backoff_suppressed_total =
+                    ?snapshot.not_found_backoff_suppressed_total,
+                not_found_backoff_inconclusive_total =
+                    ?snapshot.not_found_backoff_inconclusive_total,
                 "router_snapshot"
             );
 

@@ -20,6 +20,7 @@ pub(crate) mod connect;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod findability_probe;
 pub(crate) mod get;
+pub(crate) mod not_found_backoff;
 pub(crate) mod op_ctx;
 pub(crate) mod orphan_streams;
 pub(crate) mod put;

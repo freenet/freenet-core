@@ -507,6 +507,27 @@ async fn drive_client_get_inner(
     // GET that outlives the start-time map's retention still reports its
     // real duration (a 23 min GET reported 0).
     let _tx_start_pin = op_manager.ring.pin_tx_start(client_tx);
+    // #6782: the network reported this key NotFound within the backoff
+    // window. The client gets the same response an exhausted search gives,
+    // without sending anything. No terminal telemetry event or op-stats
+    // result is emitted: the request never left the node, and the router
+    // snapshot counts it (`not_found_backoff_suppressed_total`).
+    if let Some(remaining) = crate::operations::not_found_backoff::suppress_if_recently_not_found(
+        op_manager,
+        instance_id,
+    )
+    .await
+    {
+        tracing::info!(
+            tx = %client_tx,
+            %instance_id,
+            remaining_secs = remaining.as_secs(),
+            "GET client: key reported NotFound recently; returning NotFound without searching"
+        );
+        return Ok(DriverOutcome::Publish(Ok(HostResponse::ContractResponse(
+            freenet_stdlib::client_api::ContractResponse::NotFound { instance_id },
+        ))));
+    }
     let htl = op_manager.ring.max_hops_to_live;
 
     // Pre-select initial target for the driver's retry state. Actual
@@ -570,6 +591,7 @@ async fn drive_client_get_inner(
         request_sent_at: None,
         response_received_at: None,
         saw_not_found: false,
+        absence: Default::default(),
         requests_sent: 0,
         exhaustion_reason: None,
         recorder: RouteAttemptRecorder::new(
@@ -896,6 +918,12 @@ async fn drive_client_get_inner(
                 .await;
             }
 
+            // The contract exists: end any NotFound backoff for it (#6782)
+            // before the subscribe hand-off below asks for it.
+            if matches!(outcome, GetTerminalOutcome::Success) {
+                op_manager.ring.not_found_backoff().clear(&instance_id);
+            }
+
             // Explicit-subscribe hand-off. Mirrors PUT 3a's
             // `maybe_subscribe_child` — subscribe is never handled in
             // the terminal-result construction to avoid double-subscribe
@@ -968,6 +996,11 @@ async fn drive_client_get_inner(
             // (only a `tracing::info!` fired before). `not_found` vs
             // `timeout_exhausted` is distinguished by whether any reachable
             // peer answered NotFound (`driver.saw_not_found`).
+            crate::operations::not_found_backoff::record_if_conclusive(
+                op_manager,
+                instance_id,
+                &driver.absence,
+            );
             emit_get_terminal_event(
                 op_manager,
                 client_tx,
@@ -1206,6 +1239,10 @@ struct GetRetryDriver<'a> {
     /// the `RetryLoopOutcome::Exhausted` string does not carry that
     /// structural distinction.
     saw_not_found: bool,
+    /// Whether every attempt was answered by a NotFound for this key (#6782).
+    /// Stricter than `saw_not_found`, which one NotFound among timeouts or a
+    /// wrong-key reply also sets: only this decides the not-found backoff.
+    absence: crate::operations::not_found_backoff::AbsenceEvidence,
     /// Count of GET requests actually SENT for this client op, incremented
     /// once per `build_request`. This is the `attempts` reported by the
     /// terminal-telemetry event — NOT `retries`, which `advance_to_next_peer`
@@ -1707,6 +1744,14 @@ impl RetryDriver for GetRetryDriver<'_> {
 
     fn on_not_found_hop(&mut self, hop: Option<&PeerKeyLocation>) {
         self.first_hops.mark_not_found();
+        // Absence evidence counts only a NotFound from a peer this attempt was
+        // forwarded to. With no hop recorded, the loopback relay answered
+        // without asking the network (an isolated node), which says nothing
+        // about whether the contract exists. `last_reply_wrong_key` is still
+        // set here: `retry_failure_label` takes it after this call.
+        if hop.is_some() && !self.last_reply_wrong_key {
+            self.absence.not_found_reply();
+        }
         if let Some(addr) = hop.and_then(|h| h.socket_addr()) {
             if !self.not_found_hops.contains(&addr) {
                 self.not_found_hops.push(addr);
@@ -1760,6 +1805,11 @@ impl RetryDriver for GetRetryDriver<'_> {
 
     fn on_attempt_hop(&mut self, hop: Option<&PeerKeyLocation>) {
         self.first_hops.record_attempt(hop);
+        // Only an attempt the loopback relay forwarded to a remote peer is
+        // evidence about the network; see `on_not_found_hop`.
+        if hop.is_some() {
+            self.absence.attempt_sent();
+        }
         if let Some(addr) = hop.and_then(|h| h.socket_addr()) {
             match self.asked_hops.iter_mut().find(|(asked, _)| *asked == addr) {
                 Some((_, asks)) => *asks += 1,
@@ -4246,6 +4296,7 @@ fn sub_op_driver<'a>(
         request_sent_at: None,
         response_received_at: None,
         saw_not_found: false,
+        absence: Default::default(),
         requests_sent: 0,
         exhaustion_reason: None,
         // Sub-op GETs do not feed the router (see the terminal arms below).
@@ -4279,6 +4330,24 @@ async fn drive_sub_op_get(
     // minted so sub-op `GetEvent::ClientTerminal.elapsed_ms` is accurate (#6514),
     // and hold it until the terminal event, however long the GET runs.
     let _tx_start_pin = op_manager.ring.pin_tx_start(tx);
+    // #6782: a delegate's GET is a local app's request, so it gets the same
+    // NotFound backoff as a client GET. Internal sub-op GETs (repair,
+    // auto-fetch, pinned recovery) are neither gated nor recorded: several
+    // ask one peer only, so their NotFound says nothing about the network.
+    let backoff_applies = demand_origin == crate::ring::DemandOrigin::DelegateGet;
+    if backoff_applies {
+        if let Some(remaining) =
+            crate::operations::not_found_backoff::suppress_if_recently_not_found(
+                op_manager,
+                instance_id,
+            )
+            .await
+        {
+            return SubOpGetOutcome::NotFound(
+                crate::operations::not_found_backoff::suppressed_cause(&instance_id, remaining),
+            );
+        }
+    }
     let mut driver = sub_op_driver(op_manager, tx, instance_id, initial_target, pinned_only);
 
     let (loop_result, streaming_assembly) = drive_get_with_assembly_retry(
@@ -4377,6 +4446,10 @@ async fn drive_sub_op_get(
                     streaming_assembly.error.as_deref(),
                 )),
             };
+            if matches!(result, SubOpGetOutcome::Found(_)) {
+                // The contract exists: end any NotFound backoff for it.
+                op_manager.ring.not_found_backoff().clear(&instance_id);
+            }
             // Sub-op GET terminal event: `is_sub_op = true` so analysts can
             // exclude repair / renewal / related fetches from
             // client-findability metrics.
@@ -4399,6 +4472,13 @@ async fn drive_sub_op_get(
             result
         }
         RetryLoopOutcome::Exhausted(cause) => {
+            if backoff_applies {
+                crate::operations::not_found_backoff::record_if_conclusive(
+                    op_manager,
+                    instance_id,
+                    &driver.absence,
+                );
+            }
             emit_get_terminal_event(
                 op_manager,
                 tx,
@@ -9785,6 +9865,7 @@ mod tests {
             request_sent_at: None,
             response_received_at: None,
             saw_not_found: false,
+            absence: Default::default(),
             requests_sent: 0,
             exhaustion_reason: None,
             recorder: RouteAttemptRecorder::disabled(
@@ -13418,6 +13499,7 @@ mod route_attempt_driver_tests {
             request_sent_at: None,
             response_received_at: None,
             saw_not_found: false,
+            absence: Default::default(),
             requests_sent: 0,
             exhaustion_reason: None,
             recorder: RouteAttemptRecorder::new(
@@ -22177,6 +22259,7 @@ mod code_hash_first_get_tests {
             request_sent_at: None,
             response_received_at: None,
             saw_not_found: false,
+            absence: Default::default(),
             requests_sent: 1,
             exhaustion_reason: None,
             recorder: RouteAttemptRecorder::new(
@@ -26121,4 +26204,433 @@ async fn fetch_remote_code_once_with_deadline(
     relay_deadline: Option<tokio::time::Instant>,
 ) -> Result<Arc<ContractCode<'static>>, AssemblyFailure> {
     fetch_remote_code_publishing(op_manager, peer_addr, code_hash, relay_deadline, None).await
+}
+
+/// #6782 on the GET side: a client GET or a delegate's GET for a key the
+/// network just reported NotFound is answered locally, and the GET's NotFound
+/// also stops the SUBSCRIBE that the incident's delegate sent right after it.
+#[cfg(test)]
+mod not_found_backoff_driver_tests {
+    use super::*;
+    use crate::message::MessageStats;
+    use crate::operations::not_found_backoff::BASE_WINDOW;
+    use crate::operations::route_attempt::driver_test_support::{
+        Answer, Step, op_manager_with_peers_and_store, serve_attempts,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    /// How the scripted network answers a GET request.
+    #[derive(Clone, Copy, Debug)]
+    enum Net {
+        NotFound,
+        /// Found, with state and the contract code.
+        Found,
+        /// Found, for another contract.
+        WrongKey,
+        /// No reply: the attempt times out.
+        Silent,
+    }
+
+    /// The contract the `Found` reply carries; tests that expect success
+    /// request its id.
+    fn coded() -> ContractContainer {
+        crate::operations::test_utils::make_test_contract(&[9u8; 8])
+    }
+
+    fn reply(msg: &NetMessage, instance_id: ContractInstanceId, net: Net) -> Answer {
+        let result = match net {
+            Net::NotFound => GetMsgResult::NotFound,
+            Net::Found => GetMsgResult::Found {
+                key: coded().key(),
+                value: StoreResponse {
+                    state: Some(WrappedState::new(vec![1, 2, 3])),
+                    contract: Some(coded()),
+                },
+            },
+            Net::WrongKey => GetMsgResult::Found {
+                key: ContractKey::from_id_and_code(
+                    ContractInstanceId::new([0xeeu8; 32]),
+                    CodeHash::new([9u8; 32]),
+                ),
+                value: StoreResponse {
+                    state: Some(WrappedState::new(vec![1, 2, 3])),
+                    contract: None,
+                },
+            },
+            Net::Silent => return Answer::Never,
+        };
+        Answer::Reply(NetMessage::from(GetMsg::Response {
+            id: *msg.id(),
+            instance_id,
+            result,
+            hop_count: 1,
+        }))
+    }
+
+    fn serve<F>(
+        op_manager: &Arc<OpManager>,
+        rx: tokio::sync::mpsc::Receiver<crate::node::OpExecutionPayload>,
+        peers: Vec<PeerKeyLocation>,
+        instance_id: ContractInstanceId,
+        script: F,
+    ) -> Arc<AtomicUsize>
+    where
+        F: Fn(usize) -> Net + Send + 'static,
+    {
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |i, msg, _| Step {
+                hop: Some(peers[i % peers.len()].clone()),
+                answer: reply(msg, instance_id, script(i)),
+            },
+        )
+    }
+
+    async fn client_get(
+        op_manager: &Arc<OpManager>,
+        instance_id: ContractInstanceId,
+    ) -> DriverOutcome {
+        drive_client_get_inner(
+            op_manager,
+            Transaction::new::<GetMsg>(),
+            instance_id,
+            false,
+            false,
+            false,
+        )
+        .await
+        .expect("outcome")
+    }
+
+    async fn delegate_get(
+        op_manager: &Arc<OpManager>,
+        instance_id: ContractInstanceId,
+        origin: crate::ring::DemandOrigin,
+    ) -> SubOpGetOutcome {
+        drive_sub_op_get(
+            op_manager,
+            Transaction::new::<GetMsg>(),
+            instance_id,
+            true,
+            None,
+            false,
+            origin,
+        )
+        .await
+    }
+
+    fn is_not_found(o: &DriverOutcome) -> bool {
+        matches!(
+            o,
+            DriverOutcome::Publish(Ok(HostResponse::ContractResponse(
+                freenet_stdlib::client_api::ContractResponse::NotFound { .. }
+            )))
+        )
+    }
+
+    fn remaining(op_manager: &OpManager, id: &ContractInstanceId) -> Option<Duration> {
+        op_manager
+            .ring
+            .not_found_backoff()
+            .remaining(id, tokio::time::Instant::now())
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn repeated_client_gets_for_a_missing_key_are_answered_locally() {
+        let (op_manager, rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("nf-backoff-get", 4).await;
+        let instance_id = ContractInstanceId::new([0x71u8; 32]);
+        let served = serve(&op_manager, rx, peers, instance_id, |_| Net::NotFound);
+        let first = client_get(&op_manager, instance_id).await;
+        assert!(is_not_found(&first));
+        let walked = served.load(Ordering::SeqCst);
+        assert!(walked >= 1);
+        let second = client_get(&op_manager, instance_id).await;
+        assert!(
+            is_not_found(&second),
+            "same response as an exhausted search"
+        );
+        assert_eq!(
+            served.load(Ordering::SeqCst),
+            walked,
+            "a repeat inside the window must not touch the network"
+        );
+        assert_eq!(op_manager.ring.not_found_backoff().suppressed_total(), 1);
+    }
+
+    /// A GET whose attempts were not all NotFound records nothing: one
+    /// NotFound among timeouts, or replies for another key.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_get_that_is_not_all_not_found_records_nothing() {
+        for (label, script) in [
+            (
+                "nf-backoff-get-mixed",
+                (|i| {
+                    if i == 0 { Net::NotFound } else { Net::Silent }
+                }) as fn(usize) -> Net,
+            ),
+            ("nf-backoff-get-wrongkey", |_| Net::WrongKey),
+            ("nf-backoff-get-silent", |_| Net::Silent),
+        ] {
+            let (op_manager, rx, peers, _guards, _store) =
+                op_manager_with_peers_and_store(label, 4).await;
+            let instance_id = ContractInstanceId::new([0x75u8; 32]);
+            let served = serve(&op_manager, rx, peers, instance_id, script);
+            let _ = client_get(&op_manager, instance_id).await;
+            let walked = served.load(Ordering::SeqCst);
+            assert!(walked >= 2, "{label}: searched");
+            assert_eq!(
+                remaining(&op_manager, &instance_id),
+                None,
+                "{label}: recorded"
+            );
+            let _ = delegate_get(
+                &op_manager,
+                instance_id,
+                crate::ring::DemandOrigin::DelegateGet,
+            )
+            .await;
+            assert!(
+                served.load(Ordering::SeqCst) > walked,
+                "{label}: searched again"
+            );
+            assert_eq!(
+                remaining(&op_manager, &instance_id),
+                None,
+                "{label}: delegate recorded"
+            );
+        }
+    }
+
+    /// The incident cycle: a delegate GETs the key (NotFound), then
+    /// SUBSCRIBEs to it. The GET's NotFound must stop the SUBSCRIBE from
+    /// walking, and the next cycle's GET too.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_delegate_get_not_found_stops_the_following_subscribe() {
+        let (op_manager, rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("nf-backoff-delegate", 4).await;
+        let instance_id = ContractInstanceId::new([0x72u8; 32]);
+        let served = serve(&op_manager, rx, peers, instance_id, |_| Net::NotFound);
+
+        let outcome = delegate_get(
+            &op_manager,
+            instance_id,
+            crate::ring::DemandOrigin::DelegateGet,
+        )
+        .await;
+        assert!(matches!(outcome, SubOpGetOutcome::NotFound(_)));
+        let walked = served.load(Ordering::SeqCst);
+        assert!(walked >= 1);
+
+        // SUBSCRIBE attempts are never answered by this event loop, so a
+        // subscribe that went to the network would run for minutes.
+        let subscribe = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::operations::subscribe::run_executor_subscribe(
+                op_manager.clone(),
+                instance_id,
+                Transaction::new::<crate::operations::subscribe::SubscribeMsg>(),
+            ),
+        )
+        .await
+        .expect("answered locally, at once");
+        assert!(subscribe.is_err());
+
+        // The next cycle, still inside the first window (at least 24 s).
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let outcome = delegate_get(
+            &op_manager,
+            instance_id,
+            crate::ring::DemandOrigin::DelegateGet,
+        )
+        .await;
+        assert!(matches!(outcome, SubOpGetOutcome::NotFound(_)));
+        assert_eq!(served.load(Ordering::SeqCst), walked, "no second walk");
+        assert_eq!(op_manager.ring.not_found_backoff().suppressed_total(), 2);
+    }
+
+    /// The SUBSCRIBE and GET gates share one cache: a key a SUBSCRIBE
+    /// recorded (it calls the same `record_not_found`) suppresses a GET.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_entry_recorded_by_subscribe_suppresses_a_get() {
+        let (op_manager, rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("nf-backoff-sub-then-get", 4).await;
+        let instance_id = ContractInstanceId::new([0x76u8; 32]);
+        let served = serve(&op_manager, rx, peers, instance_id, |_| Net::NotFound);
+        op_manager
+            .ring
+            .not_found_backoff()
+            .record_not_found(instance_id, tokio::time::Instant::now());
+        assert!(is_not_found(&client_get(&op_manager, instance_id).await));
+        assert_eq!(served.load(Ordering::SeqCst), 0);
+    }
+
+    /// A GET that finds the contract forgets the key, whichever path
+    /// recorded it: the next NotFound starts again at the base window.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_found_get_resets_the_backoff_to_the_base_window() {
+        for delegate in [false, true] {
+            let label = if delegate {
+                "nf-backoff-get-found-delegate"
+            } else {
+                "nf-backoff-get-found-client"
+            };
+            let (op_manager, rx, peers, _guards, _store) =
+                op_manager_with_peers_and_store(label, 4).await;
+            let instance_id = *coded().key().id();
+            let served = serve(&op_manager, rx, peers, instance_id, |_| Net::Found);
+            let backoff = op_manager.ring.not_found_backoff();
+            let t0 = tokio::time::Instant::now();
+            backoff.record_not_found_with_jitter(instance_id, t0, 1.0);
+            tokio::time::advance(BASE_WINDOW + Duration::from_secs(1)).await;
+
+            if delegate {
+                let outcome = delegate_get(
+                    &op_manager,
+                    instance_id,
+                    crate::ring::DemandOrigin::DelegateGet,
+                )
+                .await;
+                assert!(matches!(outcome, SubOpGetOutcome::Found(_)), "{label}");
+            } else {
+                let outcome = client_get(&op_manager, instance_id).await;
+                assert!(
+                    matches!(outcome, DriverOutcome::Publish(Ok(_))) && !is_not_found(&outcome),
+                    "{label}: {outcome:?}"
+                );
+            }
+            assert!(served.load(Ordering::SeqCst) >= 1);
+            // Strike 2 would give twice the base window; a cleared key gives
+            // the base window again.
+            let now = tokio::time::Instant::now();
+            assert_eq!(
+                backoff.record_not_found_with_jitter(instance_id, now, 1.0),
+                BASE_WINDOW,
+                "{label}: the found GET cleared the strikes"
+            );
+        }
+    }
+
+    /// A NotFound the node produced itself is not evidence about the
+    /// network. With no peer to forward to, the loopback relay answers
+    /// NotFound without recording a hop; whether the node has no ring peers
+    /// at all or the relay found no candidate among them, the GET records
+    /// nothing, counts the search as inconclusive, and the next GET searches
+    /// again.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_not_found_the_node_answered_itself_records_nothing() {
+        for (label, peer_count) in [
+            ("nf-backoff-get-isolated", 0),
+            ("nf-backoff-get-unforwarded", 4),
+        ] {
+            let (op_manager, rx, _peers, _guards, _store) =
+                op_manager_with_peers_and_store(label, peer_count).await;
+            let instance_id = ContractInstanceId::new([0x7au8; 32]);
+            let served = serve_attempts(
+                op_manager.clone(),
+                rx,
+                crate::message::TransactionType::Get,
+                move |_, msg, _| Step {
+                    hop: None,
+                    answer: reply(msg, instance_id, Net::NotFound),
+                },
+            );
+            let first = client_get(&op_manager, instance_id).await;
+            assert!(is_not_found(&first), "{label}: {first:?}");
+            let walked = served.load(Ordering::SeqCst);
+            assert!(walked >= 1, "{label}: the loopback relay was asked");
+            assert_eq!(
+                remaining(&op_manager, &instance_id),
+                None,
+                "{label}: an unforwarded NotFound must not be recorded"
+            );
+            assert_eq!(
+                op_manager.ring.not_found_backoff().inconclusive_total(),
+                1,
+                "{label}: the exhausted search is counted as inconclusive"
+            );
+            let _ = client_get(&op_manager, instance_id).await;
+            assert!(
+                served.load(Ordering::SeqCst) > walked,
+                "{label}: the next GET searches again"
+            );
+            assert_eq!(op_manager.ring.not_found_backoff().suppressed_total(), 0);
+        }
+    }
+
+    /// The backoff records a GET as absent from what `on_not_found_hop`
+    /// sees, which is every `AttemptOutcome::Retry`, minus wrong-key replies.
+    /// That is correct only while a `GetMsg::Response{NotFound}` and a reply
+    /// for another key are the only sources of `Retry`. A new source (an
+    /// overload reply, say) must be excluded from the absence evidence as
+    /// well, so adding one fails here first.
+    #[test]
+    fn get_retry_sources_are_only_not_found_and_wrong_key() {
+        const FULL: &str = include_str!("op_ctx_task.rs");
+        let prod = &FULL[..FULL.find("#[cfg(test)]").expect("test section")];
+        let body = |sig: &str| -> &str {
+            let start = prod.find(sig).unwrap_or_else(|| panic!("{sig} missing"));
+            let len = prod[start..].find("\n}\n").expect("fn end");
+            &prod[start..start + len]
+        };
+        let matching = body("fn classify_matching_key(");
+        assert_eq!(
+            matching.matches("AttemptOutcome::Retry").count(),
+            1,
+            "classify_matching_key must have exactly one Retry arm"
+        );
+        let at = matching.find("AttemptOutcome::Retry").unwrap();
+        let arm = &matching[at.saturating_sub(160)..at];
+        assert!(
+            arm.contains("result: GetMsgResult::NotFound,"),
+            "the only Retry arm of classify_matching_key must be Response{{NotFound}}: {arm}"
+        );
+        let checked = body("fn classify_checked(");
+        assert_eq!(
+            checked.matches("(AttemptOutcome::Retry, true)").count(),
+            1,
+            "classify_checked's own Retry must be the wrong-key one"
+        );
+        assert_eq!(checked.matches("AttemptOutcome::Retry").count(), 1);
+    }
+
+    /// Internal sub-op GETs (repair, auto-fetch) are not app requests: they
+    /// are neither suppressed nor recorded.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn internal_sub_op_gets_are_not_gated() {
+        let (op_manager, rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("nf-backoff-repair", 4).await;
+        let instance_id = ContractInstanceId::new([0x73u8; 32]);
+        let served = serve(&op_manager, rx, peers, instance_id, |_| Net::NotFound);
+        let _ = delegate_get(
+            &op_manager,
+            instance_id,
+            crate::ring::DemandOrigin::RepairSubOp,
+        )
+        .await;
+        assert!(
+            remaining(&op_manager, &instance_id).is_none(),
+            "a repair NotFound is not recorded"
+        );
+        let _ = delegate_get(
+            &op_manager,
+            instance_id,
+            crate::ring::DemandOrigin::DelegateGet,
+        )
+        .await;
+        let walked = served.load(Ordering::SeqCst);
+        let _ = delegate_get(
+            &op_manager,
+            instance_id,
+            crate::ring::DemandOrigin::RepairSubOp,
+        )
+        .await;
+        assert!(
+            served.load(Ordering::SeqCst) > walked,
+            "a repair GET still searches while the key is backed off"
+        );
+    }
 }

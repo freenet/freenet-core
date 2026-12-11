@@ -1616,6 +1616,19 @@ pub(crate) struct RouterSnapshotInfo {
     /// Appended last with `serde(default)`.
     #[serde(default)]
     pub get_lost_route_wait_success_total: Option<u64>,
+    /// Originator GET/SUBSCRIBE requests answered NotFound locally because
+    /// the network reported the key NotFound within the backoff window
+    /// (#6782, `operations::not_found_backoff`). Counted where that decision
+    /// is made. Appended last with `serde(default)`.
+    #[serde(default)]
+    pub not_found_backoff_suppressed_total: Option<u64>,
+    /// Exhausted originator GET/SUBSCRIBE searches covered by the backoff
+    /// that recorded nothing because not every attempt was a NotFound from a
+    /// remote peer (#6782). Shows a repeated request for a missing key that
+    /// the strict rule does not catch. Counted where that decision is made.
+    /// Appended last with `serde(default)`.
+    #[serde(default)]
+    pub not_found_backoff_inconclusive_total: Option<u64>,
 }
 
 /// Plain-data lognormality check for one hierarchical log stage (#4485).
@@ -4557,6 +4570,8 @@ impl Router {
             get_lost_route_wait_peer_back_total: None,
             get_lost_route_wait_not_back_total: None,
             get_lost_route_wait_success_total: None,
+            not_found_backoff_suppressed_total: None,
+            not_found_backoff_inconclusive_total: None,
         }
     }
 
