@@ -10834,15 +10834,19 @@ shutdown-drain-secs = 42
     #[tokio::test]
     async fn a_broken_config_with_a_duplicate_spelling_reports_the_real_error() {
         let temp_dir = tempfile::tempdir().unwrap();
+        // The bad value is in the same flattened section as the duplicate:
+        // serde buffers that section, so a text parse meets the duplicate
+        // before the bad value.
         let doc = released_config_toml_without_secret_paths()
             .replace(
-                "max_blocking_threads = 17",
-                "max_blocking_threads = \"not a number\"",
+                "total_bandwidth_limit = 2000002",
+                "total_bandwidth_limit = \"not a number\"",
             )
             .replace(
                 "bandwidth_limit = 3000001",
                 "bandwidth_limit = 3000001\nbandwidth-limit = 5000000",
             );
+        assert!(doc.contains("total_bandwidth_limit = \"not a number\""));
         std::fs::write(temp_dir.path().join("config.toml"), &doc).unwrap();
         let err = clap_bare_args(temp_dir.path())
             .build()
@@ -10850,7 +10854,7 @@ shutdown-drain-secs = 42
             .expect_err("a type error must fail the build");
         let err = format!("{err:#}");
         assert!(
-            err.contains("max_blocking_threads") && !err.contains("duplicate"),
+            err.contains("not a number") && !err.contains("duplicate"),
             "the error must name the bad value, not the duplicate spelling; got: {err}"
         );
     }
