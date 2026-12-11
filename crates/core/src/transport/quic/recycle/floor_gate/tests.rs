@@ -7,8 +7,9 @@
 use std::time::{Duration, Instant};
 
 use super::{
-    FLOOR_COUNTS, FLOOR_LABELS, FloorEvent, FloorState, MAX_ROUNDS_KEPT, MAX_STATE_BYTES,
-    mann_whitney_z,
+    CEIL_PERMILLE, FLOOR_COUNTS, FLOOR_GATE_STATE_BYTES, FLOOR_LABELS, FloorEvent, FloorGate,
+    FloorSlots, FloorState, LONG_CHUNK, LONG_WINDOW, MAX_HELD_SAMPLES, MAX_ROUNDS_KEPT, MIN_PKTS,
+    STALE, VETO_HOLD, floor_slots_for, mann_whitney_z,
 };
 
 const MS: Duration = Duration::from_millis(1);
@@ -43,19 +44,44 @@ struct Fate {
 /// `fate(round, rng)` decides each datagram. Acknowledgements arrive at
 /// `sent + rtt + extra` (each followed by the end of its batch), and losses
 /// are declared `9/8` of an RTT after the send, as quinn's time threshold
-/// would. Returns the state, the end time, and the loss events' outcomes
-/// (`true` when anything was passed on).
+/// would. Returns the state and the end time.
 fn run(
     seed: u64,
     rtt: Duration,
     rounds: u32,
     per_round: u32,
     window: impl Fn(u32) -> u64,
-    mut fate: impl FnMut(u32, &mut Rng) -> Fate,
+    fate: impl FnMut(u32, &mut Rng) -> Fate,
 ) -> (FloorState, Instant) {
-    let mut rng = Rng(seed);
     let start = Instant::now();
     let mut state = FloorState::new(start, MTU);
+    let end = drive(
+        &mut state, start, seed, rtt, rounds, per_round, window, fate,
+    )
+    .end;
+    (state, end)
+}
+
+/// What [`drive`] did.
+struct Driven {
+    end: Instant,
+    /// Loss events reported (`on_loss` calls).
+    loss_events: u64,
+}
+
+/// [`run`] on an existing `state`, with the first send at `start`.
+#[allow(clippy::too_many_arguments)]
+fn drive(
+    state: &mut FloorState,
+    start: Instant,
+    seed: u64,
+    rtt: Duration,
+    rounds: u32,
+    per_round: u32,
+    window: impl Fn(u32) -> u64,
+    mut fate: impl FnMut(u32, &mut Rng) -> Fate,
+) -> Driven {
+    let mut rng = Rng(seed);
     // (time, sent, Some(extra) = ack, None = loss)
     let mut events: Vec<(Instant, Instant, Option<Duration>)> = Vec::new();
     let step = rtt / per_round;
@@ -76,6 +102,7 @@ fn run(
     let mut next_send = 0;
     let srtt = rtt;
     let mut end = start;
+    let mut loss_events = 0;
     for (t, sent, ack) in events {
         while next_send < sends.len() && sends[next_send].0 <= t {
             let (at, w) = sends[next_send];
@@ -89,11 +116,12 @@ fn run(
             }
             None => {
                 state.on_loss(t, sent, false, u64::from(MTU));
+                loss_events += 1;
             }
         }
         end = t;
     }
-    (state, end)
+    Driven { end, loss_events }
 }
 
 fn count(state: &FloorState, event: FloorEvent) -> u64 {
@@ -236,7 +264,8 @@ fn a_round_excuses_no_more_than_its_budget() {
     for i in 0..100u32 {
         state.on_sent(base + MS * i / 4, u64::from(MTU), 100_000);
     }
-    let budget = (p0 * 100.0 + 3.0 * (p0 * 100.0).sqrt()).floor() as u32;
+    let mean = p0 * 100.0;
+    let budget = (mean + 3.0 * mean.sqrt()).floor() as u32;
     let mut excused = 0;
     for i in 0..30u32 {
         if state
@@ -262,7 +291,7 @@ fn rounds_stay_bounded_when_nothing_comes_back() {
     assert!(state.sends.len() <= super::SENDS_KEPT);
     // The bound the module doc states, in bytes: well under the per-connection
     // QUIC charge's largest terms.
-    const { assert!(MAX_STATE_BYTES < 512 * 1024) };
+    const { assert!(FLOOR_GATE_STATE_BYTES < 512 * 1024) };
 }
 
 #[test]
@@ -301,3 +330,466 @@ fn mann_whitney_separates_a_shift_from_no_shift() {
         0.0
     );
 }
+
+/// The datagrams that `drive` sends per round in the scenarios below.
+const PER_ROUND: u32 = 100;
+
+/// A drop-tail buffer that another flow fills and then keeps full: the path
+/// runs at its base RTT for 100 rounds, then every round sits 30 ms higher
+/// and the buffer's overflow drops 4% of what is sent, for long past the
+/// 10 s window (30 s, inside `LONG_WINDOW`). The windowed reference becomes
+/// the full queue, so without the long reference those rounds read as empty
+/// and the overflow drops become a 4% floor. Depends on `LONG_SLACK` against
+/// the lowest round median of the last `LONG_WINDOW`.
+#[test]
+fn a_queue_that_builds_and_stays_flat_is_not_read_as_empty() {
+    let rtt = 50 * MS;
+    let start = Instant::now();
+    for loss in [0.03, 0.06] {
+        let mut state = FloorState::new(start, MTU);
+        let base = drive(&mut state, start, 21, rtt, 100, PER_ROUND, flat, |_, _| {
+            Fate {
+                extra: Duration::ZERO,
+                lost: false,
+            }
+        });
+        let queued = drive(
+            &mut state,
+            base.end + rtt,
+            22,
+            rtt,
+            600,
+            PER_ROUND,
+            flat,
+            |_, rng| Fate {
+                extra: 30 * MS,
+                lost: rng.chance(loss),
+            },
+        );
+        assert_eq!(state.p0_at(queued.end), 0.0, "loss {loss}");
+        assert_eq!(
+            count(&state, FloorEvent::Excused) + count(&state, FloorEvent::Partial),
+            0,
+            "loss {loss}: {:?}",
+            state.counts().read()
+        );
+        assert!(
+            count(&state, FloorEvent::BusyRound) > 500,
+            "loss {loss}: {:?}",
+            state.counts().read()
+        );
+    }
+}
+
+/// The base RTT rises by 40 ms for good (a route change) on a path with 2%
+/// random loss. Until the long reference forgets the old base, every round
+/// reads busy and `p0` is 0, which is what keeps a flat queue from reading
+/// as empty; once `LONG_WINDOW` (plus one chunk) has passed, the new base is
+/// the reference and `p0` measures the loss again, within
+/// `LONG_WINDOW + LONG_CHUNK + 30 s` of the rise. Depends on the long
+/// reference forgetting.
+#[test]
+fn a_lasting_rtt_rise_is_learned_after_the_long_window() {
+    let start = Instant::now();
+    let mut state = FloorState::new(start, MTU);
+    let per_round = 50;
+    let lossy = |_: u32, rng: &mut Rng| Fate {
+        extra: Duration::ZERO,
+        lost: rng.chance(0.02),
+    };
+    let before = drive(&mut state, start, 41, 50 * MS, 400, per_round, flat, lossy);
+    assert!(state.p0_at(before.end) > 0.01, "premise: a floor before");
+    // 60 s on the longer route: still read as a queue.
+    let rtt = 90 * MS;
+    let rise = before.end + 50 * MS;
+    let early = drive(&mut state, rise, 42, rtt, 667, per_round, flat, lossy);
+    assert_eq!(state.p0_at(early.end), 0.0, "the old base still holds");
+    let excused_early = count(&state, FloorEvent::Excused);
+    // On to LONG_WINDOW + LONG_CHUNK + 30 s after the rise.
+    let until = rise + LONG_WINDOW + LONG_CHUNK + Duration::from_secs(30);
+    let rounds = u32::try_from(
+        (until.saturating_duration_since(early.end).as_millis() / rtt.as_millis()) as u64,
+    )
+    .expect("rounds fit");
+    let late = drive(
+        &mut state,
+        early.end + rtt,
+        43,
+        rtt,
+        rounds,
+        per_round,
+        flat,
+        lossy,
+    );
+    let p0 = state.p0_at(late.end);
+    assert!(
+        (0.01..0.03).contains(&p0),
+        "p0 {p0}: {:?}",
+        state.counts().read()
+    );
+    assert!(
+        count(&state, FloorEvent::Excused) > excused_early,
+        "losses excused again: {:?}",
+        state.counts().read()
+    );
+}
+
+/// The same flat queue, standing before the connection starts: there is no
+/// lower round median to compare with, so its overflow drops read as random
+/// loss and `p0` rises to their rate (capped at `CEIL_PERMILLE`). Nothing in
+/// the RTTs this connection sees tells such a queue from an empty one, and
+/// the drops of a full drop-tail buffer fall on packets in proportion to
+/// what each flow sends, as random loss does. This pins the known residual:
+/// the budget still passes the excess over `p0`, and Cubic responds to it.
+#[test]
+fn a_queue_standing_from_the_start_is_not_detected() {
+    let (state, end) = run(23, 50 * MS, 600, PER_ROUND, flat, |_, rng| Fate {
+        extra: 30 * MS,
+        lost: rng.chance(0.04),
+    });
+    let p0 = state.p0_at(end);
+    assert!((0.025..=0.06).contains(&p0), "p0 {p0}");
+    assert!(p0 <= f64::from(CEIL_PERMILLE) / 1000.0);
+}
+
+/// A small round excuses exactly its three-sigma margin, no more and no
+/// less: at `p0` 5% and 20 sent that is 4 of 20 (20%). A tighter cap
+/// (`2 * p0 * sent + 1`, 3 of 20 here) was measured in the lab and doubled
+/// completion time at 2% random loss, so the margin is kept on purpose; a
+/// cap added later turns this red and has to be argued again.
+#[test]
+fn a_small_round_excuses_exactly_its_margin() {
+    let (mut state, end) = run(24, 50 * MS, 400, PER_ROUND, flat, |_, rng| Fate {
+        extra: Duration::ZERO,
+        lost: rng.chance(0.05),
+    });
+    let p0 = state.p0_at(end);
+    assert!((0.04..0.06).contains(&p0), "p0 {p0}");
+    let base = end + 10 * MS;
+    for i in 0..20u32 {
+        state.on_sent(base + MS * i, u64::from(MTU), 100_000);
+    }
+    let mut excused = 0;
+    let mut used = None;
+    for i in 0..20u32 {
+        if state
+            .on_loss(base + 30 * MS, base + MS * i, false, u64::from(MTU))
+            .is_none()
+        {
+            excused += 1;
+        }
+        // The p0 the round's budget was taken from (as of the first loss).
+        used.get_or_insert(state.counts().p0_ppm() as f64 / 1e6);
+    }
+    let used = used.expect("a loss");
+    let mean = used * 20.0;
+    let margin = (mean + 3.0 * mean.sqrt()).floor() as u32;
+    let capped = (2.0 * mean + 1.0).floor() as u32;
+    assert!(capped < margin, "premise: {capped} < {margin}, p0 {used}");
+    assert_eq!(excused, margin, "p0 {used} (measured {p0})");
+}
+
+/// After a quiet spell longer than `STALE` (idle, or a new path), the
+/// totals start again: a clean path after the spell measures `p0` 0 at once
+/// rather than reviving the old path's 3%. Depends on the reset.
+#[test]
+fn totals_start_again_after_a_stale_spell() {
+    let rtt = 50 * MS;
+    let start = Instant::now();
+    let mut state = FloorState::new(start, MTU);
+    let lossy = drive(
+        &mut state,
+        start,
+        25,
+        rtt,
+        400,
+        PER_ROUND,
+        flat,
+        |_, rng| Fate {
+            extra: Duration::ZERO,
+            lost: rng.chance(0.03),
+        },
+    );
+    assert!(state.p0_at(lossy.end) > 0.02);
+    let resume = lossy.end + STALE + Duration::from_secs(5);
+    let clean = drive(&mut state, resume, 26, rtt, 8, PER_ROUND, flat, |_, _| {
+        Fate {
+            extra: Duration::ZERO,
+            lost: false,
+        }
+    });
+    assert!(state.e_sent >= MIN_PKTS, "e_sent {}", state.e_sent);
+    assert_eq!(state.e_lost, 0.0);
+    assert_eq!(state.p0_at(clean.end), 0.0);
+}
+
+/// A policer trips the veto, then the path turns clean with random loss:
+/// nothing is folded while the veto holds, so the totals are empty when it
+/// ends, and only rounds judged after it ends count. The veto ends after
+/// `VETO_HOLD`, and `p0` is then measured again. Depends on not folding
+/// during the hold, and on the hold ending.
+#[test]
+fn nothing_is_learned_while_the_veto_holds_and_the_veto_ends() {
+    let rtt = 50 * MS;
+    let window = |round: u32| (40 + (round % 20) * 4) as u64 * u64::from(MTU);
+    let start = Instant::now();
+    let mut state = FloorState::new(start, MTU);
+    let policed = drive(
+        &mut state,
+        start,
+        27,
+        rtt,
+        400,
+        PER_ROUND,
+        window,
+        |round, rng| {
+            let w = 40 + (round % 20) * 4;
+            Fate {
+                extra: Duration::ZERO,
+                lost: (w > 100 && rng.chance(0.33)) || rng.chance(0.01),
+            }
+        },
+    );
+    assert!(state.vetoed_at(policed.end));
+    let until = state.veto_until.expect("a veto");
+    // Random loss only, flat window, while the veto still holds.
+    let held_rounds = ((until - policed.end).as_millis() / rtt.as_millis()) as u32 - 4;
+    let held = drive(
+        &mut state,
+        policed.end,
+        28,
+        rtt,
+        held_rounds,
+        PER_ROUND,
+        flat,
+        |_, rng| Fate {
+            extra: Duration::ZERO,
+            lost: rng.chance(0.02),
+        },
+    );
+    assert!(state.vetoed_at(held.end), "still within the hold");
+    assert_eq!(state.e_sent, 0.0, "nothing folded during the hold");
+    assert_eq!(state.p0_at(held.end), 0.0);
+    // Past the hold, the same path is measured again.
+    let after = drive(
+        &mut state,
+        held.end + rtt,
+        29,
+        rtt,
+        400,
+        PER_ROUND,
+        flat,
+        |_, rng| Fate {
+            extra: Duration::ZERO,
+            lost: rng.chance(0.02),
+        },
+    );
+    assert!(!state.vetoed_at(after.end));
+    assert!(until <= after.end && until >= policed.end + VETO_HOLD - 10 * rtt);
+    let p0 = state.p0_at(after.end);
+    assert!((0.01..0.03).contains(&p0), "p0 {p0}");
+}
+
+/// `p0` is 0 until `MIN_PKTS` packets have been folded, then follows the
+/// loss rate.
+#[test]
+fn p0_waits_for_min_pkts() {
+    let rtt = 50 * MS;
+    let start = Instant::now();
+    let mut state = FloorState::new(start, MTU);
+    let mut end = start;
+    let mut saw_zero_with_some = false;
+    for chunk in 0..40u32 {
+        let d = drive(
+            &mut state,
+            end + rtt,
+            30 + u64::from(chunk),
+            rtt,
+            1,
+            10,
+            flat,
+            |_, rng| Fate {
+                extra: Duration::ZERO,
+                lost: rng.chance(0.05),
+            },
+        );
+        end = d.end;
+        if state.e_sent > 0.0 && state.e_sent < MIN_PKTS {
+            assert_eq!(state.p0_at(end), 0.0, "e_sent {}", state.e_sent);
+            saw_zero_with_some = state.e_lost > 0.0 || saw_zero_with_some;
+        }
+    }
+    assert!(saw_zero_with_some, "premise: losses folded below MIN_PKTS");
+    assert!(state.e_sent >= MIN_PKTS);
+    assert!(state.p0_at(end) > 0.0);
+}
+
+/// `p0` never exceeds `CEIL_PERMILLE`, whatever the random loss rate.
+#[test]
+fn p0_is_capped_at_the_ceiling() {
+    let (state, end) = run(31, 50 * MS, 400, PER_ROUND, flat, |_, rng| Fate {
+        extra: Duration::ZERO,
+        lost: rng.chance(0.20),
+    });
+    assert!(!state.vetoed_at(end));
+    assert_eq!(state.p0_at(end), f64::from(CEIL_PERMILLE) / 1000.0);
+}
+
+/// 10 ms of jitter with 5% random loss: `p0` survives, as at 2%.
+#[test]
+fn jitter_with_five_percent_random_loss_keeps_the_floor() {
+    let (state, end) = run(32, 50 * MS, 400, PER_ROUND, flat, |_, rng| Fate {
+        extra: Duration::from_secs_f64(rng.unit() * 0.010),
+        lost: rng.chance(0.05),
+    });
+    let p0 = state.p0_at(end);
+    assert!((0.035..0.065).contains(&p0), "p0 {p0}");
+    assert!(!state.queue_correlated());
+    assert!(count(&state, FloorEvent::Excused) > count(&state, FloorEvent::Passed));
+}
+
+/// Every loss event is counted exactly once in the first four counts, which
+/// the telemetry docs say sum to the congestion events.
+#[test]
+fn the_first_four_counts_sum_to_the_loss_events() {
+    for (seed, loss, extra) in [(33, 0.02, 0.0), (34, 0.05, 0.010), (35, 0.0, 0.0)] {
+        let start = Instant::now();
+        let mut state = FloorState::new(start, MTU);
+        let d = drive(
+            &mut state,
+            start,
+            seed,
+            50 * MS,
+            300,
+            PER_ROUND,
+            flat,
+            |_, rng| Fate {
+                extra: Duration::from_secs_f64(rng.unit() * extra),
+                lost: rng.chance(loss),
+            },
+        );
+        let c = state.counts().read();
+        assert_eq!(c[..4].iter().sum::<u64>(), d.loss_events, "{c:?}");
+    }
+}
+
+/// The RTT samples held by unjudged rounds stay within `MAX_HELD_SAMPLES`
+/// even when the smoothed RTT jumps so far that nothing is judged for a
+/// long time.
+#[test]
+fn held_samples_stay_bounded_when_the_rtt_jumps() {
+    let start = Instant::now();
+    let mut state = FloorState::new(start, MTU);
+    // Narrow rounds at a 10 ms RTT, then every send acknowledged with a
+    // smoothed RTT of 100 s, so no round is old enough to judge.
+    state.on_ack(start, start, 10 * MS);
+    let mut sent = Vec::new();
+    for i in 0..200_000u32 {
+        let at = start + Duration::from_micros(u64::from(i) * 20);
+        state.on_sent(at, u64::from(MTU), 100_000);
+        sent.push(at);
+    }
+    let now = start + Duration::from_secs(5);
+    for at in sent {
+        state.on_ack(now, at, Duration::from_secs(100));
+    }
+    state.on_end_acks(now);
+    let held: usize = state.rounds.iter().map(|r| r.rtts.len()).sum();
+    assert!(held <= MAX_HELD_SAMPLES, "held {held}");
+    assert_eq!(held, state.held_samples);
+    assert!(
+        held >= MAX_HELD_SAMPLES / 2,
+        "premise: the cap binds, {held}"
+    );
+}
+
+/// The pool: none at 0, twice the expected share otherwise, never above the
+/// cap; slots come back when the holder is dropped, and a refusal is counted.
+#[test]
+fn the_slot_pool_bounds_floor_gates_and_counts_refusals() {
+    assert_eq!(floor_slots_for(48, 0), 0);
+    assert_eq!(floor_slots_for(48, 10), 10);
+    assert_eq!(floor_slots_for(48, 100), 48);
+    assert_eq!(floor_slots_for(48, 60), 48);
+    assert_eq!(floor_slots_for(0, 10), 0);
+    let pool = FloorSlots::new(2);
+    let a = pool.try_take().expect("one");
+    let b = pool.try_take().expect("two");
+    assert!(pool.try_take().is_none());
+    assert_eq!((pool.in_use(), pool.refused()), (2, 1));
+    drop(a);
+    let c = pool.try_take().expect("a freed slot");
+    drop((b, c));
+    assert_eq!(pool.in_use(), 0);
+}
+
+/// Through the `Controller` trait: clones share the state, counts and slot
+/// (the slot comes back only when the last clone is dropped), an excused
+/// event never reaches Cubic, and an event above the budget does.
+#[test]
+fn the_controller_shares_state_across_clones_and_filters_through_the_trait() {
+    use quinn::congestion::{Controller, ControllerFactory};
+    let start = Instant::now();
+    let pool = FloorSlots::new(1);
+    let cubic = std::sync::Arc::new(quinn::congestion::CubicConfig::default()).build(start, MTU);
+    let initial = cubic.window();
+    let gate = FloorGate::new(cubic, start, MTU, pool.try_take().expect("a slot"));
+    let counts = gate.counts();
+    let mut quinns: Box<dyn Controller> = Box::new(gate);
+    let clone = quinns.clone_box();
+    let read_back = clone
+        .clone_box()
+        .into_any()
+        .downcast::<FloorGate>()
+        .expect("a FloorGate");
+    assert!(std::sync::Arc::ptr_eq(&read_back.counts(), &counts));
+    assert!(std::sync::Arc::ptr_eq(&read_back.state, &{
+        let any = quinns.clone_box().into_any();
+        any.downcast::<FloorGate>()
+            .expect("a FloorGate")
+            .state
+            .clone()
+    }));
+    // Teach the shared state a 2% floor directly (the trait's `on_ack` needs
+    // quinn's RTT estimator, which only quinn builds).
+    let end = drive(
+        &mut read_back.state.lock(),
+        start,
+        36,
+        50 * MS,
+        400,
+        PER_ROUND,
+        flat,
+        |_, rng| Fate {
+            extra: Duration::ZERO,
+            lost: rng.chance(0.02),
+        },
+    )
+    .end;
+    let base = end + 10 * MS;
+    for i in 0..100u32 {
+        quinns.on_sent(base + MS * i / 4, u64::from(MTU), u64::from(i));
+    }
+    let before = counts.read();
+    quinns.on_congestion_event(base + 30 * MS, base, false, u64::from(MTU));
+    assert_eq!(
+        quinns.window(),
+        initial,
+        "an excused loss leaves Cubic alone"
+    );
+    assert_eq!(
+        counts.read()[FloorEvent::Excused as usize],
+        before[FloorEvent::Excused as usize] + 1
+    );
+    // Persistent congestion passes whole through the trait.
+    quinns.on_congestion_event(base + 40 * MS, base + MS, true, 4 * u64::from(MTU));
+    assert!(quinns.window() < initial, "Cubic took the congestion event");
+    drop(quinns);
+    drop(read_back);
+    assert_eq!(pool.in_use(), 1, "a clone still holds the slot");
+    drop(clone);
+    assert_eq!(pool.in_use(), 0, "the last clone gave it back");
+}
+
+// The production tests of `floor_selected` and the factory's pool fallback
+// are on feat/floor-gate; the lab's factory differs.

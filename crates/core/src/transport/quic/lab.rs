@@ -276,6 +276,10 @@ pub static JITTER_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// unresponsive load, which keeps a standing queue near the link rate.
 pub static BG_KBPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BG_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How long after its bind the [`BG_KBPS`] sender starts, in milliseconds
+/// (0: at once). A later start builds a standing queue under a connection
+/// that has already seen the empty path.
+pub static BG_START_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Put the [`BG_KBPS`] sender on the next shaped socket bound (the sender of
 /// a lab pair, which binds first). It runs until its runtime is dropped.
@@ -599,7 +603,8 @@ impl LabSocket {
                 const LEN: usize = 1200;
                 let target: SocketAddr = (Ipv4Addr::new(127, 0, 0, 1), 10).into();
                 let gap_ns = (LEN as u64 * 8 * 1_000_000) / bg_kbps;
-                let mut next = shaper.epoch.elapsed().as_nanos() as u64;
+                let mut next = shaper.epoch.elapsed().as_nanos() as u64
+                    + BG_START_MS.load(Ordering::Relaxed) * 1_000_000;
                 let mut seq = 0u64;
                 loop {
                     let now = shaper.epoch.elapsed().as_nanos() as u64;

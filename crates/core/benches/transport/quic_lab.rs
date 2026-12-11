@@ -351,17 +351,22 @@ fn apply_start_knobs() -> String {
     freenet::transport::quic_lab::LAB_STANDING_US
         .store(standing, std::sync::atomic::Ordering::Relaxed);
     freenet::transport::quic_lab::BG_KBPS.store(bg_kbps, std::sync::atomic::Ordering::Relaxed);
+    freenet::transport::quic_lab::BG_START_MS.store(
+        env_or("LAB_BG_START_MS", 0),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     freenet::transport::quic_lab::AQM_KIND.store(aqm_kind, std::sync::atomic::Ordering::Relaxed);
     freenet::transport::quic_lab::AQM_TARGET_US
         .store(aqm_target, std::sync::atomic::Ordering::Relaxed);
     format!(
         "iw_pkts={iw} rate_start_kbps={rate} mtu={mtu} piece_bytes={piece} gate={}/{}/{} \
-         gate_max_us={} gate_local={} jitter_ms={jitter} aqm={aqm}/{aqm_target} bg_kbps={bg_kbps} standing_us={standing} bucket_rule={bucket_rule}",
+         gate_max_us={} gate_local={} jitter_ms={jitter} aqm={aqm}/{aqm_target} bg_kbps={bg_kbps} bg_start_ms={} standing_us={standing} bucket_rule={bucket_rule}",
         gate.0,
         gate.1,
         gate.2,
         std::env::var("LAB_GATE_MAX_DELAY_US").unwrap_or_else(|_| "0".into()),
-        std::env::var("LAB_GATE_LOCAL").unwrap_or_else(|_| "0".into())
+        std::env::var("LAB_GATE_LOCAL").unwrap_or_else(|_| "0".into()),
+        std::env::var("LAB_BG_START_MS").unwrap_or_else(|_| "0".into())
     )
 }
 
@@ -1514,6 +1519,9 @@ fn quic_lab_cold() {
                 let line = rt.block_on(async {
                     match transport.as_str() {
                         "quic" => {
+                            // `LAB_BG_KBPS`: a fixed-rate sender on the
+                            // sender's uplink, from `LAB_BG_START_MS`.
+                            freenet::transport::quic_lab::arm_background();
                             let mut pair = LabPair::connect(LabConfig {
                                 window_bytes: window,
                                 bandwidth_limit: None,

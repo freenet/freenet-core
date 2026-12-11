@@ -367,6 +367,10 @@ impl ControllerFactory for CappedCubicFactory {
                         this.cubic.clone().build(now, current_mtu),
                         now,
                         current_mtu,
+                        // Lab: no pool limit.
+                        floor_gate::FloorSlots::new(usize::MAX)
+                            .try_take()
+                            .expect("an unbounded pool"),
                     )),
                     this.rate.clone(),
                     current_mtu,

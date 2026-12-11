@@ -13,6 +13,11 @@
 #   CoDel + jitter late joiner (share; drop)  0.51 / 0.51 / 0.49 ; 0.57 / 0.78 / 0.63 %
 #                                         -> competitor share >= 0.41, burst drop <= 1.2 %
 #   policer 10 Mbit, 64 KiB burst         7.39 / 7.37 / 7.29 s  -> floor <= 1.25 x 7.37 s
+#   standing queue: 5 Mbit, 64 KiB drop-tail, a fixed 4.5 Mbit sender from
+#   3 s into a 4 MiB transfer (the queue builds under a connection that saw
+#   the empty path, then stays near full; ~7% of our packets overflow)
+#                                         -> no loss excused (excused + partial
+#                                            median 0); done within 120 s
 # Run from a directory outside any worktree you care about; it builds the
 # bench in this tree. Exit 0 when every row passes, 1 otherwise.
 set -u
@@ -27,6 +32,7 @@ cold random_l0.05 LAB_LOSS=0.05
 cold jitter_l0.02 LAB_JITTER_MS=10 LAB_LOSS=0.02
 cold jitter_l0.05 LAB_JITTER_MS=10 LAB_LOSS=0.05
 cold policer LAB_AQM=policer LAB_POLICER_KBPS=10000 LAB_POLICER_BURST=65536
+cold standing_queue LAB_RATE_MBIT=5 LAB_QUEUE_KIB=64 LAB_BG_KBPS=4500 LAB_BG_START_MS=3000 LAB_SIZES_KIB=4096
 run jitter_codel quic_lab_burst LAB_CONTROLLER=floor LAB_JITTER_MS=10 LAB_AQM=codel LAB_RATE_MBIT=5 LAB_DELAY_MS=62 LAB_QUEUE_KIB=256 LAB_CONNS=1 LAB_STREAM_KIB=8192 LAB_REPS=$REPS
 python3 - "$out" <<'PY'
 import re, sys, statistics as st
@@ -49,6 +55,11 @@ for name, limit in [("random_l0.02", 10.2), ("random_l0.05", 13.2), ("jitter_l0.
     xs = vals(name, r"ok=1 arrival_s=([\d.]+)") + [120.0] * len(vals(name, r"(ok=0)", str))
     check(name, xs, lambda m, l=limit: m <= l, f"<= {limit} s")
 # Burst rows print one line per rep with the competitor's share.
+# fg = [excused, partial, passed, untouched, veto, qcorr_cap, empty, busy]
+fg = [list(map(int, m.split(", "))) for m in re.findall(r"fg=\[([\d, ]+)\]", open(f"{out}/standing_queue.log").read())]
+check("standing_queue excused+partial", [f[0] + f[1] for f in fg], lambda m: m == 0, "== 0")
+check("standing_queue done_s", vals("standing_queue", r"ok=1 arrival_s=([\d.]+)") +
+      [120.0] * len(vals("standing_queue", r"(ok=0)", str)), lambda m: m < 120, "< 120 s")
 check("jitter_codel share", vals("jitter_codel", r"comp_share=([\d.]+)"), lambda m: m >= 0.41, ">= 0.41")
 drops = [100 * int(d) / int(s) for s, d in re.findall(r"burst_datagrams=(\d+) burst_dropped~=(\d+)",
          open(f"{out}/jitter_codel.log").read()) if int(s)]
