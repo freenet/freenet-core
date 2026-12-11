@@ -565,29 +565,59 @@ print_path_instructions() {
     shell=${shell%/}
     shell=${shell##*/}
 
+    # The line to add to a POSIX shell's config, and the argument for fish.
+    # The default dir keeps the portable $HOME form; any other dir is named
+    # as is, quoted when it holds characters a shell would split or expand.
+    # `append` is 1 when the line holds no single quote, so it can be shown
+    # inside a single-quoted `echo '...' >> ~/.bashrc` one-liner.
+    append=1
+    if [ -n "${HOME:-}" ] && [ "$dir" = "$HOME/.local/bin" ]; then
+        # Literal text for the user to paste; must not expand here.
+        # shellcheck disable=SC2016
+        rc_line='export PATH="$HOME/.local/bin:$PATH"'
+        # shellcheck disable=SC2088
+        fish_dir='~/.local/bin'
+    else
+        word=$(shell_word "$dir")
+        case "$word" in
+            "'"*)
+                rc_line="export PATH=$word:\"\$PATH\""
+                append=0
+                ;;
+            *)
+                rc_line="export PATH=\"$word:\$PATH\""
+                ;;
+        esac
+        fish_dir=$word
+    fi
+
     warn "$dir is not in your PATH"
-    echo ""
-    echo "Add it to your PATH by adding this line to your shell configuration:"
     echo ""
 
     case "$shell" in
-        bash)
-            echo "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc"
+        bash|zsh)
+            if [ "$append" = "1" ]; then
+                echo "Add it to your PATH by running:"
+                echo ""
+                printf "  echo '%s' >> ~/.%src\n" "$rc_line" "$shell"
+            else
+                printf 'Add it to your PATH by adding this line to ~/.%src:\n' "$shell"
+                echo ""
+                printf '  %s\n' "$rc_line"
+            fi
             echo ""
             echo "Then reload your shell:"
-            echo "  source ~/.bashrc"
-            ;;
-        zsh)
-            echo "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc"
-            echo ""
-            echo "Then reload your shell:"
-            echo "  source ~/.zshrc"
+            printf '  source ~/.%src\n' "$shell"
             ;;
         fish)
-            echo "  fish_add_path ~/.local/bin"
+            echo "Add it to your PATH by running:"
+            echo ""
+            printf '  fish_add_path %s\n' "$fish_dir"
             ;;
         *)
-            echo "  export PATH=\"\$HOME/.local/bin:\$PATH\""
+            echo "Add it to your PATH by adding this line to your shell configuration:"
+            echo ""
+            printf '  %s\n' "$rc_line"
             echo ""
             echo "Add this line to your shell's configuration file."
             ;;

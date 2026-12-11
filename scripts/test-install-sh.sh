@@ -752,6 +752,72 @@ case "$empty_shell_out" in
         ;;
 esac
 
+# The printed PATH fix must name the actual install dir (FREENET_INSTALL_DIR),
+# not always ~/.local/bin, and must work when followed: run the printed step
+# against a scratch HOME, source the rc file, and check PATH holds the dir.
+PP_TMP=$(mktemp -d)
+# Prints what PATH is after following the instructions for dir $1 and shell
+# $2 (bash: run the printed `echo ... >> ~/.bashrc` or add the printed line;
+# sh: add the printed line), with HOME=$PP_TMP/home.
+follow_path_fix() {
+    rm -rf "${PP_TMP:?}/home"
+    mkdir -p "$PP_TMP/home"
+    # shellcheck disable=SC2016
+    out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" HOME="$PP_TMP/home" SHELL="$2" sh -eu -c '
+        . "$INSTALL"
+        print_path_instructions "$1"
+    ' sh "$1" 2>&1)
+    step=$(printf '%s\n' "$out" | sed -n 's/^  //p' | grep -v '^source ' | head -n 1)
+    case "$step" in
+        "echo '"*) (cd "$PP_TMP/home" && HOME="$PP_TMP/home" sh -c "$step") ;;
+        *) printf '%s\n' "$step" > "$PP_TMP/home/.bashrc" ;;
+    esac
+    # shellcheck disable=SC2016
+    env -i HOME="$PP_TMP/home" PATH=/usr/bin:/bin sh -c '. "$HOME/.bashrc"; printf "%s" "$PATH"'
+}
+for pp_dir in "/opt/freenet/bin" "/opt/My Apps/bin" "/opt/it's here/bin" "/opt/a\$b/bin"; do
+    for pp_shell in /bin/bash /bin/sh; do
+        pp_path=$(follow_path_fix "$pp_dir" "$pp_shell")
+        case ":$pp_path:" in
+            *":$pp_dir:"*) pass "print_path_instructions ($pp_shell): following it puts $pp_dir on PATH" ;;
+            *) fail "print_path_instructions ($pp_shell): following it puts $pp_dir on PATH" "PATH after: $pp_path" ;;
+        esac
+    done
+done
+pp_path=$(follow_path_fix "$PP_TMP/home/.local/bin" /bin/bash)
+case ":$pp_path:" in
+    *":$PP_TMP/home/.local/bin:"*) pass "print_path_instructions: default dir still works" ;;
+    *) fail "print_path_instructions: default dir still works" "PATH after: $pp_path" ;;
+esac
+# shellcheck disable=SC2016
+pp_default=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" HOME=/home/u SHELL=/bin/bash sh -eu -c '
+    . "$INSTALL"
+    print_path_instructions /home/u/.local/bin
+' 2>&1)
+case "$pp_default" in
+    *"echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc"*) pass "print_path_instructions: default dir keeps the \$HOME form" ;;
+    *) fail "print_path_instructions: default dir keeps the \$HOME form" "got: $pp_default" ;;
+esac
+# shellcheck disable=SC2016
+pp_custom=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" HOME=/home/u SHELL=/bin/bash sh -eu -c '
+    . "$INSTALL"
+    print_path_instructions /opt/freenet/bin
+' 2>&1)
+case "$pp_custom" in
+    *".local/bin"*) fail "print_path_instructions: a custom dir is never told to add ~/.local/bin" "got: $pp_custom" ;;
+    *) pass "print_path_instructions: a custom dir is never told to add ~/.local/bin" ;;
+esac
+# shellcheck disable=SC2016
+pp_fish=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" HOME=/home/u SHELL=/usr/bin/fish sh -eu -c '
+    . "$INSTALL"
+    print_path_instructions "/opt/My Apps/bin"
+' 2>&1)
+case "$pp_fish" in
+    *"fish_add_path '/opt/My Apps/bin'"*) pass "print_path_instructions (fish): names the quoted install dir" ;;
+    *) fail "print_path_instructions (fish): names the quoted install dir" "got: $pp_fish" ;;
+esac
+rm -rf "$PP_TMP"
+
 # Leading '-' (e.g. login-shell style `-bash`) and empty PATH must not abort
 # (using POSIX parameter expansion avoids calling external `basename`).
 # shellcheck disable=SC2016
