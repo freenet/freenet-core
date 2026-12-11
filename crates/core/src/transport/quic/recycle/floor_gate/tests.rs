@@ -930,10 +930,10 @@ fn one_lost_datagram_after_ack_only_sends_counts_as_one_packet() {
 
 /// Losses are fractional datagrams (bytes over the MTU) against a budget of
 /// whole datagrams: one MTU and a 300 B tail, then a 900 B loss, are 2.0
-/// datagrams together and fit a budget of 2 (here `mean + 3 sigma` is 2.6
-/// at 5% of 10 sent). Flooring what was left after each loss refused the
-/// second, whose 0.75 left under one datagram, and cut Cubic for it.
-/// Depends on flooring the allowance rather than the difference.
+/// datagrams together and fit a budget of 2 (the round's allowance, `mean +
+/// 3 sigma`, is just over 2 here). Flooring what was left after each loss
+/// refused the second, whose 0.75 left under one datagram, and cut Cubic
+/// for it. Depends on flooring the allowance rather than the difference.
 #[test]
 fn a_datagram_and_a_tail_fit_a_budget_of_two() {
     let (mut state, end) = run(61, 50 * MS, 400, PER_ROUND, flat, |_, rng| Fate {
@@ -942,8 +942,15 @@ fn a_datagram_and_a_tail_fit_a_budget_of_two() {
     });
     let p0 = state.p0_at(end);
     assert!((0.04..0.06).contains(&p0), "p0 {p0}");
+    // The smallest round whose allowance reaches 2 datagrams.
+    let allowance = |n: u32| {
+        let mean = p0 * f64::from(n);
+        mean + 3.0 * mean.sqrt()
+    };
+    let n = (1..100u32).find(|&n| allowance(n) >= 2.0).expect("a round");
+    assert!(allowance(n) < 2.25, "premise: {} at {n}", allowance(n));
     let base = end + 10 * MS;
-    for i in 0..10u32 {
+    for i in 0..n {
         state.on_sent(base + MS * i, u64::from(MTU), 100_000);
     }
     let (partial, passed) = (
@@ -951,10 +958,6 @@ fn a_datagram_and_a_tail_fit_a_budget_of_two() {
         count(&state, FloorEvent::Passed),
     );
     let first = state.on_loss(base + 30 * MS, base, false, u64::from(MTU) + 300);
-    let used = state.counts().p0_ppm() as f64 / 1e6;
-    let mean = used * 10.0;
-    let allowance = mean + 3.0 * mean.sqrt();
-    assert!((2.0..3.0).contains(&allowance), "premise: {allowance}");
     assert_eq!(
         first,
         None,
