@@ -3777,10 +3777,12 @@ mod disconnect_and_refusal_tests {
     }
 
     /// The PUT arm hands its permit to the driver: when the request returns,
-    /// the permit is still held (by the spawned driver, which a
-    /// current-thread runtime has not polled yet), so the client's slot is
-    /// still tracked. Dropping the permit at the call site instead would let
-    /// the request end and free the slot while the driver runs uncapped.
+    /// the permit is still held, so the client's slot is still tracked.
+    /// Dropping the permit at the call site instead would let the request end
+    /// and free the slot while the driver runs uncapped. This relies on the
+    /// harness: its contract handler never answers the driver's store
+    /// request, so the driver stays parked holding its `InflightPutGuard`.
+    /// If the harness starts answering PUTs, hold the driver some other way.
     #[tokio::test(flavor = "current_thread")]
     async fn put_arm_hands_its_permit_to_the_driver() {
         let h = harness("put-cap-handoff", false, false, false).await;
@@ -3993,13 +3995,17 @@ mod disconnect_and_refusal_tests {
             .expect("disconnect is handled");
 
         let streaming = h.op_manager.streaming_threshold + 1;
-        let result = process_open_request(
-            OpenRequest::new(client, Box::new(plain_put(streaming))),
-            h.op_manager.clone(),
-            None,
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            process_open_request(
+                OpenRequest::new(client, Box::new(plain_put(streaming))),
+                h.op_manager.clone(),
+                None,
+            )
+            .then(|fut| fut),
         )
         .await
-        .await;
+        .expect("a PUT from a disconnected client is refused at once");
         assert!(matches!(result, Err(Error::Disconnected)), "{result:?}");
         assert!(started_with_subscribe(client).is_empty());
         assert_eq!(h.op_manager.client_put_admission.tracked_clients(), 0);
