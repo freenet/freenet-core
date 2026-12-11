@@ -932,13 +932,60 @@ case "$closing_on" in
     *) fail "print_closing_hints: bare command when on PATH" "got: $closing_on" ;;
 esac
 
+# Closing output order: when a service started the node, the first line says
+# Freenet is running and where the dashboard is; then the PATH fix (only when
+# the install dir is not on PATH); then the uninstall text.
+# shellcheck disable=SC2016
+closing_run_off=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" FC_TMP="$FC_TMP" SHELL=/bin/bash sh -eu -c '
+    . "$INSTALL"
+    PATH="/usr/bin:/bin"
+    print_closing_hints "$FC_TMP/bin" 1
+' 2>&1)
+first_line=$(printf '%s\n' "$closing_run_off" | sed '/^[[:space:]]*$/d' | head -n 1)
+case "$first_line" in
+    *"Freenet is running. Open http://127.0.0.1:7509/"*) pass "print_closing_hints (running): first line says Freenet is running, with the dashboard URL" ;;
+    *) fail "print_closing_hints (running): first line says Freenet is running, with the dashboard URL" "first line: $first_line" ;;
+esac
+case "$closing_run_off" in
+    *"Freenet is running"*"is not in your PATH"*"To uninstall Freenet completely"*) pass "print_closing_hints (running): order is running, PATH fix, uninstall" ;;
+    *) fail "print_closing_hints (running): order is running, PATH fix, uninstall" "got: $closing_run_off" ;;
+esac
+case "$closing_run_off" in
+    *"To run Freenet manually"*) fail "print_closing_hints (running): no manual-run hint" "got: $closing_run_off" ;;
+    *) pass "print_closing_hints (running): no manual-run hint" ;;
+esac
+case "$closing_off" in
+    *"freenet network"*"Once running, open http://127.0.0.1:7509/"*"is not in your PATH"*"To uninstall Freenet completely"*) pass "print_closing_hints (not running): order is run hint, dashboard, PATH fix, uninstall" ;;
+    *) fail "print_closing_hints (not running): order is run hint, dashboard, PATH fix, uninstall" "got: $closing_off" ;;
+esac
+case "$closing_on" in
+    *"is not in your PATH"*) fail "print_closing_hints: no PATH fix when the install dir is on PATH" "got: $closing_on" ;;
+    *) pass "print_closing_hints: no PATH fix when the install dir is on PATH" ;;
+esac
+
+# print_service_running is what tells the closing block the node is running.
+# shellcheck disable=SC2016
+running_flag=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    freenet_running=0
+    print_service_running user start >/dev/null
+    printf "%s" "$freenet_running"
+' 2>&1)
+check_eq "print_service_running: marks the node as running" "1" "$running_flag"
+
 # main() must print the closing hints through print_closing_hints, not inline
 # echoes that bypass freenet_cmd.
 main_body=$(sed -n '/^main() {/,/^}/p' "$INSTALL")
 # shellcheck disable=SC2016
 case "$main_body" in
-    *'print_closing_hints "$install_dir"'*) pass "main: prints closing hints via print_closing_hints" ;;
-    *) fail "main: prints closing hints via print_closing_hints" "main() does not call print_closing_hints" ;;
+    *'print_closing_hints "$install_dir" "$freenet_running"'*) pass "main: prints closing hints via print_closing_hints" ;;
+    *) fail "main: prints closing hints via print_closing_hints" "main() does not call print_closing_hints with the running flag" ;;
+esac
+# The PATH fix belongs below "Freenet is running", so main() must not print it
+# before the service prompt.
+case "$main_body" in
+    *print_path_instructions*) fail "main: PATH fix only in the closing block" "main() prints PATH instructions itself" ;;
+    *) pass "main: PATH fix only in the closing block" ;;
 esac
 case "$main_body" in
     *"freenet network"*|*"freenet uninstall"*|*"freenet service "*) fail "main: no bare 'freenet' command hints" "found an inline freenet command hint in main()" ;;
