@@ -3131,7 +3131,8 @@ stack backtrace:
             ),
             r"a C:\Users\<user>\AppData b /Users/<user>/Library"
         );
-        let kept = r"a C:\Users\Public\x b /Users/Shared/y c C:\Users\Public. d '/Users/Shared'";
+        let kept =
+            "a C:\\Users\\Public\\x b /Users/Shared/y\nd '/Users/Shared' c C:\\Users\\Public.";
         assert_eq!(scrub_paths(kept, &[]), kept);
     }
 
