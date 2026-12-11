@@ -934,6 +934,10 @@ impl<T: TimeSource> HostingCache<T> {
             } else {
                 0.0
             };
+            // `size_bytes` is the contract's state PLUS its parameters (the
+            // hosting manager adds them; see `HostingManager::params_size`),
+            // so the hard `DiskBytes` axis (invariant 3) charges everything the
+            // contract holds on disk.
             let costs = sanitize_resource_vec([
                 entry.size_bytes as f64,
                 resident_bytes as f64,
@@ -1647,6 +1651,15 @@ impl<T: TimeSource> HostingCache<T> {
                     .saturating_sub(existing.size_bytes);
                 existing.size_bytes = size_bytes;
             }
+        }
+    }
+
+    /// Test-only: drop `key`'s cache entry alone, as an eviction does before the
+    /// contract's disk storage is reclaimed.
+    #[cfg(test)]
+    pub(crate) fn remove_entry_for_test(&mut self, key: &ContractKey) {
+        if let Some(entry) = self.contracts.remove(key) {
+            self.current_bytes = self.current_bytes.saturating_sub(entry.size_bytes);
         }
     }
 

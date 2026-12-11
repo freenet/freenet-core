@@ -621,8 +621,8 @@ pub(crate) struct RouterSnapshotInfo {
     /// `hosting_disk_state_bytes` is the delta-tracked persisted-state total;
     /// `hosting_disk_wasm_bytes` is the `du`-measured WASM-blob total;
     /// `hosting_disk_compile_cache_bytes` is the relocated wasmtime compile-cache
-    /// total; `hosting_disk_total_bytes` is their sum, the aggregate the disk
-    /// budget bounds. Reported but NOT in that sum (#5007, #5853):
+    /// total; `hosting_disk_total_bytes` is their sum plus stored contract
+    /// parameters (no separate field), the aggregate the disk budget bounds. Reported but NOT in that sum (#5007, #5853):
     /// `hosting_disk_db_bytes`, the allocated size of the storage backend's
     /// database directory (its difference from state is the database's dead
     /// space: one production peer had 583 MB of state in a 2.68 GB

@@ -1456,9 +1456,12 @@ impl HostingManager {
         new_gen: u64,
         size_bytes: u64,
     ) {
+        // State plus parameters (see `params_size`); read before taking the
+        // cache lock so the tracker lock never nests inside it.
+        let cost_bytes = size_bytes.saturating_add(self.params_size(key));
         let mut cache = self.hosting_cache.write();
         cache.refresh_entry_generation(key, new_gen);
-        cache.refresh_entry_size(key, size_bytes);
+        cache.refresh_entry_size(key, cost_bytes);
     }
 
     /// Update the hosting-cache size of `key` to the state size just written.
@@ -1869,10 +1872,31 @@ impl HostingManager {
     /// 60s recompute the aggregate is not yet meaningful and
     /// `write_admission_budget_bytes` is `u64::MAX`, so early-startup writes
     /// are never spuriously rejected.
+    #[cfg(test)]
     pub(crate) fn admit_state_write(
         &self,
         key: &ContractKey,
         new_size: u64,
+    ) -> Result<(), DiskBudgetExceeded> {
+        self.admit_contract_write_inner(key, new_size, None)
+    }
+
+    /// [`Self::admit_state_write`] for a new contract's store, charging its
+    /// parameters as well as its state (invariant 3's hard `DiskBytes` axis).
+    pub(crate) fn admit_contract_write(
+        &self,
+        key: &ContractKey,
+        state_size: u64,
+        params_size: u64,
+    ) -> Result<(), DiskBudgetExceeded> {
+        self.admit_contract_write_inner(key, state_size, Some(params_size))
+    }
+
+    fn admit_contract_write_inner(
+        &self,
+        key: &ContractKey,
+        state_size: u64,
+        params_size: Option<u64>,
     ) -> Result<(), DiskBudgetExceeded> {
         let guard = self.disk_tracker.read();
         let Some(tracker) = guard.as_ref() else {
@@ -1882,7 +1906,54 @@ impl HostingManager {
             return Ok(());
         }
         let budget = self.write_admission_budget_bytes.load(Ordering::Relaxed);
-        tracker.admit_state_write(key, new_size, budget)
+        tracker.admit_contract_write(key, state_size, params_size, budget)
+    }
+
+    /// Record a new contract's stored parameter size in the disk tracker, on
+    /// the post-write success path. Removed again by
+    /// [`Self::record_state_removed`]. No-op when the tracker is absent.
+    pub(crate) fn record_params_write(&self, key: &ContractKey, size: u64) {
+        if let Some(tracker) = self.disk_tracker.read().as_ref() {
+            tracker.record_params_write(key, size);
+        }
+    }
+
+    /// `key`'s stored parameter size as recorded by the disk tracker, or 0.
+    ///
+    /// Added to the state size wherever this manager hands a size to the
+    /// hosting cache, so a contract's `DiskBytes` cost in the unified decision
+    /// (`decision.rs`, built in `HostingCache::build_decision_items`) is
+    /// everything it holds on disk: state plus parameters (invariant 3's hard
+    /// `DiskBytes` axis). The persisted hosting metadata keeps the state size
+    /// alone, since the disk tracker's seed reads it as state.
+    pub(crate) fn params_size(&self, key: &ContractKey) -> u64 {
+        self.disk_tracker
+            .read()
+            .as_ref()
+            .and_then(|tracker| tracker.params_size(key))
+            .unwrap_or(0)
+    }
+
+    /// Test-only: remove `key` from the hosting cache, leaving its state and
+    /// its disk-tracker entries alone (an evicted contract awaiting reclaim).
+    #[cfg(test)]
+    pub(crate) fn remove_from_cache_for_test(&self, key: &ContractKey) {
+        self.hosting_cache.write().remove_entry_for_test(key);
+    }
+
+    /// Whether this node holds `key`'s parameters on disk, as far as the disk
+    /// tracker knows: an entry is recorded when parameters are written or
+    /// restored and released only when the contract's storage is removed. A
+    /// synchronous stand-in for "stored on this node" that, unlike hosting-cache
+    /// membership, still holds for a contract evicted from the cache whose state
+    /// has not been reclaimed yet. False before the tracker exists, and for a
+    /// contract whose parameters were restored with size 0 or whose size read
+    /// failed on restore (neither can be oversized).
+    pub(crate) fn has_persisted_params(&self, key: &ContractKey) -> bool {
+        self.disk_tracker
+            .read()
+            .as_ref()
+            .is_some_and(|tracker| tracker.has_params_entry(key))
     }
 
     /// Pre-write admission gate for a state **UPDATE** to an already-hosted
@@ -3875,6 +3946,11 @@ impl HostingManager {
         own_location: Option<super::Location>,
     ) -> RecordAccessResult {
         let current_generation = self.state_generation(&key);
+        // The hosting cache charges state plus parameters (see `params_size`);
+        // `size_bytes` itself (the state size) is what is persisted below.
+        // Read before taking the cache lock so the tracker lock never nests
+        // inside it.
+        let cache_size_bytes = size_bytes.saturating_add(self.params_size(&key));
 
         let mut result = {
             let mut cache = self.hosting_cache.write();
@@ -3894,7 +3970,7 @@ impl HostingManager {
             }
             let result = cache.record_access_with_policy(
                 key,
-                size_bytes,
+                cache_size_bytes,
                 access_type,
                 current_generation,
                 cause,
@@ -4165,7 +4241,8 @@ impl HostingManager {
         self.hosting_cache.read().iter().collect()
     }
 
-    /// Get the cached state size in bytes for a hosted contract.
+    /// Get the bytes the hosting cache charges a hosted contract: its state
+    /// plus its stored parameters (see [`Self::params_size`]).
     pub fn hosting_contract_size(&self, key: &ContractKey) -> u64 {
         self.hosting_cache
             .read()
@@ -4945,6 +5022,14 @@ impl HostingManager {
         use std::collections::HashSet;
 
         let metadata_entries = storage.load_all_hosting_metadata()?;
+        // Stored parameter sizes, so each restored contract is charged its
+        // parameters as well as its state (see `params_size`). A read failure
+        // charges state only until the contract's next write, and is logged.
+        let params_sizes = storage.load_all_params_sizes().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "Failed to read contract parameter sizes on restore");
+            std::collections::HashMap::new()
+        });
+        let mut restored_params: Vec<(ContractKey, u64)> = Vec::new();
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -4991,9 +5076,13 @@ impl HostingManager {
                 let age_ms = now_ms.saturating_sub(metadata.last_access_ms);
                 let age = std::time::Duration::from_millis(age_ms);
 
+                let params_bytes = params_sizes.get(&instance_id_bytes).copied().unwrap_or(0);
+                if params_bytes > 0 {
+                    restored_params.push((key, params_bytes));
+                }
                 cache.load_persisted_entry(
                     key,
-                    metadata.size_bytes,
+                    metadata.size_bytes.saturating_add(params_bytes),
                     access_type,
                     age,
                     metadata.local_client_access,
@@ -5031,10 +5120,14 @@ impl HostingManager {
                 // Get state size for the hosting cache
                 let size_bytes = storage.get_state_size(&key).unwrap_or(Some(0)).unwrap_or(0);
 
+                let params_bytes = params_sizes.get(&instance_id_bytes).copied().unwrap_or(0);
+                if params_bytes > 0 {
+                    restored_params.push((key, params_bytes));
+                }
                 // Legacy contracts don't have local_client_access info
                 cache.load_persisted_entry(
                     key,
-                    size_bytes,
+                    size_bytes.saturating_add(params_bytes),
                     cache::AccessType::Get,
                     std::time::Duration::ZERO,
                     false,
@@ -5071,8 +5164,19 @@ impl HostingManager {
 
         let total_loaded = loaded + migrated;
         self.hold_restored_state(&mut cache);
-        let restored_bytes = cache.current_bytes();
+        // The compaction marker's held baseline is a sum of state sizes only
+        // (the metadata `size_bytes` column), so leave the parameters charged
+        // to the cache out of the figure compared against it.
+        let restored_params_total: u64 = restored_params
+            .iter()
+            .fold(0u64, |acc, (_, size)| acc.saturating_add(*size));
+        let restored_bytes = cache.current_bytes().saturating_sub(restored_params_total);
         drop(cache);
+        // Buffer the restored parameter sizes in the disk tracker (outside the
+        // cache lock); the lazy seed sums them into the aggregate.
+        for (key, size) in restored_params {
+            self.record_params_write(&key, size);
+        }
 
         // Raise any lowered compaction-marker held baseline up to
         // `restored_bytes` (an O(1) read-only no-op in steady state when the
@@ -5126,6 +5230,14 @@ impl HostingManager {
         use std::collections::HashSet;
 
         let metadata_entries = storage.load_all_hosting_metadata().await?;
+        // Stored parameter sizes, so each restored contract is charged its
+        // parameters as well as its state (see `params_size`). A read failure
+        // charges state only until the contract's next write, and is logged.
+        let params_sizes = storage.load_all_params_sizes().await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "Failed to read contract parameter sizes on restore");
+            std::collections::HashMap::new()
+        });
+        let mut restored_params: Vec<(ContractKey, u64)> = Vec::new();
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -5172,9 +5284,13 @@ impl HostingManager {
                 let age_ms = now_ms.saturating_sub(metadata.last_access_ms);
                 let age = std::time::Duration::from_millis(age_ms);
 
+                let params_bytes = params_sizes.get(&instance_id_bytes).copied().unwrap_or(0);
+                if params_bytes > 0 {
+                    restored_params.push((key, params_bytes));
+                }
                 cache.load_persisted_entry(
                     key,
-                    metadata.size_bytes,
+                    metadata.size_bytes.saturating_add(params_bytes),
                     access_type,
                     age,
                     metadata.local_client_access,
@@ -5215,9 +5331,13 @@ impl HostingManager {
                     .unwrap_or(Some(0))
                     .unwrap_or(0);
 
+                let params_bytes = params_sizes.get(&instance_id_bytes).copied().unwrap_or(0);
+                if params_bytes > 0 {
+                    restored_params.push((key, params_bytes));
+                }
                 cache.load_persisted_entry(
                     key,
-                    size_bytes,
+                    size_bytes.saturating_add(params_bytes),
                     cache::AccessType::Get,
                     std::time::Duration::ZERO,
                     false,
@@ -5252,6 +5372,13 @@ impl HostingManager {
 
         let total_loaded = loaded + migrated;
         self.hold_restored_state(&mut cache);
+        let restored_bytes = cache.current_bytes();
+        drop(cache);
+        // Buffer the restored parameter sizes in the disk tracker (outside the
+        // cache lock); the lazy seed sums them into the aggregate.
+        for (key, size) in restored_params {
+            self.record_params_write(&key, size);
+        }
 
         if migrated > 0 || migration_failures > 0 {
             tracing::info!(
@@ -5259,13 +5386,13 @@ impl HostingManager {
                 migrated_legacy = migrated,
                 migration_failures = migration_failures,
                 total_contracts = total_loaded,
-                total_bytes = cache.current_bytes(),
+                total_bytes = restored_bytes,
                 "Loaded hosting cache from storage (with legacy migration)"
             );
         } else {
             tracing::info!(
                 loaded_contracts = total_loaded,
-                total_bytes = cache.current_bytes(),
+                total_bytes = restored_bytes,
                 "Loaded hosting cache from storage"
             );
         }
@@ -7789,6 +7916,103 @@ mod tests {
             manager.phantom_in_use_count(),
             0,
             "client-subscription-only phantoms are out of scope for this gauge"
+        );
+    }
+
+    /// The hosting cache charges a contract its recorded parameters as well
+    /// as its state, both when a write is recorded as an access and when a
+    /// later write refreshes the entry's size (invariant 3's `DiskBytes` axis).
+    #[test]
+    fn hosting_cache_size_includes_recorded_params() {
+        let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+        manager.seed_disk_tracker_for_test(std::iter::empty());
+        let key = make_contract_key(94);
+        manager.record_params_write(&key, 100);
+
+        manager.record_contract_access(key, 50, AccessType::Put, HostingCause::TransitPut);
+        assert_eq!(manager.hosting_contract_size(&key), 150);
+
+        manager.refresh_cache_after_write(&key, 1, 60);
+        assert_eq!(manager.hosting_contract_size(&key), 160);
+    }
+
+    /// A restored contract is charged its stored parameters as well as its
+    /// state: in the hosting cache's per-contract size (the `DiskBytes` cost)
+    /// and in the disk tracker's aggregate once it is seeded. Covers both the
+    /// metadata row and the legacy (no metadata) migration branch.
+    #[cfg(feature = "redb")]
+    #[tokio::test]
+    async fn load_from_storage_charges_stored_params() {
+        use crate::wasm_runtime::StateStorage;
+        use freenet_stdlib::prelude::{Parameters, WrappedState};
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let storage = crate::contract::storages::ReDb::new(temp_dir.path())
+            .await
+            .unwrap();
+
+        let with_meta = make_contract_key(92);
+        let legacy = make_contract_key(93);
+        storage
+            .store_state_sync(&with_meta, WrappedState::new(vec![0x11; 500]))
+            .unwrap();
+        storage
+            .store_hosting_metadata(
+                &with_meta,
+                crate::contract::storages::HostingMetadata::new(
+                    1_700_000_000_000,
+                    1,
+                    500,
+                    **with_meta.code_hash(),
+                    false,
+                ),
+            )
+            .unwrap();
+        storage
+            .store_params(with_meta, Parameters::from(vec![1u8; 300]))
+            .await
+            .unwrap();
+        storage
+            .store_state_sync(&legacy, WrappedState::new(vec![0x22; 200]))
+            .unwrap();
+        storage
+            .store_params(legacy, Parameters::from(vec![2u8; 70]))
+            .await
+            .unwrap();
+
+        let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+        manager.configure_disk_tracker(HostingDiskPaths {
+            contracts_dir: std::path::PathBuf::from("/nonexistent/contracts"),
+            wasmtime_cache_dir: std::path::PathBuf::from("/nonexistent/cache"),
+            db_dir: std::path::PathBuf::from("/nonexistent/db"),
+            webapp_cache_dir: std::path::PathBuf::from("/nonexistent/webapp"),
+        });
+        let loaded = manager
+            .load_from_storage(&storage, |id| {
+                if *id == *with_meta.id() {
+                    Some(*with_meta.code_hash())
+                } else if *id == *legacy.id() {
+                    Some(*legacy.code_hash())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(loaded, 2);
+        assert_eq!(manager.hosting_contract_size(&with_meta), 800);
+        assert_eq!(manager.hosting_contract_size(&legacy), 270);
+
+        manager.seed_configured_disk_tracker_for_test([(with_meta, 500), (legacy, 200)]);
+        let stats = manager.disk_usage_stats().expect("tracker configured");
+        assert_eq!(stats.params_bytes, 370);
+        assert_eq!(stats.state_bytes, 700);
+        assert_eq!(stats.total_bytes, 1_070);
+
+        manager.record_state_removed(&with_meta);
+        assert_eq!(
+            manager.disk_usage_stats().expect("tracker").params_bytes,
+            70,
+            "removal releases that contract's parameters"
         );
     }
 

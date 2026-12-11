@@ -1447,7 +1447,8 @@ async fn ensure_subscribed_contract_hosted(
             crate::contract::ContractError::ChannelDropped(_)
             | crate::contract::ContractError::IOError(_)
             | crate::contract::ContractError::FatalExecutorError { .. }
-            | crate::contract::ContractError::DebugWasmRejected { .. },
+            | crate::contract::ContractError::DebugWasmRejected { .. }
+            | crate::contract::ContractError::ParametersTooLarge(_),
         ) => false,
         Ok(_) => false,
     };

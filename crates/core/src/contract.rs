@@ -8438,6 +8438,11 @@ pub(crate) enum ContractError {
          limits. Recompile the contract with `--release` before publishing."
     )]
     DebugWasmRejected { sections: String },
+    /// A contract this node does not hold arrived with parameters over
+    /// [`crate::wasm_runtime::MAX_PARAMETERS_SIZE`]. Rejected before it is
+    /// stored or forwarded.
+    #[error("{0}")]
+    ParametersTooLarge(crate::wasm_runtime::ParametersTooLarge),
 }
 
 #[cfg(test)]

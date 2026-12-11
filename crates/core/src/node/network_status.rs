@@ -2455,7 +2455,8 @@ pub struct HostingSnapshot {
     /// part of `disk_total_bytes` (#5853). Same seeded-gate semantics.
     pub disk_webapp_cache_bytes: Option<u64>,
     /// Sum of `disk_state_bytes` + `disk_wasm_bytes` + `disk_compile_cache_bytes`
-    /// — the aggregate the disk budget bounds. Same seeded-gate semantics.
+    /// plus stored contract parameters, which have no separate field — the
+    /// aggregate the disk budget bounds. Same seeded-gate semantics.
     pub disk_total_bytes: Option<u64>,
     /// The aggregate disk budget the admission gate checks projected writes
     /// against (`HostingManager::disk_budget_bytes`, #4702). `None` while it

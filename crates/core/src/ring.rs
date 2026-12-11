@@ -4242,6 +4242,9 @@ impl Ring {
 
     /// Pre-check whether a transit [`AdmissionPolicy::Offer`] for `(key, size_bytes)`
     /// can be admitted without displacing any subscribed incumbent (#4735, #6636).
+    ///
+    /// `size_bytes` is the offer's full on-disk size: its state plus its
+    /// parameters (callers add `container_params_size` to the state size).
     pub fn would_admit_offer(&self, key: &ContractKey, size_bytes: u64) -> bool {
         let own_loc = self.connection_manager.own_location().location();
         self.hosting_manager
@@ -4251,6 +4254,11 @@ impl Ring {
     /// Unified hosting admission chokepoint (#4735, #6636): admits or declines
     /// a contract according to `policy` and records separate local/transit
     /// demand origin plus bounded per-contract eviction observations.
+    ///
+    /// `size_bytes` is the contract's STATE size. The hosting cache charges that
+    /// plus the parameter size recorded for the contract
+    /// ([`Self::record_params_write`]); the persisted hosting metadata keeps the
+    /// state size alone.
     pub fn admit_contract(
         &self,
         key: ContractKey,
@@ -5418,13 +5426,35 @@ impl Ring {
     /// On rejection the chokepoint converts the error to a non-fatal
     /// `ExecutorError::request(StdContractError::Put/Update)` → `new_value: Err`,
     /// which for PUT rides `PutMsg::Error` to the client and the network.
+    ///
+    /// `params_size` is the new contract's parameter size: parameters are
+    /// written with the initial state and are charged here too (invariant 3's
+    /// hard `DiskBytes` axis). The matching post-write record is
+    /// [`Self::record_params_write`].
     pub(crate) fn admit_state_write(
         &self,
         contract: &ContractKey,
         new_size: usize,
+        params_size: usize,
     ) -> Result<(), DiskBudgetExceeded> {
         self.hosting_manager
-            .admit_state_write(contract, new_size as u64)
+            .admit_contract_write(contract, new_size as u64, params_size as u64)
+    }
+
+    /// Whether this node holds `key`'s parameters on disk (see
+    /// [`hosting::HostingManager::has_persisted_params`]).
+    pub(crate) fn has_persisted_params(&self, key: &ContractKey) -> bool {
+        self.hosting_manager.has_persisted_params(key)
+    }
+
+    /// Record a contract's stored parameter size in the disk accounting, on
+    /// the post-write success path of a store that wrote parameters. Call
+    /// BEFORE [`Self::commit_state_write`] so the hosting-cache refresh it does
+    /// charges the parameters too. Released with the state by
+    /// [`Self::record_state_removed`].
+    pub(crate) fn record_params_write(&self, contract: &ContractKey, params_size: usize) {
+        self.hosting_manager
+            .record_params_write(contract, params_size as u64);
     }
 
     /// Pre-write admission gate for a state **UPDATE** to an already-hosted
@@ -5766,7 +5796,8 @@ impl Ring {
         self.hosting_manager.hosting_contract_keys()
     }
 
-    /// Get the cached state size in bytes for a hosted contract.
+    /// Get the bytes the hosting cache charges a hosted contract: its state
+    /// plus its stored parameters.
     pub fn hosting_contract_size(&self, key: &ContractKey) -> u64 {
         self.hosting_manager.hosting_contract_size(key)
     }

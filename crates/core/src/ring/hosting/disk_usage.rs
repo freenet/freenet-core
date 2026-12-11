@@ -216,8 +216,13 @@ pub(crate) struct DiskUsageStats {
     /// Allocated size of the unpacked-webapp cache (#5007). REPORTED ONLY: not
     /// part of `total_bytes`. `None` until a walk has succeeded.
     pub webapp_cache_bytes: Option<u64>,
-    /// `state_bytes + wasm_bytes + compile_cache_bytes`, the aggregate the disk
-    /// budget bounds. Excludes `db_file_bytes` and `webapp_cache_bytes` (#5853).
+    /// Persisted contract-parameter bytes (one row per contract, written when
+    /// the contract is first stored and removed with its state). Part of the
+    /// budgeted aggregate.
+    pub params_bytes: u64,
+    /// `state_bytes + params_bytes + wasm_bytes + compile_cache_bytes`, the
+    /// aggregate the disk budget bounds. Excludes `db_file_bytes` and
+    /// `webapp_cache_bytes` (#5853).
     pub total_bytes: u64,
 }
 
@@ -242,6 +247,10 @@ struct StateSizeIndex {
     bucket_bytes: [u64; STATE_SIZE_BUCKET_COUNT],
     over_limit_count: u64,
     over_limit_bytes: u64,
+    /// Per-contract parameter size. Kept beside the state sizes, under the
+    /// same lock, so a removal drops both together and an admission reads
+    /// both from one snapshot. Not part of the state buckets above.
+    params_by_contract: HashMap<ContractKey, u64>,
 }
 
 impl StateSizeIndex {
@@ -303,6 +312,9 @@ impl StateSizeIndex {
 pub(crate) struct DiskUsageTracker {
     /// Persisted contract-state bytes. Maintained by signed deltas.
     state_bytes: AtomicU64,
+    /// Persisted contract-parameter bytes. Maintained by signed deltas, like
+    /// `state_bytes`, from `StateSizeIndex::params_by_contract`.
+    params_bytes: AtomicU64,
     /// On-disk WASM blob bytes. Refreshed by `du`-walk.
     wasm_bytes: AtomicU64,
     /// Wasmtime compile-cache bytes. Refreshed by `du`-walk.
@@ -345,6 +357,7 @@ impl DiskUsageTracker {
     pub(crate) fn new(paths: HostingDiskPaths) -> Self {
         Self {
             state_bytes: AtomicU64::new(0),
+            params_bytes: AtomicU64::new(0),
             wasm_bytes: AtomicU64::new(0),
             compile_cache_bytes: AtomicU64::new(0),
             seeded: AtomicBool::new(false),
@@ -362,8 +375,8 @@ impl DiskUsageTracker {
         self.seeded.load(Ordering::Acquire)
     }
 
-    /// Aggregate on-disk bytes = state + wasm + compile-cache. The value the
-    /// disk budget bounds. Cheap (three atomic loads).
+    /// Aggregate on-disk bytes = state + params + wasm + compile-cache. The
+    /// value the disk budget bounds. Cheap (four atomic loads).
     ///
     /// Read live by the eviction floor
     /// ([`super::HostingManager::recompute_effective_budget`]) and the pre-write
@@ -372,6 +385,7 @@ impl DiskUsageTracker {
     pub(crate) fn total_bytes(&self) -> u64 {
         self.state_bytes
             .load(Ordering::Relaxed)
+            .saturating_add(self.params_bytes.load(Ordering::Relaxed))
             .saturating_add(self.wasm_bytes.load(Ordering::Relaxed))
             .saturating_add(self.compile_cache_bytes.load(Ordering::Relaxed))
     }
@@ -393,6 +407,7 @@ impl DiskUsageTracker {
         let state_over_limit_bytes = sizes.over_limit_bytes;
         let state_limit_bytes = MAX_STATE_SIZE as u64;
         drop(sizes);
+        let params_bytes = self.params_bytes.load(Ordering::Relaxed);
 
         let wasm_bytes = self.wasm_bytes.load(Ordering::Relaxed);
         let compile_cache_bytes = self.compile_cache_bytes.load(Ordering::Relaxed);
@@ -409,7 +424,9 @@ impl DiskUsageTracker {
             compile_cache_bytes,
             db_file_bytes: measured(&self.db_file_bytes),
             webapp_cache_bytes: measured(&self.webapp_cache_bytes),
+            params_bytes,
             total_bytes: state_bytes
+                .saturating_add(params_bytes)
                 .saturating_add(wasm_bytes)
                 .saturating_add(compile_cache_bytes),
         }
@@ -481,6 +498,15 @@ impl DiskUsageTracker {
             .copied()
             .fold(0u64, |acc, v| acc.saturating_add(v));
         self.state_bytes.store(total, Ordering::Relaxed);
+        // Parameter sizes are buffered before the seed by the startup restore
+        // (`HostingManager::load_from_storage`) and by writes, exactly as
+        // unseeded state writes are; the aggregate is their sum.
+        let params_total = sizes
+            .params_by_contract
+            .values()
+            .copied()
+            .fold(0u64, |acc, v| acc.saturating_add(v));
+        self.params_bytes.store(params_total, Ordering::Relaxed);
         drop(sizes);
 
         self.refresh_wasm();
@@ -557,29 +583,52 @@ impl DiskUsageTracker {
     /// branch of [`Self::record_state_write`]): `state_bytes` is recomputed from
     /// the map at seed time, so removing the key from the map is sufficient and
     /// applying a delta now would be wrong.
+    ///
+    /// Also forgets `key`'s parameter size and subtracts it: state and
+    /// parameters are deleted together (`StateStorage::remove`), so they leave
+    /// the aggregate together and neither counter can drift.
     pub(crate) fn record_state_removed(&self, key: &ContractKey) {
         let mut sizes = self.state_sizes.lock();
         let removed = sizes.remove(key).unwrap_or(0);
+        let removed_params = sizes.params_by_contract.remove(key).unwrap_or(0);
         if !self.seeded.load(Ordering::Acquire) {
             return;
         }
         drop(sizes);
-        if removed == 0 {
+        saturating_sub_atomic(&self.state_bytes, removed);
+        saturating_sub_atomic(&self.params_bytes, removed_params);
+    }
+
+    /// Record `key`'s stored parameter size on the post-write success path of
+    /// a new contract's store (invariant 3's hard `DiskBytes` axis: parameters
+    /// are bytes on disk like state). Parameters never change for a contract,
+    /// so a repeat call with the same size moves nothing.
+    ///
+    /// Buffered while unseeded, like [`Self::record_state_write`]: the seed sums
+    /// the buffered sizes.
+    pub(crate) fn record_params_write(&self, key: &ContractKey, size: u64) {
+        let mut sizes = self.state_sizes.lock();
+        let old = sizes.params_by_contract.insert(*key, size).unwrap_or(0);
+        if !self.seeded.load(Ordering::Acquire) {
             return;
         }
-        let mut cur = self.state_bytes.load(Ordering::Relaxed);
-        loop {
-            let next = cur.saturating_sub(removed);
-            match self.state_bytes.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(observed) => cur = observed,
-            }
+        drop(sizes);
+        if size >= old {
+            self.params_bytes.fetch_add(size - old, Ordering::Relaxed);
+        } else {
+            saturating_sub_atomic(&self.params_bytes, old - size);
         }
+    }
+
+    /// Whether a parameter size (including 0) is recorded for `key`: charged on
+    /// write and on restore, released only with the contract's storage.
+    pub(crate) fn has_params_entry(&self, key: &ContractKey) -> bool {
+        self.state_sizes.lock().params_by_contract.contains_key(key)
+    }
+
+    /// The parameter size recorded for `key`, or `None` if none is recorded.
+    pub(crate) fn params_size(&self, key: &ContractKey) -> Option<u64> {
+        self.state_sizes.lock().params_by_contract.get(key).copied()
     }
 
     /// Record a newly-written (deduped) WASM code blob on the post-store success
@@ -660,10 +709,27 @@ impl DiskUsageTracker {
     ///
     /// The boundary is inclusive-admit: `projected == budget_bytes` is admitted;
     /// only `projected > budget_bytes` rejects.
+    #[cfg(test)]
     pub(crate) fn admit_state_write(
         &self,
         key: &ContractKey,
         new_size: u64,
+        budget_bytes: u64,
+    ) -> Result<(), DiskBudgetExceeded> {
+        self.admit_contract_write(key, new_size, None, budget_bytes)
+    }
+
+    /// [`Self::admit_state_write`] for a write that also stores parameters:
+    /// `params_size = Some(n)` replaces `key`'s recorded parameter size with
+    /// `n` in the projection (`None` leaves it as recorded). A new contract's
+    /// PUT charges its parameters here, before anything is written, so a
+    /// contract cannot pass the gate on its state alone (invariant 3's hard
+    /// `DiskBytes` axis).
+    pub(crate) fn admit_contract_write(
+        &self,
+        key: &ContractKey,
+        new_size: u64,
+        params_size: Option<u64>,
         budget_bytes: u64,
     ) -> Result<(), DiskBudgetExceeded> {
         // Hold the same lock the delta path takes so `total_bytes()` and the
@@ -672,10 +738,17 @@ impl DiskUsageTracker {
         // our `total` read and make the projection inconsistent.
         let sizes = self.state_sizes.lock();
         let old = sizes.get(key).unwrap_or(0);
+        let old_params = sizes.params_by_contract.get(key).copied().unwrap_or(0);
         let total = self.total_bytes();
         drop(sizes);
-        // projected = total − old + new (saturating so it can never wrap).
-        let projected = total.saturating_sub(old).saturating_add(new_size);
+        let new_params = params_size.unwrap_or(old_params);
+        // projected = total − old + new (saturating so it can never wrap),
+        // for state and parameters alike.
+        let projected = total
+            .saturating_sub(old)
+            .saturating_sub(old_params)
+            .saturating_add(new_size)
+            .saturating_add(new_params);
         if projected > budget_bytes {
             Err(DiskBudgetExceeded {
                 projected_bytes: projected,
@@ -1102,6 +1175,22 @@ impl DiskUsageTracker {
 /// the wasmtime on-disk compile-cache startup sizing
 /// (`wasm_runtime::runtime::default_wasmtime_cache_size_bytes_for_dir`) can
 /// measure a prior run's cache directory without duplicating this walk.
+/// Subtract `dec` from `counter`, floored at zero (a delta can never drive an
+/// aggregate negative even if the seed under-counted).
+fn saturating_sub_atomic(counter: &AtomicU64, dec: u64) {
+    if dec == 0 {
+        return;
+    }
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(dec);
+        match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 pub(crate) fn du_walk(dir: &Path) -> u64 {
     let mut total: u64 = 0;
     let mut stack = vec![dir.to_path_buf()];
@@ -1476,6 +1565,86 @@ mod tests {
         t.record_state_write(&test_key(1), 200);
         assert_eq!(t.stats().state_bytes, 200);
         assert_eq!(t.total_bytes(), 200);
+    }
+
+    /// Parameters are charged to the budgeted aggregate when recorded and
+    /// released with the state, so a store-then-evict cycle leaves no residue.
+    #[test]
+    fn params_are_counted_on_write_and_released_with_the_state() {
+        let t = tracker();
+        t.seed(std::iter::empty());
+        let key = test_key(1);
+        t.record_params_write(&key, 300);
+        t.record_state_write(&key, 200);
+        let stats = t.stats();
+        assert_eq!(stats.params_bytes, 300);
+        assert_eq!(stats.state_bytes, 200);
+        assert_eq!(stats.total_bytes, 500);
+        assert_eq!(t.total_bytes(), 500);
+        assert_eq!(t.params_size(&key), Some(300));
+
+        // A re-store records the same size again: nothing moves.
+        t.record_params_write(&key, 300);
+        assert_eq!(t.total_bytes(), 500);
+
+        t.record_state_removed(&key);
+        assert_eq!(t.stats().params_bytes, 0);
+        assert_eq!(t.total_bytes(), 0);
+        assert_eq!(t.params_size(&key), None);
+        // A second removal subtracts nothing.
+        t.record_state_removed(&key);
+        assert_eq!(t.total_bytes(), 0);
+    }
+
+    /// Sizes recorded before the seed (the startup restore buffers them) are
+    /// summed by the seed, and a removal while unseeded forgets them.
+    #[test]
+    fn params_recorded_before_the_seed_are_summed_by_it() {
+        let t = tracker();
+        t.record_params_write(&test_key(1), 40);
+        t.record_params_write(&test_key(2), 60);
+        t.record_params_write(&test_key(3), 1_000);
+        t.record_state_removed(&test_key(3));
+        assert_eq!(t.stats().params_bytes, 0, "unseeded: aggregate not applied");
+        t.seed([(test_key(1), 100), (test_key(2), 100)]);
+        let stats = t.stats();
+        assert_eq!(stats.params_bytes, 100);
+        assert_eq!(stats.total_bytes, 300);
+    }
+
+    /// The new-contract admission gate charges parameters as well as state:
+    /// a contract that fits on its state alone is refused when its parameters
+    /// push it over.
+    #[test]
+    fn admit_contract_write_charges_params() {
+        let t = tracker();
+        t.seed([(test_key(1), 100)]);
+        t.record_params_write(&test_key(1), 50);
+        // total = 150. A new contract with 30 B state + 20 B params projects 200.
+        assert!(
+            t.admit_contract_write(&test_key(2), 30, Some(20), 200)
+                .is_ok()
+        );
+        assert!(
+            t.admit_contract_write(&test_key(2), 30, Some(21), 200)
+                .is_err()
+        );
+        assert!(
+            t.admit_contract_write(&test_key(2), 30, Some(0), 179)
+                .is_err()
+        );
+        // An existing key's recorded params are replaced, not added twice.
+        assert!(
+            t.admit_contract_write(&test_key(1), 100, Some(50), 150)
+                .is_ok()
+        );
+        assert!(
+            t.admit_contract_write(&test_key(1), 100, Some(51), 150)
+                .is_err()
+        );
+        // `None` keeps the recorded params (the state-only gate).
+        assert!(t.admit_state_write(&test_key(1), 100, 150).is_ok());
+        assert!(t.admit_state_write(&test_key(1), 101, 150).is_err());
     }
 
     #[test]
