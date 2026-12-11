@@ -13937,18 +13937,33 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
         },
     )];
     // Let the small ring fill in (about 2 virtual minutes) so the requester
-    // is connected to the host, using GETs for a contract nobody has.
-    let filler = *SimOperation::create_test_contract(0x58).key().id();
-    for _ in 0..24 {
-        operations.push(ScheduledOperation::new(
+    // is connected to the host, using GETs for contracts nobody has.
+    //
+    // Every filler GET names a key no earlier filler in this run used. The
+    // NotFound backoff (#6807) answers a repeat client GET for a key the
+    // network just reported missing locally, without sending anything and
+    // without a ClientTerminal event. A repeated key would then stop
+    // generating traffic and stop marking time, and the timing assertions
+    // below read the fillers' ClientTerminal events as their clock. The ids
+    // are built directly (not from `create_test_contract`), so they cannot
+    // collide with any contract a test in this file creates.
+    let filler_counter = std::cell::Cell::new(0u32);
+    let filler_get = || {
+        let n = filler_counter.get();
+        filler_counter.set(n + 1);
+        let mut id = [0xF1u8; 32];
+        id[..4].copy_from_slice(b"fill");
+        id[28..].copy_from_slice(&n.to_le_bytes());
+        ScheduledOperation::new(
             NodeLabel::gateway(network_name, 0),
             SimOperation::Get {
-                contract_id: filler,
+                contract_id: freenet_stdlib::prelude::ContractInstanceId::new(id),
                 return_contract_code: false,
                 subscribe: false,
             },
-        ));
-    }
+        )
+    };
+    operations.extend((0..24).map(|_| filler_get()));
     operations.extend([
         ScheduledOperation::new(host.clone(), SimOperation::CrashNode),
         ScheduledOperation::new(
@@ -13968,16 +13983,6 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
         // after the GET, short of the dark-path close (see the native test's
         // doc).
     ]);
-    let filler_get = || {
-        ScheduledOperation::new(
-            NodeLabel::gateway(network_name, 0),
-            SimOperation::Get {
-                contract_id: filler,
-                return_contract_code: false,
-                subscribe: false,
-            },
-        )
-    };
     // The filler after the GET is also the marker the GET must outlast.
     let silent_fillers = if silence == SingleHostSilence::NativeShort {
         1
