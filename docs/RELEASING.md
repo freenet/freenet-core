@@ -1609,9 +1609,13 @@ Before raising it:
     forgery just under it can still move the share of a two-hour window from
     about 1% to about 90%), a timestamp before `join_versions`
     shipped (2026-11-12, #6199) or more than 5 minutes ahead of the clock, and
-    unparseable lines. Records identical in address, time and body (a retried
-    upload batch) count once; two different records from one address in one hour
-    are a duplicate hour. With `--reporter`, any of `skipped_invalid_cells`,
+    unparseable lines. Records with the same address, `peer_id`, time and body (a retried
+    upload batch, or the same record read from a raw log and an archive file)
+    count once; an archive record from before the extractor kept
+    `service.version` has none (`?`), which matches any version, while two
+    differing known versions are kept as a duplicate hour. Two different records
+    from one address in one hour are a duplicate hour. The timestamp checks apply
+    only to records inside the `--since-hours` window. With `--reporter`, any of `skipped_invalid_cells`,
     `skipped_records_bad_timestamp`, `skipped_records_bad_shape` or
     `duplicate_reporter_hours` above zero makes the script exit 4 after printing
     (checked before the no-data exit, so a record whose cells are all rejected

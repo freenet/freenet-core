@@ -43,8 +43,12 @@
 # than 67 labels in a transport, a non-canonical label, an exact label outside a
 # known reporter's window, a raw record without an X.Y.Z service.version, a reporter
 # hour total above --max-hour-total, a timestamp before 2026-11-12 (#6199) or more
-# than 5 minutes after the clock. Records identical in address, time and body (a
-# retried upload) count once.
+# than 5 minutes after the clock (these timestamp checks apply only to records
+# inside the --since-hours window). Records with the same address, peer_id, time
+# and body (a retried upload, or the same record from a raw log and an archive
+# file) count once; an archive record before admin 614fdc8 has no service.version
+# ("?"), which matches any version. If two known versions differ, both are kept
+# and the hour is a duplicate hour.
 #
 # Env GATEWAY_JOINS_NOW_NS overrides the clock (tests).
 set -euo pipefail
@@ -177,7 +181,10 @@ out=$(read_inputs \
   | (($win | length) - ($ok_ts | length)) as $no_ts
   | ($ok_ts | map(select(if .fmt == "raw" then (.own | isver) else (.own == "?" or (.own | isver)) end))) as $shaped
   | (($ok_ts | length) - ($shaped | length)) as $bad_version
-  | ($shaped | unique_by([rkey, .peer, .own, .t, .body])) as $dedup
+  | ($shaped | group_by([rkey, .peer, .t, .body])
+      | map(([.[].own | select(. != "?")] | unique) as $known
+            | if ($known | length) <= 1 then [(map(select(.own != "?")) + .)[0]] else . end)
+      | flatten(1)) as $dedup
   | ($dedup | group_by([rkey, hour])) as $groups
   | ($groups | map(select(length > 1)) | length) as $dup_hours
   | ($groups | map(select((map(rec_total) | add) > $maxhour))) as $over

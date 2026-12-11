@@ -299,6 +299,15 @@ check "records differing only in peer_id are a duplicate hour (4), not silently 
 gate "$TMP/dver.jsonl" 0.2.160
 check "records differing only in service.version are a duplicate hour (4)" "$rc" 4
 
+# The same record from a raw log and from an early archive file (no resource, own "?")
+# is one record, not a duplicate hour.
+{
+    rec 1 "X@$GWADDR (@ 0.5)" 0.2.176 join_versions "$(gw '{"legacy_intro":{"0.2.176":40}}')"
+    flat 1 "$GWADDR" "" "$(gw '{"legacy_intro":{"0.2.176":40}}')"
+} > "$TMP/ov.jsonl"
+gate "$TMP/ov.jsonl" 0.2.160
+check "raw + early flat copy of one record is not a duplicate hour (0)" "$rc" 0
+check "and counts once" "$(sfield records)" records=1
 # --- arguments and read errors ----------------------------------------------------
 bash "$SCRIPT" 0.2 "$TMP/log.jsonl" >/dev/null 2>&1; check "bad floor is refused" "$?" 2
 bash "$SCRIPT" --bogus 0.2.160 >/dev/null 2>&1; check "unknown option is refused" "$?" 2
