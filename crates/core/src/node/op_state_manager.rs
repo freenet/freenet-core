@@ -189,6 +189,10 @@ pub(crate) struct OpManager {
     /// and before `maybe_subscribe_child` on client PUTs) or by `put_contract`
     /// bounded by handler timeouts, and removed unconditionally on drop.
     inflight_puts: Arc<DashMap<ContractInstanceId, InflightPutEntry>>,
+    /// Per-client bound on concurrent streaming client PUTs (#6679). Per node,
+    /// so simulated nodes in one process do not share permits.
+    pub(crate) client_put_admission:
+        Arc<crate::client_events::client_put_admission::ClientPutAdmission>,
     /// Monotonic counter incremented on every `notify_contract_stored` call
     /// (#6513) so `wait_for_inflight_put_for_relay` detects a PUT that both
     /// started and finished storing during poll 1 at two atomic loads cost.
@@ -489,6 +493,7 @@ impl Clone for OpManager {
             is_gateway: self.is_gateway,
             contract_waiters: self.contract_waiters.clone(),
             inflight_puts: self.inflight_puts.clone(),
+            client_put_admission: self.client_put_admission.clone(),
             contract_store_seq: self.contract_store_seq.clone(),
             neighbor_hosting: self.neighbor_hosting.clone(),
             payload_mix: self.payload_mix.clone(),
@@ -578,6 +583,20 @@ struct InflightPutEntry {
 pub(crate) struct InflightPutGuard {
     inflight_puts: Arc<DashMap<ContractInstanceId, InflightPutEntry>>,
     instance_id: ContractInstanceId,
+    /// The client's streaming-PUT permit (#6679), when the PUT took one.
+    /// Riding on this guard releases it wherever the guard is dropped: before
+    /// the follow-up subscription, or when the driver ends.
+    client_put_permit: Option<crate::client_events::client_put_admission::ClientPutPermit>,
+}
+
+impl InflightPutGuard {
+    /// Hold `permit` until this guard is dropped.
+    pub(crate) fn hold_client_put_permit(
+        &mut self,
+        permit: crate::client_events::client_put_admission::ClientPutPermit,
+    ) {
+        self.client_put_permit = Some(permit);
+    }
 }
 
 impl Drop for InflightPutGuard {
@@ -1014,6 +1033,7 @@ impl OpManager {
             is_gateway,
             contract_waiters,
             inflight_puts: Arc::new(crate::util::compact_dashmap()),
+            client_put_admission: Arc::new(Default::default()),
             contract_store_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             neighbor_hosting,
             outbound_mix: Arc::new(
@@ -2388,6 +2408,7 @@ impl OpManager {
         InflightPutGuard {
             inflight_puts: self.inflight_puts.clone(),
             instance_id,
+            client_put_permit: None,
         }
     }
 
@@ -6585,6 +6606,50 @@ mod tests {
              the full drain_timeout for a driver that's no longer \
              alive."
         );
+    }
+
+    /// #6679: a client's streaming-PUT permit attached to a PUT driver's
+    /// in-flight guard is held exactly as long as the guard, so it is released
+    /// wherever the driver drops the guard (before a follow-up subscription,
+    /// or when the driver ends), and the client's next PUT can start.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn inflight_put_guard_holds_the_client_put_permit() {
+        use futures::FutureExt;
+
+        let (op_manager, _rx, _peers, _guards) =
+            crate::operations::route_attempt::driver_test_support::op_manager_with_peers(
+                "inflight-put-guard-permit",
+                1,
+            )
+            .await;
+        let admission = op_manager.client_put_admission.clone();
+        let client = crate::client_events::ClientId::next();
+        let cap = crate::client_events::client_put_admission::PER_CLIENT_STREAMING_PUTS;
+
+        let mut guards = Vec::new();
+        for i in 0..cap {
+            let mut guard = op_manager.track_inflight_put(ContractInstanceId::new([i as u8; 32]));
+            guard.hold_client_put_permit(
+                admission
+                    .acquire(client, ContractInstanceId::new([0xEE; 32]))
+                    .await
+                    .unwrap(),
+            );
+            guards.push(guard);
+        }
+        let mut next = Box::pin(admission.acquire(client, ContractInstanceId::new([0xEE; 32])));
+        assert!(
+            (&mut next).now_or_never().is_none(),
+            "the guards must keep their permits"
+        );
+
+        drop(guards.pop());
+        assert!(
+            next.now_or_never().is_some(),
+            "dropping a guard must release its permit"
+        );
+        drop(guards);
+        assert_eq!(admission.tracked_clients(), 0);
     }
 
     /// `InflightPutGuard` refcounts concurrent PUTs for the same contract,

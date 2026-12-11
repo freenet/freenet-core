@@ -2747,25 +2747,38 @@ fi
 #   300  the second `freenet update` Gate B runs without a staged download once
 #        the previous release stages (#5790). Same estimate.
 #    60  checkout, previous-release lookup, runner overhead. Estimate.
+# Plus the Gate B stale-read window (v0.2.176). Every boot after a stale read
+# starts inside the window or inside the re-run of the latest-release wait
+# that precedes it, so the extra time is bounded by:
+#   the window itself (read from the defaults)
+#   that wait's overrun past the window: its budget may be raised to the
+#   minimum a streak needs, poll x (confirmations - 1), and its last
+#   iteration can run one poll sleep, one probe (120) and one connect
+#   check (30) past its own deadline
+#   one more retried step, started at the end: a node boot
+#   (CANARY_TIMEOUT_SECS) or a `freenet update` run (300, the estimate used
+#   above), whichever is longer. `freenet update` reads releases/latest too,
+#   and a stale answer there is retried inside the same window.
 # shellcheck disable=SC2016  # the inner script expands in the child, on purpose
 canary_defaults="$(env -i PATH="$PATH" HOME="${HOME:-/tmp}" bash -c '
     source "$1" >/dev/null 2>&1 || exit 1
-    echo "$CANARY_LATEST_WAIT_SECS $CANARY_LATEST_POLL_SECS $CANARY_ATTEMPTS $CANARY_TIMEOUT_SECS $CANARY_RETRY_SLEEP"
+    echo "$CANARY_LATEST_WAIT_SECS $CANARY_LATEST_POLL_SECS $CANARY_ATTEMPTS $CANARY_TIMEOUT_SECS $CANARY_RETRY_SLEEP $CANARY_LATEST_CONFIRMATIONS $CANARY_STALE_LATEST_WINDOW_SECS"
 ' _ "$SCRIPT_DIR/auto-update-canary.sh")"
 gate_b_timeout_min="$(printf '%s\n' "$selfupdate_block" \
     | sed -n 's/^    timeout-minutes:[[:space:]]*\([0-9]\{1,\}\).*/\1/p' | head -1)"
-read -r _wait _poll _attempts _timeout _sleep <<<"$canary_defaults"
-if [[ -z "$gate_b_timeout_min" || -z "${_sleep:-}" ]]; then
+read -r _wait _poll _attempts _timeout _sleep _confirm _stale_window <<<"$canary_defaults"
+if [[ -z "$gate_b_timeout_min" || -z "${_stale_window:-}" ]]; then
     fail "could not read Gate B's timeout-minutes or the canary's default budgets" \
         "timeout-minutes='${gate_b_timeout_min}' defaults='${canary_defaults}'" \
         "Without both, the check below cannot say whether the job can finish."
 else
-    _worst=$(( 300 + _wait + _poll + 120 + 30 + _attempts * _timeout + (_attempts - 1) * _sleep + 30 + 300 + 300 + 60 ))
+    _worst=$(( 300 + _wait + _poll + 120 + 30 + _attempts * _timeout + (_attempts - 1) * _sleep + 30 + 300 + 300 + 60 \
+        + _stale_window + _poll * _confirm + 120 + 30 + (_timeout > 300 ? _timeout : 300) ))
     if [[ $(( gate_b_timeout_min * 60 )) -ge "$_worst" ]]; then
         pass "Gate B's timeout-minutes ($gate_b_timeout_min) holds the canary's worst case (${_worst}s)"
     else
         fail "Gate B's timeout-minutes ($gate_b_timeout_min = $(( gate_b_timeout_min * 60 ))s) is below the canary's worst case (${_worst}s)" \
-            "wait=${_wait}s poll=${_poll}s attempts=${_attempts} x ${_timeout}s retry-sleep=${_sleep}s, plus fixed allowances." \
+            "wait=${_wait}s poll=${_poll}s attempts=${_attempts} x ${_timeout}s retry-sleep=${_sleep}s stale-window=${_stale_window}s, plus fixed allowances." \
             "Raise timeout-minutes, or shrink the budgets in auto-update-canary.sh."
     fi
 fi

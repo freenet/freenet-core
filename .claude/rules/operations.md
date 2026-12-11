@@ -577,6 +577,15 @@ all use the structural check.
 4. Clean up stream handles on error
 ```
 
+A client PUT of that size first takes one of its client's streaming-PUT
+permits (`client_events/client_put_admission.rs`, #6679): at most 4 run per
+client connection, up to 64 more wait, and the client's GET, UPDATE or
+SUBSCRIBE of a contract with a queued PUT is held until that PUT is admitted
+(not until it is stored). The permit rides on
+the driver's `InflightPutGuard`, so drop that guard before any follow-up
+subscription (pinned by
+`client_put_drops_inflight_guard_before_every_follow_up_subscription`).
+
 ### WHEN implementing streaming
 
 ```

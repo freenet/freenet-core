@@ -23,6 +23,9 @@ use crate::{
 };
 
 pub(crate) mod kek;
+/// Used by the `freenet` binary's `service report`; not a stable API.
+#[doc(hidden)]
+pub mod report_redaction;
 mod secret;
 pub use kek::{
     KEK_SIZE, KekBackend, KekBackendKind, KekError, ensure_kek_loaded, load_from_backend,
@@ -834,13 +837,30 @@ impl ConfigArgs {
                                     match toml::Value::Table(stripped.clone()).try_into::<Config>()
                                     {
                                         Ok(config) => (config, stripped, stale_only),
-                                        Err(_) => (
-                                            toml::Value::Table(table.clone())
-                                                .try_into::<Config>()
-                                                .map_err(invalid_data)?,
-                                            table,
-                                            UnsetKeys::none(),
-                                        ),
+                                        Err(_) => match toml::Value::Table(table.clone())
+                                            .try_into::<Config>()
+                                        {
+                                            Ok(config) => (config, table, UnsetKeys::none()),
+                                            // The file does not parse at all.
+                                            // Report the error from the text,
+                                            // which carries its line and
+                                            // column; the table-level parse
+                                            // loses them. Not when the text
+                                            // spells a key twice: parsing it
+                                            // would report that duplicate,
+                                            // which the table already
+                                            // resolved, instead of the error.
+                                            Err(error) => {
+                                                let error = if redundant.is_empty() {
+                                                    toml::from_str::<Config>(&content)
+                                                        .err()
+                                                        .unwrap_or(error)
+                                                } else {
+                                                    error
+                                                };
+                                                return Err(invalid_data(error));
+                                            }
+                                        },
                                     }
                                 }
                             }
@@ -1286,7 +1306,7 @@ impl ConfigArgs {
             // `--is-gateway` is a plain on/off flag: when absent we can't tell
             // "not a gateway" from "flag not passed", so only let the file turn
             // it ON. A saved gateway then stays a gateway on a bare restart (the
-            // telemetry flags below have the same limitation).
+            // reference-ping and iface-tx flags below have the same limitation).
             if cfg.is_gateway {
                 self.network_api.is_gateway = true;
             }
@@ -1427,12 +1447,9 @@ impl ConfigArgs {
             self.max_blocking_threads
                 .get_or_insert(cfg.max_blocking_threads);
             self.config_paths.merge(cfg.config_paths.as_ref().clone());
-            // Merge telemetry config - CLI args override file config
-            // Note: enabled defaults to true via clap, so we only override
-            // if the config file explicitly sets it to false
-            if !cfg.telemetry.enabled {
-                self.telemetry.enabled = false;
-            }
+            // `telemetry-enabled` is resolved from `file_values` below
+            // (`resolve_telemetry_enabled`), where a key the file read as unset
+            // is absent rather than holding the serde default.
             // The legacy endpoint is a written default only in a file below
             // `PRESENCE_CONFIG_FORMAT` (#6675).
             if self.telemetry.endpoint.is_none()
@@ -2086,7 +2103,13 @@ impl ConfigArgs {
             config_read_fallback,
             persist_failed: None,
             telemetry: TelemetryConfig {
-                enabled: self.telemetry.enabled,
+                enabled: resolve_telemetry_enabled(
+                    self.telemetry.enabled,
+                    file_values
+                        .get(TELEMETRY_ENABLED_KEY)
+                        .and_then(toml::Value::as_bool),
+                    default_telemetry_enabled(),
+                ),
                 endpoint: self
                     .telemetry
                     .endpoint
@@ -3132,6 +3155,16 @@ struct StaleDefault {
 /// because no file of a later format holds it unless someone chose it.
 const STALE_DEFAULTS: &[StaleDefault] = &[
     StaleDefault {
+        // Every release before `PRESENCE_CONFIG_FORMAT` wrote
+        // `telemetry-enabled = true`, chosen or not. Today that equals the
+        // default, so this changes nothing yet; it keeps those files from
+        // reading as an opt-in once the default is off (#6516).
+        key: TELEMETRY_ENABLED_KEY,
+        matches: |value, _table, ctx| {
+            ctx.format < PRESENCE_CONFIG_FORMAT && value.as_bool() == Some(true)
+        },
+    },
+    StaleDefault {
         // See `file_compile_isolation`.
         key: "compile-isolation",
         matches: |value, _table, ctx| {
@@ -3357,6 +3390,12 @@ fn resolved_defaults(
         {
             Some(Vec::new())
         }
+        // In a file below `PRESENCE_CONFIG_FORMAT`, `true` is the written
+        // default (`STALE_DEFAULTS`) and `false` was always chosen, so no
+        // value is a default. Without this a legacy `false` would read as
+        // unset once the default is off, and a rollback to a release whose
+        // default is on would then turn telemetry back on.
+        "telemetry-enabled" if ctx.format < PRESENCE_CONFIG_FORMAT => Some(Vec::new()),
         "max-hosting-disk" => Some(vec![int(
             crate::ring::default_max_hosting_disk_bytes_for_profile(ctx.effective_profile),
         )]),
@@ -3468,6 +3507,19 @@ fn render_config_toml(config: &Config, file_values: &toml::Table) -> std::io::Re
     for (key, value) in &full {
         if key == CONFIG_FORMAT_KEY || file_values.get(key) == Some(value) {
             written.insert(key.clone(), value.clone());
+            continue;
+        }
+        // A command line or environment value that overrides a stored
+        // `telemetry-enabled` is saved only toward off. An opt-out is saved
+        // as for any other setting (#4275), which the published docs promise
+        // for `FREENET_TELEMETRY_ENABLED=false`; a one-off `--telemetry-enabled`
+        // must never erase a saved opt-out. With nothing stored, the override
+        // is saved like any other setting (only if it is not the default).
+        if key == TELEMETRY_ENABLED_KEY
+            && let Some(stored) = file_values.get(key).and_then(toml::Value::as_bool)
+            && let Some(running) = value.as_bool()
+        {
+            written.insert(key.clone(), toml::Value::Boolean(stored && running));
             continue;
         }
         let default = serde_default(&full, key);
@@ -5357,21 +5409,47 @@ pub const DEFAULT_TELEMETRY_ENDPOINT: &str = "http://telemetry.freenet.org:4318"
 /// value.
 pub const LEGACY_TELEMETRY_ENDPOINT: &str = "http://nova.locut.us:4318";
 
-#[derive(clap::Parser, Debug, Clone, Serialize, Deserialize)]
+#[derive(clap::Parser, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TelemetryArgs {
     /// Send telemetry to help improve Freenet. On by default during alpha.
     /// It covers operation timing and network topology. Contract content is
-    /// never included. To turn it off, set the environment variable
-    /// `FREENET_TELEMETRY_ENABLED=false` or put `telemetry-enabled = false` in
-    /// config.toml. The flag itself takes no value, so `--telemetry-enabled=false`
-    /// does not work.
+    /// never included.
+    ///
+    /// `--telemetry-enabled` alone turns it on; `--telemetry-enabled=false`
+    /// turns it off. Leaving it out keeps what `FREENET_TELEMETRY_ENABLED` or
+    /// the config file set. Turning it off here or in the environment is
+    /// saved to the config file. Turning it on here or in the environment
+    /// never replaces `telemetry-enabled = false` saved in the config file,
+    /// which applies again on the next start without it.
+    ///
+    /// Releases up to 0.2.176 reject `--telemetry-enabled=false`. To turn
+    /// telemetry off in a way every release accepts, use
+    /// `FREENET_TELEMETRY_ENABLED=false` or `telemetry-enabled = false` in
+    /// config.toml.
+    // `Option` with no `default_value`, like `otel-telemetry-enabled`: with a
+    // default, "not given" and "given as the default" are indistinguishable
+    // after parsing, so the file could only ever move the value AWAY from the
+    // default and an explicit CLI/env choice of the default lost to the file.
+    // `None` resolves to `default_telemetry_enabled()` in `build()`.
+    //
+    // `require_equals` (unlike the otel flag): the flag took no value before,
+    // so `--telemetry-enabled local` must keep reading `local` as the mode
+    // rather than failing to parse it as this flag's value.
     #[arg(
+        id = "telemetry_enabled",
         long = "telemetry-enabled",
         env = "FREENET_TELEMETRY_ENABLED",
-        default_value = "true"
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set
     )]
-    #[serde(rename = "telemetry-enabled", default = "default_telemetry_enabled")]
-    pub enabled: bool,
+    #[serde(
+        rename = "telemetry-enabled",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enabled: Option<bool>,
 
     /// Telemetry endpoint URL (OTLP/HTTP format)
     #[arg(long = "telemetry-endpoint", env = "FREENET_TELEMETRY_ENDPOINT")]
@@ -5380,6 +5458,7 @@ pub struct TelemetryArgs {
 
     /// Interval in seconds for emitting transport layer metric snapshots.
     /// Set to 0 to disable transport snapshots. Default: 30 seconds.
+    /// Other values are clamped to 10 seconds .. 1 day (86400).
     #[arg(
         long = "transport-snapshot-interval-secs",
         env = "FREENET_TRANSPORT_SNAPSHOT_INTERVAL_SECS"
@@ -5424,20 +5503,32 @@ pub struct TelemetryArgs {
     pub iface_tx_enabled: bool,
 }
 
-impl Default for TelemetryArgs {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            endpoint: None,
-            transport_snapshot_interval_secs: None,
-            reference_ping_enabled: false,
-            iface_tx_enabled: false,
-        }
-    }
-}
+/// The `telemetry-enabled` config.toml key.
+const TELEMETRY_ENABLED_KEY: &str = "telemetry-enabled";
 
+/// Whether central telemetry is on when nothing chose. Also the serde default
+/// of [`TelemetryConfig::enabled`].
+///
+/// Changing it (#6516) needs more than this function:
+/// - Releases before `PRESENCE_CONFIG_FORMAT` wrote `telemetry-enabled = true`
+///   whether or not anyone chose it. `STALE_DEFAULTS` already reads that as
+///   unset, so those files follow the new default.
+/// - A CLI or environment value equal to the default is not written to
+///   config.toml (#6675). So someone who passed `--telemetry-enabled` or
+///   `FREENET_TELEMETRY_ENABLED=true` while the default is true has nothing
+///   saved, and goes back to the new default if they later start without it.
 fn default_telemetry_enabled() -> bool {
     true
+}
+
+/// The `telemetry-enabled` a node runs with: the CLI or environment value
+/// (`chosen`, already ordered by clap), then the file's (`file`, `None` when
+/// the file does not set it or it read as unset), then `default`.
+///
+/// Takes the default as an argument so the precedence can be tested under a
+/// default other than today's.
+fn resolve_telemetry_enabled(chosen: Option<bool>, file: Option<bool>, default: bool) -> bool {
+    chosen.or(file).unwrap_or(default)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5452,7 +5543,8 @@ pub struct TelemetryConfig {
 
     /// Interval in seconds for emitting transport layer metric snapshots.
     /// Set to 0 to disable transport snapshots.
-    /// Default: 30 seconds.
+    /// Default: 30 seconds. Other values are clamped to 10 seconds .. 1 day
+    /// (86400).
     #[serde(
         default = "default_transport_snapshot_interval_secs",
         rename = "transport-snapshot-interval-secs"
@@ -5549,11 +5641,11 @@ pub struct OtelArgs {
     /// `telemetry-enabled`; enabling or disabling one has no effect on the
     /// other.
     ///
-    /// `num_args`/`default_missing_value` rather than a bare flag: with an
-    /// `env` binding, clap's `SetTrue` action treats ANY value of the variable
-    /// as true, so `FREENET_OTEL_TELEMETRY_ENABLED=false` would silently turn
-    /// the exporter ON. This form accepts `--otel-telemetry-enabled`,
-    /// `--otel-telemetry-enabled=false`, and a properly parsed env value.
+    /// `num_args`/`default_missing_value` rather than a bare flag: a bare
+    /// (`SetTrue`) flag takes no value on the command line, so
+    /// `--otel-telemetry-enabled=false` would be a parse error. This form
+    /// accepts `--otel-telemetry-enabled`, `--otel-telemetry-enabled=false`,
+    /// and `FREENET_OTEL_TELEMETRY_ENABLED=true|false`.
     ///
     /// `Option` and NO `default_value`, unlike the sibling telemetry flags:
     /// with a default, "unset" and "explicitly false" are indistinguishable
@@ -10795,6 +10887,74 @@ shutdown-drain-secs = 42
         );
     }
 
+    /// A broken file written by a release before `PRESENCE_CONFIG_FORMAT`
+    /// holds keys that read as unset (its `telemetry-enabled = true` among
+    /// them), so it is not read by the plain text parse that keeps error
+    /// positions. When nothing parses, `build()` must still report where the
+    /// error is: the line and column of the bad value.
+    #[tokio::test]
+    async fn a_broken_released_config_reports_the_line_and_column_from_build() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let doc = released_config_toml_without_secret_paths().replace(
+            "max_blocking_threads = 17",
+            "max_blocking_threads = \"not a number\"",
+        );
+        assert!(
+            doc.lines().any(|l| l == "telemetry-enabled = true"),
+            "the fixture must hold a key that reads as unset, or this does not \
+             reach the fallback parse"
+        );
+        let line = doc
+            .lines()
+            .position(|l| l.starts_with("max_blocking_threads = "))
+            .unwrap()
+            + 1;
+        let column = "max_blocking_threads = ".len() + 1;
+        std::fs::write(temp_dir.path().join("config.toml"), &doc).unwrap();
+        let err = clap_bare_args(temp_dir.path())
+            .build()
+            .await
+            .expect_err("a type error must fail the build");
+        let err = format!("{err:#}");
+        assert!(
+            err.contains(&format!("line {line}, column {column}")),
+            "the error must point at line {line}, column {column}; got: {err}"
+        );
+        assert!(err.contains("max_blocking_threads"), "{err}");
+    }
+
+    /// The same broken file, also spelling a key two ways. Parsing the text
+    /// would report the duplicate spelling, which the reader resolves on its
+    /// own (`redundant_key_spellings`), instead of the real error, so the
+    /// reader reports the table-level error and its field.
+    #[tokio::test]
+    async fn a_broken_config_with_a_duplicate_spelling_reports_the_real_error() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        // The bad value is in the same flattened section as the duplicate:
+        // serde buffers that section, so a text parse meets the duplicate
+        // before the bad value.
+        let doc = released_config_toml_without_secret_paths()
+            .replace(
+                "total_bandwidth_limit = 2000002",
+                "total_bandwidth_limit = \"not a number\"",
+            )
+            .replace(
+                "bandwidth_limit = 3000001",
+                "bandwidth_limit = 3000001\nbandwidth-limit = 5000000",
+            );
+        assert!(doc.contains("total_bandwidth_limit = \"not a number\""));
+        std::fs::write(temp_dir.path().join("config.toml"), &doc).unwrap();
+        let err = clap_bare_args(temp_dir.path())
+            .build()
+            .await
+            .expect_err("a type error must fail the build");
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("not a number") && !err.contains("duplicate"),
+            "the error must name the bad value, not the duplicate spelling; got: {err}"
+        );
+    }
+
     /// The warning is the whole compensation for the precedence rule ignoring
     /// the operator's newer line, so pin what it says: both keys, both values,
     /// which one is in effect, and which line to delete.
@@ -11160,6 +11320,284 @@ shutdown-drain-secs = 42
             !args.build().await.unwrap().otel.enabled,
             "--otel-telemetry-enabled=false must override config.toml"
         );
+    }
+
+    /// `--telemetry-enabled` takes an optional value given with `=`: bare means
+    /// on, `=true`/`=false` say which. `require_equals` keeps the bare form
+    /// from swallowing the token after it, so `--telemetry-enabled local`
+    /// still reads `local` as the mode, as it did when the flag took no value.
+    #[test]
+    fn telemetry_flag_accepts_a_value_and_stays_usable_bare() {
+        use clap::Parser;
+        for (argv, want) in [
+            (&["freenet", "--telemetry-enabled"][..], true),
+            (&["freenet", "--telemetry-enabled=true"][..], true),
+            (&["freenet", "--telemetry-enabled=false"][..], false),
+        ] {
+            let parsed = ConfigArgs::try_parse_from(argv)
+                .unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"));
+            assert_eq!(parsed.telemetry.enabled, Some(want), "{argv:?}");
+        }
+        let followed = ConfigArgs::try_parse_from(["freenet", "--telemetry-enabled", "local"])
+            .expect("a bare flag followed by the mode must parse");
+        assert_eq!(followed.telemetry.enabled, Some(true));
+        assert!(
+            matches!(followed.mode, Some(OperationMode::Local)),
+            "the token after a bare --telemetry-enabled is the mode, not its value"
+        );
+        let then_flag = ConfigArgs::try_parse_from([
+            "freenet",
+            "--telemetry-enabled",
+            "--telemetry-endpoint",
+            "http://collector.example:4318",
+        ])
+        .expect("a bare flag followed by another flag must parse");
+        assert_eq!(then_flag.telemetry.enabled, Some(true));
+        assert_eq!(
+            then_flag.telemetry.endpoint.as_deref(),
+            Some("http://collector.example:4318")
+        );
+        // The value must be attached with `=`. A space-separated `false` is
+        // not this flag's value (here it is rejected as the mode), so it can
+        // never be read as an opt-out the operator did not get.
+        let spaced = ConfigArgs::try_parse_from(["freenet", "--telemetry-enabled", "false"]);
+        assert!(
+            !matches!(&spaced, Ok(args) if args.telemetry.enabled == Some(false)),
+            "`--telemetry-enabled false` must not parse as false: {spaced:?}"
+        );
+        // Unset stays `None`, so the file or the default decides. Checked on
+        // the type: an unset flag on the command line is checked in the
+        // child processes of the test below, where the env var is controlled.
+        assert_eq!(TelemetryArgs::default().enabled, None);
+    }
+
+    /// The precedence with the default injected, so it is pinned under a
+    /// default other than today's: with the default true, a file `true` and
+    /// no file at all resolve alike, which hides a merge that only ever
+    /// copies `false` from the file.
+    #[test]
+    fn telemetry_enabled_precedence_holds_under_either_default() {
+        for default in [true, false] {
+            for file in [None, Some(true), Some(false)] {
+                for chosen in [None, Some(true), Some(false)] {
+                    let want = chosen.or(file).unwrap_or(default);
+                    assert_eq!(
+                        resolve_telemetry_enabled(chosen, file, default),
+                        want,
+                        "chosen {chosen:?}, file {file:?}, default {default}"
+                    );
+                }
+            }
+            assert!(
+                resolve_telemetry_enabled(None, Some(true), false),
+                "a file `true` must turn telemetry on when the default is off"
+            );
+            assert!(
+                !resolve_telemetry_enabled(None, Some(false), true),
+                "a file `false` must turn telemetry off when the default is on"
+            );
+        }
+    }
+
+    /// Releases before `PRESENCE_CONFIG_FORMAT` wrote `telemetry-enabled =
+    /// true` unconditionally, so in such a file `true` reads as unset whatever
+    /// today's default is, and `false` is a choice. In a current file both are
+    /// choices.
+    #[test]
+    fn a_legacy_telemetry_true_is_unset_and_false_is_a_choice() {
+        for (format, value, unset) in [
+            (LEGACY_CONFIG_FORMAT, true, true),
+            (PRESENCE_CONFIG_FORMAT - 1, true, true),
+            (LEGACY_CONFIG_FORMAT, false, false),
+            (PRESENCE_CONFIG_FORMAT - 1, false, false),
+            (PRESENCE_CONFIG_FORMAT, true, false),
+            (PRESENCE_CONFIG_FORMAT, false, false),
+        ] {
+            let mut table = toml::Table::new();
+            table.insert(TELEMETRY_ENABLED_KEY.into(), toml::Value::Boolean(value));
+            let ctx = ConfigFileContext {
+                format,
+                effective_profile: MemoryProfile::Desktop,
+                effective_is_gateway: false,
+            };
+            let keys = config_file_unset_keys(&table, &ctx);
+            assert_eq!(
+                keys.keys.iter().any(|k| k == TELEMETRY_ENABLED_KEY),
+                unset,
+                "format {format}, telemetry-enabled = {value}"
+            );
+            // Read as unset by the old-default rule itself, not because it
+            // happens to equal today's default.
+            assert_eq!(
+                keys.stale.iter().any(|k| k == TELEMETRY_ENABLED_KEY),
+                unset,
+                "format {format}, telemetry-enabled = {value}: stale"
+            );
+        }
+    }
+
+    const TELEMETRY_CHILD_ENV: &str = "FREENET_TEST_TELEMETRY_ENABLED_CASE";
+    const TELEMETRY_CHILD_TEST: &str =
+        "config::tests::telemetry_enabled_precedence_is_cli_then_env_then_file_then_default";
+
+    /// `telemetry-enabled` resolves CLI, then `FREENET_TELEMETRY_ENABLED`, then
+    /// config.toml, then the default (true), in BOTH directions. An override
+    /// toward off is saved over a stored `true`; one toward on never replaces
+    /// a stored `false`. With nothing stored, the override is written only
+    /// when it is not the default. While the default
+    /// is true the file-`true` rows cannot tell the merge from the default;
+    /// `telemetry_enabled_precedence_holds_under_either_default` covers that.
+    ///
+    /// Each case runs in a child process (a re-exec of the test binary filtered
+    /// to this test) so `FREENET_TELEMETRY_ENABLED` is set or cleared there and
+    /// no other test in this process sees it.
+    ///
+    /// Case fields: `file` (`none`, `true`, `false`, or `legacy-true` /
+    /// `legacy-false`: a file below `PRESENCE_CONFIG_FORMAT`, whose `true` is
+    /// the default every such release wrote), `env` (`unset`, `true`, `false`), `cli` (`absent`, `bare`,
+    /// `=true`, `=false`), the resolved value, and the `telemetry-enabled` the
+    /// node writes back (`-` for no key).
+    #[tokio::test]
+    async fn telemetry_enabled_precedence_is_cli_then_env_then_file_then_default() {
+        if let Some(case) = std::env::var_os(TELEMETRY_CHILD_ENV) {
+            let case = case.into_string().unwrap();
+            let fields: Vec<&str> = case.split(',').collect();
+            let [file, env, cli, expect, written] = fields[..] else {
+                panic!("bad case {case:?}");
+            };
+            assert_eq!(
+                std::env::var("FREENET_TELEMETRY_ENABLED").ok().as_deref(),
+                (env != "unset").then_some(env),
+                "{case}: the parent must set the environment of this child"
+            );
+            let temp_dir = tempfile::tempdir().unwrap();
+            let dir = temp_dir.path().to_str().unwrap().to_string();
+            let argv = |cli: &str| {
+                let mut argv = vec![
+                    "freenet".to_string(),
+                    "local".to_string(),
+                    format!("--config-dir={dir}"),
+                    format!("--data-dir={dir}"),
+                    format!("--log-dir={dir}"),
+                ];
+                match cli {
+                    "absent" => {}
+                    "bare" => argv.push("--telemetry-enabled".into()),
+                    "=true" | "=false" => argv.push(format!("--telemetry-enabled{cli}")),
+                    other => panic!("bad cli {other:?}"),
+                }
+                argv
+            };
+            let parse = |argv: Vec<String>| {
+                <ConfigArgs as clap::Parser>::try_parse_from(argv)
+                    .unwrap_or_else(|e| panic!("{case}: parse failed: {e}"))
+            };
+            let config_path = temp_dir.path().join("config.toml");
+            if file != "none" {
+                // A real file for every other setting, written by this build
+                // with the CLI and environment ignored, then edited.
+                let mut seed_args = parse(argv("absent"));
+                seed_args.telemetry = Default::default();
+                seed_args.build().await.unwrap();
+                let mut table: toml::Table =
+                    toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+                let value = match file {
+                    "true" => true,
+                    "false" => false,
+                    "legacy-true" | "legacy-false" => {
+                        table.remove(CONFIG_FORMAT_KEY);
+                        file == "legacy-true"
+                    }
+                    other => panic!("bad file {other:?}"),
+                };
+                table.insert("telemetry-enabled".into(), toml::Value::Boolean(value));
+                std::fs::write(&config_path, toml::to_string(&table).unwrap()).unwrap();
+            }
+            let parsed = parse(argv(cli));
+            if cli == "absent" && env == "unset" {
+                assert_eq!(parsed.telemetry.enabled, None, "{case}: nothing chose");
+            }
+            let built = parsed.build().await.unwrap();
+            assert_eq!(
+                built.telemetry.enabled.to_string(),
+                expect,
+                "{case}: resolved telemetry.enabled"
+            );
+            let table: toml::Table =
+                toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+            assert_eq!(
+                table
+                    .get("telemetry-enabled")
+                    .map_or("-".to_string(), ToString::to_string),
+                written,
+                "{case}: telemetry-enabled written to config.toml"
+            );
+            return;
+        }
+        let exe = if cfg!(target_os = "linux") {
+            std::path::PathBuf::from("/proc/self/exe")
+        } else {
+            std::env::current_exe().expect("test binary path")
+        };
+        // file, env, cli, resolved, written
+        let cases = [
+            // Default: on, and a node that chose nothing writes nothing.
+            "none,unset,absent,true,-",
+            // The file alone, both ways.
+            "true,unset,absent,true,true",
+            "false,unset,absent,false,false",
+            // A pre-format-3 file's `true` is the default those releases
+            // wrote, not a choice: it resolves to the default and is dropped.
+            // Its `false` was always chosen and is kept.
+            "legacy-true,unset,absent,true,-",
+            "legacy-false,unset,absent,false,false",
+            // Nothing stored, so a command line value is saved (#4275) when
+            // it is not the default.
+            "legacy-true,unset,=false,false,false",
+            // The CLI beats the file both ways. Toward on it is for this run
+            // only: a stored opt-out is written back. Toward off it is saved.
+            "false,unset,bare,true,false",
+            "false,unset,=true,true,false",
+            "true,unset,=false,false,false",
+            "true,unset,bare,true,true",
+            // The environment beats the file both ways, saved only toward off.
+            "true,false,absent,false,false",
+            "false,true,absent,true,false",
+            // The environment and the file agree.
+            "true,true,absent,true,true",
+            "false,false,absent,false,false",
+            // The environment alone: saved when it is not the default.
+            "none,false,absent,false,false",
+            "none,true,absent,true,-",
+            // The CLI beats the environment.
+            "none,false,=true,true,-",
+            "none,false,bare,true,-",
+            "none,true,=false,false,false",
+        ];
+        for case in cases {
+            let env = case.split(',').nth(1).unwrap();
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", "--test-threads=1", TELEMETRY_CHILD_TEST])
+                .env(TELEMETRY_CHILD_ENV, case);
+            if env == "unset" {
+                cmd.env_remove("FREENET_TELEMETRY_ENABLED");
+            } else {
+                cmd.env("FREENET_TELEMETRY_ENABLED", env);
+            }
+            let output = cmd.output().expect("re-exec the test binary");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "{case}: child failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            // libtest exits 0 when its filter matches nothing: fail closed on a
+            // rename.
+            assert!(
+                stdout.contains("1 passed"),
+                "the child must have run {TELEMETRY_CHILD_TEST}.\nstdout:\n{stdout}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -14374,6 +14812,80 @@ shutdown-drain-secs = 42
             hosting_disk_legacy_default: false, // #[serde(skip)] per-boot record
             config_read_fallback: None, // #[serde(skip)] per-boot record
             persist_failed: None,      // #[serde(skip)] per-boot record
+        }
+    }
+
+    /// `freenet service report` redaction (#6516), against every key the node
+    /// writes: each is classified on purpose (allowlisted, or listed as
+    /// redacted with a reason), no seeded identifying value survives, and
+    /// every allowlist entry is a key the node really writes, so a renamed
+    /// field cannot leave a dead entry behind while its new name goes
+    /// unreviewed.
+    #[tokio::test]
+    async fn report_redaction_classifies_every_emitted_key() {
+        use report_redaction::{
+            KNOWN_REDACTED_CONFIG_KEYS, LOCAL_ONLY_ADDRESS_KEYS, REDACTED, SAFE_CONFIG_KEYS,
+            normalize_config_key, redact_config,
+        };
+        let temp_dir = tempfile::tempdir().unwrap();
+        let base = clap_bare_args(temp_dir.path()).build().await.unwrap();
+        let seeded = config_with_every_field_seeded(&base);
+        let emitted = toml::to_string(&seeded).unwrap();
+        let emitted_keys: Vec<String> = toml::from_str::<toml::Table>(&emitted)
+            .unwrap()
+            .keys()
+            .map(|k| normalize_config_key(k))
+            .collect();
+        let known_redacted: Vec<&str> =
+            KNOWN_REDACTED_CONFIG_KEYS.iter().map(|(k, _)| *k).collect();
+
+        for key in &emitted_keys {
+            let classes = [
+                SAFE_CONFIG_KEYS.contains(&key.as_str()),
+                LOCAL_ONLY_ADDRESS_KEYS.contains(&key.as_str()),
+                known_redacted.contains(&key.as_str()),
+            ];
+            assert_eq!(
+                classes.iter().filter(|c| **c).count(),
+                1,
+                "`{key}` must be in exactly one of SAFE_CONFIG_KEYS, \
+                 LOCAL_ONLY_ADDRESS_KEYS and KNOWN_REDACTED_CONFIG_KEYS \
+                 (in: {classes:?})"
+            );
+        }
+        for key in SAFE_CONFIG_KEYS.iter().chain(LOCAL_ONLY_ADDRESS_KEYS) {
+            assert!(
+                emitted_keys.iter().any(|k| k == key),
+                "allowlisted `{key}` is not a key the node writes"
+            );
+        }
+
+        let out = redact_config(&emitted);
+        let table: toml::Table = toml::from_str(&out).unwrap();
+        for (key, value) in &table {
+            let key = normalize_config_key(key);
+            if known_redacted.contains(&key.as_str()) {
+                assert_eq!(value.as_str(), Some(REDACTED), "`{key}`:\n{out}");
+            }
+        }
+        let temp_path = temp_dir.path().to_string_lossy().to_string();
+        for seeded_value in [
+            "10.1.2.3",
+            "10.1.2.4",
+            "40001",
+            "40002",
+            "1.2.3.4",
+            "9.9.9.9",
+            "my-host",
+            "10.0.0.0/8",
+            "example.org",
+            "example.invalid",
+            temp_path.as_str(),
+        ] {
+            assert!(
+                !out.contains(seeded_value),
+                "`{seeded_value}` survived:\n{out}"
+            );
         }
     }
 

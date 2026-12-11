@@ -113,14 +113,28 @@ impl DelegateStore {
 
         // Phase 1: Load index from ReDb (primary store)
         match db.load_all_delegate_index() {
-            Ok(entries) => {
-                for (delegate_key, code_hash) in entries {
+            Ok(mut index) => {
+                for (delegate_key, code_hash) in index.rows.drain(..) {
                     key_to_code_part.insert(delegate_key, code_hash);
                 }
                 tracing::debug!(
                     "Loaded {} delegate index entries from ReDb",
                     key_to_code_part.len()
                 );
+                // A corrupted index row stays in ReDb. A row with a 64-byte
+                // key and a bad value is rewritten by Phase 2 for a delegate
+                // whose `.reg` is readable, and otherwise registration checks
+                // read it as unknown, not as unregistered. A row whose key has
+                // the wrong length names no delegate, so a lookup by the real
+                // key finds nothing, as before such rows were reported.
+                if !index.corrupted.is_empty() {
+                    tracing::warn!(
+                        skipped = index.corrupted.len(),
+                        rows = %index.describe_corrupted(),
+                        "Skipped corrupted delegate index rows while loading the \
+                         delegate index"
+                    );
+                }
             }
             Err(e) => {
                 tracing::warn!("Failed to load delegate index from ReDb: {e}");
@@ -840,6 +854,105 @@ mod test {
 
     async fn create_test_db(path: &std::path::Path) -> Storage {
         Storage::new(path).await.expect("failed to create test db")
+    }
+
+    /// Startup loads every valid delegate index row when the index also holds
+    /// corrupted rows (a value or a key of the wrong length), and leaves the
+    /// corrupted rows in ReDb.
+    #[tokio::test]
+    async fn startup_loads_valid_delegate_rows_and_keeps_corrupted_ones()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let delegate_dir = temp_dir.path().join("delegates-corrupted-index-test");
+        std::fs::create_dir_all(&delegate_dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+
+        let valid = DelegateKey::new([0x4D; 32], CodeHash::new([0x4E; 32]));
+        db.store_delegate_index(&valid, valid.code_hash())?;
+        db.insert_raw_delegate_index_row(&[0x4D; 64], &[1u8, 2])?;
+        db.insert_raw_delegate_index_row(&[0x4E; 10], &[0x4E; 32])?;
+        let expected_corrupted = db.load_all_delegate_index()?.corrupted;
+        assert_eq!(expected_corrupted.len(), 2);
+
+        let store = DelegateStore::new(delegate_dir, 10_000, db.clone())?;
+
+        assert_eq!(store.code_hash_from_key(&valid), Some(*valid.code_hash()));
+        let index = db.load_all_delegate_index()?;
+        assert_eq!(
+            index.corrupted, expected_corrupted,
+            "the corrupted rows must stay in ReDb"
+        );
+        assert_eq!(index.rows.len(), 1);
+        Ok(())
+    }
+
+    /// Two registered delegates with persisted subscriptions, whose index rows
+    /// are then corrupted: one still has its `.reg`, the other does not.
+    /// Startup rewrites the first row from its `.reg` and keeps the second
+    /// corrupted row, and the boot restore that follows keeps the persisted
+    /// subscriptions of both.
+    #[tokio::test]
+    async fn a_corrupted_delegate_row_keeps_its_persisted_subscriptions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::wasm_runtime::delegate_subscriptions::{
+            Durability, remove_delegate, restore_from_storage, subscribe,
+        };
+        let temp_dir = tempfile::tempdir()?;
+        let delegate_dir = temp_dir.path().join("delegates-corrupted-row-subs-test");
+        std::fs::create_dir_all(&delegate_dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = DelegateStore::new(delegate_dir.clone(), 10_000, db.clone())?;
+
+        let with_reg = honest_delegate(vec![0x4F, 0xD1, 0x7C, 0x02], vec![0x4F]);
+        let no_reg = honest_delegate(vec![0x4F, 0xD1, 0x7C, 0x03], vec![0x4F]);
+        store.store_delegate(with_reg.clone())?;
+        store.store_delegate(no_reg.clone())?;
+        drop(store);
+        std::fs::remove_file(
+            delegate_dir
+                .join(no_reg.key().encode())
+                .with_extension("reg"),
+        )?;
+        let contract = freenet_stdlib::prelude::ContractInstanceId::new([0x4F; 32]);
+        for d in [&with_reg, &no_reg] {
+            subscribe(contract, d.key(), Durability::Persist(&db));
+            let mut row = [0u8; 64];
+            row[..32].copy_from_slice(d.key().bytes());
+            row[32..].copy_from_slice(d.key().code_hash().as_ref());
+            db.insert_raw_delegate_index_row(&row, &[1u8, 2])?;
+            // The process exits: only the durable table is left.
+            remove_delegate(d.key(), Durability::InMemoryOnly);
+        }
+
+        let store = DelegateStore::new(delegate_dir, 10_000, db.clone())?;
+        assert_eq!(
+            db.get_delegate_index(with_reg.key())?,
+            Some(*with_reg.code_hash()),
+            "the .reg must rewrite the corrupted row"
+        );
+        assert!(
+            db.get_delegate_index(no_reg.key()).is_err(),
+            "without a .reg the corrupted row must stay"
+        );
+        assert!(store.code_hash_from_key(no_reg.key()).is_none());
+
+        let mut restored = restore_from_storage(&db);
+        restored.sort_by(|x, y| x.1.bytes().cmp(y.1.bytes()));
+        let mut expected = vec![
+            (contract, with_reg.key().clone()),
+            (contract, no_reg.key().clone()),
+        ];
+        expected.sort_by(|x, y| x.1.bytes().cmp(y.1.bytes()));
+        assert_eq!(restored, expected);
+        assert_eq!(
+            db.load_delegate_subscriptions(usize::MAX)?.valid.len(),
+            2,
+            "no persisted subscription may be deleted"
+        );
+        for d in [&with_reg, &no_reg] {
+            remove_delegate(d.key(), Durability::InMemoryOnly);
+        }
+        Ok(())
     }
 
     /// An honestly-built delegate: `Delegate::from((code, params))` derives the

@@ -2063,16 +2063,41 @@ rather than on the shape of the alarm.
 | `GitHub never reported vX as latest: … last named '<tag>', then answered none of the last N probe(s) with a release redirect … while THIS RUNNER could still connect` | 1 | 🚨 loud | GitHub answered, then the endpoint stopped answering with a redirect while the runner could still connect: the endpoint went bad. Node not started. | Check the endpoint by hand as above. |
 | `UNVERIFIED (ENVIRONMENTAL): … last named '<tag>', then this runner lost its connection to it` | 75 | ⚠️ quiet | GitHub answered, then the runner's network went for the rest of the wait, and no answer naming another tag came later than 120s in (which would have been the loud row above). Node not started, nothing learned. | Re-run the job. |
 | `UNVERIFIED (ENVIRONMENTAL): no probe of … releases/latest produced a release tag … and after every one of them this runner also failed to connect to it` | 75 | ⚠️ quiet | The runner could not connect to GitHub after any probe of the wait. Node not started, nothing learned. | Re-run the job. |
+| `detection never converged: vP read its own version (P) as the latest release N time(s) over Ss` or `the installer's latest-release check never converged: …` | 1 | 🚨 loud | The previous release kept reading its own version as latest (the node's startup check, or `freenet update`) after Gate B re-checked `releases/latest` before every retry, for the whole stale-read window (`CANARY_STALE_LATEST_WINDOW_SECS`, 150s). A CDN race clears inside that window, so this is most likely a real fault: every node on the previous release would stay put. | Read the `STALE READ` lines and the node evidence. Treat as case 3. |
+| `GitHub never reported vX as latest again: …` or a "GitHub never reported" message containing `Gate B had already run vP` | 1 | 🚨 loud | The previous release read its own version as latest, and the re-check of `releases/latest` before the retry then failed (stale tag, error, or no network). Never 75: a node already ran and read the previous release, so the run is not "nothing learned". | Re-run. If it recurs, read the `STALE READ` lines. |
+| `::warning::Gate B passed after N stale read(s) of releases/latest` (job green) | 0 | none | The previous release read its own version as latest N time(s), and a retry inside the window then passed. Expected occasionally from GitHub's CDN. | Nothing for this release. If the warning appears on **consecutive** releases, suspect the previous release's detection or installer reading its own version some of the time. |
 | Anything naming a specific detection or install failure | 1 | 🚨 loud | The real thing. See case 3. | See case 3. |
 
-**The residual from #5715.** The latest-release wait requires three consecutive
-answers naming the release before the node boots, which removed the v0.2.136 and
-v0.2.140 false failures. It cannot rule out the node's own request landing on a
-stale CDN edge seconds later. That shows up as `compared against the WRONG
-release` or `did NOT decide to update`, with the node's logged `latest=` equal to
-the PREVIOUS version. Gate B does not retry it (a retry would let an intermittent
-real fault pass). If the job log shows the wait succeeded and the node still read
-the previous tag, re-run once. If it recurs, treat it as real.
+**The stale-read window (v0.2.176).** The latest-release wait requires three
+consecutive answers naming the release before the node boots, which removed the
+v0.2.136 and v0.2.140 false failures. It cannot rule out the node's own request
+landing on a stale CDN edge seconds later, and on v0.2.176 (2026-12-10) that
+happened: three probes named v0.2.176, and the node's request one second later
+got 0.2.175. `freenet update` reads the same endpoint, so the staged install and
+the fallback install can hit the same race; there it shows as exit 2 ("already
+up to date") with the binary still on the previous version.
+
+So when the previous release reads exactly its OWN version as latest, Gate B logs
+a `STALE READ` line, re-checks `releases/latest`, and retries that step (a fresh
+node boot, or `freenet update` from the restored node state, so the staged
+download is still the one installed). The retries share one window,
+`CANARY_STALE_LATEST_WINDOW_SECS` (150s), counted from the first stale read and
+never reset; when it is used up the gate fails with "never converged". Any other
+wrong version (a constant, a truncated tag) still fails at once, as does any
+other installer exit, or exit 2 with the version changed or with the #6664
+"auto-update is disabled" text. The node-boot retry needs the observed-latest
+log line, so it applies only when the previous release is 0.2.125 or newer;
+before that, a stale node read shows as `did NOT decide to update` and is not
+retried. The `freenet update` retries apply to any previous release. Once a
+stale read has happened, a run that ends without a verdict is never reported
+as environmental (exit 75): it is loud, because a previous release that always
+reads its own version looks the same.
+
+The residual, stated plainly: a previous release whose detection reads its own
+version only SOMETIMES (probability p per read) now passes when any of its k
+reads in the window comes out right, probability 1 - p^k, with k about 4 at the
+defaults. That is why a pass that used the window emits a `::warning::` (see the
+table): the same warning on consecutive releases is the signal.
 
 **The trap this table exists to remove.** An earlier version of this section said
 a fetch failure always gives exit 75 and the quiet ⚠️, and told the reader that
@@ -2096,7 +2121,9 @@ starts the node, so the rest of this paragraph is about the first two). The prev
 release's binary retries its startup fetch zero times, so a single bad moment on
 the network is enough to produce the first. Gate B retries (`CANARY_ATTEMPTS`, 2
 by default) and only reports this if every attempt lands the same way AND this
-runner also cannot reach the endpoint. The job stays red: unverified is not
+runner also cannot reach the endpoint. Boots retried after a stale read (above)
+do not consume `CANARY_ATTEMPTS`: they are bounded by the stale-read window
+instead, and are never counted toward this classification. The job stays red: unverified is not
 verified. Adding a retry to the node's own fetch
 (`crates/core/src/bin/commands/auto_update.rs`) would shrink the class, but only
 for releases published after that lands, since Gate B always drives an

@@ -69,6 +69,7 @@ pub(crate) async fn start_client_put(
     htl: usize,
     subscribe: bool,
     blocking_subscribe: bool,
+    client_put_permit: Option<crate::client_events::client_put_admission::ClientPutPermit>,
 ) -> Result<Transaction, OpError> {
     // Phase 7 egress self-block (#4300): refuse to originate a PUT for
     // a contract this node has banned, BEFORE spawning the driver. The
@@ -114,7 +115,12 @@ pub(crate) async fn start_client_put(
     // concurrent relay SUBSCRIBE on this node waits for it (#6513). Passed
     // into `run_client_put` so it drops before `maybe_subscribe_child` (which
     // can block for minutes under `blocking_subscribe`).
-    let inflight_put_guard = op_manager.track_inflight_put(*contract.key().id());
+    let mut inflight_put_guard = op_manager.track_inflight_put(*contract.key().id());
+    // The client's streaming-PUT permit (#6679) is released with this guard:
+    // before the follow-up subscription, or when the driver ends.
+    if let Some(permit) = client_put_permit {
+        inflight_put_guard.hold_client_put_permit(permit);
+    }
     GlobalExecutor::spawn(async move {
         let _inflight_guard = inflight_guard;
         // Lets the streaming phases extend this op's shutdown-drain
@@ -885,10 +891,7 @@ async fn drive_client_put_inner(
     // Keeping the estimate inline (rather than threading a `bool` out
     // of `compute_put_attempt_timeout`) makes the streaming decision
     // visible at the driver-construction call site.
-    let payload_size_estimate = value
-        .size()
-        .saturating_add(contract.data().len())
-        .saturating_add(contract.params().size());
+    let payload_size_estimate = client_put_payload_size(&value, &contract);
     let is_streaming = crate::operations::should_use_streaming(
         op_manager.streaming_threshold,
         payload_size_estimate,
@@ -1790,10 +1793,7 @@ enum PutProbeOutcome {
 /// Bytes a full-state PUT ships: the state plus the contract's code and
 /// parameters.
 fn full_state_put_bytes(value: &WrappedState, contract: &ContractContainer) -> u64 {
-    value
-        .size()
-        .saturating_add(contract.data().len())
-        .saturating_add(contract.params().size()) as u64
+    client_put_payload_size(value, contract) as u64
 }
 
 /// Whether a holder-found summary-first PUT ships its full state through the
@@ -1970,11 +1970,19 @@ fn compute_put_attempt_timeout(
     value: &WrappedState,
     contract: &ContractContainer,
 ) -> std::time::Duration {
-    let payload_size_estimate = value
+    let payload_size_estimate = client_put_payload_size(value, contract);
+    crate::operations::streaming_aware_attempt_timeout(streaming_threshold, payload_size_estimate)
+}
+
+/// The payload size a client PUT's streaming decision is made on: state plus
+/// contract code plus parameters. One definition, shared by the driver's
+/// timeout and retry budget and by the client-side streaming-PUT admission
+/// (#6679), so all of them agree on which PUTs stream.
+pub(crate) fn client_put_payload_size(value: &WrappedState, contract: &ContractContainer) -> usize {
+    value
         .size()
         .saturating_add(contract.data().len())
-        .saturating_add(contract.params().size());
-    crate::operations::streaming_aware_attempt_timeout(streaming_threshold, payload_size_estimate)
+        .saturating_add(contract.params().size())
 }
 
 // --- Peer advance ---
@@ -9134,6 +9142,56 @@ mod tests {
             .find("#[cfg(test)]\nmod tests {")
             .expect("file must have a #[cfg(test)] test module");
         &FULL[..cutoff]
+    }
+
+    /// #6679: the client's streaming-PUT permit rides on `inflight_put_guard`,
+    /// so every place `drive_client_put_inner` hands off to a follow-up
+    /// subscription (`maybe_subscribe_child`, directly or through
+    /// `publish_locally_stored_put`) must drop the guard first. Otherwise a
+    /// `blocking_subscribe` PUT holds one of its client's 4 permits for
+    /// minutes after the PUT itself finished.
+    #[test]
+    fn client_put_drops_inflight_guard_before_every_follow_up_subscription() {
+        let prod = production_source();
+        let body = without_line_comments(extract_fn_body(prod, "async fn drive_client_put_inner("));
+        let drop_stmt = "drop(inflight_put_guard.take());";
+        let mut calls = 0;
+        for call in ["maybe_subscribe_child(", "publish_locally_stored_put("] {
+            for (at, _) in body.match_indices(call) {
+                let line_start = body[..at].rfind('\n').map_or(0, |n| n + 1);
+                let prefix = body[line_start..at].trim();
+                // Statement position: a bare call, `.await`ed or returned.
+                if !(prefix.is_empty() || prefix == "return Ok(") {
+                    continue;
+                }
+                calls += 1;
+                let drop_at = body[..at].rfind(drop_stmt).unwrap_or_else(|| {
+                    panic!("`{call}` at byte {at} of drive_client_put_inner has no guard drop before it")
+                });
+                // The drop must be in the call's own block or an enclosing
+                // one: no `}` between them may close the block the drop is in.
+                let mut depth = 0i32;
+                for c in body[drop_at..at].chars() {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                    assert!(
+                        depth >= 0,
+                        "`{call}` at byte {at} of drive_client_put_inner must be \
+                         preceded in its own block by `{drop_stmt}`; the nearest \
+                         drop is in a block that has already closed"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            calls, 4,
+            "expected the four follow-up-subscription hand-offs in \
+             drive_client_put_inner; if one was added or removed, check its \
+             guard drop and update this count"
+        );
     }
 
     /// Isolate a named fn's body by brace-matching from its opening `{`
@@ -19503,6 +19561,13 @@ mod relay_probe_admission_tests {
             crate::operations::test_utils::make_test_contract(b"inflight-guard-client-put");
         let client_id = *client_contract.key().id();
         let tx_client = Transaction::new::<PutMsg>();
+        // #6679: the client's streaming-PUT permit goes to the driver.
+        let permit_client = crate::client_events::ClientId::next();
+        let permit = op_manager
+            .client_put_admission
+            .acquire(permit_client, client_id)
+            .await
+            .expect("free permit");
         start_client_put(
             op_manager.clone(),
             tx_client,
@@ -19512,12 +19577,20 @@ mod relay_probe_admission_tests {
             3,
             false,
             false,
+            Some(permit),
         )
         .await
         .expect("start_client_put starts");
         assert!(
             op_manager.has_inflight_put(&client_id),
             "start_client_put must track inflight_puts before spawn"
+        );
+        assert_eq!(
+            op_manager.client_put_admission.tracked_clients(),
+            1,
+            "start_client_put must hand the client's streaming-PUT permit to \
+             the spawned driver (#6679); dropping it here would let the \
+             client start every PUT at once"
         );
     }
 

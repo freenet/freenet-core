@@ -1303,6 +1303,48 @@ pub(crate) fn should_spawn_secret_snapshot_sweep(disable_env: Option<&std::ffi::
     disable_env.is_none()
 }
 
+/// The delegates the sweep treats as registered, or `None` to treat every
+/// delegate equally when the delegate index cannot be read.
+///
+/// A corrupted row whose key has the normal 64-byte shape still names its
+/// delegate in the key's first 32 bytes, so that delegate counts as
+/// registered and does not lose its snapshots first. A row whose key has
+/// another length names no delegate and is ignored, as it was before
+/// corrupted rows were reported. Treating every delegate equally instead
+/// would let one stray row, which nothing ever overwrites, turn off
+/// registered-first eviction on every pass.
+fn registered_delegates(storage: &Storage) -> Option<HashSet<[u8; 32]>> {
+    match storage.load_all_delegate_index() {
+        Ok(index) => {
+            if !index.corrupted.is_empty() {
+                tracing::debug!(
+                    corrupted = index.corrupted.len(),
+                    "secret snapshot sweep: delegate index has corrupted rows; \
+                     counting each 64-byte-key row's delegate as registered"
+                );
+            }
+            let valid = index
+                .rows
+                .into_iter()
+                .filter_map(|(k, _)| <[u8; 32]>::try_from(k.bytes()).ok());
+            let corrupted = index
+                .corrupted
+                .iter()
+                .filter(|row| row.key.len() == 64)
+                .filter_map(|row| <[u8; 32]>::try_from(&row.key[..32]).ok());
+            Some(valid.chain(corrupted).collect())
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "secret snapshot sweep: failed to load delegate index; \
+                 treating all delegates equally for this pass"
+            );
+            None
+        }
+    }
+}
+
 /// Spawn the delayed-startup, periodic background secret snapshot maintenance
 /// sweep. Returns `None` when `FREENET_DISABLE_SECRET_SNAPSHOTS` is set.
 ///
@@ -1346,22 +1388,7 @@ pub fn spawn_secret_snapshot_sweep(
             let storage = db.clone();
             let policy_for_pass = policy.clone();
             let result = tokio::task::spawn_blocking(move || {
-                let registered: Option<HashSet<[u8; 32]>> = match storage.load_all_delegate_index()
-                {
-                    Ok(rows) => Some(
-                        rows.into_iter()
-                            .filter_map(|(k, _)| <[u8; 32]>::try_from(k.bytes()).ok())
-                            .collect(),
-                    ),
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "secret snapshot sweep: failed to load delegate index; \
-                             treating all delegates equally for this pass"
-                        );
-                        None
-                    }
-                };
+                let registered = registered_delegates(&storage);
                 // Release the ReDb `Storage` clone before walking and unlinking
                 // snapshot files so a mid-sweep shutdown does not hold the
                 // database lock for the duration of the filesystem pass.
@@ -2783,6 +2810,30 @@ mod tests {
         assert!(!should_spawn_secret_snapshot_sweep(Some(OsStr::new(""))));
         assert!(!should_spawn_secret_snapshot_sweep(Some(OsStr::new("1"))));
         assert!(!should_spawn_secret_snapshot_sweep(Some(OsStr::new("0"))));
+    }
+
+    /// A corrupted delegate row with a 64-byte key still names its delegate,
+    /// which stays in the registered set; a row with a key of another length
+    /// names none and is ignored. Neither makes the sweep give up on the set.
+    #[tokio::test]
+    async fn registered_delegates_counts_a_corrupted_rows_named_delegate() {
+        use freenet_stdlib::prelude::{CodeHash, DelegateKey};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Storage::new(dir.path()).await.unwrap();
+        let valid = DelegateKey::new([0x3D; 32], CodeHash::new([0x3E; 32]));
+        db.store_delegate_index(&valid, valid.code_hash()).unwrap();
+
+        let registered = registered_delegates(&db).expect("index readable");
+        assert_eq!(registered, HashSet::from([[0x3D; 32]]));
+
+        db.insert_raw_delegate_index_row(&[0x3F; 64], &[1u8, 2])
+            .unwrap();
+        db.insert_raw_delegate_index_row(&[0x40; 10], &[0u8; 32])
+            .unwrap();
+        assert_eq!(
+            registered_delegates(&db),
+            Some(HashSet::from([[0x3D; 32], [0x3F; 32]]))
+        );
     }
 
     #[tokio::test]
