@@ -118,7 +118,7 @@ mod tests {
 
     /// Source pins: every recording site must stay wired.
     #[test]
-    fn call_sites_record() {
+    fn hole_punch_site_records() {
         let hp = include_str!("../transport/connection_handler.rs");
         let marker = "Outbound handshake failed: max connection attempts reached";
         let at = hp.find(marker).expect("hole-punch deadline site moved");
@@ -127,6 +127,10 @@ mod tests {
             tail.contains("crate::node::join_failure::record_hole_punch_deadline()"),
             "hole-punch deadline no longer counted"
         );
+    }
+
+    #[test]
+    fn connect_rejected_site_records() {
         let cr = include_str!("../operations/connect/op_ctx_task.rs");
         let marker = "connect driver: explicit rejection from relay";
         let at = cr.find(marker).expect("CONNECT rejected site moved");
@@ -135,6 +139,10 @@ mod tests {
             tail.contains("crate::node::join_failure::record_connect_rejected()"),
             "CONNECT rejection no longer counted"
         );
+    }
+
+    #[test]
+    fn totals_exported_on_router_snapshot() {
         let ring = include_str!("../ring.rs");
         assert!(
             ring.contains(
