@@ -108,6 +108,14 @@ fn build_get_success_line(snap: &network_status::NetworkStatusSnapshot) -> Strin
     )
 }
 
+/// Shared check for whether any recorded gateway failure is a version mismatch,
+/// used by both the Diagnostics status card and the Apps tab status notice.
+pub(super) fn has_version_mismatch(snap: &network_status::NetworkStatusSnapshot) -> bool {
+    snap.failures
+        .iter()
+        .any(|f| f.reason_html.contains("Version mismatch"))
+}
+
 pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
     let Some(snap) = snap else {
         return r#"<div class="card">
@@ -159,11 +167,7 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
             </div>"#
             .to_string(),
         network_status::HealthLevel::Trouble => {
-            let has_version_mismatch = snap
-                .failures
-                .iter()
-                .any(|f| f.reason_html.contains("Version mismatch"));
-            let detail = if has_version_mismatch {
+            let detail = if has_version_mismatch(snap) {
                 "Version mismatch — update required"
             } else {
                 "Unable to connect — check firewall and network settings"
@@ -177,10 +181,12 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         }
     };
 
-    // Contract-compile isolation was requested but is not running: the node
+    // Contract-compile isolation the operator chose is not running: the node
     // compiles contract code without its hard limits. Said on the page so it is
-    // not found only in a log.
-    let health_banner = if snap.compile_isolation_degraded {
+    // not found only in a log. A node that cannot run the DEFAULT mode (a small
+    // or unreadable memory limit) gets no banner: it asked for nothing, and the
+    // `compile_isolation_degraded` gauge and one log warning still record it.
+    let health_banner = if snap.compile_isolation_degraded && snap.compile_isolation_explicit {
         format!(
             r#"{health_banner}<div class="health-banner health-degraded">
                     <span class="health-icon">&#x26A0;</span>
@@ -210,7 +216,7 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
     // External address info (shown once discovered via NAT traversal)
     let external_addr_html = if let Some(addr) = snap.external_address {
         format!(
-            r#"<p class="external-addr">External address: <code>{ip}</code> &mdash; UDP port: <code>{port}</code></p>"#,
+            r#"<p class="external-addr">External address: <code>{ip}</code> &mdash; UDP port: <code>{port}</code></p><p class="muted-hint">Peers you connect to can see your IP address, and the Peers list below shows theirs. Freenet is not an anonymity network. <a href="https://freenet.org/about/faq/#does-freenet-provide-anonymity-like-tor-or-i2p" target="_blank" rel="noopener noreferrer">Learn more</a>.</p>"#,
             ip = addr.ip(),
             port = addr.port(),
         )
@@ -456,12 +462,20 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         };
 
         format!(
-            r#"<p class="nat-stat{class}">NAT hole punching: {s}/{a} successful{recent} {verdict}</p>{extra}"#,
+            r#"<p class="nat-stat{class}">NAT hole punching: {s}/{a} successful{recent} {verdict}</p>{note}{extra}"#,
             class = class,
             s = snap.nat_stats.successes,
             a = snap.nat_stats.attempts,
             recent = recent,
             verdict = verdict,
+            // Only when some attempts failed but not all: with no failures the
+            // note would describe something that did not happen, and when all
+            // failed the port-forward advice applies instead.
+            note = if all_failed || snap.nat_stats.successes >= snap.nat_stats.attempts {
+                ""
+            } else {
+                r#"<p class="muted-hint">Failed attempts are normal: many peers sit behind routers that block unsolicited connections, and your node keeps trying others.</p>"#
+            },
             extra = extra,
         )
     } else if snap.open_connections == 0 {
@@ -1320,7 +1334,7 @@ pub fn build_ring_svg(
             svg,
             "<g class=\"ring-self\"><title>You (loc {own_loc:.4})</title><circle cx=\"{ox:.1}\" cy=\"{oy:.1}\" r=\"6\" class=\"you-dot\"/><text x=\"{lx:.1}\" y=\"{ly:.1}\" text-anchor=\"middle\" class=\"you-label\">YOU</text></g>",
             lx = ox,
-            ly = oy + 18.0,
+            ly = oy + 20.0,
         )
         .ok();
     }
@@ -1607,9 +1621,22 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
              back under.",
         });
     }
+    if let Some(u) = axis_utilisation(h.tier0_contract_count, h.tier0_count_cap) {
+        axes.push(LimitAxis {
+            name: "tier-0 contracts",
+            kind: CeilingKind::Cache,
+            utilisation: u,
+            detail: format!("{} of {}", h.tier0_contract_count, h.tier0_count_cap),
+            tooltip: "Hard bound on unsubscribed (Tier 0) hosted contracts derived from \
+             protocol digest and advertisement limits. Subscribed contracts are never \
+             counted against this ceiling.",
+            over_note: "Over the Tier-0 count bound; the node is pacing down lowest-value \
+             unsubscribed contracts across sweeps while keeping subscribed copies.",
+        });
+    }
     // Cost pressure (#4861) is deliberately absent: it is a sustained-rate
     // condition on a single offending contract, not a utilisation ratio, so it
-    // has no comparable denominator to rank against these three.
+    // has no comparable denominator to rank against these four.
     //
     // The closest axis is always shown. Any OTHER axis that is in a warning
     // state is shown as well: a cache axis renders neutral however full it is,
@@ -1804,31 +1831,37 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
         h.evictions_by_axis[crate::ring::ResourceAxis::FanoutBandwidthBytesPerSec.index()],
     )
     .saturating_add(h.evictions_by_axis[crate::ring::ResourceAxis::UpdateMsgRatePerSec.index()]);
+    let tier0_count_evictions =
+        h.evictions_by_axis[crate::ring::ResourceAxis::Tier0ContractCount.index()];
     let alt_skill_display = match h.alt_retrievability_skill {
         Some(skill) => format!("{skill:+.2} ({} obs)", h.alt_retrievability_samples),
         None => format!("warming up ({} obs)", h.alt_retrievability_samples),
     };
     let active_shadow_axes = h.shadow_prices.iter().filter(|&&p| p > 0.0).count();
     let shadow_tooltip = format!(
-        "Lagrangian dual shadow prices [disk={:.3e}, mem={:.3e}, cpu={:.3e}, bw={:.3e}, msgs={:.3e}]. \
-         All zero when all 5 ceilings have headroom.",
-        h.shadow_prices[0],
-        h.shadow_prices[1],
-        h.shadow_prices[2],
-        h.shadow_prices[3],
-        h.shadow_prices[4],
+        "Lagrangian dual shadow prices [disk={:.3e}, mem={:.3e}, cpu={:.3e}, bw={:.3e}, msgs={:.3e}, tier0_count={:.3e}]. \
+         Victim tiers [unsub={}, down_sub={}, local_sub={}]. All shadow prices zero when all 6 ceilings have headroom.",
+        h.shadow_prices[crate::ring::ResourceAxis::DiskBytes.index()],
+        h.shadow_prices[crate::ring::ResourceAxis::ResidentMemBytes.index()],
+        h.shadow_prices[crate::ring::ResourceAxis::UpdateCpuMicrosPerSec.index()],
+        h.shadow_prices[crate::ring::ResourceAxis::FanoutBandwidthBytesPerSec.index()],
+        h.shadow_prices[crate::ring::ResourceAxis::UpdateMsgRatePerSec.index()],
+        h.shadow_prices[crate::ring::ResourceAxis::Tier0ContractCount.index()],
+        h.evictions_by_tier[crate::ring::SubscriptionTier::Unsubscribed.index()],
+        h.evictions_by_tier[crate::ring::SubscriptionTier::DownstreamSubscribed.index()],
+        h.evictions_by_tier[crate::ring::SubscriptionTier::LocalSubscribed.index()],
     );
 
     format!(
         r##"<div class="card">
             <div class="card-header"><h2>Unified hosting decision</h2></div>
-            <p class="empty" style="margin: 0.2rem 0.9rem 0.4rem; font-size: 0.82rem; color: var(--text-muted, #888);">Retention uses one unified 5-axis optimization decision across contract state bytes on disk, the memory hosted contracts hold in RAM, and ongoing update work (CPU, fan-out bandwidth, and update message rate). When all ceilings have headroom, zero contracts are evicted. Under pressure, unsubscribed contracts are ranked by expected retrievability loss minus shadow-priced resource cost, while subscribed contracts stay protected in higher priority tiers.</p>
+            <p class="empty" style="margin: 0.2rem 0.9rem 0.4rem; font-size: 0.82rem; color: var(--text-muted, #888);">Retention uses one unified 6-axis optimization decision across contract state bytes on disk, the memory hosted contracts hold in RAM, ongoing update work (CPU, fan-out bandwidth, and update message rate), and the Tier-0 (unsubscribed) contract count bound. When all ceilings have headroom, zero contracts are evicted. Under pressure, unsubscribed contracts are ranked by expected retrievability loss minus shadow-priced resource cost, while subscribed contracts stay protected in higher priority tiers and are never counted against the Tier-0 count bound.</p>
             {binding}
             <div class="g-verdict-row">
                 <div class="g-norms">
                     <div class="g-norm" title="{state_tooltip}"><div class="g-norm-label">Contract state</div><div class="g-norm-value">{used} / {budget} ({pct:.0}%)</div></div>
                     <div class="g-norm"><div class="g-norm-label">Headroom</div><div class="g-norm-value">{headroom}</div></div>
-                    <div class="g-norm"><div class="g-norm-label">Hosted</div><div class="g-norm-value">{count}</div></div>
+                    <div class="g-norm" title="Total hosted contracts ({tier0_count} unsubscribed / {tier0_cap} Tier-0 bound; {tier0_count_evictions} count-bound evictions)."><div class="g-norm-label">Hosted</div><div class="g-norm-value">{count}</div></div>
                     <div class="g-norm" title="{shadow_tooltip}"><div class="g-norm-label">Evictions ({active_shadow_axes} tight)</div><div class="g-norm-value">{budget_evictions}</div></div>
                     <div class="g-norm" title="Evictions of a contract that had been read at least twice while this node held it."><div class="g-norm-label">Evicted w/ demand</div><div class="g-norm-value">{recently_read}</div></div>
                 </div>
@@ -1865,6 +1898,9 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
         pct = used_pct,
         headroom = format_bytes(headroom),
         count = h.contract_count,
+        tier0_count = h.tier0_contract_count,
+        tier0_cap = h.tier0_count_cap,
+        tier0_count_evictions = tier0_count_evictions,
         shadow_tooltip = html_escape(&shadow_tooltip),
         active_shadow_axes = active_shadow_axes,
         budget_evictions = h.budget_evictions_total,

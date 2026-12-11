@@ -3,6 +3,7 @@
 pub(crate) mod alloc_count;
 pub(crate) mod backoff;
 pub(crate) mod blocking;
+pub(crate) mod bounded_debug;
 pub(crate) mod byte_bounded_lru;
 pub(crate) mod compact_dashmap;
 pub(crate) mod decision_hasher;

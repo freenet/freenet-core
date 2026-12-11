@@ -134,6 +134,7 @@ impl<ER> Builder<ER> {
             self.contracts,
             self.contract_subscribers,
             self.config.advertise_seeded_hosts,
+            self.config.tier0_count_cap_override,
         )
         .await?;
 
@@ -279,6 +280,7 @@ impl<ER> Builder<ER> {
             self.contracts,
             self.contract_subscribers,
             self.config.advertise_seeded_hosts,
+            self.config.tier0_count_cap_override,
         )
         .await?;
 
@@ -423,6 +425,7 @@ impl<ER> Builder<ER> {
             self.contracts,
             self.contract_subscribers,
             self.config.advertise_seeded_hosts,
+            self.config.tier0_count_cap_override,
         )
         .await?;
 
@@ -485,6 +488,7 @@ async fn append_contracts(
     contracts: Vec<(ContractContainer, WrappedState, super::SeedMode)>,
     _contract_subscribers: HashMap<ContractKey, Vec<PeerKeyLocation>>,
     advertise_seeded_hosts: bool,
+    tier0_count_cap_override: Option<(u64, bool)>,
 ) -> anyhow::Result<()> {
     use crate::contract::ContractHandlerEvent;
     for (contract, state, mode) in contracts {
@@ -578,6 +582,11 @@ async fn append_contracts(
         // Note: contract_subscribers is ignored in the new model.
         // Neighbor hosting handles peer-to-peer awareness for update propagation.
     }
+    if let Some((cap, hold_existing)) = tier0_count_cap_override {
+        op_manager
+            .ring
+            .configure_tier0_count_cap_for_test(cap, hold_existing);
+    }
     Ok(())
 }
 
@@ -611,6 +620,12 @@ async fn append_contracts(
 /// resolves a ring-known peer via `get_peer_location_by_addr` and dials it
 /// (`p2p_protoc.rs`). Both peers' addresses are already registered with the
 /// network (`register_address_network`), so the in-memory socket delivers.
+///
+/// Until then the entry has no transport, which is what the ghost sweep
+/// (`p2p_protoc/ghost_sweep.rs`, #6666) removes. Each injected address is
+/// therefore marked with `ConnectionManager::mark_preseeded`, and the sweep
+/// leaves it alone for the whole run. Nothing outside the simulation harness
+/// marks an address.
 ///
 /// It deliberately does NOT pre-register the subscriber's interest/subscription
 /// for any contract. Broadcast fan-out (`get_broadcast_targets_update`)
@@ -646,6 +661,10 @@ async fn apply_preseeded_connections(
         // double-injection is harmless. The bool return signals "just crossed
         // the readiness threshold", which we don't need here.
         let _ = op_manager.ring.add_connection(loc, peer_id, false).await;
+        // The entry has no transport until first use, which the ghost sweep
+        // would otherwise remove after 30 to about 60 s (#6666).
+        #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+        op_manager.ring.connection_manager.mark_preseeded(addr);
         tracing::debug!(
             "preseed_connections: injected direct connection {} -> {peer} (@ {loc})",
             op_manager

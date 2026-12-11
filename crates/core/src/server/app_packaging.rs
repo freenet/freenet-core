@@ -236,7 +236,7 @@ pub struct WebApp {
 }
 
 impl WebApp {
-    #[instrument(level = "debug", skip(web))]
+    #[instrument(level = "debug", skip(metadata, web))]
     pub fn from_data(
         metadata: Vec<u8>,
         web: Builder<Cursor<Vec<u8>>>,

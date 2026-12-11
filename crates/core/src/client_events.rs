@@ -359,7 +359,8 @@ async fn report_op_init_error(
         | OpError::IncorrectTxType(..)
         | OpError::OpNotPresent(_)
         | OpError::StreamCancelled
-        | OpError::OrphanStreamClaimFailed => ErrorKind::OperationError {
+        | OpError::OrphanStreamClaimFailed
+        | OpError::RelayedApplyLostContract { .. } => ErrorKind::OperationError {
             cause: format!("{op_name} operation failed: {err}").into(),
         },
     };
@@ -473,7 +474,7 @@ where
                         tracing::debug!(
                             client_id = %request.client_id,
                             request_id = %request.request_id,
-                            request_type = ?request.request,
+                            request_type = ?crate::util::bounded_debug::ClientRequestSummary(&request.request),
                             "Received client request"
                         );
                         request
@@ -1073,7 +1074,7 @@ async fn process_open_request(
                             request_id = %request_id,
                             peer = %peer_id,
                             contract = %key,
-                            data = ?data,
+                            data = ?crate::util::bounded_debug::UpdateDataSummary(&data),
                             phase = "starting",
                             "Starting UPDATE operation - passing delta to network layer"
                         );
@@ -1777,7 +1778,7 @@ async fn process_open_request(
                                     client_id = %client_id,
                                     request_id = %request_id,
                                     contract = %key,
-                                    "Unexpected contract handler response for SUBSCRIBE WASM check: {unexpected:?}"
+                                    "Unexpected contract handler response for SUBSCRIBE WASM check: {unexpected}"
                                 );
                                 return Err(Error::Node(format!(
                                     "Cannot subscribe to contract {key}: \
@@ -2266,7 +2267,7 @@ async fn process_open_request(
                 tracing::debug!(
                     client_id = %client_id,
                     request_id = %request_id,
-                    query = ?query,
+                    query = ?crate::util::bounded_debug::NodeQuerySummary(&query),
                     "Received node query from client"
                 );
 

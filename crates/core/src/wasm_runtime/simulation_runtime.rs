@@ -152,9 +152,15 @@ impl InMemoryContractStore {
         );
         super::delegate_interest::release_contract(key.id());
         let mut inner = self.inner.lock().unwrap();
-        inner.instance_to_code.remove(key.id());
+        // Conform to `ContractStore::remove_contract`: the code to release is
+        // the one recorded for the instance, not `key.code_hash()`, which
+        // `ContractKey` equality ignores and so need not match it. With no
+        // record for the instance, the caller's hash is used, as there.
+        let code_hash = inner
+            .instance_to_code
+            .remove(key.id())
+            .map_or(*key.code_hash(), |(hash, _)| hash);
         // Only remove code if no other instances reference it
-        let code_hash = *key.code_hash();
         let still_referenced = inner
             .instance_to_code
             .values()
@@ -240,6 +246,47 @@ pub struct SimulationStoresSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Removal releases the code recorded for the instance, not the code the
+    /// key names, mirroring `ContractStore::remove_contract`.
+    #[test]
+    fn in_memory_remove_contract_releases_the_recorded_code_not_the_keys() {
+        let store = InMemoryContractStore::new();
+        let a = WrappedContract::new(
+            Arc::new(ContractCode::from(vec![1u8, 2, 3])),
+            Parameters::from(vec![1u8]),
+        );
+        let b = WrappedContract::new(
+            Arc::new(ContractCode::from(vec![4u8, 5, 6])),
+            Parameters::from(vec![2u8]),
+        );
+        let (key_a, key_b) = (*a.key(), *b.key());
+        store
+            .store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(a)))
+            .unwrap();
+        store
+            .store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(b)))
+            .unwrap();
+
+        // Instance A, B's code hash.
+        store
+            .remove_contract(&ContractKey::from_id_and_code(
+                *key_a.id(),
+                *key_b.code_hash(),
+            ))
+            .unwrap();
+
+        assert!(
+            !store.code_blob_stored(key_a.code_hash()),
+            "the code recorded for the removed instance must be released"
+        );
+        assert!(store.code_blob_stored(key_b.code_hash()));
+        assert_eq!(
+            store.code_hash_from_id(key_b.id()),
+            Some(*key_b.code_hash())
+        );
+        assert_eq!(store.instance_count(), 1);
+    }
 
     #[test]
     fn test_in_memory_contract_store_basic() {

@@ -8,6 +8,7 @@
 
 mod first_hops_log;
 pub(crate) mod op_ctx_task;
+pub(crate) mod piped_code;
 
 use freenet_stdlib::prelude::*;
 
@@ -21,10 +22,22 @@ pub(crate) use self::messages::{
     GetCodeHashStreamingPayload, GetMsg, GetMsgResult, GetStreamingPayload,
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct GetResult {
     pub state: WrappedState,
     pub contract: Option<ContractContainer>,
+}
+
+impl std::fmt::Debug for GetResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::OptContractContainerSummary;
+        let Self { state, contract } = self;
+        f.debug_struct("GetResult")
+            .field("state", state)
+            .field("state_bytes", &state.size())
+            .field("contract", &OptContractContainerSummary(contract.as_ref()))
+            .finish()
+    }
 }
 
 impl GetResult {
@@ -57,12 +70,25 @@ mod messages {
     /// parameters without the WASM binary; the receiver reconstructs the
     /// `ContractContainer` from local code or pulls the WASM once via
     /// [`GetMsg::FetchCode`].
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Serialize, Deserialize)]
     pub(crate) struct GetCodeHashStreamingPayload {
         pub key: ContractKey,
         pub state: WrappedState,
         #[serde(deserialize_with = "Parameters::deser_params")]
         pub params: Parameters<'static>,
+    }
+
+    impl std::fmt::Debug for GetCodeHashStreamingPayload {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            use crate::util::bounded_debug::BytesPreview;
+            let Self { key, state, params } = self;
+            f.debug_struct("GetCodeHashStreamingPayload")
+                .field("key", key)
+                .field("state", state)
+                .field("state_bytes", &state.size())
+                .field("params", &BytesPreview(params.as_ref()))
+                .finish()
+        }
     }
 
     /// Result of a GET operation - either the contract was found or it wasn't.
@@ -84,7 +110,7 @@ mod messages {
     ///
     /// Uses hop-by-hop routing: each node stores `upstream_addr` from the transport layer
     /// to route responses back. No `PeerKeyLocation` is embedded in wire messages.
-    #[derive(Debug, Serialize, Deserialize, Clone)]
+    #[derive(Serialize, Deserialize, Clone)]
     pub(crate) enum GetMsg {
         /// Request to retrieve a contract. Forwarded hop-by-hop toward contract location.
         /// Uses instance_id since the requester may not have the full key yet.
@@ -214,6 +240,128 @@ mod messages {
             stream_id: StreamId,
             total_size: u64,
         },
+    }
+
+    impl std::fmt::Debug for GetMsg {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            use crate::util::bounded_debug::{BytesPreview, OptBytesPreview};
+            match self {
+                Self::Request {
+                    id,
+                    instance_id,
+                    fetch_contract,
+                    htl,
+                    visited,
+                    subscribe,
+                } => f
+                    .debug_struct("Request")
+                    .field("id", id)
+                    .field("instance_id", instance_id)
+                    .field("fetch_contract", fetch_contract)
+                    .field("htl", htl)
+                    .field("visited", visited)
+                    .field("subscribe", subscribe)
+                    .finish(),
+                Self::Response {
+                    id,
+                    instance_id,
+                    result,
+                    hop_count,
+                } => f
+                    .debug_struct("Response")
+                    .field("id", id)
+                    .field("instance_id", instance_id)
+                    .field("result", result)
+                    .field("hop_count", hop_count)
+                    .finish(),
+                Self::ResponseStreaming {
+                    id,
+                    instance_id,
+                    stream_id,
+                    key,
+                    total_size,
+                    includes_contract,
+                } => f
+                    .debug_struct("ResponseStreaming")
+                    .field("id", id)
+                    .field("instance_id", instance_id)
+                    .field("stream_id", stream_id)
+                    .field("key", key)
+                    .field("total_size", total_size)
+                    .field("includes_contract", includes_contract)
+                    .finish(),
+                Self::ResponseStreamingAck { id, stream_id } => f
+                    .debug_struct("ResponseStreamingAck")
+                    .field("id", id)
+                    .field("stream_id", stream_id)
+                    .finish(),
+                Self::ForwardingAck { id, instance_id } => f
+                    .debug_struct("ForwardingAck")
+                    .field("id", id)
+                    .field("instance_id", instance_id)
+                    .finish(),
+                Self::ResponseCodeHash {
+                    id,
+                    instance_id,
+                    key,
+                    state,
+                    params,
+                    hop_count,
+                } => f
+                    .debug_struct("ResponseCodeHash")
+                    .field("id", id)
+                    .field("instance_id", instance_id)
+                    .field("key", key)
+                    .field("state", state)
+                    .field("state_bytes", &state.size())
+                    .field("params", &BytesPreview(params.as_ref()))
+                    .field("hop_count", hop_count)
+                    .finish(),
+                Self::ResponseCodeHashStreaming {
+                    id,
+                    instance_id,
+                    stream_id,
+                    key,
+                    total_size,
+                    hop_count,
+                } => f
+                    .debug_struct("ResponseCodeHashStreaming")
+                    .field("id", id)
+                    .field("instance_id", instance_id)
+                    .field("stream_id", stream_id)
+                    .field("key", key)
+                    .field("total_size", total_size)
+                    .field("hop_count", hop_count)
+                    .finish(),
+                Self::FetchCode { id, code_hash } => f
+                    .debug_struct("FetchCode")
+                    .field("id", id)
+                    .field("code_hash", code_hash)
+                    .finish(),
+                Self::CodeResponse {
+                    id,
+                    code_hash,
+                    code,
+                } => f
+                    .debug_struct("CodeResponse")
+                    .field("id", id)
+                    .field("code_hash", code_hash)
+                    .field("code", &OptBytesPreview(code.as_deref()))
+                    .finish(),
+                Self::CodeResponseStreaming {
+                    id,
+                    code_hash,
+                    stream_id,
+                    total_size,
+                } => f
+                    .debug_struct("CodeResponseStreaming")
+                    .field("id", id)
+                    .field("code_hash", code_hash)
+                    .field("stream_id", stream_id)
+                    .field("total_size", total_size)
+                    .finish(),
+            }
+        }
     }
 
     impl InnerMessage for GetMsg {

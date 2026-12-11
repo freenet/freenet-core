@@ -274,7 +274,7 @@ impl fmt::Debug for OfferDecision {
 }
 
 /// Outcome of sender-side large-stream offer negotiation.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(crate) enum StreamOfferOutcome {
     /// Receiver proved via `blake3` equality that it already holds this state.
     /// Interest TTL and summary cache were updated; skip streaming.
@@ -288,6 +288,20 @@ pub(crate) enum StreamOfferOutcome {
     SendInlineDelta(Vec<u8>),
     /// Proceed with the normal full-state streaming path.
     ProceedStreaming,
+}
+
+impl fmt::Debug for StreamOfferOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SkipAlreadyHave => f.write_str("SkipAlreadyHave"),
+            Self::SkipLogicallyConverged => f.write_str("SkipLogicallyConverged"),
+            Self::SendInlineDelta(bytes) => f
+                .debug_tuple("SendInlineDelta")
+                .field(&crate::util::bounded_debug::BytesPreview(bytes))
+                .finish(),
+            Self::ProceedStreaming => f.write_str("ProceedStreaming"),
+        }
+    }
 }
 
 struct PendingOffer {

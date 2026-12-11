@@ -9115,6 +9115,12 @@ fn test_readiness_gating_with_message_loss() {
 /// Verify that the periodic gateway version probe does not break
 /// connection_maintenance. Actual version mismatch detection is not testable
 /// in simulation (all nodes share the same PROTOC_VERSION). (#3677)
+///
+/// This counts every CONNECT, so bootstrap and connection acquisition can meet
+/// its bound without a probe; it does not show that probes run. That is
+/// checked by the lib test
+/// `gateway_version_probes_run_at_the_production_interval_unless_set`, which
+/// reads the per-peer probe count (#6626).
 #[test]
 fn test_gateway_version_probe_fires() {
     const SEED: u64 = 0x6A7E_7AE9_0001;
@@ -9123,7 +9129,7 @@ fn test_gateway_version_probe_fires() {
 
     let rt = create_runtime();
 
-    let sim = rt.block_on(async {
+    let mut sim = rt.block_on(async {
         SimNetwork::new(
             "test-gw-version-probe",
             1,  // gateways
@@ -9137,6 +9143,10 @@ fn test_gateway_version_probe_fires() {
         .await
     });
 
+    // Production probes every 4 h; a 30 s run needs a short interval to see
+    // any (#6626).
+    sim.with_gateway_version_probe_interval(Duration::from_secs(10));
+
     let logs_handle = sim.event_logs_handle();
 
     drop(rt);
@@ -9149,8 +9159,7 @@ fn test_gateway_version_probe_fires() {
         let logs = logs_handle.lock().await;
         // Count distinct Connect transactions, not raw events. Each CONNECT op
         // emits multiple log entries (sent/received/accepted) that share a Tx.
-        // Counting unique Tx values gives us the number of *operations*, which
-        // is what the probe code path actually generates.
+        // Counting unique Tx values gives us the number of *operations*.
         let mut seen = std::collections::HashSet::new();
         for log in logs.iter() {
             if log.kind.variant_name() == "Connect" {
@@ -9164,16 +9173,13 @@ fn test_gateway_version_probe_fires() {
     // CONNECT to the gateway, so the bootstrap floor is 3 unique transactions.
     // (Bootstrap may also retry on failure, but that just adds to the floor.)
     //
-    // Probe budget: cfg(test) sets GATEWAY_VERSION_PROBE_INTERVAL to 10s with
-    // a random initial delay in [0, 10)s and ±20% jitter per cycle. Over 30s
-    // of sim time, each non-gateway can fire 1–3 probes, so 3 nodes contribute
-    // an additional 3–9 unique CONNECT transactions on top of bootstrap.
-    //
-    // Asserting > 6 (bootstrap floor + at least one probe per node) is robust
-    // against the random initial delay while still proving probes fire.
+    // Bootstrap and ring-acquisition CONNECTs still proceed normally while
+    // 10 s handshake-only version probes run in connection_maintenance (#6703);
+    // probe execution itself is pinned by the lib test
+    // `gateway_version_probes_run_at_the_production_interval_unless_set`.
     assert!(
         unique_connect_txs > 6,
-        "Expected bootstrap (~3) + at least 4 probe CONNECTs, got {unique_connect_txs}"
+        "Expected more than 6 CONNECT transactions during simulation with probes enabled, got {unique_connect_txs}"
     );
 }
 
@@ -9514,6 +9520,309 @@ fn test_gateway_zombie_sweep_keeps_unjoined_peers_live_link() {
 }
 
 // =============================================================================
+// A Joiner Only Its Gateway Can Reach Gets a Ring Connection (#6247)
+// =============================================================================
+
+/// Regression test for #6247: a joiner whose hole punches to every acceptor
+/// fail, and that its gateway can reach, must not be left with no ring
+/// connection while the gateway has room.
+///
+/// **The bug.** The gateway is the joiner's first hop and holds a direct
+/// transport to it. When the gateway is not at the CONNECT's terminus (the
+/// usual case: the joiner targets a location away from the gateway's), it
+/// forwards the request to a closer peer, and on every `ConnectFailed` it
+/// re-routes to another one. It never accepts the joiner itself, and once its
+/// re-route budget is spent it rejects. A joiner behind a NAT that drops every
+/// peer's punch therefore ends with zero ring connections, although the
+/// gateway, which it can reach, has room. Seen on the netcheck getter on
+/// 2026-12-01 and 2026-12-07: gw2 held it as a transient connection at about
+/// 100 of 200 ring connections and never promoted it.
+///
+/// **The scenario.** 1 gateway + 8 nodes with `max_connections` 12, so the
+/// gateway always has room. Node 8 is cut off from every other regular node
+/// (a permanent partition), so every acceptor it is offered fails, as a
+/// punch-dropping NAT would make it, while the gateway can still reach it.
+/// The gateway PUTs a contract and node 8 then GETs it.
+///
+/// **What is checked.** Node 8 ends the run with a ring connection (which can
+/// only be the gateway, the one peer it can reach), its GET delivers the
+/// state, and the gateway stays within `max_connections`.
+#[test_log::test]
+fn test_unreachable_joiner_gets_gateway_ring_connection() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract};
+    use freenet::simulation::{FaultConfig, Partition};
+
+    const SEED: u64 = 0x6247_0000_0001;
+    const NETWORK_NAME: &str = "unreachable-joiner-gw";
+    const MAX_CONNECTIONS: usize = 12;
+    const STRANDED_NODE: usize = 8;
+    let num_nodes = 8;
+
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+    let mut sim = rt.block_on(async {
+        SimNetwork::new(
+            NETWORK_NAME,
+            1,               // gateways
+            num_nodes,       // nodes
+            7,               // ring_max_htl
+            3,               // rnd_if_htl_above
+            MAX_CONNECTIONS, // max_connections
+            3,               // min_connections
+            SEED,
+        )
+        .await
+    });
+    sim.with_controlled_op_interval(Duration::from_secs(5));
+    let stranded_addr = sim
+        .node_address(&NodeLabel::node(NETWORK_NAME, STRANDED_NODE))
+        .expect("stranded node address");
+    let others: HashSet<SocketAddr> = (1..=num_nodes)
+        .filter(|i| *i != STRANDED_NODE)
+        .map(|i| {
+            sim.node_address(&NodeLabel::node(NETWORK_NAME, i))
+                .expect("node address")
+        })
+        .collect();
+    sim.with_fault_injection(
+        FaultConfig::builder()
+            .partition(Partition::new([stranded_addr].into_iter().collect(), others).permanent(0))
+            .build(),
+    );
+
+    let contract = SimOperation::create_test_contract(0x62);
+    let contract_id = *contract.key().id();
+    register_crdt_contract(contract_id);
+    let operations = vec![
+        ScheduledOperation::new(
+            NodeLabel::gateway(NETWORK_NAME, 0),
+            SimOperation::Put {
+                contract: contract.clone(),
+                state: SimOperation::create_crdt_state(1, 0x62),
+                subscribe: true,
+            },
+        ),
+        ScheduledOperation::new(
+            NodeLabel::node(NETWORK_NAME, STRANDED_NODE),
+            SimOperation::Get {
+                contract_id,
+                return_contract_code: true,
+                subscribe: false,
+            },
+        ),
+    ];
+
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(600),
+        Duration::from_secs(120),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    // `connection_count` reads 0 when unstamped, so require that the snapshot
+    // mechanism stamped other nodes, or the check below could fail for a
+    // reason unrelated to joining.
+    assert!(
+        result
+            .topology_snapshots
+            .iter()
+            .any(|snap| snap.peer_addr != stranded_addr && snap.connection_count > 0),
+        "no node's snapshot carries a connection count"
+    );
+    let count_of = |addr: SocketAddr| {
+        result
+            .topology_snapshots
+            .iter()
+            .find(|snap| snap.peer_addr == addr)
+            .map(|snap| snap.connection_count)
+    };
+    // The partition leaves the gateway as the only peer node 8 can reach, so
+    // any ring connection it holds is to the gateway: the first-hop fallback.
+    let stranded_connections = count_of(stranded_addr);
+    assert!(
+        stranded_connections.is_some_and(|n| n > 0),
+        "node {STRANDED_NODE}, reachable only by the gateway, must end with a ring \
+         connection while the gateway has room; got {stranded_connections:?} (#6247)"
+    );
+
+    let key = contract.key();
+    let stranded_has_state = result
+        .node_storages
+        .get(&NodeLabel::node(NETWORK_NAME, STRANDED_NODE))
+        .is_some_and(|s| s.get_stored_state(&key).is_some());
+    assert!(
+        stranded_has_state,
+        "node {STRANDED_NODE}'s GET must deliver the state through its gateway connection"
+    );
+}
+
+/// #6735: a late zero-connection joiner arriving into a saturated ring where
+/// every non-gateway relay is full must still be admitted by its first hop
+/// (gateway) once its CONNECTs are repeatedly `Rejected`, while the gateway
+/// itself has room below the first-hop fallback fill ceiling (3/4 of
+/// `max_connections`).
+///
+/// Shape: 1 gateway (`max_connections = 12`, fallback ceiling 9) and 7 regular
+/// nodes (`max_connections = 3`, `min_connections = 3`) on loopback (note:
+/// loopback exempts `UNREACHABLE_JOINER_PER_SOURCE = 2`; on a real non-loopback
+/// CGNAT IPv4 address the gateway admits at most 2 peers per source), UDP
+/// gateway joins. `should_accept` stops accepting once
+/// `open + 1 >= max_connections`, so regular peers saturate at 2 connections
+/// (`PEER_MAX_CONNECTIONS - 1`). Nodes 1..=6 start at t = 0 and fill their
+/// caps; node 7 starts at t = 60 s when every early peer is full and the
+/// gateway still has spare slots below its 3/4 fallback ceiling. Without the
+/// #6735 fix, every relay returns `Rejected` and the gateway forwards without
+/// taking the late joiner itself; with the fix, the gateway admits node 7 after
+/// `UNREACHABLE_JOINER_MIN_REPORTS` (3) rejected transactions.
+#[test]
+fn test_late_joiner_in_saturated_ring_gets_gateway_ring_connection() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract};
+
+    const SEED: u64 = 0x6735_0000_0001;
+    const NETWORK_NAME: &str = "saturated-late-joiner-gw";
+    const NUM_NODES: usize = 7;
+    const LATE_NODE: usize = 7;
+    const PEER_MAX_CONNECTIONS: usize = 3;
+    const PEER_ACCEPT_CAP: usize = PEER_MAX_CONNECTIONS - 1;
+    const GW_MAX_CONNECTIONS: usize = 12;
+    const LATE_START_DELAY: Duration = Duration::from_secs(60);
+    const LATE_JOIN_BUDGET: Duration = Duration::from_secs(120);
+
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+    let mut sim = rt.block_on(async {
+        SimNetwork::new(
+            NETWORK_NAME,
+            1,                    // gateways
+            NUM_NODES,            // nodes
+            7,                    // ring_max_htl
+            3,                    // rnd_if_htl_above
+            PEER_MAX_CONNECTIONS, // max_connections
+            PEER_MAX_CONNECTIONS, // min_connections (early peers actively fill to cap)
+            SEED,
+        )
+        .await
+    });
+    sim.with_gateway_max_connections(GW_MAX_CONNECTIONS);
+    // Match #6735's motivating production shape (unmarked gateways joined over
+    // legacy UDP, as in `joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins`).
+    sim.with_unmarked_gateways();
+    sim.with_start_backoff(Duration::ZERO);
+    sim.with_controlled_op_interval(Duration::from_secs(5));
+    let late_label = NodeLabel::node(NETWORK_NAME, LATE_NODE);
+    let gw_label = NodeLabel::gateway(NETWORK_NAME, 0);
+    let late_addr = sim.node_address(&late_label).expect("late joiner address");
+    let gw_addr = sim.node_address(&gw_label).expect("gateway address");
+    let early_addrs: Vec<SocketAddr> = (1..LATE_NODE)
+        .map(|i| {
+            sim.node_address(&NodeLabel::node(NETWORK_NAME, i))
+                .expect("early node address")
+        })
+        .collect();
+    sim.with_node_start_delay(late_label.clone(), LATE_START_DELAY);
+    sim.wait_for_join_convergence_before_ops(1.0, LATE_START_DELAY + LATE_JOIN_BUDGET);
+
+    let contract = SimOperation::create_test_contract(0x67);
+    let contract_id = *contract.key().id();
+    register_crdt_contract(contract_id);
+    let operations = vec![
+        ScheduledOperation::new(
+            gw_label.clone(),
+            SimOperation::Put {
+                contract: contract.clone(),
+                state: SimOperation::create_crdt_state(1, 0x67),
+                subscribe: true,
+            },
+        ),
+        ScheduledOperation::new(
+            late_label.clone(),
+            SimOperation::Get {
+                contract_id,
+                return_contract_code: true,
+                subscribe: false,
+            },
+        ),
+    ];
+
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        LATE_START_DELAY + LATE_JOIN_BUDGET + Duration::from_secs(90),
+        Duration::from_secs(30),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let count_of = |addr: SocketAddr| {
+        result
+            .topology_snapshots
+            .iter()
+            .find(|snap| snap.peer_addr == addr)
+            .map(|snap| snap.connection_count)
+    };
+    let gw_conns = count_of(gw_addr).expect("gateway topology snapshot");
+    let late_conns = count_of(late_addr).unwrap_or(0);
+    let early_full = early_addrs
+        .iter()
+        .filter(|&&addr| count_of(addr).is_some_and(|n| n >= PEER_ACCEPT_CAP))
+        .count();
+
+    // Non-vacuity premise: every early peer is full at PEER_ACCEPT_CAP
+    // (`should_accept` stops accepting once `open + 1 >= max_connections`),
+    // the gateway has >= 3 peers (so Kleinberg filter / forwarding is active)
+    // while staying within its 3/4 fallback ceiling (9), and convergence did
+    // not finish before the late joiner actually started.
+    assert_eq!(
+        early_full,
+        LATE_NODE - 1,
+        "premise: all early peers must saturate at accept cap {PEER_ACCEPT_CAP} \
+         (full={early_full}/{}; gw_conns={gw_conns}, late_conns={late_conns})",
+        LATE_NODE - 1,
+    );
+    assert!(
+        (3..=GW_MAX_CONNECTIONS * 3 / 4).contains(&gw_conns),
+        "premise: gateway must have >= 3 ring peers and stay within its 3/4 fallback ceiling \
+         (gw_conns={gw_conns}, max={GW_MAX_CONNECTIONS})"
+    );
+    let convergence = result
+        .join_convergence
+        .as_ref()
+        .expect("join convergence recorded");
+    assert!(
+        convergence.waited >= LATE_START_DELAY - Duration::from_secs(5),
+        "premise: late joiner delay must take effect (waited={:?}, expected >= ~{LATE_START_DELAY:?})",
+        convergence.waited,
+    );
+    assert!(
+        convergence.reached && late_conns > 0,
+        "late joiner {late_label} must join within {LATE_JOIN_BUDGET:?} after starting at \
+         {LATE_START_DELAY:?} (reached={}, waited={:?}, late_conns={late_conns}, \
+         gw_conns={gw_conns}, early_full={early_full}/{}) (#6735)",
+        convergence.reached,
+        convergence.waited,
+        LATE_NODE - 1,
+    );
+
+    let key = contract.key();
+    let late_has_state = result
+        .node_storages
+        .get(&late_label)
+        .is_some_and(|s| s.get_stored_state(&key).is_some());
+    assert!(
+        late_has_state,
+        "late joiner {late_label}'s GET must deliver the state through its promoted gateway connection (#6735)"
+    );
+}
+
+// =============================================================================
 // Connection Growth Stall Regression Test (PRs #3408, #3398, #3396, #3380)
 // =============================================================================
 
@@ -9798,6 +10107,13 @@ async fn test_connection_growth_stall_regression() {
 /// Like any test that re-runs `current_exe()`, it fails with `NotFound` if a
 /// concurrent `cargo` build replaces the test binary while it runs.
 fn run_alone_in_child_process(name: &str) -> bool {
+    run_alone_in_child_process_with_env(name, &[])
+}
+
+/// [`run_alone_in_child_process`], with `env` set in the child's environment:
+/// for a process-wide switch read once per process, such as
+/// `FREENET_TEST_NO_UDP_FALLBACK` (`breaker::udp_fallback()`).
+fn run_alone_in_child_process_with_env(name: &str, env: &[(&str, &str)]) -> bool {
     const IN_CHILD: &str = "FREENET_SIM_TEST_IN_CHILD";
     if std::env::var_os(IN_CHILD).is_some() {
         return false;
@@ -9805,6 +10121,7 @@ fn run_alone_in_child_process(name: &str) -> bool {
     let exe = std::env::current_exe().expect("the test binary");
     let output = std::process::Command::new(exe)
         .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .envs(env.iter().copied())
         .env(IN_CHILD, "1")
         .stdin(std::process::Stdio::null())
         .output()
@@ -12210,7 +12527,10 @@ fn test_bootstrap_acceptance_no_dead_zone() {
         for log in logs.iter() {
             if let Some(count) = log.kind.connect_peer_connection_count() {
                 peers_seen.insert(log.peer_id.clone());
-                if log.tx.created_at_ms() <= checkpoint_at_ms {
+                // Exclude Transaction::NULL (`created_at_ms() == 0`), which
+                // would otherwise pass `<= checkpoint_at_ms` for late tx-less
+                // ring additions (#6707).
+                if log.tx.created_at_ms() > 0 && log.tx.created_at_ms() <= checkpoint_at_ms {
                     let entry = max_count_by_peer.entry(log.peer_id.clone()).or_insert(0);
                     *entry = (*entry).max(count);
                 }
@@ -13488,17 +13808,17 @@ fn test_get_retry_reaches_single_host_after_one_timeout() {
 /// silence begins in this shape, `dark_close_bound` puts the latest at about
 /// 67-74 s) rather than kept to quinn's idle timeout as a UDP session is. So
 /// the host is silent here for about 15 s (10 s after the GET), short of the
-/// first dark close, and no link to it closes (asserted): an ~80 s silence
-/// (the UDP arm's) closes every path to the host and the GET ends NotFound
-/// before the host returns: the dark-path rule closing every path, tracked
-/// in #6637. The requester's GET records no timeout here, so the
+/// first dark close, and no link to it closes (asserted). An ~80 s silence
+/// (the UDP arm's) closes every path to the host, and the GET then has to
+/// wait for the host to come back and re-link (#6637). The requester's GET
+/// records no timeout here, so the
 /// timeout premise of the UDP arm is not asserted; which mechanism ends the
 /// first attempt is not pinned. What this pins, on a network that formed
 /// native connections: the requester's one GET outlasts the 5 s operation
 /// spacing (it is still running when the next filler starts), the host
 /// handles it, and it succeeds (red if the host never recovers). The
 /// long-silence case is
-/// `test_get_after_a_long_native_silence_is_not_found_then_succeeds_once_relinked`.
+/// `test_get_after_a_long_native_silence_waits_for_the_host_to_relink`.
 #[test_log::test]
 fn test_get_reaches_single_host_after_it_goes_silent_on_native_connects() {
     run_get_retry_single_host(
@@ -13508,16 +13828,20 @@ fn test_get_reaches_single_host_after_it_goes_silent_on_native_connects() {
 }
 
 /// The single host silent for the UDP arm's ~75 s on native connects: long
-/// enough for the dark-path rule to close every path to it. Pins what happens
-/// today, which is not necessarily the behaviour wanted: the GET issued in
-/// the silence ends NotFound, the requester's link to the host drops between
-/// the two GETs and is back before the second, and a GET from the same
-/// requester after the host recovers succeeds (#6637). If #6637 is fixed so
-/// that the GET in the silence reaches the host once it returns, this test
-/// goes red on the NotFound; that is the fix showing, not a regression, and
-/// the test should then assert the GET succeeds.
+/// enough for the dark-path rule to close every path to it, including the
+/// requester's own, while the GET holds it (#6637). Every other peer's path
+/// to the host is closing too, so the GET's retries all end NotFound before
+/// the host is back. The GET must then wait for its lost first hop to
+/// re-link and ask it again, and succeed, as the UDP arm does; before #6637
+/// it ended NotFound. Asserted: the GET issued in the silence succeeds and
+/// one of its attempts was handled by the host after it recovered, the
+/// requester's link to the host drops while that GET runs and is back before
+/// it ends. The re-link landing inside the GET's wait depends on the connect
+/// backoff the scenario pins (see `run_get_retry_single_host`); at the
+/// production 30 s base the GET can instead wait out its window and succeed
+/// through another peer.
 #[test_log::test]
-fn test_get_after_a_long_native_silence_is_not_found_then_succeeds_once_relinked() {
+fn test_get_after_a_long_native_silence_waits_for_the_host_to_relink() {
     run_get_retry_single_host("get-single-host-native-long", SingleHostSilence::NativeLong);
 }
 
@@ -13572,6 +13896,16 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
         )
         .await
     });
+    // Whether the requester re-links to the host before its GET ends depends
+    // on connect backoff: every peer whose connection to the host closed
+    // during the silence records a backoff for it on that closure (#3252), so
+    // after it recovers they do not dial it until the backoff runs out, and
+    // the host's CONNECT requests route around them. With the production 30 s base the re-link
+    // can miss the GET's wait, which then falls back through another peer, so
+    // the NativeLong arm's "back" branch is not reached. The Simulation job
+    // leaves FREENET_BACKOFF_BASE_SECS unset and other jobs set it to 5, so
+    // without a pin this test meant different things in different jobs.
+    sim.with_connect_backoff_base(Duration::from_secs(5));
     let native_trace = sim.native_wire_trace();
     let logs_handle = sim.event_logs_handle();
     let gateway_addr = sim
@@ -13656,17 +13990,9 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
         SimOperation::RecoverNode,
     ));
     if silence == SingleHostSilence::NativeLong {
-        // About 2 virtual minutes for the network to link to the host again,
-        // then the same requester asks again.
+        // About 2 virtual minutes of traffic while the host rejoins and the
+        // requester's GET waits for it (#6637).
         operations.extend((0..24).map(|_| filler_get()));
-        operations.push(ScheduledOperation::new(
-            requester.clone(),
-            SimOperation::Get {
-                contract_id,
-                return_contract_code: true,
-                subscribe: false,
-            },
-        ));
     }
 
     // Room for the join barrier at its bound, every operation 5 s apart and
@@ -13811,39 +14137,32 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
         freenet::tracing::summarize_client_get_outcomes(&group).total() > 0
     });
     let outcomes: Vec<&str> = own_gets.iter().map(|g| g.0).collect();
-    let expected: &[&str] = match silence {
-        SingleHostSilence::UdpTimeout | SingleHostSilence::NativeShort => &["success"],
-        SingleHostSilence::NativeLong => &["not_found", "success"],
-    };
-    assert_eq!(
-        outcomes, expected,
-        "the requester's client GET outcomes, in order"
-    );
+    // Every arm, the long native silence included since #6637: one client
+    // GET, and it succeeds.
+    assert_eq!(outcomes, ["success"], "the requester's client GET outcomes");
     let (first_started, first_ended) = (own_gets[0].1, own_gets[0].2);
     let first_attempts = &own_gets[0].3;
-    if silence != SingleHostSilence::NativeLong {
-        // The GET met the silence: it was issued after the crash and its
-        // ClientTerminal came after the next filler started, 5 s later with
-        // the host still silent; and the host itself handled one of its
-        // attempts, which it can only do once it has recovered.
-        let next_filler = filler_starts
-            .iter()
-            .map(|(_, started)| *started)
-            .filter(|started| *started > first_started)
-            .min()
-            .expect("a filler runs after the requester's GET");
-        assert!(
-            first_ended > next_filler,
-            "premise: the requester's GET outlasted the 5 s operation spacing, so it met the \
-             silent host"
-        );
-        assert!(
-            logs.iter()
-                .any(|l| first_attempts.contains(&l.tx) && l.peer_id.socket_addr() == host_addr),
-            "premise: one of the GET's attempts ({} of them) reached the host after it recovered",
-            first_attempts.len()
-        );
-    }
+    // The GET met the silence: it was issued after the crash and its
+    // ClientTerminal came after the next filler started, 5 s later with
+    // the host still silent; and the host itself handled one of its
+    // attempts, which it can only do once it has recovered.
+    let next_filler = filler_starts
+        .iter()
+        .map(|(_, started)| *started)
+        .filter(|started| *started > first_started)
+        .min()
+        .expect("a filler runs after the requester's GET");
+    assert!(
+        first_ended > next_filler,
+        "premise: the requester's GET outlasted the 5 s operation spacing, so it met the \
+         silent host"
+    );
+    assert!(
+        logs.iter()
+            .any(|l| first_attempts.contains(&l.tx) && l.peer_id.socket_addr() == host_addr),
+        "premise: one of the GET's attempts ({} of them) reached the host after it recovered",
+        first_attempts.len()
+    );
     if silence == SingleHostSilence::NativeShort {
         assert!(
             !link_events.iter().any(|(kind, at)| {
@@ -13854,25 +14173,25 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
         );
     }
     if silence == SingleHostSilence::NativeLong {
-        // The link to the host closes after the first GET starts and is back
-        // before the second starts.
-        let second_started = own_gets[1].1;
+        // The requester's link to the host closes while the first GET runs
+        // (the dark-path rule), and is back before that GET ends: the GET
+        // waited for the re-link rather than ending NotFound (#6637).
         let last_down = link_events
             .iter()
-            .filter(|(kind, at)| *kind == "down" && *at > first_started && *at < second_started)
+            .filter(|(kind, at)| *kind == "down" && *at > first_started && *at < first_ended)
             .map(|(_, at)| *at)
             .max()
             .unwrap_or_else(|| {
                 panic!(
-                    "the requester's link to the host must drop between the two GETs: \
-                     {link_events:?}"
+                    "premise: the requester's link to the host must drop while the first \
+                     GET runs: {link_events:?}"
                 )
             });
         assert!(
             link_events
                 .iter()
-                .any(|(kind, at)| *kind == "up" && *at > last_down && *at < second_started),
-            "the link must be back before the second GET: {link_events:?}"
+                .any(|(kind, at)| *kind == "up" && *at > last_down && *at < first_ended),
+            "the link must be back before the first GET ends: {link_events:?}"
         );
     }
 
@@ -25214,13 +25533,18 @@ fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
     // joiners finish joining within milliseconds of each other and their
     // CONNECTs converge on the few early acceptors inside one dial window
     // (#6492). It is counted separately and must be the only refusal kind.
-    // Today a `Full` refusal decides UDP and the joiner dials UDP at once;
-    // once UDP is removed it has no UDP arm to fall to, so the joiner must
-    // retry natively instead (#6615, before D-9). Measured: 2 of 39
-    // decisions before #6625 and 1 of 35 after it; the ceiling is twice the 1.
+    // While UDP exists a `Full` refusal decides UDP and the joiner dials UDP
+    // at once, and nothing is declined. Without UDP the acceptor declines
+    // the joiner instead and the CONNECT goes on to another acceptor (#6615):
+    // `test_quic_native_full_acceptors_send_joiners_on_without_udp`.
+    // Measured: 2 of 39 decisions before #6625 and 1 of 35 after it; the
+    // ceiling is twice the 1.
     let causes = t.decision_causes();
     let refusals = t.setup_refusal_kinds();
-    println!("SHIPPED decision causes: {causes:?} setup refusals: {refusals:?}");
+    let declines = t.setup_decline_kinds();
+    println!(
+        "SHIPPED decision causes: {causes:?} setup refusals: {refusals:?} declines: {declines:?}"
+    );
     let all = t.decisions();
     let held = causes.get("held").copied().unwrap_or(0);
     let native_count = causes.get("native").copied().unwrap_or(0);
@@ -25241,6 +25565,10 @@ fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
         refused <= 2,
         "{refused} `Full` refusals, at most 2 allowed (1 measured, #6615): {causes:?}"
     );
+    assert!(
+        declines.is_empty(),
+        "nothing is declined while UDP exists (#6615): {declines:?}"
+    );
     assert_eq!(
         all.iter().filter(|(_, _, _, in_slice)| !in_slice).count() as u64,
         held,
@@ -25256,6 +25584,84 @@ fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
         "native share {share:.2} of {decided} decisions: at 100% most decided pairs go native"
     );
     assert_eq!(t.undecodable_closes(), 0);
+    let (peers, connected) = quic_mesh_peers_and_connected(&run.wire.mesh);
+    assert_eq!(peers.len(), run.wire.nodes, "every node joined");
+    assert!(connected);
+}
+
+/// #6615, after UDP is removed (`breaker::udp_fallback()` false): an acceptor
+/// whose native setups are at the cap declines the joiner and the CONNECT goes
+/// on to another acceptor, and no refused setup is decided UDP, which a node
+/// without UDP could not dial; every node still joins. Same network and seed
+/// as `test_quic_native_at_the_shipped_percent_decides_most_pairs_native`,
+/// where the same acceptors refuse as `Full` and decide UDP. Runs in a child
+/// process started with `FREENET_TEST_NO_UDP_FALLBACK`, read once per process.
+/// A partial no-UDP check: the switch removes UDP decisions and fallbacks the
+/// connect op makes, but a connection still has its UDP session until UDP is
+/// deleted (see `breaker::udp_fallback`).
+#[test_log::test]
+fn test_quic_native_full_acceptors_send_joiners_on_without_udp() {
+    let name = "test_quic_native_full_acceptors_send_joiners_on_without_udp";
+    if run_alone_in_child_process_with_env(name, &[("FREENET_TEST_NO_UDP_FALLBACK", "1")]) {
+        return;
+    }
+    assert!(
+        std::env::var_os("FREENET_TEST_NO_UDP_FALLBACK").is_some(),
+        "premise: the child runs without the UDP fallback"
+    );
+    const SEED: u64 = 0x0059_40A5_0013;
+    let run = run_native_connect_sim("native-connect-full-no-udp", SEED, 60, |_| {});
+    log_native_connect("full-no-udp", &run);
+    let t = &run.wire.trace;
+    let causes = t.decision_causes();
+    let declines = t.setup_decline_kinds();
+    println!("NO-UDP decision causes: {causes:?} declines: {declines:?}");
+    assert!(
+        declines.get("full").copied().unwrap_or(0) > 0,
+        "premise: acceptors without room declined joiners: {declines:?}"
+    );
+    assert_eq!(
+        causes.get("setup_refused").copied().unwrap_or(0),
+        0,
+        "a refused native setup was decided UDP with no UDP to dial: {causes:?}"
+    );
+    assert!(causes.get("native").copied().unwrap_or(0) > 0);
+    // The decline's point: a joiner a terminus declined and routed uphill
+    // is taken natively by another acceptor. The trace cannot tie a decision
+    // to the declined CONNECT (it has no transaction), so this asks that some
+    // uphill decline is followed by a Native decision for that joiner by a
+    // node other than the decliner; the unit tests show the routing itself.
+    // Not every one is: at this seed the last joiner, already connected
+    // natively to six peers, is declined while growing its connections when
+    // no acceptor is left (its uphill CONNECTs find none, and 4 declines are
+    // rejected outright, measured). Making a terminus reject declined joiners
+    // instead of routing them uphill fails the `uphill` premise below.
+    let declined = t.setup_declines();
+    let decided = t.native_decisions_directed();
+    let mut outcomes = std::collections::BTreeMap::new();
+    for (_, _, outcome, _) in &declined {
+        *outcomes.entry(*outcome).or_insert(0u32) += 1;
+    }
+    let taken_elsewhere: Vec<_> = declined
+        .iter()
+        .filter(|(decliner, joiner, outcome, at)| {
+            *outcome == "uphill"
+                && decided
+                    .iter()
+                    .any(|(acceptor, j, seq)| j == joiner && acceptor != decliner && seq > at)
+        })
+        .collect();
+    println!(
+        "NO-UDP decline outcomes: {outcomes:?} uphill declines taken natively elsewhere afterwards: {taken_elsewhere:?}"
+    );
+    assert!(
+        outcomes.contains_key("uphill"),
+        "premise: a terminus declined and routed uphill: {outcomes:?}"
+    );
+    assert!(
+        !taken_elsewhere.is_empty(),
+        "no joiner routed uphill after a decline was decided Native by another acceptor: {declined:?}"
+    );
     let (peers, connected) = quic_mesh_peers_and_connected(&run.wire.mesh);
     assert_eq!(peers.len(), run.wire.nodes, "every node joined");
     assert!(connected);
@@ -25658,12 +26064,15 @@ fn test_quic_native_broken_acceptor_is_rescued_and_others_stay_native() {
 /// second: at least one must reach three rescues, and at least one must
 /// decide native after its second rescue, so a rule that demotes a node on its
 /// second rescue fails here. Measured in the `simulation_tests,testing`
-/// build, at 7b1df67b0 under this test's network name: 0114 node 7 made 4 rescues and 5 native decisions; 0103 node 4,
-/// 0107 node 3 and 0108 node 2 made 3, with 2, 1 and 1 native decisions after
-/// the second.
+/// build, under this test's network name, re-swept for the subscribe
+/// admission change (seeds 0x0059_40A5_0100..=0x0117 x nodes 2..=9, 192 runs;
+/// the timing change moved the earlier pairs): 12 runs made 3 rescues, five of
+/// them with a native decision after the second. 0102 node 5, 010D node 3 and
+/// 0110 node 8 made 3 rescues with 1 native decision after the second; 0100
+/// node 7 made 3 with none.
 ///
 /// What this does NOT cover: a native decision after the third rescue (none
-/// of 384 swept runs had one: the mesh has settled by then), so a "demote on
+/// of the swept runs had one: the mesh has settled by then), so a "demote on
 /// the third rescue" rule passes here. `rescues_in_either_role_never_turn_
 /// native_off` (connection lifecycle) covers that at the state level: ten
 /// rescues with distinct peers per round, as acceptor, as joiner, from a
@@ -25671,10 +26080,10 @@ fn test_quic_native_broken_acceptor_is_rescued_and_others_stay_native() {
 #[test_log::test]
 fn test_quic_native_broken_acceptor_keeps_deciding_native() {
     const PINNED: [(u64, usize); 4] = [
-        (0x0059_40A5_0114, 7),
-        (0x0059_40A5_0103, 4),
-        (0x0059_40A5_0107, 3),
-        (0x0059_40A5_0108, 2),
+        (0x0059_40A5_0102, 5),
+        (0x0059_40A5_010D, 3),
+        (0x0059_40A5_0110, 8),
+        (0x0059_40A5_0100, 7),
     ];
     let runs = broken_acceptor_runs("native-broken-acceptor-pinned", PINNED);
     let rescues: Vec<usize> = runs.iter().map(|r| r.rescues).collect();
@@ -29382,117 +29791,444 @@ fn no_reachable_peer_fails(network: &'static str, seed: u64, streaming: bool, un
 // (hosting invariant 4; the gw1 live repro).
 // ---------------------------------------------------------------------------
 
-/// What a streamed-PUT run left behind.
-struct PutStopRun {
-    /// Ring distance from the key of each node hosting it, nearest first.
+/// What a deterministic streamed-PUT stop-rule simulation left behind.
+struct PutStopCloserRun {
+    /// Whether the gateway hosts the contract.
+    gw_hosts: bool,
+    /// Whether the nearest-to-key node hosts the contract.
+    nearest_hosts: bool,
+    /// Whether the relay node hosts the contract.
+    relay_hosts: bool,
+    /// Whether the first far decoy (visited only on the forced-cost path) hosts
+    /// the contract.
+    far1_hosts: bool,
+    /// Whether the second far decoy (which the forced cost pick prefers over
+    /// `nearest` at the relay) hosts the contract.
+    far2_hosts: bool,
+    /// Ring distances from the key of all regular nodes hosting the contract.
     host_distances: Vec<f64>,
-    /// Ring distance of the nearest-to-key node in the network.
-    nearest_node_distance: f64,
 }
 
-/// A 1.2 MB PUT from the node farthest from the key. With
-/// `cost_window = Some(w)` the router's cost pick for every PUT hop is forced
-/// to the farthest of the `w` geometrically closest candidates, which stands in
-/// for a router whose learned cost prefers a peer that is not the closest to
-/// the key. No GETs are issued: a GET caches copies along its path, which
-/// would hide where the PUT stopped.
-fn run_put_stop_sim(seed: u64, cost_window: Option<usize>) -> PutStopRun {
-    run_put_stop_sim_with(seed, cost_window, false, 1_200_000)
-}
-
-/// [`run_put_stop_sim`], optionally with a sparse middle of the ring: every
-/// node except the originator and the node nearest the key keeps at most 4
-/// connections while its readiness threshold (`relay_ready_connections`) is 5,
-/// so it is still joining for the whole run and under-connected through the
-/// production decision (`put_is_underconnected`). The floor half does not
-/// apply to it: with max 4 its floor is `ceil(4 / 3)` = 2, which it reaches.
-/// The unsparse run asserts the rule never fires, so every PUT stop in it is
-/// the P3' stop rule's own.
-fn run_put_stop_sim_with(
-    seed: u64,
-    cost_window: Option<usize>,
-    sparse: bool,
-    state_len: usize,
-) -> PutStopRun {
+/// Runs a 300 KiB streamed PUT on a fixed 6-peer topology (1 gateway + 5
+/// regular nodes) where every non-partitioned edge is verified by
+/// `wait_for_links_before_ops` before the PUT fires. Exact edge set (enforced
+/// by permanent partitions at t = 0):
+///
+/// - `O` (`+0.49`) connects only to `{G, R}`.
+/// - `F1` (`+0.25`) connects only to `{G, R}`.
+/// - `F2` (`-0.35`) connects only to `{G, R}`.
+/// - `N` (`+0.02`) connects only to `{G, R}`.
+/// - `G` (`+0.42`) and `R` (`-0.15`) connect to all five other peers.
+///
+/// With `cost_window = None` (control), the PUT takes `O -> R -> N` and stops
+/// at `N`. With `cost_window = Some(3)` (forced cost pick: farthest of the 3
+/// geometrically closest candidates), the PUT takes `O -> G -> F1 -> R`, so
+/// when it descends into `R` (`0.15 < 0.25`), `skip_list = {O, G, F1, R}`
+/// leaves `R` with exactly two candidates: `N` (`0.02`, strictly closer) and
+/// `F2` (`0.35`, strictly farther). The forced cost pick chooses `F2`; the
+/// strictly-closer override in `Ring::descended_closest_potentially_hosting`
+/// must replace `F2` with `N` so the streamed PUT continues to `N` instead of
+/// stopping at `R`.
+///
+/// Coverage given up relative to the old 24-node random mesh: ranking among
+/// multiple strictly-closer peers after narrowing (here `narrowed` has size 1,
+/// `[N]`; multi-closer ranking is covered by the `ring.rs` unit tests) and
+/// organic multi-hop 1.2 MB streaming pressure (covered by
+/// `test_every_origins_second_large_put_starts`).
+fn run_put_stop_closer_sim(seed: u64, cost_window: Option<usize>) -> PutStopCloserRun {
     use freenet::dev_tool::{Location, NodeLabel, ScheduledOperation, SimNetwork, SimOperation};
-    const NUM_NODES: usize = 24;
+    use freenet::simulation::{FaultConfig, Partition};
+    const STREAMED_STATE_LEN: usize = 300_000;
 
     setup_deterministic_state(seed);
-    let network = format!("put-stop-{seed:x}");
+    let network = format!("put-stop-closer-{seed:x}-{}", cost_window.unwrap_or(0));
     let contract = SimOperation::create_test_contract(0xC3);
     let contract_key = contract.key();
     let key_loc = Location::from(&contract_key).as_f64();
-    let state = SimOperation::create_large_state(state_len, 0x5A);
+    let state = SimOperation::create_large_state(STREAMED_STATE_LEN, 0x5A);
 
     let wrap = |x: f64| x.rem_euclid(1.0);
-    let node_locations: Vec<f64> = (0..NUM_NODES)
-        .map(|i| wrap(key_loc + (i as f64 + 0.5) / NUM_NODES as f64))
-        .collect();
+    let ring_dist = |a: f64| {
+        let d = (a - key_loc).abs();
+        d.min(1.0 - d)
+    };
+    let gw_locs = [wrap(key_loc + 0.42)];
+    // Regular nodes (alternating sides of key_loc so each peer owns a wide
+    // Voronoi arc during topology convergence):
+    // 1 = Origin (0.49), 2 = Relay (0.15), 3 = Nearest (0.02),
+    // 4 = Far1 (0.25), 5 = Far2 (0.35).
+    let node_locs = [
+        wrap(key_loc + 0.49),
+        wrap(key_loc - 0.15),
+        wrap(key_loc + 0.02),
+        wrap(key_loc + 0.25),
+        wrap(key_loc - 0.35),
+    ];
 
     let _hook = cost_window.map(freenet::dev_tool::PutCostPickGuard::farthest_of_closest);
     let forwards_before = freenet::dev_tool::put_underconnected_forward_total_this_thread();
 
     let rt = create_runtime();
     let mut sim = rt.block_on(async {
-        SimNetwork::new_with_node_locations(
-            &network,
-            1,
-            NUM_NODES,
-            10,
-            7,
-            6,
-            3,
-            seed,
-            &node_locations,
-        )
-        .await
+        SimNetwork::new_with_peer_locations(&network, 10, 7, 6, 6, seed, &gw_locs, &node_locs).await
     });
-    // UDP gateway joins, main's configuration for these runs: they test the
-    // PUT stop rule, not the join path. Control run (no sparse nodes, no forced pick, 300 kB),
-    // seeds 0x6D570001 to 0x6D570011, the PUT reaching the nearest node:
-    // after #6576, 15 of 17 unmarked and 11 of 17 marked; of the six marked
-    // misses, the nearest node never joined in three, the stop was correct
-    // for the hop's own neighbours in two, and in one (0x6D57000C) the
-    // closest host had a strictly closer neighbour at the end of the run, as
-    // did 0x6D570016 at 1.2 MB. Re-measured at 0e421e211 (main 6c51f3ea5,
-    // after #6618, `simulation_tests,testing`): 11 of 17 unmarked and 12 of
-    // 17 marked. Re-measured at 88a5fc80b rebased on main 7cdebf325 (after
-    // #6625, same build): 16 of 17 unmarked (0x6D570007 misses) and 10 of 17
-    // marked; 0x6D570016 at 1.2 MB reaches it both ways. The same at
-    // 7b1df67b0 (main fcdc9788d, after #6633 and #6634). The misses are
-    // tracked in #6603.
-    sim.with_unmarked_gateways();
-    sim.with_streaming_threshold(64 * 1024);
-    sim.with_controlled_op_interval(Duration::from_secs(5));
-    if sparse {
-        // Locations are fixed by `node_target_locations`, so the ranking is
-        // known before the network starts: node i sits at `node_locations[i-1]`.
-        let ranked_pre = nodes_by_distance_to_key(
-            &std::iter::once(0.0)
-                .chain(node_locations.iter().copied())
-                .collect::<Vec<_>>(),
-            NUM_NODES,
-            key_loc,
-        );
-        for n in 1..=NUM_NODES {
-            if n != ranked_pre[0] && n != ranked_pre[NUM_NODES - 1] {
-                let label = NodeLabel::node(&network, n);
-                sim.with_node_connection_limits(&label, 13, 4);
-                sim.with_node_relay_ready_connections(&label, 5);
-            }
-        }
-    }
-    sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
 
     let locs = sim.get_peer_locations();
-    let ranked = nodes_by_distance_to_key(&locs, NUM_NODES, key_loc);
+    let (d_gw, d_origin, d_relay, d_nearest, d_far1, d_far2) = (
+        ring_dist(locs[0]),
+        ring_dist(locs[1]),
+        ring_dist(locs[2]),
+        ring_dist(locs[3]),
+        ring_dist(locs[4]),
+        ring_dist(locs[5]),
+    );
+    assert!(
+        d_nearest < d_relay
+            && d_relay < d_far1
+            && d_far1 < d_far2
+            && d_far2 < d_gw
+            && d_gw < d_origin,
+        "seed={seed:x}: geometry premise violated: nearest={d_nearest:.4}, relay={d_relay:.4}, \
+         far1={d_far1:.4}, far2={d_far2:.4}, gw={d_gw:.4}, origin={d_origin:.4}"
+    );
+
+    let gw = NodeLabel::gateway(&network, 0);
+    let origin = NodeLabel::node(&network, 1);
+    let relay = NodeLabel::node(&network, 2);
+    let nearest = NodeLabel::node(&network, 3);
+    let far1 = NodeLabel::node(&network, 4);
+    let far2 = NodeLabel::node(&network, 5);
+
+    let addr = |label: &NodeLabel| sim.node_address(label).expect("peer address");
+    let (a_o, a_n, a_f1, a_f2) = (addr(&origin), addr(&nearest), addr(&far1), addr(&far2));
+
+    // Permanent partitions fix the exact graph: O, N, F1, F2 each connect only
+    // to G and R, while G and R connect to every peer.
+    sim.with_fault_injection(
+        FaultConfig::builder()
+            .partition(
+                Partition::new(
+                    [a_o].into_iter().collect(),
+                    [a_n, a_f1, a_f2].into_iter().collect(),
+                )
+                .permanent(0),
+            )
+            .partition(
+                Partition::new(
+                    [a_f1].into_iter().collect(),
+                    [a_n, a_f2].into_iter().collect(),
+                )
+                .permanent(0),
+            )
+            .partition(
+                Partition::new([a_f2].into_iter().collect(), [a_n].into_iter().collect())
+                    .permanent(0),
+            )
+            .build(),
+    );
+    sim.with_streaming_threshold(64 * 1024);
+    sim.with_connect_backoff_base(Duration::from_secs(1));
+    sim.with_controlled_op_interval(Duration::from_secs(5));
+    sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
+    sim.wait_for_links_before_ops(
+        vec![
+            (origin.clone(), gw.clone()),
+            (origin.clone(), relay.clone()),
+            (relay.clone(), gw.clone()),
+            (relay.clone(), nearest.clone()),
+            (relay.clone(), far1.clone()),
+            (relay.clone(), far2.clone()),
+            (nearest.clone(), gw.clone()),
+            (far1.clone(), gw.clone()),
+            (far2.clone(), gw.clone()),
+        ],
+        Duration::from_secs(120),
+    );
+
+    let operations = vec![ScheduledOperation::new(
+        origin.clone(),
+        SimOperation::Put {
+            contract: contract.clone(),
+            state,
+            subscribe: false,
+        },
+    )];
+
+    // 15 s post-op settle is ample for a 300 KiB streamed PUT over 5 hops and
+    // stays well under the 60 s contract-directed CONNECT backoff, so background
+    // subscription re-routing cannot mask a PUT that stopped early.
+    let result = sim.run_controlled_simulation(
+        seed,
+        operations,
+        Duration::from_secs(300),
+        Duration::from_secs(15),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "seed={seed:x}: sim failed: {:?}",
+        result.turmoil_result.err()
+    );
+    result
+        .link_wait
+        .as_ref()
+        .expect("wait_for_links_before_ops must populate link_wait")
+        .assert_formed();
+
+    // Per-thread counter: `run_controlled_simulation` drives Turmoil
+    // synchronously on the calling thread, so increments from every simulated
+    // peer land on this thread. Regular nodes keep `Ring::DEFAULT_MIN_CONNECTIONS`
+    // (25) with max 6, giving floor `ceil(min(25, 6) / 3) = 2` (gateway has
+    // min 6, max 6, floor 2). Every peer has >= 2 links, so no peer is
+    // under-connected and every stop is the P3' stop rule's own.
+    assert_eq!(
+        freenet::dev_tool::put_underconnected_forward_total_this_thread(),
+        forwards_before,
+        "seed={seed:x}: the under-connected rule fired in a well-connected network"
+    );
+
+    let mut host_distances: Vec<f64> = (1..=5)
+        .filter(|n| result.is_node_hosting(&NodeLabel::node(&network, *n), &contract_key))
+        .map(|n| ring_dist(locs[n]))
+        .collect();
+    host_distances.sort_by(f64::total_cmp);
+
+    PutStopCloserRun {
+        gw_hosts: result.is_node_hosting(&gw, &contract_key),
+        nearest_hosts: result.is_node_hosting(&nearest, &contract_key),
+        relay_hosts: result.is_node_hosting(&relay, &contract_key),
+        far1_hosts: result.is_node_hosting(&far1, &contract_key),
+        far2_hosts: result.is_node_hosting(&far2, &contract_key),
+        host_distances,
+    }
+}
+
+/// A streamed PUT whose router cost pick is farther from the key than the hop
+/// it is at, while a strictly closer peer is connected, must continue to the
+/// closer peer instead of claiming terminus.
+///
+/// The test builds the exact 6-peer topology deterministically (verified by
+/// `wait_for_links_before_ops` before the PUT fires) so every seed exercises
+/// the override at `relay` with `{nearest (0.02), far2 (0.35)}` as its only
+/// unvisited neighbours. With the strictly-closer override disabled, `relay`
+/// stops on `far2` and `nearest` never receives a copy.
+#[test_log::test]
+fn test_streamed_put_continues_while_a_closer_peer_exists() {
+    const SEED: u64 = 0x6D57_0016;
+
+    let control = run_put_stop_closer_sim(SEED, None);
+    assert!(
+        control.nearest_hosts
+            && control.relay_hosts
+            && !control.gw_hosts
+            && !control.far1_hosts
+            && !control.far2_hosts,
+        "seed={SEED:x}: control run must route O -> R -> N (hosts {:?}, gw_hosts={})",
+        control.host_distances,
+        control.gw_hosts
+    );
+
+    let forced = run_put_stop_closer_sim(SEED, Some(3));
+    eprintln!(
+        "seed={SEED:x}: forced PUT hosts at {:?} (gw={}, nearest={}, relay={}, far1={}, far2={})",
+        forced.host_distances,
+        forced.gw_hosts,
+        forced.nearest_hosts,
+        forced.relay_hosts,
+        forced.far1_hosts,
+        forced.far2_hosts
+    );
+    assert!(
+        forced.gw_hosts && forced.far1_hosts && forced.relay_hosts,
+        "seed={SEED:x}: premise: forced cost pick must steer the PUT through G -> F1 -> R \
+         (hosts {:?}, gw_hosts={})",
+        forced.host_distances,
+        forced.gw_hosts
+    );
+    assert!(
+        forced.nearest_hosts && !forced.far2_hosts,
+        "seed={SEED:x}: the PUT stopped at relay (or went to far2) while nearest was connected: \
+         hosts {:?}",
+        forced.host_distances
+    );
+}
+
+/// How the relay `U` is configured in [`run_put_stop_underconnected_sim`].
+#[derive(Clone, Copy)]
+enum UnderconnectedMode {
+    /// Floor half of `put_is_underconnected`: `min = 12, max = 12` gives floor
+    /// `ceil(12 / 3) = 4`, while `U` has 3 links (`{O, G, B}`).
+    BelowFloor,
+    /// Readiness half of `put_is_underconnected`: `U` keeps the default `max = 6`
+    /// (floor `ceil(min(25, 6) / 3) = 2 <= 3` links, so the floor half is
+    /// satisfied), while `relay_ready_connections = 5` keeps `U` still joining
+    /// (`3 < 5`). `B` sets `relay_ready_connections = 1` so `B` advertises
+    /// `ReadyState(true)` to `U` immediately and can never trail `G` across the
+    /// 60 s `OPTIMISTIC_READY_TIMEOUT` boundary.
+    BelowReadiness,
+    /// Well-connected control: `max = 6` gives floor `2 <= 3` links and
+    /// readiness gate disabled, so `U` must claim terminus and stop the PUT.
+    WellConnectedControl,
+}
+
+/// What [`run_put_stop_underconnected_sim`] left behind.
+struct PutStopUnderconnectedRun {
+    gw_hosts: bool,
+    nearest_hosts: bool,
+    relay_hosts: bool,
+    bridge_hosts: bool,
+    fired: u64,
+    host_distances: Vec<f64>,
+}
+
+/// Runs a 300 KiB streamed PUT on a fixed 5-peer topology (1 gateway + 4
+/// regular nodes) where `U` (`-0.15`) is partitioned from `N` (`+0.02`), so
+/// every neighbour of `U` (`B` at `+0.28`, `G` at `-0.38`, `O` at `+0.49`) is
+/// strictly farther from the key than `U`:
+///
+/// ```text
+///   O (0.49) --- U (0.15) --- B (0.28) --- N (0.02)
+///       \           |            |           /
+///        +----------+-- G (0.38)-+----------+
+/// ```
+///
+/// Exact edge set (enforced by permanent partitions at t = 0):
+/// - `O` (`+0.49`) connects only to `{G, U}`.
+/// - `U` (`-0.15`) connects only to `{O, G, B}` (3 links, none closer than `U`).
+/// - `B` (`+0.28`) connects to `{U, G, N}`.
+/// - `N` (`+0.02`) connects to `{B, G}`.
+/// - `G` (`-0.38`) connects to all four nodes.
+///
+/// The PUT always starts `O -> U` (`0.15 < 0.49`, descended). Because none of
+/// `U`'s neighbours is closer than `U`, the geometric stop rule always fires at
+/// `U`:
+/// - Under [`UnderconnectedMode::BelowFloor`] and
+///   [`UnderconnectedMode::BelowReadiness`], `U` is under-connected, so it
+///   suppresses the stop (`fired == 1`) and forwards to `B`, which forwards to
+///   `N` (`N` terminates and hosts).
+/// - Under [`UnderconnectedMode::WellConnectedControl`], `U` is not
+///   under-connected, so `U` claims terminus (`fired == 0`) and `N` does not
+///   host.
+///
+/// Coverage given up relative to the old 24-node sparse mesh: neighbour-side
+/// readiness exclusion on `O` (`O` keeps `min_ready_connections = 0` so it
+/// deterministically enters `U` rather than bypassing `U` via `G`; neighbour
+/// readiness filtering is covered by the `connection_manager.rs` unit tests).
+fn run_put_stop_underconnected_sim(
+    seed: u64,
+    mode: UnderconnectedMode,
+) -> PutStopUnderconnectedRun {
+    use freenet::dev_tool::{Location, NodeLabel, ScheduledOperation, SimNetwork, SimOperation};
+    use freenet::simulation::{FaultConfig, Partition};
+    const STREAMED_STATE_LEN: usize = 300_000;
+
+    setup_deterministic_state(seed);
+    let tag = match mode {
+        UnderconnectedMode::BelowFloor => "floor",
+        UnderconnectedMode::BelowReadiness => "ready",
+        UnderconnectedMode::WellConnectedControl => "ctrl",
+    };
+    let network = format!("put-stop-under-{tag}-{seed:x}");
+    let contract = SimOperation::create_test_contract(0xC3);
+    let contract_key = contract.key();
+    let key_loc = Location::from(&contract_key).as_f64();
+    let state = SimOperation::create_large_state(STREAMED_STATE_LEN, 0x5A);
+
+    let wrap = |x: f64| x.rem_euclid(1.0);
     let ring_dist = |a: f64| {
         let d = (a - key_loc).abs();
         d.min(1.0 - d)
     };
-    let origin = NodeLabel::node(&network, ranked[NUM_NODES - 1]);
+    let gw_locs = [wrap(key_loc - 0.38)];
+    // Regular nodes (alternating sides of key_loc so each peer owns a wide
+    // Voronoi arc during topology convergence):
+    // 1 = Origin (0.49), 2 = Relay U (0.15), 3 = Bridge B (0.28),
+    // 4 = Nearest N (0.02).
+    let node_locs = [
+        wrap(key_loc + 0.49),
+        wrap(key_loc - 0.15),
+        wrap(key_loc + 0.28),
+        wrap(key_loc + 0.02),
+    ];
+
+    let forwards_before = freenet::dev_tool::put_underconnected_forward_total_this_thread();
+
+    let rt = create_runtime();
+    let mut sim = rt.block_on(async {
+        SimNetwork::new_with_peer_locations(&network, 10, 7, 6, 6, seed, &gw_locs, &node_locs).await
+    });
+
+    let locs = sim.get_peer_locations();
+    let (d_gw, d_origin, d_relay, d_bridge, d_nearest) = (
+        ring_dist(locs[0]),
+        ring_dist(locs[1]),
+        ring_dist(locs[2]),
+        ring_dist(locs[3]),
+        ring_dist(locs[4]),
+    );
+    assert!(
+        d_nearest < d_relay && d_relay < d_bridge && d_bridge < d_gw && d_gw < d_origin,
+        "seed={seed:x}: geometry premise violated: nearest={d_nearest:.4}, relay={d_relay:.4}, \
+         bridge={d_bridge:.4}, gw={d_gw:.4}, origin={d_origin:.4}"
+    );
+
+    let gw = NodeLabel::gateway(&network, 0);
+    let origin = NodeLabel::node(&network, 1);
+    let relay = NodeLabel::node(&network, 2);
+    let bridge = NodeLabel::node(&network, 3);
+    let nearest = NodeLabel::node(&network, 4);
+
+    match mode {
+        UnderconnectedMode::BelowFloor => {
+            sim.with_node_connection_limits(&relay, 12, 12);
+        }
+        UnderconnectedMode::BelowReadiness => {
+            sim.with_node_relay_ready_connections(&relay, 5);
+            // `B` and `N` advertise ReadyState(true) on their first link so `U`
+            // sees `B` (and `B` sees `N`) as ready immediately, before `G`
+            // could ever cross the 60 s optimistic readiness timeout.
+            sim.with_node_relay_ready_connections(&bridge, 1);
+            sim.with_node_relay_ready_connections(&nearest, 1);
+        }
+        UnderconnectedMode::WellConnectedControl => {}
+    }
+
+    let addr = |label: &NodeLabel| sim.node_address(label).expect("peer address");
+    let (a_o, a_u, a_b, a_n) = (addr(&origin), addr(&relay), addr(&bridge), addr(&nearest));
+
+    sim.with_fault_injection(
+        FaultConfig::builder()
+            .partition(
+                Partition::new(
+                    [a_o].into_iter().collect(),
+                    [a_b, a_n].into_iter().collect(),
+                )
+                .permanent(0),
+            )
+            .partition(
+                Partition::new([a_u].into_iter().collect(), [a_n].into_iter().collect())
+                    .permanent(0),
+            )
+            .build(),
+    );
+    sim.with_streaming_threshold(64 * 1024);
+    sim.with_connect_backoff_base(Duration::from_secs(1));
+    sim.with_controlled_op_interval(Duration::from_secs(5));
+    sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
+    sim.wait_for_links_before_ops(
+        vec![
+            (origin.clone(), gw.clone()),
+            (origin.clone(), relay.clone()),
+            (relay.clone(), gw.clone()),
+            (relay.clone(), bridge.clone()),
+            (bridge.clone(), gw.clone()),
+            (bridge.clone(), nearest.clone()),
+            (nearest.clone(), gw.clone()),
+        ],
+        Duration::from_secs(120),
+    );
+
     let operations = vec![ScheduledOperation::new(
-        origin,
+        origin.clone(),
         SimOperation::Put {
             contract: contract.clone(),
             state,
@@ -29503,192 +30239,1091 @@ fn run_put_stop_sim_with(
     let result = sim.run_controlled_simulation(
         seed,
         operations,
-        Duration::from_secs(600),
-        Duration::from_secs(120),
+        Duration::from_secs(300),
+        Duration::from_secs(15),
     );
     assert!(
         result.turmoil_result.is_ok(),
-        "seed={seed:x}: sim failed: {:?}",
+        "seed={seed:x} ({tag}): sim failed: {:?}",
         result.turmoil_result.err()
     );
+    result
+        .link_wait
+        .as_ref()
+        .expect("wait_for_links_before_ops must populate link_wait")
+        .assert_formed();
 
-    let mut host_distances: Vec<f64> = (1..=NUM_NODES)
+    let fired = freenet::dev_tool::put_underconnected_forward_total_this_thread() - forwards_before;
+    let mut host_distances: Vec<f64> = (1..=4)
         .filter(|n| result.is_node_hosting(&NodeLabel::node(&network, *n), &contract_key))
         .map(|n| ring_dist(locs[n]))
         .collect();
     host_distances.sort_by(f64::total_cmp);
-    if !sparse {
-        // The counter is per thread, so this relies on `create_runtime` being a
-        // current-thread runtime (the whole sim runs on this thread); under a
-        // multi-thread runtime the `== 0` checks would become vacuous.
-        // Sim regular nodes have min_connections 25 (the harness does not pass
-        // the network's min to them) but max 6, so their floor is
-        // `ceil(min(25, 6) / 3)` = 2 and converged nodes are not
-        // under-connected: the P3' stop rule is what ends these PUTs.
-        assert_eq!(
-            freenet::dev_tool::put_underconnected_forward_total_this_thread(),
-            forwards_before,
-            "seed={seed:x}: the under-connected rule fired in a well-connected network"
-        );
-    }
-    PutStopRun {
+
+    PutStopUnderconnectedRun {
+        gw_hosts: result.is_node_hosting(&gw, &contract_key),
+        nearest_hosts: result.is_node_hosting(&nearest, &contract_key),
+        relay_hosts: result.is_node_hosting(&relay, &contract_key),
+        bridge_hosts: result.is_node_hosting(&bridge, &contract_key),
+        fired,
         host_distances,
-        nearest_node_distance: ring_dist(locs[ranked[0]]),
     }
 }
 
-/// A streamed PUT whose router cost pick is farther from the key than the hop
-/// it is at, while a strictly closer peer is connected, must continue to a
-/// closer peer until none is closer, so a copy lands at the nearest-to-key
-/// node. The old rule tested the cost-ranked pick, stopped at the first
-/// descended hop and left the copy far from the key (red with the override
-/// disabled: hosts at 0.104 and 0.479, nearest node 0.021).
-/// The control run, with the router's pick left alone, reaches the nearest
-/// node, so the forced cost pick is what the assertion tests.
+/// A streamed PUT that descends to an under-connected relay with no strictly
+/// closer neighbour must not stop there: it suppresses the stop rule and
+/// forwards through its router pick so the contract can still reach the
+/// nearest-to-key node.
 ///
-/// Far GETs finding the copy is deliberately not asserted here: on main a far
-/// GET also succeeds (the PUT origin and first hop still hold copies, and a GET
-/// caches along its path), so such an assertion does not discriminate.
-#[test_log::test]
-fn test_streamed_put_continues_while_a_closer_peer_exists() {
-    // Re-seeded in #6576: the hybrid handshake changes the seeded trajectory,
-    // and 0x6D57_0007 fails its control under it. Seed-fragility and real
-    // failures on main are tracked in #6603. This seed passes with the hybrid
-    // group and without it, and fails with the strictly-closer override
-    // disabled (see the rustdoc). Before that it was re-chosen from
-    // 0x6D57_0001 when simulations began connecting natively by default.
-    let seed = 0x6D57_0016_u64;
-    let reaches_nearest = |run: &PutStopRun| {
-        run.host_distances
-            .first()
-            // Two nodes can sit at the same distance on either side of the key.
-            .is_some_and(|d| (d - run.nearest_node_distance).abs() < 1e-3)
-    };
-
-    let control = run_put_stop_sim(seed, None);
-    assert!(
-        reaches_nearest(&control),
-        "control: with no forced cost pick the PUT must reach the nearest node (hosts {:?}, \
-         nearest node {:.4}); the scenario no longer isolates the stop rule",
-        control.host_distances,
-        control.nearest_node_distance
-    );
-
-    let forced = run_put_stop_sim(seed, Some(3));
-    eprintln!(
-        "seed={seed:x}: PUT hosts at {:?} (nearest node {:.4})",
-        forced.host_distances, forced.nearest_node_distance
-    );
-    assert!(
-        reaches_nearest(&forced),
-        "seed={seed:x}: the PUT stopped with a closer peer connected: hosts {:?}, nearest node {:.4}",
-        forced.host_distances,
-        forced.nearest_node_distance
-    );
-}
-
-/// A PUT whose chain reaches under-connected peers must not stop at one. In
-/// the sparse run every node but the originator and the node nearest the key
-/// keeps at most 4 connections while its readiness threshold is 5, so it is
-/// still joining for the whole run and the rule treats it as under-connected
-/// (the readiness half of `put_is_underconnected`; the floor half is covered by
-/// unit tests, and cannot fire here because max 4 gives a floor of 2, which
-/// these nodes reach). A readiness threshold of 5 also keeps those nodes not
-/// self-ready, so their neighbours exclude them from `k_closest` and
-/// `routing_candidates` for the 60 s not-ready window: the sparse run differs
-/// from the control in routing eligibility as well as in connection count.
-/// That matches the field case (still-joining peers). A hop the chain descended to usually has no connected
-/// peer strictly closer to the key and, before the fix, claimed terminus there.
-///
-/// The assertion is an aggregate over seeds, because whether a seed's chain
-/// meets an under-connected relay, and whether the stop then misplaces the
-/// copy, depends on routing internals that move whenever main's routing
-/// changes (a fixed pair of seeds stopped exercising the rule after one
-/// rebase). So: at least one seed must exercise the rule (counter > 0), and
-/// every seed that did must end with the nearest node holding a copy.
-///
-/// Measured on this readiness topology, nearest node 0.0208, no forced
-/// pick, with the hybrid key exchange (#6576). With the fix, 0x6D57000C,
-/// 0x6D570003 and 0x6D570005 each fire the counter once and reach the nearest
-/// node. With the rule suppression removed, 0x6D57000C and 0x6D570003 fail on
-/// placement (hosts 0.0625 and the originator 0.4792); 0x6D570005 still
-/// reaches the nearest node, so it exercises the rule without discriminating.
-/// Without the hybrid group 0x6D570005 fires and reaches the nearest node and
-/// the other two do not fire, so the set passes on both builds. The previous
-/// set's 0x6D570002 stopped at an under-connected relay under the hybrid
-/// group, a real failure tracked in #6603.
-///
-/// The control run (same network, no sparse nodes) reaches the nearest node
-/// and the rule fires zero times in it. `run_put_stop_sim_with` also asserts
-/// that zero for every non-sparse run, so the P3' PUT-stop sims keep
-/// exercising the stop rule itself.
-///
-/// Streaming only: five seeds (0x6D570003..7) at a 32 KiB state, which takes
-/// the non-streaming relay path, all reached the nearest node even without the
-/// fix (the stopping relay's replication copy lands on the nearest node), so
-/// none discriminates and the seeds here all stream. (Measured on the earlier
-/// floor-driven topology, before the readiness-driven one used here.)
-///
-/// GET findability is not asserted here: as the sibling test notes, a GET
-/// caches copies along its path, which would hide where the PUT stopped. Host
-/// placement is the measure; the live finding was GETs missing PUTs that
-/// stopped at peers with few connections.
+/// Exercises both halves of `put_is_underconnected` (the connection-count floor
+/// and the still-joining readiness gate) plus an identical well-connected
+/// control that proves the stop rule itself fires and halts at `U` when `U` is
+/// well-connected.
 #[test_log::test]
 fn test_streamed_put_does_not_stop_at_an_under_connected_relay() {
-    // Above the 64 KiB streaming threshold, so the streaming relay path runs,
-    // at a quarter of the sibling test's state to keep the run short.
-    const STREAMED_STATE_LEN: usize = 300_000;
-    let reaches_nearest = |run: &PutStopRun| {
-        run.host_distances
-            .first()
-            .is_some_and(|d| (d - run.nearest_node_distance).abs() < 1e-3)
-    };
-    // An aggregate over seeds: whether a given seed's chain meets an
-    // under-connected relay depends on routing internals that change with main,
-    // so no single seed is asserted to exercise the rule.
-    let mut exercised = 0;
-    // Re-seeded in #6576 (the hybrid handshake changes the seeded trajectory);
-    // seed-fragility and real failures on main are tracked in #6603.
-    for seed in [0x6D57_000C_u64, 0x6D57_0003, 0x6D57_0005] {
-        let before = freenet::dev_tool::put_underconnected_forward_total_this_thread();
-        let run = run_put_stop_sim_with(seed, None, true, STREAMED_STATE_LEN);
-        let fired = freenet::dev_tool::put_underconnected_forward_total_this_thread() - before;
-        eprintln!(
-            "seed={seed:x}: hosts {:?}, nearest node {:.4}, under-connected forwards {fired}",
-            run.host_distances, run.nearest_node_distance
-        );
-        if fired > 0 {
-            exercised += 1;
-            assert!(
-                reaches_nearest(&run),
-                "seed={seed:x}: the PUT stopped at an under-connected relay: hosts {:?}, nearest node {:.4}",
-                run.host_distances,
-                run.nearest_node_distance
-            );
-        }
-    }
+    const SEED: u64 = 0x6D57_0003;
+
+    let floor_run = run_put_stop_underconnected_sim(SEED, UnderconnectedMode::BelowFloor);
+    eprintln!(
+        "seed={SEED:x} [floor]: hosts {:?}, gw_hosts={}, fired={}",
+        floor_run.host_distances, floor_run.gw_hosts, floor_run.fired
+    );
+    assert_eq!(
+        floor_run.fired, 1,
+        "seed={SEED:x} [floor]: U is below the connection floor and must suppress the stop once"
+    );
     assert!(
-        exercised > 0,
-        "no seed exercised an under-connected relay: the scenario no longer tests the rule"
+        floor_run.relay_hosts
+            && floor_run.bridge_hosts
+            && floor_run.nearest_hosts
+            && !floor_run.gw_hosts,
+        "seed={SEED:x} [floor]: PUT must forward past under-connected U through B to N \
+         (hosts {:?}, gw_hosts={})",
+        floor_run.host_distances,
+        floor_run.gw_hosts
     );
 
-    let before = freenet::dev_tool::put_underconnected_forward_total_this_thread();
-    let control = run_put_stop_sim_with(0x6D57_0002, None, false, STREAMED_STATE_LEN);
-    let control_fired = freenet::dev_tool::put_underconnected_forward_total_this_thread() - before;
+    let ready_run = run_put_stop_underconnected_sim(SEED, UnderconnectedMode::BelowReadiness);
     eprintln!(
-        "control: hosts {:?}, nearest node {:.4}, under-connected forwards {control_fired}",
-        control.host_distances, control.nearest_node_distance
+        "seed={SEED:x} [ready]: hosts {:?}, gw_hosts={}, fired={}",
+        ready_run.host_distances, ready_run.gw_hosts, ready_run.fired
     );
-    // Per-thread counter: relies on `create_runtime` being current_thread,
-    // otherwise this `== 0` would be vacuous.
     assert_eq!(
-        control_fired, 0,
-        "control: no relay is under-connected, so the rule must not fire"
+        ready_run.fired, 1,
+        "seed={SEED:x} [ready]: U is below its readiness threshold and must suppress the stop once"
     );
     assert!(
-        reaches_nearest(&control),
-        "control: the well-connected network must reach the nearest node (hosts {:?}, nearest {:.4})",
-        control.host_distances,
-        control.nearest_node_distance
+        ready_run.relay_hosts
+            && ready_run.bridge_hosts
+            && ready_run.nearest_hosts
+            && !ready_run.gw_hosts,
+        "seed={SEED:x} [ready]: PUT must forward past still-joining U through B to N \
+         (hosts {:?}, gw_hosts={})",
+        ready_run.host_distances,
+        ready_run.gw_hosts
     );
+
+    let control = run_put_stop_underconnected_sim(SEED, UnderconnectedMode::WellConnectedControl);
+    eprintln!(
+        "seed={SEED:x} [control]: hosts {:?}, gw_hosts={}, fired={}",
+        control.host_distances, control.gw_hosts, control.fired
+    );
+    // Per-thread counter: `run_controlled_simulation` drives Turmoil
+    // synchronously on the calling thread, so `== 0` sees every peer's counts.
+    assert_eq!(
+        control.fired, 0,
+        "seed={SEED:x} [control]: no relay is under-connected, so the rule must not fire"
+    );
+    assert!(
+        control.relay_hosts && !control.gw_hosts && !control.bridge_hosts && !control.nearest_hosts,
+        "seed={SEED:x} [control]: on the same topology, a well-connected U must stop the PUT \
+         via the terminus guard (hosts {:?}, gw_hosts={})",
+        control.host_distances,
+        control.gw_hosts
+    );
+}
+
+/// What [`run_ghost_sim`] or [`run_ghost_sweep_sim`] injects.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GhostRun {
+    /// Nothing.
+    Clean,
+    /// A ring entry with no transport.
+    Ghost,
+    /// The same entry, marked preseeded so the sweep leaves it: a control
+    /// for whether the entry's presence, rather than its removal, moves the
+    /// connection counts.
+    BlockedGhost,
+}
+
+/// One run for [`test_ghost_ring_entry_is_reaped_in_a_running_network`]: a
+/// gateway and four nodes form a ring for 90 s; then `run`'s entry, if any,
+/// is added to one node; the run goes on for 450 s. Returns every node's
+/// final connection count, whether the ring still holds the injected
+/// address, and the ghost removals counted on this thread, by cause.
+fn run_ghost_sim(
+    run: GhostRun,
+) -> (
+    BTreeMap<String, usize>,
+    bool,
+    freenet::dev_tool::GhostRemovalTotals,
+) {
+    use freenet::dev_tool::NodeLabel;
+    const SEED: u64 = 0x6666_0601_0001;
+    let ghost: SocketAddr = "10.66.66.66:6666".parse().unwrap();
+    setup_deterministic_state(SEED);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut sim = SimNetwork::new("ghost-ring-entry", 1, 4, 7, 3, 10, 2, SEED).await;
+        let time = sim.virtual_time().clone();
+        let driver = tokio::spawn(async move {
+            let start = tokio::time::Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                time.advance_to(start.elapsed().as_nanos() as u64);
+            }
+        });
+        let _handles = sim
+            .start_with_rand_gen::<rand::rngs::SmallRng>(SEED, 0, 0)
+            .await;
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        // Regular node labels start after the gateways (one here).
+        let node = NodeLabel::node("ghost-ring-entry", 1);
+        let removed_before = freenet::dev_tool::ghost_ring_entries_removed_this_thread();
+        if run != GhostRun::Clean {
+            assert!(
+                sim.add_ring_entry_without_transport(&node, ghost),
+                "premise: the ghost is in the node's ring"
+            );
+        }
+        if run == GhostRun::BlockedGhost {
+            assert!(
+                sim.mark_ring_entry_preseeded(&node, ghost),
+                "premise: marked"
+            );
+        }
+        // Mid-run, where the ghost run's counts have been seen to differ
+        // from the clean run's; printed, to compare with the control.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let mid: BTreeMap<String, usize> = sim
+            .all_node_addresses()
+            .keys()
+            .filter_map(|label| Some((format!("{label:?}"), sim.connection_count(label)?)))
+            .collect();
+        eprintln!(
+            "ghost sim mid-run ({}): {mid:?}",
+            match run {
+                GhostRun::Clean => "clean",
+                GhostRun::Ghost => "ghost",
+                GhostRun::BlockedGhost => "blocked ghost",
+            }
+        );
+        // Long enough for a link the perturbation cycles to come back
+        // (gateway <-> node-3 is re-linked between 150 s and 210 s).
+        tokio::time::sleep(Duration::from_secs(390)).await;
+        let counts = sim
+            .all_node_addresses()
+            .keys()
+            .filter_map(|label| Some((format!("{label:?}"), sim.connection_count(label)?)))
+            .collect();
+        let held = sim.ring_holds(&node, ghost);
+        let after = freenet::dev_tool::ghost_ring_entries_removed_this_thread();
+        let removed = freenet::dev_tool::GhostRemovalTotals {
+            by_sweep: after.by_sweep - removed_before.by_sweep,
+            after_dial_failed: after.after_dial_failed - removed_before.after_dial_failed,
+            on_replace: after.on_replace - removed_before.on_replace,
+            same_key_relocated: after.same_key_relocated - removed_before.same_key_relocated,
+        };
+        driver.abort();
+        (counts, held, removed)
+    })
+}
+
+/// #6666 / #6686 (item 7): a ring entry with no transport injected into a
+/// running network is removed, and the network ends with the same connection
+/// counts as a clean run of the same seed. The clean run removes nothing, so
+/// the sweep does not touch healthy entries. Either traffic routed to the ghost
+/// triggers a failed dial (`after_dial_failed`) or the periodic sweep reaps it
+/// (`by_sweep`), depending on seed and routing, so this test checks the
+/// seed-independent removal invariant (`by_sweep + after_dial_failed == 1`,
+/// zero `on_replace` and zero `same_key_relocated`);
+/// [`test_ghost_ring_entry_is_reaped_by_sweep_in_a_running_network`] pins the
+/// periodic sweep path (`by_sweep == 1`) specifically. A control run injects
+/// the same entry marked preseeded (so ghost removal keeps it), to tell an
+/// effect of the entry's presence from one of its removal.
+#[test_log::test]
+fn test_ghost_ring_entry_is_reaped_in_a_running_network() {
+    let started = std::time::Instant::now();
+    let (clean_counts, _, clean_removed) = run_ghost_sim(GhostRun::Clean);
+    assert_eq!(
+        clean_removed,
+        freenet::dev_tool::GhostRemovalTotals::default(),
+        "a clean run removes or relocates no ring entry"
+    );
+    let (clean_counts2, _, _) = run_ghost_sim(GhostRun::Clean);
+    assert_eq!(
+        clean_counts, clean_counts2,
+        "premise: a clean run is reproducible, so a difference below is the ghost's"
+    );
+    let (counts, held, removed) = run_ghost_sim(GhostRun::Ghost);
+    assert!(!held, "the injected ghost is removed");
+    let freenet::dev_tool::GhostRemovalTotals {
+        by_sweep,
+        after_dial_failed,
+        on_replace,
+        same_key_relocated,
+    } = removed;
+    assert_eq!(
+        by_sweep + after_dial_failed,
+        1,
+        "exactly the injected ghost is removed (by failed dial or by sweep): {removed:?}"
+    );
+    assert_eq!(
+        on_replace, 0,
+        "nothing connected at the ghost's address, so it must not be removed on replace: {removed:?}"
+    );
+    assert_eq!(
+        same_key_relocated, 0,
+        "nothing connected at the ghost's address, so no same-key relocation may occur: {removed:?}"
+    );
+    assert_eq!(
+        counts, clean_counts,
+        "connection counts match the clean run"
+    );
+    let (blocked_counts, blocked_held, blocked_removed) = run_ghost_sim(GhostRun::BlockedGhost);
+    assert!(blocked_held, "control: the preseeded entry is kept");
+    assert_eq!(
+        blocked_removed,
+        freenet::dev_tool::GhostRemovalTotals::default(),
+        "control: nothing removed or relocated"
+    );
+    eprintln!(
+        "ghost sim: clean {clean_counts:?}, ghost {counts:?}, blocked ghost {blocked_counts:?}, \
+         removed {removed:?}, wall {:?}",
+        started.elapsed()
+    );
+}
+
+/// Choose an unroutable IPv4 ghost address whose ring location satisfies three
+/// structural invariants relative to `node_loc` and `gw0_loc` (requiring
+/// `0 < node_loc.distance(gw0_loc) < 1/3`, which [`run_ghost_sweep_sim`]
+/// enforces at `< 0.25`):
+/// 1. Strictly opposite half-ring of `node_loc` from `gw0_loc` matching
+///    `protected_nearest_neighbors` (`gw_signed != 0.0 && ghost_signed != 0.0
+///    && (gw_signed > 0.0) != (ghost_signed > 0.0)`), so under
+///    `nn_lattice_active()`, both `gw0` and `ghost` are protected nearest
+///    neighbors and `TopologyManager::maybe_swap_connection` cannot swap
+///    either peer.
+/// 2. Strictly farther from `node_loc` than `gw0_loc` is (so `node`'s greedy
+///    `lattice_probe` toward `node_loc` always selects `gw0`, never `ghost`).
+/// 3. Strictly farther from `gw0_loc` than `node_loc` is (so `gw0`'s
+///    `lattice_probe` arriving at `node` with `ttl = 1` sees `ghost` strictly
+///    uphill and cannot forward it, since uphill routing requires `ttl >= 2`).
+fn choose_unrouted_opposite_side_ghost(
+    node_loc: freenet::dev_tool::Location,
+    gw0_loc: freenet::dev_tool::Location,
+) -> SocketAddr {
+    let gw_signed = node_loc.signed_distance(gw0_loc);
+    let node_to_gw = node_loc.distance(gw0_loc);
+    assert!(
+        gw_signed != 0.0 && node_to_gw.as_f64() < 0.25,
+        "precondition: node_loc ({node_loc:?}) and gw0_loc ({gw0_loc:?}) must be distinct and within 0.25 (got {node_to_gw:?})"
+    );
+    for subnet in 1u8..=254 {
+        // Vary the /24 subnet because `Location::from_address` masks IPv4 to /24.
+        let candidate: SocketAddr = format!("10.66.{subnet}.67:6667").parse().unwrap();
+        let ghost_loc = freenet::dev_tool::Location::from_address(&candidate);
+        let ghost_signed = node_loc.signed_distance(ghost_loc);
+        let opposite_side = ghost_signed != 0.0 && (gw_signed > 0.0) != (ghost_signed > 0.0);
+        if opposite_side
+            && node_loc.distance(ghost_loc) > node_to_gw
+            && gw0_loc.distance(ghost_loc) > node_to_gw
+        {
+            return candidate;
+        }
+    }
+    panic!("no unroutable ghost address found opposite {gw0_loc:?} from {node_loc:?}");
+}
+
+/// Output of one [`run_ghost_sweep_sim`] execution.
+struct GhostSweepSimOutcome {
+    counts: BTreeMap<String, usize>,
+    held_after_first_sweep: bool,
+    removed_after_first_sweep: freenet::dev_tool::GhostRemovalTotals,
+    held_final: bool,
+    removed_final: freenet::dev_tool::GhostRemovalTotals,
+}
+
+/// One run for [`test_ghost_ring_entry_is_reaped_by_sweep_in_a_running_network`]:
+/// one gateway (`gw0`) and one regular node (`node-1`), both configured with
+/// `min = 0, max = 25` (`low_usage_cap = 0` so `AddConnections` never runs,
+/// while `max = 25` enables `nn_lattice_active()` so nearest neighbors on each
+/// side are protected against `maybe_swap_connection`), and `ring_max_htl = 1`
+/// (giving `ttl = 1 < 2`, which blocks uphill forwarding; CONNECT's
+/// `select_next_hop` is already unconditionally greedy).
+///
+/// `node-1` is placed within ring distance `< 0.25` of `gw0` (using
+/// `SimNetwork::new_with_node_locations` if the seed's default port falls
+/// farther), and the ghost is placed on the opposite half-ring strictly farther
+/// from both `node-1` and `gw0` than they are from each other. Periodic lattice
+/// probes at the 60 s maintenance ticks (aligned by `refresh_density_map`'s
+/// 60 s interval) exchange a 1-hop `CONNECT` / `Rejected` strictly between
+/// `gw0` and `node-1`, waking `node-1`'s event loop without ever routing
+/// traffic to the ghost:
+/// - `t = 10 s`: assert zero warmup removals, inject ghost into `node-1`.
+/// - `t = 60 s`: both peers are past failure #1 `ConnectionBackoff` (`<= 38 s`),
+///   so Sweep #1 always runs (`60 s > STATS_LOG_INTERVAL = 30 s`) and records
+///   the ghost as first seen without removing it.
+/// - `t = 70 s`: sample `held_after_first_sweep` (non-vacuous proof of
+///   two-sweep confirmation: breaking `GHOST_CONFIRM_AFTER` to zero fails here).
+/// - `t = 120 s` or `t = 180 s`: failure #2 `ConnectionBackoff` from `t = 60 s`
+///   sets `retry_after` in `[108 s, 132 s]`, so Sweep #2 runs at `t = 120 s`
+///   whenever at least one peer cleared backoff, and unconditionally by
+///   `t = 180 s` (`132 s < 180 s`) otherwise; sampling at `t = 195 s` guarantees
+///   Sweep #2 has run (`observed_secs >= 60 >= GHOST_CONFIRM_AFTER = 30 s`) and
+///   removed the ghost with `by_sweep == 1`.
+fn run_ghost_sweep_sim(run: GhostRun, seed: u64) -> GhostSweepSimOutcome {
+    use freenet::dev_tool::{GhostRemovalTotals, Location, NodeLabel};
+    setup_deterministic_state(seed);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let gw0 = NodeLabel::gateway("ghost-ring-entry-sweep", 0);
+        let node = NodeLabel::node("ghost-ring-entry-sweep", 1);
+        let mut sim = SimNetwork::new("ghost-ring-entry-sweep", 1, 1, 1, 1, 25, 0, seed).await;
+        let gw0_loc = Location::from_address(&sim.all_node_addresses()[&gw0]);
+        let node_loc = Location::from_address(&sim.all_node_addresses()[&node]);
+        if node_loc.distance(gw0_loc).as_f64() >= 0.25 || node_loc.signed_distance(gw0_loc) == 0.0 {
+            drop(sim);
+            setup_deterministic_state(seed);
+            let target = (gw0_loc.as_f64() + 0.15).rem_euclid(1.0);
+            sim = SimNetwork::new_with_node_locations(
+                "ghost-ring-entry-sweep",
+                1,
+                1,
+                1,
+                1,
+                25,
+                0,
+                seed,
+                &[target],
+            )
+            .await;
+        }
+        // `SimNetwork::config_nodes` does not apply `self.min_connections` to
+        // regular nodes, so set `(min = 0, max = 25)` explicitly on both peers.
+        sim.with_node_connection_limits(&gw0, 0, 25);
+        sim.with_node_connection_limits(&node, 0, 25);
+        // Pin `PeerConnectionBackoff` (`gateway_backoff`) against CI's
+        // `FREENET_BACKOFF_BASE_SECS=5` (separate from `ConnectionBackoff`,
+        // which hardcodes 30 s).
+        sim.with_connect_backoff_base(Duration::from_secs(30));
+
+        let all_addrs = sim.all_node_addresses();
+        let gw0_loc = Location::from_address(&all_addrs[&gw0]);
+        let node_loc = Location::from_address(&all_addrs[&node]);
+        let ghost = choose_unrouted_opposite_side_ghost(node_loc, gw0_loc);
+
+        let removed_at_start = freenet::dev_tool::ghost_ring_entries_removed_this_thread();
+        let time = sim.virtual_time().clone();
+        let driver = tokio::spawn(async move {
+            let start = tokio::time::Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                time.advance_to(start.elapsed().as_nanos() as u64);
+            }
+        });
+        let _handles = sim
+            .start_with_rand_gen::<rand::rngs::SmallRng>(seed, 0, 0)
+            .await;
+
+        // Warmup: node-1 joins gw0 in milliseconds and tick #1 runs at t = 2 s.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(
+            sim.connection_count(&gw0),
+            Some(1),
+            "premise: gw0 is connected to node-1 before ghost injection"
+        );
+        assert_eq!(
+            sim.connection_count(&node),
+            Some(1),
+            "premise: node-1 is connected to gw0 before ghost injection"
+        );
+
+        let removed_before = freenet::dev_tool::ghost_ring_entries_removed_this_thread();
+        let removed_during_warmup = GhostRemovalTotals {
+            by_sweep: removed_before.by_sweep - removed_at_start.by_sweep,
+            after_dial_failed: removed_before.after_dial_failed
+                - removed_at_start.after_dial_failed,
+            on_replace: removed_before.on_replace - removed_at_start.on_replace,
+            same_key_relocated: removed_before.same_key_relocated
+                - removed_at_start.same_key_relocated,
+        };
+        assert_eq!(
+            removed_during_warmup,
+            GhostRemovalTotals::default(),
+            "premise: nothing removed or relocated during warmup"
+        );
+
+        if run != GhostRun::Clean {
+            assert!(
+                sim.add_ring_entry_without_transport(&node, ghost),
+                "premise: the ghost is in node-1's ring"
+            );
+            assert_eq!(
+                sim.connection_count(&node),
+                Some(2),
+                "premise: injected ghost occupies a second ring slot on node-1"
+            );
+        }
+        if run == GhostRun::BlockedGhost {
+            assert!(
+                sim.mark_ring_entry_preseeded(&node, ghost),
+                "premise: marked preseeded"
+            );
+        }
+
+        // Advance to t = 70 s: past the t = 60 s maintenance tick (which fires
+        // a 1-hop lattice probe between gw0 and node-1 and triggers Sweep #1)
+        // and strictly before the t = 120 s tick.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let held_after_first_sweep = sim.ring_holds(&node, ghost);
+        let mid_after = freenet::dev_tool::ghost_ring_entries_removed_this_thread();
+        let removed_after_first_sweep = GhostRemovalTotals {
+            by_sweep: mid_after.by_sweep - removed_before.by_sweep,
+            after_dial_failed: mid_after.after_dial_failed - removed_before.after_dial_failed,
+            on_replace: mid_after.on_replace - removed_before.on_replace,
+            same_key_relocated: mid_after.same_key_relocated - removed_before.same_key_relocated,
+        };
+
+        // Advance to t = 195 s: past both the t = 120 s and t = 180 s
+        // maintenance ticks so Sweep #2 is guaranteed to run even if both
+        // peers' failure #2 `ConnectionBackoff` (`<= 132 s`) deferred the
+        // `t = 120 s` probe to `t = 180 s`.
+        tokio::time::sleep(Duration::from_secs(125)).await;
+        let counts = sim
+            .all_node_addresses()
+            .keys()
+            .filter_map(|label| Some((format!("{label:?}"), sim.connection_count(label)?)))
+            .collect();
+        let held_final = sim.ring_holds(&node, ghost);
+        let after = freenet::dev_tool::ghost_ring_entries_removed_this_thread();
+        let removed_final = GhostRemovalTotals {
+            by_sweep: after.by_sweep - removed_before.by_sweep,
+            after_dial_failed: after.after_dial_failed - removed_before.after_dial_failed,
+            on_replace: after.on_replace - removed_before.on_replace,
+            same_key_relocated: after.same_key_relocated - removed_before.same_key_relocated,
+        };
+        driver.abort();
+        GhostSweepSimOutcome {
+            counts,
+            held_after_first_sweep,
+            removed_after_first_sweep,
+            held_final,
+            removed_final,
+        }
+    })
+}
+
+/// #6686 (item 6): end-to-end simulation of the periodic ghost sweep path.
+///
+/// Injects an unrouted opposite-side ghost into `node-1` in a 1-gateway +
+/// 1-node network with swaps and uphill forwarding structurally prevented
+/// (see [`run_ghost_sweep_sim`]). Verifies:
+/// 1. Clean run is reproducible with `{gw0: 1, node-1: 1}` and zero removals
+///    or relocations (including during warmup).
+/// 2. Ghost survives Sweep #1 at `t = 60 s` (`held_after_first_sweep == true`,
+///    proving two-sweep confirmation rather than single-sweep removal).
+/// 3. Ghost is removed by Sweep #2 (at `t = 120 s` or `t = 180 s`) specifically
+///    with `by_sweep == 1` (`after_dial_failed == 0`, `on_replace == 0`,
+///    `same_key_relocated == 0`), restoring `counts == expected_clean_counts`,
+///    across multiple seeds (covering both default and adjusted node locations
+///    and both `t = 120 s` and `t = 180 s` backoff jitter outcomes).
+/// 4. Preseeded control (`BlockedGhost`) keeps the ghost across sweeps with
+///    zero removals or relocations and preserves the live `gw0` link
+///    (`gw0 == 1`, `node-1 == 2`).
+#[test_log::test]
+fn test_ghost_ring_entry_is_reaped_by_sweep_in_a_running_network() {
+    use freenet::dev_tool::{GhostRemovalTotals, NodeLabel};
+    const SEED: u64 = 0x6686_0602_0001;
+
+    let expected_clean_counts = BTreeMap::from([
+        (
+            format!("{:?}", NodeLabel::gateway("ghost-ring-entry-sweep", 0)),
+            1,
+        ),
+        (
+            format!("{:?}", NodeLabel::node("ghost-ring-entry-sweep", 1)),
+            1,
+        ),
+    ]);
+    let expected_blocked_counts = BTreeMap::from([
+        (
+            format!("{:?}", NodeLabel::gateway("ghost-ring-entry-sweep", 0)),
+            1,
+        ),
+        (
+            format!("{:?}", NodeLabel::node("ghost-ring-entry-sweep", 1)),
+            2,
+        ),
+    ]);
+
+    let started = std::time::Instant::now();
+    let clean = run_ghost_sweep_sim(GhostRun::Clean, SEED);
+    assert!(!clean.held_after_first_sweep && !clean.held_final);
+    assert_eq!(
+        clean.counts, expected_clean_counts,
+        "premise: clean run preserves the live gw0 <-> node-1 link"
+    );
+    assert_eq!(
+        clean.removed_final,
+        GhostRemovalTotals::default(),
+        "a clean run removes or relocates no ring entry"
+    );
+    let clean2 = run_ghost_sweep_sim(GhostRun::Clean, SEED);
+    assert_eq!(
+        clean.counts, clean2.counts,
+        "premise: a clean run is reproducible"
+    );
+
+    let ghost = run_ghost_sweep_sim(GhostRun::Ghost, SEED);
+    assert!(
+        ghost.held_after_first_sweep,
+        "premise: ghost survives Sweep #1 at t = 60 s (two-sweep confirmation)"
+    );
+    assert_eq!(
+        ghost.removed_after_first_sweep,
+        GhostRemovalTotals::default(),
+        "premise: nothing removed after Sweep #1 alone"
+    );
+    assert!(!ghost.held_final, "Sweep #2 removes the injected ghost");
+    assert_eq!(
+        ghost.removed_final,
+        GhostRemovalTotals {
+            by_sweep: 1,
+            ..Default::default()
+        },
+        "the injected ghost must be removed specifically by the periodic sweep, not a failed dial"
+    );
+    assert_eq!(
+        ghost.counts, expected_clean_counts,
+        "live connection counts match the clean run after sweep removal"
+    );
+
+    // Confirm seed independence across additional seeds (covering both default
+    // and relocated `node-1` placements and both t = 120 s / t = 180 s wakeup
+    // outcomes under ConnectionBackoff jitter).
+    for extra_seed in (SEED + 1)..=(SEED + 5) {
+        let extra = run_ghost_sweep_sim(GhostRun::Ghost, extra_seed);
+        assert!(
+            extra.held_after_first_sweep,
+            "seed {extra_seed:#x}: ghost survives Sweep #1 at t = 60 s"
+        );
+        assert_eq!(
+            extra.removed_after_first_sweep,
+            GhostRemovalTotals::default(),
+            "seed {extra_seed:#x}: nothing removed after Sweep #1 alone"
+        );
+        assert!(
+            !extra.held_final,
+            "seed {extra_seed:#x}: Sweep #2 removes the injected ghost"
+        );
+        assert_eq!(
+            extra.removed_final,
+            GhostRemovalTotals {
+                by_sweep: 1,
+                ..Default::default()
+            },
+            "seed {extra_seed:#x}: ghost must be removed specifically by the periodic sweep"
+        );
+        assert_eq!(
+            extra.counts, expected_clean_counts,
+            "seed {extra_seed:#x}: live connection counts match clean run after sweep removal"
+        );
+    }
+
+    let blocked = run_ghost_sweep_sim(GhostRun::BlockedGhost, SEED);
+    assert!(
+        blocked.held_after_first_sweep,
+        "control: preseeded entry is present after Sweep #1"
+    );
+    assert_eq!(
+        blocked.removed_after_first_sweep,
+        GhostRemovalTotals::default(),
+        "control: nothing removed or relocated after Sweep #1"
+    );
+    assert!(
+        blocked.held_final,
+        "control: preseeded entry is kept across sweeps"
+    );
+    assert_eq!(
+        blocked.removed_final,
+        GhostRemovalTotals::default(),
+        "control: preseeded entry is not removed or relocated"
+    );
+    assert_eq!(
+        blocked.counts, expected_blocked_counts,
+        "control: live gw0 link stays up and preseeded ghost retains its slot on node-1"
+    );
+    eprintln!(
+        "ghost sweep sim: clean {:?}, ghost {:?}, blocked {:?}, removed {:?}, wall {:?}",
+        clean.counts,
+        ghost.counts,
+        blocked.counts,
+        ghost.removed_final,
+        started.elapsed()
+    );
+}
+
+/// #6707: `connect_connected` telemetry must only be emitted when a transport
+/// connection is actually established and added to the ring, never when a
+/// CONNECT `Response` arrives before the dial succeeds.
+///
+/// Setup: 1 gateway + 4 regular nodes where node 4 is permanently partitioned
+/// from nodes 1..=3 (while all nodes can still reach the gateway). Node 4
+/// sends CONNECT through the gateway, receives `ConnectMsg::Response` from one
+/// of nodes 1..=3 (`ResponseReceived`), and tries to dial it, which fails due
+/// to the partition. Asserts:
+/// 1. Node 4 actually received a `ResponseReceived` naming a partitioned peer
+///    (non-vacuity).
+/// 2. Zero `connect_connected` events exist between node 4 and any partitioned
+///    peer (from either side).
+/// 3. Real ring connections that formed in the reachable subgraph DO emit
+///    `connect_connected`.
+#[test_log::test]
+fn test_connect_connected_not_emitted_when_acceptor_dial_fails() {
+    use freenet::dev_tool::NodeLabel;
+    use freenet::simulation::{FaultConfig, Partition};
+
+    const SEED: u64 = 0x6707_0001;
+    const NETWORK_NAME: &str = "connect-connected-truth";
+    let num_nodes = 4;
+    let isolated_idx = 4;
+
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+    let mut sim = rt.block_on(async {
+        SimNetwork::new(
+            NETWORK_NAME,
+            1,         // gateways
+            num_nodes, // nodes
+            4,         // ring_max_htl
+            2,         // rnd_if_htl_above
+            3,         // max_connections
+            2,         // min_connections
+            SEED,
+        )
+        .await
+    });
+
+    let isolated_addr = sim
+        .node_address(&NodeLabel::node(NETWORK_NAME, isolated_idx))
+        .expect("isolated node address");
+    let partitioned_peers: HashSet<SocketAddr> = (1..=num_nodes)
+        .filter(|i| *i != isolated_idx)
+        .map(|i| {
+            sim.node_address(&NodeLabel::node(NETWORK_NAME, i))
+                .expect("peer node address")
+        })
+        .collect();
+    sim.with_fault_injection(
+        FaultConfig::builder()
+            .partition(
+                Partition::new(
+                    [isolated_addr].into_iter().collect(),
+                    partitioned_peers.clone(),
+                )
+                .permanent(0),
+            )
+            .build(),
+    );
+
+    let logs_handle = sim.event_logs_handle();
+    drop(rt);
+
+    let result =
+        sim.run_simulation_direct::<rand::rngs::SmallRng>(SEED, 1, 1, Duration::from_secs(20));
+    assert!(result.is_ok(), "simulation should succeed: {result:?}");
+
+    let rt = create_runtime();
+    rt.block_on(async {
+        let logs = logs_handle.lock().await;
+
+        let saw_response_for_partitioned_peer = logs.iter().any(|log| {
+            log.peer_id.socket_addr() == isolated_addr
+                && log
+                    .kind
+                    .connect_response_received_acceptor_addr()
+                    .is_some_and(|acc| partitioned_peers.contains(&acc))
+        });
+        assert!(
+            saw_response_for_partitioned_peer,
+            "premise: isolated node must receive ConnectMsg::Response from a partitioned peer"
+        );
+
+        let phantom_connected: Vec<_> = logs
+            .iter()
+            .filter_map(|log| {
+                let (this, other) = log.kind.connect_connected_addrs()?;
+                let involves_partitioned_pair = (this == isolated_addr
+                    && partitioned_peers.contains(&other))
+                    || (other == isolated_addr && partitioned_peers.contains(&this));
+                involves_partitioned_pair.then_some((log.peer_id.socket_addr(), this, other))
+            })
+            .collect();
+        assert!(
+            phantom_connected.is_empty(),
+            "connect_connected must NOT be emitted for a partitioned peer that never connected; got {phantom_connected:?}"
+        );
+
+        let mut direct_p2p_with_tx = 0usize;
+        let mut gateway_connected = 0usize;
+        for log in logs.iter() {
+            if let Some((this, other)) = log.kind.connect_connected_addrs() {
+                assert_ne!(
+                    this, other,
+                    "connect_connected must never emit a self-edge ({this})"
+                );
+                let (is_gateway, elapsed_ms) = log
+                    .kind
+                    .connect_connected_meta()
+                    .expect("connect_connected must carry meta");
+                if is_gateway {
+                    gateway_connected += 1;
+                } else if partitioned_peers.contains(&this) && partitioned_peers.contains(&other) {
+                    if log.tx.created_at_ms() > 0 && elapsed_ms.is_some() {
+                        direct_p2p_with_tx += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            direct_p2p_with_tx > 0,
+            "direct P2P ring connections among reachable peers must emit connect_connected with a non-NULL CONNECT tx and elapsed_ms"
+        );
+        assert!(
+            gateway_connected > 0,
+            "gateway ring connections must emit connect_connected with ConnectionType::Gateway"
+        );
+    });
+}
+
+/// A peer that subscribes to more contracts than a node's hosting budget holds
+/// must never leave that node with a downstream subscriber for a contract that
+/// is not in its hosting cache (`Ring::in_use_unhosted_count` stays 0), and its
+/// subscribes keep succeeding at the network baseline. A node registers a
+/// downstream subscriber only for a contract it hosts.
+///
+/// The deterministic simulation does not produce the refusal cases or the
+/// eviction between admission and registration; the unit tests in
+/// `operations/subscribe.rs` and `operations/subscribe/op_ctx_task.rs` cover
+/// them. This test is a regression guard under cache pressure and renewals.
+#[test]
+fn test_subscribe_under_tight_budget_leaves_no_in_use_unhosted_contract() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation};
+
+    const NETWORK: &str = "sub-admit-before-register";
+    const SEED: u64 = 0x6D21_0001_CAFE;
+    const CONTRACTS: u8 = 10;
+
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+
+    let gateway = NodeLabel::gateway(NETWORK, 0);
+    let subscriber = NodeLabel::node(NETWORK, 1);
+    let contracts: Vec<_> = (0..CONTRACTS)
+        .map(|i| SimOperation::create_test_contract(120 + i))
+        .collect();
+
+    let sim = rt.block_on(async {
+        let mut sim = SimNetwork::new(NETWORK, 1, 3, 7, 3, 10, 2, SEED).await;
+        // Holds a few 64-byte test states, so there are more subscribed
+        // contracts than the budget fits.
+        sim.with_hosting_budget(256);
+        sim.with_controlled_op_interval(Duration::from_secs(45));
+        sim
+    });
+
+    let mut ops = Vec::new();
+    for (i, c) in contracts.iter().enumerate() {
+        ops.push(ScheduledOperation::new(
+            gateway.clone(),
+            SimOperation::Put {
+                contract: c.clone(),
+                state: SimOperation::create_test_state(120 + i as u8),
+                subscribe: false,
+            },
+        ));
+    }
+    for c in &contracts {
+        ops.push(ScheduledOperation::new(
+            subscriber.clone(),
+            SimOperation::Subscribe {
+                contract_id: *c.key().id(),
+            },
+        ));
+    }
+    let logs_handle = sim.event_logs_handle();
+    // Run well past several 8-minute subscription lease renewals.
+    let result = sim.run_controlled_simulation(
+        SEED,
+        ops,
+        Duration::from_secs(3600),
+        Duration::from_secs(1500),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "sim failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let (successes, failures) = rt.block_on(async {
+        let logs = logs_handle.lock().await;
+        let (mut successes, mut failures) = (0u64, 0u64);
+        for log in logs.iter() {
+            match log.kind.subscribe_outcome() {
+                Some(true) => successes += 1,
+                Some(false) => failures += 1,
+                None => {}
+            }
+        }
+        (successes, failures)
+    });
+    let total = successes + failures;
+    assert!(
+        total >= CONTRACTS as u64,
+        "scenario sanity: expected at least {CONTRACTS} subscribe outcomes, saw {total}"
+    );
+    assert!(
+        successes as f64 / total as f64 >= 0.7,
+        "subscribe success rate {successes}/{total} is below the 70% baseline"
+    );
+
+    let labels = result.captured_node_labels();
+    assert_eq!(labels.len(), 4, "every peer must have published its Ring");
+    let subscribed_somewhere: usize = labels
+        .iter()
+        .map(|l| result.node_subscription_count(l))
+        .sum();
+    assert!(
+        subscribed_somewhere > 0,
+        "scenario sanity: the subscriptions must have landed"
+    );
+    for label in &labels {
+        assert_eq!(
+            result.node_in_use_unhosted_count(label),
+            Some(0),
+            "{label}: a contract with a downstream subscriber must be in the hosting cache"
+        );
+    }
+}
+
+/// End-to-end Turmoil simulation of an over-bound node coming down gradually
+/// under the Tier-0 (unsubscribed) hosted-contract count bound.
+///
+/// Seeds `node 1` at startup with 64 unsubscribed (Tier 0) copies plus 8
+/// locally-subscribed copies against a target Tier-0 cap of 40 (`hold_existing =
+/// true`, mirroring an upgrading node restoring >8,192 contracts from storage).
+/// Runs across real 60 s `sweep_get_subscription_cache` maintenance ticks and
+/// real 5-minute `RouterSnapshot` emissions, verifying:
+/// 1. Nothing is shed during the 8-minute `STARTUP_SHRINK_GRACE` while client
+///    subscriptions register.
+/// 2. After the grace, the node steps down gradually across multiple 5-minute
+///    snapshots (~2 contracts per 60 s sweep, no single-sweep bulk cliff),
+///    reporting positive `hosting_shadow_price_tier0_count` while over bound.
+/// 3. The node converges to `tier0_contract_count == 40` and `tier0_count_cap == 40`
+///    while all 8 subscribed contracts remain hosted (`contract_count == 48`,
+///    zero Tier-1/Tier-2 evictions).
+/// 4. Decision telemetry on `RouterSnapshotInfo` reports exact per-axis and
+///    per-tier eviction counts (`tier0_count_evictions_total == 24`,
+///    `evictions_tier0_total == 24`, `evictions_tier1_total == 0`,
+///    `evictions_tier2_total == 0`, `shadow_price_tier0_count == 0.0` once settled).
+#[test_log::test]
+fn test_tier0_count_bound_over_bound_node_comes_down_gradually() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimNetwork, SimOperation};
+
+    const SEED: u64 = 0x6736_0001;
+    const NETWORK: &str = "tier0-count-bound-gradual";
+    const TARGET_TIER0_CAP: u64 = 40;
+    const INITIAL_TIER0: usize = 64;
+    const SUBSCRIBED_COUNT: usize = 8;
+
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+    let mut sim = rt.block_on(async {
+        SimNetwork::new_with_node_locations(NETWORK, 1, 3, 8, 5, 8, 2, SEED, &[0.50, 0.15, 0.85])
+            .await
+    });
+    sim.with_tier0_count_cap(TARGET_TIER0_CAP, true);
+
+    let target_node = NodeLabel::node(NETWORK, 1);
+    let target_addr = sim
+        .node_address(&target_node)
+        .expect("target node must have an address");
+
+    let mut ops = Vec::with_capacity(INITIAL_TIER0 + SUBSCRIBED_COUNT * 2);
+    for i in 0..INITIAL_TIER0 {
+        let contract = SimOperation::create_test_contract(i as u8);
+        ops.push(ScheduledOperation::new(
+            target_node.clone(),
+            SimOperation::SeedDemandlessCopy {
+                contract,
+                state: vec![1, 2, 3, 4],
+            },
+        ));
+    }
+    let subscribed_contracts: Vec<_> = (0..SUBSCRIBED_COUNT)
+        .map(|i| SimOperation::create_test_contract((200 + i) as u8))
+        .collect();
+    for contract in &subscribed_contracts {
+        ops.push(ScheduledOperation::new(
+            target_node.clone(),
+            SimOperation::SeedHostedContract {
+                contract: contract.clone(),
+                state: vec![5, 6, 7, 8],
+            },
+        ));
+    }
+    for contract in &subscribed_contracts {
+        ops.push(ScheduledOperation::new(
+            target_node.clone(),
+            SimOperation::Subscribe {
+                contract_id: *contract.key().id(),
+            },
+        ));
+    }
+
+    let logs_handle = sim.event_logs_handle();
+    // 28 minutes virtual time: 8 min startup grace + ~12 min gradual shrink
+    // (~2 contracts per 60 s sweep from 64 down to 40) + ~8 min settled tail.
+    let result = sim.run_controlled_simulation(
+        SEED,
+        ops,
+        Duration::from_secs(2400),
+        Duration::from_secs(1680),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let target_snapshots = rt.block_on(async {
+        let logs = logs_handle.lock().await;
+        logs.iter()
+            .filter(|log| log.peer_id.socket_addr() == target_addr)
+            .filter_map(|log| log.kind.router_snapshot_hosting_decision())
+            .collect::<Vec<_>>()
+    });
+
+    assert!(
+        target_snapshots.len() >= 5,
+        "expected >= 5 periodic RouterSnapshot events over 28 min, got {}",
+        target_snapshots.len()
+    );
+
+    // 1. First snapshot (around t=5 min, inside the 8-minute startup grace):
+    //    must still hold the restored set without shedding.
+    let first = target_snapshots.first().unwrap();
+    assert_eq!(
+        first.tier0_count_evictions_total,
+        Some(0),
+        "startup grace must prevent Tier-0 count shedding before minute 8 (first={first:?})"
+    );
+    assert_eq!(
+        first.tier0_contract_count,
+        Some(INITIAL_TIER0 as u64),
+        "all {INITIAL_TIER0} unsubscribed contracts must still be held during grace (first={first:?})"
+    );
+    assert_eq!(
+        first.tier0_count_cap,
+        Some(INITIAL_TIER0 as u64),
+        "installed Tier-0 cap must tighten from 72 to {INITIAL_TIER0} as the 8 subscriptions register during grace (first={first:?})"
+    );
+
+    // 2. Trajectory must come down gradually across multiple 5-minute snapshots
+    //    (not a single-sweep cliff), with positive Tier-0 shadow price while shedding.
+    let intermediate_count = target_snapshots
+        .iter()
+        .filter(|s| {
+            s.tier0_contract_count
+                .is_some_and(|c| c > TARGET_TIER0_CAP && c < INITIAL_TIER0 as u64)
+        })
+        .count();
+    assert!(
+        intermediate_count >= 2,
+        "over-bound node must come down gradually across multiple 5-min snapshots, \
+         not in one sweep (intermediate={intermediate_count}, trajectory={:?})",
+        target_snapshots
+            .iter()
+            .map(|s| (
+                s.tier0_contract_count,
+                s.tier0_count_cap,
+                s.shadow_price_tier0_count
+            ))
+            .collect::<Vec<_>>()
+    );
+    let saw_positive_shadow = target_snapshots
+        .iter()
+        .any(|s| s.shadow_price_tier0_count.is_some_and(|p| p > 0.0));
+    assert!(
+        saw_positive_shadow,
+        "at least one RouterSnapshot during paced shrink must report positive Tier-0 shadow price"
+    );
+    // Monotonic non-increasing Tier-0 count and bounded per-5-min drop.
+    for pair in target_snapshots.windows(2) {
+        let prev = pair[0].tier0_contract_count.unwrap();
+        let next = pair[1].tier0_contract_count.unwrap();
+        assert!(
+            next <= prev,
+            "Tier-0 count should not climb during shrink ({prev} -> {next})"
+        );
+        // At most ~6 sweeps per 5-minute snapshot interval, each shedding ceil(prev/32).
+        let max_5min_drop = 6 * prev.div_ceil(32);
+        assert!(
+            prev - next <= max_5min_drop,
+            "drop between consecutive snapshots ({prev} -> {next}) exceeded paced bound {max_5min_drop}"
+        );
+    }
+
+    // 3. Final settled snapshot & live Ring snapshot: converged to cap=40 with
+    //    all 8 subscribed contracts intact and zero Tier-1/Tier-2 evictions.
+    let last = target_snapshots.last().unwrap();
+    assert_eq!(last.tier0_count_cap, Some(TARGET_TIER0_CAP));
+    assert_eq!(last.tier0_contract_count, Some(TARGET_TIER0_CAP));
+    assert_eq!(
+        last.contract_count,
+        Some(TARGET_TIER0_CAP + SUBSCRIBED_COUNT as u64),
+        "all {SUBSCRIBED_COUNT} subscribed contracts must stay hosted alongside the Tier-0 cap"
+    );
+    let expected_evicted = (INITIAL_TIER0 as u64) - TARGET_TIER0_CAP;
+    assert_eq!(last.tier0_count_evictions_total, Some(expected_evicted));
+    assert_eq!(last.evictions_tier0_total, Some(expected_evicted));
+    assert_eq!(last.evictions_tier1_total, Some(0));
+    assert_eq!(last.evictions_tier2_total, Some(0));
+    assert_eq!(last.subscribed_evictions_total, Some(0));
+    assert_eq!(
+        last.shadow_price_tier0_count,
+        Some(0.0),
+        "settled node at cap with no further overflow must report 0.0 shadow price"
+    );
+    assert!(last.offer_declined_total.is_some());
+
+    let ring_snap = result
+        .node_hosting_snapshot(&target_node)
+        .expect("target node must publish its Ring");
+    assert_eq!(ring_snap.tier0_count_cap, TARGET_TIER0_CAP);
+    assert_eq!(ring_snap.tier0_contract_count, TARGET_TIER0_CAP);
+    assert_eq!(
+        ring_snap.contract_count,
+        TARGET_TIER0_CAP + SUBSCRIBED_COUNT as u64
+    );
+    assert_eq!(ring_snap.evictions_by_tier, [expected_evicted, 0, 0]);
 }

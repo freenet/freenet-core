@@ -163,12 +163,24 @@ const COVERAGE_TTL: Duration = Duration::from_secs(10);
 /// which exist so that a pre-floor peer's bytes are untouched — bincode has no
 /// field skipping, so this could not have been an added field or an `Option` on
 /// the existing variants without changing what old peers decode.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CoveredPeers {
     /// Sorted, deduplicated peer hashes. Sorted so the encoding is canonical
     /// for a given peer set and does not leak the originator's iteration order
     /// (which is location-correlated).
     hashes: Vec<PeerHash>,
+}
+
+impl std::fmt::Debug for CoveredPeers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { hashes } = self;
+        f.debug_struct("CoveredPeers")
+            .field(
+                "hashes",
+                &crate::util::bounded_debug::SliceCount(hashes.len()),
+            )
+            .finish()
+    }
 }
 
 impl CoveredPeers {

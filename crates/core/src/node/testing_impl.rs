@@ -821,6 +821,27 @@ impl ControlledSimulationResult {
             .unwrap_or(0)
     }
 
+    /// Hosting snapshot for `label`'s node at the end of the run (`None` when
+    /// the node never published its Ring).
+    pub fn node_hosting_snapshot(
+        &self,
+        label: &NodeLabel,
+    ) -> Option<crate::node::network_status::HostingSnapshot> {
+        self.node_rings
+            .get(label)
+            .map(|ring| ring.dashboard_hosting_snapshot())
+    }
+
+    /// Number of contracts `label`'s node had a downstream subscriber for while
+    /// not hosting them, at the end of the run (0 is correct). `None` when the
+    /// node never published its Ring. See
+    /// [`Ring::in_use_unhosted_count`](crate::ring::Ring::in_use_unhosted_count).
+    pub fn node_in_use_unhosted_count(&self, label: &NodeLabel) -> Option<u64> {
+        self.node_rings
+            .get(label)
+            .map(|ring| ring.in_use_unhosted_count())
+    }
+
     /// Number of active network subscription leases `label`'s node held at the
     /// end of the run. Returns 0 if the node never published its Ring. See
     /// [`Ring::active_subscription_count`](crate::ring::Ring::active_subscription_count).
@@ -1627,9 +1648,10 @@ fn next_free_sim_port(peer_seed: u64, taken: &HashSet<u16>) -> u16 {
 
 /// For each target ring location, find a distinct IPv6-loopback port whose
 /// `Location::from_address((::1, port))` is closest (in ring distance) to that
-/// target. Used by [`SimNetwork::new_with_node_locations`] to place nodes at
-/// chosen locations without decoupling a peer's advertised location from its
-/// address-derived one.
+/// target. Used by [`SimNetwork::new_with_node_locations`] and
+/// [`SimNetwork::new_with_peer_locations`] to place peers at chosen locations
+/// without decoupling a peer's advertised location from its address-derived
+/// one.
 ///
 /// Ports are unique across the returned vector (a port already chosen for an
 /// earlier target is skipped for later targets), so the resulting peers occupy
@@ -1708,6 +1730,9 @@ pub struct SimNetwork {
     max_connections: usize,
     min_connections: usize,
     start_backoff: Duration,
+    /// Per-node virtual-time start delays for `run_controlled_simulation`,
+    /// allowing late-joiner scenarios where early peers form a ring first.
+    node_start_delays: HashMap<NodeLabel, Duration>,
     /// Master seed for deterministic RNG - used to derive per-peer seeds
     seed: u64,
     /// VirtualTime for deterministic simulation - always enabled
@@ -1854,12 +1879,19 @@ pub struct SimNetwork {
     /// the capability-derived default, so a test can force cache pressure with a
     /// tiny budget and observe demand-driven eviction (#4642 piece A).
     hosting_budget_override: Option<u64>,
+    /// Optional Tier-0 (unsubscribed) hosted-contract count bound override
+    /// `(cap, hold_existing)` for every node this network builds
+    /// ([`SimNetwork::with_tier0_count_cap`]).
+    tier0_count_cap_override: Option<(u64, bool)>,
     /// Transient connection budget (`--transient-budget`) for every node this
     /// network builds, when set ([`SimNetwork::with_transient_budget`]).
     transient_budget_override: Option<usize>,
     /// Base interval of every node's connect-failure backoff, when set
     /// ([`SimNetwork::with_connect_backoff_base`]).
     connect_backoff_base_override: Option<Duration>,
+    /// How often every node probes a gateway for its version, when set
+    /// ([`SimNetwork::with_gateway_version_probe_interval`]).
+    gateway_version_probe_interval_override: Option<Duration>,
     /// Per-node capture slots for the live `Arc<Ring>`, populated by
     /// `run_controlled_simulation` so governance sim tests can read each
     /// node's `contract_ban_list` after the simulation completes. Keyed by
@@ -1873,6 +1905,9 @@ pub struct SimNetwork {
     /// as write-only.
     #[allow(dead_code)]
     shared_rings: HashMap<NodeLabel, Arc<parking_lot::Mutex<Option<Arc<crate::ring::Ring>>>>>,
+    /// Optional explicit loopback ports for gateways, indexed by gateway order
+    /// (`0..number_of_gateways`). Build via [`Self::new_with_peer_locations`].
+    gateway_port_override: Option<Vec<u16>>,
     /// Optional explicit loopback ports for regular nodes, indexed by
     /// regular-node order (i.e. `node_no - number_of_gateways`). When present,
     /// `config_nodes` uses these instead of `allocate_deterministic_port`, which
@@ -1880,7 +1915,8 @@ pub struct SimNetwork {
     /// `Location::from_address(&addr)`, a pure function of the loopback port, so
     /// choosing the port chooses the location *consistently* (the address-derived
     /// location and the advertised `own_location` stay equal, exactly as the
-    /// default port path keeps them). Build via `new_with_node_locations`.
+    /// default port path keeps them). Build via `new_with_node_locations` or
+    /// `new_with_peer_locations`.
     node_port_override: Option<Vec<u16>>,
     /// QUIC datagram drop rules added by `drop_quic_datagrams_between`, kept
     /// here so replacing the fault injector (`with_fault_injection`,
@@ -1948,6 +1984,7 @@ impl SimNetwork {
             seed,
             None,
             None,
+            None,
         )
         .await
     }
@@ -1989,7 +2026,55 @@ impl SimNetwork {
             max_connections,
             min_connections,
             seed,
+            None,
             Some(ports),
+            None,
+        )
+        .await
+    }
+
+    /// Like [`new_with_node_locations`](Self::new_with_node_locations), but
+    /// also places each gateway at a chosen ring location so a test's geometry
+    /// does not depend on where a seed's random gateway happens to land.
+    /// Gateway and regular-node ports are allocated in one pass so all peer
+    /// addresses remain distinct.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `gateway_target_locations` or `node_target_locations` is empty.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_peer_locations(
+        name: &str,
+        ring_max_htl: usize,
+        rnd_if_htl_above: usize,
+        max_connections: usize,
+        min_connections: usize,
+        seed: u64,
+        gateway_target_locations: &[f64],
+        node_target_locations: &[f64],
+    ) -> Self {
+        let gateways = gateway_target_locations.len();
+        let nodes = node_target_locations.len();
+        assert!(gateways > 0, "should have at least one gateway");
+        assert!(nodes > 0, "should have at least one node");
+        let combined: Vec<f64> = gateway_target_locations
+            .iter()
+            .chain(node_target_locations.iter())
+            .copied()
+            .collect();
+        let mut all_ports = loopback_ports_for_locations(&combined);
+        let node_ports = all_ports.split_off(gateways);
+        Self::new_inner(
+            name,
+            gateways,
+            nodes,
+            ring_max_htl,
+            rnd_if_htl_above,
+            max_connections,
+            min_connections,
+            seed,
+            Some(all_ports),
+            Some(node_ports),
             None,
         )
         .await
@@ -2005,10 +2090,15 @@ impl SimNetwork {
         max_connections: usize,
         min_connections: usize,
         seed: u64,
+        gateway_port_override: Option<Vec<u16>>,
         node_port_override: Option<Vec<u16>>,
         nat: Option<SimNat>,
     ) -> Self {
         assert!(nodes > 0);
+        debug_assert!(
+            nat.is_none() || (gateway_port_override.is_none() && node_port_override.is_none()),
+            "loopback_ports_for_locations targets [::1]:port, incompatible with SimNat ULA IPs"
+        );
 
         // Seed GlobalRng for deterministic location generation
         // This ensures Location::random() calls in config_gateways/config_nodes are deterministic
@@ -2040,6 +2130,7 @@ impl SimNetwork {
             max_connections,
             min_connections,
             start_backoff: Duration::from_millis(1),
+            node_start_delays: HashMap::new(),
             seed,
             virtual_time,
             running_nodes: HashMap::new(),
@@ -2075,9 +2166,12 @@ impl SimNetwork {
             plumtree_floor_override: None,
             hosting_clock: None,
             hosting_budget_override: None,
+            tier0_count_cap_override: None,
             transient_budget_override: None,
             connect_backoff_base_override: None,
+            gateway_version_probe_interval_override: None,
             shared_rings: HashMap::new(),
+            gateway_port_override,
             node_port_override,
             quic_datagram_drops: Vec::new(),
             fault_injector_installs: 0,
@@ -2133,6 +2227,7 @@ impl SimNetwork {
             max_connections,
             min_connections,
             seed,
+            None,
             None,
             Some(nat),
         )
@@ -3101,6 +3196,14 @@ impl SimNetwork {
         self.start_backoff = value;
     }
 
+    /// Make a specific node in `run_controlled_simulation` wait `delay` of
+    /// virtual time before starting, so it joins after earlier nodes have
+    /// already formed (or saturated) the ring.
+    pub fn with_node_start_delay(&mut self, label: NodeLabel, delay: Duration) -> &mut Self {
+        self.node_start_delays.insert(label, delay);
+        self
+    }
+
     /// Enables the chaos driver which periodically crashes and restarts nodes.
     pub fn with_churn(&mut self, config: ChurnConfig) -> &mut Self {
         self.churn_config = Some(config);
@@ -3165,6 +3268,30 @@ impl SimNetwork {
         self
     }
 
+    /// Have every node this network builds probe a gateway for its version
+    /// every `interval` (with the probe's jitter), in place of the production
+    /// interval (`ring::GATEWAY_VERSION_PROBE_INTERVAL`, 4 h), so a run of a
+    /// few minutes sees probes. Call before `start*`.
+    ///
+    /// # Panics
+    ///
+    /// If `interval` is under 1 s: the probe loop works in whole seconds, so
+    /// a shorter interval would run as a 1 s period with no jitter.
+    pub fn with_gateway_version_probe_interval(&mut self, interval: Duration) -> &mut Self {
+        assert!(
+            interval >= Duration::from_secs(1),
+            "gateway version probe interval must be at least 1 s, got {interval:?}"
+        );
+        self.gateway_version_probe_interval_override = Some(interval);
+        for (builder, _) in self.gateways.iter_mut() {
+            builder.config.gateway_version_probe_interval = Some(interval);
+        }
+        for (builder, _) in self.nodes.iter_mut() {
+            builder.config.gateway_version_probe_interval = Some(interval);
+        }
+        self
+    }
+
     /// Give every node this network builds `base` as the base interval of its
     /// connect-failure backoff, in place of `FREENET_BACKOFF_BASE_SECS` (which
     /// the CI workflow sets to 5 s). A test whose outcome depends on how long
@@ -3196,6 +3323,22 @@ impl SimNetwork {
         }
         for (builder, _) in self.nodes.iter_mut() {
             std::sync::Arc::make_mut(&mut builder.config.config).max_hosting_storage = budget_bytes;
+        }
+        self
+    }
+
+    /// Override the Tier-0 (unsubscribed) hosted-contract count bound on every
+    /// node this network builds. When `hold_existing` is true, each node holds
+    /// its startup-seeded Tier-0 count through `STARTUP_SHRINK_GRACE` and then
+    /// paces down toward `cap` on each 60 s maintenance sweep, mirroring an
+    /// upgraded node restoring an over-bound set from storage.
+    pub fn with_tier0_count_cap(&mut self, cap: u64, hold_existing: bool) -> &mut Self {
+        self.tier0_count_cap_override = Some((cap, hold_existing));
+        for (builder, _) in self.gateways.iter_mut() {
+            builder.config.tier0_count_cap_override = Some((cap, hold_existing));
+        }
+        for (builder, _) in self.nodes.iter_mut() {
+            builder.config.tier0_count_cap_override = Some((cap, hold_existing));
         }
         self
     }
@@ -3532,7 +3675,8 @@ impl SimNetwork {
     /// Only the ring `Connection`/`Location` state is injected (via
     /// [`Ring::add_connection`](crate::ring::Ring::add_connection) at node
     /// startup). The underlying transport connection is materialized lazily on
-    /// first send, and each subscriber's interest/subscription is registered
+    /// first send (until then the entry is marked preseeded, so the ghost
+    /// sweep of #6666 leaves it), and each subscriber's interest/subscription is registered
     /// organically when it runs its real `Subscribe` op (which now routes
     /// directly to the host over the injected connection). So the genuine
     /// subscribe + interest + broadcast machinery is exercised unchanged; only
@@ -4051,6 +4195,38 @@ impl SimNetwork {
             .map(|cm| cm.connection_count())
     }
 
+    /// Add a ring entry at `addr` to `label`'s ring with no transport behind
+    /// it, under a fresh key, as an upstream skew leaves one (#6666). Returns
+    /// whether the ring holds it afterwards.
+    pub fn add_ring_entry_without_transport(&self, label: &NodeLabel, addr: SocketAddr) -> bool {
+        self.connection_managers.get(label).is_some_and(|cm| {
+            cm.add_connection(
+                Location::from_address(&addr),
+                addr,
+                crate::transport::TransportKeypair::new().public().clone(),
+                false,
+            );
+            cm.is_in_ring(addr)
+        })
+    }
+
+    /// Mark `label`'s ring entry at `addr` as preseeded, so the ghost sweep
+    /// leaves it (a control for a test that injects one).
+    #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+    pub fn mark_ring_entry_preseeded(&self, label: &NodeLabel, addr: SocketAddr) -> bool {
+        self.connection_managers.get(label).is_some_and(|cm| {
+            cm.mark_preseeded(addr);
+            cm.is_preseeded(addr)
+        })
+    }
+
+    /// Whether `label`'s ring holds an entry at exactly `addr`.
+    pub fn ring_holds(&self, label: &NodeLabel, addr: SocketAddr) -> bool {
+        self.connection_managers
+            .get(label)
+            .is_some_and(|cm| cm.is_in_ring(addr))
+    }
+
     /// Returns the number of pending reservations (including stale ones) for a node.
     pub fn reserved_connections_count(&self, label: &NodeLabel) -> Option<usize> {
         self.connection_managers
@@ -4112,8 +4288,13 @@ impl SimNetwork {
         let mut configs = Vec::with_capacity(num.into());
         for node_no in 0..num.into() {
             let label = NodeLabel::gateway(&self.name, node_no);
-            // Use deterministic port for simulation instead of querying system
-            let port = self.allocate_deterministic_port(node_no);
+            // Use an explicit per-gateway port when the test requested specific
+            // ring locations (see `new_with_peer_locations`); otherwise the
+            // deterministic derived port.
+            let port = match &self.gateway_port_override {
+                Some(ports) => ports[node_no],
+                None => self.allocate_deterministic_port(node_no),
+            };
             let keypair = crate::transport::TransportKeypair::new();
             let ip = self.sim_ip(node_no);
             let addr: SocketAddr = (ip, port).into();
@@ -4162,10 +4343,14 @@ impl SimNetwork {
             if let Some(budget) = self.hosting_budget_override {
                 std::sync::Arc::make_mut(&mut config.config).max_hosting_storage = budget;
             }
+            config.tier0_count_cap_override = self.tier0_count_cap_override;
             if let Some(budget) = self.transient_budget_override {
                 config.transient_budget = budget;
             }
             config.connect_backoff_base = self.connect_backoff_base_override;
+            if let Some(interval) = self.gateway_version_probe_interval_override {
+                config.gateway_version_probe_interval = Some(interval);
+            }
             // Pinned to the release's own shares, like the QUIC mode and data
             // share above: a default simulation runs the native connect
             // configuration production runs. Pinned to the constants (not left
@@ -4288,10 +4473,14 @@ impl SimNetwork {
             if let Some(budget) = self.hosting_budget_override {
                 std::sync::Arc::make_mut(&mut config.config).max_hosting_storage = budget;
             }
+            config.tier0_count_cap_override = self.tier0_count_cap_override;
             if let Some(budget) = self.transient_budget_override {
                 config.transient_budget = budget;
             }
             config.connect_backoff_base = self.connect_backoff_base_override;
+            if let Some(interval) = self.gateway_version_probe_interval_override {
+                config.gateway_version_probe_interval = Some(interval);
+            }
             // Pinned like the gateway site above: the release's native shares.
             config.native_connect_override = Some(SIM_NATIVE_CONNECT_PERCENT);
             config.native_gateway_join_override = Some(SIM_NATIVE_GATEWAY_JOIN_PERCENT);
@@ -4311,7 +4500,8 @@ impl SimNetwork {
                 );
             }
             // Use an explicit per-node port when the test requested specific
-            // ring locations (see `new_with_node_locations`); otherwise the
+            // ring locations (see `new_with_node_locations` /
+            // `new_with_peer_locations`); otherwise the
             // deterministic derived port. Either way location is computed from
             // the address below, so it stays consistent with what other peers
             // compute from this peer's address.
@@ -6420,6 +6610,11 @@ impl SimNetwork {
             let shared_storage = Arc::new(Mutex::new(Some(shared_storage)));
             let contract_stores = contract_stores.clone();
             let label_for_closure = label.clone();
+            let start_delay = self
+                .node_start_delays
+                .get(&label)
+                .copied()
+                .unwrap_or(Duration::ZERO);
 
             sim.host(host_name, move || {
                 let node = node.clone();
@@ -6430,6 +6625,9 @@ impl SimNetwork {
                 let label = label_for_closure.clone();
 
                 async move {
+                    if !start_delay.is_zero() {
+                        tokio::time::sleep(start_delay).await;
+                    }
                     let node = node
                         .lock()
                         .unwrap()
@@ -6517,6 +6715,11 @@ impl SimNetwork {
             let shared_storage = Arc::new(Mutex::new(Some(shared_storage)));
             let contract_stores = contract_stores.clone();
             let label_for_closure = label.clone();
+            let start_delay = self
+                .node_start_delays
+                .get(&label)
+                .copied()
+                .unwrap_or(Duration::ZERO);
 
             sim.host(host_name, move || {
                 let node = node.clone();
@@ -6527,6 +6730,9 @@ impl SimNetwork {
                 let label = label_for_closure.clone();
 
                 async move {
+                    if !start_delay.is_zero() {
+                        tokio::time::sleep(start_delay).await;
+                    }
                     let node = node
                         .lock()
                         .unwrap()
@@ -8825,8 +9031,6 @@ mod tests {
     }
 
     /// `Connected` events the gateway logged for a peer other than `node2`.
-    /// The gateway logs a joiner it accepts before it knows the joiner's
-    /// address, so an unknown address counts.
     fn gateway_accepted(
         connected: &[(Option<SocketAddr>, Option<SocketAddr>)],
         gateway: SocketAddr,
@@ -11076,5 +11280,544 @@ mod tests {
             "the QUIC datagram is dropped"
         );
         assert!(delivered(&[0x02, 1]), "the legacy datagram is delivered");
+    }
+
+    /// Regression test for #6606 at the network level: a large state GET
+    /// whose body takes longer to cross one hop than any relay's
+    /// `relay_deadline` (57 s at most). Every node's uplink is capped at
+    /// 48 KiB/s, so a 3 MiB incompressible state needs about 64 s per hop.
+    /// Before the fix every relay assembled the code-hash body within its
+    /// deadline before forwarding, so the GET could only succeed when the
+    /// requester asked the holder directly. Now relays pipe the body.
+    ///
+    /// The test also requires that some relay received a code-hash stream
+    /// (whether it then piped or assembled it), so a run in which the
+    /// requester reached a holder directly, or every hop used the legacy
+    /// reply, does not count as passing. The counts are read from this
+    /// simulation's own rings, so other tests in the process cannot add to
+    /// them.
+    ///
+    /// The code module is padded to 256 KiB, so the holder streams it in reply
+    /// to `FetchCode` and it takes about 5 s to cross a hop. The relay's own
+    /// code fetch is therefore still arriving when the requester, a moment
+    /// behind it on the body, asks the relay for the code, and the relay
+    /// answers by piping a fork of its incoming code stream
+    /// (`get::piped_code`). The test requires that this happened
+    /// (`code_served_stream`), through real transport. With a small module
+    /// the relay's fetch finishes first and the requester is served from the
+    /// relay's code cache instead, which this assertion would not see.
+    #[test]
+    fn large_get_body_outlasting_relay_deadline_succeeds_through_relays_6606() {
+        use crate::simulation::FaultConfig;
+        const SEED: u64 = 0xDE1A_0008_FACE_B00C;
+        const STATE_BYTES: usize = 3 << 20;
+        const CAP_BYTES_PER_SEC: usize = 48 * 1024;
+        let network = "large-get-relay-pipe-6606";
+        crate::config::set_logger(None, None, None);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        crate::config::GlobalRng::set_seed(SEED);
+        let mut sim = rt.block_on(async {
+            let mut sim = SimNetwork::new(network, 1, 6, 7, 3, 3, 2, SEED).await;
+            sim.with_streaming_threshold(1024);
+            sim
+        });
+        // The CI workflow sets FREENET_BACKOFF_BASE_SECS=5, which changes when
+        // peers join and so which peers end up holding the code. With it, both
+        // relays on the GET path already held the code and answered the
+        // requester from their own store, so the fork path was never taken.
+        // Pin the production base so the topology is the same everywhere.
+        sim.with_connect_backoff_base(crate::ring::PeerConnectionBackoff::DEFAULT_BASE_INTERVAL);
+        sim.with_fault_injection(
+            FaultConfig::builder()
+                .fixed_latency(Duration::from_millis(40))
+                .build(),
+        );
+        for label in labels_in_order(&sim) {
+            sim.with_node_total_bandwidth_limit(&label, CAP_BYTES_PER_SEC);
+        }
+        // Incompressible: wire zstd would shrink a repeating pattern to
+        // nearly nothing and the body would cross every hop at once.
+        let mut x: u64 = 0x5EED_6606 | 1;
+        let mut state = Vec::with_capacity(STATE_BYTES + 8);
+        while state.len() < STATE_BYTES {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            state.extend_from_slice(&x.to_le_bytes());
+        }
+        state.truncate(STATE_BYTES);
+        // Valid WASM without debug sections: holders send code-hash replies
+        // only for such code (`relay_send_found`), and the arbitrary bytes of
+        // `create_test_contract` would make every hop use the legacy
+        // `ResponseStreaming`, which relays already piped before #6606.
+        // A custom section (not a debug one) pads the module to 256 KiB, so
+        // it is streamed and its transfer outlasts the requester's lag behind
+        // the relay.
+        const PAD: usize = 256 * 1024;
+        let mut module = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let name = b"pad";
+        let section_len = 1 + name.len() + PAD;
+        module.push(0x00);
+        let mut n = section_len;
+        loop {
+            let byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                module.push(byte);
+                break;
+            }
+            module.push(byte | 0x80);
+        }
+        module.push(name.len() as u8);
+        module.extend_from_slice(name);
+        module.extend(std::iter::repeat_n(0xA5u8, PAD));
+        assert!(crate::contract::wasm_is_valid_without_debug_sections(&module).is_ok());
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            Arc::new(ContractCode::from(module)),
+            Parameters::from(vec![0xB6]),
+        )));
+        let key = contract.key();
+        let requester = NodeLabel::node(network, 5);
+        let operations = vec![
+            ScheduledOperation::new(
+                NodeLabel::gateway(network, 0),
+                SimOperation::Put {
+                    contract,
+                    state: state.clone(),
+                    subscribe: false,
+                },
+            ),
+            ScheduledOperation::new(
+                requester.clone(),
+                SimOperation::Get {
+                    contract_id: *key.id(),
+                    return_contract_code: false,
+                    subscribe: false,
+                },
+            ),
+        ];
+        let result = sim.run_controlled_simulation(
+            SEED,
+            operations,
+            Duration::from_secs(1500),
+            Duration::from_secs(900),
+        );
+        // Per node, so tests sharing the process cannot add to them. Only
+        // the GET produces code-hash streams, and a relay's count excludes
+        // the originator's loopback, so `received > 0` means the body crossed
+        // a relay rather than being served from a copy the PUT left at the
+        // requester.
+        let count = |pick: fn(&crate::ring::RelayCodeHashStreamCounts) -> u64| -> u64 {
+            result
+                .node_rings
+                .values()
+                .map(|ring| pick(&ring.relay_code_hash_streams))
+                .sum()
+        };
+        let received = count(|c| c.received.load(std::sync::atomic::Ordering::Relaxed));
+        let piped = count(|c| c.piped.load(std::sync::atomic::Ordering::Relaxed));
+        let piping_relays = result
+            .node_rings
+            .values()
+            .filter(|ring| {
+                ring.relay_code_hash_streams
+                    .piped
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    > 0
+            })
+            .count();
+        let code_served_stream = count(|c| {
+            c.code_served_stream
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
+        let code_served_inline = count(|c| {
+            c.code_served_inline
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
+        let requester_retries = result.node_rings.get(&requester).map(|ring| {
+            ring.relay_code_hash_streams
+                .get_assembly_retries
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
+        let got = result
+            .node_storages
+            .get(&requester)
+            .and_then(|s| s.get_stored_state(&key))
+            .map(|s| s.as_ref() == state.as_slice());
+        assert!(
+            received > 0,
+            "a relay must receive a code-hash stream for this test to mean anything"
+        );
+        assert_eq!(
+            got,
+            Some(true),
+            "the requester must receive the full state through relays (#6606)"
+        );
+        assert!(
+            piped > 0,
+            "the relays must have piped the body, not assembled it"
+        );
+        // A broken fork would still pass the checks above if the requester's
+        // retry then got the code from the relay's cache, so the GET must also
+        // have succeeded on its first code-hash attempt.
+        assert_eq!(
+            requester_retries,
+            Some(0),
+            "the requester's GET must not need an assembly retry"
+        );
+        assert!(
+            code_served_stream > 0,
+            "a relay must have served its upstream a fork of its own code stream \
+             (piping relays: {piping_relays}, received: {received}, piped: {piped}, \
+             served inline: {code_served_inline})"
+        );
+    }
+
+    /// #6756 (a): a large streamed GET survives a relay link going silent
+    /// mid-stream and completes via an alternative route.
+    ///
+    /// Deterministic 5-node topology (`G`, `O`, `A`, `M`, `H`):
+    /// - `O` (`+0.49`) connects only to `{A, G}` (partitioned from `M` and `H`).
+    /// - `A` (`+0.10`) connects to `{O, M, G}` (partitioned from `H`).
+    /// - `M` (`-0.04`) and `H` (`+0.01`) are closest to `key_loc`; `M` PUTs a
+    ///   1 MiB incompressible state with valid WASM code (which descends to `H`
+    ///   and stops there, so GETs use the piped `ResponseCodeHashStreaming`
+    ///   path).
+    /// - `O`'s first GET routes to its closest neighbor `A` (`0.10 < 0.30`),
+    ///   which forwards to `M` (`0.04 < 0.30`). After 256 KiB of QUIC data has
+    ///   crossed `A <-> M`, that link permanently drops all QUIC datagrams,
+    ///   cancelling `A`'s inbound stream and its piped stream to `O` while
+    ///   `O <-> A` remains connected.
+    /// - `O` must detect the cancelled stream, exclude `A` via
+    ///   `first_hop_exclusions`, re-issue the GET through `G -> H`, and store
+    ///   the full 1 MiB state.
+    #[test]
+    fn large_get_survives_mid_stream_relay_drop_6756() {
+        use crate::simulation::{FaultConfig, Partition};
+        const SEED: u64 = 0x6756_A000_0001;
+        const STATE_BYTES: usize = 1 << 20;
+        const CUT_AFTER_BYTES: u64 = 256 * 1024;
+        const NETWORK: &str = "large-get-mid-stream-drop-6756";
+
+        crate::config::GlobalRng::set_seed(SEED);
+
+        // Incompressible payload so wire compression cannot shrink it below
+        // CUT_AFTER_BYTES.
+        let mut x: u64 = 0x5EED_6756 | 1;
+        let mut state = Vec::with_capacity(STATE_BYTES + 8);
+        while state.len() < STATE_BYTES {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            state.extend_from_slice(&x.to_le_bytes());
+        }
+        state.truncate(STATE_BYTES);
+
+        // Valid WASM module without debug sections so holders answer with
+        // `ResponseCodeHashStreaming` piped through relays (0.2.175 path).
+        const PAD: usize = 128 * 1024;
+        let mut module = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let name = b"pad";
+        let section_len = 1 + name.len() + PAD;
+        module.push(0x00);
+        let mut n = section_len;
+        loop {
+            let byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                module.push(byte);
+                break;
+            }
+            module.push(byte | 0x80);
+        }
+        module.push(name.len() as u8);
+        module.extend_from_slice(name);
+        module.extend(std::iter::repeat_n(0xA7u8, PAD));
+        assert!(crate::contract::wasm_is_valid_without_debug_sections(&module).is_ok());
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            Arc::new(ContractCode::from(module)),
+            Parameters::from(vec![0x56]),
+        )));
+        let key = contract.key();
+        let key_loc = Location::from(&key).as_f64();
+        let wrap = |v: f64| v.rem_euclid(1.0);
+
+        let gw_locs = [wrap(key_loc - 0.30)];
+        // 1 = Requester (O), 2 = RelayA (A), 3 = MidRelay (M), 4 = Holder (H)
+        let node_locs = [
+            wrap(key_loc + 0.49),
+            wrap(key_loc + 0.10),
+            wrap(key_loc - 0.04),
+            wrap(key_loc + 0.01),
+        ];
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (sim, gw, requester, relay_a, mid_relay, holder) = rt.block_on(async {
+            let mut sim = SimNetwork::new_with_peer_locations(
+                NETWORK, 10, 7, 6, 5, SEED, &gw_locs, &node_locs,
+            )
+            .await;
+            sim.with_udp_connect();
+            sim.enable_gateway_ack_version();
+            sim.with_streaming_threshold(64 * 1024);
+            sim.with_connect_backoff_base(Duration::from_secs(1));
+            sim.with_controlled_op_interval(Duration::from_secs(30));
+            sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
+
+            let labels = labels_in_order(&sim);
+            for label in &labels {
+                sim.with_node_transport_quic(label, "prefer");
+                sim.with_node_quic_data_percent(label, 100);
+            }
+            sim.with_quic_idle_timeout(Duration::from_secs(60));
+
+            let gw = NodeLabel::gateway(NETWORK, 0);
+            let requester = NodeLabel::node(NETWORK, 1);
+            let relay_a = NodeLabel::node(NETWORK, 2);
+            let mid_relay = NodeLabel::node(NETWORK, 3);
+            let holder = NodeLabel::node(NETWORK, 4);
+
+            // Prevent under-connected PUT forwarding from pushing the PUT past
+            // MidRelay onto RelayA/Requester before the GET even runs.
+            sim.with_node_relay_ready_connections(&holder, 2);
+            sim.with_node_relay_ready_connections(&mid_relay, 2);
+            sim.with_node_relay_ready_connections(&relay_a, 2);
+            sim.with_node_relay_ready_connections(&gw, 2);
+
+            let addr = |label: &NodeLabel| sim.node_address(label).expect("peer address");
+            let (a_o, a_a, a_m, a_h) = (
+                addr(&requester),
+                addr(&relay_a),
+                addr(&mid_relay),
+                addr(&holder),
+            );
+
+            // Fix the graph: O connects only to {A, G}; A connects only to
+            // {O, M, G} (not H).
+            sim.with_fault_injection(
+                FaultConfig::builder()
+                    .fixed_latency(Duration::from_millis(20))
+                    .partition(
+                        Partition::new(
+                            [a_o].into_iter().collect(),
+                            [a_m, a_h].into_iter().collect(),
+                        )
+                        .permanent(0),
+                    )
+                    .partition(
+                        Partition::new([a_a].into_iter().collect(), [a_h].into_iter().collect())
+                            .permanent(0),
+                    )
+                    .build(),
+            );
+            sim.wait_for_links_before_ops(
+                vec![
+                    (requester.clone(), relay_a.clone()),
+                    (requester.clone(), gw.clone()),
+                    (relay_a.clone(), mid_relay.clone()),
+                    (mid_relay.clone(), holder.clone()),
+                    (gw.clone(), holder.clone()),
+                ],
+                Duration::from_secs(120),
+            );
+            // Silence the relay_a <-> mid_relay link mid-stream after 256 KiB.
+            sim.drop_quic_datagrams_between_after(
+                &relay_a,
+                &mid_relay,
+                Duration::ZERO,
+                CUT_AFTER_BYTES,
+            );
+            (sim, gw, requester, relay_a, mid_relay, holder)
+        });
+        drop(rt);
+
+        let warm_up = SimOperation::create_test_contract(0x6D);
+        let operations = vec![
+            // Warm up QUIC data paths before the large transfer.
+            ScheduledOperation::new(
+                mid_relay.clone(),
+                SimOperation::Put {
+                    contract: warm_up,
+                    state: vec![1; 64],
+                    subscribe: false,
+                },
+            ),
+            // Originate PUT from MidRelay (-0.04) so it descends to Holder
+            // (+0.01) and terminates there without touching RelayA or
+            // Requester before the GET runs.
+            ScheduledOperation::new(
+                mid_relay.clone(),
+                SimOperation::Put {
+                    contract,
+                    state: state.clone(),
+                    subscribe: false,
+                },
+            ),
+            ScheduledOperation::new(
+                requester.clone(),
+                SimOperation::Get {
+                    contract_id: *key.id(),
+                    return_contract_code: false,
+                    subscribe: false,
+                },
+            ),
+        ];
+
+        let result = sim.run_controlled_simulation(
+            SEED,
+            operations,
+            Duration::from_secs(450),
+            Duration::from_secs(90),
+        );
+        assert!(
+            result.turmoil_result.is_ok(),
+            "simulation failed: {:?}",
+            result.turmoil_result.err()
+        );
+        let requester_retries = result
+            .node_rings
+            .get(&requester)
+            .map(|ring| {
+                ring.relay_code_hash_streams
+                    .get_assembly_retries
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .unwrap_or(0);
+        let relay_a_piped = result
+            .node_rings
+            .get(&relay_a)
+            .map(|ring| {
+                ring.relay_code_hash_streams
+                    .piped
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .unwrap_or(0);
+        let gw_piped = result
+            .node_rings
+            .get(&gw)
+            .map(|ring| {
+                ring.relay_code_hash_streams
+                    .piped
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .unwrap_or(0);
+        let holder_got = result
+            .node_storages
+            .get(&holder)
+            .and_then(|s| s.get_stored_state(&key))
+            .map(|s| s.as_ref() == state.as_slice());
+        let got = result
+            .node_storages
+            .get(&requester)
+            .and_then(|s| s.get_stored_state(&key))
+            .map(|s| s.as_ref() == state.as_slice());
+
+        assert_eq!(
+            holder_got,
+            Some(true),
+            "premise: Holder must store the PUT state so the alternative G -> H route can serve it"
+        );
+        assert_eq!(
+            relay_a_piped, 1,
+            "first GET attempt must stream through RelayA once before the cut without re-piping it \
+             (relay_a_piped={relay_a_piped}, gw_piped={gw_piped}, mid_relay={mid_relay:?})"
+        );
+        assert_eq!(
+            requester_retries, 1,
+            "mid-stream relay drop must trigger one stream-assembly recovery retry on requester \
+             (requester_retries={requester_retries}, relay_a_piped={relay_a_piped}, gw_piped={gw_piped})"
+        );
+        assert!(
+            gw_piped >= 1,
+            "recovery retry must switch to alternative route via gateway instead of stalling on RelayA \
+             (gw_piped={gw_piped}, relay_a_piped={relay_a_piped}, requester_retries={requester_retries})"
+        );
+        assert_eq!(
+            got,
+            Some(true),
+            "requester must receive the full 1 MiB state via the alternative route after RelayA's mid-stream drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_with_peer_locations_places_gateways_and_nodes_deterministically() {
+        let ring_dist = |a: f64, b: f64| {
+            let d = (a - b).abs();
+            d.min(1.0 - d)
+        };
+        let gw_targets = [0.10, 0.60];
+        let node_targets = [0.10, 0.35, 0.85];
+
+        let sim_a = SimNetwork::new_with_peer_locations(
+            "peer-locs-a",
+            10,
+            7,
+            6,
+            4,
+            0x1111,
+            &gw_targets,
+            &node_targets,
+        )
+        .await;
+        let sim_b = SimNetwork::new_with_peer_locations(
+            "peer-locs-b",
+            10,
+            7,
+            6,
+            4,
+            0x9999,
+            &gw_targets,
+            &node_targets,
+        )
+        .await;
+
+        let locs_a = sim_a.get_peer_locations();
+        let locs_b = sim_b.get_peer_locations();
+        assert_eq!(locs_a.len(), gw_targets.len() + node_targets.len());
+        assert_eq!(
+            locs_a, locs_b,
+            "peer locations must be independent of the simulation seed"
+        );
+
+        let all_targets: Vec<f64> = gw_targets.into_iter().chain(node_targets).collect();
+        for (idx, (&achieved, &target)) in locs_a.iter().zip(all_targets.iter()).enumerate() {
+            assert!(
+                ring_dist(achieved, target) < 1e-3,
+                "peer {idx}: achieved location {achieved} too far from target {target}"
+            );
+        }
+
+        // Single-pass port allocation keeps addresses distinct even when a
+        // gateway and a regular node share the exact same target (0.10).
+        let addrs_a: HashSet<SocketAddr> = sim_a.all_node_addresses().values().copied().collect();
+        assert_eq!(
+            addrs_a.len(),
+            all_targets.len(),
+            "all gateways and nodes must receive distinct addresses"
+        );
+        let addrs_b: HashSet<SocketAddr> = sim_b.all_node_addresses().values().copied().collect();
+        assert_eq!(addrs_a, addrs_b);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "should have at least one gateway")]
+    async fn new_with_peer_locations_panics_without_gateways() {
+        let _ =
+            SimNetwork::new_with_peer_locations("peer-locs-no-gw", 10, 7, 6, 4, 1, &[], &[0.25])
+                .await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "should have at least one node")]
+    async fn new_with_peer_locations_panics_without_nodes() {
+        let _ =
+            SimNetwork::new_with_peer_locations("peer-locs-no-nodes", 10, 7, 6, 4, 1, &[0.25], &[])
+                .await;
     }
 }

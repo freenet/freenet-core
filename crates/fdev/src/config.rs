@@ -188,8 +188,9 @@ pub struct UpdateConfig {
 // todo: make some of this options exclusive depending on the value of `package_type`
 #[derive(clap::Parser, Clone)]
 pub struct PutConfig {
-    /// A path to the compiled WASM code file. This must be a valid packaged contract or component,
-    /// (built using the `fdev` tool). Not an arbitrary WASM file.
+    /// A path to the compiled WASM code file. For a contract this can be a packaged file built
+    /// with `fdev build` or a raw `.wasm` file (detected by its WASM header). Delegates must be
+    /// packaged with `fdev build`.
     #[arg(long)]
     pub(crate) code: PathBuf,
 
@@ -214,7 +215,9 @@ pub struct PutConfig {
 
 /// Builds and packages a contract or delegate.
 ///
-/// This tool will build the WASM contract or delegate and publish it to the network.
+/// This tool compiles the WASM contract or delegate and writes the packaged result to
+/// `build/freenet/` in the current project. It does not publish anything to the
+/// network; use `fdev publish` for that.
 #[derive(clap::Parser, Clone, Debug)]
 pub struct BuildToolConfig {
     /// Compile the contract or delegate with specific features.

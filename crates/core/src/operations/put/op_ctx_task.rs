@@ -364,13 +364,26 @@ pub(crate) const PUT_NO_REACHABLE_PEER_CAUSE: &str = "PUT was stored locally on 
 /// PUT driver has exactly two outcomes — no `SkipAlreadyDelivered` because
 /// PUT doesn't use `NodeEvent::LocalPutComplete` (the driver owns local
 /// completion delivery directly).
-#[derive(Debug)]
 enum DriverOutcome {
     /// The driver produced a `HostResult` that must be published via
     /// `result_router_tx`.
     Publish(HostResult),
     /// A genuine infrastructure failure escaped the driver loop.
     InfrastructureError(OpError),
+}
+
+impl std::fmt::Debug for DriverOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Publish(res) => f
+                .debug_tuple("Publish")
+                .field(&crate::util::bounded_debug::HostResultSummary(res))
+                .finish(),
+            Self::InfrastructureError(err) => {
+                f.debug_tuple("InfrastructureError").field(err).finish()
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -416,9 +429,11 @@ async fn drive_client_put_inner(
     mut inflight_put_guard: Option<crate::node::InflightPutGuard>,
 ) -> Result<DriverOutcome, OpError> {
     // Anchor monotonic local start time on `client_tx` before summary-first
-    // probing or per-attempt wire txs run so `PutSuccess` and `PutFailure`
-    // measure the full client PUT duration (#6514).
-    op_manager.ring.record_tx_start(client_tx);
+    // probing or per-attempt wire txs run (#6514), and hold it for the whole
+    // run, so the originator's `put_success` (`finalize_put_at_originator`,
+    // keyed on `client_tx`) reports the real duration past the start-time
+    // map's retention.
+    let _tx_start_pin = op_manager.ring.pin_tx_start(client_tx);
     let key = contract.key();
 
     // Always send through send_and_await so process_message handles
@@ -8140,38 +8155,49 @@ async fn drive_relay_probe_reconcile(
     // A probe reconcile merges into the local copy like a relayed UPDATE, so
     // it follows the same rule: an evicted copy awaiting reclamation is not
     // merged into (`Ring::may_merge_relayed_update`), the reconcile is routed
-    // on instead.
-    if op_manager.ring.is_receiving_updates(&key) && op_manager.ring.may_merge_relayed_update(&key)
-    {
-        // Merge via the same path an UPDATE uses; the contract executor
-        // fans the change out to the rest of the subscriber mesh
-        // automatically on a real state change (`BroadcastStateChange`,
-        // see `contract.rs`) — no explicit broadcast call needed here.
-        if let Err(err) = crate::operations::update::update_contract(
-            op_manager,
-            key,
-            UpdateData::Delta(delta),
-            RelatedContracts::default(),
-            crate::contract::Priority::NetworkRelay,
-            crate::node::ApplyOrigin::NetworkRelay,
-            // #5147: a PUT-path apply names no broadcast delivery targets, so
-            // it attests to no coverage. Registering an EMPTY set rather than
-            // skipping registration is deliberate: it collapses any concurrent
-            // relayed coverage for this contract, so a PUT's fan-out is never
-            // suppressed against a list belonging to someone else's broadcast.
-            crate::ring::broadcast_coverage::BroadcastOrigin::local(),
-        )
-        .await
-        {
-            tracing::debug!(
-                tx = %incoming_tx,
-                contract = %key,
-                error = %err,
-                phase = "relay_probe_reconcile_merge_failed",
-                "PUT probe-reconcile: delta merge failed (best-effort)"
-            );
+    // on instead. That includes a copy evicted after this check and before the
+    // merge ran (#5809, `OpError::RelayedApplyLostContract`): `'local_merge`
+    // is left early and the reconcile takes the routing path below, as it
+    // would have had the eviction landed a moment earlier.
+    'local_merge: {
+        let receiving_updates = op_manager.ring.is_receiving_updates(&key);
+        if receiving_updates && op_manager.ring.may_merge_relayed_update(&key) {
+            // Merge via the same path an UPDATE uses; the contract executor
+            // fans the change out to the rest of the subscriber mesh
+            // automatically on a real state change (`BroadcastStateChange`,
+            // see `contract.rs`) — no explicit broadcast call needed here.
+            // The delta is cloned so it can still be routed on if the copy is
+            // evicted mid-merge.
+            match crate::operations::update::update_contract(
+                op_manager,
+                key,
+                UpdateData::Delta(delta.clone()),
+                RelatedContracts::default(),
+                crate::contract::Priority::NetworkRelay,
+                crate::node::ApplyOrigin::NetworkRelay,
+                // #5147: a PUT-path apply names no broadcast delivery targets, so
+                // it attests to no coverage. Registering an EMPTY set rather than
+                // skipping registration is deliberate: it collapses any concurrent
+                // relayed coverage for this contract, so a PUT's fan-out is never
+                // suppressed against a list belonging to someone else's broadcast.
+                crate::ring::broadcast_coverage::BroadcastOrigin::local(),
+            )
+            .await
+            {
+                Ok(_) => {}
+                Err(OpError::RelayedApplyLostContract { .. }) => break 'local_merge,
+                Err(err) => {
+                    tracing::debug!(
+                        tx = %incoming_tx,
+                        contract = %key,
+                        error = %err,
+                        phase = "relay_probe_reconcile_merge_failed",
+                        "PUT probe-reconcile: delta merge failed (best-effort)"
+                    );
+                }
+            }
+            return Ok(());
         }
-        return Ok(());
     }
 
     let mut new_skip_list = skip_list;

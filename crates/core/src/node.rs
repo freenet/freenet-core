@@ -54,6 +54,9 @@ pub(crate) use network_bridge::{
 // (The module-cache metrics were a sibling process-global until #4488 made them
 // a per-node `Arc`.)
 pub(crate) use network_bridge::broadcast_queue::BROADCAST_STREAM_METRICS;
+// The UPDATE receive drivers hand their terminal-outcome guard to a helper
+// that ends a receive as not-hosted (#5809).
+pub(crate) use network_bridge::broadcast_payload_mix::ReceiverTerminalGuard;
 pub(crate) use network_bridge::broadcast_queue_metrics::BROADCAST_QUEUE_EFFICIENCY_METRICS;
 // Re-export the summary-first PUT version gate (#4642 step 3-bis) so
 // `ring::connection_manager::ConnectionManager::supports_summary_first_put`
@@ -115,6 +118,12 @@ pub(crate) use op_state_manager::{
 };
 
 mod network_bridge;
+// Ghost ring-entry removals (#6666), for the router snapshot and tests.
+#[cfg(any(test, feature = "testing"))]
+pub use network_bridge::p2p_protoc::GhostRemovalTotals;
+pub(crate) use network_bridge::p2p_protoc::ghost_removal_totals;
+#[cfg(any(test, feature = "testing"))]
+pub use network_bridge::p2p_protoc::ghost_ring_entries_removed_this_thread;
 
 /// Where an applied contract update came from (#5062). Re-exported because
 /// `operations::update` has to name it to declare its provenance, and
@@ -409,6 +418,11 @@ pub struct NodeConfig {
     /// Base interval of the connect-failure backoff. `None` reads
     /// `FREENET_BACKOFF_BASE_SECS`, then the default. Set only by a simulation.
     pub(crate) connect_backoff_base: Option<Duration>,
+    /// How often this peer probes a gateway for its version. `None` is the
+    /// default (`ring::GATEWAY_VERSION_PROBE_INTERVAL`). Set only by a
+    /// simulation. `#[serde(skip)]`; never serialized.
+    #[serde(skip)]
+    pub(crate) gateway_version_probe_interval: Option<Duration>,
     pub(crate) transient_ttl: Duration,
     /// Minimum ring connections before this peer advertises readiness
     /// to accept non-CONNECT operations. `None` or `Some(0)` disables the gate.
@@ -643,6 +657,13 @@ pub struct NodeConfig {
     #[serde(skip)]
     pub(crate) update_rate_limit_time_source_override:
         Option<crate::util::time_source::DynTimeSource>,
+
+    /// Optional Tier-0 (unsubscribed) hosted-contract count ceiling override
+    /// `(cap, hold_existing)` for simulation tests (`SimNetwork::with_tier0_count_cap`).
+    /// Applied after startup contract seeding so a simulation can start a node
+    /// over-bound and observe gradual paced shrink. `None` in production.
+    #[serde(skip)]
+    pub(crate) tier0_count_cap_override: Option<(u64, bool)>,
 }
 
 /// True when the network listener is bound to loopback but at least one
@@ -994,6 +1015,7 @@ impl NodeConfig {
             blocked_addresses: config.network_api.blocked_addresses.clone(),
             transient_budget: config.network_api.transient_budget,
             connect_backoff_base: None,
+            gateway_version_probe_interval: None,
             transient_ttl: Duration::from_secs(config.network_api.transient_ttl_secs),
             relay_ready_connections: if config.network_api.skip_load_from_network {
                 Some(0) // Local/test networks: disable relay gate
@@ -1020,6 +1042,7 @@ impl NodeConfig {
             advertise_seeded_hosts: false,
             hosting_time_source_override: None,
             update_rate_limit_time_source_override: None,
+            tier0_count_cap_override: None,
         })
     }
 
@@ -2002,7 +2025,7 @@ where
                     _ => {
                         tracing::debug!(
                             tx = %op.id(),
-                            ?op,
+                            %op,
                             "PUT: non-dispatch variant ignored \
                              (Response/ResponseStreaming/Error/NeedCode/ProbeResponse \
                              already handled by bypass; ForwardingAck is no-op)"
@@ -2012,7 +2035,7 @@ where
             } else {
                 tracing::debug!(
                     tx = %op.id(),
-                    ?op,
+                    %op,
                     "PUT: no own_addr available — pre-handshake \
                      message ignored"
                 );
@@ -2115,7 +2138,7 @@ where
                     _ => {
                         tracing::debug!(
                             tx = %op.id(),
-                            ?op,
+                            %op,
                             "GET: non-dispatch variant ignored \
                              (Response/ResponseStreaming/ResponseCodeHash/\
                              ResponseCodeHashStreaming/CodeResponse/\
@@ -2128,7 +2151,7 @@ where
             } else {
                 tracing::debug!(
                     tx = %op.id(),
-                    ?op,
+                    %op,
                     "GET: no own_addr available — pre-handshake \
                      message ignored"
                 );
@@ -2781,7 +2804,7 @@ where
             } else {
                 tracing::debug!(
                     tx = %op.id(),
-                    ?op,
+                    %op,
                     "UPDATE: internal-source variant ignored"
                 );
             }
@@ -6931,7 +6954,12 @@ async fn run_local_node_impl(
             user_context,
             ..
         } = req;
-        tracing::debug!(client_id = %id, ?token, "Received OpenRequest -> {request}");
+        tracing::debug!(
+            client_id = %id,
+            ?token,
+            request = %crate::util::bounded_debug::ClientRequestSummary(&request),
+            "Received OpenRequest"
+        );
 
         let res = match *request {
             ClientRequest::ContractOp(op) => {
@@ -6978,7 +7006,10 @@ async fn run_local_node_impl(
             }
             ClientRequest::Disconnect { cause } => {
                 if let Some(cause) = cause {
-                    tracing::info!("disconnecting cause: {cause}");
+                    tracing::info!(
+                        cause = %crate::util::bounded_debug::StrPreview(&cause),
+                        "disconnecting"
+                    );
                 }
                 continue;
             }

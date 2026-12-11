@@ -65,6 +65,11 @@ jobs:
           cargo build --release --target x86_64-unknown-linux-musl -p freenet
           cargo build --release --target x86_64-unknown-linux-musl -p fdev
 
+      # #6748. Fail the release build if Cargo feature unification (e.g. from
+      # fdev) or any flag turned `testing` on for the shipped freenet binary.
+      - name: Assert freenet binary was built without the testing feature
+        run: bash scripts/check-no-testing-feature.sh --run target/x86_64-unknown-linux-musl/release/freenet
+
       - name: Check sampled C code for instructions above baseline x86-64
         run: |
           bash scripts/check-x86-64-baseline.sh \
@@ -129,6 +134,10 @@ jobs:
         run: |
           cargo build --release --target aarch64-unknown-linux-musl -p freenet
           cargo build --release --target aarch64-unknown-linux-musl -p fdev
+
+      # #6748. Fail the release build if `testing` leaked into the shipped binary.
+      - name: Assert freenet binary was built without the testing feature
+        run: bash scripts/check-no-testing-feature.sh --run target/aarch64-unknown-linux-musl/release/freenet
 
       - name: Smoke test arm64 musl freenet binary
         run: ./target/aarch64-unknown-linux-musl/release/freenet --version
@@ -196,6 +205,12 @@ jobs:
           codesign -v target/release/freenet
           codesign -v target/release/fdev
 
+      # #6748. Runs after ad-hoc signing so Apple Silicon allows executing the
+      # freshly built binary, and before upload so a testing-enabled build never
+      # reaches the release.
+      - name: Assert freenet binary was built without the testing feature
+        run: bash scripts/check-no-testing-feature.sh --run target/release/freenet
+
       # #6564. This target's own release binary verifies the committed fixtures
       # signed with the baked-in release and recovery key sets, with the same
       # code the updater runs. Catches a target whose build cannot verify a
@@ -256,6 +271,12 @@ jobs:
           codesign -v target/x86_64-apple-darwin/release/freenet
           codesign -v target/x86_64-apple-darwin/release/fdev
 
+      # #6748. Cross-compiled on Apple Silicon, so check the compile-time marker
+      # statically here (on every main push and tag); `verify-x86_64-macos` also
+      # runs `--run` natively on Intel for release tags.
+      - name: Assert freenet binary was built without the testing feature (static)
+        run: bash scripts/check-no-testing-feature.sh --static target/x86_64-apple-darwin/release/freenet
+
       - name: Upload freenet binary
         uses: actions/upload-artifact@v7
         with:
@@ -313,6 +334,12 @@ jobs:
           target/release/freenet.exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           target/release/freenet.exe service --help
+
+      # #6748. Runs before Azure signing so a testing-enabled build fails fast
+      # on both main pushes and release tags without spending signing quota.
+      - name: Assert freenet binary was built without the testing feature
+        shell: bash
+        run: bash scripts/check-no-testing-feature.sh --run target/release/freenet.exe
 
       # --- Authenticode signing (Azure Artifact Signing) -------------------
       # freenet.exe IS the Windows installer, uninstaller, tray, service
@@ -452,6 +479,14 @@ jobs:
         with:
           name: binaries-x86_64-macos-freenet
           path: _bin
+      # #6748. Runtime companion to build-x86_64-macos's static marker check,
+      # executed natively on Intel before attach-to-release.
+      - name: Assert freenet binary was built without the testing feature
+        run: |
+          set -euo pipefail
+          chmod +x _bin/freenet
+          test "$(uname -m)" = x86_64
+          bash scripts/check-no-testing-feature.sh --run _bin/freenet
       - name: Verify the hybrid release signature with this target's binary
         run: |
           set -euo pipefail

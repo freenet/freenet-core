@@ -116,10 +116,12 @@ pub fn mark_process_start() {
     node::network_status::mark_process_start();
 }
 
+pub use wasm_runtime::engine::compile_worker::run_compile_worker_if_requested;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
-pub use wasm_runtime::engine::compile_worker::production_worker_accepts_for_tests;
-pub use wasm_runtime::engine::compile_worker::run_compile_worker_if_requested;
+pub use wasm_runtime::engine::compile_worker::{
+    production_worker_accepts_delegate_for_tests, production_worker_accepts_for_tests,
+};
 
 /// Exports to build a running local node.
 pub mod local_node {
@@ -372,6 +374,11 @@ pub mod dev_tool {
     #[cfg(any(test, feature = "testing"))]
     pub use crate::operations::relay_admission::put_underconnected_forward_total_this_thread;
 
+    // Test hook: ring entries with no transport removed (#6666), counted on
+    // the calling thread.
+    #[cfg(any(test, feature = "testing"))]
+    pub use crate::node::{GhostRemovalTotals, ghost_ring_entries_removed_this_thread};
+
     // Test hook: connection identity decisions since process start, by kind
     // (labels as in the `conn_identity_*` telemetry). Never reset.
     #[cfg(any(test, feature = "testing"))]
@@ -513,5 +520,40 @@ pub mod dev_tool {
 /// feature to catch Mutex/RwLock deadlocks at runtime.
 #[cfg(any(test, feature = "testing"))]
 pub mod deadlock_detection;
+
+/// Whether this build of the `freenet` crate was compiled with the `testing` feature.
+///
+/// Selected via `#[cfg]` (not `cfg!()`) alongside [`TESTING_FEATURE_MARKER`] so
+/// only the active state's marker string exists in the compiled binary (#6748).
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub const TESTING_FEATURE: bool = true;
+
+/// Whether this build of the `freenet` crate was compiled with the `testing` feature.
+#[cfg(not(feature = "testing"))]
+#[doc(hidden)]
+pub const TESTING_FEATURE: bool = false;
+
+/// Compile-time marker embedded in the `freenet` binary's read-only data and
+/// printed by `freenet build-info` (#6748).
+///
+/// Checked both dynamically (`freenet build-info`) on native release runners and
+/// statically (raw byte search) on cross-compile runners that cannot execute the
+/// target binary (such as `x86_64-apple-darwin` built on Apple Silicon).
+/// Because this is a `const &str`, `freenet build-info` must keep printing it
+/// so the linker retains the bytes across LTO, `--gc-sections`, and Mach-O
+/// `-dead_strip`.
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub const TESTING_FEATURE_MARKER: &str = "FREENET_BUILD_FEATURE_TESTING=enabled";
+
+/// Compile-time marker embedded in the `freenet` binary's read-only data and
+/// printed by `freenet build-info` (#6748).
+///
+/// Kept live across LTO, `--gc-sections`, and Mach-O `-dead_strip` via
+/// `Command::BuildInfo` in `crates/core/src/bin/freenet.rs`.
+#[cfg(not(feature = "testing"))]
+#[doc(hidden)]
+pub const TESTING_FEATURE_MARKER: &str = "FREENET_BUILD_FEATURE_TESTING=disabled";
 
 pub mod test_utils;

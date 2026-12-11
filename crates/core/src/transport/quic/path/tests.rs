@@ -18,7 +18,8 @@ use crate::transport::peer_connection::inbound_budget::{
     BudgetRejection, ChargeOverhead, InboundKey, LegacyStreamToken, Liveness, Releaser,
 };
 use crate::transport::peer_connection::streaming::{
-    MAX_STREAM_TOTAL_BYTES, StreamError, max_inbound_stream_age,
+    MAX_STREAM_TOTAL_BYTES, STREAM_PROGRESS_AGE_MULTIPLE, STREAM_PROGRESS_GRACE,
+    STREAM_PROGRESS_HORIZON, StreamError, max_inbound_stream_age,
 };
 use crate::transport::peer_connection::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
 use crate::transport::peer_connection::streaming_handle_idle_timeout;
@@ -912,9 +913,11 @@ fn a_sender_that_gives_up_resets_the_stream() {
     })
 }
 
-/// 64 streams held open by a trickle, about 2 KB/s for all of them (32 bytes
-/// a second each, so no stream is ever idle): their connection reads far
-/// under the floor rate, so each is evicted at its first age, its length at
+/// 64 streams held open by a trickle, about 6 KB/s for all of them (100
+/// bytes a second each, so no stream is ever idle, and each keeps well above
+/// its progress floor, about 3.5 B/s): their
+/// connection reads far under the 32 KiB/s rate that extends an age limit,
+/// so each is evicted at its first age, its length at
 /// 32 KiB/s and at least 5 min, not at the 2 h ceiling. To keep streams open
 /// past that, a peer must keep its connection delivering at the floor.
 #[test]
@@ -925,6 +928,10 @@ fn a_trickle_holding_many_streams_is_evicted_at_their_first_age() {
         const STREAMS: usize = 64;
         let total = 100_000u64;
         let age = max_inbound_stream_age(total);
+        assert!(
+            100.0 >= 10.0 * floor_rate(total),
+            "premise: 100 B/s is well above the progress floor"
+        );
         assert!(
             age < super::inbound::STREAM_AGE_LIMIT / 10,
             "premise: {age:?}"
@@ -945,7 +952,7 @@ fn a_trickle_holding_many_streams_is_evicted_at_their_first_age() {
                 time.sleep(Duration::from_secs(1)).await;
                 stopped = 0;
                 for send in &mut sends {
-                    if send.write_all(&[0u8; 32]).await.is_err() {
+                    if send.write_all(&[0u8; 100]).await.is_err() {
                         stopped += 1;
                     }
                 }
@@ -966,8 +973,9 @@ fn a_trickle_holding_many_streams_is_evicted_at_their_first_age() {
     })
 }
 
-/// A slow stream on a busy connection is kept past its first age: a trickle
-/// that alone would be evicted at its first age, beside a bulk stream that
+/// A slow stream on a busy connection is kept past its first age: a stream
+/// at 100 B/s (well above its progress floor, under its age-limit pace) that
+/// alone would be evicted at its first age, beside a bulk stream that
 /// keeps the connection reading at 36 KiB/s, just above the 32 KiB/s floor.
 /// quinn shares a connection between its streams, so a stream's own rate
 /// says little; the connection's says whether the peer is delivering. At
@@ -984,6 +992,10 @@ fn a_slow_stream_on_a_busy_connection_is_kept_past_its_first_age() {
             let idle = streaming_handle_idle_timeout();
             let total = 100_000u64;
             let age = max_inbound_stream_age(total);
+            assert!(
+                100.0 >= 10.0 * floor_rate(total),
+                "premise: 100 B/s is well above the progress floor"
+            );
             let (conn, time) = (p.a_raw(), p.time());
             let held = age + age / 2;
             let outcome = drive(&p.pair.time, held + LIMIT, async move {
@@ -1014,7 +1026,8 @@ fn a_slow_stream_on_a_busy_connection_is_kept_past_its_first_age() {
                 let start = time.now_nanos();
                 let mut evicted = None;
                 while Duration::from_nanos(time.now_nanos() - start) < held {
-                    if let Err(quinn::WriteError::Stopped(code)) = slow.write_all(b"x").await {
+                    let piece = payload((100 * (idle / 2).as_secs()) as usize);
+                    if let Err(quinn::WriteError::Stopped(code)) = slow.write_all(&piece).await {
                         evicted = Some((code.into_inner(), time.now_nanos() - start));
                         break;
                     }
@@ -3594,11 +3607,18 @@ fn idle_and_old_streams_are_evicted() {
         );
         assert!(p.b_in.streams.try_recv().unwrap().handle.is_cancelled());
 
-        // Age: a byte every half idle period, so it is never idle, and its
-        // connection reads far under the floor rate, so the stream is not
-        // kept past its first age, its length at 32 KiB/s and at least 5 min.
+        // Age: 100 B/s, sent every half idle period, so it is never idle and
+        // keeps well above its progress floor (about 3.5 B/s), and its
+        // connection reads far under the 32 KiB/s rate that extends an age
+        // limit, so the
+        // stream is not kept past its first age, its length at 32 KiB/s and
+        // at least 5 min.
         let total = 100_000u64;
         let age = max_inbound_stream_age(total);
+        assert!(
+            100.0 >= 10.0 * floor_rate(total),
+            "premise: 100 B/s is well above the progress floor"
+        );
         let conn = p.a_raw();
         let sleeper = time.clone();
         let started = time.now_nanos();
@@ -3607,8 +3627,9 @@ fn idle_and_old_streams_are_evicted() {
             send.write_all(&header(1, 1, StreamId::next().0, total, 0))
                 .await
                 .unwrap();
+            let piece = payload((100 * (idle / 2).as_secs()) as usize);
             loop {
-                if let Err(quinn::WriteError::Stopped(code)) = send.write_all(b"x").await {
+                if let Err(quinn::WriteError::Stopped(code)) = send.write_all(&piece).await {
                     return Some(code.into_inner());
                 }
                 tokio::select! {
@@ -11874,6 +11895,415 @@ fn an_age_limit_after_the_throttle_lapsed_counts_as_age() {
         assert_eq!(stats.count(QuicInboundOutcome::ThrottledIdle), 0);
         assert_eq!(stats.shared_count(InboundStreamOutcome::EvictedAge), 1);
         assert_eq!(stats.shared_count(InboundStreamOutcome::EvictedIdle), 0);
+    })
+}
+
+/// Write `bytes` to each stream in `sends`, every second until `until`
+/// (virtual nanoseconds), with `pace(stream index, now)` deciding how many
+/// bytes that stream gets this second. Every write must succeed: a stream the
+/// receiver stopped fails its next write.
+async fn pace_streams(
+    time: &VirtualTime,
+    sends: &mut [quinn::SendStream],
+    until: u64,
+    mut pace: impl FnMut(usize, u64) -> usize,
+) {
+    while time.now_nanos() < until {
+        time.sleep(Duration::from_secs(1)).await;
+        let now = time.now_nanos();
+        for (i, send) in sends.iter_mut().enumerate() {
+            let n = pace(i, now);
+            if n > 0 {
+                send.write_all(&payload(n)).await.unwrap_or_else(|e| {
+                    panic!("stream {i} stopped at {:?}: {e}", Duration::from_nanos(now))
+                });
+            }
+        }
+    }
+}
+
+/// Open a stream of `total` bytes on `raw` and send its header.
+async fn open_stream(raw: &quinn::Connection, total: u64) -> quinn::SendStream {
+    let mut send = raw.open_uni().await.unwrap();
+    send.write_all(&header(1, 1, StreamId::next().0, total, 0))
+        .await
+        .unwrap();
+    send
+}
+
+/// A stream that keeps arriving, but below its minimum progress rate, is
+/// stopped soon after the grace period and counted `EvictedBelowRate`, and
+/// nothing else.
+#[test]
+fn a_quic_stream_below_its_progress_floor_is_evicted() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let p = paths("quic-path-floor-single", QuicPathLimits::DEFAULT).await;
+        let (raw, time) = (p.a_raw(), p.time());
+        let total = 10 * MIB as u64;
+        let (code, at) = drive(&p.pair.time, LIMIT, async move {
+            let start = time.now_nanos();
+            let mut send = open_stream(&raw, total).await;
+            send.write_all(&payload(1000)).await.unwrap();
+            let stopped = loop {
+                time.sleep(Duration::from_secs(4)).await;
+                if send.write_all(&payload(1)).await.is_err() {
+                    break send.stopped().await.unwrap();
+                }
+            };
+            (
+                stopped.map(|c| c.into_inner()),
+                Duration::from_nanos(time.now_nanos() - start),
+            )
+        })
+        .await;
+        assert_eq!(code, Some(u64::from(stop_code::EVICTED)));
+        assert!(
+            at >= STREAM_PROGRESS_GRACE && at <= STREAM_PROGRESS_GRACE + Duration::from_secs(10),
+            "stopped at {at:?}"
+        );
+        let stats = p.b.stats();
+        assert_eq!(
+            stats.shared_count(InboundStreamOutcome::EvictedBelowRate),
+            1
+        );
+        assert_eq!(stats.shared_count(InboundStreamOutcome::EvictedIdle), 0);
+        assert_eq!(stats.shared_count(InboundStreamOutcome::EvictedAge), 0);
+    })
+}
+
+/// The progress floor's pace for a stream of `total` bytes, in bytes a
+/// second: a quarter of `total` over `STREAM_PROGRESS_HORIZON`.
+fn floor_rate(total: u64) -> f64 {
+    total as f64 / STREAM_PROGRESS_HORIZON.as_secs_f64() / f64::from(STREAM_PROGRESS_AGE_MULTIPLE)
+}
+
+/// A fast sibling on the same connection does not keep a stream below its
+/// floor alive: beside a stream reading 40 KB/s, one sending a byte every
+/// 4 s is stopped soon after the grace period, and the fast one is not.
+#[test]
+fn a_fast_sibling_does_not_keep_a_stream_below_its_floor() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let p = paths("quic-path-floor-sibling", QuicPathLimits::DEFAULT).await;
+        let (raw, time) = (p.a_raw(), p.time());
+        let total = 16 * MIB as u64;
+        let fast_rate = 40_000usize;
+        let run = Duration::from_secs(120);
+        assert!(
+            (fast_rate as u64) * run.as_secs() < total,
+            "premise: it does not finish"
+        );
+        let (cut_code, cut_at) = drive(&p.pair.time, LIMIT, async move {
+            let start = time.now_nanos();
+            let mut fast = vec![open_stream(&raw, total).await];
+            let mut slow = open_stream(&raw, total).await;
+            slow.write_all(&payload(1000)).await.unwrap();
+            let cut = {
+                let time = time.clone();
+                async move {
+                    loop {
+                        time.sleep(Duration::from_secs(4)).await;
+                        if slow.write_all(&payload(1)).await.is_err() {
+                            let code = slow.stopped().await.unwrap();
+                            break (
+                                code.map(|c| c.into_inner()),
+                                Duration::from_nanos(time.now_nanos() - start),
+                            );
+                        }
+                    }
+                }
+            };
+            let until = start + run.as_nanos() as u64;
+            let (cut, ()) =
+                tokio::join!(cut, pace_streams(&time, &mut fast, until, |_, _| fast_rate));
+            cut
+        })
+        .await;
+        assert_eq!(cut_code, Some(u64::from(stop_code::EVICTED)));
+        assert!(
+            cut_at <= STREAM_PROGRESS_GRACE + Duration::from_secs(10),
+            "the slow stream is stopped soon after the grace period: {cut_at:?}"
+        );
+        let stats = p.b.stats();
+        assert_eq!(
+            stats.shared_count(InboundStreamOutcome::EvictedBelowRate),
+            1,
+            "only the slow stream"
+        );
+    })
+}
+
+/// The floor's leniency, at literal rates so a stricter floor cannot rescale
+/// them: the design's floor for a 32 MiB stream is 32 MiB / 8 h, about
+/// 1,165 B/s. A stream at 1,223 B/s (1.05 times that) from admission is
+/// never stopped by it, completes (sending its remainder before its age
+/// limit) and assembles whole; one at 1,107 B/s (0.95 times) is stopped
+/// once the floor passes it, about 600 s in (30 s / 0.05).
+#[test]
+fn an_honest_stream_just_above_the_floor_completes() {
+    for (rate, completes) in [(1223.0f64, true), (1107.0, false)] {
+        bounded(move || async move {
+            let _seed = GlobalRng::seed_guard(SEED);
+            let mut p = paths("quic-path-floor-honest", QuicPathLimits::DEFAULT).await;
+            let (raw, time) = (p.a_raw(), p.time());
+            let total = 32 * MIB as u64;
+            let age = max_inbound_stream_age(total);
+            let paced = age - Duration::from_secs(30);
+            let stopped_at = drive(&p.pair.time, age + LIMIT, async move {
+                let start = time.now_nanos();
+                let mut send = open_stream(&raw, total).await;
+                let mut sent = 0u64;
+                while time.now_nanos() - start < paced.as_nanos() as u64 {
+                    time.sleep(Duration::from_secs(1)).await;
+                    let due = (rate * Duration::from_nanos(time.now_nanos() - start).as_secs_f64())
+                        as u64;
+                    if due > sent {
+                        if send
+                            .write_all(&payload((due - sent) as usize))
+                            .await
+                            .is_err()
+                        {
+                            let code = send.stopped().await.unwrap().map(|c| c.into_inner());
+                            return Some((code, Duration::from_nanos(time.now_nanos() - start)));
+                        }
+                        sent = due;
+                    }
+                }
+                send.write_all(&payload((total - sent) as usize))
+                    .await
+                    .unwrap();
+                send.finish().unwrap();
+                send.stopped().await.unwrap();
+                None
+            })
+            .await;
+            let stats = p.b.stats();
+            if completes {
+                assert_eq!(stopped_at, None, "rate {rate}");
+                let handle = p.b_in.streams.try_recv().unwrap().handle;
+                assert_eq!(handle.assemble().await.map(|d| d.len()), Ok(total as usize));
+                assert_eq!(
+                    stats.shared_count(InboundStreamOutcome::EvictedBelowRate),
+                    0
+                );
+                assert_eq!(stats.count(QuicInboundOutcome::CompletedStream), 1);
+            } else {
+                let (code, at) = stopped_at.expect("stopped below the floor");
+                assert_eq!(code, Some(u64::from(stop_code::EVICTED)));
+                assert!(
+                    at >= Duration::from_secs(580) && at <= Duration::from_secs(630),
+                    "{at:?}"
+                );
+                assert_eq!(
+                    stats.shared_count(InboundStreamOutcome::EvictedBelowRate),
+                    1
+                );
+            }
+        })
+    }
+}
+
+/// A stream below its floor is stopped whatever this node's budget did, and
+/// is labelled `ThrottledBelowRate` (its consumers see
+/// `StreamError::ThrottledBelowRate`, which a GET does not blame on the
+/// peer) only when our throttle is still in force at the cut. A throttle
+/// that ended long before the cut, or before the stream was even admitted,
+/// leaves it `EvictedBelowRate`, blamed on the peer.
+#[test]
+fn our_throttle_labels_a_floor_cut_only_while_it_lasts() {
+    const S: u64 = 1_000_000_000;
+    // (name, throttle start and end relative to the stream's opening; None
+    // for "never ends").
+    let cases: [(&str, i64, Option<i64>, bool); 3] = [
+        ("ended-long-before-the-cut", 1, Some(6), false),
+        ("ended-before-admission", -10, Some(-1), false),
+        ("in-force-at-the-cut", 1, None, true),
+    ];
+    for (name, began, until, ours) in cases {
+        bounded(move || async move {
+            let _seed = GlobalRng::seed_guard(SEED);
+            let windows = Windows {
+                a: Some(test_budget(256 << 20, leaked_counters())),
+                b: Some(test_budget(256 << 20, leaked_counters())),
+            };
+            let mut p = paths_metered("quic-floor-throttled-label", windows).await;
+            let meter = p.b.meter().expect("b reads data under a budget").clone();
+            let (raw, time) = (p.a_raw(), p.time());
+            let total = 10 * MIB as u64;
+            let code = drive(&p.pair.time, LIMIT, async move {
+                let start = time.now_nanos();
+                let at = |secs: i64| start.saturating_add_signed(secs * S as i64);
+                let until = until.map_or(u64::MAX, at);
+                if began < 0 {
+                    meter.throttle_for_test(at(began), until);
+                }
+                let mut send = open_stream(&raw, total).await;
+                send.write_all(&payload(1000)).await.unwrap();
+                time.sleep(Duration::from_secs(1)).await;
+                if began >= 0 {
+                    meter.throttle_for_test(at(began), until);
+                }
+                loop {
+                    time.sleep(Duration::from_secs(4)).await;
+                    if send.write_all(&payload(1)).await.is_err() {
+                        break send.stopped().await.unwrap().map(|c| c.into_inner());
+                    }
+                }
+            })
+            .await;
+            assert_eq!(code, Some(u64::from(stop_code::EVICTED)), "{name}");
+            let stats = p.b.stats();
+            let (labelled, blamed) = if ours { (1, 0) } else { (0, 1) };
+            assert_eq!(
+                stats.count(QuicInboundOutcome::ThrottledBelowRate),
+                labelled,
+                "{name}"
+            );
+            assert_eq!(
+                stats.shared_count(InboundStreamOutcome::EvictedBelowRate),
+                blamed,
+                "{name}"
+            );
+            let handle = p.b_in.streams.try_recv().unwrap().handle;
+            assert_eq!(
+                handle.assemble().await,
+                Err(if ours {
+                    StreamError::ThrottledBelowRate
+                } else {
+                    StreamError::BelowMinimumRate
+                }),
+                "{name}"
+            );
+        })
+    }
+}
+
+/// A compressed stream of zeros: `uncompressed` bytes of declared length,
+/// as a framed StreamZstd body (the 8-byte length, then the frame).
+fn zstd_zeros(uncompressed: usize) -> Vec<u8> {
+    // A window within the receiver's `WindowLogMax` (at most 20).
+    let mut compressor = zstd::bulk::Compressor::new(1).unwrap();
+    compressor
+        .set_parameter(zstd::zstd_safe::CParameter::WindowLog(16))
+        .unwrap();
+    let frame = compressor.compress(&vec![0u8; uncompressed]).unwrap();
+    let mut body = Vec::with_capacity(8 + frame.len());
+    body.extend_from_slice(&(uncompressed as u64).to_be_bytes());
+    body.extend_from_slice(&frame);
+    body
+}
+
+/// A compressed stream is paced on its declared (uncompressed) length, the
+/// size it is charged for: one whose small compressed body arrives at twice
+/// the floor pace for its compressed length (over its age limit, as
+/// 29140a137 paced it) is stopped soon after the grace period.
+#[test]
+fn a_compressed_stream_is_paced_on_its_uncompressed_length() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let p = paths("quic-path-floor-zstd", QuicPathLimits::DEFAULT).await;
+        let (raw, time) = (p.a_raw(), p.time());
+        let uncompressed = 4 * MIB;
+        let body = zstd_zeros(uncompressed);
+        let age = max_inbound_stream_age(uncompressed as u64);
+        // Bytes every 2 s: twice the pace a quarter of its compressed length
+        // over its age limit needs, and a small part of its floor's.
+        let chunk = ((4.0 * body.len() as f64 / (4.0 * age.as_secs_f64())).ceil() as usize).max(1);
+        assert!(
+            (chunk as f64 / 2.0) * 4.0 < floor_rate(uncompressed as u64),
+            "premise: far under the floor for its uncompressed length"
+        );
+        let (code, at) = drive(&p.pair.time, LIMIT, async move {
+            let start = time.now_nanos();
+            let mut send = raw.open_uni().await.unwrap();
+            send.write_all(&header(1, 3, StreamId::next().0, body.len() as u64, 0))
+                .await
+                .unwrap();
+            send.write_all(&body[..8]).await.unwrap();
+            let mut at = 8;
+            let stopped = loop {
+                time.sleep(Duration::from_secs(2)).await;
+                if send.write_all(&body[at..at + chunk]).await.is_err() {
+                    break send.stopped().await.unwrap();
+                }
+                at += chunk;
+                assert!(at + chunk < body.len(), "premise: not all of it is sent");
+            };
+            (
+                stopped.map(|c| c.into_inner()),
+                Duration::from_nanos(time.now_nanos() - start),
+            )
+        })
+        .await;
+        assert_eq!(code, Some(u64::from(stop_code::EVICTED)));
+        assert!(
+            at <= STREAM_PROGRESS_GRACE + Duration::from_secs(10),
+            "stopped at {at:?}"
+        );
+        assert_eq!(
+            p.b.stats()
+                .shared_count(InboundStreamOutcome::EvictedBelowRate),
+            1
+        );
+    })
+}
+
+/// Once every byte of a stream is read, the floor no longer applies, while
+/// the reader waits for room to hand the stream on: the stream channel holds
+/// one stream, already full, and a compressed stream whose whole (small)
+/// body has arrived by the end of the grace period, its sender never
+/// finishing it, is not stopped below its floor, although the bytes read are
+/// far under the floor for its uncompressed length (it ends at its idle
+/// limit instead, after the floor would have).
+#[test]
+fn a_fully_read_stream_is_exempt_from_the_floor() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let limits = QuicPathLimits {
+            stream_capacity: 1,
+            ..QuicPathLimits::DEFAULT
+        };
+        let p = paths("quic-path-floor-all-read", limits).await;
+        let (raw, time) = (p.a_raw(), p.time());
+        let uncompressed = 4 * MIB;
+        let body = zstd_zeros(uncompressed);
+        let header_bytes = HEADER_LEN as u64;
+        assert!(
+            crate::transport::peer_connection::streaming::stream_below_floor(
+                uncompressed as u64,
+                header_bytes + body.len() as u64,
+                STREAM_PROGRESS_GRACE + Duration::from_secs(20),
+            ),
+            "premise: its bytes are below the floor before its idle limit"
+        );
+        // The send halves are returned, so the compressed one is neither
+        // finished nor dropped while the receiver waits.
+        let _held = drive(&p.pair.time, LIMIT, async move {
+            // A stream that fills the channel (never received from it).
+            let mut first = open_stream(&raw, 2000).await;
+            first.write_all(&payload(2000)).await.unwrap();
+            first.finish().unwrap();
+            time.sleep(Duration::from_secs(1)).await;
+            let mut send = raw.open_uni().await.unwrap();
+            send.write_all(&header(1, 3, StreamId::next().0, body.len() as u64, 0))
+                .await
+                .unwrap();
+            // The body over 26 s, so its last byte resets the idle timer.
+            for piece in body.chunks(body.len().div_ceil(14)) {
+                send.write_all(piece).await.unwrap();
+                time.sleep(Duration::from_secs(2)).await;
+            }
+            time.sleep(STREAM_PROGRESS_GRACE * 3).await;
+            (first, send)
+        })
+        .await;
+        assert_eq!(
+            p.b.stats()
+                .shared_count(InboundStreamOutcome::EvictedBelowRate),
+            0
+        );
+        assert_eq!(p.b_in.streams.len(), 1, "premise: the channel stayed full");
     })
 }
 

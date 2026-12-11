@@ -399,7 +399,7 @@ async fn test_module_cache_evicts_by_bytes_not_count() -> Result<(), Box<dyn std
 /// Measure and log the real compiled size of a representative contract module,
 /// documenting the basis for the default module cache budget. Asserts the
 /// measured size is in a sane range (10 KiB .. 16 MiB) so the default budget's
-/// "holds hundreds of modules" claim stays grounded if the toolchain changes.
+/// sizing claims stay grounded if the toolchain changes.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_compiled_module_size_is_in_expected_range() -> Result<(), Box<dyn std::error::Error>>
 {

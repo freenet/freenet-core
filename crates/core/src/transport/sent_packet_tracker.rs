@@ -771,18 +771,15 @@ impl<T: TimeSource> SentPacketTracker<T> {
         None
     }
 
-    /// Whether `packet_id` is currently tracked (present in `pending_receipts`,
-    /// i.e. in flight). Used by the mid-send-failure abort sites to
-    /// `debug_assert` that a packet whose send failed was never registered
-    /// before they explicitly release its `on_send` bytes (issue #4345) — which
-    /// would otherwise double-release if a future multi-packet send path
-    /// registered the packet and then failed.
     /// Packets still tracked for a receipt.
     #[cfg(test)]
     pub(super) fn pending_len(&self) -> usize {
         self.pending_receipts.len()
     }
 
+    /// Whether `packet_id` is currently tracked (present in `pending_receipts`,
+    /// i.e. in flight).
+    #[cfg(test)]
     pub(super) fn contains_packet(&self, packet_id: PacketId) -> bool {
         self.pending_receipts.contains_key(&packet_id)
     }
@@ -1258,7 +1255,7 @@ pub(super) enum ResendKind {
     Probe,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 pub enum ResendAction {
     /// No packets are currently in flight awaiting acknowledgement. The caller
     /// should disarm its resend timer and wait on [`NewFlightSignal`] instead
@@ -1278,6 +1275,34 @@ pub enum ResendAction {
     /// `CongestionControl::release_flightsize(payload_len)` and MUST NOT
     /// re-register or re-send it.
     Abandon { packet_id: u32, payload_len: usize },
+}
+
+impl std::fmt::Debug for ResendAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::BytesPreview;
+        match self {
+            Self::Idle => f.write_str("Idle"),
+            Self::WaitUntil(deadline) => f.debug_tuple("WaitUntil").field(deadline).finish(),
+            Self::Resend(id, bytes) => f
+                .debug_tuple("Resend")
+                .field(id)
+                .field(&BytesPreview(bytes))
+                .finish(),
+            Self::TlpProbe(id, bytes) => f
+                .debug_tuple("TlpProbe")
+                .field(id)
+                .field(&BytesPreview(bytes))
+                .finish(),
+            Self::Abandon {
+                packet_id,
+                payload_len,
+            } => f
+                .debug_struct("Abandon")
+                .field("packet_id", packet_id)
+                .field("payload_len", payload_len)
+                .finish(),
+        }
+    }
 }
 
 struct ResendQueueEntry {

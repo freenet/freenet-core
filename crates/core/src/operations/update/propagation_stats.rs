@@ -202,8 +202,12 @@ pub(crate) enum PropagationEvent {
     /// Receiver: an inbound broadcast skipped by the merge-failure backoff
     /// (per-sender cooldown or a known-failed payload).
     RxBackoff,
-    /// Receiver: an inbound broadcast skipped because this node does not host
-    /// the contract (`Ring::may_merge_relayed_update`), so it was not merged.
+    /// Receiver: an inbound broadcast not merged because this node does not
+    /// host the contract (`Ring::may_merge_relayed_update`). Counted at the
+    /// gate before the merge, and also when the contract was evicted after
+    /// the gate and the merge then failed for missing parameters (#5809,
+    /// `OpError::RelayedApplyLostContract`): the two are one outcome reached
+    /// at different moments, and are not told apart.
     RxNotHosted,
     /// Verify-soon (#6143): an originated write scheduled a check of its fan-out
     /// targets (`verify_soon`). A write coalesced into an existing check is

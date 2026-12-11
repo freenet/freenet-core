@@ -377,6 +377,10 @@ pub(crate) struct OpManager {
     /// amplification observed in workflow run 24600634908 (6.8M spawns
     /// in 100s, 63GB RSS).
     pub(crate) active_relay_get_txs: Arc<crate::util::CompactDashSet<Transaction>>,
+    /// The code of each code-hash GET stream this relay is piping, as its own
+    /// code fetch receives it, so the `FetchCode` responder can answer the
+    /// upstream the body went to (#6606).
+    pub(crate) piped_code: Arc<crate::operations::get::piped_code::PipedCodeSlots>,
     /// Bytes of GET responses this node has serialized and not yet finished
     /// sending, per recipient source and node-wide. The relay dedup above
     /// does not bound how many responses one peer can have queued; this does.
@@ -518,6 +522,7 @@ impl Clone for OpManager {
             // one node look like two to the delegate-interest hold map.
             node_identity: self.node_identity,
             active_relay_get_txs: self.active_relay_get_txs.clone(),
+            piped_code: self.piped_code.clone(),
             outbound_payload_budget: self.outbound_payload_budget.clone(),
             active_relay_update_txs: self.active_relay_update_txs.clone(),
             recent_relay_update_requests: self.recent_relay_update_requests.clone(),
@@ -884,6 +889,14 @@ impl OpManager {
             Arc::new(crate::util::CompactDashSet::new());
         let active_relay_connect_txs: Arc<DashMap<Transaction, SocketAddr>> =
             Arc::new(crate::util::compact_dashmap());
+        let broadcast_dedup_cache = Arc::new(crate::operations::update::BroadcastDedupCache::new());
+        // The InterestManager and BroadcastDedupCache sweep draw their clock from
+        // the same injectable source as HostingManager so simulations advancing
+        // `hosting_time_source_override` keep dedup insertion and expiry aligned.
+        let interest_time_source: crate::util::time_source::DynTimeSource = config
+            .hosting_time_source_override
+            .clone()
+            .unwrap_or_else(|| Arc::new(InstantTimeSrc::new()));
 
         // Verify-soon checks of this node's own originated UPDATEs (#6143).
         // Started here so every node builder gets it; the task reaches the
@@ -918,6 +931,8 @@ impl OpManager {
                     active_relay_put_txs.clone(),
                     active_relay_subscribe_txs.clone(),
                     active_relay_connect_txs.clone(),
+                    broadcast_dedup_cache.clone(),
+                    interest_time_source.clone(),
                 )
                 .instrument(garbage_span),
             ),
@@ -935,18 +950,9 @@ impl OpManager {
         }
 
         let neighbor_hosting = Arc::new(NeighborHostingManager::new());
-        // The InterestManager draws its clock from the same injectable source as the
-        // HostingManager, so subscription/interest-lease expiry and hosting-cache TTL
-        // read the same clock. Production (`hosting_time_source_override == None`)
-        // installs a fresh `Arc<InstantTimeSrc>` here — a distinct instance from the
-        // HostingManager's, but the identical stateless wall clock (zero skew),
-        // behavior-identical to the previous hardcoded `InstantTimeSrc::new()`. Sims
-        // clone the same injected clock (mirrors the `Ring::new` →
-        // `HostingManager::with_time_source` path). See #4642 piece A.
-        let interest_time_source: crate::util::time_source::DynTimeSource = config
-            .hosting_time_source_override
-            .clone()
-            .unwrap_or_else(|| Arc::new(InstantTimeSrc::new()));
+        // `interest_time_source` was constructed above so `garbage_cleanup_task`
+        // sweeps `broadcast_dedup_cache` on the exact same clock as `InterestManager`.
+        // See #4642 piece A.
         let interest_manager = Arc::new(
             crate::ring::interest::InterestManager::new_with_memory_limit(
                 interest_time_source,
@@ -1017,7 +1023,7 @@ impl OpManager {
                 crate::node::network_bridge::broadcast_payload_mix::PayloadMix::new(),
             ),
             interest_manager,
-            broadcast_dedup_cache: Arc::new(crate::operations::update::BroadcastDedupCache::new()),
+            broadcast_dedup_cache,
             stream_offers: Arc::new(
                 crate::operations::update::stream_offer::StreamOfferRegistry::new(),
             ),
@@ -1079,6 +1085,7 @@ impl OpManager {
             pending_contract_fetches,
             node_identity,
             active_relay_get_txs,
+            piped_code: Arc::default(),
             outbound_payload_budget:
                 super::outbound_budget::OutboundPayloadBudget::for_memory_limit(
                     config.effective_memory_limit_bytes(
@@ -2255,7 +2262,7 @@ impl OpManager {
     ///
     /// The `p2p_protoc::handle_notification_message` branch for
     /// `TransactionCompleted` (lines 2030–2036) also calls
-    /// `state.tx_to_client.remove(&tx)`. For per-attempt txs this
+    /// `state.tx_to_client.pop(&tx)`. For per-attempt txs this
     /// is a tolerated no-op: `tx_to_client` is only populated on
     /// client-visible txs via `ch_outbound.waiting_for_subscription_result`
     /// / `waiting_for_transaction_result`. If a future change starts
@@ -3186,6 +3193,8 @@ async fn garbage_cleanup_task(
     active_relay_put_txs: Arc<crate::util::CompactDashSet<Transaction>>,
     active_relay_subscribe_txs: Arc<crate::util::CompactDashSet<Transaction>>,
     active_relay_connect_txs: Arc<DashMap<Transaction, SocketAddr>>,
+    broadcast_dedup_cache: Arc<crate::operations::update::BroadcastDedupCache>,
+    interest_time_source: crate::util::time_source::DynTimeSource,
 ) {
     const CLEANUP_INTERVAL: Duration = Duration::from_secs(5);
     /// How often to clean up stale contract_waiters entries (every N ticks).
@@ -3200,8 +3209,19 @@ async fn garbage_cleanup_task(
     loop {
         crate::deterministic_select! {
             tx = new_transactions.recv() => {
-                if let Some(tx) = tx {
-                    ttl_set.insert(Reverse(tx));
+                match tx {
+                    Some(tx) => {
+                        ttl_set.insert(Reverse(tx));
+                    }
+                    // Every `OpManager` (each holds a sender) has been dropped,
+                    // so nothing is left to clean up for. `recv()` would return
+                    // `None` immediately on every later poll, so staying in the
+                    // loop would spin at 100% CPU (#6766). Stop the loop and
+                    // park below.
+                    None => {
+                        tracing::debug!("OpManager dropped; garbage cleanup loop ending (parking)");
+                        break;
+                    }
                 }
             },
             _ = tick.tick() => {
@@ -3331,14 +3351,15 @@ async fn garbage_cleanup_task(
                 }
 
 
-                // Periodically clean up stale pending_contract_fetches entries.
-                // Entries older than 2x cooldown are removed to prevent unbounded growth.
+                // Periodically clean up stale pending_contract_fetches and
+                // expired BroadcastDedupCache entries every 60s.
                 if tick_count % 12 == 0 {
                     let cooldown_ms = crate::operations::update::CONTRACT_FETCH_COOLDOWN_MS;
                     let now_ms = crate::config::GlobalSimulationTime::read_time_ms();
                     pending_contract_fetches.retain(|_, ts| {
                         now_ms.saturating_sub(*ts) < cooldown_ms * 2
                     });
+                    broadcast_dedup_cache.sweep_expired(interest_time_source.now());
                 }
 
                 let old_missing = std::mem::take(&mut delayed);
@@ -3417,6 +3438,11 @@ async fn garbage_cleanup_task(
             },
         }
     }
+    // Do NOT return: this task is registered with `BackgroundTaskMonitor`,
+    // whose `wait_for_any_exit` treats a clean return as a fatal "task exited
+    // unexpectedly". Per the #4292 convention a monitored task whose work has
+    // ended parks on a future that never completes and holds no CPU.
+    std::future::pending::<()>().await;
 }
 
 #[cfg(test)]
@@ -4788,16 +4814,10 @@ mod tests {
             holder.public().clone(),
             false,
         ));
-        crate::operations::subscribe::register_downstream_subscriber(
-            &op_manager,
+        op_manager.ring.add_downstream_subscriber(
             &key,
-            holder_addr,
-            Some(holder.public()),
-            None,
-            &crate::message::Transaction::new::<crate::operations::subscribe::SubscribeMsg>(),
-            "",
-        )
-        .await;
+            crate::ring::interest::PeerKey::from(holder.public().clone()),
+        );
         assert!(
             op_manager
                 .build_reconcile_inputs(&key)
@@ -7290,6 +7310,203 @@ mod tests {
         assert_eq!(op_manager.peek_target_peer(&tx), Some(peer));
         op_manager.completed(tx);
         assert_eq!(op_manager.peek_target_peer(&tx), None);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn garbage_cleanup_task_sweeps_broadcast_dedup_cache_with_injected_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_args = crate::config::ConfigArgs {
+            id: Some("gc-sweeps-dedup-cache".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            config_paths: crate::config::ConfigPathsArgs {
+                config_dir: Some(dir.path().to_path_buf()),
+                data_dir: Some(dir.path().to_path_buf()),
+                log_dir: Some(dir.path().to_path_buf()),
+            },
+            ..Default::default()
+        };
+        let mut node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("Config"))
+                .await
+                .expect("NodeConfig");
+        let mock_time = Arc::new(crate::util::time_source::SharedMockTimeSource::new());
+        node_config.hosting_time_source_override = Some(mock_time.clone());
+
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = mpsc::channel(16);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = OpManager::new(
+            notification_tx,
+            ops_ch_channel,
+            &node_config,
+            crate::tracing::DynamicRegister::new(vec![]),
+            connection_manager,
+            result_router_tx,
+            &task_monitor,
+        )
+        .expect("OpManager::new");
+
+        let old_key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xA1; 32]),
+            CodeHash::new([0xA1; 32]),
+        );
+        let fresh_key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xB2; 32]),
+            CodeHash::new([0xB2; 32]),
+        );
+
+        let t0 = op_manager.interest_manager.now();
+        assert!(
+            !op_manager
+                .broadcast_dedup_cache
+                .check_and_insert(&old_key, b"old", true, t0)
+        );
+        assert_eq!(op_manager.broadcast_dedup_cache.len(), 1);
+
+        // Advance tokio time past TWO 60s GC cycles (125s -> tick 24 at T0 + 120s > DEDUP_TTL)
+        // WITHOUT advancing mock_time: if GC mistakenly used `tokio::time::Instant::now()`,
+        // tick 24 would see age 120s > 60s and prematurely evict `old_key`.
+        tokio::time::advance(Duration::from_secs(125)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            op_manager.broadcast_dedup_cache.len(),
+            1,
+            "GC must not prematurely expire entries when injected clock has not advanced"
+        );
+
+        // Now advance the injected clock past DEDUP_TTL (60s), record `fresh_key`
+        // at the new time, and let the next 60s GC tick run.
+        mock_time.advance_time(Duration::from_secs(61));
+        let t1 = op_manager.interest_manager.now();
+        assert!(
+            !op_manager
+                .broadcast_dedup_cache
+                .check_and_insert(&fresh_key, b"fresh", true, t1)
+        );
+        assert_eq!(op_manager.broadcast_dedup_cache.len(), 2);
+
+        tokio::time::advance(Duration::from_secs(65)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            op_manager.broadcast_dedup_cache.len(),
+            1,
+            "GC must sweep expired `old_key` while retaining `fresh_key`"
+        );
+        assert!(
+            op_manager
+                .broadcast_dedup_cache
+                .check_and_insert(&fresh_key, b"fresh", true, t1)
+        );
+
+        op_manager.ring.trigger_shutdown();
+    }
+
+    /// #6766: once every `OpManager` (and so every `new_transactions`
+    /// sender) is dropped, `garbage_cleanup_task` must neither spin nor
+    /// return. Before the fix `recv()` returned `None` on every poll and the
+    /// loop never broke, so the task spun at 100% CPU. Returning instead
+    /// would trip `BackgroundTaskMonitor::wait_for_any_exit`, which treats a
+    /// clean return as a fatal exit (#4292), so the task must park.
+    ///
+    /// Spinning is detected with a paused clock: tokio advances it only when
+    /// no task is runnable, so the long `sleep` below completes only if the
+    /// cleanup task has stopped polling. A spinning task keeps the runtime
+    /// busy forever, so the runtime runs on its own thread and this thread
+    /// fails the test when it does not finish within the real-time limit.
+    #[test]
+    fn garbage_cleanup_task_parks_without_spinning_when_op_manager_is_dropped() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let runner = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("runtime");
+            let outcome = rt.block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let config_args = crate::config::ConfigArgs {
+                    id: Some("gc-parks-on-drop".to_string()),
+                    mode: Some(crate::contract::OperationMode::Local),
+                    config_paths: crate::config::ConfigPathsArgs {
+                        config_dir: Some(dir.path().to_path_buf()),
+                        data_dir: Some(dir.path().to_path_buf()),
+                        log_dir: Some(dir.path().to_path_buf()),
+                    },
+                    ..Default::default()
+                };
+                let node_config =
+                    crate::node::NodeConfig::new(config_args.build().await.expect("Config"))
+                        .await
+                        .expect("NodeConfig");
+
+                let (_notification_rx, notification_tx) =
+                    crate::node::event_loop_notification_channel();
+                let (ops_ch_channel, _ch_channel, _wait_for_event) =
+                    crate::contract::contract_handler_channel();
+                let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+                let (result_router_tx, _result_router_rx) = mpsc::channel(16);
+                let task_monitor =
+                    crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+                {
+                    let op_manager = OpManager::new(
+                        notification_tx,
+                        ops_ch_channel,
+                        &node_config,
+                        crate::tracing::DynamicRegister::new(vec![]),
+                        connection_manager,
+                        result_router_tx,
+                        &task_monitor,
+                    )
+                    .expect("OpManager::new");
+                    // Exercise the receive arm once before the channel closes.
+                    op_manager
+                        .new_transactions
+                        .try_send(Transaction::new::<crate::operations::get::GetMsg>())
+                        .expect("queue a transaction");
+                }
+
+                // Completes only once no task is runnable (see the doc comment).
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+
+                match tokio::time::timeout(
+                    Duration::from_secs(600),
+                    task_monitor.wait_for_any_exit(),
+                )
+                .await
+                {
+                    Err(_elapsed) => Ok(()),
+                    Ok(exit) => Err(format!(
+                        "a monitored task exited after the OpManager was dropped; \
+                         a monitored task must park, not return (#4292). If it is \
+                         garbage_cleanup, its loop returned instead of parking: {exit}"
+                    )),
+                }
+            });
+            // The receiver is gone only if the test thread already failed
+            // on its timeout, so there is no one left to report to.
+            if done_tx.send(outcome).is_err() {
+                eprintln!("test thread stopped waiting before the runtime finished");
+            }
+        });
+
+        match done_rx.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => panic!("{msg}"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
+                "the runtime never went idle after the OpManager was dropped: a task \
+                 is spinning (garbage_cleanup_task on its closed channel is the case \
+                 this test exists for, #6766), or a blocking task never finished"
+            ),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if let Err(panic) = runner.join() {
+                    std::panic::resume_unwind(panic);
+                }
+                panic!("runtime thread ended without reporting an outcome");
+            }
+        }
     }
 }
 

@@ -2209,6 +2209,7 @@ async fn test_get_with_blocking_subscribe(ctx: &mut TestContext) -> TestResult {
 }
 
 #[freenet_test(
+    precompile_delegates = ["test-delegate-integration"],
     health_check_readiness = true,
     nodes = ["gateway", "client-node"],
     // Increased timeout for CI where 8 parallel tests compete for resources
@@ -2220,15 +2221,7 @@ async fn test_get_with_blocking_subscribe(ctx: &mut TestContext) -> TestResult {
 async fn test_delegate_request(ctx: &mut TestContext) -> TestResult {
     const TEST_DELEGATE: &str = "test-delegate-integration";
 
-    // Configure environment variables for optimized release build
-    // SAFETY: test environment, no concurrent threads reading these env vars
-    unsafe {
-        std::env::set_var("CARGO_PROFILE_RELEASE_LTO", "true");
-        std::env::set_var("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1");
-        std::env::set_var("CARGO_PROFILE_RELEASE_STRIP", "true");
-    }
-
-    // Load delegate (moving this outside the async block)
+    // Load delegate (built before the timeout by `precompile_delegates`)
     let params = Parameters::from(vec![]);
     let delegate = load_delegate(TEST_DELEGATE, params.clone())?;
     let delegate_key = delegate.key().clone();
@@ -2377,6 +2370,7 @@ async fn test_delegate_request(ctx: &mut TestContext) -> TestResult {
 /// 3. Register and invoke the `test-delegate-attested` WASM delegate
 /// 4. Assert the delegate received the correct ContractInstanceId bytes as `attested`
 #[freenet_test(
+    precompile_delegates = ["test-delegate-attested"],
     health_check_readiness = true,
     nodes = ["gateway"],
     timeout_secs = 120,
@@ -2807,6 +2801,7 @@ async fn test_subscription_introspection(ctx: &mut TestContext) -> TestResult {
 }
 
 #[freenet_test(
+    precompile_contracts = ["test-contract-update-nochange"],
     health_check_readiness = true,
     nodes = ["gateway", "peer-a"],
     // Increased timeout for CI where 8 parallel tests compete for resources
@@ -3777,6 +3772,7 @@ enum DelegateCommandResponse {
 /// 5. The delegate issues an UpdateContractRequest with new state
 /// 6. A direct GET confirms the updated state
 #[freenet_test(
+    precompile_delegates = ["test-delegate-capabilities"],
     health_check_readiness = true,
     nodes = ["gateway"],
     timeout_secs = 300,
@@ -4083,6 +4079,7 @@ async fn test_delegate_contract_put_and_update(ctx: &mut TestContext) -> TestRes
 /// exists to watch, and it is the shape a lost first-executor wiring site in
 /// `pool.rs` produces.
 #[freenet_test(
+    precompile_delegates = ["test-delegate-capabilities"],
     health_check_readiness = true,
     nodes = ["gateway"],
     timeout_secs = 300,
@@ -4329,6 +4326,7 @@ async fn test_delegate_is_notified_when_a_subscribed_contract_updates(
 /// 4. The runtime fetches the state and sends GetContractResponse back to the delegate
 /// 5. The delegate wraps the result as an ApplicationMessage
 #[freenet_test(
+    precompile_delegates = ["test-delegate-capabilities"],
     health_check_readiness = true,
     nodes = ["gateway"],
     timeout_secs = 300,
@@ -5247,6 +5245,7 @@ async fn node_ring_view(client: &mut WebApi) -> anyhow::Result<(String, f64, Vec
 /// its GET returned `state: None`, silently, indistinguishable from an empty
 /// contract.
 #[freenet_test(
+    precompile_delegates = ["test-delegate-capabilities"],
     health_check_readiness = true,
     nodes = ["gateway", "node-a", "node-b", "node-c", "node-d"],
     timeout_secs = 600,
@@ -5341,6 +5340,7 @@ async fn test_delegate_get_reaches_the_network_for_an_unseen_contract(
 /// Ok" reading as "the delegate will now hear about changes" is precisely the
 /// silent failure #5467 describes.
 #[freenet_test(
+    precompile_delegates = ["test-delegate-capabilities"],
     health_check_readiness = true,
     nodes = ["gateway", "node-a", "node-b", "node-c", "node-d"],
     timeout_secs = 600,
@@ -5705,6 +5705,7 @@ async fn test_client_disconnect_does_not_immediately_unsubscribe_with_recent_rea
 /// rejects no-op updates, which would cause the GET to fail if the caching path
 /// attempted a redundant PutQuery instead of skipping it.
 #[freenet_test(
+    precompile_contracts = ["test-contract-update-nochange"],
     health_check_readiness = true,
     nodes = ["gateway", "peer-a"],
     timeout_secs = 300,

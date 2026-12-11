@@ -328,7 +328,7 @@ impl Grant {
 }
 
 /// What the node keeps about one manifest-declaring delegate.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct DelegateRecord {
     pub manifest: DelegateManifest,
     /// The parameters the delegate was registered with, so lifecycle and
@@ -338,6 +338,23 @@ pub(crate) struct DelegateRecord {
     pub apps: Vec<AppIdentity>,
     /// `Installed` has been delivered on this node.
     pub installed_delivered: bool,
+}
+
+impl std::fmt::Debug for DelegateRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            manifest,
+            params,
+            apps,
+            installed_delivered,
+        } = self;
+        f.debug_struct("DelegateRecord")
+            .field("manifest", manifest)
+            .field("params", &crate::util::bounded_debug::BytesPreview(params))
+            .field("apps", &crate::util::bounded_debug::SliceCount(apps.len()))
+            .field("installed_delivered", installed_delivered)
+            .finish()
+    }
 }
 
 /// On-disk form, version-prefixed.
@@ -708,7 +725,7 @@ pub(crate) fn read_manifest(key: &DelegateKey, code: &[u8]) -> Option<DelegateMa
 }
 
 /// What an unprompted run the node schedules on its own delivers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum RunEvent {
     /// `InboundDelegateMsg::Lifecycle`.
     Lifecycle(LifecycleEvent),
@@ -716,6 +733,19 @@ pub(crate) enum RunEvent {
     /// schedule the manifest declares. `every` is the interval in force when
     /// the fire was armed; the fire itself re-reads it from the record.
     Wakeup { tag: Vec<u8>, every: Duration },
+}
+
+impl std::fmt::Debug for RunEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Lifecycle(event) => f.debug_tuple("Lifecycle").field(event).finish(),
+            Self::Wakeup { tag, every } => f
+                .debug_struct("Wakeup")
+                .field("tag", &crate::util::bounded_debug::BytesPreview(tag))
+                .field("every", every)
+                .finish(),
+        }
+    }
 }
 
 impl From<LifecycleEvent> for RunEvent {
@@ -726,10 +756,22 @@ impl From<LifecycleEvent> for RunEvent {
 
 /// Identity of a scheduled run for deduplication: at most one waiting run per
 /// (delegate, kind).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum RunKind {
     Lifecycle(LifecycleKind),
     Wakeup(Vec<u8>),
+}
+
+impl std::fmt::Debug for RunKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Lifecycle(kind) => f.debug_tuple("Lifecycle").field(kind).finish(),
+            Self::Wakeup(tag) => f
+                .debug_tuple("Wakeup")
+                .field(&crate::util::bounded_debug::BytesPreview(tag))
+                .finish(),
+        }
+    }
 }
 
 impl RunEvent {
@@ -742,7 +784,7 @@ impl RunEvent {
 }
 
 /// Whether a wake-up may fire now; see [`DelegateCapabilities::wakeup_check`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum WakeupCheck {
     /// Fire, with these registered parameters, at this CURRENT interval.
     Deliver { params: Vec<u8>, every: Duration },
@@ -751,6 +793,20 @@ pub(crate) enum WakeupCheck {
     Ineligible,
     /// Eligibility could not be read (storage error): skip this fire only.
     Unknown,
+}
+
+impl std::fmt::Debug for WakeupCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Deliver { params, every } => f
+                .debug_struct("Deliver")
+                .field("params", &crate::util::bounded_debug::BytesPreview(params))
+                .field("every", every)
+                .finish(),
+            Self::Ineligible => f.write_str("Ineligible"),
+            Self::Unknown => f.write_str("Unknown"),
+        }
+    }
 }
 
 /// An unprompted run (lifecycle event or wake-up) queued for the contract

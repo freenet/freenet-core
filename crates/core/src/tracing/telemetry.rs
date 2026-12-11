@@ -1270,9 +1270,10 @@ impl NetEventRegister for TelemetryReporter {
                 }
                 // Aggregate connect-emission counts onto the periodic
                 // RouterSnapshot (`connect_accepts_emitted`/`_rejects_emitted`).
-                // This is the exact point the per-event `connect_connected` /
-                // `connect_rejected` firehose (~92k events / 18 min) is emitted
-                // to the collector.
+                // Since #6707, `connect_connected` is emitted once per newly
+                // established ring connection (not on ConnectMsg::Response
+                // messages before dialing), so `connect_accepts_emitted` drops
+                // across that release boundary to reflect real ring additions.
                 //
                 // TODO(follow-up): retire per-event connect_rejected/
                 // connect_connected once the dashboard reads the snapshot
@@ -1962,6 +1963,19 @@ impl TelemetryWorker {
 
         Ok(())
     }
+}
+
+/// The OTLP batch the reporter would upload for one standalone event. Lets
+/// other modules' tests run a consumer of the collector log (for example
+/// `scripts/gateway_joins_below_floor.sh`) on the real envelope instead of a
+/// hand-written copy that would keep passing after a rename here.
+#[cfg(test)]
+pub(crate) fn otlp_batch_for_standalone_event(
+    event_type: &str,
+    peer_id: &str,
+    event_data: serde_json::Value,
+) -> serde_json::Value {
+    to_otlp_logs(&[standalone_event(event_type, peer_id, event_data)])
 }
 
 fn to_otlp_logs(events: &[TelemetryEvent]) -> serde_json::Value {
@@ -3366,6 +3380,34 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                 serde_json::json!(snapshot.inbound_queue_drops),
             );
             m.insert(
+                "gw_intro_bucket_drops".into(),
+                serde_json::json!(snapshot.gw_intro_bucket_drops),
+            );
+            m.insert(
+                "gw_intro_demotion_denials".into(),
+                serde_json::json!(snapshot.gw_intro_demotion_denials),
+            );
+            m.insert(
+                "gw_handshake_evictions".into(),
+                serde_json::json!(snapshot.gw_handshake_evictions),
+            );
+            m.insert(
+                "gw_ramp_window_full_refusals".into(),
+                serde_json::json!(snapshot.gw_ramp_window_full_refusals),
+            );
+            m.insert(
+                "gw_ramp_group_share_refusals".into(),
+                serde_json::json!(snapshot.gw_ramp_group_share_refusals),
+            );
+            m.insert(
+                "gw_ramp_refusals_after_decrypt".into(),
+                serde_json::json!(snapshot.gw_ramp_refusals_after_decrypt),
+            );
+            m.insert(
+                "gw_intro_no_session_key".into(),
+                serde_json::json!(snapshot.gw_intro_no_session_key),
+            );
+            m.insert(
                 "upgrade_control_received".into(),
                 serde_json::json!(snapshot.upgrade_control_received),
             );
@@ -3440,6 +3482,14 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
             m.insert(
                 "connect_native_admission_refused".into(),
                 serde_json::json!(snapshot.connect_native_admission_refused),
+            );
+            m.insert(
+                "connect_native_setup_declined".into(),
+                serde_json::json!(snapshot.connect_native_setup_declined),
+            );
+            m.insert(
+                "connect_native_refused_decided_udp".into(),
+                serde_json::json!(snapshot.connect_native_refused_decided_udp),
             );
             m.insert(
                 "connect_native_admission_control_dropped".into(),
@@ -3724,6 +3774,10 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
             m.insert(
                 "inbound_stream_complete_charge_past_age".into(),
                 serde_json::json!(snapshot.inbound_stream_complete_charge_past_age),
+            );
+            m.insert(
+                "inbound_stream_evicted_below_rate".into(),
+                serde_json::json!(snapshot.inbound_stream_evicted_below_rate),
             );
             m.insert(
                 "nat_attempts_connect_joiner".into(),
@@ -4547,6 +4601,29 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     "phantom_in_use_contracts".to_string(),
                     serde_json::json!(snapshot.phantom_in_use_contracts),
                 );
+                // Contracts with a downstream subscriber that are not in the
+                // hosting cache; should read 0. Hand-mirrored like the gauges
+                // above. Pinned by
+                // `router_snapshot_json_includes_in_use_unhosted_gauge`.
+                obj.insert(
+                    "in_use_unhosted_contracts".to_string(),
+                    serde_json::json!(snapshot.in_use_unhosted_contracts),
+                );
+                // Relayed SUBSCRIBEs that registered no downstream subscriber,
+                // by cause. Hand-mirrored; pinned by
+                // `router_snapshot_json_includes_subscribe_unadmitted_counters`.
+                obj.insert(
+                    "subscribe_unadmitted_overload_total".to_string(),
+                    serde_json::json!(snapshot.subscribe_unadmitted_overload_total),
+                );
+                obj.insert(
+                    "subscribe_unadmitted_cannot_host_total".to_string(),
+                    serde_json::json!(snapshot.subscribe_unadmitted_cannot_host_total),
+                );
+                obj.insert(
+                    "subscribe_unadmitted_evicted_total".to_string(),
+                    serde_json::json!(snapshot.subscribe_unadmitted_evicted_total),
+                );
                 // Terminal advertisement-consult counters (hosting redesign
                 // piece C, #4646; exported per #4658). Same hand-mirrored
                 // footgun as the gauges above: a new `RouterSnapshotInfo` field
@@ -4648,6 +4725,10 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     (
                         "stream_recv_aborts_cancelled_total",
                         snapshot.stream_recv_aborts_cancelled_total,
+                    ),
+                    (
+                        "stream_recv_aborts_below_min_rate_total",
+                        snapshot.stream_recv_aborts_below_min_rate_total,
                     ),
                     (
                         "stream_recv_aborts_claim_timeout_total",
@@ -4764,6 +4845,75 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         "link_loss_changed_picks_total",
                         snapshot.link_loss_changed_picks_total,
                     ),
+                    (
+                        "ghost_ring_entries_removed_total",
+                        snapshot.ghost_ring_entries_removed_total,
+                    ),
+                    (
+                        "ghost_ring_entries_removed_by_sweep_total",
+                        snapshot.ghost_ring_entries_removed_by_sweep_total,
+                    ),
+                    (
+                        "ghost_ring_entries_removed_after_dial_failed_total",
+                        snapshot.ghost_ring_entries_removed_after_dial_failed_total,
+                    ),
+                    (
+                        "ghost_ring_entries_removed_on_replace_total",
+                        snapshot.ghost_ring_entries_removed_on_replace_total,
+                    ),
+                    (
+                        "ghost_ring_entries_same_key_relocated_total",
+                        snapshot.ghost_ring_entries_same_key_relocated_total,
+                    ),
+                    (
+                        "get_lost_route_waits_started_total",
+                        snapshot.get_lost_route_waits_started_total,
+                    ),
+                    (
+                        "get_lost_route_wait_peer_back_total",
+                        snapshot.get_lost_route_wait_peer_back_total,
+                    ),
+                    (
+                        "get_lost_route_wait_not_back_total",
+                        snapshot.get_lost_route_wait_not_back_total,
+                    ),
+                    (
+                        "get_lost_route_wait_success_total",
+                        snapshot.get_lost_route_wait_success_total,
+                    ),
+                    (
+                        "hosting_offer_declined_total",
+                        snapshot.hosting_offer_declined_total,
+                    ),
+                    (
+                        "hosting_refused_growth_total",
+                        snapshot.hosting_refused_growth_total,
+                    ),
+                    (
+                        "hosting_refused_growth_hosted_total",
+                        snapshot.hosting_refused_growth_hosted_total,
+                    ),
+                    ("hosting_tier0_count_cap", snapshot.hosting_tier0_count_cap),
+                    (
+                        "hosting_tier0_contract_count",
+                        snapshot.hosting_tier0_contract_count,
+                    ),
+                    (
+                        "hosting_tier0_count_evictions_total",
+                        snapshot.hosting_tier0_count_evictions_total,
+                    ),
+                    (
+                        "hosting_evictions_tier0_total",
+                        snapshot.hosting_evictions_tier0_total,
+                    ),
+                    (
+                        "hosting_evictions_tier1_total",
+                        snapshot.hosting_evictions_tier1_total,
+                    ),
+                    (
+                        "hosting_evictions_tier2_total",
+                        snapshot.hosting_evictions_tier2_total,
+                    ),
                     ("connect_accepts_emitted", snapshot.connect_accepts_emitted),
                     ("connect_rejects_emitted", snapshot.connect_rejects_emitted),
                     (
@@ -4821,6 +4971,34 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     "bootstrap_time_to_min_connections_secs".to_string(),
                     serde_json::json!(snapshot.bootstrap_time_to_min_connections_secs),
                 );
+                // Per-axis unified hosting decision shadow prices (`Option<f64>`).
+                // Same hand-mirror footgun: pinned by
+                // `router_snapshot_json_includes_hosting_decision_telemetry`.
+                for (key, value) in [
+                    (
+                        "hosting_shadow_price_disk",
+                        snapshot.hosting_shadow_price_disk,
+                    ),
+                    (
+                        "hosting_shadow_price_mem",
+                        snapshot.hosting_shadow_price_mem,
+                    ),
+                    (
+                        "hosting_shadow_price_cpu",
+                        snapshot.hosting_shadow_price_cpu,
+                    ),
+                    ("hosting_shadow_price_bw", snapshot.hosting_shadow_price_bw),
+                    (
+                        "hosting_shadow_price_msgs",
+                        snapshot.hosting_shadow_price_msgs,
+                    ),
+                    (
+                        "hosting_shadow_price_tier0_count",
+                        snapshot.hosting_shadow_price_tier0_count,
+                    ),
+                ] {
+                    obj.insert(key.to_string(), serde_json::json!(value));
+                }
                 // Disambiguates the `null` above: `false` = this node has never
                 // reached min_connections, absent = the field wasn't reported.
                 obj.insert(
@@ -5608,6 +5786,113 @@ mod tests {
         }
     }
 
+    /// Pin: all 15 hosting decision telemetry fields (offer-declines, Tier-0
+    /// count cap/gauge/evictions, victim tiers, and 6-axis shadow prices) must
+    /// reach the hand-mirrored OTLP JSON body under their exact keys, and must
+    /// preserve bincode roundtrip + legacy JSON backwards compatibility.
+    #[test]
+    fn router_snapshot_json_includes_hosting_decision_telemetry() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.hosting_offer_declined_total = Some(503);
+        info.hosting_refused_growth_total = Some(569);
+        info.hosting_refused_growth_hosted_total = Some(557);
+        info.hosting_tier0_count_cap = Some(8192);
+        info.hosting_tier0_contract_count = Some(509);
+        info.hosting_tier0_count_evictions_total = Some(521);
+        info.hosting_evictions_tier0_total = Some(523);
+        info.hosting_evictions_tier1_total = Some(541);
+        info.hosting_evictions_tier2_total = Some(547);
+        info.hosting_shadow_price_disk = Some(0.125);
+        info.hosting_shadow_price_mem = Some(0.25);
+        info.hosting_shadow_price_cpu = Some(0.5);
+        info.hosting_shadow_price_bw = Some(1.5);
+        info.hosting_shadow_price_msgs = Some(2.5);
+        info.hosting_shadow_price_tier0_count = Some(3.5);
+
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info.clone())));
+        for (key, want) in [
+            ("hosting_offer_declined_total", 503u64),
+            ("hosting_refused_growth_total", 569),
+            ("hosting_refused_growth_hosted_total", 557),
+            ("hosting_tier0_count_cap", 8192),
+            ("hosting_tier0_contract_count", 509),
+            ("hosting_tier0_count_evictions_total", 521),
+            ("hosting_evictions_tier0_total", 523),
+            ("hosting_evictions_tier1_total", 541),
+            ("hosting_evictions_tier2_total", 547),
+        ] {
+            assert_eq!(json[key], want, "{key} must reach the OTLP body");
+        }
+        for (key, want) in [
+            ("hosting_shadow_price_disk", 0.125f64),
+            ("hosting_shadow_price_mem", 0.25),
+            ("hosting_shadow_price_cpu", 0.5),
+            ("hosting_shadow_price_bw", 1.5),
+            ("hosting_shadow_price_msgs", 2.5),
+            ("hosting_shadow_price_tier0_count", 3.5),
+        ] {
+            assert_eq!(json[key], want, "{key} must reach the OTLP body");
+        }
+
+        // Bincode roundtrip: new fields are appended last and roundtrip cleanly.
+        let event = EventKind::RouterSnapshot(Box::new(info.clone()));
+        let encoded = bincode::serialize(&event).expect("bincode serialize RouterSnapshot");
+        let decoded: EventKind =
+            bincode::deserialize(&encoded).expect("bincode deserialize RouterSnapshot");
+        assert_eq!(
+            bincode::serialize(&decoded).expect("re-encode"),
+            encoded,
+            "RouterSnapshot bincode encoding must be bit-identical after roundtrip"
+        );
+
+        // Self-describing JSON backwards compatibility: stripping all 15 new
+        // keys (a pre-upgrade JSON payload) deserializes cleanly with `None`.
+        let mut raw_val = serde_json::to_value(&info).expect("serialize RouterSnapshotInfo");
+        let obj = raw_val.as_object_mut().expect("JSON object");
+        for key in [
+            "hosting_offer_declined_total",
+            "hosting_refused_growth_total",
+            "hosting_refused_growth_hosted_total",
+            "hosting_tier0_count_cap",
+            "hosting_tier0_contract_count",
+            "hosting_tier0_count_evictions_total",
+            "hosting_evictions_tier0_total",
+            "hosting_evictions_tier1_total",
+            "hosting_evictions_tier2_total",
+            "hosting_shadow_price_disk",
+            "hosting_shadow_price_mem",
+            "hosting_shadow_price_cpu",
+            "hosting_shadow_price_bw",
+            "hosting_shadow_price_msgs",
+            "hosting_shadow_price_tier0_count",
+        ] {
+            assert!(
+                obj.remove(key).is_some(),
+                "expected {key} in serialized JSON"
+            );
+        }
+        let legacy: crate::router::RouterSnapshotInfo =
+            serde_json::from_value(raw_val).expect("legacy JSON missing new fields must decode");
+        assert_eq!(legacy.hosting_offer_declined_total, None);
+        assert_eq!(legacy.hosting_refused_growth_total, None);
+        assert_eq!(legacy.hosting_refused_growth_hosted_total, None);
+        assert_eq!(legacy.hosting_tier0_count_cap, None);
+        assert_eq!(legacy.hosting_tier0_contract_count, None);
+        assert_eq!(legacy.hosting_tier0_count_evictions_total, None);
+        assert_eq!(legacy.hosting_evictions_tier0_total, None);
+        assert_eq!(legacy.hosting_evictions_tier1_total, None);
+        assert_eq!(legacy.hosting_evictions_tier2_total, None);
+        assert_eq!(legacy.hosting_shadow_price_disk, None);
+        assert_eq!(legacy.hosting_shadow_price_mem, None);
+        assert_eq!(legacy.hosting_shadow_price_cpu, None);
+        assert_eq!(legacy.hosting_shadow_price_bw, None);
+        assert_eq!(legacy.hosting_shadow_price_msgs, None);
+        assert_eq!(legacy.hosting_shadow_price_tier0_count, None);
+    }
+
     /// Pin: the aggregate on-disk usage gauges (#4683) must also reach the
     /// hand-mirrored OTLP body — same footgun as the gauges above. A silent drop
     /// would blind central telemetry to the disk-budget accounting this PR
@@ -5768,6 +6053,42 @@ mod tests {
         );
     }
 
+    /// Pin: the in-use-but-unhosted gauge must reach the hand-mirrored OTLP
+    /// body, or a regression of admit-before-register is invisible centrally.
+    #[test]
+    fn router_snapshot_json_includes_in_use_unhosted_gauge() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.in_use_unhosted_contracts = Some(3);
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
+        assert_eq!(
+            json["in_use_unhosted_contracts"], 3,
+            "in_use_unhosted_contracts must reach the OTLP body"
+        );
+    }
+
+    /// Pin: the unadmitted-subscribe counters must reach the hand-mirrored OTLP
+    /// body, so field data shows how often honest subscribes hit each cause.
+    #[test]
+    fn router_snapshot_json_includes_subscribe_unadmitted_counters() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.subscribe_unadmitted_overload_total = Some(5);
+        info.subscribe_unadmitted_cannot_host_total = Some(6);
+        info.subscribe_unadmitted_evicted_total = Some(7);
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
+        assert_eq!(
+            json["subscribe_unadmitted_overload_total"], 5,
+            "subscribe_unadmitted_overload_total must reach the OTLP body"
+        );
+        assert_eq!(json["subscribe_unadmitted_cannot_host_total"], 6);
+        assert_eq!(json["subscribe_unadmitted_evicted_total"], 7);
+    }
+
     /// Pin: the version-gate refusal counters (#5156) must reach the
     /// hand-mirrored OTLP body — same footgun as the gauges above. These
     /// split why `supports_hash_first_summaries` / `supports_summary_first_put`
@@ -5901,6 +6222,7 @@ mod tests {
             .expect("construct RouterSnapshotInfo for test");
         info.stream_recv_aborts_inactivity_total = Some(11);
         info.stream_recv_aborts_cancelled_total = Some(12);
+        info.stream_recv_aborts_below_min_rate_total = Some(16);
         info.stream_recv_aborts_claim_timeout_total = Some(13);
         info.stream_recv_aborts_deserialize_total = Some(14);
         info.stream_send_aborts_cwnd_total = Some(15);
@@ -5913,6 +6235,7 @@ mod tests {
         for (key, want) in [
             ("stream_recv_aborts_inactivity_total", 11),
             ("stream_recv_aborts_cancelled_total", 12),
+            ("stream_recv_aborts_below_min_rate_total", 16),
             ("stream_recv_aborts_claim_timeout_total", 13),
             ("stream_recv_aborts_deserialize_total", 14),
             ("stream_send_aborts_cwnd_total", 15),
@@ -5949,7 +6272,16 @@ mod tests {
         info.relay_get_overload_not_found_total = Some(32);
         info.put_finalized_local_after_forward_failure_total = Some(33);
         info.put_underconnected_forward_total = Some(34);
-        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
+        info.ghost_ring_entries_removed_total = Some(35);
+        info.ghost_ring_entries_removed_by_sweep_total = Some(36);
+        info.ghost_ring_entries_removed_after_dial_failed_total = Some(37);
+        info.ghost_ring_entries_removed_on_replace_total = Some(38);
+        info.ghost_ring_entries_same_key_relocated_total = Some(39);
+        info.get_lost_route_waits_started_total = Some(40);
+        info.get_lost_route_wait_peer_back_total = Some(41);
+        info.get_lost_route_wait_not_back_total = Some(42);
+        info.get_lost_route_wait_success_total = Some(43);
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info.clone())));
         for (key, want) in [
             ("ring_connections", 21),
             ("transient_connections", 22),
@@ -5966,9 +6298,133 @@ mod tests {
             ("relay_get_overload_not_found_total", 32),
             ("put_finalized_local_after_forward_failure_total", 33),
             ("put_underconnected_forward_total", 34),
+            ("ghost_ring_entries_removed_total", 35),
+            ("ghost_ring_entries_removed_by_sweep_total", 36),
+            ("ghost_ring_entries_removed_after_dial_failed_total", 37),
+            ("ghost_ring_entries_removed_on_replace_total", 38),
+            ("ghost_ring_entries_same_key_relocated_total", 39),
+            ("get_lost_route_waits_started_total", 40),
+            ("get_lost_route_wait_peer_back_total", 41),
+            ("get_lost_route_wait_not_back_total", 42),
+            ("get_lost_route_wait_success_total", 43),
         ] {
             assert_eq!(json[key], want, "{key} must reach the OTLP body");
         }
+
+        // Bincode roundtrip with populated ghost and GET lost-route wait fields.
+        let event = EventKind::RouterSnapshot(Box::new(info.clone()));
+        let encoded = bincode::serialize(&event).expect("bincode serialize RouterSnapshot");
+        let decoded: EventKind =
+            bincode::deserialize(&encoded).expect("bincode deserialize RouterSnapshot");
+        assert_eq!(
+            bincode::serialize(&decoded).expect("re-encode"),
+            encoded,
+            "RouterSnapshot bincode encoding with appended counters must roundtrip identically"
+        );
+        let EventKind::RouterSnapshot(snap) = decoded else {
+            panic!("expected RouterSnapshot, got {decoded:?}");
+        };
+        assert_eq!(snap.ghost_ring_entries_same_key_relocated_total, Some(39));
+        assert_eq!(snap.get_lost_route_waits_started_total, Some(40));
+        assert_eq!(snap.get_lost_route_wait_peer_back_total, Some(41));
+        assert_eq!(snap.get_lost_route_wait_not_back_total, Some(42));
+        assert_eq!(snap.get_lost_route_wait_success_total, Some(43));
+
+        // Wire-order / old-layout bincode reader compatibility (#6722):
+        // The 4 GET lost-route wait fields must be strictly appended after
+        // `ghost_ring_entries_same_key_relocated_total`. Setting them to `Some`
+        // only extends the trailing bytes and leaves the entire prior prefix
+        // byte-for-byte identical, so an old-layout bincode reader (which uses
+        // bincode's default `allow_trailing_bytes`) still decodes every earlier
+        // field cleanly from a new-layout payload.
+        let mut baseline = info.clone();
+        baseline.get_lost_route_waits_started_total = None;
+        baseline.get_lost_route_wait_peer_back_total = None;
+        baseline.get_lost_route_wait_not_back_total = None;
+        baseline.get_lost_route_wait_success_total = None;
+        let baseline_bytes = bincode::serialize(&EventKind::RouterSnapshot(Box::new(baseline)))
+            .expect("bincode serialize baseline RouterSnapshot");
+        assert!(
+            baseline_bytes.ends_with(&[0u8; 4]),
+            "the 4 appended GET lost-route wait Option<u64> fields must encode as 4 trailing zero tag bytes when None"
+        );
+        // Anchor: `ghost_ring_entries_same_key_relocated_total = Some(39)` sits
+        // immediately before those 4 trailing zero tag bytes (1-byte tag `1` +
+        // 8-byte little-endian `39`).
+        let anchor_start = baseline_bytes.len() - 4 - 9;
+        assert_eq!(
+            &baseline_bytes[anchor_start..anchor_start + 9],
+            &[1u8, 39, 0, 0, 0, 0, 0, 0, 0],
+            "the 4 GET lost-route wait fields must immediately follow ghost_ring_entries_same_key_relocated_total"
+        );
+        // Every byte before the 4 new fields is identical between baseline and
+        // populated encodings, and the trailing 36 bytes decode cleanly as the
+        // 4 populated Option<u64> values.
+        let prefix_len = baseline_bytes.len() - 4;
+        assert_eq!(
+            &encoded[..prefix_len],
+            &baseline_bytes[..prefix_len],
+            "appending GET lost-route wait fields must not perturb any earlier bincode bytes"
+        );
+        let tail: (Option<u64>, Option<u64>, Option<u64>, Option<u64>) =
+            bincode::deserialize(&encoded[prefix_len..])
+                .expect("trailing bytes must decode as the 4 GET lost-route wait counters");
+        assert_eq!(tail, (Some(40), Some(41), Some(42), Some(43)));
+        // Exercise bincode::deserialize with extra appended trailing bytes
+        // (matching what an old-layout reader executes on a newer record).
+        let mut with_future_tail = encoded.clone();
+        with_future_tail.extend_from_slice(&[1u8, 99, 0, 0, 0, 0, 0, 0, 0]);
+        let decoded_from_longer: EventKind = bincode::deserialize(&with_future_tail)
+            .expect("old-layout bincode reader must ignore strictly-appended trailing bytes");
+        assert_eq!(
+            bincode::serialize(&decoded_from_longer).expect("re-encode"),
+            encoded,
+            "old-layout bincode reader must decode all known fields identically"
+        );
+
+        // JSON backwards compatibility: stripping the 3 appended ghost fields
+        // and the 4 appended GET lost-route wait fields decodes cleanly to
+        // `None` while preserving earlier fields.
+        let mut raw_val = serde_json::to_value(&info).expect("serialize RouterSnapshotInfo");
+        let obj = raw_val.as_object_mut().expect("JSON object");
+        for key in [
+            "ghost_ring_entries_removed_after_dial_failed_total",
+            "ghost_ring_entries_removed_on_replace_total",
+            "ghost_ring_entries_same_key_relocated_total",
+            "get_lost_route_waits_started_total",
+            "get_lost_route_wait_peer_back_total",
+            "get_lost_route_wait_not_back_total",
+            "get_lost_route_wait_success_total",
+        ] {
+            assert!(
+                obj.remove(key).is_some(),
+                "expected {key} in serialized JSON"
+            );
+        }
+        let legacy: crate::router::RouterSnapshotInfo = serde_json::from_value(raw_val)
+            .expect("legacy JSON missing new ghost and GET lost-route wait fields");
+        assert_eq!(legacy.ghost_ring_entries_removed_total, Some(35));
+        assert_eq!(legacy.ghost_ring_entries_removed_by_sweep_total, Some(36));
+        assert_eq!(
+            legacy.ghost_ring_entries_removed_after_dial_failed_total,
+            None
+        );
+        assert_eq!(legacy.ghost_ring_entries_removed_on_replace_total, None);
+        assert_eq!(legacy.ghost_ring_entries_same_key_relocated_total, None);
+        assert_eq!(legacy.get_lost_route_waits_started_total, None);
+        assert_eq!(legacy.get_lost_route_wait_peer_back_total, None);
+        assert_eq!(legacy.get_lost_route_wait_not_back_total, None);
+        assert_eq!(legacy.get_lost_route_wait_success_total, None);
+
+        // JSON forwards compatibility: unknown trailing fields are ignored.
+        let mut future_val = serde_json::to_value(&info).expect("serialize RouterSnapshotInfo");
+        future_val.as_object_mut().expect("JSON object").insert(
+            "future_appended_counter_total".to_string(),
+            serde_json::json!(77),
+        );
+        let decoded_future: crate::router::RouterSnapshotInfo =
+            serde_json::from_value(future_val).expect("JSON reader must ignore unknown fields");
+        assert_eq!(decoded_future.get_lost_route_wait_success_total, Some(43));
     }
 
     /// Pin: the link-loss gauges and decision counters (`ring::link_quality`)
@@ -8633,11 +9089,11 @@ mod tests {
                         if file.ends_with("tracing/telemetry.rs") && ident == "event_type" {
                             continue;
                         }
-                        assert_eq!(
-                            ident,
-                            "FLAG_TELEMETRY_EVENT",
-                            "{}: non-literal event type; add it to KNOWN_EVENT_TYPES \
-                             and to this test",
+                        assert!(
+                            ["FLAG_TELEMETRY_EVENT", "JOIN_VERSIONS_EVENT_TYPE"]
+                                .contains(&ident.as_str()),
+                            "{}: non-literal event type `{ident}`; add it to \
+                             KNOWN_EVENT_TYPES and to this test",
                             file.display()
                         );
                     }
@@ -8647,7 +9103,7 @@ mod tests {
         // Exact count of call sites with a literal event type (production and
         // test). A new producer changes it: bump it deliberately after giving
         // the event its own `KNOWN_EVENT_TYPES` row.
-        const EXPECTED_LITERAL_STANDALONE_CALLS: usize = 20;
+        const EXPECTED_LITERAL_STANDALONE_CALLS: usize = 19;
         assert_eq!(
             literal_names.len(),
             EXPECTED_LITERAL_STANDALONE_CALLS,
@@ -8665,6 +9121,10 @@ mod tests {
         }
         assert_ne!(
             event_type_index(crate::ring::FLAG_TELEMETRY_EVENT),
+            OTHER_EVENT_TYPE_INDEX
+        );
+        assert_ne!(
+            event_type_index(crate::transport::join_versions::JOIN_VERSIONS_EVENT_TYPE),
             OTHER_EVENT_TYPE_INDEX
         );
     }
@@ -9446,6 +9906,7 @@ mod tests {
             inbound_stream_evicted_age: 6,
             inbound_stream_stream_id_on_both_paths: 61,
             inbound_stream_complete_charge_past_age: 62,
+            inbound_stream_evicted_below_rate: 63,
             ..Default::default()
         };
         let reference = serde_json::to_value(&snapshot).unwrap();
@@ -9461,6 +9922,7 @@ mod tests {
             ("inbound_stream_evicted_age", 6),
             ("inbound_stream_stream_id_on_both_paths", 61),
             ("inbound_stream_complete_charge_past_age", 62),
+            ("inbound_stream_evicted_below_rate", 63),
         ] {
             assert_eq!(json[key], expected, "event-log value for {key}");
             assert_eq!(json[key], reference[key], "serde value for {key}");
@@ -9484,6 +9946,32 @@ mod tests {
             assert_eq!(json[key], expected, "event-log value for {key}");
             assert_eq!(uploaded[key], expected, "upload_json value for {key}");
         }
+    }
+
+    /// The event-log JSON carries each gateway intro counter under its own
+    /// key (distinct values, so a swapped key is caught).
+    #[test]
+    fn transport_snapshot_json_carries_gateway_intro_counters() {
+        let snapshot = crate::transport::metrics::TransportSnapshot {
+            gw_intro_bucket_drops: 2,
+            gw_intro_demotion_denials: 3,
+            gw_handshake_evictions: 5,
+            gw_ramp_window_full_refusals: 7,
+            gw_ramp_group_share_refusals: 11,
+            gw_ramp_refusals_after_decrypt: 13,
+            gw_intro_no_session_key: 17,
+            ..Default::default()
+        };
+        let json = event_kind_to_json(&super::super::EventKind::TransportSnapshot(Box::new(
+            snapshot,
+        )));
+        assert_eq!(json["gw_intro_bucket_drops"], 2);
+        assert_eq!(json["gw_intro_demotion_denials"], 3);
+        assert_eq!(json["gw_handshake_evictions"], 5);
+        assert_eq!(json["gw_ramp_window_full_refusals"], 7);
+        assert_eq!(json["gw_ramp_group_share_refusals"], 11);
+        assert_eq!(json["gw_ramp_refusals_after_decrypt"], 13);
+        assert_eq!(json["gw_intro_no_session_key"], 17);
     }
 
     /// The event-log JSON carries the dropped-handshake-packet count.

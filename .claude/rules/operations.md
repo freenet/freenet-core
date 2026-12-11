@@ -34,7 +34,7 @@ Driver entry points:
 
 | Op | Entry points |
 |----|--------------|
-| CONNECT | `connect/op_ctx_task.rs::start_client_connect` (`ClientConnectKind::{Standard, LatticeProbe, VersionProbe, Bootstrap}`), `start_client_connect_counted`, `start_relay_connect` |
+| CONNECT | `connect/op_ctx_task.rs::start_client_connect` (`ClientConnectKind::{Standard, LatticeProbe, Bootstrap}`), `start_client_connect_counted`, `start_relay_connect`; `connect.rs::gateway_version_probe` uses `NodeEvent::ProbeGatewayVersion` (handshake-only transient dial) |
 | GET | `get/op_ctx_task.rs::start_client_get`, `start_relay_get`, `start_sub_op_get`, `start_delegate_sub_op_get`, `start_targeted_sub_op_get`, `start_pinned_sub_op_get` |
 | PUT | `put/op_ctx_task.rs::start_client_put`, `start_relay_put`, `start_relay_put_streaming` |
 | UPDATE | `update/op_ctx_task.rs::start_client_update`, `start_relay_request_update`, `start_relay_broadcast_to`, `start_relay_request_update_streaming`, `start_relay_broadcast_to_streaming` |
@@ -46,9 +46,11 @@ upstream reply); GET/PUT/SUBSCRIBE share the retry driver. GET's
 client and sub-op drivers enter the loop via
 `get/op_ctx_task.rs::drive_get_with_assembly_retry`, which treats a
 post-terminal stream-assembly failure as a retryable attempt failure
-(#4345) — post-terminal side effects that can fail retryably belong in
-such a wrapper, never inside the loop's Terminal arm (pinned by
-`drive_retry_loop_terminal_arm_does_not_call_advance`).
+(#4345) and grants a bounded stream-recovery budget
+(`MAX_STREAM_ASSEMBLY_RETRIES`, `STREAM_RECOVERY_ROUTING_BUDGET`) plus
+first-hop exclusion for failed streams (#6756): post-terminal side effects
+that can fail retryably belong in such a wrapper, never inside the loop's
+Terminal arm (pinned by `drive_retry_loop_terminal_arm_does_not_call_advance`).
 
 ## Route-outcome labelling (#5657)
 
@@ -87,8 +89,10 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     shortened below `GET_RELAY_MIN_FORWARD_BUDGET` or capped by
     `relay_deadline`, skipped because the relay budget expired, or cancelled
     by `relay_deadline` during relay-side assembly, the peer is not blamed.
-    The relay's failures after a successful claim label nothing, as before
-    #5657.
+    After a successful claim, a relay labels a downstream `WrongReply` when
+    the streamed body it piped or assembled is unusable (undecodable, for
+    another contract, or failing verification); its other failures after the
+    claim label nothing, as before #5657.
   → A relay that fully assembled a piped GET stream records a TIMED
     `Success` for the downstream peer (`relay_stream_route_outcome`, #6643)
     when the stream has at least `RELAY_SAMPLE_MIN_PAYLOAD` bytes and a
@@ -127,28 +131,59 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     labelling, so it does not follow the kill switch: with retry diversity
     (#5660) the loopback relay's pick often differs from `current_target`, and
     the stream is registered under the hop it actually came from.
-  → GET retry diversity (#5660): the peers that answered NotFound in this
-    operation are excluded from the originator-loopback relay's own
-    first-hop pick only, handed over through `AttemptHopRegistry`, and are
-    never carried in the forwarded visited bloom. A relay also answers
-    NotFound when its own downstream send fails or its connection drops, so a
-    whole-path exclusion could cut a single-host contract off behind one
-    flapping peer. If the exclusions leave no candidate, the relay ignores
-    them. Once the driver's own guesses run out (rings of three peers or
-    fewer), `advance` chooses each remaining attempt's first hop itself and
-    pins it for the loopback relay (`fallback_target`), so the router's
-    ranking cannot reorder the choice. Every connected peer that failed once
-    without answering NotFound gets its second attempt before any
-    never-asked peer is tried, earliest-asked first: so with two such peers
-    and one attempt left the earlier-asked one wins, and with two such peers
-    a never-asked peer, even one that connected late, can go unasked. The
+  → GET retry diversity (#5660, #6756): the peers that answered NotFound in
+    this operation, as well as first hops whose streamed reply failed assembly
+    or code resolution (`failed_stream_hops`), are included in
+    `first_hop_exclusions()` (omitting an intentionally pinned fallback hop so
+    the relay's pin-not-excluded invariant holds) and handed to the
+    originator-loopback relay through `AttemptHopRegistry`; they are never
+    carried in the forwarded visited bloom. A relay also answers NotFound when
+    its own downstream send fails or its connection drops, so a whole-path
+    exclusion could cut a single-host contract off behind one flapping peer.
+    If the exclusions leave no candidate, the relay ignores them. Once the
+    driver's own guesses run out (rings of `retry_limit` peers or fewer: up to
+    3 for normal GETs, and up to 9 during bounded stream-assembly recovery),
+    `advance` chooses each remaining attempt's first hop itself and pins it
+    for the loopback relay (`fallback_target`), so the router's ranking cannot
+    reorder the choice. `fallback_target` picks in three tiers: (1) connected
+    peers that failed once without answering NotFound and without failing a
+    stream (earliest-asked first), (2) never-asked ring peers (excluding
+    `asked_hops` and `failed_stream_hops`), and (3) transient
+    `failed_stream_hops` (excluding `PayloadInvalid` and `Deserialize`) with
+    fewer than `FALLBACK_MAX_ASKS_PER_PEER` attempts as a last resort. The
     relay honours the pin only while the peer passes `first_hop_candidate`
     (connected and not transient; readiness is not enforced). A peer given
-    `FALLBACK_MAX_ASKS_PER_PEER` attempts is not chosen again and is
-    excluded from the relay's own pick, so after the guesses run out the
-    fallback re-asks each peer at most once. A local infra retry (a
-    callback dropped on this node, within `MAX_INFRA_RETRIES`) does not
-    count as an attempt on the peer; one beyond that budget does.
+    `FALLBACK_MAX_ASKS_PER_PEER` attempts is not chosen again and is excluded
+    from the relay's own pick, so after the guesses run out the fallback
+    re-asks each peer at most once. A local infra retry (a callback dropped on
+    this node, within `MAX_INFRA_RETRIES`) does not count as an attempt on the
+    peer; one beyond that budget does.
+  → A client GET whose first hop's connection was closed for silence while
+    it held an attempt (#6637) does not end when its retries run out.
+    "Closed for silence" is recorded at the prune sites in `ring.rs`
+    (`Ring::prune_connection` / `Ring::prune_replaced_ghost` via
+    `prune_connection_inner`, and `Ring::prune_unpromoted_transport`), from
+    `DisconnectReason::is_peer_silence` (the
+    native dark-path and stall closes, the UDP idle timeout) and read back
+    with `ConnectionManager::closed_for_silence`; a peer that closed the
+    connection itself or that this node dropped is not waited for.
+    `GetRetryDriver::await_lost_route` waits once, sending nothing, until
+    that peer (matched by public key, so a NAT rebinding still matches) is a
+    `first_hop_candidate` again and pins one more attempt to it, unless at
+    its current address it is a first-hop exclusion or has had
+    `FALLBACK_MAX_ASKS_PER_PEER` attempts, in which case it stops waiting
+    for it. If it is not back `LOST_ROUTE_ATTEMPT_RESERVE` before
+    `LOST_ROUTE_WAIT_BUDGET` (four `OPERATION_TTL`s from the GET's start),
+    one attempt goes to the peer `fallback_target` picks (never a peer's
+    third attempt), or the GET ends if there is none. Attempts after the
+    wait time out by the budget (`attempt_timeout`); such a cut-short
+    timeout is not blamed on its hop (`blames_timed_out_hop`), and `advance`
+    (as well as `advance_after_stream_failure`) ends the GET once less than
+    `LOST_ROUTE_MIN_ATTEMPT` is left. Sub-op
+    GETs never wait. This is what lets a GET survive the native dark-path
+    rule closing the path to a silent single host: its other retries go to
+    peers whose paths to that host are closing too, and each answers
+    NotFound once its forward is cut.
   → Every router label carries its routing-dataset source (#5648): the
     recorder passes its `AttemptOrigin` to the sink, and relay-observed
     events (recorder relay labels, legacy relay `SuccessUntimed`,
@@ -273,6 +308,13 @@ bytes handed to `send_stream` and released when the transport drops them, so the
 memory bound holds whatever the peer does. How long one response is held is
 bounded on QUIC paths only (`QuicPath::stream_deadlines`). A response at or
 below the streaming threshold, and every other outbound send, is not budgeted.
+A body can be over `P` on its own, so a source holding one is refused further
+budgeted replies until it drains. Code-hash requesters therefore ask for the
+code (`FetchCode`) only after the body is in, never while it streams (#6606).
+That covers a response a node ORIGINATES. A relay that pipes a downstream stream
+upstream (`pipe_stream`, for `ResponseStreaming` and, since #6606,
+`ResponseCodeHashStreaming`) does not charge this budget: the bytes are bounded by
+the inbound reassembly allowance of the connection they arrive on.
 On production `RuntimePool` nodes, `OpManager::lookup_local_code` checks the
 shared `contract_code_cache` lock-free and offloads cold `.wasm` disk reads via
 `tokio::task::spawn_blocking`, keeping code-hash resolution off the serial
@@ -450,6 +492,19 @@ drivers. The source-scrape pin tests
 pin tests should be added if a relay driver in another op grows a
 post-forward contract-handling step.
 
+Exception: the SUBSCRIBE local hit (`drive_relay_subscribe`, a relay that
+already holds the contract's state and code). It runs
+`finalize_host_subscribe_local` BEFORE the `Subscribed` reply: one
+contract-handler query on the relay lane, the hosting-cache admission, and,
+for a new subscriber, the handler read in `flush_pending_broadcast_on_interest`.
+A `Subscribed` reply must mean the requester is registered, and registration
+requires the contract to be hosted, so admission and registration cannot
+follow the reply. Everything else (the interest broadcast and the hosting
+announcement, via `PendingFormation::complete`) still runs after the reply.
+The forwarded and recovery SUBSCRIBE paths fetch, admit and register before
+their reply for the same reason. Do not add other contract-handling work to
+the pre-reply part of this arm.
+
 The originator (`drive_client_get_inner`, `drive_client_put_inner`,
 etc.) and sub-op drivers must STILL cache before completing to the
 client — they validate the state for the local client, and skipping
@@ -532,6 +587,18 @@ MUST:
   - Handle stream cancellation gracefully
 
 DON'T:
+  - Make a relay assemble a streamed reply before forwarding it. A GET
+    relay's `relay_deadline` (12 s..=57 s) may bound the stream CLAIM, never
+    the body transfer: a 50 MB state at ~1 MB/s needs ~50 s per hop. The
+    code-hash reply (`ResponseCodeHashStreaming`) was assembled first until
+    #6606, which made every multi-hop 50 MB GET fail as NotFound; it is now
+    piped like `ResponseStreaming` whenever the upstream takes code-hash
+    replies and the relay is not the originator's loopback
+    (`relay_pipes_code_hash_stream`). The relay does not fetch the code
+    first: it fetches it after the body, for its own copy, and its
+    `FetchCode` responder answers the upstream from that same fetch
+    (`get::piped_code`), piping a fork of the code stream. The responder
+    never fetches on a requester's behalf
   - Buffer entire payload in memory (defeats streaming purpose)
   - Forget to claim orphan streams when fragments arrive first
 ```
@@ -666,7 +733,10 @@ at the dispatch site. Do NOT treat as an error.
 ### WHEN awaiting a reply on `pending_op_results[tx]` (#4313)
 
 When a connection is pruned, `handle_orphaned_transactions` wakes each
-parked driver. The PUT originator-loopback relay also emits
+parked driver (ghost removals in `p2p_protoc/ghost_sweep.rs` call
+`orphan_transaction` inline on the event-loop task with the same waiter
+semantics so no late `TransactionOrphaned` can wake a reused transaction).
+The PUT originator-loopback relay also emits
 `TransactionOrphaned` for a payload stream the transport dropped (`Dropped`, #6592),
 with the connection usually still up, so `PeerDisconnected` does not prove
 the connection is gone. The cause travels **through the waiter channel itself**:
@@ -769,7 +839,10 @@ budget pacing episode, logged on its own `summary_budget` line when non-zero);
 `fanout_event_dropped` / `heal_event_dropped` (`try_notify` refused); `heal_target` (a heal's leg,
 registered when its peer resolves); and the receiver's `rx_dedup`,
 `rx_already_applied`, `rx_backoff`, `rx_not_hosted` (a broadcast for a
-contract this node does not host, skipped before the merge).
+contract this node does not host). `rx_not_hosted` counts both a broadcast
+skipped before the merge and one whose contract was evicted after that
+check, so the merge failed for missing parameters (#5809). Neither records a
+receiver terminal outcome.
 
 `send_failed` is a leg the bridge refused (the send or stream dispatch
 returned `Err`, or the payload did not serialize); that leg has no `sent_*`.

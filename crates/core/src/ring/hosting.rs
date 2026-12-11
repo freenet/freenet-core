@@ -42,6 +42,8 @@ use crate::util::backoff::{ExponentialBackoff, TrackedBackoff};
 use crate::util::time_source::{DynTimeSource, InstantTimeSrc, TimeSource};
 #[cfg(test)]
 pub(crate) use cache::DEFAULT_FANOUT_BANDWIDTH_CEILING_BYTES_PER_SEC;
+#[cfg(test)]
+pub(crate) use cache::DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES;
 /// Fixed per-entry resident charge; re-exported for the `Ring` wiring tests (#5647).
 #[cfg(test)]
 pub(crate) use cache::HOSTED_ENTRY_BYTES;
@@ -65,11 +67,13 @@ pub(crate) use cache::{
     fanout_bandwidth_ceiling_for_upload_cap,
 };
 pub(crate) use cache::{
-    DEFAULT_HOSTING_DISK_PCT, DEFAULT_MAX_HOSTING_DISK_BYTES, DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE,
+    DEFAULT_HOSTING_DISK_PCT, DEFAULT_MAX_HOSTING_DISK_BYTES, DEFAULT_MAX_TIER0_HOSTED_CONTRACTS,
+    DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE, LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES,
+    default_max_hosting_disk_bytes_for_profile,
 };
 pub(crate) use cache::{GENUINE_ACCESS_RECENCY_BUCKETS, READ_COUNT_HIST_BUCKETS};
 use cache::{HostingCache, HostingCacheStats, ReasonRow};
-pub use decision::{RESOURCE_AXIS_COUNT, ResourceAxis};
+pub use decision::{RESOURCE_AXIS_COUNT, ResourceAxis, SUBSCRIPTION_TIER_COUNT, SubscriptionTier};
 pub(crate) use observation::{
     ForwardedGetObservation, ForwardedGetOutcome, HostingObservationSnapshot, HostingObservations,
 };
@@ -106,6 +110,198 @@ use crate::tracing::event_kind::{STATE_SIZE_BUCKET_COUNT, state_size_bucket};
 /// cadence). Upward recoveries apply immediately so freeing disk space
 /// restores hosting headroom without delay.
 pub(crate) const DISK_BUDGET_SHRINK_WINDOW: usize = 3;
+
+/// A shrinking state budget lowers the installed eviction ceiling by at most
+/// `1/SHRINK_PACE_DIVISOR` of the hosted bytes per sweep (~3% a minute at the
+/// 60 s cadence), so a node holding far more than its new budget sheds it over
+/// tens of minutes instead of in one pass.
+///
+/// Why pace at all: the unified decision sheds everything above the budget in
+/// one call, and a budget can drop far below what a node holds: a desktop peer
+/// upgrading from the 32 GiB to the 5 GiB default cap, or an operator lowering
+/// `--max-hosting-disk`. Shedding thousands of copies at once is the #6527
+/// incident shape (v0.2.172 evicted ~75% of desktop peers' hosted contracts in
+/// one sweep). The decision still picks the victims, so the order is unchanged:
+/// lowest-value unsubscribed contracts first, subscribed ones only as a last
+/// resort on hard overflow.
+pub(crate) const SHRINK_PACE_DIVISOR: u64 = 32;
+
+/// Smallest per-sweep step of a paced shrink (128 MiB), so a small excess is
+/// shed promptly rather than approached asymptotically.
+pub(crate) const SHRINK_PACE_MIN_STEP_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Free space on the data-dir mount below which a cap-driven shrink is no
+/// longer paced at its usual rate (1 GiB): with the disk this full, freeing
+/// space slowly could let it fill, so it sheds what the disk is short of this
+/// floor, at least one pace step, per sweep ([`short_disk_state_budget`]).
+pub(crate) const SHRINK_PACE_MIN_FREE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Room over the disk budget that pre-write admission allows while the data-dir
+/// mount has at least [`SHRINK_PACE_MIN_FREE_DISK_BYTES`] free (64 MiB, above
+/// the 50 MiB state size limit so any single state fits).
+///
+/// Without it a node whose state has filled its budget refuses every fresh PUT,
+/// growing UPDATE and new code blob, its own client's included: eviction sheds
+/// down to the budget, the gate refuses anything that would pass it, and nothing
+/// evicts to make room for a refused write. With it the write lands and the next
+/// eviction sheds the lowest-value copies instead. During a paced shrink it is
+/// measured from current usage; it stays below [`SHRINK_PACE_MIN_STEP_BYTES`],
+/// so the shrink still converges under a constant writer.
+pub(crate) const WRITE_ADMISSION_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
+
+// A paced shrink converges under a constant writer only while the admission
+// headroom re-based at each recompute is smaller than the step shed per sweep,
+// and the shed bytes have been deleted by then (see the admission comment in
+// `recompute_effective_budget` for when deletion lags).
+const _: () = assert!(WRITE_ADMISSION_HEADROOM_BYTES < SHRINK_PACE_MIN_STEP_BYTES);
+
+// Any single state must fit in the headroom (#4868). With at least
+// `SHRINK_PACE_MIN_FREE_DISK_BYTES` free, once the sweep's evictions have been
+// reclaimed and on-disk usage is back within the disk budget, a full-state
+// repair of a refused growth then fits, though other writes can still take the
+// room first. A larger state limit or a smaller headroom would leave a contract
+// whose growth can never be repaired on a node at its budget.
+const _: () = assert!(crate::wasm_runtime::MAX_STATE_SIZE as u64 <= WRITE_ADMISSION_HEADROOM_BYTES);
+
+/// The state budget to install this sweep: `target`, raised so that at most
+/// one pace step of hosted state is shed per sweep when `target` is below what
+/// the node holds.
+///
+/// Unpaced when the target already covers the hosted bytes (nothing to shed)
+/// or when `pace` is false. Callers pace only a shrink a configured cap drives
+/// ([`shrink_may_be_paced`]): a budget that dropped because free disk shrank
+/// is shed at once, as before pacing existed.
+pub(crate) fn paced_state_budget(target: u64, current_bytes: u64, pace: bool) -> u64 {
+    if !pace || target >= current_bytes {
+        return target;
+    }
+    let step = (current_bytes / SHRINK_PACE_DIVISOR).max(SHRINK_PACE_MIN_STEP_BYTES);
+    target.max(current_bytes.saturating_sub(step))
+}
+
+/// The Tier-0 (unsubscribed) hosted-contract count ceiling to install this
+/// sweep: `target`, raised so that at most `ceil(current_tier0_count / SHRINK_PACE_DIVISOR)`
+/// (~3%) of the unsubscribed contracts are shed per sweep when a node holds
+/// more than `target` (an upgrading node above `DEFAULT_MAX_TIER0_HOSTED_CONTRACTS`,
+/// or a node whose subscriptions expired en masse).
+///
+/// Reuses [`SHRINK_PACE_DIVISOR`] (32) from #6729: a 30,000-contract node
+/// steps down to 8,192 over ~42 sweeps (~42 minutes at the 60 s cadence),
+/// lowest-value unsubscribed copies first. `div_ceil` guarantees at least one
+/// contract of progress per sweep so the shrink always converges cleanly.
+pub(crate) fn paced_tier0_count_cap(target: u64, current_tier0_count: u64) -> u64 {
+    if target >= current_tier0_count {
+        return target;
+    }
+    let step = current_tier0_count.div_ceil(SHRINK_PACE_DIVISOR);
+    target.max(current_tier0_count.saturating_sub(step))
+}
+
+/// The state budget to install when a configured cap binds but the mount has
+/// less than [`SHRINK_PACE_MIN_FREE_DISK_BYTES`] free: shed what the disk is
+/// short of that floor, and at least one pace step, but not the whole excess
+/// over the cap. A single low reading (a large download, an OS update) would
+/// otherwise turn a paced shrink into a bulk shed of the remaining excess;
+/// this way a dip costs at most one step plus the shortfall, and the shrink
+/// stays paced while the disk keeps falling short.
+pub(crate) fn short_disk_state_budget(target: u64, current_bytes: u64, available: u64) -> u64 {
+    let shortfall = SHRINK_PACE_MIN_FREE_DISK_BYTES.saturating_sub(available);
+    let step = (current_bytes / SHRINK_PACE_DIVISOR)
+        .max(SHRINK_PACE_MIN_STEP_BYTES)
+        .max(shortfall);
+    target.max(current_bytes.saturating_sub(step))
+}
+
+/// Whether a shrink of the state budget may be paced: only when a configured
+/// cap (`max-hosting-disk` or `max-hosting-storage`) is what binds, and the
+/// mount still has at least [`SHRINK_PACE_MIN_FREE_DISK_BYTES`] free. When the
+/// percentage of free disk binds instead, the disk is what is short, and the
+/// excess is shed at once.
+pub(crate) fn shrink_may_be_paced(cap_binds: bool, available: u64) -> bool {
+    cap_binds && available >= SHRINK_PACE_MIN_FREE_DISK_BYTES
+}
+
+/// [`HostingManager::startup_hold_target`] value meaning no hold is active.
+const NO_STARTUP_HOLD: u64 = u64::MAX;
+
+/// How long a restored set is kept whole after startup before any paced
+/// shrink starts: one subscription lease. Tier comes only from live
+/// subscriptions. At restart the only ones are the delegate subscriptions
+/// restored for contracts this node hosts, which `contract::delegate_restore`
+/// re-registers before the event loop runs (#6733). Without this grace the
+/// shrink would rank every other contract the user was subscribed to as
+/// unsubscribed, often with no recorded reads, and shed them among the first.
+/// Within a lease, the user's client and downstream subscribers re-register.
+///
+/// It applies to every restored set, not only one above its configured cap:
+/// a set below the cap can still be above the state budget once code and the
+/// compile cache are subtracted from the disk cap. A write during the grace
+/// still evicts at the held budget (one contract per write at most, ranked
+/// by whatever subscriptions have re-registered so far); the grace defers the
+/// bulk shed, not that.
+///
+/// One lease is a heuristic: a client that stays closed past it never
+/// re-registers, and its contracts then rank as unsubscribed.
+pub(crate) const STARTUP_SHRINK_GRACE: Duration = SUBSCRIPTION_LEASE_DURATION;
+
+/// Startup guard for a paced shrink: when the state restored from storage
+/// exceeds the configured budget (a desktop peer upgrading to the lower default
+/// cap, or an operator lowering it), hold the budget at what was restored.
+///
+/// Without this, the first write before the first sweep tick runs the unified
+/// eviction against the configured budget and sheds the whole excess at once,
+/// which is exactly what [`paced_state_budget`] exists to prevent.
+///
+/// Returns the configured budget when it held, for
+/// [`HostingManager::startup_hold_target`]: the next disk recompute takes over
+/// and paces from there, and if none runs (sqlite builds, a tracker that never
+/// seeds) the sweep paces back down to this target itself, so the hold always
+/// ends.
+fn hold_restored_state_until_paced<T: TimeSource>(cache: &mut HostingCache<T>) -> Option<u64> {
+    let restored = cache.current_bytes();
+    let configured = cache.budget_bytes();
+    if restored <= configured {
+        return None;
+    }
+    tracing::info!(
+        restored_bytes = restored,
+        configured_budget_bytes = configured,
+        "Hosted state restored from storage exceeds the configured budget; \
+         shedding the excess gradually, lowest-value contracts first"
+    );
+    cache.set_budget_bytes(restored);
+    Some(configured)
+}
+
+/// Maximum Tier-0 count cap that runtime bulk subscription-drop holds may
+/// install: `MAX_CACHED_INTEREST_HASHES_PER_PEER` (16,384). Startup restore
+/// still holds whatever pre-upgrade set was on disk (e.g. 30,000), while
+/// runtime holds cannot be inflated past the protocol digest cliff by
+/// subscribe/unsubscribe churn.
+const MAX_RUNTIME_TIER0_HOLD_CAP: u64 = super::interest::MAX_CACHED_INTEREST_HASHES_PER_PEER as u64;
+
+/// Startup guard for a paced Tier-0 count shrink: when the contracts restored
+/// from storage exceed `target_cap` (an upgrading node that held > 8,192
+/// contracts before the Tier-0 bound existed), hold the installed count cap at
+/// the restored count so the first write before the first sweep does not bulk-
+/// shed the excess, and so subscriptions can re-register during
+/// [`STARTUP_SHRINK_GRACE`].
+fn hold_restored_tier0_count_until_paced<T: TimeSource>(
+    cache: &mut HostingCache<T>,
+    target_cap: u64,
+) {
+    let restored = cache.len() as u64;
+    if restored <= target_cap {
+        return;
+    }
+    tracing::info!(
+        restored_contracts = restored,
+        tier0_count_cap = target_cap,
+        "Hosted contract count restored from storage exceeds the Tier-0 count bound; \
+         shedding excess unsubscribed contracts gradually, lowest-value contracts first"
+    );
+    cache.set_tier0_count_cap(restored);
+}
 
 /// Sliding-window `max` filter that debounces downward disk-driven state-budget
 /// drops while passing initial startup sizing and upward recoveries through
@@ -650,7 +846,8 @@ pub struct SubscribedContractSnapshot {
 /// `ClientId`, because only it is removed by a client disconnect. The delegate
 /// half is a count, not a set of keys: it is written only by
 /// [`HostingManager::add_delegate_subscription`] and
-/// [`HostingManager::remove_delegate_subscription`], which the delegate
+/// [`HostingManager::remove_delegate_subscription`] (or its batch form
+/// `remove_delegate_subscriptions`), which the delegate
 /// interest hold calls when it is recorded and when it is released
 /// (`contract::record_delegate_demand`), so the count always equals the number
 /// of holds this node has outstanding for the contract.
@@ -729,6 +926,15 @@ pub(crate) struct StateHashToken {
     epoch: u64,
 }
 
+/// Growth refusals counted by [`HostingManager::admit_state_update`] (#4868).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RefusedGrowthCounts {
+    /// Every refusal, hosted or not.
+    pub total: u64,
+    /// The refusals whose contract was in the hosting cache.
+    pub hosted: u64,
+}
+
 /// Manages contract hosting and subscription state.
 ///
 /// # Subscription Model
@@ -790,6 +996,10 @@ pub(crate) struct HostingManager {
     /// `serves / (serves + forwards)`. Monotonic per-node scalars.
     local_get_serves: AtomicU64,
     local_get_forwards: AtomicU64,
+    /// Relayed SUBSCRIBEs that registered no downstream subscriber, by cause
+    /// (`UnadmittedCause`), at most one per request. Monotonic per-node
+    /// scalars, visible in release builds.
+    subscribe_unadmitted: [AtomicU64; 3],
     /// Local `UpdateNotification` delivery outcomes (#4681). PER-NODE, not
     /// process-global: the simulation harness runs many nodes as tasks inside
     /// ONE process, so a `static` counter here would report the aggregate
@@ -934,8 +1144,8 @@ pub(crate) struct HostingManager {
     /// `RwLock` for the same late-binding reason as `storage`.
     disk_tracker: RwLock<Option<DiskUsageTracker>>,
 
-    /// Configured state-storage upper cap (defaults to
-    /// [`DEFAULT_MAX_HOSTING_DISK_BYTES`] or explicit `--max-hosting-storage`).
+    /// Configured state-storage upper cap (the resolved `max-hosting-disk`,
+    /// per profile, or an explicit `--max-hosting-storage`).
     /// Preserved separately from the live `hosting_cache.budget_bytes` so
     /// [`Self::recompute_effective_budget`] installs
     /// `configured_cap.min(disk_budget - wasm_bytes - compile_cache_bytes)`
@@ -950,12 +1160,52 @@ pub(crate) struct HostingManager {
     disk_pct_bits: AtomicU64,
 
     /// Hard upper clamp (bytes) for the disk budget (#4683), the `--max-hosting-disk`
-    /// override. Defaults to [`cache::DEFAULT_MAX_HOSTING_DISK_BYTES`].
+    /// override, resolved per profile by `ConfigArgs::build` and installed by
+    /// [`Self::configure_disk_budget`]. [`cache::DEFAULT_MAX_HOSTING_DISK_BYTES`]
+    /// only until then.
     max_hosting_disk_bytes: AtomicU64,
 
     /// Last aggregate disk budget computed by [`Self::recompute_effective_budget`]
-    /// (#4683, admission gate live since #4702).
+    /// (#4683). The dashboard reads this.
     disk_budget_bytes: AtomicU64,
+
+    /// Ceiling the pre-write admission gates (state writes, growing UPDATEs,
+    /// new code blobs) check against (admission live since #4702). The disk
+    /// budget plus [`WRITE_ADMISSION_HEADROOM_BYTES`] while the mount has room,
+    /// measured from current usage during a paced shrink; the disk budget
+    /// itself when free disk is short.
+    write_admission_budget_bytes: AtomicU64,
+    /// Growing UPDATEs and re-PUT merges refused by
+    /// [`Self::admit_state_update`] (#4868) whose contract was in the hosting
+    /// cache when refused: copies this node serves, so the ones that can go
+    /// stale. Repeats included. Nothing else acts on a refusal: this count is
+    /// how an operator sees a node whose copies cannot take their next UPDATE
+    /// or heal. New-contract PUTs refused by [`Self::admit_state_write`] are
+    /// not counted here.
+    refused_growth_hosted: AtomicU64,
+    /// The same refusals for contracts that were not in the hosting cache.
+    /// Kept disjoint from [`Self::refused_growth_hosted`], each refusal
+    /// bumping exactly one, so every exported series reads one monotonic
+    /// atomic and the total (their sum) can never read below the hosted part.
+    refused_growth_unhosted: AtomicU64,
+
+    /// Target hard ceiling on unsubscribed (Tier 0) hosted contracts
+    /// ([`DEFAULT_MAX_TIER0_HOSTED_CONTRACTS`] = 8,192 in production).
+    /// Stored separately from `hosting_cache.tier0_count_cap` so an over-bound
+    /// node can hold its restored count through [`STARTUP_SHRINK_GRACE`] and
+    /// pace down toward this target one [`SHRINK_PACE_DIVISOR`] step per sweep.
+    tier0_count_cap: AtomicU64,
+
+    /// Budget the startup hold ([`hold_restored_state_until_paced`]) deferred,
+    /// or [`NO_STARTUP_HOLD`] when no hold is active (not 0: a configured
+    /// budget of 0 is a real target). Cleared by the first disk recompute;
+    /// until then the sweep paces the budget back down to it.
+    startup_hold_target: AtomicU64,
+
+    /// End of the startup grace ([`STARTUP_SHRINK_GRACE`]): until then a paced
+    /// shrink of a restored set sheds nothing, so subscriptions can re-register
+    /// before the shrink ranks contracts. `None` when no hold started.
+    startup_grace_until: parking_lot::Mutex<Option<tokio::time::Instant>>,
 
     /// Sliding-window downward debounce for the disk-derived state eviction
     /// budget so transient host free-disk dips do not immediately bulk-evict
@@ -1000,6 +1250,7 @@ impl HostingManager {
             hosting_cache: RwLock::new(HostingCache::new(budget_bytes, time_source.clone())),
             local_get_serves: AtomicU64::new(0),
             local_get_forwards: AtomicU64::new(0),
+            subscribe_unadmitted: [const { AtomicU64::new(0) }; 3],
             notifications_dropped_channel_full: AtomicU64::new(0),
             notifications_dropped_channel_closed: AtomicU64::new(0),
             notifications_no_local_subscriber: AtomicU64::new(0),
@@ -1033,6 +1284,12 @@ impl HostingManager {
             disk_pct_bits: AtomicU64::new(DEFAULT_HOSTING_DISK_PCT.to_bits()),
             max_hosting_disk_bytes: AtomicU64::new(DEFAULT_MAX_HOSTING_DISK_BYTES),
             disk_budget_bytes: AtomicU64::new(u64::MAX),
+            write_admission_budget_bytes: AtomicU64::new(u64::MAX),
+            refused_growth_hosted: AtomicU64::new(0),
+            refused_growth_unhosted: AtomicU64::new(0),
+            tier0_count_cap: AtomicU64::new(DEFAULT_MAX_TIER0_HOSTED_CONTRACTS),
+            startup_hold_target: AtomicU64::new(NO_STARTUP_HOLD),
+            startup_grace_until: parking_lot::Mutex::new(None),
             disk_budget_debounce: parking_lot::Mutex::new(DiskBudgetDebounce::default()),
             observations: parking_lot::Mutex::new(HostingObservations::new()),
             alt_retrievability: RwLock::new(estimators::AltRetrievabilityEstimator::new()),
@@ -1268,7 +1525,9 @@ impl HostingManager {
     ///    un-debounced, matching `recompute_effective_budget`) AND either:
     ///    - `projected_debounced < target_state` (existing hosted state up to
     ///      `configured_state_cap` would be evicted), OR
-    ///    - `stats.total_bytes >= disk_budget` with `projected_debounced <= raw_effective`
+    ///    - `stats.total_bytes >= admission_budget` (the disk budget, plus
+    ///      [`WRITE_ADMISSION_HEADROOM_BYTES`] while the mount has room) with
+    ///      `projected_debounced <= raw_effective`
     ///      (pre-write admission is already wedged, including when `current_state <= 16 MiB`
     ///      and `raw_state_ceiling` hit `MIN_STATE_DISK_FLOOR_BYTES`).
     ///
@@ -1350,8 +1609,13 @@ impl HostingManager {
             .peek_if_observed(raw_effective);
 
         let confirmed_state_squeeze = projected_debounced < target_state;
+        let admission_budget = if available >= SHRINK_PACE_MIN_FREE_DISK_BYTES {
+            disk_budget.saturating_add(WRITE_ADMISSION_HEADROOM_BYTES)
+        } else {
+            disk_budget
+        };
         let confirmed_admission_wedge =
-            stats.total_bytes >= disk_budget && projected_debounced <= raw_effective;
+            stats.total_bytes >= admission_budget && projected_debounced <= raw_effective;
         if !confirmed_state_squeeze && !confirmed_admission_wedge {
             return CompileCachePruneOutcome::default();
         }
@@ -1406,8 +1670,11 @@ impl HostingManager {
     /// Recompute the effective hosting-cache state budget from the disk budget
     /// and install it (#4683, #5652, #6636).
     ///
-    /// Updates the pre-write admission ceiling (`disk_budget_bytes`) immediately
-    /// on every tick so a filling disk stops accepting new growth right away,
+    /// Updates the disk budget and the pre-write admission ceiling
+    /// (`write_admission_budget_bytes`: the budget plus
+    /// [`WRITE_ADMISSION_HEADROOM_BYTES`] while the mount has room, see the
+    /// body) immediately on every tick so a filling disk stops accepting new
+    /// growth right away,
     /// while debouncing downward drops of the state eviction ceiling across
     /// [`DISK_BUDGET_SHRINK_WINDOW`] consecutive readings (3 ticks / ~3 min) so
     /// transient host free-disk dips do not bulk-evict hosted contracts. Initial
@@ -1430,7 +1697,6 @@ impl HostingManager {
         let configured_state_cap = self.state_budget_cap_bytes.load(Ordering::Relaxed);
         let disk_budget =
             disk_budget_for_clamped(used, available, pct, MIN_DEFAULT_HOSTING_BUDGET_BYTES, cap);
-        self.disk_budget_bytes.store(disk_budget, Ordering::Relaxed);
         // Retain a minimum 16 MiB floor (capped by `disk_budget`) so a tight disk
         // full of WASM/compile cache never collapses the hard `DiskBytes` ceiling
         // to `0` and wipes locally-subscribed Tier 2 contracts while still
@@ -1439,8 +1705,71 @@ impl HostingManager {
         let state_disk_ceiling = disk_budget.saturating_sub(non_state_disk).max(floor);
         let raw_effective = configured_state_cap.min(state_disk_ceiling);
         let effective = self.disk_budget_debounce.lock().observe(raw_effective);
-        self.hosting_cache.write().set_budget_bytes(effective);
-        Some(effective)
+        // A configured cap binds when the disk budget hit `max-hosting-disk`
+        // or `max-hosting-storage` is below what the disk would allow. Only
+        // then is a shrink paced; a free-disk-driven drop is shed at once.
+        let cap_binds = disk_budget >= cap || configured_state_cap <= state_disk_ceiling;
+        let pace = shrink_may_be_paced(cap_binds, available);
+        // A recompute supersedes the startup hold, but not its grace: within
+        // it, a paced shrink keeps everything held (pacing already requires
+        // free disk, so a node short of disk still sheds what the disk needs).
+        self.startup_hold_target
+            .store(NO_STARTUP_HOLD, Ordering::Relaxed);
+        let in_grace = pace && self.in_startup_grace();
+        let (installed, held_bytes) = {
+            let mut cache = self.hosting_cache.write();
+            let held_bytes = cache.current_bytes();
+            let installed = if in_grace {
+                effective.max(held_bytes)
+            } else if cap_binds && !pace {
+                // A cap binds but free disk is short: shed what the disk
+                // needs, not the whole cap excess.
+                short_disk_state_budget(effective, held_bytes, available)
+            } else {
+                paced_state_budget(effective, held_bytes, pace)
+            };
+            cache.set_budget_bytes(installed);
+            (installed, held_bytes)
+        };
+        // Admission. Eviction keeps state at its budget, so a gate at the
+        // disk budget itself would refuse every write once state fills it, and
+        // nothing evicts to make room for a refused write. While the mount has
+        // room, admit [`WRITE_ADMISSION_HEADROOM_BYTES`] past the budget: the
+        // write lands and eviction sheds the lowest-value copies at the next
+        // write or sweep. Total use overshoots the budget by at most one
+        // headroom per recompute, and by more only while the debounce delays
+        // a lower budget (growing code on a node at its cap). During a paced
+        // shrink the node holds more than the budget, so the headroom is
+        // measured from current usage, re-based at every recompute (each
+        // maintenance tick runs the sweep, then this recompute, so every
+        // re-base follows a shed) and smaller than the pace step, so the
+        // shrink still converges. Usage is the tracker's
+        // total, which still counts bytes a sweep just evicted until their
+        // deletion runs; a base of the hosted bytes alone would refuse every
+        // write in that window. If deletion stalls, usage can climb one
+        // headroom per recompute, until free disk falls under
+        // [`SHRINK_PACE_MIN_FREE_DISK_BYTES`] and the gate snaps back to the
+        // budget. Keyed on the held bytes, not on
+        // `installed > effective`: the last step installs the target itself
+        // while the node still holds more than it until that sweep sheds the
+        // remainder. Code blobs share the gate: they are not shed themselves,
+        // but they lower the state ceiling, so state is shed for them. With
+        // free disk short the gate is the budget itself.
+        let shrinking = pace && held_bytes > effective;
+        let write_admission_budget = if available >= SHRINK_PACE_MIN_FREE_DISK_BYTES {
+            let base = if shrinking {
+                disk_budget.max(used)
+            } else {
+                disk_budget
+            };
+            base.saturating_add(WRITE_ADMISSION_HEADROOM_BYTES)
+        } else {
+            disk_budget
+        };
+        self.disk_budget_bytes.store(disk_budget, Ordering::Relaxed);
+        self.write_admission_budget_bytes
+            .store(write_admission_budget, Ordering::Relaxed);
+        Some(installed)
     }
 
     /// Deprecated no-op retained for 2 releases while `--hosting-mem-share` is
@@ -1491,6 +1820,26 @@ impl HostingManager {
             .set_fanout_bandwidth_ceiling(ceiling);
     }
 
+    /// Snapshot `(HostingCacheStats, tier0_contract_count, UnifiedHostingDiagnostics)`
+    /// under a single `hosting_cache.read()` guard so telemetry and dashboard
+    /// snapshots cannot observe torn reads (`tier0_contract_count > contract_count`
+    /// or mismatched shadow prices vs eviction totals).
+    pub(crate) fn hosting_telemetry_snapshot(
+        &self,
+    ) -> (HostingCacheStats, u64, UnifiedHostingDiagnostics) {
+        let (alt_samples, alt_skill) = {
+            let est = self.alt_retrievability.read();
+            (est.sample_count(), est.brier_skill())
+        };
+        let cache = self.hosting_cache.read();
+        let stats = cache.stats();
+        let tier0_contract_count = cache.count_tier0(|key| self.local_and_downstream_counts(key));
+        let mut diag = cache.unified_diagnostics();
+        diag.alt_retrievability_samples = alt_samples;
+        diag.alt_retrievability_skill = alt_skill;
+        (stats, tier0_contract_count, diag)
+    }
+
     /// Snapshot unified solver diagnostics (shadow prices, ceilings, skill, priors).
     pub(crate) fn unified_diagnostics(&self) -> UnifiedHostingDiagnostics {
         let (alt_samples, alt_skill) = {
@@ -1510,13 +1859,16 @@ impl HostingManager {
 
     /// Pre-write admission gate for a state write (#4683, live since #4702): reject the write
     /// if replacing `key`'s tracked state size with `new_size` would push
-    /// aggregate on-disk usage past the current disk budget. Read-only; the
+    /// aggregate on-disk usage past the write admission budget (the disk
+    /// budget plus [`WRITE_ADMISSION_HEADROOM_BYTES`] while the mount has room,
+    /// measured from usage during a paced shrink). Read-only; the
     /// `+delta` is applied later by [`Self::record_state_write`] on the post-write
     /// success path.
     ///
     /// No-op admit (`Ok`) when the tracker is absent or unseeded: before the first
-    /// 60s recompute the aggregate is not yet meaningful and `disk_budget_bytes`
-    /// is `u64::MAX`, so early-startup writes are never spuriously rejected.
+    /// 60s recompute the aggregate is not yet meaningful and
+    /// `write_admission_budget_bytes` is `u64::MAX`, so early-startup writes
+    /// are never spuriously rejected.
     pub(crate) fn admit_state_write(
         &self,
         key: &ContractKey,
@@ -1529,7 +1881,7 @@ impl HostingManager {
         if !tracker.is_seeded() {
             return Ok(());
         }
-        let budget = self.disk_budget_bytes.load(Ordering::Relaxed);
+        let budget = self.write_admission_budget_bytes.load(Ordering::Relaxed);
         tracker.admit_state_write(key, new_size, budget)
     }
 
@@ -1541,6 +1893,21 @@ impl HostingManager {
     /// would stall CRDT convergence without freeing any bytes. Only genuine
     /// growth is subjected to the aggregate bound. No-op admit when the tracker
     /// is absent or unseeded, same as [`Self::admit_state_write`].
+    ///
+    /// A refusal is counted (#4868) in [`Self::refused_growth_counts`], as
+    /// hosted or unhosted by a hosting-cache read just after the verdict (a
+    /// contract evicted or admitted in between gets the other label). A
+    /// refused relayed UPDATE is dropped and, while the local copy exists, the
+    /// full-state heal that would repair it goes through this same gate. With
+    /// at least [`SHRINK_PACE_MIN_FREE_DISK_BYTES`] free, the heal fits once
+    /// the sweep's evictions are deleted and on-disk usage is back within the
+    /// disk budget, because any single state's growth fits in the write
+    /// headroom. Until then it is refused: evicted state whose deletion is
+    /// deferred or fails still counts here. With less free disk the gate is
+    /// the budget itself and eviction holds state there, so a heal whose growth
+    /// exceeds the room the sweep leaves is refused on every tick and the copy
+    /// stays stale (#4868, open). A shrinking or size-holding write is admitted
+    /// and not counted.
     pub(crate) fn admit_state_update(
         &self,
         key: &ContractKey,
@@ -1553,8 +1920,30 @@ impl HostingManager {
         if !tracker.is_seeded() {
             return Ok(());
         }
-        let budget = self.disk_budget_bytes.load(Ordering::Relaxed);
-        tracker.admit_state_update(key, new_size, budget)
+        let budget = self.write_admission_budget_bytes.load(Ordering::Relaxed);
+        let verdict = tracker.admit_state_update(key, new_size, budget);
+        // Release the tracker before the hosting-cache read below.
+        drop(guard);
+        if verdict.is_err() {
+            let counter = if self.is_hosting_contract(key) {
+                &self.refused_growth_hosted
+            } else {
+                &self.refused_growth_unhosted
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        verdict
+    }
+
+    /// Refused growth so far, as one consistent pair: each atomic is read
+    /// once, so `hosted <= total` always holds and both are monotonic.
+    pub(crate) fn refused_growth_counts(&self) -> RefusedGrowthCounts {
+        let hosted = self.refused_growth_hosted.load(Ordering::Relaxed);
+        let unhosted = self.refused_growth_unhosted.load(Ordering::Relaxed);
+        RefusedGrowthCounts {
+            total: hosted.saturating_add(unhosted),
+            hosted,
+        }
     }
 
     /// Pre-write admission gate for a newly-stored (deduped) WASM code blob
@@ -1571,7 +1960,7 @@ impl HostingManager {
         if !tracker.is_seeded() {
             return Ok(());
         }
-        let budget = self.disk_budget_bytes.load(Ordering::Relaxed);
+        let budget = self.write_admission_budget_bytes.load(Ordering::Relaxed);
         tracker.admit_wasm_write(blob_len, budget)
     }
 
@@ -2309,7 +2698,9 @@ impl HostingManager {
     ///
     /// Called only by `contract::record_delegate_demand`, paired one-for-one
     /// with the delegate interest hold it records; the hold's release calls
-    /// [`Self::remove_delegate_subscription`]. Not idempotent, deliberately: it
+    /// [`Self::remove_delegate_subscription`], or
+    /// [`Self::remove_delegate_subscriptions`] when `UnregisterDelegate`
+    /// discharges a delegate's holds together. Not idempotent, deliberately: it
     /// counts holds, and a node holds at most one per `(contract, delegate)`.
     pub(crate) fn add_delegate_subscription(&self, contract: &ContractKey) {
         let delegates = {
@@ -2329,26 +2720,84 @@ impl HostingManager {
     /// [`Self::add_delegate_subscription`]. Saturates at zero, so a release
     /// that finds nothing (an eviction teardown already cleared the entry) is a
     /// no-op.
+    ///
+    /// A caller releasing several contracts in a row (`UnregisterDelegate`, up
+    /// to `MAX_CONTRACT_SUBSCRIPTIONS_PER_DELEGATE`) must not loop over this
+    /// method: use [`Self::remove_delegate_subscriptions`], which holds the
+    /// Tier-0 ceiling once for the whole batch (#6745).
     pub(crate) fn remove_delegate_subscription(&self, contract: &ContractKey) {
-        let became_empty = match self.client_subscriptions.get_mut(contract.id()) {
-            Some(mut entry) => {
-                entry.delegates = entry.delegates.saturating_sub(1);
-                entry.is_empty()
-            }
-            None => return,
-        };
-        if became_empty {
-            self.client_subscriptions
-                .remove_if(contract.id(), |_, subscribers| subscribers.is_empty());
+        // One contract is a batch of one: it drops at most one contract into
+        // Tier 0, so the `> 1` threshold in the batch path never raises
+        // `tier0_count_cap` for it. Sharing one body keeps the two from drifting.
+        self.remove_delegate_subscriptions(std::slice::from_ref(contract));
+    }
+
+    /// Release a batch of delegate subscriptions, each registered by
+    /// [`Self::add_delegate_subscription`], as ONE hosting event (#6745).
+    ///
+    /// Does what releasing each contract singly would, except that the Tier-0
+    /// count ceiling is held once for the whole batch when more than one hosted
+    /// contract became unsubscribed, the same as
+    /// `remove_client_from_all_subscriptions` and
+    /// `expire_stale_downstream_subscribers`. Without the hold, an
+    /// `UnregisterDelegate` on a node at its Tier-0 bound drops every contract
+    /// the delegate held into Tier 0 together and the next sweep sheds the
+    /// excess unpaced (the cliff #6737's batch hold prevents).
+    ///
+    /// `hosting_cache.write()` is held from the first release to the hold, so
+    /// no concurrent writer can shed the newly unsubscribed excess before the
+    /// ceiling is raised. Lock order is `hosting_cache` -> `client_subscriptions`
+    /// / `downstream_subscribers`, as in the other batch paths.
+    pub(crate) fn remove_delegate_subscriptions(&self, contracts: &[ContractKey]) {
+        if contracts.is_empty()
+            || !contracts.iter().any(|c| {
+                self.client_subscriptions
+                    .get(c.id())
+                    .is_some_and(|e| e.delegates > 0)
+            })
+        {
+            return;
         }
-        debug!(
-            contract = %contract,
-            became_empty,
-            "remove_delegate_subscription: released"
-        );
-        // Same hook as a client disconnect: the contract may just have stopped
-        // being in use. Called with no subscription-map guard held.
-        self.maybe_record_abandonment(contract);
+        let mut to_persist = Vec::new();
+        {
+            let mut cache = self.hosting_cache.write();
+            let mut hosted_newly_unsubscribed = 0usize;
+            for contract in contracts {
+                let became_empty = match self.client_subscriptions.get_mut(contract.id()) {
+                    Some(mut entry) if entry.delegates > 0 => {
+                        entry.delegates -= 1;
+                        entry.is_empty()
+                    }
+                    Some(_) | None => continue,
+                };
+                if became_empty {
+                    self.client_subscriptions
+                        .remove_if(contract.id(), |_, subscribers| subscribers.is_empty());
+                }
+                debug!(
+                    contract = %contract,
+                    became_empty,
+                    "remove_delegate_subscriptions: released"
+                );
+                if became_empty && !self.contract_in_use(contract) && cache.contains(contract) {
+                    hosted_newly_unsubscribed += 1;
+                    let had_entry = cache
+                        .get(contract)
+                        .is_some_and(|e| e.abandoned_at.is_none());
+                    cache.record_abandonment(contract);
+                    if had_entry {
+                        cache.take_access_persist_due(contract, Duration::ZERO);
+                        to_persist.push(*contract);
+                    }
+                }
+            }
+            if hosted_newly_unsubscribed > 1 {
+                self.hold_excess_tier0_count_locked(&mut cache);
+            }
+        }
+        for contract in &to_persist {
+            self.persist_last_access_ms(contract, None, None);
+        }
     }
 
     /// Whether `client_id`'s disconnect has been swept already, so a
@@ -2371,48 +2820,92 @@ impl HostingManager {
         self.disconnected_clients.lock().insert(client_id);
 
         let mut affected_contracts = Vec::new();
+        let mut to_persist = Vec::new();
 
-        // Find all contracts where this client is subscribed
-        // Sort for deterministic iteration order
-        let mut instance_ids_with_client: Vec<ContractInstanceId> = self
+        // Fast read-only pre-check: avoid taking the exclusive `hosting_cache.write()`
+        // lock when this disconnecting client holds no subscriptions at all.
+        let has_any = self
             .client_subscriptions
             .iter()
-            .filter(|entry| entry.value().clients.contains(&client_id))
-            .map(|entry| *entry.key())
-            .collect();
-        instance_ids_with_client.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+            .any(|entry| entry.value().clients.contains(&client_id));
+        if has_any {
+            // Hold `hosting_cache.write()` across the batch subscription
+            // removal, in-memory abandonment, and Tier-0 cap hold (strictly
+            // obeying lock order: `hosting_cache` -> `active_subscriptions` ->
+            // `client_subscriptions` / `downstream_subscribers`). This prevents
+            // a concurrent write from bulk-shedding newly-unsubscribed excess
+            // mid-loop.
+            let mut cache = self.hosting_cache.write();
 
-        for instance_id in instance_ids_with_client {
-            self.remove_client_subscription(&instance_id, client_id);
-
-            // Find matching ContractKey in active_subscriptions.
-            // Drop the DashMap iter() guard before `affected_contracts.push`
-            // so an unrelated caller cannot deadlock on the same shard
-            // (clippy: `significant_drop_in_scrutinee`).
-            let contract = self
-                .active_subscriptions
+            // Find all contracts where this client is subscribed (sorted for
+            // deterministic output order).
+            let mut instance_ids_with_client: Vec<ContractInstanceId> = self
+                .client_subscriptions
                 .iter()
-                .find(|entry| *entry.key().id() == instance_id)
+                .filter(|entry| entry.value().clients.contains(&client_id))
                 .map(|entry| *entry.key())
-                .or_else(|| {
-                    // Fallback for contracts hosted locally without an active
-                    // upstream subscription entry (for example when this node
-                    // is the subscription root), so client disconnect still
-                    // starts a fresh post-abandonment idle TTL.
-                    self.hosting_cache
-                        .read()
-                        .find_key_by_instance_id(&instance_id)
-                });
-            if let Some(contract) = contract {
-                // Client disconnect may have just transitioned the contract to
-                // no-longer-in-use. Record abandonment so over-budget eviction
-                // does NOT shed it for an old last-read accrued while it was
-                // subscribed: `record_abandonment` resets its recency to the
-                // current frontier at termination, so the formerly-subscribed
-                // contract sorts LAST (freshest recency) and survives longest.
-                self.maybe_record_abandonment(&contract);
-                affected_contracts.push(contract);
+                .collect();
+            instance_ids_with_client.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+
+            if !instance_ids_with_client.is_empty() {
+                for instance_id in &instance_ids_with_client {
+                    self.remove_client_subscription(instance_id, client_id);
+                }
+
+                // Resolve full `ContractKey`s only for the disconnected client's
+                // affected instance IDs (bounded by `instance_ids_with_client.len()`,
+                // stopping early once every ID is matched).
+                let wanted: std::collections::HashSet<ContractInstanceId> =
+                    instance_ids_with_client.iter().copied().collect();
+                let mut key_by_id: std::collections::HashMap<ContractInstanceId, ContractKey> =
+                    std::collections::HashMap::with_capacity(wanted.len());
+                for entry in self.active_subscriptions.iter() {
+                    let id = *entry.key().id();
+                    if wanted.contains(&id) {
+                        key_by_id.insert(id, *entry.key());
+                        if key_by_id.len() == wanted.len() {
+                            break;
+                        }
+                    }
+                }
+                if key_by_id.len() < wanted.len() {
+                    for key in cache.iter() {
+                        let id = *key.id();
+                        if wanted.contains(&id) {
+                            key_by_id.entry(id).or_insert(key);
+                            if key_by_id.len() == wanted.len() {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let mut hosted_newly_unsubscribed = 0usize;
+                for instance_id in instance_ids_with_client {
+                    if let Some(contract) = key_by_id.get(&instance_id).copied() {
+                        if !self.contract_in_use(&contract) && cache.contains(&contract) {
+                            hosted_newly_unsubscribed += 1;
+                            let had_entry = cache
+                                .get(&contract)
+                                .is_some_and(|e| e.abandoned_at.is_none());
+                            cache.record_abandonment(&contract);
+                            if had_entry {
+                                cache.take_access_persist_due(&contract, Duration::ZERO);
+                                to_persist.push(contract);
+                            }
+                        }
+                        affected_contracts.push(contract);
+                    }
+                }
+
+                if hosted_newly_unsubscribed > 1 {
+                    self.hold_excess_tier0_count_locked(&mut cache);
+                }
             }
+        }
+
+        for contract in &to_persist {
+            self.persist_last_access_ms(contract, None, None);
         }
 
         debug!(
@@ -2438,6 +2931,7 @@ impl HostingManager {
     /// hour, the Sybil-resistance equivalent of 30 distinct subscribers
     /// for a single rotating peer). See `Ring::add_downstream_subscriber`
     /// for the caller-side gating.
+    #[cfg(test)] // The unchecked insert: tests only; production uses `_if_hosted`.
     pub fn add_downstream_subscriber(
         &self,
         contract: &ContractKey,
@@ -2461,6 +2955,54 @@ impl HostingManager {
         } else {
             AddSubscriberOutcome::Renewal
         }
+    }
+
+    /// [`Self::add_downstream_subscriber`], but only while `contract` is in the
+    /// hosting cache; returns `None` (registering nothing) otherwise. The check
+    /// and the insert happen under the hosting-cache write lock, which eviction
+    /// also takes, so a contract cannot be evicted between them.
+    pub fn add_downstream_subscriber_if_hosted(
+        &self,
+        contract: &ContractKey,
+        peer: PeerKey,
+    ) -> Option<AddSubscriberOutcome> {
+        // A renewal (the peer is already tracked) only needs the cache read
+        // lock: holding it excludes eviction, which takes the write lock, and
+        // renewals are the common case.
+        {
+            let cache = self.hosting_cache.read();
+            if !cache.contains(contract) {
+                return None;
+            }
+            if let Some(mut peers) = self.downstream_subscribers.get_mut(contract) {
+                if let Some(lease) = peers.get_mut(&peer) {
+                    *lease = self.time_source.now();
+                    return Some(AddSubscriberOutcome::Renewal);
+                }
+            }
+        }
+        let mut cache = self.hosting_cache.write();
+        if !cache.contains(contract) {
+            return None;
+        }
+        let mut entry = self.downstream_subscribers.entry(*contract).or_default();
+        let is_new = !entry.contains_key(&peer);
+        if is_new && entry.len() >= MAX_DOWNSTREAM_SUBSCRIBERS_PER_CONTRACT {
+            tracing::warn!(
+                contract = %contract,
+                limit = MAX_DOWNSTREAM_SUBSCRIBERS_PER_CONTRACT,
+                "Downstream subscriber limit reached, rejecting peer"
+            );
+            return Some(AddSubscriberOutcome::Rejected);
+        }
+        entry.insert(peer, self.time_source.now());
+        drop(entry);
+        Some(if is_new {
+            cache.clear_abandonment(contract);
+            AddSubscriberOutcome::NewAdd
+        } else {
+            AddSubscriberOutcome::Renewal
+        })
     }
 
     /// Renew a downstream peer's subscription lease.
@@ -2489,12 +3031,13 @@ impl HostingManager {
             self.downstream_subscribers
                 .remove_if(contract, |_, peers| peers.is_empty());
             // If the contract has just transitioned to no-longer-in-use, record
-            // abandonment: `record_abandonment` resets its recency to the current
-            // frontier at termination, so the formerly-subscribed contract sorts
-            // LAST (freshest recency) under over-budget eviction and survives
-            // longest, rather than being shed for an old last-read accrued while
-            // it was subscribed.
-            self.maybe_record_abandonment(contract);
+            // abandonment. A single remote Unsubscribe drops at most one
+            // contract, so it never creates a bulk-eviction cliff and does not
+            // raise `tier0_count_cap` (preventing churn-driven cap inflation
+            // and O(N) write-lock scans per remote Unsubscribe).
+            if self.maybe_record_abandonment_in_memory(contract) {
+                self.persist_last_access_ms(contract, None, None);
+            }
         }
         removed
     }
@@ -2758,26 +3301,19 @@ impl HostingManager {
     /// lock. Callers must invoke this AFTER any subscription-map guard
     /// they hold has been dropped (the guard is needed to mutate state,
     /// not to read `contract_in_use`).
-    fn maybe_record_abandonment(&self, contract: &ContractKey) {
-        if !self.contract_in_use(contract) {
-            let was_recorded = {
-                let mut cache = self.hosting_cache.write();
-                let had_entry = cache
-                    .get(contract)
-                    .is_some_and(|e| e.abandoned_at.is_none());
-                cache.record_abandonment(contract);
-                if had_entry {
-                    cache.take_access_persist_due(contract, Duration::ZERO);
-                }
-                had_entry
-            };
-            if was_recorded {
-                // Persist fresh `last_access_ms` on abandonment so a restart
-                // shortly after the last subscriber leaves preserves the full
-                // post-abandonment IDLE_CONTRACT_TTL grace window.
-                self.persist_last_access_ms(contract, None, None);
-            }
+    fn maybe_record_abandonment_in_memory(&self, contract: &ContractKey) -> bool {
+        if self.contract_in_use(contract) {
+            return false;
         }
+        let mut cache = self.hosting_cache.write();
+        let had_entry = cache
+            .get(contract)
+            .is_some_and(|e| e.abandoned_at.is_none());
+        cache.record_abandonment(contract);
+        if had_entry {
+            cache.take_access_persist_due(contract, Duration::ZERO);
+        }
+        had_entry
     }
 
     /// Persist a refreshed `last_access_ms` (and optional `access_type` /
@@ -2824,43 +3360,77 @@ impl HostingManager {
     /// Remove downstream subscribers whose leases have expired.
     /// Returns each affected contract paired with the number of expired peers.
     pub fn expire_stale_downstream_subscribers(&self) -> Vec<(ContractKey, usize)> {
+        if self.downstream_subscribers.is_empty() {
+            return Vec::new();
+        }
         let now = self.time_source.now();
-        let mut expired_counts = Vec::new();
 
-        let keys: Vec<ContractKey> = self
+        // Read-only pre-scan: avoid acquiring `hosting_cache.write()` on quiet
+        // 30 s maintenance ticks when zero downstream leases have expired.
+        let candidate_keys: Vec<ContractKey> = self
             .downstream_subscribers
             .iter()
+            .filter(|entry| {
+                entry.value().values().any(|last_renewed| {
+                    now.duration_since(*last_renewed) >= SUBSCRIPTION_LEASE_DURATION
+                })
+            })
             .map(|entry| *entry.key())
             .collect();
+        if candidate_keys.is_empty() {
+            return Vec::new();
+        }
 
-        for key in keys {
-            let became_empty = if let Some(mut peers) = self.downstream_subscribers.get_mut(&key) {
-                let before = peers.len();
-                peers.retain(|_, last_renewed| {
-                    now.duration_since(*last_renewed) < SUBSCRIPTION_LEASE_DURATION
-                });
-                let expired = before - peers.len();
-                if expired > 0 {
-                    expired_counts.push((key, expired));
+        let mut expired_counts = Vec::new();
+        let mut to_persist = Vec::new();
+
+        // Hold `hosting_cache.write()` across batch lease expiry, in-memory
+        // abandonment, and Tier-0 cap hold (strictly obeying lock order:
+        // `hosting_cache` -> `downstream_subscribers`). This prevents a
+        // concurrent write from bulk-shedding newly-unsubscribed excess
+        // mid-loop before the hold is installed.
+        {
+            let mut cache = self.hosting_cache.write();
+            let mut hosted_newly_unsubscribed = 0usize;
+            for key in candidate_keys {
+                let became_empty =
+                    if let Some(mut peers) = self.downstream_subscribers.get_mut(&key) {
+                        let before = peers.len();
+                        peers.retain(|_, last_renewed| {
+                            now.duration_since(*last_renewed) < SUBSCRIPTION_LEASE_DURATION
+                        });
+                        let expired = before - peers.len();
+                        if expired > 0 {
+                            expired_counts.push((key, expired));
+                        }
+                        let empty = peers.is_empty();
+                        if empty {
+                            drop(peers);
+                            self.downstream_subscribers
+                                .remove_if(&key, |_, peers| peers.is_empty());
+                        }
+                        empty
+                    } else {
+                        false
+                    };
+                if became_empty && !self.contract_in_use(&key) && cache.contains(&key) {
+                    hosted_newly_unsubscribed += 1;
+                    let had_entry = cache.get(&key).is_some_and(|e| e.abandoned_at.is_none());
+                    cache.record_abandonment(&key);
+                    if had_entry {
+                        cache.take_access_persist_due(&key, Duration::ZERO);
+                        to_persist.push(key);
+                    }
                 }
-                let empty = peers.is_empty();
-                if empty {
-                    drop(peers);
-                    self.downstream_subscribers
-                        .remove_if(&key, |_, peers| peers.is_empty());
-                }
-                empty
-            } else {
-                false
-            };
-            if became_empty {
-                // Lease expiry may have just transitioned the contract to
-                // no-longer-in-use — record abandonment so the next over-budget
-                // sweep does NOT shed it for an old last-read: `record_abandonment`
-                // resets its recency to the current frontier at termination, so it
-                // sorts LAST (freshest recency) and survives longest.
-                self.maybe_record_abandonment(&key);
             }
+
+            if hosted_newly_unsubscribed > 1 {
+                self.hold_excess_tier0_count_locked(&mut cache);
+            }
+        }
+
+        for key in &to_persist {
+            self.persist_last_access_ms(key, None, None);
         }
 
         expired_counts
@@ -2895,20 +3465,43 @@ impl HostingManager {
     /// a future PR (the up-front client subscription currently lingers until the
     /// client disconnects).
     pub(crate) fn phantom_in_use_count(&self) -> u64 {
-        self.downstream_subscribers
+        // Collect keys before calling `contract_state_present` (which acquires
+        // `storage.read()`) so no `downstream_subscribers` shard guard is ever
+        // held across `storage` (matching `in_use_unhosted_count` below).
+        let keys: Vec<ContractKey> = self
+            .downstream_subscribers
             .iter()
-            .filter(|entry| !self.contract_state_present(entry.key()))
+            .map(|entry| *entry.key())
+            .collect();
+        keys.iter()
+            .filter(|key| !self.contract_state_present(key))
             .count() as u64
+    }
+
+    /// Number of contracts that have a downstream subscriber but are not in
+    /// the hosting cache. A node registers a downstream subscriber only for a
+    /// contract it hosts, so this should read 0 (modulo the instant between a
+    /// concurrent eviction and its teardown). Keys are collected before the
+    /// cache lock is taken so no `downstream_subscribers` shard guard is held
+    /// across it.
+    pub fn in_use_unhosted_count(&self) -> u64 {
+        let keys: Vec<ContractKey> = self
+            .downstream_subscribers
+            .iter()
+            .map(|entry| *entry.key())
+            .collect();
+        let cache = self.hosting_cache.read();
+        keys.iter().filter(|key| !cache.contains(key)).count() as u64
     }
 
     /// Reconcile the downstream-driven in-use set against the state store
     /// (#4612 root fix, option b): enforce `in-use ⇒ has-state` as a repaired
     /// invariant rather than a persistent violation.
     ///
-    /// The transit-relay SUBSCRIBE path registers downstream subscribers on a
-    /// node that never fetched the contract's state (update forwarding needs
-    /// the registration, so it cannot simply be skipped — see
-    /// `register_downstream_subscriber`). That makes `contract_in_use` true
+    /// A downstream subscriber registered on a node that never fetched the
+    /// contract's state (update forwarding needed the registration, so it was
+    /// not skipped; registration now follows the fetch and the hosting
+    /// admission, see `register_downstream_subscriber_if_hosted`) made `contract_in_use` true
     /// with nothing on disk: a "phantom host" that is advertised to neighbors
     /// (GET dead-ends, #4404) and — before the #4610/#4611 gate — stormed the
     /// summarize loop. This sweep turns each phantom into one of:
@@ -3053,9 +3646,11 @@ impl HostingManager {
             .unwrap_or(0);
         if removed > 0 {
             // Same as lease expiry: the contract may have just transitioned to
-            // no-longer-in-use — reset recency so the next over-budget sweep does
-            // not shed it for an old last-read.
-            self.maybe_record_abandonment(key);
+            // no-longer-in-use. A phantom drop handles one contract at a time
+            // and never triggers a bulk-eviction cliff.
+            if self.maybe_record_abandonment_in_memory(key) {
+                self.persist_last_access_ms(key, None, None);
+            }
         }
         self.phantom_repair.remove(key);
         removed
@@ -3116,6 +3711,21 @@ impl HostingManager {
         self.local_get_forwards.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record a relayed SUBSCRIBE that registered no downstream subscriber,
+    /// under its cause.
+    pub(crate) fn record_subscribe_unadmitted(
+        &self,
+        cause: crate::operations::subscribe::UnadmittedCause,
+    ) {
+        self.subscribe_unadmitted[cause.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Monotonic counts of such SUBSCRIBEs: `[lane overload, cannot host,
+    /// evicted during registration]`.
+    pub(crate) fn subscribe_unadmitted_totals(&self) -> [u64; 3] {
+        std::array::from_fn(|i| self.subscribe_unadmitted[i].load(Ordering::Relaxed))
+    }
+
     /// Monotonic count of local-client GETs served from local hosted state.
     pub(crate) fn local_get_serves(&self) -> u64 {
         self.local_get_serves.load(Ordering::Relaxed)
@@ -3126,8 +3736,29 @@ impl HostingManager {
         self.local_get_forwards.load(Ordering::Relaxed)
     }
 
+    /// Whether a passive transit [`AdmissionPolicy::Offer`] for a not-yet-hosted
+    /// `key` must be declined during [`STARTUP_SHRINK_GRACE`] on a node holding
+    /// a restored set above its Tier-0 count bound.
+    ///
+    /// Restored contracts whose last persisted access was `AccessType::Put`
+    /// (including active rooms written by UPDATE churn) restore with zero reads
+    /// and positive idle age (`lambda < cold_start_rate`), so incoming transit
+    /// offers would otherwise outscore and evict not-yet-resubscribed user
+    /// contracts during the 8-minute grace window.
+    fn should_decline_transit_offer_during_grace<T: TimeSource>(
+        &self,
+        cache: &HostingCache<T>,
+        key: &ContractKey,
+    ) -> bool {
+        if cache.contains(key) || !self.in_startup_grace() {
+            return false;
+        }
+        let target_tier0 = self.tier0_count_cap.load(Ordering::Relaxed);
+        cache.tier0_count_cap() > target_tier0
+    }
+
     /// Pre-check whether a transit [`AdmissionPolicy::Offer`] for `(key, size_bytes)`
-    /// should be admitted under the unified 5-axis decision (#4735, #6636).
+    /// should be admitted under the unified 6-axis decision (#4735, #6636).
     pub fn would_admit_offer(
         &self,
         key: &ContractKey,
@@ -3135,6 +3766,9 @@ impl HostingManager {
         own_location: Option<super::Location>,
     ) -> bool {
         let cache = self.hosting_cache.read();
+        if self.should_decline_transit_offer_during_grace(&cache, key) {
+            return false;
+        }
         cache.would_admit_offer(key, size_bytes, own_location, &|k: &ContractKey| {
             self.local_and_downstream_counts(k)
         })
@@ -3244,6 +3878,20 @@ impl HostingManager {
 
         let mut result = {
             let mut cache = self.hosting_cache.write();
+            if matches!(policy, AdmissionPolicy::Offer)
+                && self.should_decline_transit_offer_during_grace(&cache, &key)
+            {
+                drop(cache);
+                self.observations.lock().record_offer_declined();
+                return RecordAccessResult {
+                    admitted: false,
+                    is_new: false,
+                    evicted: Vec::new(),
+                    evicted_in_use: Vec::new(),
+                    evicted_in_use_teardown: Vec::new(),
+                    eviction_observations: Vec::new(),
+                };
+            }
             let result = cache.record_access_with_policy(
                 key,
                 size_bytes,
@@ -3545,7 +4193,8 @@ impl HostingManager {
 
     /// Snapshot the hosting cache's aggregate resource gauges (budget, current
     /// bytes, contract count, budget-triggered eviction count) under a single
-    /// read lock, for the per-node `RouterSnapshot` telemetry (A2).
+    /// read lock (tests; production callers use [`Self::hosting_telemetry_snapshot`]).
+    #[cfg(test)]
     pub(crate) fn hosting_cache_stats(&self) -> HostingCacheStats {
         self.hosting_cache.read().stats()
     }
@@ -3558,7 +4207,7 @@ impl HostingManager {
     ) -> Vec<HostingContractScore> {
         self.hosting_cache
             .read()
-            .eviction_ordered_scores(own_location)
+            .eviction_ordered_scores(own_location, |key| self.contract_in_use(key))
     }
 
     /// Whether the over-budget sweep would evict `score`'s contract in the
@@ -3752,9 +4401,134 @@ impl HostingManager {
         self.sweep_expired_hosting_unified(&ContractCostSnapshot::default(), None)
     }
 
+    /// Exact count of currently hosted Tier-0 (unsubscribed) contracts.
+    #[cfg(test)]
+    pub(crate) fn tier0_contract_count(&self) -> u64 {
+        self.hosting_cache
+            .read()
+            .count_tier0(|key| self.local_and_downstream_counts(key))
+    }
+
+    /// Test/sim helper: override the target Tier-0 count bound. When
+    /// `hold_existing` is true, holds the currently hosted Tier-0 count and
+    /// starts [`STARTUP_SHRINK_GRACE`] just like an upgraded node restoring
+    /// an over-bound set from storage; when false, installs `cap` immediately.
+    pub(crate) fn configure_tier0_count_cap_for_test(&self, cap: u64, hold_existing: bool) {
+        self.tier0_count_cap.store(cap, Ordering::Relaxed);
+        let mut cache = self.hosting_cache.write();
+        if hold_existing {
+            let current_tier0 = cache.count_tier0(|key| self.local_and_downstream_counts(key));
+            cache.set_tier0_count_cap(current_tier0.max(cap));
+            *self.startup_grace_until.lock() = Some(self.time_source.now() + STARTUP_SHRINK_GRACE);
+        } else {
+            cache.set_tier0_count_cap(cap);
+        }
+    }
+
+    /// If a batch of subscription expirations, a client disconnect, or a batch
+    /// delegate unregistration (`remove_delegate_subscriptions`) pushed
+    /// Tier-0 count above the installed ceiling, raise the installed ceiling up
+    /// to `min(current_tier0, MAX_RUNTIME_TIER0_HOLD_CAP)` so a mid-minute
+    /// write does not bulk-shed the newly-unsubscribed excess before the next
+    /// 60 s sweep paces it down, while never letting runtime churn inflate the
+    /// cap past `MAX_CACHED_INTEREST_HASHES_PER_PEER` (16,384).
+    ///
+    /// Called with `hosting_cache.write()` already held so no concurrent writer
+    /// can observe newly-unsubscribed contracts before the hold is installed.
+    fn hold_excess_tier0_count_locked<T: TimeSource>(&self, cache: &mut HostingCache<T>) {
+        let installed = cache.tier0_count_cap();
+        if (cache.len() as u64) <= installed {
+            return;
+        }
+        let current_tier0 = cache.count_tier0(|key| self.local_and_downstream_counts(key));
+        let capped = current_tier0.min(MAX_RUNTIME_TIER0_HOLD_CAP);
+        if capped > installed {
+            cache.set_tier0_count_cap(capped);
+        }
+    }
+
+    /// Start the [`STARTUP_SHRINK_GRACE`] for the restored set and, when it is
+    /// above its configured budget or Tier-0 count bound, the startup hold,
+    /// recording the budget the hold deferred (so the sweep can end the hold
+    /// when no disk recompute runs). Both loaders call this; keeping it in one
+    /// place is what lets the redb behavioural tests cover the sqlite loader too.
+    fn hold_restored_state<T: TimeSource>(&self, cache: &mut HostingCache<T>) {
+        if let Some(target) = hold_restored_state_until_paced(cache) {
+            self.startup_hold_target.store(target, Ordering::Relaxed);
+        }
+        hold_restored_tier0_count_until_paced(cache, self.tier0_count_cap.load(Ordering::Relaxed));
+        *self.startup_grace_until.lock() = Some(self.time_source.now() + STARTUP_SHRINK_GRACE);
+    }
+
+    /// Whether a restored set is still within [`STARTUP_SHRINK_GRACE`].
+    fn in_startup_grace(&self) -> bool {
+        let until = *self.startup_grace_until.lock();
+        until.is_some_and(|until| self.time_source.now() < until)
+    }
+
+    /// End the startup grace now, for tests that check pacing itself.
+    #[cfg(test)]
+    pub(crate) fn end_startup_grace_for_test(&self) {
+        *self.startup_grace_until.lock() = None;
+    }
+
+    /// Step the installed Tier-0 count ceiling down toward `self.tier0_count_cap`
+    /// by at most one pace step per sweep (`ceil(tier0_count / 32)`).
+    ///
+    /// During [`STARTUP_SHRINK_GRACE`], never sheds restored contracts, but
+    /// tightens the installed ceiling as subscriptions re-register so new
+    /// transit offers cannot backfill the freed-up excess above `target`.
+    fn pace_tier0_count_cap<T: TimeSource>(&self, cache: &mut HostingCache<T>) {
+        let target = self.tier0_count_cap.load(Ordering::Relaxed);
+        let installed = cache.tier0_count_cap();
+        // When `installed <= target`, both branches below collapse to `target`
+        // for every `current_tier0` (`target.min(c).max(target) == target` and
+        // `paced_tier0_count_cap(target, c.min(installed)) == target`). Skip
+        // the O(N) `count_tier0` scan on steady-state subscribed-heavy nodes.
+        if installed <= target {
+            if installed < target {
+                cache.set_tier0_count_cap(target);
+            }
+            return;
+        }
+        let current_tier0 = cache.count_tier0(|key| self.local_and_downstream_counts(key));
+        // Clamp `current_tier0` by `installed` in both branches so a sweep can
+        // only step `installed` downward (or up to `target` if `target` was
+        // raised), never back up above `MAX_RUNTIME_TIER0_HOLD_CAP` or above
+        // `target` after single-contract unsubscribes.
+        let next = if self.in_startup_grace() {
+            installed.min(current_tier0).max(target)
+        } else {
+            paced_tier0_count_cap(target, current_tier0.min(installed))
+        };
+        cache.set_tier0_count_cap(next);
+    }
+
+    /// Step a startup hold ([`hold_restored_state_until_paced`]) down toward
+    /// the budget it deferred, one pace step per sweep, and clear it once the
+    /// held bytes fit. A no-op once a disk recompute has run (it clears the
+    /// hold and paces from its own target), so this only matters when no
+    /// recompute ever runs: a sqlite build, or a tracker that never seeds.
+    /// It does not read free disk: on that path there is no disk tracker to
+    /// read it from, so it always paces.
+    fn pace_down_startup_hold<T: TimeSource>(&self, cache: &mut HostingCache<T>) {
+        let target = self.startup_hold_target.load(Ordering::Relaxed);
+        if target == NO_STARTUP_HOLD || self.in_startup_grace() {
+            return;
+        }
+        let held = cache.current_bytes();
+        if held <= target {
+            cache.set_budget_bytes(target);
+            self.startup_hold_target
+                .store(NO_STARTUP_HOLD, Ordering::Relaxed);
+            return;
+        }
+        cache.set_budget_bytes(paced_state_budget(target, held, true));
+    }
+
     /// Unified periodic hosting sweep (#6636): refreshes neighbour summary
     /// bytes, updates per-contract ongoing cost rates and empirical-Bayes
-    /// read-rate priors, runs the single 5-axis Lagrangian dual eviction solver,
+    /// read-rate priors, runs the single 6-axis Lagrangian dual eviction solver,
     /// cleans zero-subscriber leases atomically under the cache write lock,
     /// tears down any last-resort subscribed victims, and removes persisted
     /// metadata.
@@ -3768,6 +4542,8 @@ impl HostingManager {
         let alt_snapshot = self.alt_retrievability.read().clone();
         let evicted = {
             let mut cache_guard = self.hosting_cache.write();
+            self.pace_down_startup_hold(&mut cache_guard);
+            self.pace_tier0_count_cap(&mut cache_guard);
             cache_guard.set_alt_retrievability(alt_snapshot);
             let evicted = cache_guard.sweep_unified(
                 |key| self.local_and_downstream_counts(key),
@@ -4195,10 +4971,10 @@ impl HostingManager {
                 // WRONG one there: local-mode UPDATE wrote the client's key
                 // verbatim, so `fdev update`'s all-zero placeholder landed here.
                 // Restoring that gives a hosting-cache key whose code half is
-                // zeros, and `ContractStore::remove_contract` derives the blob
-                // path from `key.code_hash()` — so eviction never reclaims the
-                // real `.wasm` and the row stays wrong across every subsequent
-                // restart. Resolving here repairs that corpus in place; the
+                // zeros, and the row stays wrong across every subsequent
+                // restart. (`ContractStore::remove_contract` resolves the code
+                // hash from its own index, so eviction still reclaims the real
+                // `.wasm`.) Resolving here repairs that corpus in place; the
                 // persisted hash remains the fallback for an instance the
                 // contract store has no row for.
                 let code_hash = code_hash_lookup(&instance_id)
@@ -4294,6 +5070,25 @@ impl HostingManager {
         }
 
         let total_loaded = loaded + migrated;
+        self.hold_restored_state(&mut cache);
+        let restored_bytes = cache.current_bytes();
+        drop(cache);
+
+        // Raise any lowered compaction-marker held baseline up to
+        // `restored_bytes` (an O(1) read-only no-op in steady state when the
+        // stored baseline is already >= `restored_bytes` or absent). Calling
+        // unconditionally (not only when `migrated > 0`) both recovers after a
+        // crash between persisting migrated rows and updating the marker and
+        // keeps the baseline accurate if hosted state grew inside the 1.25x
+        // regrowth window before a later trim (#5853).
+        if let Err(e) = storage.raise_compaction_marker_held_bytes(restored_bytes) {
+            tracing::warn!(
+                error = %e,
+                migrated_legacy = migrated,
+                restored_bytes,
+                "Failed to raise compaction marker held baseline after loading hosted state"
+            );
+        }
 
         if migrated > 0 || migration_failures > 0 {
             tracing::info!(
@@ -4301,13 +5096,13 @@ impl HostingManager {
                 migrated_legacy = migrated,
                 migration_failures = migration_failures,
                 total_contracts = total_loaded,
-                total_bytes = cache.current_bytes(),
+                total_bytes = restored_bytes,
                 "Loaded hosting cache from storage (with legacy migration)"
             );
         } else {
             tracing::info!(
                 loaded_contracts = total_loaded,
-                total_bytes = cache.current_bytes(),
+                total_bytes = restored_bytes,
                 "Loaded hosting cache from storage"
             );
         }
@@ -4357,10 +5152,10 @@ impl HostingManager {
                 // WRONG one there: local-mode UPDATE wrote the client's key
                 // verbatim, so `fdev update`'s all-zero placeholder landed here.
                 // Restoring that gives a hosting-cache key whose code half is
-                // zeros, and `ContractStore::remove_contract` derives the blob
-                // path from `key.code_hash()` — so eviction never reclaims the
-                // real `.wasm` and the row stays wrong across every subsequent
-                // restart. Resolving here repairs that corpus in place; the
+                // zeros, and the row stays wrong across every subsequent
+                // restart. (`ContractStore::remove_contract` resolves the code
+                // hash from its own index, so eviction still reclaims the real
+                // `.wasm`.) Resolving here repairs that corpus in place; the
                 // persisted hash remains the fallback for an instance the
                 // contract store has no row for.
                 let code_hash = code_hash_lookup(&instance_id)
@@ -4456,6 +5251,7 @@ impl HostingManager {
         }
 
         let total_loaded = loaded + migrated;
+        self.hold_restored_state(&mut cache);
 
         if migrated > 0 || migration_failures > 0 {
             tracing::info!(
@@ -6996,6 +7792,94 @@ mod tests {
         );
     }
 
+    /// Regression for #5853 startup ordering: if a node crashed between
+    /// synchronous `HOSTING_METADATA_TABLE` removal and async `STATE_TABLE`
+    /// deletion, `ReDb::new` may have refreshed `settled_held_bytes` down to
+    /// the remaining metadata sum on `NotWorthwhile` before `load_from_storage`
+    /// resurrected those rows. Migrating them back must raise the marker's
+    /// held baseline so later real eviction still lifts the marker.
+    #[cfg(feature = "redb")]
+    #[tokio::test]
+    async fn load_from_storage_raises_compaction_marker_held_bytes_when_migrating() {
+        use freenet_stdlib::prelude::WrappedState;
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let storage = crate::contract::storages::ReDb::new(temp_dir.path())
+            .await
+            .unwrap();
+
+        let kept = make_contract_key(90);
+        let resurrected = make_contract_key(91);
+
+        // `kept` has both state and metadata (500 bytes).
+        storage
+            .store_state_sync(&kept, WrappedState::new(vec![0x11; 500]))
+            .unwrap();
+        storage
+            .store_hosting_metadata(
+                &kept,
+                crate::contract::storages::HostingMetadata::new(
+                    1_700_000_000_000,
+                    1,
+                    500,
+                    **kept.code_hash(),
+                    false,
+                ),
+            )
+            .unwrap();
+
+        // `resurrected` still has state (1500 bytes) but lost its metadata row
+        // before a crash.
+        storage
+            .store_state_sync(&resurrected, WrappedState::new(vec![0x22; 1500]))
+            .unwrap();
+
+        // Simulate `ReDb::new` having refreshed the marker down to 500 bytes.
+        storage.test_set_compaction_marker(20_000, Some(500));
+
+        let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+        let loaded = manager
+            .load_from_storage(&storage, |id| {
+                if *id == *resurrected.id() {
+                    Some(*resurrected.code_hash())
+                } else if *id == *kept.id() {
+                    Some(*kept.code_hash())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(loaded, 2);
+        assert_eq!(
+            storage.test_compaction_marker_held_bytes(),
+            Some(2_000),
+            "migrating resurrected rows must raise settled_held_bytes to restored total"
+        );
+
+        // Steady-state restart (`migrated == 0`) with a lowered marker must
+        // also self-heal (e.g. crash after persisting migrated rows, or growth
+        // within the 1.25x regrowth window followed by restart).
+        storage.test_set_compaction_marker(20_000, Some(800));
+        let manager2 = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+        let loaded2 = manager2
+            .load_from_storage(&storage, |id| {
+                if *id == *resurrected.id() {
+                    Some(*resurrected.code_hash())
+                } else if *id == *kept.id() {
+                    Some(*kept.code_hash())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(loaded2, 2);
+        assert_eq!(
+            storage.test_compaction_marker_held_bytes(),
+            Some(2_000),
+            "even with migrated == 0, load_from_storage must raise a stale lower settled_held_bytes"
+        );
+    }
+
     /// #4612 producer bound: `max_fetches` caps the fetches emitted per sweep
     /// (the #4440/#4610 lesson — never an unbounded producer). Contracts left
     /// over are NOT counted as attempts and get picked up by a later sweep.
@@ -8009,6 +8893,128 @@ mod tests {
     // =========================================================================
     // Downstream Subscriber Limit Tests
     // =========================================================================
+
+    fn hosted_manager_with_clock(
+        seed: u8,
+    ) -> (
+        HostingManager,
+        crate::util::time_source::SharedMockTimeSource,
+        ContractKey,
+    ) {
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        let manager = HostingManager::with_time_source(
+            DEFAULT_HOSTING_BUDGET_BYTES,
+            std::sync::Arc::new(clock.clone()),
+        );
+        let contract = make_contract_key(seed);
+        manager.record_contract_access(contract, 100, AccessType::Get, HostingCause::Other);
+        (manager, clock, contract)
+    }
+
+    /// The hosted-only insert registers nothing for a contract that is not in
+    /// the hosting cache.
+    #[test]
+    fn add_downstream_subscriber_if_hosted_refuses_an_unhosted_contract() {
+        let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+        let contract = make_contract_key(70);
+        assert!(
+            manager
+                .add_downstream_subscriber_if_hosted(&contract, make_peer_key(1))
+                .is_none()
+        );
+        assert!(!manager.has_downstream_subscribers(&contract));
+    }
+
+    /// A renewal of a tracked peer returns `Renewal` and refreshes its lease.
+    #[test]
+    fn add_downstream_subscriber_if_hosted_renewal_refreshes_the_lease() {
+        let (manager, clock, contract) = hosted_manager_with_clock(71);
+        let peer = make_peer_key(2);
+        assert_eq!(
+            manager.add_downstream_subscriber_if_hosted(&contract, peer.clone()),
+            Some(AddSubscriberOutcome::NewAdd)
+        );
+        let first = manager.downstream_subscribers.get(&contract).unwrap()[&peer];
+        clock.advance_time(Duration::from_secs(60));
+        assert_eq!(
+            manager.add_downstream_subscriber_if_hosted(&contract, peer.clone()),
+            Some(AddSubscriberOutcome::Renewal)
+        );
+        let second = manager.downstream_subscribers.get(&contract).unwrap()[&peer];
+        assert!(second > first, "the renewal must refresh the lease");
+        assert_eq!(
+            manager.downstream_subscribers.get(&contract).unwrap().len(),
+            1
+        );
+    }
+
+    /// At the per-contract cap a new peer is rejected, while an already
+    /// tracked peer still renews.
+    #[test]
+    fn add_downstream_subscriber_if_hosted_enforces_the_cap() {
+        let (manager, _clock, contract) = hosted_manager_with_clock(72);
+        let peer_for = |i: usize| {
+            PeerKey(crate::transport::TransportPublicKey::from_bytes({
+                let mut bytes = [0u8; 32];
+                bytes[0] = (i & 0xFF) as u8;
+                bytes[1] = ((i >> 8) & 0xFF) as u8;
+                bytes
+            }))
+        };
+        for i in 0..MAX_DOWNSTREAM_SUBSCRIBERS_PER_CONTRACT {
+            assert_eq!(
+                manager.add_downstream_subscriber_if_hosted(&contract, peer_for(i)),
+                Some(AddSubscriberOutcome::NewAdd),
+                "peer {i} is within the cap"
+            );
+        }
+        assert_eq!(
+            manager.add_downstream_subscriber_if_hosted(
+                &contract,
+                peer_for(MAX_DOWNSTREAM_SUBSCRIBERS_PER_CONTRACT)
+            ),
+            Some(AddSubscriberOutcome::Rejected)
+        );
+        assert_eq!(
+            manager.downstream_subscribers.get(&contract).unwrap().len(),
+            MAX_DOWNSTREAM_SUBSCRIBERS_PER_CONTRACT
+        );
+        assert_eq!(
+            manager.add_downstream_subscriber_if_hosted(&contract, peer_for(0)),
+            Some(AddSubscriberOutcome::Renewal),
+            "a tracked peer still renews at the cap"
+        );
+    }
+
+    /// A new subscriber clears the abandonment marker; a renewal does not
+    /// need to.
+    #[test]
+    fn add_downstream_subscriber_if_hosted_new_add_clears_abandonment() {
+        let (manager, _clock, contract) = hosted_manager_with_clock(73);
+        let first = make_peer_key(3);
+        manager.add_downstream_subscriber_if_hosted(&contract, first.clone());
+        assert!(manager.remove_downstream_subscriber(&contract, &first));
+        assert!(
+            manager
+                .hosted_entry_for_test(&contract)
+                .expect("hosted")
+                .abandoned_at
+                .is_some(),
+            "precondition: losing the last subscriber records abandonment"
+        );
+        assert_eq!(
+            manager.add_downstream_subscriber_if_hosted(&contract, make_peer_key(4)),
+            Some(AddSubscriberOutcome::NewAdd)
+        );
+        assert!(
+            manager
+                .hosted_entry_for_test(&contract)
+                .expect("hosted")
+                .abandoned_at
+                .is_none(),
+            "a new subscriber re-enters active subscription"
+        );
+    }
 
     #[test]
     fn test_downstream_subscriber_limit_enforced() {
@@ -9042,7 +10048,7 @@ mod tests {
     ///
     /// 1. An explicit value far ABOVE the RAM-scaled default's 1 GiB clamp
     ///    survives the 60s recompute, bounded only by the disk budget — and the
-    ///    32 GiB `--max-hosting-disk` default still caps it, which is why the
+    ///    disk cap still caps it, which is why the
     ///    help text tells an operator to keep the state budget below the disk
     ///    budget rather than assume the flag alone is the limit.
     /// 2. Raising it does NOT move the contract-COUNT limit, in either
@@ -9081,7 +10087,8 @@ mod tests {
         assert_eq!(donor.hosting_budget_bytes(), 20 * GIB);
 
         // (1b) The same kind of contribution under the DEFAULT disk cap is
-        // capped at 32 GiB — the disk budget, not the state flag, is the limit.
+        // capped at the 32 GiB server default disk cap: the disk budget, not
+        // the state flag, is the limit.
         let capped = HostingManager::new(100 * GIB);
         capped.configure_disk_budget(0.5, DEFAULT_MAX_HOSTING_DISK_BYTES);
         capped.seed_disk_tracker_for_test([(make_contract_key(2), GIB)]);
@@ -9178,8 +10185,10 @@ mod tests {
             disk_budget.saturating_sub(non_state),
             "effective state budget must equal disk_budget - (wasm_bytes + compile_cache_bytes)"
         );
-        // Any state total <= eff must pass admit_state_write against disk_budget,
-        // while headroom + 1 rejects (exact zero dead-band boundary).
+        // Any state total <= eff must pass admit_state_write. Admission then
+        // allows exactly WRITE_ADMISSION_HEADROOM_BYTES more (the mount has
+        // 1 GiB free), which the next eviction sheds back to eff, and refuses
+        // one byte past that.
         let headroom = eff.saturating_sub(stats.state_bytes);
         assert!(
             manager
@@ -9189,9 +10198,21 @@ mod tests {
         );
         assert!(
             manager
-                .admit_state_write(&make_contract_key(2), headroom + 1)
+                .admit_state_write(
+                    &make_contract_key(2),
+                    headroom + WRITE_ADMISSION_HEADROOM_BYTES
+                )
+                .is_ok(),
+            "admission allows the write headroom past the budget"
+        );
+        assert!(
+            manager
+                .admit_state_write(
+                    &make_contract_key(2),
+                    headroom + WRITE_ADMISSION_HEADROOM_BYTES + 1
+                )
                 .is_err(),
-            "headroom + 1 must cross disk_budget, confirming zero dead-band"
+            "one byte past budget + write headroom is refused"
         );
 
         // Explicit `--max-hosting-storage` smaller than `disk_budget - non_state` still caps `eff`.
@@ -9227,8 +10248,9 @@ mod tests {
 
     /// Transient free-disk dips (1 or 2 ticks, even immediately following slow
     /// downward drift) must not drop the installed state eviction budget, while
-    /// `disk_budget_bytes` (the pre-write admission gate) immediately reflects
-    /// the tighter disk and upward recoveries take effect immediately.
+    /// `disk_budget_bytes` (which the pre-write admission gate builds on)
+    /// immediately reflects the tighter disk and upward recoveries take effect
+    /// immediately.
     #[test]
     fn downward_disk_budget_shrink_debounces_transient_dips_and_drift() {
         const MIB: u64 = 1024 * 1024;
@@ -9416,6 +10438,61 @@ mod tests {
             swept.expired.is_empty(),
             "zero hosted contracts should be evicted after compile-cache reclaim"
         );
+    }
+
+    /// On a node with free disk, admission runs [`WRITE_ADMISSION_HEADROOM_BYTES`]
+    /// past the disk budget, so a node inside that headroom is not wedged and
+    /// must keep its compile cache. Just past it, the cache is pruned.
+    #[test]
+    fn compile_cache_prune_waits_for_the_admission_headroom() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let cap = 256 * MIB;
+        let available = 2 * GIB;
+        let run = |compile_cache: u64| -> u64 {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let contracts_dir = tmp.path().join("contracts");
+            let cache_dir = tmp.path().join("wasmtime-cache");
+            let modules_dir = cache_dir.join("modules").join("wasmtime-48.0.10");
+            std::fs::create_dir_all(&contracts_dir).unwrap();
+            std::fs::create_dir_all(&modules_dir).unwrap();
+            let now = std::time::SystemTime::now();
+            let mk_sparse = |path: &std::path::Path, bytes: u64| {
+                let f = std::fs::File::create(path).unwrap();
+                f.set_len(bytes).unwrap();
+                f.set_modified(now - std::time::Duration::from_secs(3600))
+                    .unwrap();
+            };
+            mk_sparse(&contracts_dir.join("blob.wasm"), 20 * MIB);
+            for i in 0..(compile_cache / (8 * MIB)) {
+                mk_sparse(&modules_dir.join(format!("headroommod{i:03}")), 8 * MIB);
+            }
+            let manager = HostingManager::new(DEFAULT_MAX_HOSTING_DISK_BYTES);
+            manager.configure_disk_budget(0.5, cap);
+            manager.configure_disk_tracker(HostingDiskPaths {
+                contracts_dir,
+                wasmtime_cache_dir: cache_dir,
+                db_dir: tmp.path().join("db"),
+                webapp_cache_dir: tmp.path().join("webapp"),
+            });
+            let k1 = make_contract_key(1);
+            manager.record_contract_access(k1, 10 * MIB, AccessType::Put, HostingCause::Other);
+            manager.seed_configured_disk_tracker_for_test([(k1, 10 * MIB)]);
+            manager.recompute_effective_budget(available);
+            let mut removed = 0;
+            for _ in 0..4 {
+                removed += manager
+                    .reclaim_compile_cache_before_budget_shrink_at(available, now)
+                    .files_removed;
+                manager.recompute_effective_budget(available);
+            }
+            removed
+        };
+        // 10 MiB state + 20 MiB code + 240 MiB cache = 270 MiB: over the
+        // 256 MiB budget, inside the headroom.
+        assert_eq!(run(240 * MIB), 0, "inside the headroom nothing is wedged");
+        // 10 + 20 + 320 = 350 MiB: past budget + headroom (320 MiB).
+        assert!(run(320 * MIB) > 0, "past the headroom the cache is pruned");
     }
 
     /// Big-Picture #1 / Skeptical #3 regression: when `current_state <= 16 MiB`
@@ -9814,12 +10891,21 @@ mod tests {
     /// End to end from the memory limit to how many contracts a node keeps
     /// (#5647, #6636): a 2 GiB limit installs a 256 MiB budget at 1/8 RAM, and
     /// the unified solver enforces the resident memory ceiling immediately on
-    /// sweep (no legacy 150s debounce or #6635 rate cap).
+    /// sweep (no legacy 150s debounce or #6635 rate cap). In production on
+    /// hosts with at least 1 GiB of RAM, `Tier0ContractCount` (8,192) binds
+    /// ahead of resident memory for unsubscribed tiny contracts, leaving
+    /// resident memory to bound subscribed sets and neighbour summary overhead;
+    /// this test lifts the Tier-0 count cap to isolate the resident-memory
+    /// ceiling directly.
     #[test]
     fn memory_limit_sets_how_many_tiny_contracts_are_kept() {
         const GIB: u64 = 1024 * 1024 * 1024;
         let clock = crate::util::time_source::SharedMockTimeSource::new();
         let manager = HostingManager::with_time_source(GIB, std::sync::Arc::new(clock.clone()));
+        // Isolate the resident-memory axis: `kept` (32,768) exceeds the 8,192
+        // Tier-0 count bound, which would otherwise pace this unsubscribed set
+        // down before testing the 256 MiB resident-memory ceiling directly.
+        manager.configure_tier0_count_cap_for_test(u64::MAX, false);
         let installed = manager.recompute_resident_overhead_budget(2 * GIB);
         assert_eq!(installed, 256 * 1024 * 1024);
 
@@ -10432,9 +11518,9 @@ mod restore_code_hash_repair_tests {
     //! A pre-fix binary could put a WRONG hash there — local-mode UPDATE wrote
     //! the client's key verbatim, so `fdev update`'s all-zero placeholder
     //! landed in the row. Restoring that verbatim gives a hosting-cache key
-    //! whose code half is zeros, and `ContractStore::remove_contract` derives
-    //! the blob path from `key.code_hash()`, so eviction never reclaims the
-    //! real `.wasm` and the bad row survives every subsequent restart.
+    //! whose code half is zeros, and the bad row survives every subsequent
+    //! restart. (`ContractStore::remove_contract` resolves the code hash from
+    //! its own index, so eviction reclaims the real `.wasm` either way.)
     //!
     //! So the load path must prefer the contract store's instance->code row.
     //! These tests are the guard for that, and they need no WASM engine: the
@@ -10487,7 +11573,7 @@ mod restore_code_hash_repair_tests {
             restored.code_hash(),
             &CodeHash::new(REAL_CODE_HASH),
             "the persisted placeholder must be repaired from the contract index, \
-             or eviction computes the blob path from zeros and leaks the .wasm"
+             or the restored hosting-cache key keeps an all-zero code hash"
         );
     }
 
@@ -10801,6 +11887,1815 @@ mod restore_code_hash_repair_tests {
             snap.evictions_by_reason
                 [super::observation::EvictionObservationReason::DiskBytes.index()],
             1
+        );
+    }
+}
+
+/// A node whose hosted state is far above its budget, the shape of a desktop
+/// peer upgrading from the 32 GiB to the 5 GiB default disk cap, must shed the
+/// excess a pace step per sweep, never in one pass, lowest value first, and
+/// keep its own subscriptions and its write path working throughout.
+///
+/// Scaled down (1 GiB cap, 4000 MiB restored) so it runs quickly; the pacing
+/// arithmetic is the production one.
+#[cfg(all(test, feature = "redb"))]
+mod shrink_pacing_tests {
+    use freenet_stdlib::prelude::{CodeHash, ContractInstanceId, ContractKey};
+
+    use super::{
+        AccessType, HostingCause, HostingManager, SHRINK_PACE_DIVISOR,
+        SHRINK_PACE_MIN_FREE_DISK_BYTES, SHRINK_PACE_MIN_STEP_BYTES, STARTUP_SHRINK_GRACE,
+        WRITE_ADMISSION_HEADROOM_BYTES, paced_state_budget, short_disk_state_budget,
+        shrink_may_be_paced,
+    };
+    use crate::contract::storages::{HostingMetadata, Storage};
+
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    const CONTRACT_BYTES: u64 = 10 * MIB;
+    const CODE: [u8; 32] = [0xCD; 32];
+
+    fn key(i: u32) -> ContractKey {
+        let mut id = [0u8; 32];
+        id[..4].copy_from_slice(&i.to_be_bytes());
+        id[31] = 0x5A;
+        ContractKey::from_id_and_code(ContractInstanceId::new(id), CodeHash::new(CODE))
+    }
+
+    fn held_bytes(manager: &HostingManager) -> u64 {
+        manager
+            .hosting_contract_keys()
+            .iter()
+            .map(|k| manager.hosting_contract_size(k))
+            .sum()
+    }
+
+    /// A node restored with `count` contracts of [`CONTRACT_BYTES`] against a
+    /// configured state and disk cap of `cap`, as a restart after the upgrade
+    /// builds it: the cap from config, the hosted set from the persisted
+    /// hosting metadata via the production `load_from_storage`.
+    async fn restored_node(dir: &tempfile::TempDir, count: u32, cap: u64) -> HostingManager {
+        restored_node_with_caps(dir, count, cap, cap).await
+    }
+
+    /// Storage holding `count` hosted contracts of [`CONTRACT_BYTES`], key `i`
+    /// accessed `i` seconds ago, so a higher index ranks lower.
+    async fn restored_storage(dir: &tempfile::TempDir, count: u32) -> Storage {
+        let storage = Storage::new(dir.path()).await.expect("create storage");
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        for i in 0..count {
+            // Distinct ages so recency differs across contracts.
+            let meta =
+                HostingMetadata::new(now_ms - u64::from(i) * 1000, 0, CONTRACT_BYTES, CODE, false);
+            storage
+                .store_hosting_metadata(&key(i), meta)
+                .expect("store hosting metadata");
+        }
+        storage
+    }
+
+    /// As [`restored_node`], with the state cap (`max-hosting-storage`) and
+    /// the disk cap (`max-hosting-disk`) set separately.
+    async fn restored_node_with_caps(
+        dir: &tempfile::TempDir,
+        count: u32,
+        state_cap: u64,
+        disk_cap: u64,
+    ) -> HostingManager {
+        let storage = restored_storage(dir, count).await;
+        let manager = HostingManager::new(state_cap);
+        manager.configure_disk_budget(0.5, disk_cap);
+        manager
+            .load_from_storage(&storage, |_| Some(CodeHash::new(CODE)))
+            .expect("load must succeed");
+        // These tests check the pacing itself; the grace before it has its
+        // own test.
+        manager.end_startup_grace_for_test();
+        manager
+    }
+
+    /// Recompute once with plenty of free disk and assert the installed budget
+    /// is one pace step down from the restored bytes, not the target.
+    fn assert_first_recompute_is_paced(manager: &HostingManager, target: u64, why: &str) {
+        manager.seed_disk_tracker_for_test(
+            manager
+                .hosting_contract_keys()
+                .into_iter()
+                .map(|k| (k, CONTRACT_BYTES)),
+        );
+        let held = held_bytes(manager);
+        let installed = manager
+            .recompute_effective_budget(100 * GIB)
+            .expect("seeded tracker");
+        assert_eq!(
+            installed,
+            paced_state_budget(target, held, true),
+            "{why}: the shrink must be paced (installed {installed}, target {target}, held {held})"
+        );
+        assert!(installed > target, "{why}: one step, not the whole excess");
+    }
+
+    /// `max-hosting-storage` alone binds: the disk budget (half of about
+    /// 104 GiB) is far under a 1 TiB disk cap, so only the state cap makes
+    /// this a cap-driven shrink.
+    #[tokio::test]
+    async fn a_shrink_driven_by_the_state_cap_alone_is_paced() {
+        let dir = crate::util::tests::get_temp_dir();
+        let manager = restored_node_with_caps(&dir, 400, GIB, 1024 * GIB).await;
+        assert_first_recompute_is_paced(&manager, GIB, "state cap binds, disk cap does not");
+    }
+
+    /// `max-hosting-disk` alone binds: the state cap (1 TiB) is far above the
+    /// disk-derived state ceiling, so only the disk cap makes this a
+    /// cap-driven shrink.
+    #[tokio::test]
+    async fn a_shrink_driven_by_the_disk_cap_alone_is_paced() {
+        let dir = crate::util::tests::get_temp_dir();
+        let manager = restored_node_with_caps(&dir, 400, 1024 * GIB, GIB).await;
+        assert_first_recompute_is_paced(&manager, GIB, "disk cap binds, state cap does not");
+    }
+
+    /// Both production loaders (redb and sqlite) must hold a restored set
+    /// above its budget, or a write before the first sweep sheds the excess
+    /// in one pass. The sqlite build does not run this module, so pin the call
+    /// in both loader bodies from the source. The call is one helper that
+    /// also records the hold and starts the grace, so the behavioural tests of
+    /// the redb loader cover what the sqlite loader runs.
+    #[test]
+    fn both_loaders_hold_a_restored_set_above_its_budget() {
+        let src = include_str!("hosting.rs");
+        // Production code only: stop at this module, so the pin cannot match
+        // its own literals below.
+        let prod = &src[..src
+            .find("mod shrink_pacing_tests {")
+            .expect("this module is in hosting.rs")];
+        let sig = "    pub fn load_from_storage<F>(";
+        let async_sig = "    pub async fn load_from_storage<F>(";
+        let call = "self.hold_restored_state(&mut cache);";
+        let mut bodies = 0;
+        for start in prod
+            .match_indices(sig)
+            .chain(prod.match_indices(async_sig))
+            .map(|(i, _)| i)
+        {
+            let body = &prod[start..];
+            let end = body
+                .find("\n    }\n")
+                .expect("a method body ends with a closing brace at method indent");
+            let body = &body[..end];
+            let called = body.lines().any(|l| l.trim_start().starts_with(call));
+            assert!(
+                called,
+                "a load_from_storage body does not hold restored state:\n{body}"
+            );
+            bodies += 1;
+        }
+        assert_eq!(bodies, 2, "expected the redb and the sqlite loader");
+    }
+
+    /// At restart no subscription is live yet, and tier comes only from live
+    /// subscriptions, so a shrink starting at once would rank the contracts
+    /// the user was subscribed to as unsubscribed and shed them among the
+    /// first. A restored set is kept whole for one subscription lease; the
+    /// subscriptions re-register within it, and the shrink that follows keeps
+    /// them.
+    #[tokio::test]
+    async fn a_restored_set_is_kept_whole_until_subscriptions_can_re_register() {
+        let dir = crate::util::tests::get_temp_dir();
+        let count = 400u32;
+        let cap = GIB;
+        let storage = restored_storage(&dir, count).await;
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        let manager = HostingManager::with_time_source(cap, std::sync::Arc::new(clock.clone()));
+        manager.configure_disk_budget(0.5, cap);
+        manager
+            .load_from_storage(&storage, |_| Some(CodeHash::new(CODE)))
+            .expect("load must succeed");
+        manager.seed_disk_tracker_for_test(
+            manager
+                .hosting_contract_keys()
+                .into_iter()
+                .map(|k| (k, CONTRACT_BYTES)),
+        );
+        let restored = held_bytes(&manager);
+        // The oldest contracts rank lowest: shed first without the grace.
+        let subscribed: Vec<ContractKey> = (count - 20..count).map(key).collect();
+        let tick = std::time::Duration::from_secs(60);
+        let grace_ticks = STARTUP_SHRINK_GRACE.as_secs() / tick.as_secs();
+        for t in 1..grace_ticks {
+            clock.advance_time(tick);
+            if t == 3 {
+                // The user's client comes back a few minutes after restart.
+                for k in &subscribed {
+                    manager.add_client_subscription(k.id(), crate::client_events::ClientId::next());
+                }
+            }
+            manager
+                .recompute_effective_budget(100 * GIB)
+                .expect("seeded tracker");
+            manager.sweep_expired_hosting();
+            assert_eq!(
+                held_bytes(&manager),
+                restored,
+                "nothing may be shed within the grace (minute {t})"
+            );
+        }
+
+        clock.advance_time(2 * tick);
+        let mut sweeps = 0;
+        while held_bytes(&manager) > cap {
+            sweeps += 1;
+            assert!(sweeps <= 120, "the shrink did not converge after the grace");
+            let before = held_bytes(&manager);
+            let installed = manager
+                .recompute_effective_budget(100 * GIB)
+                .expect("seeded tracker");
+            assert!(installed < before, "after the grace the shrink proceeds");
+            let held_before: std::collections::HashSet<ContractKey> =
+                manager.hosting_contract_keys().into_iter().collect();
+            manager.sweep_expired_hosting();
+            let held_after: std::collections::HashSet<ContractKey> =
+                manager.hosting_contract_keys().into_iter().collect();
+            for gone in held_before.difference(&held_after) {
+                manager.record_state_removed(gone);
+            }
+            let step = (before / SHRINK_PACE_DIVISOR).max(SHRINK_PACE_MIN_STEP_BYTES);
+            assert!(
+                before - held_bytes(&manager) <= step + CONTRACT_BYTES,
+                "sweep {sweeps} shed more than one pace step"
+            );
+        }
+        for k in &subscribed {
+            assert!(
+                manager.is_hosting_contract(k),
+                "a subscription that re-registered within the grace must be kept"
+            );
+        }
+    }
+
+    /// A node restored on a mock clock, with the startup grace still running.
+    async fn restored_node_on_clock(
+        dir: &tempfile::TempDir,
+        count: u32,
+        state_cap: u64,
+        disk_cap: u64,
+    ) -> (
+        HostingManager,
+        crate::util::time_source::SharedMockTimeSource,
+    ) {
+        let storage = restored_storage(dir, count).await;
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        let manager =
+            HostingManager::with_time_source(state_cap, std::sync::Arc::new(clock.clone()));
+        manager.configure_disk_budget(0.5, disk_cap);
+        manager
+            .load_from_storage(&storage, |_| Some(CodeHash::new(CODE)))
+            .expect("load must succeed");
+        (manager, clock)
+    }
+
+    /// With no disk recompute (a sqlite build, or a tracker that never seeds)
+    /// only the sweep ends the startup hold, and it too must wait out the
+    /// grace before it sheds.
+    #[tokio::test]
+    async fn a_sweep_alone_keeps_a_restored_set_whole_during_the_grace() {
+        let dir = crate::util::tests::get_temp_dir();
+        let cap = GIB;
+        let (manager, clock) = restored_node_on_clock(&dir, 400, cap, cap).await;
+        let restored = held_bytes(&manager);
+        let tick = std::time::Duration::from_secs(60);
+        for t in 1..STARTUP_SHRINK_GRACE.as_secs() / tick.as_secs() {
+            clock.advance_time(tick);
+            manager.sweep_expired_hosting();
+            assert_eq!(
+                held_bytes(&manager),
+                restored,
+                "a sweep shed within the grace (minute {t})"
+            );
+        }
+        clock.advance_time(2 * tick);
+        manager.sweep_expired_hosting();
+        let after = held_bytes(&manager);
+        let step = (restored / SHRINK_PACE_DIVISOR).max(SHRINK_PACE_MIN_STEP_BYTES);
+        assert!(
+            after < restored,
+            "after the grace the sweep paces the hold down"
+        );
+        assert!(
+            restored - after <= step + CONTRACT_BYTES,
+            "after the grace the sweep sheds one pace step, not the excess"
+        );
+    }
+
+    /// The grace defers a paced shrink only. A node short of free disk is
+    /// not paced, so the grace must not hold its excess either.
+    #[tokio::test]
+    async fn a_node_short_of_disk_sheds_during_the_grace() {
+        let dir = crate::util::tests::get_temp_dir();
+        let cap = GIB;
+        let (manager, _clock) = restored_node_on_clock(&dir, 400, cap, cap).await;
+        manager.seed_disk_tracker_for_test(
+            manager
+                .hosting_contract_keys()
+                .into_iter()
+                .map(|k| (k, CONTRACT_BYTES)),
+        );
+        let restored = held_bytes(&manager);
+        let installed = manager
+            .recompute_effective_budget(SHRINK_PACE_MIN_FREE_DISK_BYTES - 1)
+            .expect("seeded tracker");
+        assert_eq!(
+            installed,
+            short_disk_state_budget(cap, restored, SHRINK_PACE_MIN_FREE_DISK_BYTES - 1),
+            "a disk-short node held its excess through the grace"
+        );
+        assert!(installed < restored);
+        manager.sweep_expired_hosting();
+        assert!(
+            held_bytes(&manager) <= installed,
+            "the disk's share goes at once"
+        );
+    }
+
+    /// A set restored under its configured cap can still be above its state
+    /// budget once code is subtracted from the disk cap. It gets the grace
+    /// too: without it the first recompute starts shedding before any
+    /// subscription has re-registered.
+    #[tokio::test]
+    async fn a_restored_set_under_its_cap_but_over_its_state_budget_gets_the_grace() {
+        let dir = crate::util::tests::get_temp_dir();
+        let count = 100u32;
+        let cap = GIB;
+        let (manager, clock) = restored_node_on_clock(&dir, count, cap, cap).await;
+        let restored = held_bytes(&manager);
+        assert!(
+            restored <= cap,
+            "the restored set is within the configured cap"
+        );
+        manager.seed_disk_tracker_for_test(
+            manager
+                .hosting_contract_keys()
+                .into_iter()
+                .map(|k| (k, CONTRACT_BYTES)),
+        );
+        // Code on disk lowers the state budget below what was restored.
+        manager.record_wasm_write(200 * MIB);
+        let tick = std::time::Duration::from_secs(60);
+        for t in 1..STARTUP_SHRINK_GRACE.as_secs() / tick.as_secs() {
+            clock.advance_time(tick);
+            manager
+                .recompute_effective_budget(100 * GIB)
+                .expect("seeded tracker");
+            manager.sweep_expired_hosting();
+            assert_eq!(
+                held_bytes(&manager),
+                restored,
+                "nothing may be shed within the grace (minute {t})"
+            );
+        }
+        clock.advance_time(2 * tick);
+        let installed = manager
+            .recompute_effective_budget(100 * GIB)
+            .expect("seeded tracker");
+        assert!(installed < restored, "after the grace the shrink starts");
+        manager.sweep_expired_hosting();
+        assert!(held_bytes(&manager) < restored);
+    }
+
+    /// The pace step is computed from what is held, so a second recompute
+    /// before any sweep installs the same budget, not a second step down.
+    #[tokio::test]
+    async fn a_recompute_without_a_sweep_does_not_step_twice() {
+        let dir = crate::util::tests::get_temp_dir();
+        let manager = restored_node(&dir, 400, GIB).await;
+        manager.seed_disk_tracker_for_test(
+            manager
+                .hosting_contract_keys()
+                .into_iter()
+                .map(|k| (k, CONTRACT_BYTES)),
+        );
+        let first = manager.recompute_effective_budget(100 * GIB);
+        let second = manager.recompute_effective_budget(100 * GIB);
+        assert!(first.is_some());
+        assert_eq!(first, second, "two recomputes with no sweep stepped twice");
+    }
+
+    #[test]
+    fn paced_state_budget_steps_down_and_passes_through_when_not_paced() {
+        // Nothing to shed: the target passes through.
+        assert_eq!(paced_state_budget(5 * GIB, 4 * GIB, true), 5 * GIB);
+        assert_eq!(paced_state_budget(5 * GIB, 5 * GIB, true), 5 * GIB);
+        // 20 GiB held against 5 GiB: one step of 20/32 GiB.
+        let held = 20 * GIB;
+        assert_eq!(
+            paced_state_budget(5 * GIB, held, true),
+            held - held / SHRINK_PACE_DIVISOR
+        );
+        // Exactly where the proportional step meets the minimum step.
+        let at_min = SHRINK_PACE_MIN_STEP_BYTES * SHRINK_PACE_DIVISOR;
+        assert_eq!(
+            paced_state_budget(MIB, at_min, true),
+            at_min - SHRINK_PACE_MIN_STEP_BYTES
+        );
+        // A small excess goes by the minimum step, not approached forever.
+        assert_eq!(
+            paced_state_budget(GIB, GIB + MIB, true),
+            GIB,
+            "an excess under one minimum step goes in one sweep"
+        );
+        assert_eq!(paced_state_budget(GIB - 1, GIB, true), GIB - 1);
+        assert_eq!(
+            paced_state_budget(MIB, 2 * GIB, true),
+            2 * GIB - SHRINK_PACE_MIN_STEP_BYTES
+        );
+        // Held below one minimum step with a zero target: no underflow.
+        assert_eq!(paced_state_budget(0, 64 * MIB, true), 0);
+        // Not paced: the target is installed as is.
+        assert_eq!(paced_state_budget(5 * GIB, held, false), 5 * GIB);
+    }
+
+    #[test]
+    fn short_disk_state_budget_sheds_the_shortfall_and_at_least_one_step() {
+        let floor = SHRINK_PACE_MIN_FREE_DISK_BYTES;
+        let held = 20 * GIB;
+        // Just under the floor: one proportional step.
+        assert_eq!(
+            short_disk_state_budget(5 * GIB, held, floor - 1),
+            held - held / SHRINK_PACE_DIVISOR
+        );
+        // A shortfall larger than the step: the shortfall.
+        assert_eq!(short_disk_state_budget(5 * GIB, held, 0), held - floor);
+        // Never below the target.
+        assert_eq!(short_disk_state_budget(19 * GIB, held, 0), 19 * GIB);
+        // Nothing to shed: the target passes through.
+        assert_eq!(short_disk_state_budget(5 * GIB, 4 * GIB, 0), 5 * GIB);
+        // Small held set: the minimum step, no underflow.
+        assert_eq!(short_disk_state_budget(0, 64 * MIB, floor - 1), 0);
+    }
+
+    #[test]
+    fn only_a_cap_driven_shrink_with_free_disk_is_paced() {
+        assert!(shrink_may_be_paced(true, 100 * GIB));
+        assert!(shrink_may_be_paced(true, SHRINK_PACE_MIN_FREE_DISK_BYTES));
+        assert!(
+            !shrink_may_be_paced(true, SHRINK_PACE_MIN_FREE_DISK_BYTES - 1),
+            "a disk this full is freed at once even when a cap binds"
+        );
+        assert!(
+            !shrink_may_be_paced(false, 100 * GIB),
+            "a drop caused by free disk shrinking is never paced"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restored_set_within_the_cap_does_not_hold_the_budget() {
+        let dir = crate::util::tests::get_temp_dir();
+        let manager = restored_node(&dir, 50, GIB).await;
+        assert_eq!(held_bytes(&manager), 50 * CONTRACT_BYTES);
+        assert_eq!(manager.hosting_budget_bytes(), GIB);
+    }
+
+    /// Without a disk recompute (a sqlite build, where the tracker is never
+    /// seeded, or a redb tracker whose seeding keeps failing) the startup hold
+    /// must still end: the sweep paces the budget down to the configured cap.
+    #[tokio::test]
+    async fn the_startup_hold_ends_even_when_the_disk_budget_is_never_recomputed() {
+        let dir = crate::util::tests::get_temp_dir();
+        let cap = GIB;
+        let manager = restored_node(&dir, 400, cap).await;
+        assert!(manager.hosting_budget_bytes() > cap, "the hold is active");
+        let mut sweeps = 0;
+        while held_bytes(&manager) > cap {
+            sweeps += 1;
+            assert!(sweeps <= 120, "the hold never released");
+            let before = held_bytes(&manager);
+            manager.sweep_expired_hosting();
+            let after = held_bytes(&manager);
+            let step = (before / SHRINK_PACE_DIVISOR).max(SHRINK_PACE_MIN_STEP_BYTES);
+            assert!(after < before, "sweep {sweeps} made no progress");
+            assert!(
+                before - after <= step + CONTRACT_BYTES,
+                "sweep {sweeps} shed {} bytes, more than one pace step ({step})",
+                before - after
+            );
+        }
+        assert!(sweeps >= 5, "a 4x excess must be paced, took {sweeps}");
+        manager.sweep_expired_hosting();
+        assert_eq!(
+            manager.hosting_budget_bytes(),
+            cap,
+            "once the excess is gone the configured budget is back"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upgraded_node_over_its_new_cap_sheds_gradually_and_keeps_subscriptions() {
+        let dir = crate::util::tests::get_temp_dir();
+        let count = 400u32;
+        let cap = GIB;
+        let manager = restored_node(&dir, count, cap).await;
+        let restored = held_bytes(&manager);
+        assert_eq!(restored, u64::from(count) * CONTRACT_BYTES);
+        assert_eq!(
+            manager.hosting_budget_bytes(),
+            restored,
+            "startup must hold the budget at the restored bytes until the first sweep paces it"
+        );
+
+        // A write before the first sweep must not trigger the bulk shed.
+        let early = manager.record_contract_access(
+            key(10_000),
+            MIB,
+            AccessType::Put,
+            HostingCause::ClientPut,
+        );
+        assert!(
+            early.evicted.len() <= 1,
+            "a write before the first sweep evicted {} contracts at once",
+            early.evicted.len()
+        );
+
+        // The user's own subscriptions: 20 contracts, 200 MiB, under the cap.
+        let subscribed: Vec<ContractKey> = (0..20).map(|i| key(i * 20)).collect();
+        for k in &subscribed {
+            manager.add_client_subscription(k.id(), crate::client_events::ClientId::next());
+        }
+
+        manager.seed_disk_tracker_for_test(
+            manager
+                .hosting_contract_keys()
+                .into_iter()
+                .map(|k| (k, CONTRACT_BYTES)),
+        );
+        let available = 100 * GIB;
+        let mut sweeps = 0;
+        loop {
+            let before = held_bytes(&manager);
+            if before <= cap {
+                break;
+            }
+            sweeps += 1;
+            assert!(
+                sweeps <= 120,
+                "the shrink did not converge, still {before} bytes"
+            );
+            manager
+                .recompute_effective_budget(available)
+                .expect("seeded tracker");
+            // Writes keep working mid-shrink: admission is against current
+            // usage plus headroom, not the cap the node is still above.
+            assert!(
+                manager.admit_state_write(&key(20_000), MIB).is_ok(),
+                "a fresh PUT must be admitted while the shrink is paced (sweep {sweeps})"
+            );
+            assert!(
+                manager
+                    .admit_state_write(&key(20_001), WRITE_ADMISSION_HEADROOM_BYTES + MIB)
+                    .is_err(),
+                "admission while shrinking is bounded by the headroom (sweep {sweeps})"
+            );
+            // New contract code too: a PUT or GET of a contract whose code is
+            // not stored yet must not fail for the whole shrink.
+            assert!(
+                manager.admit_wasm_write(MIB).is_ok(),
+                "a new code blob must be admitted while the shrink is paced (sweep {sweeps})"
+            );
+            assert!(
+                manager
+                    .admit_wasm_write(WRITE_ADMISSION_HEADROOM_BYTES + MIB)
+                    .is_err(),
+                "code admission while shrinking is bounded by the headroom (sweep {sweeps})"
+            );
+            let held_before: std::collections::HashSet<ContractKey> =
+                manager.hosting_contract_keys().into_iter().collect();
+            manager.sweep_expired_hosting();
+            // Production reclaims an evicted contract's disk state, which the
+            // disk tracker then stops counting; do the same here so the next
+            // recompute sees what is actually still on disk.
+            let held_after: std::collections::HashSet<ContractKey> =
+                manager.hosting_contract_keys().into_iter().collect();
+            for gone in held_before.difference(&held_after) {
+                manager.record_state_removed(gone);
+            }
+            let after = held_bytes(&manager);
+            let step = (before / SHRINK_PACE_DIVISOR).max(SHRINK_PACE_MIN_STEP_BYTES);
+            assert!(
+                before - after <= step + CONTRACT_BYTES,
+                "sweep {sweeps} shed {} bytes, more than one pace step ({step})",
+                before - after
+            );
+            assert!(after < before, "sweep {sweeps} made no progress");
+            for k in &subscribed {
+                assert!(
+                    manager.is_hosting_contract(k),
+                    "a locally subscribed contract was shed while unsubscribed ones remained"
+                );
+            }
+        }
+        assert!(
+            sweeps >= 5,
+            "a 4x excess must take several sweeps, took {sweeps}"
+        );
+        // Once the shrink is done the node sits at its cap, where it must
+        // still take new writes (see the test below for why), and admission
+        // must be back on the budget, not on usage from the shrink.
+        let installed = manager
+            .recompute_effective_budget(available)
+            .expect("seeded tracker");
+        assert_eq!(installed, cap, "the shrink is over: the cap is installed");
+        assert!(
+            manager
+                .admit_state_write(&key(20_002), CONTRACT_BYTES)
+                .is_ok(),
+            "a node that finished its shrink must still admit a fresh PUT"
+        );
+        let room = (cap + WRITE_ADMISSION_HEADROOM_BYTES).saturating_sub(held_bytes(&manager));
+        assert!(
+            manager.admit_state_write(&key(20_003), room + 1).is_err(),
+            "after the shrink admission is the budget plus headroom again"
+        );
+    }
+
+    /// A node whose state has filled its budget must still take new writes,
+    /// its own client's included, and shed lower-value copies for them.
+    /// Without admission headroom the gate refused anything that would pass
+    /// the budget and nothing evicted to make room, so every fresh PUT,
+    /// growing UPDATE and new code blob failed once a cap bound.
+    #[tokio::test]
+    async fn a_node_full_to_its_cap_admits_a_write_and_sheds_an_unsubscribed_copy() {
+        let dir = crate::util::tests::get_temp_dir();
+        let cap = GIB;
+        // 102 contracts of 10 MiB: 1020 MiB held, 4 MiB under the cap.
+        let manager = restored_node(&dir, 102, cap).await;
+        manager.seed_disk_tracker_for_test(
+            manager
+                .hosting_contract_keys()
+                .into_iter()
+                .map(|k| (k, CONTRACT_BYTES)),
+        );
+        let installed = manager
+            .recompute_effective_budget(100 * GIB)
+            .expect("seeded tracker");
+        assert_eq!(installed, cap, "not shrinking: the cap is installed");
+        let before: std::collections::HashSet<ContractKey> =
+            manager.hosting_contract_keys().into_iter().collect();
+
+        // The user's own PUT of a new contract, with new code.
+        let mine = key(30_000);
+        assert!(
+            manager.admit_wasm_write(MIB).is_ok(),
+            "new contract code must be admitted at the cap"
+        );
+        assert!(
+            manager.admit_state_write(&mine, CONTRACT_BYTES).is_ok(),
+            "a fresh PUT must be admitted at the cap"
+        );
+        assert!(
+            manager
+                .admit_state_write(&mine, 2 * WRITE_ADMISSION_HEADROOM_BYTES)
+                .is_err(),
+            "admission past the cap is bounded by the headroom"
+        );
+        // A growing UPDATE to a hosted contract shares the gate: growth
+        // within the headroom lands, growth past it is refused. 16 MiB of
+        // growth is past the 4 MiB left under the cap, so only the headroom
+        // admits it.
+        let hosted = *before.iter().next().expect("a hosted contract");
+        assert!(
+            manager
+                .admit_state_update(&hosted, CONTRACT_BYTES + 16 * MIB)
+                .is_ok(),
+            "a growing UPDATE must be admitted at the cap"
+        );
+        assert!(
+            manager
+                .admit_state_update(&hosted, CONTRACT_BYTES + 2 * WRITE_ADMISSION_HEADROOM_BYTES)
+                .is_err(),
+            "UPDATE growth past the cap is bounded by the headroom"
+        );
+        manager.record_contract_access(
+            mine,
+            CONTRACT_BYTES,
+            AccessType::Put,
+            HostingCause::ClientPut,
+        );
+        manager.add_client_subscription(mine.id(), crate::client_events::ClientId::next());
+        manager.record_state_write(&mine, CONTRACT_BYTES);
+        manager.sweep_expired_hosting();
+
+        assert!(
+            manager.is_hosting_contract(&mine),
+            "the user's own contract must be kept"
+        );
+        assert!(held_bytes(&manager) <= cap, "the cap still holds");
+        let after: std::collections::HashSet<ContractKey> =
+            manager.hosting_contract_keys().into_iter().collect();
+        assert!(
+            before.difference(&after).next().is_some(),
+            "an unsubscribed copy must have been shed to make room"
+        );
+    }
+
+    /// #4868: on a node held at its disk budget, contracts that keep growing
+    /// must converge. Growth lands within the write headroom until the
+    /// headroom is used up; the next growing UPDATE is refused and, being a
+    /// relayed UPDATE, dropped. The repair is a full-state resync of the same
+    /// size, which goes through the same gate. Once the maintenance tick has
+    /// shed lower-value copies AND their deletion has reached the disk
+    /// tracker, that repair must be admitted. Before the headroom (#6650) the
+    /// gate sat at the budget and eviction held state at the budget, so the
+    /// repair was refused at every tick and the copy stayed stale.
+    ///
+    /// Scope: this holds only while the mount has
+    /// [`SHRINK_PACE_MIN_FREE_DISK_BYTES`] free. Below that the gate is the
+    /// budget itself and a repair larger than the slack the sweep leaves is
+    /// refused on every tick.
+    ///
+    /// Every state stays within `MAX_STATE_SIZE`, which the executor checks
+    /// before this gate, so one contract cannot use the whole headroom: the
+    /// refusal needs several contracts growing within one sweep interval.
+    #[tokio::test]
+    async fn a_refused_growth_heals_after_the_next_sweep_on_a_node_at_its_cap() {
+        let dir = crate::util::tests::get_temp_dir();
+        let cap = GIB;
+        let available = 100 * GIB;
+        let max_state = crate::wasm_runtime::MAX_STATE_SIZE as u64;
+        // Each grown state is under the executor's size limit.
+        let grown = max_state - 10 * MIB;
+        // 102 contracts of 10 MiB: 1020 MiB held, 4 MiB under the cap.
+        let manager = restored_node(&dir, 102, cap).await;
+        manager.seed_disk_tracker_for_test(
+            manager
+                .hosting_contract_keys()
+                .into_iter()
+                .map(|k| (k, CONTRACT_BYTES)),
+        );
+        assert_eq!(
+            manager.recompute_effective_budget(available),
+            Some(cap),
+            "not shrinking: the cap is installed"
+        );
+
+        // Mid-ranked contracts this node's client subscribes to, so the sweep
+        // must shed unsubscribed copies rather than them (recency alone would
+        // not keep a mid-ranked contract).
+        let growing: Vec<ContractKey> = (50..55).map(key).collect();
+        for k in &growing {
+            assert!(manager.is_hosting_contract(k));
+            manager.add_client_subscription(k.id(), crate::client_events::ClientId::next());
+        }
+
+        // What `Ring::commit_state_write` does after an admitted UPDATE.
+        let commit = |k: &ContractKey, size: u64| {
+            let generation = manager.bump_state_generation(k);
+            manager.refresh_cache_after_write(k, generation, size);
+            manager.record_state_write(k, size);
+        };
+
+        // Grow one contract after another until the gate refuses one: 4 MiB
+        // of slack plus 64 MiB of headroom admits two growths of 30 MiB.
+        let mut admitted = 0;
+        let refused = growing
+            .iter()
+            .copied()
+            .find(|k| {
+                if manager.admit_state_update(k, grown).is_ok() {
+                    commit(k, grown);
+                    admitted += 1;
+                    false
+                } else {
+                    true
+                }
+            })
+            .expect("the gate must refuse growth once the headroom is used");
+        assert_eq!(
+            admitted, 2,
+            "a node at its cap admits growth up to the write headroom"
+        );
+        assert_eq!(manager.refused_growth_counts().hosted, 1);
+        let refused_before_heal = manager.refused_growth_counts().total;
+
+        // The maintenance tick sheds copies to bring state back to the cap.
+        let swept = manager.sweep_expired_hosting();
+        assert!(
+            !swept.expired.is_empty(),
+            "the sweep must shed copies to bring state back to the cap"
+        );
+        for (evicted, _) in &swept.expired {
+            assert!(
+                !growing.contains(evicted),
+                "a subscribed contract must be kept"
+            );
+        }
+        manager
+            .recompute_effective_budget(available)
+            .expect("seeded tracker");
+        // Reclamation runs on the executor after the sweep, so until it
+        // completes the evicted bytes still count and a repair waits.
+        assert!(
+            manager.admit_state_update(&refused, grown).is_err(),
+            "before the evicted bytes are deleted the repair is still refused"
+        );
+        let refused_before_heal = refused_before_heal + 1;
+
+        // Reclamation deletes the evicted state.
+        for (evicted, _) in &swept.expired {
+            manager.record_state_removed(evicted);
+        }
+
+        // The repair: a full-state resync carrying the refused state.
+        assert!(
+            manager.admit_state_update(&refused, grown).is_ok(),
+            "the heal for a refused growth must be admitted once eviction is reclaimed"
+        );
+        assert_eq!(
+            manager.refused_growth_counts().total,
+            refused_before_heal,
+            "the admitted heal must not be counted as refused"
+        );
+        commit(&refused, grown);
+        manager.sweep_expired_hosting();
+        for k in &growing {
+            assert!(manager.is_hosting_contract(k));
+        }
+        assert_eq!(manager.hosting_contract_size(&refused), grown);
+        assert!(held_bytes(&manager) <= cap, "the cap still holds");
+    }
+
+    /// A refused growth is counted once in the total, and also in the hosted
+    /// subset only when the contract is in the hosting cache. An admitted
+    /// write (a shrink) is counted in neither (#4868).
+    #[tokio::test]
+    async fn refused_growth_counts_split_by_whether_the_contract_is_hosted() {
+        let dir = crate::util::tests::get_temp_dir();
+        let cap = GIB;
+        let manager = restored_node(&dir, 2, cap).await;
+        manager.seed_disk_tracker_for_test(
+            manager
+                .hosting_contract_keys()
+                .into_iter()
+                .map(|k| (k, CONTRACT_BYTES)),
+        );
+        manager
+            .recompute_effective_budget(100 * GIB)
+            .expect("seeded tracker");
+        let hosted = manager.hosting_contract_keys()[0];
+        let unhosted = key(40_000);
+        assert!(!manager.is_hosting_contract(&unhosted));
+        let too_big = cap + 2 * WRITE_ADMISSION_HEADROOM_BYTES;
+        assert_eq!(manager.refused_growth_counts().total, 0);
+        assert_eq!(manager.refused_growth_counts().hosted, 0);
+
+        assert!(manager.admit_state_update(&hosted, too_big).is_err());
+        assert_eq!(manager.refused_growth_counts().total, 1);
+        assert_eq!(manager.refused_growth_counts().hosted, 1);
+
+        assert!(manager.admit_state_update(&unhosted, too_big).is_err());
+        assert_eq!(manager.refused_growth_counts().total, 2);
+        assert_eq!(
+            manager.refused_growth_counts().hosted,
+            1,
+            "an unhosted contract must not count as hosted"
+        );
+
+        assert!(
+            manager
+                .admit_state_update(&hosted, CONTRACT_BYTES / 2)
+                .is_ok()
+        );
+        assert_eq!(
+            manager.refused_growth_counts().total,
+            2,
+            "a shrink is not counted"
+        );
+        assert_eq!(manager.refused_growth_counts().hosted, 1);
+    }
+
+    /// A cap-driven shrink on a node whose free disk dips under the pacing
+    /// floor sheds what the disk needs, not the whole excess: one low reading
+    /// must not turn a paced shrink into a bulk shed. Admission is not
+    /// relaxed while the disk is short.
+    #[tokio::test]
+    async fn a_node_short_of_free_disk_sheds_what_the_disk_needs() {
+        let dir = crate::util::tests::get_temp_dir();
+        let cap = GIB;
+        let manager = restored_node(&dir, 400, cap).await;
+        manager.seed_disk_tracker_for_test(
+            manager
+                .hosting_contract_keys()
+                .into_iter()
+                .map(|k| (k, CONTRACT_BYTES)),
+        );
+        let held = held_bytes(&manager);
+        let installed = manager
+            .recompute_effective_budget(SHRINK_PACE_MIN_FREE_DISK_BYTES - 1)
+            .expect("seeded tracker");
+        assert_eq!(
+            installed,
+            paced_state_budget(cap, held, true),
+            "a dip just under the floor sheds one pace step, not the excess"
+        );
+        // A disk with nothing free sheds its whole 1 GiB shortfall at once.
+        let installed = manager
+            .recompute_effective_budget(0)
+            .expect("seeded tracker");
+        assert!(installed > cap, "still not the whole excess");
+        assert!(
+            held - installed >= SHRINK_PACE_MIN_FREE_DISK_BYTES,
+            "a full disk sheds at least what it is short of"
+        );
+        assert!(
+            manager.admit_state_write(&key(20_000), MIB).is_err(),
+            "a full disk must not relax admission"
+        );
+        assert!(manager.admit_wasm_write(MIB).is_err(), "nor code admission");
+        manager.sweep_expired_hosting();
+        assert!(held_bytes(&manager) <= installed);
+    }
+
+    /// A budget that drops because free disk shrank (the percentage binds, not
+    /// a configured cap) is shed at once, as before pacing existed, and does
+    /// not relax admission: the disk is what is short.
+    #[tokio::test]
+    async fn a_drop_caused_by_free_disk_is_not_paced() {
+        let dir = crate::util::tests::get_temp_dir();
+        let cap = 100 * GIB;
+        let manager = restored_node(&dir, 400, cap).await;
+        manager.seed_disk_tracker_for_test(
+            manager
+                .hosting_contract_keys()
+                .into_iter()
+                .map(|k| (k, CONTRACT_BYTES)),
+        );
+        // 4000 MiB used, 2 GiB free: the disk budget is half of ~6 GiB, far
+        // under the 100 GiB cap, and free disk is above the pacing floor.
+        let installed = manager
+            .recompute_effective_budget(2 * GIB)
+            .expect("seeded tracker");
+        let held = held_bytes(&manager);
+        assert!(installed < held);
+        assert!(
+            held - installed > held / SHRINK_PACE_DIVISOR,
+            "a free-disk drop must be installed whole, not one pace step"
+        );
+        assert!(
+            manager.admit_state_write(&key(20_000), MIB).is_err(),
+            "a free-disk drop is not paced, so admission is not measured from \
+             current usage: the node is above its budget plus headroom"
+        );
+        manager.sweep_expired_hosting();
+        assert!(held_bytes(&manager) <= installed);
+    }
+
+    #[test]
+    fn paced_tier0_count_cap_converges_gradually_from_30k_to_8192() {
+        let target = super::DEFAULT_MAX_TIER0_HOSTED_CONTRACTS;
+        assert_eq!(target, 8_192);
+        assert_eq!(super::paced_tier0_count_cap(target, target), target);
+        assert_eq!(super::paced_tier0_count_cap(target, target - 1), target);
+        // Small counts < SHRINK_PACE_DIVISOR must still step down by 1 via div_ceil.
+        assert_eq!(super::paced_tier0_count_cap(0, 1), 0);
+        assert_eq!(super::paced_tier0_count_cap(0, 31), 30);
+
+        let mut cur = 30_000u64;
+        let mut steps = 0u32;
+        while cur > target {
+            steps += 1;
+            assert!(steps <= 100, "30k -> 8192 must converge cleanly");
+            let next = super::paced_tier0_count_cap(target, cur);
+            assert!(next < cur, "must make strict progress at step {steps}");
+            assert!(next >= target, "must never undershoot target");
+            assert!(
+                cur - next <= cur.div_ceil(SHRINK_PACE_DIVISOR),
+                "step {steps} shed too many contracts ({cur} -> {next})"
+            );
+            cur = next;
+        }
+        assert_eq!(cur, target);
+        assert!(
+            (35..=50).contains(&steps),
+            "expected ~42 sweeps from 30k to 8192, took {steps}"
+        );
+    }
+
+    /// A node restored from storage over its Tier-0 count bound holds its
+    /// restored set during `STARTUP_SHRINK_GRACE` (tightening as subscriptions
+    /// re-register so transit offers cannot backfill), then paces down
+    /// gradually one `SHRINK_PACE_DIVISOR` step per sweep while keeping all
+    /// subscribed contracts untouched.
+    #[tokio::test]
+    async fn restored_over_tier0_count_bound_waits_for_grace_then_paces_down() {
+        let dir = crate::util::tests::get_temp_dir();
+        let restored_total = 64u32;
+        let target_cap = 16u64;
+        let storage = restored_storage(&dir, restored_total).await;
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        let manager =
+            HostingManager::with_time_source(100 * GIB, std::sync::Arc::new(clock.clone()));
+        manager.configure_tier0_count_cap_for_test(target_cap, false);
+        manager
+            .load_from_storage(&storage, |_| Some(CodeHash::new(CODE)))
+            .expect("load must succeed");
+
+        assert_eq!(manager.hosting_cache_stats().contract_count, 64);
+        assert_eq!(
+            manager.hosting_cache_stats().tier0_count_cap,
+            64,
+            "load_from_storage must hold the restored count above target_cap"
+        );
+
+        // Oldest 8 contracts (indices 56..64) rank lowest; re-subscribe them
+        // during the startup grace so they must survive the shrink.
+        let subscribed: Vec<ContractKey> = (56..64).map(key).collect();
+        let tick = std::time::Duration::from_secs(60);
+        let grace_ticks = STARTUP_SHRINK_GRACE.as_secs() / tick.as_secs();
+        for t in 1..grace_ticks {
+            clock.advance_time(tick);
+            if t == 3 {
+                for k in &subscribed {
+                    manager.add_client_subscription(k.id(), crate::client_events::ClientId::next());
+                }
+            }
+            manager.sweep_expired_hosting();
+            assert_eq!(
+                manager.hosting_cache_stats().contract_count,
+                64,
+                "nothing may be shed during startup grace (minute {t})"
+            );
+            if t >= 3 {
+                assert_eq!(
+                    manager.hosting_cache_stats().tier0_count_cap,
+                    56,
+                    "installed Tier-0 cap must tighten as subscriptions re-register"
+                );
+            }
+        }
+
+        // Advance past startup grace: Tier-0 count must pace down from 56 to 16
+        // across multiple sweeps, never shedding more than ceil(cur/32) per sweep.
+        clock.advance_time(2 * tick);
+        let mut sweeps = 0u32;
+        let mut saw_positive_shadow_price = false;
+        while manager.tier0_contract_count() > target_cap {
+            sweeps += 1;
+            assert!(sweeps <= 80, "Tier-0 paced shrink must converge");
+            let before = manager.tier0_contract_count();
+            let max_step = before.div_ceil(SHRINK_PACE_DIVISOR);
+            clock.advance_time(tick);
+            manager.sweep_expired_hosting();
+            let after = manager.tier0_contract_count();
+            assert!(
+                after < before,
+                "sweep {sweeps} must make progress ({before} -> {after})"
+            );
+            assert!(
+                before - after <= max_step,
+                "sweep {sweeps} shed {} > pace step {max_step}",
+                before - after
+            );
+            if manager.unified_diagnostics().shadow_prices
+                [super::ResourceAxis::Tier0ContractCount.index()]
+                > 0.0
+            {
+                saw_positive_shadow_price = true;
+            }
+        }
+
+        assert!(
+            sweeps >= 15,
+            "56 -> 16 must come down gradually across many sweeps, not one cliff (took {sweeps})"
+        );
+        assert!(
+            saw_positive_shadow_price,
+            "Tier0ContractCount shadow price must be positive during the shrink"
+        );
+        assert_eq!(manager.tier0_contract_count(), target_cap);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+        assert_eq!(
+            manager.hosting_cache_stats().contract_count,
+            target_cap + subscribed.len() as u64,
+            "all subscribed contracts must remain hosted alongside the Tier-0 cap"
+        );
+        for k in &subscribed {
+            assert!(manager.is_hosting_contract(k));
+        }
+
+        let stats = manager.hosting_cache_stats();
+        assert_eq!(stats.tier0_count_evictions_total, 40); // 56 - 16
+        assert_eq!(stats.evictions_tier0_total, 40);
+        assert_eq!(stats.evictions_tier1_total, 0);
+        assert_eq!(stats.evictions_tier2_total, 0);
+        assert_eq!(stats.subscribed_evictions_total, 0);
+
+        // One more sweep at steady state resets shadow price to 0.0 and evicts nothing.
+        clock.advance_time(tick);
+        let settled = manager.sweep_expired_hosting();
+        assert!(settled.expired.is_empty());
+        assert_eq!(
+            manager.unified_diagnostics().shadow_prices
+                [super::ResourceAxis::Tier0ContractCount.index()],
+            0.0
+        );
+    }
+
+    /// When a large batch of subscribed contracts all lose their last subscriber
+    /// at once (lease expiry or client disconnect), the newly-unsubscribed
+    /// excess is held so a mid-minute write does not bulk-shed it, and
+    /// subsequent sweeps pace it down gradually.
+    #[test]
+    fn mass_client_disconnect_over_tier0_bound_paces_down_gradually() {
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        let manager =
+            HostingManager::with_time_source(100 * GIB, std::sync::Arc::new(clock.clone()));
+        let target_cap = 10u64;
+        manager.configure_tier0_count_cap_for_test(target_cap, false);
+
+        let client = crate::client_events::ClientId::next();
+        for i in 0..40u32 {
+            let k = key(i);
+            manager.add_client_subscription(k.id(), client);
+            manager.record_contract_access(k, 1024, AccessType::Put, HostingCause::ClientPut);
+        }
+        assert_eq!(manager.hosting_cache_stats().contract_count, 40);
+        assert_eq!(manager.tier0_contract_count(), 0);
+
+        // Client disconnects: all 40 contracts become Tier 0 at once.
+        let disconnected = manager.remove_client_from_all_subscriptions(client);
+        assert_eq!(disconnected.affected_contracts.len(), 40);
+        assert_eq!(manager.tier0_contract_count(), 40);
+        assert_eq!(
+            manager.hosting_cache_stats().tier0_count_cap,
+            40,
+            "mass disconnect must hold excess Tier-0 count until paced"
+        );
+
+        // A mid-minute write sheds at most 1 contract, never the entire excess of 30.
+        manager.record_contract_access(key(999), 1024, AccessType::Put, HostingCause::ClientPut);
+        assert_eq!(manager.tier0_contract_count(), 40);
+
+        // Subsequent sweeps pace down gradually to target_cap.
+        let mut sweeps = 0u32;
+        while manager.tier0_contract_count() > target_cap {
+            sweeps += 1;
+            assert!(sweeps <= 60);
+            let before = manager.tier0_contract_count();
+            manager.sweep_expired_hosting();
+            let after = manager.tier0_contract_count();
+            assert!(before - after <= before.div_ceil(SHRINK_PACE_DIVISOR));
+        }
+        assert!(sweeps >= 15);
+        assert_eq!(manager.tier0_contract_count(), target_cap);
+    }
+
+    /// When a large batch of downstream subscriber leases expire together in
+    /// `expire_stale_downstream_subscribers`, the newly-unsubscribed excess is
+    /// held immediately (before any mid-minute write can bulk-shed it) and
+    /// subsequent sweeps pace it down gradually.
+    #[test]
+    fn mass_downstream_lease_expiry_over_tier0_bound_paces_down_gradually() {
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        let manager =
+            HostingManager::with_time_source(100 * GIB, std::sync::Arc::new(clock.clone()));
+        let target_cap = 10u64;
+        manager.configure_tier0_count_cap_for_test(target_cap, false);
+
+        let downstream_peer = crate::ring::interest::PeerKey(
+            crate::transport::TransportKeypair::new().public().clone(),
+        );
+        for i in 0..40u32 {
+            let k = key(i);
+            manager.record_contract_access(k, 1024, AccessType::Put, HostingCause::ClientPut);
+            let outcome = manager.add_downstream_subscriber(&k, downstream_peer.clone());
+            assert_eq!(outcome, super::AddSubscriberOutcome::NewAdd);
+        }
+        assert_eq!(manager.hosting_cache_stats().contract_count, 40);
+        assert_eq!(manager.tier0_contract_count(), 0);
+
+        // Advance past SUBSCRIPTION_LEASE_DURATION so all 40 downstream leases expire at once.
+        clock.advance_time(super::SUBSCRIPTION_LEASE_DURATION + std::time::Duration::from_secs(1));
+        let expired = manager.expire_stale_downstream_subscribers();
+        assert_eq!(expired.len(), 40);
+        assert_eq!(manager.tier0_contract_count(), 40);
+        assert_eq!(
+            manager.hosting_cache_stats().tier0_count_cap,
+            40,
+            "mass downstream lease expiry must hold excess Tier-0 count until paced"
+        );
+
+        // A mid-minute write sheds at most 1 contract, never the entire excess of 30.
+        manager.record_contract_access(key(999), 1024, AccessType::Put, HostingCause::ClientPut);
+        assert_eq!(manager.tier0_contract_count(), 40);
+
+        // Subsequent sweeps pace down gradually to target_cap.
+        let mut sweeps = 0u32;
+        while manager.tier0_contract_count() > target_cap {
+            sweeps += 1;
+            assert!(sweeps <= 60);
+            let before = manager.tier0_contract_count();
+            manager.sweep_expired_hosting();
+            let after = manager.tier0_contract_count();
+            assert!(after < before);
+            assert!(before - after <= before.div_ceil(SHRINK_PACE_DIVISOR));
+        }
+        assert!(sweeps >= 15);
+        assert_eq!(manager.tier0_contract_count(), target_cap);
+    }
+
+    /// During `STARTUP_SHRINK_GRACE` on a node restored above its Tier-0 count
+    /// bound with aged `AccessType::Put` entries (`lambda < cold_start_rate`),
+    /// passive transit `AdmissionPolicy::Offer`s for unhosted contracts must be
+    /// declined by `should_decline_transit_offer_during_grace` (without the
+    /// guard, `evaluate_offer` would admit them and displace restored contracts).
+    /// Meanwhile refreshing an already-hosted key and `AdmissionPolicy::Unconditional`
+    /// writes still succeed during grace, and once `STARTUP_SHRINK_GRACE` ends
+    /// (even while still over `target_cap`), fresh `Offer`s resume displacing
+    /// colder aged `AccessType::Put` incumbents.
+    #[tokio::test]
+    async fn passive_transit_offer_is_declined_during_startup_grace_on_over_bound_node() {
+        let dir = crate::util::tests::get_temp_dir();
+        let restored_total = 32u32;
+        let target_cap = 16u64;
+        // Seed aged `AccessType::Put` (access_type = 1) entries so every restored
+        // incumbent has zero reads and positive idle age (`lambda < cold_start_rate`).
+        // Without `should_decline_transit_offer_during_grace`, `evaluate_offer`
+        // would admit a fresh transit Offer and evict one of these contracts.
+        let storage = Storage::new(dir.path()).await.expect("create storage");
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        for i in 0..restored_total {
+            let meta = HostingMetadata::new(
+                now_ms - (3600 + u64::from(i)) * 1000,
+                1, // AccessType::Put
+                CONTRACT_BYTES,
+                CODE,
+                false,
+            );
+            storage
+                .store_hosting_metadata(&key(i), meta)
+                .expect("store hosting metadata");
+        }
+
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        let manager =
+            HostingManager::with_time_source(100 * GIB, std::sync::Arc::new(clock.clone()));
+        manager.configure_tier0_count_cap_for_test(target_cap, false);
+        manager
+            .load_from_storage(&storage, |_| Some(CodeHash::new(CODE)))
+            .expect("load must succeed");
+
+        assert_eq!(manager.tier0_contract_count(), 32);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, 32);
+
+        // 1. During startup grace, unhosted Offer is declined despite beating aged Put incumbents.
+        let transit_new = key(500);
+        assert!(
+            !manager.would_admit_offer(&transit_new, 1024, None),
+            "would_admit_offer must decline unhosted transit offers during startup grace while over Tier-0 bound"
+        );
+        let offer_res = manager.record_contract_access_with_policy(
+            transit_new,
+            1024,
+            AccessType::Put,
+            HostingCause::TransitPut,
+            crate::ring::hosting::cache::DemandOrigin::TransitPut,
+            super::AdmissionPolicy::Offer,
+            None,
+        );
+        assert!(
+            !offer_res.admitted,
+            "record_contract_access_with_policy(Offer) must decline during startup grace"
+        );
+        assert!(offer_res.evicted.is_empty());
+        assert!(!manager.is_hosting_contract(&transit_new));
+        assert_eq!(manager.tier0_contract_count(), 32);
+        assert_eq!(manager.offer_declined_total(), 1);
+
+        // 2. Refreshing an already-hosted restored contract via Offer still succeeds without eviction.
+        let existing = key(0);
+        assert!(manager.would_admit_offer(&existing, 1024, None));
+        let refresh_res = manager.record_contract_access_with_policy(
+            existing,
+            1024,
+            AccessType::Get,
+            HostingCause::TransitGet,
+            crate::ring::hosting::cache::DemandOrigin::TransitGet,
+            super::AdmissionPolicy::Offer,
+            None,
+        );
+        assert!(refresh_res.admitted);
+        assert!(refresh_res.evicted.is_empty());
+        assert_eq!(manager.offer_declined_total(), 1);
+
+        // 3. An Unconditional write (ClientPut) during grace is still admitted
+        //    and evicts at most 1 contract (never the whole excess of 16).
+        let uncond_new = key(501);
+        let uncond_res = manager.record_contract_access_with_policy(
+            uncond_new,
+            1024,
+            AccessType::Put,
+            HostingCause::ClientPut,
+            crate::ring::hosting::cache::DemandOrigin::ClientPut,
+            super::AdmissionPolicy::Unconditional,
+            None,
+        );
+        assert!(uncond_res.admitted);
+        assert_eq!(uncond_res.evicted.len(), 1);
+        assert_eq!(manager.tier0_contract_count(), 32);
+
+        // 4. Once STARTUP_SHRINK_GRACE ends while still over `target_cap`,
+        //    a fresh Offer IS admitted and displaces an aged Put incumbent
+        //    (proving `!in_startup_grace()` gates the grace-only guard and that
+        //    the aged Put incumbents genuinely had `lambda < cold_start_rate`).
+        clock.advance_time(STARTUP_SHRINK_GRACE + std::time::Duration::from_secs(1));
+        assert!(
+            manager.hosting_cache_stats().tier0_count_cap > target_cap,
+            "still holding over target_cap before sweeps finish"
+        );
+        assert!(
+            manager.would_admit_offer(&transit_new, 1024, None),
+            "after startup grace expires, fresh Offer must outscore aged restored Put incumbents"
+        );
+        let post_grace_res = manager.record_contract_access_with_policy(
+            transit_new,
+            1024,
+            AccessType::Put,
+            HostingCause::TransitPut,
+            crate::ring::hosting::cache::DemandOrigin::TransitPut,
+            super::AdmissionPolicy::Offer,
+            None,
+        );
+        assert!(post_grace_res.admitted);
+        assert_eq!(post_grace_res.evicted.len(), 1);
+        assert!(manager.is_hosting_contract(&transit_new));
+
+        // 5. Separately verify grace clamping when re-subscribing drops Tier-0 below target_cap.
+        let dir2 = crate::util::tests::get_temp_dir();
+        let storage2 = restored_storage(&dir2, restored_total).await;
+        let clock2 = crate::util::time_source::SharedMockTimeSource::new();
+        let manager2 =
+            HostingManager::with_time_source(100 * GIB, std::sync::Arc::new(clock2.clone()));
+        manager2.configure_tier0_count_cap_for_test(target_cap, false);
+        manager2
+            .load_from_storage(&storage2, |_| Some(CodeHash::new(CODE)))
+            .expect("load must succeed");
+        let client = crate::client_events::ClientId::next();
+        for i in 0..20u32 {
+            manager2.add_client_subscription(key(i).id(), client);
+        }
+        clock2.advance_time(std::time::Duration::from_secs(60));
+        manager2.sweep_expired_hosting();
+        assert_eq!(manager2.tier0_contract_count(), 12);
+        assert_eq!(manager2.hosting_cache_stats().tier0_count_cap, target_cap);
+        assert!(manager2.would_admit_offer(&transit_new, 1024, None));
+
+        // 6. Verify `installed.min(current_tier0)` on the grace branch: after
+        //    tightening from 32 -> 24 during grace, single unsubscribes pushing
+        //    `current_tier0` to 26 must NOT re-inflate `installed` back to 26
+        //    on the next grace sweep.
+        let dir3 = crate::util::tests::get_temp_dir();
+        let storage3 = restored_storage(&dir3, restored_total).await;
+        let clock3 = crate::util::time_source::SharedMockTimeSource::new();
+        let manager3 =
+            HostingManager::with_time_source(100 * GIB, std::sync::Arc::new(clock3.clone()));
+        manager3.configure_tier0_count_cap_for_test(target_cap, false);
+        manager3
+            .load_from_storage(&storage3, |_| Some(CodeHash::new(CODE)))
+            .expect("load must succeed");
+        let peer3 = crate::ring::interest::PeerKey(
+            crate::transport::TransportKeypair::new().public().clone(),
+        );
+        for i in 0..8u32 {
+            manager3.add_downstream_subscriber(&key(i), peer3.clone());
+        }
+        clock3.advance_time(std::time::Duration::from_secs(60));
+        manager3.sweep_expired_hosting();
+        assert_eq!(manager3.hosting_cache_stats().tier0_count_cap, 24);
+        assert!(manager3.remove_downstream_subscriber(&key(0), &peer3));
+        assert!(manager3.remove_downstream_subscriber(&key(1), &peer3));
+        assert_eq!(manager3.tier0_contract_count(), 26);
+        clock3.advance_time(std::time::Duration::from_secs(60));
+        manager3.sweep_expired_hosting();
+        assert_eq!(
+            manager3.hosting_cache_stats().tier0_count_cap,
+            24,
+            "grace-branch sweep must clamp by `installed` and never re-inflate after tightening"
+        );
+    }
+
+    /// Single-contract unsubscribes (`remove_downstream_subscriber`,
+    /// `remove_delegate_subscription`, and 1-contract batch disconnect / lease
+    /// expiry) must NOT raise `tier0_count_cap` either immediately or on the
+    /// following sweep, so remote subscribe/unsubscribe churn cannot inflate
+    /// the cap past `target_cap`.
+    #[test]
+    fn single_unsubscribe_does_not_inflate_tier0_count_cap() {
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        let manager =
+            HostingManager::with_time_source(100 * GIB, std::sync::Arc::new(clock.clone()));
+        let target_cap = 10u64;
+        manager.configure_tier0_count_cap_for_test(target_cap, false);
+
+        // Fill to target_cap with Tier-0 contracts.
+        for i in 0..10u32 {
+            manager.record_contract_access(key(i), 1024, AccessType::Put, HostingCause::ClientPut);
+        }
+        assert_eq!(manager.tier0_contract_count(), 10);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+
+        // Register 5 downstream-subscribed contracts BEFORE inserting so total
+        // hosted climbs to 15 (10 Tier-0 + 5 Tier-1). Then unsubscribe each one
+        // individually: Tier-0 count rises strictly above target_cap (11..=15)
+        // while `tier0_count_cap` must stay pinned at target_cap.
+        let peer = crate::ring::interest::PeerKey(
+            crate::transport::TransportKeypair::new().public().clone(),
+        );
+        for i in 10..15u32 {
+            let k = key(i);
+            assert_eq!(
+                manager.add_downstream_subscriber(&k, peer.clone()),
+                super::AddSubscriberOutcome::NewAdd
+            );
+            manager.record_contract_access(k, 1024, AccessType::Put, HostingCause::ClientPut);
+        }
+        assert_eq!(manager.hosting_cache_stats().contract_count, 15);
+        assert_eq!(manager.tier0_contract_count(), 10);
+
+        for (step, i) in (10..15u32).enumerate() {
+            let k = key(i);
+            assert!(manager.remove_downstream_subscriber(&k, &peer));
+            assert_eq!(
+                manager.tier0_contract_count(),
+                10 + step as u64 + 1,
+                "unsubscribing must genuinely push Tier-0 count above target_cap"
+            );
+            assert_eq!(
+                manager.hosting_cache_stats().tier0_count_cap,
+                target_cap,
+                "single downstream unsubscribe must not inflate tier0_count_cap"
+            );
+        }
+        // The following sweep must NOT inflate `tier0_count_cap` up to 14; it
+        // must keep `installed == target_cap` and shed the 5 excess copies.
+        manager.sweep_expired_hosting();
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+        assert_eq!(manager.tier0_contract_count(), target_cap);
+
+        // Single delegate unsubscribe pushing Tier-0 to 11 > 10 must also not inflate.
+        let k_del = key(20);
+        manager.add_delegate_subscription(&k_del);
+        manager.record_contract_access(k_del, 1024, AccessType::Put, HostingCause::ClientPut);
+        manager.remove_delegate_subscription(&k_del);
+        assert_eq!(manager.tier0_contract_count(), 11);
+        assert_eq!(
+            manager.hosting_cache_stats().tier0_count_cap,
+            target_cap,
+            "single delegate unsubscribe must not inflate tier0_count_cap"
+        );
+        manager.sweep_expired_hosting();
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+        assert_eq!(manager.tier0_contract_count(), target_cap);
+
+        // 1-contract batch client disconnect (`hosted_newly_unsubscribed == 1`)
+        // must not inflate `tier0_count_cap`.
+        let solo_client = crate::client_events::ClientId::next();
+        let k_cli = key(21);
+        manager.add_client_subscription(k_cli.id(), solo_client);
+        manager.record_contract_access(k_cli, 1024, AccessType::Put, HostingCause::ClientPut);
+        manager.remove_client_from_all_subscriptions(solo_client);
+        assert_eq!(manager.tier0_contract_count(), 11);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+        manager.sweep_expired_hosting();
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+        assert_eq!(manager.tier0_contract_count(), target_cap);
+
+        // 1-contract batch downstream lease expiry (`hosted_newly_unsubscribed == 1`)
+        // must not inflate `tier0_count_cap`.
+        let k_exp = key(22);
+        manager.add_downstream_subscriber(&k_exp, peer.clone());
+        manager.record_contract_access(k_exp, 1024, AccessType::Put, HostingCause::ClientPut);
+        clock.advance_time(super::SUBSCRIPTION_LEASE_DURATION + std::time::Duration::from_secs(1));
+        assert_eq!(manager.expire_stale_downstream_subscribers().len(), 1);
+        assert_eq!(manager.tier0_contract_count(), 11);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+        manager.sweep_expired_hosting();
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+        assert_eq!(manager.tier0_contract_count(), target_cap);
+    }
+
+    /// #6745: a batch delegate release that drops more than one hosted
+    /// contract into Tier 0 holds the ceiling once, like a client disconnect;
+    /// a batch that drops only one does not (no inflation past the target).
+    #[test]
+    fn batch_delegate_release_holds_tier0_ceiling_only_for_multiple_contracts() {
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        let manager = HostingManager::with_time_source(100 * GIB, std::sync::Arc::new(clock));
+        let target_cap = 4u64;
+        let peer = crate::ring::interest::PeerKey(
+            crate::transport::TransportKeypair::new().public().clone(),
+        );
+
+        let host_delegate_subscribed = |range: std::ops::Range<u32>| -> Vec<ContractKey> {
+            manager.configure_tier0_count_cap_for_test(u64::MAX, false);
+            let keys: Vec<_> = range.map(key).collect();
+            for k in &keys {
+                manager.add_delegate_subscription(k);
+                manager.record_contract_access(*k, 1, AccessType::Put, HostingCause::ClientPut);
+            }
+            manager.configure_tier0_count_cap_for_test(target_cap, false);
+            keys
+        };
+
+        // Pre-fill Tier 0 to `target_cap` so every non-hold assertion below runs
+        // strictly above `target_cap` (where `hold_excess_tier0_count_locked`
+        // would raise the cap if the `> 1`, `None => continue`, `contract_in_use`,
+        // or `cache.contains` guards were missing).
+        manager.configure_tier0_count_cap_for_test(target_cap, false);
+        let pre_tier0: Vec<_> = (200..204u32).map(key).collect();
+        for k in &pre_tier0 {
+            manager.record_contract_access(*k, 1, AccessType::Put, HostingCause::ClientPut);
+        }
+        assert_eq!(manager.tier0_contract_count(), target_cap);
+
+        // One contract above bound: no hold, entry removed, and abandonment is recorded.
+        let one = host_delegate_subscribed(0..1);
+        manager.remove_delegate_subscriptions(&one);
+        assert!(!manager.client_subscriptions.contains_key(one[0].id()));
+        assert_eq!(manager.tier0_contract_count(), target_cap + 1);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+        assert!(
+            manager
+                .hosting_cache
+                .read()
+                .get(&one[0])
+                .unwrap()
+                .abandoned_at
+                .is_some()
+        );
+
+        // Empty batch while above bound: a no-op.
+        manager.remove_delegate_subscriptions(&[]);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+
+        // Exact boundary (`hosted_newly_unsubscribed == 2`): raises the ceiling.
+        let two = host_delegate_subscribed(2..4);
+        let tier0_before_two = manager.tier0_contract_count();
+        manager.remove_delegate_subscriptions(&two);
+        assert_eq!(manager.tier0_contract_count(), tier0_before_two + 2);
+        assert_eq!(
+            manager.hosting_cache_stats().tier0_count_cap,
+            tier0_before_two + 2
+        );
+        for k in &two {
+            assert!(!manager.client_subscriptions.contains_key(k.id()));
+            assert!(
+                manager
+                    .hosting_cache
+                    .read()
+                    .get(k)
+                    .unwrap()
+                    .abandoned_at
+                    .is_some()
+            );
+        }
+
+        // Many contracts: ceiling held at the new Tier-0 count, nothing shed
+        // yet, and the sweep steps it down by one pace step, not to the target.
+        let many = host_delegate_subscribed(10..30);
+        manager.remove_delegate_subscriptions(&many);
+        let tier0 = manager.tier0_contract_count();
+        assert_eq!(tier0, tier0_before_two + 2 + 20);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, tier0);
+        assert!(many.iter().all(|k| !manager.contract_in_use(k)));
+        assert!(
+            many.iter()
+                .all(|k| !manager.client_subscriptions.contains_key(k.id()))
+        );
+        manager.sweep_expired_hosting();
+        let paced = super::paced_tier0_count_cap(target_cap, tier0);
+        assert!(paced > target_cap);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, paced);
+        assert_eq!(manager.tier0_contract_count(), paced);
+
+        // A contract another delegate still subscribes to is not unsubscribed,
+        // so it is neither counted for the hold nor marked abandoned.
+        let shared = host_delegate_subscribed(40..42);
+        let tier0_before = manager.tier0_contract_count();
+        assert!(tier0_before > target_cap);
+        manager.add_delegate_subscription(&shared[0]);
+        manager.remove_delegate_subscriptions(&shared);
+        assert!(manager.contract_in_use(&shared[0]));
+        assert!(!manager.contract_in_use(&shared[1]));
+        assert!(
+            manager
+                .hosting_cache
+                .read()
+                .get(&shared[0])
+                .unwrap()
+                .abandoned_at
+                .is_none()
+        );
+        assert!(
+            manager
+                .hosting_cache
+                .read()
+                .get(&shared[1])
+                .unwrap()
+                .abandoned_at
+                .is_some()
+        );
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+        assert_eq!(manager.tier0_contract_count(), tier0_before + 1);
+
+        // A 2-key batch where one contract still has a downstream subscriber
+        // (`became_empty == true` but `contract_in_use == true`): only 1 became
+        // unsubscribed, so no hold and no abandonment on the downstream-backed key.
+        let ds_pair = host_delegate_subscribed(50..52);
+        assert_eq!(
+            manager.add_downstream_subscriber(&ds_pair[0], peer),
+            super::AddSubscriberOutcome::NewAdd
+        );
+        let tier0_before_ds = manager.tier0_contract_count();
+        manager.remove_delegate_subscriptions(&ds_pair);
+        assert!(manager.contract_in_use(&ds_pair[0]));
+        assert!(!manager.contract_in_use(&ds_pair[1]));
+        assert!(
+            manager
+                .hosting_cache
+                .read()
+                .get(&ds_pair[0])
+                .unwrap()
+                .abandoned_at
+                .is_none()
+        );
+        assert!(
+            manager
+                .hosting_cache
+                .read()
+                .get(&ds_pair[1])
+                .unwrap()
+                .abandoned_at
+                .is_some()
+        );
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+        assert_eq!(manager.tier0_contract_count(), tier0_before_ds + 1);
+
+        // A 2-key batch where one key is subscribed in `client_subscriptions`
+        // but not hosted (`!cache.contains`): only 1 hosted contract became
+        // unsubscribed, so no hold.
+        let hosted_one = host_delegate_subscribed(60..61);
+        let unhosted = key(61);
+        manager.add_delegate_subscription(&unhosted);
+        let tier0_before_uh = manager.tier0_contract_count();
+        manager.remove_delegate_subscriptions(&[unhosted, hosted_one[0]]);
+        assert!(!manager.contract_in_use(&unhosted));
+        assert!(!manager.contract_in_use(&hosted_one[0]));
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+        assert_eq!(manager.tier0_contract_count(), tier0_before_uh + 1);
+
+        // A hosted Tier-0 key with NO subscription entry is skipped (`None => continue`),
+        // not counted alongside `shared[0]` (which actually becomes Tier 0 here).
+        let hosted_no_sub = hosted_one[0];
+        assert!(manager.is_hosting_contract(&hosted_no_sub));
+        let tier0_before_ghost = manager.tier0_contract_count();
+        manager.remove_delegate_subscriptions(&[hosted_no_sub, shared[0]]);
+        assert!(!manager.contract_in_use(&shared[0]));
+        assert!(
+            manager
+                .hosting_cache
+                .read()
+                .get(&shared[0])
+                .unwrap()
+                .abandoned_at
+                .is_some()
+        );
+        assert_eq!(manager.tier0_contract_count(), tier0_before_ghost + 1);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+
+        // Duplicate keys in one slice for a single-delegate contract count once,
+        // not twice, so no hold.
+        let dup = host_delegate_subscribed(70..71);
+        let tier0_before_dup = manager.tier0_contract_count();
+        manager.remove_delegate_subscriptions(&[dup[0], dup[0]]);
+        assert!(!manager.contract_in_use(&dup[0]));
+        assert_eq!(manager.tier0_contract_count(), tier0_before_dup + 1);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+
+        // Co-resident WebSocket client + 1 delegate on `ws_pair[0]`: releasing
+        // both leaves `ws_pair[0]` in use (not abandoned), counts only `ws_pair[1]`
+        // (no hold), and a saturated follow-up delegate release is a strict no-op.
+        let ws_pair = host_delegate_subscribed(72..74);
+        let ws_client = crate::client_events::ClientId::next();
+        manager.add_client_subscription(ws_pair[0].id(), ws_client);
+        let tier0_before_ws = manager.tier0_contract_count();
+        manager.remove_delegate_subscriptions(&ws_pair);
+        assert!(manager.contract_in_use(&ws_pair[0]));
+        assert!(manager.client_subscriptions.contains_key(ws_pair[0].id()));
+        assert!(!manager.client_subscriptions.contains_key(ws_pair[1].id()));
+        assert!(
+            manager
+                .hosting_cache
+                .read()
+                .get(&ws_pair[0])
+                .unwrap()
+                .abandoned_at
+                .is_none()
+        );
+        assert!(!manager.contract_in_use(&ws_pair[1]));
+        assert_eq!(manager.tier0_contract_count(), tier0_before_ws + 1);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+        // Bypass the pre-check by pairing WS-only `ws_pair[0]` (`delegates == 0`)
+        // with a live 1-delegate contract so the inner `Some(_) => continue` arm
+        // runs directly without underflow or double-counting.
+        let extra = host_delegate_subscribed(74..75);
+        manager.remove_delegate_subscriptions(&[ws_pair[0], extra[0]]);
+        assert!(manager.contract_in_use(&ws_pair[0]));
+        assert!(manager.client_subscriptions.contains_key(ws_pair[0].id()));
+        assert!(!manager.contract_in_use(&extra[0]));
+        assert!(!manager.client_subscriptions.contains_key(extra[0].id()));
+        assert_eq!(manager.tier0_contract_count(), tier0_before_ws + 2);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+    }
+
+    /// Runtime batch subscription drops that push Tier-0 count past
+    /// `MAX_RUNTIME_TIER0_HOLD_CAP` (16,384 = `MAX_CACHED_INTEREST_HASHES_PER_PEER`)
+    /// must clamp the temporary hold at 16,384, and the following sweep must
+    /// step DOWN from 16,384 rather than jumping back up to the raw Tier-0 count.
+    /// Conversely, if a startup restore already held a larger cap (> 16,384),
+    /// a runtime batch drop must not shrink that startup hold prematurely.
+    #[test]
+    fn runtime_batch_hold_clamps_at_digest_limit_and_sweep_never_raises_cap() {
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        let manager =
+            HostingManager::with_time_source(100 * GIB, std::sync::Arc::new(clock.clone()));
+        // Lift resident memory ceiling so only `Tier0ContractCount` binds on 16,500 tiny contracts.
+        manager.recompute_resident_overhead_budget(64 * GIB);
+        let target_cap = super::DEFAULT_MAX_TIER0_HOSTED_CONTRACTS;
+        assert_eq!(target_cap, 8_192);
+        let max_hold = super::MAX_RUNTIME_TIER0_HOLD_CAP;
+        assert_eq!(max_hold, 16_384);
+
+        let total = 16_500u32;
+        let client = crate::client_events::ClientId::next();
+        // Lift cap during setup so inserting 16,500 subscribed entries takes O(1)
+        // per insert in debug builds, then install the real target_cap (8,192)
+        // before triggering the mass client disconnect.
+        manager.configure_tier0_count_cap_for_test(u64::MAX, false);
+        for i in 0..total {
+            let k = key(i);
+            manager.add_client_subscription(k.id(), client);
+            manager.record_contract_access(k, 1, AccessType::Put, HostingCause::ClientPut);
+        }
+        manager.configure_tier0_count_cap_for_test(target_cap, false);
+        assert_eq!(manager.tier0_contract_count(), 0);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+
+        // Mass disconnect drops all 16,500 contracts into Tier 0 at once:
+        // runtime hold must clamp at 16,384 (not 16,500).
+        manager.remove_client_from_all_subscriptions(client);
+        assert_eq!(manager.tier0_contract_count(), u64::from(total));
+        assert_eq!(
+            manager.hosting_cache_stats().tier0_count_cap,
+            max_hold,
+            "runtime batch drop must clamp temporary Tier-0 hold at MAX_RUNTIME_TIER0_HOLD_CAP"
+        );
+
+        // Next sweep must pace DOWN from 16,384 (16384 - ceil(16384/32) = 15872),
+        // never jumping back up toward 16,500.
+        let expected_after_first_sweep = super::paced_tier0_count_cap(target_cap, max_hold);
+        assert_eq!(expected_after_first_sweep, 15_872);
+        manager.sweep_expired_hosting();
+        assert_eq!(
+            manager.hosting_cache_stats().tier0_count_cap,
+            expected_after_first_sweep,
+            "pace_tier0_count_cap must never raise installed cap above MAX_RUNTIME_TIER0_HOLD_CAP"
+        );
+        assert_eq!(manager.tier0_contract_count(), expected_after_first_sweep);
+
+        // Verify a runtime batch drop does NOT lower an already-higher startup
+        // hold (> 16,384) even when `cache.len() > installed` (non-vacuous:
+        // forces `hold_excess_tier0_count_locked` past its `len <= installed`
+        // guard so only `if capped > installed` preserves `16_450`).
+        let c2 = crate::client_events::ClientId::next();
+        manager.configure_tier0_count_cap_for_test(u64::MAX, false);
+        // Add 600 more subscribed contracts so total = 15,872 + 600 = 16,472 > 16,450.
+        for i in total..(total + 600) {
+            let k = key(i);
+            manager.add_client_subscription(k.id(), c2);
+            manager.record_contract_access(k, 1, AccessType::Put, HostingCause::ClientPut);
+        }
+        manager.configure_tier0_count_cap_for_test(target_cap, false);
+        manager.hosting_cache.write().set_tier0_count_cap(16_450);
+        assert!(manager.hosting_cache_stats().contract_count > 16_450);
+        manager.remove_client_from_all_subscriptions(c2);
+        assert_eq!(
+            manager.hosting_cache_stats().tier0_count_cap,
+            16_450,
+            "runtime batch drop must never shrink an existing higher startup hold when cache.len() > installed"
         );
     }
 }

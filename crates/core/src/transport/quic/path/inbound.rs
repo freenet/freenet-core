@@ -64,7 +64,10 @@
 //!   The fragment that completes the buffer is held back until the end of
 //!   the stream is seen, so an overlong stream never looks complete.
 //! - Idle and age eviction use the UDP limits (`streaming_handle_idle_timeout`,
-//!   `inbound_stream_age_limit`) and counters (`EvictedIdle`, `EvictedAge`).
+//!   `inbound_stream_age_limit`) and counters (`EvictedIdle`, `EvictedAge`),
+//!   and so does the progress floor (`streaming::stream_below_floor`,
+//!   `EvictedBelowRate`); a stream ended below its floor while this node's
+//!   budget throttles the path is counted apart, as `ThrottledBelowRate`.
 //!
 //! Differences from the UDP path, and why:
 //! - Eviction is checked by a timer per stream on the path's clock, when the
@@ -185,12 +188,29 @@ impl InboundShort {
 ///
 /// `handle` is the transport-internal `StreamHandle`; the connection wraps it in
 /// a `boundary::IncomingStream` before anything above the transport sees it.
-#[derive(Debug)]
 pub(crate) struct InboundStreamArrival {
     pub(crate) stream_id: StreamId,
     /// The message announcing the stream, if the sender sent one.
     pub(crate) metadata: Option<Bytes>,
     pub(crate) handle: StreamHandle,
+}
+
+impl std::fmt::Debug for InboundStreamArrival {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            stream_id,
+            metadata,
+            handle,
+        } = self;
+        f.debug_struct("InboundStreamArrival")
+            .field("stream_id", stream_id)
+            .field(
+                "metadata",
+                &crate::util::bounded_debug::OptBytesPreview(metadata.as_deref()),
+            )
+            .field("handle", handle)
+            .finish()
+    }
 }
 
 /// Everything the receive task needs, shared by all its stream readers.
@@ -861,6 +881,12 @@ enum ReadFailure {
     /// No byte for [`THROTTLED_IDLE_PERIODS`] idle periods, while the idle
     /// timer was paused for our own throttle.
     ThrottledIdle,
+    /// Below its minimum progress rate ([`BodyReader::below_floor`]).
+    BelowMinimumRate,
+    /// Below its minimum progress rate, after this node's own budget
+    /// throttled the connection at some point in the stream's life, so the
+    /// shortfall may be ours: ended all the same, but not blamed on the peer.
+    ThrottledBelowRate,
     Other,
 }
 
@@ -943,6 +969,10 @@ struct BodyReader<T: TimeSource> {
     /// ([`Self::set_stream_age`]); `None` before admission and for an
     /// uncharged message.
     age: Option<StreamAge>,
+    /// Bytes read on this stream so far, its header included: the progress
+    /// its floor counts (`Self::below_floor`). The header and metadata are
+    /// at most one fragment, and a body piece read with the header counts.
+    own_read: u64,
     /// The longest time between two reads that returned bytes, in
     /// nanoseconds, while the transfer is watched, counted from the watch;
     /// `None` before the first read after it.
@@ -986,6 +1016,9 @@ struct StreamAge {
     read_then: u64,
     /// The hard ceiling: admission plus [`STREAM_AGE_LIMIT`].
     ceiling_at: u64,
+    /// The stream's declared length (uncompressed, for a compressed
+    /// stream), which its progress floor is paced on.
+    total: u64,
 }
 
 impl<T: TimeSource> BodyReader<T> {
@@ -1027,6 +1060,7 @@ impl<T: TimeSource> BodyReader<T> {
             progressed: false,
             ticket: None,
             age: None,
+            own_read: 0,
             longest_gap: None,
             gap_since: None,
             throttled: false,
@@ -1044,12 +1078,16 @@ impl<T: TimeSource> BodyReader<T> {
     /// own rate falls with the streams beside it, while the connection's
     /// does not; and a peer that holds streams open must keep its connection
     /// delivering at the floor to keep them.
+    ///
+    /// The stream is also held to a minimum progress rate from then
+    /// ([`Self::below_floor`]).
     fn set_stream_age(&mut self, total: u64) {
         let now = self.time.now_nanos();
         self.age = Some(StreamAge {
             admitted_at: now,
             read_then: self.conn_ranges.read_bytes(),
             ceiling_at: now.saturating_add(nanos(stream_age_limit())),
+            total,
         });
         self.set_age_limit(inbound_stream_age_limit(total).min(stream_age_limit()));
     }
@@ -1088,6 +1126,45 @@ impl<T: TimeSource> BodyReader<T> {
         self.last_progress
             .saturating_add(self.idle_nanos)
             .min(self.age_deadline)
+            .min(self.floor_deadline())
+    }
+
+    /// Whether the admitted stream is below its minimum progress rate at
+    /// `now` (`streaming::stream_below_floor`): its bytes read on the wire,
+    /// against its declared length. For a compressed stream
+    /// that is the uncompressed length, the size it is charged for, so a
+    /// small declared compressed length does not lower the floor; such a
+    /// stream is exempt once all its bytes are read. Never once every byte
+    /// is read: what is left waits on this node's consumer, not the peer.
+    fn below_floor(&self, now: u64) -> bool {
+        let Some(age) = &self.age else {
+            return false;
+        };
+        if self.finished || self.all_read() {
+            return false;
+        }
+        crate::transport::peer_connection::streaming::stream_below_floor(
+            age.total,
+            self.own_read,
+            Duration::from_nanos(now.saturating_sub(age.admitted_at)),
+        )
+    }
+
+    /// When the admitted stream would fall below its minimum progress rate
+    /// at the bytes it has now (`now` once it is). `u64::MAX` before
+    /// admission and once every byte is read.
+    fn floor_deadline(&self) -> u64 {
+        let Some(age) = &self.age else {
+            return u64::MAX;
+        };
+        if self.finished || self.all_read() {
+            return u64::MAX;
+        }
+        let limit = crate::transport::peer_connection::streaming::stream_progress_deadline(
+            age.total,
+            self.own_read,
+        );
+        age.admitted_at.saturating_add(nanos(limit))
     }
 
     /// The stream may carry bytes up to `end` (exclusive), counted from its
@@ -1140,6 +1217,7 @@ impl<T: TimeSource> BodyReader<T> {
                 }
                 let prefix = self.ranges.prefix();
                 let added = self.ranges.insert(start, stop)?;
+                self.own_read = self.own_read.saturating_add(stop - start);
                 self.conn_ranges.note_read(stop - start);
                 if let Some(meter) = &self.meter {
                     // Every byte read is a credit quinn returns; only bytes that
@@ -1230,6 +1308,20 @@ impl<T: TimeSource> BodyReader<T> {
                             ReadFailure::ThrottledPastAge
                         } else {
                             ReadFailure::Age
+                        });
+                    }
+                    if self.below_floor(now) {
+                        // Our throttle, in force at the cut, may be holding
+                        // the stream back; one that has ended is not, so the
+                        // peer is blamed, as for the other throttled ends.
+                        let ours = self
+                            .meter
+                            .as_ref()
+                            .is_some_and(|meter| meter.throttled_since(now).is_some());
+                        return Err(if ours {
+                            ReadFailure::ThrottledBelowRate
+                        } else {
+                            ReadFailure::BelowMinimumRate
                         });
                     }
                     self.timer_at = self.deadline();
@@ -2549,6 +2641,8 @@ impl<T: TimeSource> Receiver<T> {
                 ReadFailure::Idle | ReadFailure::ThrottledIdle => QuicSourceEnd::Idle,
                 // The age limit, reached while a throttle paused the idle timer.
                 ReadFailure::Age | ReadFailure::ThrottledPastAge => QuicSourceEnd::Age,
+                ReadFailure::BelowMinimumRate => QuicSourceEnd::BelowMinimumRate,
+                ReadFailure::ThrottledBelowRate => QuicSourceEnd::ThrottledBelowRate,
                 ReadFailure::Truncated(_)
                 | ReadFailure::Overlong
                 | ReadFailure::Reset
@@ -2585,6 +2679,19 @@ impl<T: TimeSource> Receiver<T> {
                     Charged::Yes => stats.record_shared(InboundStreamOutcome::EvictedAge),
                     Charged::No => stats.record(QuicInboundOutcome::AgedUncharged),
                 }
+                reader.stop(stop_code::EVICTED);
+            }
+            ReadFailure::BelowMinimumRate => {
+                // Only admitted (charged) streams have a floor.
+                stats.record_shared(InboundStreamOutcome::EvictedBelowRate);
+                reader.stop(stop_code::EVICTED);
+            }
+            ReadFailure::ThrottledBelowRate => {
+                // Our throttle was in force at the cut: counted apart from
+                // `EvictedBelowRate`, and reaches consumers as
+                // `StreamError::ThrottledBelowRate`, which a GET does not
+                // blame on the peer.
+                stats.record(QuicInboundOutcome::ThrottledBelowRate);
                 reader.stop(stop_code::EVICTED);
             }
             ReadFailure::ThrottledPastAge => {

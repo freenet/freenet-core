@@ -456,6 +456,11 @@ impl ContractExecutor for Executor<Runtime> {
 impl Executor<Runtime> {
     /// Create an Executor for local-only mode (no network operations).
     /// Use this from the binary for local mode execution.
+    ///
+    /// Note: single-executor local mode runs both contracts and delegates on one
+    /// shared `Bounded` (256 MiB / 64 KiB) wasmtime `Engine`; only `RuntimePool`
+    /// (`PooledDelegateRunner`, network and hosted modes) uses the separate
+    /// 4 GiB guard-elided delegate engine (#6690).
     pub async fn from_config_local(config: Arc<Config>) -> anyhow::Result<Self> {
         Self::from_config(config, None).await
     }
@@ -620,7 +625,8 @@ impl Executor<Runtime> {
             // `default_wasmtime_cache_size_bytes_for_dir`.
             wasmtime_cache_dir: Some(wasmtime_cache_dir),
             wasmtime_cache_size_bytes,
-            compile_isolation: config.compile_isolation,
+            compile_isolation: config.compile_isolation_mode(),
+            compile_isolation_explicit: config.compile_isolation.is_some(),
             // On a hosted node delegate code is covered like contract code.
             compile_isolation_delegates: config.ws_api.hosted_mode,
             compile_metrics: op_manager
@@ -719,7 +725,10 @@ impl Executor<Runtime> {
             ),
             ClientRequest::Disconnect { cause } => {
                 if let Some(cause) = cause {
-                    tracing::info!("disconnecting cause: {cause}");
+                    tracing::info!(
+                        cause = %crate::util::bounded_debug::StrPreview(&cause),
+                        "disconnecting"
+                    );
                 }
                 Err(RequestError::Disconnect.into())
             }
@@ -727,9 +736,12 @@ impl Executor<Runtime> {
             | ClientRequest::NodeQueries(_)
             | ClientRequest::Close
             | _) => {
+                // Use ClientRequestSummary rather than Debug or raw Display:
+                // Debug dumps auth tokens and StreamChunk bytes (#6601), and
+                // ClientRequest::Display dumps NodeDiagnostics contract_keys (#6653).
                 tracing::warn!(
                     client = %id,
-                    request = ?other,
+                    request = %crate::util::bounded_debug::ClientRequestSummary(&other),
                     "unsupported client request"
                 );
                 Err(ExecutorError::other(anyhow::anyhow!("not supported")))
@@ -862,12 +874,10 @@ impl Executor<Runtime> {
                 }
                 .into())
             }
-            other => {
-                tracing::warn!(
-                    client = %cli_id,
-                    request = ?other,
-                    "unsupported contract request"
-                );
+            _ => {
+                // Only a future `ContractRequest` variant reaches this arm, and
+                // its contents are unknown, so log none of them (#6601).
+                tracing::warn!(client = %cli_id, "unsupported contract request");
                 Err(ExecutorError::other(anyhow::anyhow!("not supported")))
             }
         };
@@ -2441,6 +2451,101 @@ mod remove_contract_tests {
         assert!(
             !blob.exists(),
             "WASM blob must be deleted from disk after eviction: {blob:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reclaim_contract_storage_clears_corrupted_state_recovery_guard() {
+        let (mut executor, _contracts_dir, _temp) = build_disk_executor("recovery-guard").await;
+        let (container, key) = make_contract(0x51, 0x52);
+        let (_, other_key) = make_contract(0x53, 0x54);
+        let params = container.params();
+        let state = WrappedState::new(b"payload".to_vec());
+
+        executor
+            .runtime
+            .contract_store
+            .store_contract(container)
+            .expect("store contract code");
+        executor
+            .state_store
+            .store(key, state, params)
+            .await
+            .expect("store contract state");
+
+        {
+            let mut guard = executor
+                .recovery_guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.insert(key);
+            guard.insert(other_key);
+        }
+
+        executor
+            .reclaim_contract_storage(&key)
+            .await
+            .expect("reclaim must succeed");
+
+        let guard = executor
+            .recovery_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !guard.contains(&key),
+            "reclaim_contract_storage must remove evicted contract from recovery_guard"
+        );
+        assert!(
+            guard.contains(&other_key),
+            "unrelated contract must remain in recovery_guard"
+        );
+    }
+
+    /// Eviction reclaims the instance's own `.wasm` even when the key it is
+    /// handed carries another code hash. `ContractKey` equality ignores the
+    /// code hash, so the hosting cache can hold a key whose code half is not
+    /// the one the instance was stored under; reclaiming by that hash left the
+    /// real blob on disk with no index row referencing it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remove_contract_reclaims_the_indexed_wasm_when_the_key_names_other_code() {
+        let (mut executor, contracts_dir, _temp) = build_disk_executor("mixed-key").await;
+        let (container_a, key_a) = make_contract(0x71, 0x72);
+        let (container_b, key_b) = make_contract(0x73, 0x74);
+        let params_a = container_a.params();
+        for container in [container_a, container_b] {
+            executor
+                .runtime
+                .contract_store
+                .store_contract(container)
+                .expect("store contract code");
+        }
+        executor
+            .state_store
+            .store(key_a, WrappedState::new(b"a".to_vec()), params_a)
+            .await
+            .expect("store contract state");
+
+        let mixed_key = ContractKey::from_id_and_code(*key_a.id(), *key_b.code_hash());
+        let outcome = executor
+            .reclaim_contract_storage(&mixed_key)
+            .await
+            .expect("reclaim must succeed");
+        assert_eq!(outcome, ReclaimOutcome::Full);
+
+        assert!(
+            !wasm_path(&contracts_dir, &key_a).exists(),
+            "the instance's own WASM must be reclaimed, not orphaned"
+        );
+        assert!(
+            wasm_path(&contracts_dir, &key_b).exists(),
+            "the other instance's WASM must be untouched"
+        );
+        assert_eq!(
+            executor
+                .runtime
+                .contract_store
+                .code_hash_from_id(key_b.id()),
+            Some(*key_b.code_hash())
         );
     }
 

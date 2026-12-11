@@ -86,16 +86,34 @@ pub(crate) mod broadcast_coverage;
 mod broken_invariants;
 mod connection_backoff;
 mod connection_manager;
+
 pub(crate) mod contract_ban_list;
 pub(crate) mod contract_exec_metrics;
 pub(crate) mod delta_incompat;
 /// Shadow-mode detector for repairs that never converge (see the module docs).
 pub(crate) mod futile_repair;
+
+/// How often a peer probes a gateway for its version (#3677), unless its
+/// `NodeConfig` sets another interval.
+///
+/// The same in test builds. It was 10 s under `cfg(test)`, 1440 times the
+/// production rate, which made every lib-test simulation behave unlike the
+/// field. A probe from a peer with no connection to the gateway opens a new
+/// connection, which a gateway with a full ring holds outside it, and at a
+/// full transient budget each such probe closed another peer's connection.
+/// With QUIC-native gateway joins the close is seen, so that peer's next
+/// probe 10 s later closed another. In the saturated one-address simulation
+/// probes started 27 of 33 evictions on seed 5 (#6626). A test that needs
+/// probes sets an interval (`SimNetwork::with_gateway_version_probe_interval`).
+pub(crate) const GATEWAY_VERSION_PROBE_INTERVAL: Duration = Duration::from_secs(4 * 3600);
+
 pub(crate) use connection_manager::{
     ConnectionManager, ObservedAddrOutcome, TransientRefusal, TransientTtlOutcome,
 };
 // Address-scope classifier, shared with the CONNECT relay's scope rule (#6378).
 pub(crate) use connection_manager::is_non_global_observed_ip;
+// First-hop fallback threshold and cause for stranded joiners (#6247, #6735).
+pub(crate) use connection_manager::{FirstHopFallbackCause, UNREACHABLE_JOINER_MIN_REPORTS};
 // Nearest-neighbor ring lattice (successor+predecessor base edges).
 // `nn_lattice_active_for` is the full activation gate — the flag AND the
 // minimum-degree floor (`NN_LATTICE_MIN_MAX_CONNECTIONS`) — used by the
@@ -136,6 +154,7 @@ pub(crate) use hosting::MIN_DEFAULT_HOSTING_BUDGET_BYTES;
 #[cfg(test)]
 pub(crate) use hosting::PROVISIONAL_RETRY_INTERVAL;
 pub(crate) use hosting::ReceivingUpdatesSource;
+pub(crate) use hosting::RefusedGrowthCounts;
 pub(crate) use hosting::StateHashToken;
 /// Single source of truth for the default hosted-contract-state budget.
 pub(crate) use hosting::default_hosting_budget_bytes;
@@ -151,13 +170,18 @@ pub use hosting::{AdmissionPolicy, DemandOrigin};
 /// `hosting-disk-pct` / `max-hosting-disk` defaults from these so the operator-
 /// facing defaults and the in-code sizing math share one source of truth.
 pub(crate) use hosting::{
-    DEFAULT_HOSTING_DISK_PCT, DEFAULT_MAX_HOSTING_DISK_BYTES, DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE,
+    DEFAULT_HOSTING_DISK_PCT, DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE,
+    LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES, default_max_hosting_disk_bytes_for_profile,
 };
+/// The per-profile values behind [`default_max_hosting_disk_bytes_for_profile`],
+/// named by `config` tests.
+#[cfg(test)]
+pub(crate) use hosting::{DEFAULT_MAX_HOSTING_DISK_BYTES, DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES};
 /// Widths of the two hosted-set demand-signal histograms carried on the router
 /// snapshot, re-exported so `router` sizes its wire arrays from the same
 /// definition the bucketing code uses.
 pub(crate) use hosting::{GENUINE_ACCESS_RECENCY_BUCKETS, READ_COUNT_HIST_BUCKETS};
-pub use hosting::{RESOURCE_AXIS_COUNT, ResourceAxis};
+pub use hosting::{RESOURCE_AXIS_COUNT, ResourceAxis, SUBSCRIPTION_TIER_COUNT, SubscriptionTier};
 /// The aggregate disk-usage tracker's mount-availability probe and directory
 /// walk, re-exported so the wasmtime on-disk compile-cache startup sizing
 /// (`wasm_runtime::runtime::default_wasmtime_cache_size_bytes_for_dir`, #5014)
@@ -368,6 +392,12 @@ pub(crate) struct Ring {
     /// exported as a `broken_invariant_flagged` telemetry event. Diagnostic
     /// only (#6190).
     broken_invariant_detections: std::sync::atomic::AtomicU64,
+    /// GET code-hash streams this node received as a relay (not as the
+    /// originator's loopback), and how many of them it piped upstream
+    /// (#6606). Per node, so a simulation test can read its own network's
+    /// counts with no interference from tests sharing the process.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) relay_code_hash_streams: RelayCodeHashStreamCounts,
     /// Front-line per-(sender, contract) UPDATE rate limit. Catches
     /// flood patterns at the receive boundary in milliseconds, before
     /// the slower MAD-based governance reaper can react. See
@@ -436,6 +466,11 @@ pub(crate) struct Ring {
     /// Whether this peer is a gateway or not. This will affect behavior of the node when acquiring
     /// and dropping connections.
     pub(crate) is_gateway: bool,
+    /// How often this peer probes a gateway for its version
+    /// (`NodeConfig::gateway_version_probe_interval`).
+    gateway_version_probe_interval: Duration,
+    /// Gateway version probes this peer has started.
+    gateway_version_probes: std::sync::atomic::AtomicU64,
     /// Shared connection backoff tracker for all connection failure types.
     connection_backoff: Arc<parking_lot::Mutex<ConnectionBackoff>>,
     /// Per-contract backoff for contract-directed CONNECT attempts.
@@ -473,6 +508,10 @@ pub(crate) struct Ring {
     /// observe whether the placement migration is firing and whether it actually
     /// pulls hosting closer to each contract's key.
     placement_migration_metrics: Arc<placement_migration_metrics::PlacementMigrationMetrics>,
+    /// Per-node client GET lost-route wait counters (#6637, #6722): waits
+    /// started, peer-back, not-back, and client-visible successes after a wait.
+    /// Kept per-node on `Ring` so simulations and parallel tests stay isolated.
+    get_lost_route_wait_metrics: crate::operations::get::op_ctx_task::GetLostRouteWaitMetrics,
     /// Shutdown signal for the long-lived background tasks spawned in
     /// [`Ring::new`]. Triggered once on node teardown (via
     /// [`Ring::trigger_shutdown`], fired from `ShutdownTeardown::drop`).
@@ -875,6 +914,8 @@ impl Ring {
             hosting_manager,
             broken_invariants: BrokenInvariantsTracker::new(time_source.clone()),
             broken_invariant_detections: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(any(test, feature = "testing"))]
+            relay_code_hash_streams: RelayCodeHashStreamCounts::default(),
             contract_merge_budget: Arc::new(contract_merge_budget::ContractMergeBudget::new(
                 // Same clock override as the per-pair limiter, so a test can
                 // decide the budget's verdict instead of racing it.
@@ -925,6 +966,10 @@ impl Ring {
             event_register: Box::new(event_register),
             op_manager: RwLock::new(None),
             is_gateway,
+            gateway_version_probe_interval: config
+                .gateway_version_probe_interval
+                .unwrap_or(GATEWAY_VERSION_PROBE_INTERVAL),
+            gateway_version_probes: std::sync::atomic::AtomicU64::new(0),
             connection_backoff: Arc::new(Mutex::new(ConnectionBackoff::new())),
             contract_connect_backoff: Mutex::new(HashMap::new()),
             time_source,
@@ -940,6 +985,8 @@ impl Ring {
             placement_migration_metrics: Arc::new(
                 placement_migration_metrics::PlacementMigrationMetrics::default(),
             ),
+            get_lost_route_wait_metrics:
+                crate::operations::get::op_ctx_task::GetLostRouteWaitMetrics::default(),
             shutdown,
         };
 
@@ -1129,6 +1176,14 @@ impl Ring {
         &self.contract_exec_metrics
     }
 
+    /// Per-node client GET lost-route wait counters (#6637, #6722).
+    #[inline]
+    pub(crate) fn get_lost_route_wait_metrics(
+        &self,
+    ) -> &crate::operations::get::op_ctx_task::GetLostRouteWaitMetrics {
+        &self.get_lost_route_wait_metrics
+    }
+
     /// Signal the long-lived background tasks (spawned in [`Ring::new`]) to
     /// shut down. Idempotent and thread-safe — calling it more than once, or
     /// from multiple threads, is a no-op after the first call.
@@ -1172,6 +1227,19 @@ impl Ring {
 
     pub fn is_gateway(&self) -> bool {
         self.is_gateway
+    }
+
+    /// How often this peer probes a gateway for its version.
+    #[cfg(test)]
+    pub(crate) fn gateway_version_probe_interval(&self) -> Duration {
+        self.gateway_version_probe_interval
+    }
+
+    /// Gateway version probes this peer has started.
+    #[cfg(test)]
+    pub(crate) fn gateway_version_probes(&self) -> u64 {
+        self.gateway_version_probes
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn open_connections(&self) -> usize {
@@ -1389,13 +1457,42 @@ impl Ring {
             .record_tx_start(tx, self.time_source.now());
     }
 
+    /// Record `tx`'s start and keep it while the returned pin lives. Operation
+    /// drivers hold it across their run so the terminal event's `elapsed_ms`
+    /// is the real duration even past the start-time map's 10 to 20 minute
+    /// retention.
+    pub(crate) fn pin_tx_start(&self, tx: Transaction) -> live_tx::TxStartPin {
+        self.live_tx_tracker
+            .pin_tx_start(tx, self.time_source.now())
+    }
+
+    /// Local monotonic milliseconds elapsed since `tx` was first seen on this
+    /// node, or `None` if `tx` was never recorded locally (#6707).
+    pub(crate) fn tx_elapsed_ms_opt(&self, tx: Transaction) -> Option<u64> {
+        self.live_tx_tracker
+            .tx_elapsed(tx, self.time_source.now())
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+
     /// Local monotonic milliseconds elapsed since `tx` was first seen on this
     /// node, or `0` if `tx` was never recorded (for example a local-cache hit
     /// or an unsolicited response).
     pub(crate) fn tx_elapsed_ms(&self, tx: Transaction) -> u64 {
-        self.live_tx_tracker
-            .tx_elapsed(tx, self.time_source.now())
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        self.tx_elapsed_ms_opt(tx).unwrap_or(0)
+    }
+
+    /// Whether `addr` matches one of this node's configured gateways
+    /// (normalized for IPv4-mapped IPv6 addresses). Per-node and DST-safe.
+    pub(crate) fn is_configured_gateway_addr(&self, addr: SocketAddr) -> bool {
+        let norm = crate::transport::normalize_mapped_addr(addr);
+        let om = self.op_manager.read().as_ref().and_then(Weak::upgrade);
+        om.is_some_and(|om| {
+            om.configured_gateways.iter().any(|gw| {
+                gw.socket_addr()
+                    .map(crate::transport::normalize_mapped_addr)
+                    == Some(norm)
+            })
+        })
     }
 
     /// Check if a contract-directed CONNECT is currently in backoff.
@@ -1420,6 +1517,57 @@ impl Ring {
             });
         state.last_attempt = now;
         state.current_backoff = (state.current_backoff * 2).min(Self::MAX_CONTRACT_CONNECT_BACKOFF);
+    }
+
+    /// Drop `contract_connect_backoff` entries for contracts no longer hosted
+    /// locally, preventing evicted contracts from remaining in the map forever.
+    fn prune_contract_connect_backoff(&self, hosted: &[ContractKey]) {
+        if hosted.is_empty() {
+            let mut backoff = self.contract_connect_backoff.lock();
+            backoff.clear();
+            return;
+        }
+        if self.contract_connect_backoff.lock().is_empty() {
+            return;
+        }
+        // Build the hosted lookup set outside the mutex to keep the critical
+        // section minimal on nodes hosting thousands of contracts.
+        let hosted_set: std::collections::HashSet<&ContractKey> = hosted.iter().collect();
+        self.contract_connect_backoff
+            .lock()
+            .retain(|k, _| hosted_set.contains(k));
+    }
+
+    /// Periodic wrapper that checks only the keys present in `contract_connect_backoff`
+    /// against `is_hosting_contract`, avoiding both cloning the full hosted set and
+    /// racing a concurrent `record_contract_connect_attempt` on a newly hosted contract.
+    fn prune_stale_contract_connect_backoff(&self) {
+        let candidates: Vec<(ContractKey, Instant)> = {
+            let backoff = self.contract_connect_backoff.lock();
+            if backoff.is_empty() {
+                return;
+            }
+            backoff
+                .iter()
+                .map(|(k, state)| (*k, state.last_attempt))
+                .collect()
+        };
+        let stale: Vec<(ContractKey, Instant)> = candidates
+            .into_iter()
+            .filter(|(k, _)| !self.is_hosting_contract(k))
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        let mut backoff = self.contract_connect_backoff.lock();
+        for (key, seen_at) in stale {
+            if backoff
+                .get(&key)
+                .is_some_and(|state| state.last_attempt == seen_at)
+            {
+                backoff.remove(&key);
+            }
+        }
     }
 
     /// Periodic task: when this peer is a subscription root for a contract,
@@ -1452,6 +1600,7 @@ impl Ring {
             }
 
             let contracts = ring.hosting_contract_keys();
+            ring.prune_contract_connect_backoff(&contracts);
             if contracts.is_empty() {
                 continue;
             }
@@ -1616,6 +1765,7 @@ impl Ring {
             ring.stranded_recovery_limiter.cleanup();
             ring.contract_ban_list.cleanup();
             ring.broken_invariants.cleanup();
+            ring.prune_stale_contract_connect_backoff();
         }
     }
 
@@ -2101,7 +2251,13 @@ impl Ring {
             // budget-triggered eviction counter. These let us observe in
             // production whether the RAM-scaled budget keeps a small box off the
             // #4565 OOM path. Per-node aggregate scalars only.
-            let hosting = ring.hosting_manager.hosting_cache_stats();
+            // Read `HostingCacheStats`, `tier0_contract_count`, and
+            // `UnifiedHostingDiagnostics` under one `hosting_cache.read()`
+            // guard so a single snapshot never observes torn reads
+            // (`tier0_contract_count > contract_count` or mismatched shadow
+            // prices vs eviction totals).
+            let (hosting, tier0_contract_count, hosting_diag) =
+                ring.hosting_manager.hosting_telemetry_snapshot();
             snapshot.hosting_budget_bytes = Some(hosting.budget_bytes);
             snapshot.hosting_current_bytes = Some(hosting.current_bytes);
             snapshot.hosting_contract_count = Some(hosting.contract_count);
@@ -2145,6 +2301,40 @@ impl Ring {
                     ),
             );
             snapshot.hosting_subscribed_evictions_total = Some(hosting.subscribed_evictions_total);
+            snapshot.hosting_tier0_count_cap = Some(hosting.tier0_count_cap);
+            snapshot.hosting_tier0_count_evictions_total =
+                Some(hosting.tier0_count_evictions_total);
+            snapshot.hosting_evictions_tier0_total = Some(hosting.evictions_tier0_total);
+            snapshot.hosting_evictions_tier1_total = Some(hosting.evictions_tier1_total);
+            snapshot.hosting_evictions_tier2_total = Some(hosting.evictions_tier2_total);
+            snapshot.hosting_offer_declined_total = Some(ring.hosting_offer_declined_total());
+            let refused_growth = ring.hosting_manager.refused_growth_counts();
+            snapshot.hosting_refused_growth_total = Some(refused_growth.total);
+            snapshot.hosting_refused_growth_hosted_total = Some(refused_growth.hosted);
+            snapshot.hosting_tier0_contract_count = Some(tier0_contract_count);
+            {
+                let clean = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };
+                snapshot.hosting_shadow_price_disk = Some(clean(
+                    hosting_diag.shadow_prices[hosting::ResourceAxis::DiskBytes.index()],
+                ));
+                snapshot.hosting_shadow_price_mem = Some(clean(
+                    hosting_diag.shadow_prices[hosting::ResourceAxis::ResidentMemBytes.index()],
+                ));
+                snapshot.hosting_shadow_price_cpu = Some(clean(
+                    hosting_diag.shadow_prices
+                        [hosting::ResourceAxis::UpdateCpuMicrosPerSec.index()],
+                ));
+                snapshot.hosting_shadow_price_bw = Some(clean(
+                    hosting_diag.shadow_prices
+                        [hosting::ResourceAxis::FanoutBandwidthBytesPerSec.index()],
+                ));
+                snapshot.hosting_shadow_price_msgs = Some(clean(
+                    hosting_diag.shadow_prices[hosting::ResourceAxis::UpdateMsgRatePerSec.index()],
+                ));
+                snapshot.hosting_shadow_price_tier0_count = Some(clean(
+                    hosting_diag.shadow_prices[hosting::ResourceAxis::Tier0ContractCount.index()],
+                ));
+            }
             snapshot.hosting_resident_overhead_budget_bytes =
                 Some(hosting.resident_overhead_budget_bytes);
             snapshot.hosting_resident_overhead_bytes = Some(hosting.resident_overhead_bytes);
@@ -2181,6 +2371,13 @@ impl Ring {
             // above — invisible to the collector unless added to event_kind_to_json
             // too (pinned by router_snapshot_json_includes_phantom_in_use_gauge).
             snapshot.phantom_in_use_contracts = Some(ring.hosting_manager.phantom_in_use_count());
+            // Contracts with a downstream subscriber that are not in the
+            // hosting cache (admit-before-register falsifier): should read 0.
+            snapshot.in_use_unhosted_contracts = Some(ring.in_use_unhosted_count());
+            let [overload, cannot_host, evicted] = ring.subscribe_unadmitted_totals();
+            snapshot.subscribe_unadmitted_overload_total = Some(overload);
+            snapshot.subscribe_unadmitted_cannot_host_total = Some(cannot_host);
+            snapshot.subscribe_unadmitted_evicted_total = Some(evicted);
             // Local-client GET hit-rate (#4642 A3): served-locally vs routed to
             // the network. Driven by the real serve/forward decision in the
             // client GET handler, so it is read from the manager counters (not
@@ -2260,6 +2457,7 @@ impl Ring {
             if let Some(a) = crate::node::network_status::stream_abort_counts() {
                 snapshot.stream_recv_aborts_inactivity_total = Some(a.recv_inactivity);
                 snapshot.stream_recv_aborts_cancelled_total = Some(a.recv_cancelled);
+                snapshot.stream_recv_aborts_below_min_rate_total = Some(a.recv_below_min_rate);
                 snapshot.stream_recv_aborts_claim_timeout_total = Some(a.recv_claim_timeout);
                 snapshot.stream_recv_aborts_deserialize_total = Some(a.recv_deserialize);
                 snapshot.stream_send_aborts_cwnd_total = Some(a.send_cwnd);
@@ -2307,6 +2505,10 @@ impl Ring {
                 );
                 snapshot.put_underconnected_forward_total =
                     Some(crate::operations::relay_admission::put_underconnected_forward_total());
+                crate::node::ghost_removal_totals().fill_router_snapshot(&mut snapshot);
+                ring.get_lost_route_wait_metrics()
+                    .snapshot()
+                    .fill_router_snapshot(&mut snapshot);
             }
 
             // Packet loss on this node's links (`link_quality`).
@@ -2323,8 +2525,10 @@ impl Ring {
             }
 
             // Connect-event emission counters (firehose-retirement precursor).
-            // Additive aggregate for a future net-negative retirement of the
-            // per-event `connect_connected` / `connect_rejected` firehose.
+            // Since #6707, `connect_connected` (`connect_accepts_emitted`)
+            // counts established ring additions rather than ConnectMsg::Response
+            // messages, so `connect_accepts_emitted` drops across that release
+            // boundary.
             if let Some((accepts, rejects)) = crate::node::network_status::connect_emit_counts() {
                 snapshot.connect_accepts_emitted = Some(accepts);
                 snapshot.connect_rejects_emitted = Some(rejects);
@@ -2611,22 +2815,23 @@ impl Ring {
                     }
                 };
                 let cost_snapshot = ring.hosting_cost_snapshot();
-                let diag = ring.unified_hosting_diagnostics();
                 let eligibility = ring.hosting_manager.cost_eligibility_stats(&cost_snapshot);
                 let axis_rows = [
                     (
                         cost_snapshot.total_cpu_us_per_sec,
-                        diag.capacities[hosting::ResourceAxis::UpdateCpuMicrosPerSec.index()],
+                        hosting_diag.capacities
+                            [hosting::ResourceAxis::UpdateCpuMicrosPerSec.index()],
                         &cost_snapshot.per_contract_cpu,
                     ),
                     (
                         cost_snapshot.total_fanout_bw_bytes_per_sec,
-                        diag.capacities[hosting::ResourceAxis::FanoutBandwidthBytesPerSec.index()],
+                        hosting_diag.capacities
+                            [hosting::ResourceAxis::FanoutBandwidthBytesPerSec.index()],
                         &cost_snapshot.per_contract_fanout_bw,
                     ),
                     (
                         cost_snapshot.total_update_msgs_per_sec,
-                        diag.capacities[hosting::ResourceAxis::UpdateMsgRatePerSec.index()],
+                        hosting_diag.capacities[hosting::ResourceAxis::UpdateMsgRatePerSec.index()],
                         &cost_snapshot.per_contract_update_msgs,
                     ),
                 ];
@@ -2725,8 +2930,8 @@ impl Ring {
                     tel_t: telemetry_rows.tel_t,
                     // Hosting observability (#4642): WHY this peer began hosting
                     // each contract, and the two demand-signal gauges the
-                    // eviction ranking is built on. `hosting` is the same
-                    // `hosting_cache_stats()` read that feeds `vict_n`/`vict_b`
+                    // eviction ranking is built on. `hosting` comes from the same
+                    // `hosting_telemetry_snapshot()` read that feeds `vict_n`/`vict_b`
                     // above, so all four describe one consistent hosted set.
                     host_begin: hosting.hosting_begins,
                     host_reads: hosting.read_count_hist,
@@ -2807,11 +3012,18 @@ impl Ring {
                 upstream_computed_vs_stored_divergences =
                     ?snapshot.upstream_computed_vs_stored_divergences,
                 hosting_offer_declined_total = hosting_obs.offer_declined_total,
+                hosting_refused_growth_total = ?snapshot.hosting_refused_growth_total,
+                hosting_refused_growth_hosted_total =
+                    ?snapshot.hosting_refused_growth_hosted_total,
                 hosting_eviction_observations_total = eviction_observations_total,
                 hosting_forwarded_get_not_hosted_found = forwarded_get_not_hosted_found,
                 hosting_forwarded_get_not_hosted_total = forwarded_get_not_hosted_total,
                 hosting_forwarded_get_not_hosted_by_bucket =
                     %forwarded_get_not_hosted_by_bucket,
+                get_lost_route_waits_started_total = ?snapshot.get_lost_route_waits_started_total,
+                get_lost_route_wait_peer_back_total = ?snapshot.get_lost_route_wait_peer_back_total,
+                get_lost_route_wait_not_back_total = ?snapshot.get_lost_route_wait_not_back_total,
+                get_lost_route_wait_success_total = ?snapshot.get_lost_route_wait_success_total,
                 "router_snapshot"
             );
 
@@ -4130,6 +4342,32 @@ impl Ring {
         self.hosting_manager.local_get_forwards()
     }
 
+    /// Contracts with a downstream subscriber that are not in the hosting cache.
+    /// Expected 0; see `HostingManager::in_use_unhosted_count`.
+    pub fn in_use_unhosted_count(&self) -> u64 {
+        self.hosting_manager.in_use_unhosted_count()
+    }
+
+    /// Record a relayed SUBSCRIBE that registered no downstream subscriber.
+    pub(crate) fn record_subscribe_unadmitted(
+        &self,
+        cause: crate::operations::subscribe::UnadmittedCause,
+    ) {
+        self.hosting_manager.record_subscribe_unadmitted(cause);
+    }
+
+    /// Monotonic counts of such SUBSCRIBEs by cause.
+    pub(crate) fn subscribe_unadmitted_totals(&self) -> [u64; 3] {
+        self.hosting_manager.subscribe_unadmitted_totals()
+    }
+
+    /// The eviction ranking's subscription counts for `key`, as
+    /// `(local, downstream)`.
+    #[cfg(test)]
+    pub(crate) fn local_and_downstream_counts(&self, key: &ContractKey) -> (usize, usize) {
+        self.hosting_manager.local_and_downstream_counts(key)
+    }
+
     /// Whether this node is hosting this contract (has it in cache).
     #[inline]
     pub fn is_hosting_contract(&self, key: &ContractKey) -> bool {
@@ -4155,6 +4393,38 @@ impl Ring {
     /// O(1) monotonic count of declined passive transit offers (no ring-buffer clones).
     pub(crate) fn hosting_offer_declined_total(&self) -> u64 {
         self.hosting_manager.offer_declined_total()
+    }
+
+    /// The OTel unified-hosting snapshot (`network_status::otel_unified_hosting`),
+    /// built here so the provider closure in `p2p_impl.rs` has no field
+    /// mapping of its own for a test to miss.
+    pub(crate) fn otel_unified_hosting_snapshot(
+        &self,
+    ) -> crate::node::network_status::OtelUnifiedHostingSnapshot {
+        let diag = self.unified_hosting_diagnostics();
+        crate::node::network_status::OtelUnifiedHostingSnapshot {
+            shadow_prices: diag.shadow_prices,
+            evictions_by_axis: diag.evictions_by_axis,
+            evictions_by_tier: diag.evictions_by_tier,
+            offer_declined_total: self.hosting_offer_declined_total(),
+            refused_growth: self.hosting_manager.refused_growth_counts(),
+            alt_retrievability_samples: diag.alt_retrievability_samples,
+            alt_retrievability_skill: diag.alt_retrievability_skill,
+        }
+    }
+
+    /// Test/sim helper: override the target Tier-0 count bound on this node's
+    /// hosting manager.
+    pub(crate) fn configure_tier0_count_cap_for_test(&self, cap: u64, hold_existing: bool) {
+        self.hosting_manager
+            .configure_tier0_count_cap_for_test(cap, hold_existing);
+    }
+
+    /// Test helper: this node's hosting manager, for tests in other modules
+    /// that drive a path end to end and then read the hosting state.
+    #[cfg(test)]
+    pub(crate) fn hosting_manager_for_test(&self) -> &hosting::HostingManager {
+        &self.hosting_manager
     }
 
     #[cfg(test)]
@@ -4319,6 +4589,20 @@ impl Ring {
         peer: PeerId,
         was_reserved: bool,
     ) -> AddConnectionOutcome {
+        self.add_connection_reporting_with_tx(loc, peer, was_reserved, None)
+            .await
+    }
+
+    /// [`Ring::add_connection_reporting`], attaching the originating CONNECT
+    /// transaction when available so `ConnectEvent::Connected` telemetry
+    /// carries transaction context and local monotonic `elapsed_ms` (#6707).
+    pub async fn add_connection_reporting_with_tx(
+        &self,
+        loc: Location,
+        peer: PeerId,
+        was_reserved: bool,
+        tx: Option<Transaction>,
+    ) -> AddConnectionOutcome {
         tracing::info!(
             peer = %peer,
             peer_location = %loc,
@@ -4331,10 +4615,10 @@ impl Ring {
 
         let addr = peer.socket_addr();
         let pub_key = peer.pub_key().clone();
-        let added = self
-            .connection_manager
-            .add_connection(loc, addr, pub_key, was_reserved);
-        if !added {
+        let add_result =
+            self.connection_manager
+                .add_connection_detailed(loc, addr, pub_key, was_reserved);
+        if !add_result.is_added() {
             tracing::warn!(
                 peer = %peer,
                 peer_location = %loc,
@@ -4353,8 +4637,25 @@ impl Ring {
         if let Some(own_loc) = self.connection_manager.own_location().location() {
             crate::node::network_status::set_own_location(own_loc.as_f64());
         }
-        // ConnectEvent::Connected telemetry is emitted by the CONNECT state
-        // machine with proper transaction context; not duplicated here (#3578).
+        // #6707: emit ConnectEvent::Connected here once the transport
+        // connection is actually established and added to the ring (not on
+        // ConnectMsg::Response before dialing). Emitted on `AddedNew` and
+        // `ReplacedKey` (atomic under `connections_by_location`), skipped on
+        // `UpdatedSamePeer` so relocations/re-adds do not duplicate.
+        // Only CONNECT transactions are attached: non-CONNECT dials (e.g.
+        // `RingPeerNoTransport` for GET/PUT/UPDATE/SUBSCRIBE) must not carry
+        // that operation's tx_id into `connect_connected`.
+        if add_result.is_new_peer() {
+            let connect_tx = tx.filter(|t| {
+                *t != *Transaction::NULL
+                    && t.transaction_type() == crate::message::TransactionType::Connect
+            });
+            if let Some(event) =
+                crate::tracing::NetEventLog::connected(connect_tx.as_ref(), self, &peer)
+            {
+                self.register_events(either::Either::Left(event)).await;
+            }
+        }
         self.refresh_density_request_cache();
 
         let is_ready = self.connection_manager.is_self_ready();
@@ -4986,6 +5287,17 @@ impl Ring {
 
     // ==================== Downstream Subscriber Tracking ====================
 
+    /// See `HostingManager::add_downstream_subscriber_if_hosted`.
+    pub fn add_downstream_subscriber_if_hosted(
+        &self,
+        contract: &ContractKey,
+        peer: PeerKey,
+    ) -> Option<crate::ring::hosting::AddSubscriberOutcome> {
+        self.hosting_manager
+            .add_downstream_subscriber_if_hosted(contract, peer)
+    }
+
+    #[cfg(test)] // The unchecked insert: tests only; production uses `_if_hosted`.
     pub fn add_downstream_subscriber(
         &self,
         contract: &ContractKey,
@@ -5102,6 +5414,10 @@ impl Ring {
     /// stall). Only genuine growth is subjected to the aggregate bound. Use this
     /// at UPDATE / re-PUT-merge chokepoints; PUT of a NEW contract keeps the hard
     /// [`Self::admit_state_write`] gate.
+    ///
+    /// Not read-only: a refusal is counted in `hosting_refused_growth_total`
+    /// and, for a hosted contract, `hosting_refused_growth_hosted_total`
+    /// (#4868, see `HostingManager::admit_state_update`).
     pub(crate) fn admit_state_update(
         &self,
         contract: &ContractKey,
@@ -5399,6 +5715,12 @@ impl Ring {
         self.hosting_manager.remove_delegate_subscription(contract)
     }
 
+    /// Batch form of [`Self::remove_delegate_subscription`] (#6745).
+    pub(crate) fn remove_delegate_subscriptions(&self, contracts: &[ContractKey]) {
+        self.hosting_manager
+            .remove_delegate_subscriptions(contracts)
+    }
+
     /// Remove a client from all its subscriptions (used when client disconnects).
     ///
     /// Returns a [`ClientDisconnectResult`] with:
@@ -5562,8 +5884,7 @@ impl Ring {
     pub fn dashboard_hosting_snapshot(&self) -> crate::node::network_status::HostingSnapshot {
         use crate::node::network_status as ns;
 
-        let stats = self.hosting_manager.hosting_cache_stats();
-        let diag = self.hosting_manager.unified_diagnostics();
+        let (stats, tier0_contract_count, diag) = self.hosting_manager.hosting_telemetry_snapshot();
         let own_loc = self.connection_manager.own_location().location();
         let contracts: Vec<ns::HostedContractEntry> = self
             .hosting_manager
@@ -5616,7 +5937,14 @@ impl Ring {
             disk_budget_bytes,
             resident_overhead_budget_bytes: stats.resident_overhead_budget_bytes,
             resident_overhead_bytes: stats.resident_overhead_bytes,
+            tier0_count_cap: stats.tier0_count_cap,
+            tier0_contract_count,
             evictions_by_axis: stats.evictions_by_axis,
+            evictions_by_tier: [
+                stats.evictions_tier0_total,
+                stats.evictions_tier1_total,
+                stats.evictions_tier2_total,
+            ],
             shadow_prices: diag.shadow_prices,
             offer_declined_total,
             alt_retrievability_samples: diag.alt_retrievability_samples,
@@ -6080,22 +6408,81 @@ impl Ring {
         peer: PeerId,
         reason: crate::tracing::DisconnectReason,
     ) -> PruneConnectionResult {
-        tracing::debug!(%peer, %reason, "Removing connection");
+        self.prune_connection_inner(peer, reason, true).await
+    }
+
+    /// Prune a ghost ring entry that is being replaced by an arriving
+    /// transport at the same address (#6686). Runs the ring prune, disconnect
+    /// event and transaction orphaning for the ghost without touching
+    /// address-keyed state that now belongs to the arriving transport
+    /// (transient slot, dashboard connected entry, or per-address transport
+    /// wire byte counters).
+    pub(crate) async fn prune_replaced_ghost(
+        &self,
+        peer: PeerId,
+        reason: crate::tracing::DisconnectReason,
+    ) -> PruneConnectionResult {
+        self.prune_connection_inner(peer, reason, false).await
+    }
+
+    /// Clean up an unpromoted transport at `addr` when a pre-existing ghost
+    /// occupies `addr` in `connections_by_location` (#6686). Releases only the
+    /// transport's own address-keyed state (dashboard/per-peer stats, transient
+    /// slot, readiness mark, close silence record, tracked transactions)
+    /// without touching the ring entry, so `ghost_sweep` or
+    /// `replace_ring_entry_at` handles the ghost under its real key with all
+    /// `GhostBlocker` checks intact.
+    pub(crate) fn prune_unpromoted_transport(
+        &self,
+        addr: SocketAddr,
+        reason: &crate::tracing::DisconnectReason,
+    ) -> PruneConnectionResult {
+        crate::node::network_status::record_peer_disconnected(addr);
+        self.connection_manager.drop_transient(addr);
+        self.connection_manager.mark_peer_not_ready(addr);
+        self.connection_manager
+            .record_close(addr, reason.is_peer_silence());
+        let orphaned_transactions = self.live_tx_tracker.prune_transactions_from_peer(addr);
+        PruneConnectionResult {
+            orphaned_transactions,
+            became_unready: false,
+        }
+    }
+
+    async fn prune_connection_inner(
+        &self,
+        peer: PeerId,
+        reason: crate::tracing::DisconnectReason,
+        own_transport: bool,
+    ) -> PruneConnectionResult {
+        tracing::debug!(%peer, %reason, own_transport, "Removing connection");
         // This connection's wire bytes: the per-peer totals (read before
         // `record_peer_disconnected` frees the slot) minus the baseline taken
         // when the connection joined the ring. Best effort: `None` if the
-        // bounded per-peer table evicted this peer meanwhile.
-        let connection_bytes = self.connection_manager.get_connection_bytes(
-            peer.socket_addr(),
-            crate::transport::TRANSPORT_METRICS.connection_peer_bytes(peer.socket_addr()),
-        );
-        crate::node::network_status::record_peer_disconnected(peer.socket_addr());
-        // A connection kept outside the ring holds a slot in the transient
-        // budget for as long as it is open (`ConnectionManager::hold_transient`).
-        // Every path that closes a connection reaches this, so the slot is
-        // given back here, before the early return below for a connection the
-        // ring never held.
-        self.connection_manager.drop_transient(peer.socket_addr());
+        // bounded per-peer table evicted this peer meanwhile. Skipped when
+        // pruning a replaced ghost, whose address is already backed by the
+        // arriving peer's transport.
+        let connection_bytes = if own_transport {
+            self.connection_manager.get_connection_bytes(
+                peer.socket_addr(),
+                crate::transport::TRANSPORT_METRICS.connection_peer_bytes(peer.socket_addr()),
+            )
+        } else {
+            None
+        };
+        if own_transport {
+            crate::node::network_status::record_peer_disconnected(peer.socket_addr());
+            // A connection kept outside the ring holds a slot in the transient
+            // budget for as long as it is open (`ConnectionManager::hold_transient`).
+            // Every path that closes a connection reaches this, so the slot is
+            // given back here, before the early return below for a connection the
+            // ring never held.
+            self.connection_manager.drop_transient(peer.socket_addr());
+        }
+        // Before the orphaned transactions are woken: a GET reads this when
+        // its first hop's drop reaches it (#6637).
+        self.connection_manager
+            .record_close(peer.socket_addr(), reason.is_peer_silence());
         let orphaned_transactions = self
             .live_tx_tracker
             .prune_transactions_from_peer(peer.socket_addr());
@@ -6338,12 +6725,8 @@ impl Ring {
         // Results are never dropped after connecting: the transport has no close
         // message, so a dropped link would sit dead on the far end until its
         // idle timeout. See `LatticeProbeScheduler`.
-        /// How often to probe a gateway for version discovery (#3677).
-        #[cfg(not(test))]
-        const GATEWAY_VERSION_PROBE_INTERVAL: Duration = Duration::from_secs(4 * 3600);
-        #[cfg(test)]
-        const GATEWAY_VERSION_PROBE_INTERVAL: Duration = Duration::from_secs(10);
         const GATEWAY_PROBE_JITTER_FACTOR: f64 = 0.2;
+        let probe_interval = self.gateway_version_probe_interval;
 
         // Deferred swap drops: (addr, queued_at) using time_source for
         // deterministic simulation support.
@@ -6411,8 +6794,7 @@ impl Ring {
 
         // Gateway version probe: random initial delay to prevent thundering herd.
         // The loop guard (`!is_gateway`) ensures gateways never probe themselves.
-        let initial_probe_delay_secs =
-            GlobalRng::random_u64() % GATEWAY_VERSION_PROBE_INTERVAL.as_secs();
+        let initial_probe_delay_secs = GlobalRng::random_u64() % probe_interval.as_secs().max(1);
         let mut next_gateway_probe =
             self.time_source.now() + Duration::from_secs(initial_probe_delay_secs);
 
@@ -6748,18 +7130,19 @@ impl Ring {
                 );
             }
 
-            // Periodic gateway version probe: initiate a CONNECT to a gateway so the
-            // transport handshake exchanges version info, even when the ring is full (#3677).
+            // Periodic gateway version probe: open a handshake-only transient
+            // transport connection to a gateway so the handshake exchanges
+            // version info, even when the ring is full (#3677, #6703), then
+            // close the probe-only link promptly.
             //
             // The combined predicate (`!is_gateway && !configured_gateways.is_empty() &&
             // now >= next_probe`) is extracted into `should_probe_gateway` so each branch
             // is unit-testable. Without the empty-gateways guard merged into the same
             // condition, the index/modulo on the next line would panic.
             //
-            // Not while isolated (#5858): the bootstrap rounds below are
-            // CONNECTs to the gateways already, paced and capped, and an
-            // unpaced probe CONNECT next to them would add a request the pacer
-            // does not count.
+            // Not while isolated (#5858): the bootstrap rounds below already
+            // dial the gateways (paced and capped), and an unpaced probe dial
+            // next to them would contend with bootstrap.
             if current_conn_count > 0
                 && should_probe_gateway(
                     is_gateway,
@@ -6771,6 +7154,8 @@ impl Ring {
                 let gw_index =
                     GlobalRng::random_u64() as usize % op_manager.configured_gateways.len();
                 let gateway = &op_manager.configured_gateways[gw_index];
+                self.gateway_version_probes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
                 if let Err(e) =
                     crate::operations::connect::gateway_version_probe(gateway, &op_manager).await
@@ -6782,7 +7167,7 @@ impl Ring {
                     );
                 }
 
-                let base_secs = GATEWAY_VERSION_PROBE_INTERVAL.as_secs() as f64;
+                let base_secs = probe_interval.as_secs() as f64;
                 let jitter_range = base_secs * GATEWAY_PROBE_JITTER_FACTOR;
                 let uniform_01 = (GlobalRng::random_u64() as f64) / (u64::MAX as f64);
                 let jittered_secs = base_secs + jitter_range * (2.0 * uniform_01 - 1.0);
@@ -8659,6 +9044,36 @@ mod k_closest_source_tests {
         );
     }
 
+    /// The hosting budget's write admission is re-based on current usage at
+    /// each recompute, and the shrink converges under a steady writer only if
+    /// every re-base follows a shed (`HostingManager::recompute_effective_budget`).
+    /// So each maintenance tick must run the eviction sweep before the
+    /// recompute. Comment lines are dropped, so a commented-out call fails.
+    #[test]
+    fn the_maintenance_tick_sheds_before_it_recomputes_the_budget() {
+        let src = production_source();
+        let body = extract_fn_body(
+            src,
+            "async fn sweep_get_subscription_cache(ring: Arc<Self>, interval_duration: Duration) {",
+        );
+        let code: String = body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(|line| line.chars())
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let sweep_at = code
+            .find("ring.sweep_expired_get_subscriptions();")
+            .expect("the tick runs the eviction sweep");
+        let recompute_at = code
+            .find("ring.hosting_manager.recompute_effective_budget(post_available);")
+            .expect("the tick recomputes the hosting budget");
+        assert!(
+            sweep_at < recompute_at,
+            "the eviction sweep must run before recompute_effective_budget in each tick"
+        );
+    }
+
     /// In a simulation the sweep's free-space figure is the fixed fallback and
     /// the real read is never made; outside one it is the real read.
     #[test]
@@ -8882,6 +9297,112 @@ mod k_closest_source_tests {
             "a desktop peer's hosting budget must not be capped by the 512 MiB desktop profile"
         );
         ring.trigger_shutdown();
+    }
+
+    #[tokio::test]
+    async fn contract_connect_backoff_prunes_evicted_contracts() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = crate::config::ConfigArgs {
+            mode: Some(crate::contract::OperationMode::Local),
+            config_paths: crate::config::ConfigPathsArgs {
+                config_dir: Some(dir.path().to_path_buf()),
+                data_dir: Some(dir.path().to_path_buf()),
+                log_dir: Some(dir.path().to_path_buf()),
+            },
+            ..Default::default()
+        };
+        let cfg = args.build().await.unwrap();
+        let node_cfg = crate::node::NodeConfig::new(cfg).await.unwrap();
+        let (_event_loop_rx, event_loop_tx) = crate::node::event_loop_notification_channel();
+        let conn_mgr = crate::ring::ConnectionManager::new(&node_cfg);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let ring = crate::ring::Ring::new(
+            &node_cfg,
+            event_loop_tx,
+            crate::tracing::DynamicRegister::new(vec![]),
+            false,
+            conn_mgr,
+            &task_monitor,
+        )
+        .expect("build Ring");
+
+        let kept = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+            freenet_stdlib::prelude::ContractInstanceId::new([1u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([1u8; 32]),
+        );
+        let evicted = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+            freenet_stdlib::prelude::ContractInstanceId::new([2u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([2u8; 32]),
+        );
+
+        // Early-return no-op when backoff map is empty.
+        ring.prune_stale_contract_connect_backoff();
+        ring.prune_contract_connect_backoff(&[kept]);
+        assert_eq!(ring.contract_connect_backoff.lock().len(), 0);
+
+        // Register `kept` in HostingManager so `hosting_contract_keys()` returns it
+        // while `evicted` is absent.
+        ring.hosting_manager.record_contract_access(
+            kept,
+            1024,
+            crate::ring::hosting::AccessType::Put,
+            crate::ring::hosting::HostingCause::TransitPut,
+        );
+        assert!(ring.hosting_contract_keys().contains(&kept));
+
+        ring.record_contract_connect_attempt(&kept);
+        ring.record_contract_connect_attempt(&evicted);
+        assert_eq!(ring.contract_connect_backoff.lock().len(), 2);
+
+        // `prune_stale_contract_connect_backoff` checks real hosting membership
+        // and must retain `kept` while dropping `evicted`.
+        ring.prune_stale_contract_connect_backoff();
+        {
+            let backoff = ring.contract_connect_backoff.lock();
+            assert_eq!(backoff.len(), 1);
+            assert!(backoff.contains_key(&kept));
+            assert!(!backoff.contains_key(&evicted));
+        }
+        assert!(ring.is_in_contract_connect_backoff(&kept));
+
+        // Passing an empty hosted slice clears all remaining entries.
+        ring.prune_contract_connect_backoff(&[]);
+        assert_eq!(ring.contract_connect_backoff.lock().len(), 0);
+
+        ring.trigger_shutdown();
+    }
+
+    #[test]
+    fn contract_connect_backoff_prune_is_wired_into_periodic_loops() {
+        let src = production_source();
+        let directed_body = extract_fn_body(
+            src,
+            "async fn contract_directed_connects(ring: Arc<Self>, interval: Duration) {",
+        );
+        let directed_lines: Vec<&str> = directed_body.lines().map(str::trim).collect();
+        let prune_at = directed_lines
+            .iter()
+            .position(|l| *l == "ring.prune_contract_connect_backoff(&contracts);")
+            .expect("contract_directed_connects must prune contract_connect_backoff");
+        let empty_skip_at = directed_lines
+            .iter()
+            .position(|l| l.starts_with("if contracts.is_empty()"))
+            .expect("contract_directed_connects checks contracts.is_empty()");
+        assert!(
+            prune_at < empty_skip_at,
+            "prune_contract_connect_backoff must run before the empty-contracts skip"
+        );
+
+        let cleanup_body = extract_fn_body(
+            src,
+            "async fn periodic_ring_cleanup_loop(ring: Arc<Self>) {",
+        );
+        assert!(
+            cleanup_body
+                .lines()
+                .any(|l| l.trim() == "ring.prune_stale_contract_connect_backoff();"),
+            "periodic_ring_cleanup_loop must call prune_stale_contract_connect_backoff"
+        );
     }
 
     /// PR #4734 Fix 1: the periodic hosting sweep must retract the local hosting
@@ -13225,18 +13746,17 @@ mod hosting_stats_mirror_source_tests {
     /// Fields deliberately NOT mirrored to telemetry. Each entry needs a reason:
     /// adding one is a decision to make a stat invisible to the collector, which
     /// is exactly what this pin exists to stop happening by accident.
-    ///
-    /// Empty today, so `not_mirrored_exclusions_carry_a_reason` below cannot
-    /// currently fail. That is deliberate — it arms the escape hatch before
-    /// anyone uses it — but it means the test name overstates present coverage;
-    /// do not read it as evidence that anything was checked.
+    /// `not_mirrored_exclusions_carry_a_reason` verifies every listed entry
+    /// explains why it is excluded (for example, mirrored onto scalar fields or
+    /// exported via another channel).
     const DELIBERATELY_NOT_MIRRORED: &[(&str, &str)] = &[(
         "evictions_by_axis",
-        "exported via OTel unified hosting gauges and local dashboard rather than extending RouterSnapshotInfo bincode fields",
+        "individual axes are mirrored onto scalar RouterSnapshotInfo fields (resident_overhead, cost, tier0_count) and exported as an axis-labelled OTel counter",
     )];
 
-    /// Every field on `HostingCacheStats` (16 fields after #6636 unified solver).
-    const EXPECTED_HOSTING_CACHE_STATS_FIELDS: usize = 16;
+    /// Every field on `HostingCacheStats` (21 fields after #6636 unified solver
+    /// + Tier-0 count bound & victim-tier telemetry).
+    const EXPECTED_HOSTING_CACHE_STATS_FIELDS: usize = 21;
 
     fn production_source() -> &'static str {
         const FULL: &str = include_str!("ring.rs");
@@ -13388,13 +13908,17 @@ mod hosting_stats_mirror_source_tests {
         );
         let norm = strip_comments_and_normalize(body);
 
-        // The mirror reads every stat off one binding. Anchoring on it gives a
-        // directed failure if the read moves, instead of 20 confusing ones.
+        // The mirror reads stats, tier0 count, and diagnostics off one
+        // single-lock snapshot binding. Anchoring on it gives a directed
+        // failure if the read moves, instead of 20 confusing ones.
         assert!(
-            norm.contains("let hosting = ring.hosting_manager.hosting_cache_stats();"),
-            "emit_router_snapshot_telemetry must bind the hosting stats as \
-             `hosting`; if that binding was renamed, update this pin's expected \
-             statements too — they all read through it."
+            norm.contains(
+                "let (hosting, tier0_contract_count, hosting_diag) = \
+                 ring.hosting_manager.hosting_telemetry_snapshot();"
+            ),
+            "emit_router_snapshot_telemetry must bind the single-lock hosting \
+             telemetry snapshot as `(hosting, tier0_contract_count, hosting_diag)`; \
+             if that binding was renamed, update this pin's expected statements too."
         );
 
         let mut missing = Vec::new();
@@ -13443,9 +13967,8 @@ mod hosting_stats_mirror_source_tests {
         }
     }
 
-    /// The exclusion list is an escape hatch, so make using it deliberate: an
-    /// entry with no reason is the shape that turns this pin ornamental. Note
-    /// this cannot fail while the list is empty — see the const's doc.
+    /// The exclusion list is an escape hatch, so make using it deliberate: every
+    /// entry in `DELIBERATELY_NOT_MIRRORED` must carry a substantive rationale.
     #[test]
     fn not_mirrored_exclusions_carry_a_reason() {
         for (name, reason) in DELIBERATELY_NOT_MIRRORED {
@@ -13511,6 +14034,44 @@ mod hosting_stats_mirror_source_tests {
             expected_mirror("read_count_hist"),
             "host_reads: hosting.read_count_hist,"
         );
+    }
+
+    /// Hosting decision telemetry fields sourced outside `HostingCacheStats`
+    /// (`offer_declined_total`, `tier0_contract_count`, and all 6 per-axis
+    /// shadow prices) must also be explicitly wired in
+    /// `emit_router_snapshot_telemetry` so none silently stay `None`.
+    #[test]
+    fn hosting_decision_telemetry_fields_are_all_mirrored() {
+        let body = item_body(
+            production_source(),
+            "async fn emit_router_snapshot_telemetry(",
+        );
+        let norm = strip_comments_and_normalize(body);
+
+        let expected = [
+            "let (hosting, tier0_contract_count, hosting_diag) = ring.hosting_manager.hosting_telemetry_snapshot();",
+            "let clean = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };",
+            "snapshot.hosting_offer_declined_total = Some(ring.hosting_offer_declined_total());",
+            "let refused_growth = ring.hosting_manager.refused_growth_counts();",
+            "snapshot.hosting_refused_growth_total = Some(refused_growth.total);",
+            "snapshot.hosting_refused_growth_hosted_total = Some(refused_growth.hosted);",
+            "snapshot.hosting_tier0_contract_count = Some(tier0_contract_count);",
+            "snapshot.hosting_shadow_price_disk = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::DiskBytes.index()], ));",
+            "snapshot.hosting_shadow_price_mem = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::ResidentMemBytes.index()], ));",
+            "snapshot.hosting_shadow_price_cpu = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::UpdateCpuMicrosPerSec.index()], ));",
+            "snapshot.hosting_shadow_price_bw = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::FanoutBandwidthBytesPerSec.index()], ));",
+            "snapshot.hosting_shadow_price_msgs = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::UpdateMsgRatePerSec.index()], ));",
+            "snapshot.hosting_shadow_price_tier0_count = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::Tier0ContractCount.index()], ));",
+        ];
+
+        for stmt in expected {
+            // Compare ignoring spaces inside parentheses so formatting changes don't break the pin.
+            let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            assert!(
+                compact(&norm).contains(&compact(stmt)),
+                "emit_router_snapshot_telemetry is missing expected hosting decision telemetry mirror: {stmt}"
+            );
+        }
     }
 }
 
@@ -13993,4 +14554,21 @@ pub(crate) mod candidate_log_wiring_tests {
         }
         .into_record(op, 1)
     }
+}
+
+/// See `Ring::relay_code_hash_streams`.
+#[cfg(any(test, feature = "testing"))]
+#[derive(Default)]
+pub(crate) struct RelayCodeHashStreamCounts {
+    pub(crate) received: std::sync::atomic::AtomicU64,
+    pub(crate) piped: std::sync::atomic::AtomicU64,
+    /// `FetchCode`s this node answered from its own code fetch for a body it
+    /// piped (`get::piped_code`), by the form of the code it had.
+    pub(crate) code_served_inline: std::sync::atomic::AtomicU64,
+    /// Counted once the fork's pipe was handed to the transport.
+    pub(crate) code_served_stream: std::sync::atomic::AtomicU64,
+    /// GET attempts this node retried as originator after a code-hash or
+    /// stream assembly failure (the per-node twin of the process-global
+    /// `ASSEMBLY_RETRY_COUNT`).
+    pub(crate) get_assembly_retries: std::sync::atomic::AtomicU64,
 }

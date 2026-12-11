@@ -147,7 +147,6 @@ fn end_with_options(
         inbound_symmetric_key_bytes: inbound.0,
         my_address: None,
         remote_protoc_version: remote_version,
-        transport_secret_key: TransportKeypair::new().secret,
         congestion_controller: cc_config.build_arc_with_time_source(time_source.clone()),
         token_bucket: Arc::new(TokenBucket::new_with_time_source(
             1_000_000,
@@ -165,6 +164,7 @@ fn end_with_options(
             remote_addr,
             time_source.clone(),
         ),
+        _peer_stats: crate::transport::TRANSPORT_METRICS.track_peer(remote_addr),
         time_source,
     };
     End {
@@ -1953,6 +1953,111 @@ async fn fragment_declaring_the_maximum_length_is_admitted() {
     );
 }
 
+/// The UDP sweep ends a stream below its minimum progress rate with that
+/// reason: never idle (a fragment every 4 s) but far under the floor for its
+/// declared length, it is evicted as `EvictedBelowRate` soon after the grace
+/// period, and a consumer holding it sees `BelowMinimumRate`, not
+/// `Cancelled`.
+#[tokio::test(start_paused = true)]
+async fn the_sweep_ends_a_stream_below_its_floor_with_that_reason() {
+    use super::streaming::{MAX_STREAM_TOTAL_BYTES, STREAM_PROGRESS_GRACE, StreamError};
+    use crate::transport::metrics::InboundStreamOutcome as O;
+    let mut e = single(CAPABLE);
+    let id = StreamId::next();
+    feed(&mut e, fragment(id, MAX_STREAM_TOTAL_BYTES, 1)).await;
+    let consumer = e.conn.streaming_registry.get(id).expect("registered");
+    let start = tokio::time::Instant::now();
+    let mut n = 1;
+    while e.conn.inbound_outcomes[O::EvictedBelowRate as usize] == 0 {
+        assert!(
+            start.elapsed() <= STREAM_PROGRESS_GRACE + Duration::from_secs(10),
+            "not evicted soon after the grace period"
+        );
+        tokio::time::advance(Duration::from_secs(4)).await;
+        n += 1;
+        feed(&mut e, fragment(id, MAX_STREAM_TOTAL_BYTES, n)).await;
+        e.conn.sweep_inbound_streams();
+    }
+    assert!(start.elapsed() >= STREAM_PROGRESS_GRACE);
+    assert_eq!(e.conn.inbound_outcomes[O::EvictedIdle as usize], 0);
+    assert!(!e.conn.streaming_handles.contains_key(&id));
+    assert!(e.conn.streaming_registry.get(id).is_none());
+    assert_eq!(
+        consumer.assemble().await,
+        Err(StreamError::BelowMinimumRate)
+    );
+}
+
+/// The floor's leniency on UDP, at literal rates so a stricter floor cannot
+/// rescale them: the design's floor for a 32 MiB stream is 32 MiB / 8 h,
+/// about 1,165 B/s. A stream at 1,223 B/s (1.05 times that) from admission
+/// (full fragments, each within the consumer's gap), with its remainder sent
+/// before its age limit, is never ended by the sweep and assembles whole;
+/// one at 1,107 B/s (0.95 times) is ended below its floor about 600 s in.
+#[tokio::test(start_paused = true)]
+async fn an_honest_udp_stream_just_above_the_floor_completes() {
+    use super::streaming::{StreamError, max_inbound_stream_age};
+    use super::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
+    use crate::transport::metrics::InboundStreamOutcome as O;
+    for (rate, completes) in [(1223.0f64, true), (1107.0, false)] {
+        let mut e = single(CAPABLE);
+        let id = StreamId::next();
+        let total: u64 = 32 * 1024 * 1024;
+        let fragments = total.div_ceil(FRAGMENT_PAYLOAD_SIZE as u64) as u32;
+        let piece = |n: u32| {
+            let left = total - u64::from(n - 1) * FRAGMENT_PAYLOAD_SIZE as u64;
+            fragment_with(
+                id,
+                total,
+                n,
+                bytes::Bytes::from(vec![7u8; left.min(FRAGMENT_PAYLOAD_SIZE as u64) as usize]),
+            )
+        };
+        let paced = max_inbound_stream_age(total) - Duration::from_secs(30);
+        let start = tokio::time::Instant::now();
+        feed(&mut e, piece(1)).await;
+        let consumer = e.conn.streaming_registry.get(id).expect("registered");
+        let mut n = 1;
+        let mut ended_at = None;
+        while start.elapsed() < paced {
+            tokio::time::advance(Duration::from_millis(500)).await;
+            let due = (rate * start.elapsed().as_secs_f64()) as u64;
+            while u64::from(n) * (FRAGMENT_PAYLOAD_SIZE as u64) < due {
+                n += 1;
+                feed(&mut e, piece(n)).await;
+            }
+            e.conn.sweep_inbound_streams();
+            if e.conn.inbound_outcomes[O::EvictedBelowRate as usize] > 0 {
+                ended_at = Some(start.elapsed());
+                break;
+            }
+        }
+        assert_eq!(e.conn.inbound_outcomes[O::EvictedIdle as usize], 0);
+        if completes {
+            assert_eq!(ended_at, None, "rate {rate}");
+            for n in n + 1..=fragments {
+                feed(&mut e, piece(n)).await;
+            }
+            e.conn.sweep_inbound_streams();
+            assert_eq!(e.conn.inbound_outcomes[O::EvictedBelowRate as usize], 0);
+            assert_eq!(
+                consumer.assemble().await.map(|d| d.len()),
+                Ok(total as usize)
+            );
+        } else {
+            let at = ended_at.expect("ended below the floor");
+            assert!(
+                at >= Duration::from_secs(580) && at <= Duration::from_secs(630),
+                "{at:?}"
+            );
+            assert_eq!(
+                consumer.assemble().await,
+                Err(StreamError::BelowMinimumRate)
+            );
+        }
+    }
+}
+
 /// A refused stream stays refused: a later fragment declaring a valid length
 /// creates no state, since its earlier fragments were already dropped.
 #[tokio::test(start_paused = true)]
@@ -3293,8 +3398,106 @@ async fn undecodable_authenticated_packet_is_dropped_not_fatal() {
         e.pump(Duration::from_millis(10)).await.as_deref(),
         Some(&b"after"[..])
     );
-    assert_eq!(e.conn.failure_count, 0);
+    assert_eq!(e.conn.telemetry_test_counts.undecryptable_dropped, 0);
     assert_eq!(e.conn.undecodable_count, 1);
+}
+
+/// A packet the session cannot authenticate: random bytes marked symmetric,
+/// a packet under some other key, or an intro-typed packet (`i % 3`).
+fn unauthenticated_packet(i: u32) -> PacketData<UnknownEncryption> {
+    match i % 3 {
+        0 => {
+            let mut junk = vec![0u8; 64];
+            crate::config::GlobalRng::fill_bytes(&mut junk);
+            junk[0] = crate::transport::crypto::PACKET_TYPE_SYMMETRIC;
+            PacketData::from_buf(&junk)
+        }
+        1 => {
+            let (_, other) = random_key();
+            let packet =
+                SymmetricMessage::serialize_msg_to_packet_data(i, short(b"x"), &other, vec![])
+                    .expect("encrypt");
+            PacketData::from_buf(packet.data())
+        }
+        _ => {
+            let mut payload = crate::transport::connection_handler::native_version::OWN.to_vec();
+            payload.extend_from_slice(&[7u8; 16]);
+            let intro = PacketData::<_, { crate::transport::packet_data::MAX_PACKET_SIZE }>::encrypt_with_pubkey(
+                &payload,
+                TransportKeypair::new().public(),
+            );
+            PacketData::from_buf(intro.data())
+        }
+    }
+}
+
+/// Packets that do not decrypt under the session key are dropped: however
+/// many arrive, they neither end the session nor refresh its idle timer, and
+/// the next authenticated packet is delivered.
+#[tokio::test(start_paused = true)]
+async fn unauthenticated_packets_neither_close_nor_refresh_the_session() {
+    let mut e = single(CAPABLE);
+    e.deliver(1, short(b"first"), vec![]).await;
+    assert_eq!(
+        e.pump(Duration::from_millis(10)).await.as_deref(),
+        Some(&b"first"[..])
+    );
+    let last_authenticated = e.conn.last_received_nanos;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    for i in 0..100 {
+        e.inbound
+            .send(e.queued(unauthenticated_packet(i)))
+            .await
+            .expect("deliver");
+    }
+    // `pump` panics if `recv()` errors, which is how a closed session shows.
+    assert!(e.pump(Duration::from_millis(10)).await.is_none());
+    assert_eq!(e.conn.telemetry_test_counts.undecryptable_dropped, 100);
+    assert_eq!(
+        e.conn.last_received_nanos, last_authenticated,
+        "an unauthenticated packet must not refresh the idle timer"
+    );
+    e.deliver(2, short(b"after"), vec![]).await;
+    assert_eq!(
+        e.pump(Duration::from_millis(10)).await.as_deref(),
+        Some(&b"after"[..])
+    );
+}
+
+/// A session that receives only unauthenticated packets is ended by the idle
+/// timeout, as if it received nothing.
+#[tokio::test(start_paused = true)]
+async fn the_idle_timeout_ends_a_session_hearing_only_unauthenticated_packets() {
+    let mut e = single(CAPABLE);
+    let feeder = e.inbound.clone();
+    let clock = e.clock.clone();
+    let feed = tokio::spawn(async move {
+        for i in 0.. {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let packet = InboundPacket {
+                packet: unauthenticated_packet(i),
+                queued_nanos: clock.now_nanos(),
+            };
+            if feeder.send(packet).await.is_err() {
+                break;
+            }
+        }
+    });
+    let start = tokio::time::Instant::now();
+    let ended = tokio::time::timeout(Duration::from_secs(300), e.conn.recv()).await;
+    feed.abort();
+    assert!(
+        matches!(ended, Ok(Err(_))),
+        "the session must end, got {:?}",
+        ended.map(|r| r.map(|m| m.len()))
+    );
+    let elapsed = start.elapsed();
+    let idle = RealTime::new().connection_idle_timeout();
+    assert!(
+        elapsed >= idle && elapsed < idle + Duration::from_secs(10),
+        "ended by the idle timeout, after {elapsed:?}"
+    );
+    assert!(e.conn.telemetry_test_counts.undecryptable_dropped >= 50);
 }
 
 // ---------------------------------------------------------------------------
@@ -3352,7 +3555,7 @@ async fn upgrade_control_with_quic_off_is_counted_and_only_an_offer_is_answered(
                 >= 3,
             "{version:?}: each upgrade message must reach TRANSPORT_METRICS"
         );
-        assert_eq!(e.conn.failure_count, 0);
+        assert_eq!(e.conn.telemetry_test_counts.undecryptable_dropped, 0);
         assert_eq!(e.conn.undecodable_count, 0);
 
         assert!(e.pump(Duration::from_secs(2)).await.is_none());
@@ -3459,7 +3662,7 @@ async fn upgrade_control_with_unknown_inner_variant_is_dropped() {
         Some(&b"after"[..])
     );
     assert_eq!(e.conn.undecodable_count, 1);
-    assert_eq!(e.conn.failure_count, 0);
+    assert_eq!(e.conn.telemetry_test_counts.undecryptable_dropped, 0);
     assert_eq!(e.conn.telemetry_test_counts.upgrade_controls_ignored, 0);
     assert!(e.pump(Duration::from_millis(300)).await.is_none());
     let sent = e.drain_sent();

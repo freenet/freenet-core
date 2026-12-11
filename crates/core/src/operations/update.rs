@@ -31,8 +31,11 @@ use crate::ring::PeerKeyLocation;
 use crate::transport::TransportPublicKey;
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use dashmap::DashMap;
+use lru::LruCache;
+use parking_lot::Mutex;
 use tokio::time::Instant;
 
 /// Cache for deduplicating broadcast payloads.
@@ -48,8 +51,13 @@ use tokio::time::Instant;
 /// the merge; the applied-payload record learns a payload only after its merge
 /// commits. The receive drivers check this cache first.
 pub(crate) struct BroadcastDedupCache {
-    /// Per-contract dedup entries, newest at back.
-    entries: DashMap<ContractKey, VecDeque<DedupEntry>>,
+    /// Per-contract dedup entries, newest at back, bounded by an O(1) LRU cap.
+    /// A single `parking_lot::Mutex<LruCache>` is safe on the receive hot path
+    /// because payload hashing, eviction drops, and cap logging all run outside
+    /// the lock, keeping critical sections to an O(1) lookup plus <=64 u64 comparisons.
+    entries: Mutex<LruCache<ContractKey, VecDeque<DedupEntry>>>,
+    /// Total contracts evicted due to hitting `DEDUP_MAX_CONTRACTS` (release visibility).
+    evictions_at_cap: AtomicU64,
 }
 
 struct DedupEntry {
@@ -60,13 +68,19 @@ struct DedupEntry {
 /// Maximum entries per contract in the dedup cache.
 const DEDUP_MAX_ENTRIES_PER_CONTRACT: usize = 64;
 
+/// Maximum distinct contracts tracked simultaneously in the dedup cache.
+const DEDUP_MAX_CONTRACTS: usize = 8192;
+
 /// TTL for dedup entries — entries older than this are evicted.
 const DEDUP_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl BroadcastDedupCache {
     pub fn new() -> Self {
         Self {
-            entries: crate::util::compact_dashmap(),
+            entries: Mutex::new(LruCache::sparse(
+                NonZeroUsize::new(DEDUP_MAX_CONTRACTS).expect("DEDUP_MAX_CONTRACTS must be > 0"),
+            )),
+            evictions_at_cap: AtomicU64::new(0),
         }
     }
 
@@ -88,6 +102,137 @@ impl BroadcastDedupCache {
         is_delta: bool,
         now: Instant,
     ) -> bool {
+        let delta_hash = Self::payload_hash(payload_bytes, is_delta);
+
+        let mut entries = self.entries.lock();
+        if let Some(queue) = entries.get_mut(key) {
+            // Evict expired entries from the front
+            while let Some(front) = queue.front() {
+                if now.saturating_duration_since(front.inserted_at) > DEDUP_TTL {
+                    queue.pop_front();
+                } else {
+                    break;
+                }
+            }
+
+            // Check if hash already exists
+            if queue.iter().any(|e| e.delta_hash == delta_hash) {
+                return true; // Duplicate
+            }
+
+            // Evict oldest if at capacity
+            while queue.len() >= DEDUP_MAX_ENTRIES_PER_CONTRACT {
+                queue.pop_front();
+            }
+
+            queue.push_back(DedupEntry {
+                delta_hash,
+                inserted_at: now,
+            });
+            return false;
+        }
+
+        let mut queue = VecDeque::new();
+        queue.push_back(DedupEntry {
+            delta_hash,
+            inserted_at: now,
+        });
+        let evicted = entries.push(*key, queue);
+        drop(entries);
+
+        if let Some((evicted_key, _)) = evicted {
+            if evicted_key != *key {
+                let total = self.evictions_at_cap.fetch_add(1, Ordering::Relaxed) + 1;
+                if total == 1 || total.is_power_of_two() {
+                    tracing::info!(
+                        evictions_at_cap = total,
+                        cap = DEDUP_MAX_CONTRACTS,
+                        "BroadcastDedupCache hit contract cap; evicted LRU contract"
+                    );
+                }
+            }
+        }
+
+        false // Not a duplicate
+    }
+
+    /// Remove the entry `check_and_insert` recorded for this payload, so the
+    /// next copy of it is merged instead of dropped as a duplicate.
+    ///
+    /// `check_and_insert` records a payload BEFORE its merge runs. When the
+    /// merge then fails because the contract was not there (#5809: evicted
+    /// between the hosting gate and the apply), the payload was never applied,
+    /// and leaving the entry in place drops every other copy of it for
+    /// `DEDUP_TTL`, including copies that arrive after the contract is hosted
+    /// again. Those drops also count as duplicates against honest senders
+    /// (`maybe_send_prune_on_duplicate`).
+    pub fn forget(&self, key: &ContractKey, payload_bytes: &[u8], is_delta: bool) {
+        let delta_hash = Self::payload_hash(payload_bytes, is_delta);
+        let mut entries = self.entries.lock();
+        let should_remove = if let Some(queue) = entries.peek_mut(key) {
+            queue.retain(|e| e.delta_hash != delta_hash);
+            queue.is_empty()
+        } else {
+            false
+        };
+        if should_remove {
+            entries.pop(key);
+        }
+    }
+
+    /// Remove all dedup entries for a contract (e.g. when evicted from hosting
+    /// or re-stored from a fetched state).
+    pub fn remove_contract(&self, key: &ContractKey) {
+        let removed = self.entries.lock().pop(key);
+        drop(removed);
+    }
+
+    /// Drop expired dedup entries across all contracts and remove contracts
+    /// whose queues become empty. Returns the number of contract entries removed.
+    ///
+    /// `now` must come from the same `TimeSource` passed to `check_and_insert`
+    /// (`interest_manager.now()`), so injected simulation clocks stay aligned.
+    pub fn sweep_expired(&self, now: Instant) -> usize {
+        let mut emptied = Vec::new();
+        let mut dropped_queues = Vec::new();
+        {
+            let mut entries = self.entries.lock();
+            for (key, queue) in entries.iter_mut() {
+                while let Some(front) = queue.front() {
+                    if now.saturating_duration_since(front.inserted_at) > DEDUP_TTL {
+                        queue.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if queue.is_empty() {
+                    emptied.push(*key);
+                }
+            }
+            dropped_queues.reserve(emptied.len());
+            for key in &emptied {
+                if let Some(queue) = entries.pop(key) {
+                    dropped_queues.push(queue);
+                }
+            }
+        }
+        let removed = emptied.len();
+        drop(dropped_queues);
+        drop(emptied);
+        removed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.lock().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn evictions_at_cap(&self) -> u64 {
+        self.evictions_at_cap.load(Ordering::Relaxed)
+    }
+
+    fn payload_hash(payload_bytes: &[u8], is_delta: bool) -> u64 {
         use ahash::AHasher;
         use std::hash::Hasher;
 
@@ -95,36 +240,7 @@ impl BroadcastDedupCache {
         // Include payload type discriminant to avoid delta/full-state collisions
         hasher.write_u8(if is_delta { 1 } else { 0 });
         hasher.write(payload_bytes);
-        let delta_hash = hasher.finish();
-
-        let mut entry = self.entries.entry(*key).or_default();
-        let queue = entry.value_mut();
-
-        // Evict expired entries from the front
-        while let Some(front) = queue.front() {
-            if now.duration_since(front.inserted_at) > DEDUP_TTL {
-                queue.pop_front();
-            } else {
-                break;
-            }
-        }
-
-        // Check if hash already exists
-        if queue.iter().any(|e| e.delta_hash == delta_hash) {
-            return true; // Duplicate
-        }
-
-        // Evict oldest if at capacity
-        while queue.len() >= DEDUP_MAX_ENTRIES_PER_CONTRACT {
-            queue.pop_front();
-        }
-
-        queue.push_back(DedupEntry {
-            delta_hash,
-            inserted_at: now,
-        });
-
-        false // Not a duplicate
+        hasher.finish()
     }
 }
 
@@ -666,6 +782,33 @@ impl OpManager {
     }
 }
 
+/// #5809: did a relayed merge fail only because the contract was evicted while
+/// the update waited for it?
+///
+/// The relay drivers check `may_merge_relayed_update` before the merge and the
+/// eviction runs on the contract handler's control lane, which overtakes the
+/// relay lane, so an eviction can land between the check and the merge. The
+/// merge then fails with "missing contract parameters". `still_held` reads
+/// `may_merge_relayed_update` AFTER the failure, and is called only for a
+/// relayed apply that failed with missing parameters: when the contract is
+/// still hosted or in use, missing parameters is a real fault and keeps its
+/// ERROR log and auto-fetch. Only an apply tagged `NetworkRelay` is
+/// classified: a client's own update is not gated on hosting, so for it
+/// missing parameters is always reported as a failure. (The PUT originator's
+/// reverse-delta apply is tagged `NetworkRelay` without a hosting gate; see
+/// [`OpError::RelayedApplyLostContract`].)
+///
+/// `update_contract` evaluates this once and returns
+/// [`OpError::RelayedApplyLostContract`]; callers match on that variant and
+/// never re-read hosting state to decide again.
+pub(crate) fn relayed_apply_lost_its_contract(
+    origin: crate::node::ApplyOrigin,
+    missing_parameters: bool,
+    still_held: impl FnOnce() -> bool,
+) -> bool {
+    origin == crate::node::ApplyOrigin::NetworkRelay && missing_parameters && !still_held()
+}
+
 /// Logs the outcome of an `update_contract` failure with severity dependent on
 /// whether the rejection is a benign stale-state rejection (INFO) or a real
 /// failure (ERROR). See PR #3914.
@@ -673,8 +816,22 @@ impl OpManager {
 /// The narrow predicate `is_invalid_update_rejection` matches the contract
 /// WASM's typed "InvalidUpdate{,WithInfo}" rejection EXCLUSIVELY — OOG /
 /// traps / timeouts stay at ERROR.
-fn log_update_contract_failure(key: &ContractKey, err: &ExecutorError) {
-    if err.is_invalid_update_rejection() {
+///
+/// `evicted_during_apply` is the #5809 case: a relayed update whose contract
+/// was evicted between the relay driver's hosting gate and the merge, so the
+/// merge found no parameters. That is the expected outcome of the race, not a
+/// fault, and it logs at DEBUG. A broadcast receive counts it as
+/// `RxNotHosted`; a routed `RequestUpdate` forwards the request instead.
+/// Decide it with [`relayed_apply_lost_its_contract`].
+fn log_update_contract_failure(key: &ContractKey, err: &ExecutorError, evicted_during_apply: bool) {
+    if evicted_during_apply {
+        tracing::debug!(
+            contract = %key,
+            error = %err,
+            event = "evicted_during_relay",
+            "Relayed update not applied: contract evicted before the merge ran"
+        );
+    } else if err.is_invalid_update_rejection() {
         tracing::info!(
             contract = %key,
             error = %err,
@@ -876,11 +1033,19 @@ async fn contract_summary_or_empty(
             );
             StateSummary::from(Vec::new())
         }
-        other => {
+        Ok(other) => {
             tracing::debug!(
                 contract = %key,
-                response = ?other,
+                response = %other,
                 "client update: unexpected GetSummaryQuery response; returning empty summary"
+            );
+            StateSummary::from(Vec::new())
+        }
+        Err(err) => {
+            tracing::debug!(
+                contract = %key,
+                error = %err,
+                "client update: GetSummaryQuery channel failed; returning empty summary"
             );
             StateSummary::from(Vec::new())
         }
@@ -951,7 +1116,7 @@ pub(crate) async fn update_contract(
             ..
         }) => state,
         Ok(other) => {
-            tracing::trace!(?other, %key, "Unexpected get response while preparing update summary");
+            tracing::trace!(%other, %key, "Unexpected get response while preparing update summary");
             None
         }
         Err(err) => {
@@ -1023,8 +1188,19 @@ pub(crate) async fn update_contract(
             new_value: Err(err),
             ..
         }) => {
-            log_update_contract_failure(&key, &err);
-            Err(err.into())
+            // Hosting state is read once, here: callers act on the returned
+            // variant rather than reading it a second time.
+            let evicted_during_apply = relayed_apply_lost_its_contract(
+                origin,
+                err.is_missing_contract_parameters(),
+                || op_manager.ring.may_merge_relayed_update(&key),
+            );
+            log_update_contract_failure(&key, &err, evicted_during_apply);
+            if evicted_during_apply {
+                Err(OpError::RelayedApplyLostContract { key })
+            } else {
+                Err(err.into())
+            }
         }
         Ok(ContractHandlerEvent::UpdateNoChange { .. }) => {
             // #5062: recorded at the TOP of the arm, before the state-recovery
@@ -1135,7 +1311,7 @@ pub(crate) async fn update_contract(
         }
         Err(err) => Err(err.into()),
         Ok(other) => {
-            tracing::error!(event = ?other, contract = %key, phase = "error", "Unexpected event from contract handler during update");
+            tracing::error!(event = %other, contract = %key, phase = "error", "Unexpected event from contract handler during update");
             Err(OpError::UnexpectedOpState)
         }
     }
@@ -1759,23 +1935,55 @@ mod messages {
     ///
     /// Contains the same data as RequestUpdate but serialized for streaming.
     /// The metadata (key, stream_id, total_size) is sent via RequestUpdateStreaming message.
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Serialize, Deserialize)]
     pub(crate) struct UpdateStreamingPayload {
         #[serde(deserialize_with = "RelatedContracts::deser_related_contracts")]
         pub related_contracts: RelatedContracts<'static>,
         pub value: WrappedState,
     }
 
+    impl std::fmt::Debug for UpdateStreamingPayload {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            use crate::util::bounded_debug::RelatedContractsSummary;
+            let Self {
+                related_contracts,
+                value,
+            } = self;
+            f.debug_struct("UpdateStreamingPayload")
+                .field(
+                    "related_contracts",
+                    &RelatedContractsSummary(related_contracts),
+                )
+                .field("value", value)
+                .field("value_bytes", &value.size())
+                .finish()
+        }
+    }
+
     /// Payload for streaming broadcast updates.
     ///
     /// Contains full state for broadcasting to subscribers via streaming.
     /// Used when the full state is large (>streaming_threshold).
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Serialize, Deserialize)]
     pub(crate) struct BroadcastStreamingPayload {
         /// Full contract state bytes
         pub state_bytes: Vec<u8>,
         /// Sender's current state summary bytes
         pub sender_summary_bytes: Vec<u8>,
+    }
+
+    impl std::fmt::Debug for BroadcastStreamingPayload {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            use crate::util::bounded_debug::BytesPreview;
+            let Self {
+                state_bytes,
+                sender_summary_bytes,
+            } = self;
+            f.debug_struct("BroadcastStreamingPayload")
+                .field("state_bytes", &BytesPreview(state_bytes))
+                .field("sender_summary_bytes", &BytesPreview(sender_summary_bytes))
+                .finish()
+        }
     }
 
     /// The sender's borrowed form of [`BroadcastStreamingPayload`].
@@ -1790,7 +1998,7 @@ mod messages {
         pub sender_summary_bytes: &'a [u8],
     }
 
-    #[derive(Debug, Serialize, Deserialize, Clone)]
+    #[derive(Serialize, Deserialize, Clone)]
     /// Update operation messages.
     ///
     /// Uses hop-by-hop routing for request forwarding. Broadcasting to subscribers
@@ -1953,6 +2161,136 @@ mod messages {
             total_size: u64,
             covered: crate::ring::broadcast_coverage::CoveredPeers,
         },
+    }
+
+    impl std::fmt::Debug for UpdateMsg {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            use crate::util::bounded_debug::{BytesPreview, RelatedContractsSummary};
+            match self {
+                Self::RequestUpdate {
+                    id,
+                    key,
+                    related_contracts,
+                    value,
+                } => f
+                    .debug_struct("RequestUpdate")
+                    .field("id", id)
+                    .field("key", key)
+                    .field(
+                        "related_contracts",
+                        &RelatedContractsSummary(related_contracts),
+                    )
+                    .field("value", value)
+                    .field("value_bytes", &value.size())
+                    .finish(),
+                Self::BroadcastTo {
+                    id,
+                    key,
+                    payload,
+                    sender_summary_bytes,
+                } => f
+                    .debug_struct("BroadcastTo")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("payload", payload)
+                    .field("sender_summary_bytes", &BytesPreview(sender_summary_bytes))
+                    .finish(),
+                Self::RequestUpdateStreaming {
+                    id,
+                    stream_id,
+                    key,
+                    total_size,
+                } => f
+                    .debug_struct("RequestUpdateStreaming")
+                    .field("id", id)
+                    .field("stream_id", stream_id)
+                    .field("key", key)
+                    .field("total_size", total_size)
+                    .finish(),
+                Self::BroadcastToStreaming {
+                    id,
+                    stream_id,
+                    key,
+                    total_size,
+                } => f
+                    .debug_struct("BroadcastToStreaming")
+                    .field("id", id)
+                    .field("stream_id", stream_id)
+                    .field("key", key)
+                    .field("total_size", total_size)
+                    .finish(),
+                Self::BroadcastToV2 {
+                    id,
+                    key,
+                    payload,
+                    sender_summary_bytes,
+                    covered,
+                } => f
+                    .debug_struct("BroadcastToV2")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("payload", payload)
+                    .field("sender_summary_bytes", &BytesPreview(sender_summary_bytes))
+                    .field("covered", covered)
+                    .finish(),
+                Self::BroadcastToStreamingV2 {
+                    id,
+                    stream_id,
+                    key,
+                    total_size,
+                    covered,
+                } => f
+                    .debug_struct("BroadcastToStreamingV2")
+                    .field("id", id)
+                    .field("stream_id", stream_id)
+                    .field("key", key)
+                    .field("total_size", total_size)
+                    .field("covered", covered)
+                    .finish(),
+                Self::OfferState {
+                    id,
+                    key,
+                    state_hash,
+                    total_size,
+                } => f
+                    .debug_struct("OfferState")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("state_hash", &BytesPreview(state_hash))
+                    .field("total_size", total_size)
+                    .finish(),
+                Self::OfferResponse { id, key, decision } => f
+                    .debug_struct("OfferResponse")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("decision", decision)
+                    .finish(),
+                Self::BroadcastPrune { id, key } => f
+                    .debug_struct("BroadcastPrune")
+                    .field("id", id)
+                    .field("key", key)
+                    .finish(),
+                Self::BroadcastGraft { id, key } => f
+                    .debug_struct("BroadcastGraft")
+                    .field("id", id)
+                    .field("key", key)
+                    .finish(),
+                Self::BroadcastToDeltaStreaming {
+                    id,
+                    stream_id,
+                    key,
+                    total_size,
+                    covered,
+                } => f
+                    .debug_struct("BroadcastToDeltaStreaming")
+                    .field("id", id)
+                    .field("stream_id", stream_id)
+                    .field("key", key)
+                    .field("total_size", total_size)
+                    .field("covered", covered)
+                    .finish(),
+            }
+        }
     }
 
     impl InnerMessage for UpdateMsg {
@@ -2524,7 +2862,7 @@ mod tests {
         fn update_contract_failure_logs_info_for_invalid_update_rejection() {
             let logger = TestLogger::new().capture_logs().with_level("info").init();
 
-            log_update_contract_failure(&make_contract_key(1), &invalid_update_rejection());
+            log_update_contract_failure(&make_contract_key(1), &invalid_update_rejection(), false);
 
             assert!(
                 logger.contains("merge_rejected_invalid_update"),
@@ -2543,21 +2881,94 @@ mod tests {
             );
         }
 
+        /// #5809: a relayed update whose contract was evicted before the
+        /// merge is the expected outcome of a race, not a fault: DEBUG, never
+        /// ERROR. The same error for a contract still held stays ERROR (the
+        /// test below).
         #[test]
-        fn update_contract_failure_logs_error_for_real_failure() {
-            let logger = TestLogger::new().capture_logs().with_level("info").init();
+        fn update_contract_failure_logs_debug_when_evicted_during_apply() {
+            // Order-independent capture (#4927): `TestLogger` loses a callsite
+            // another test thread reached first.
+            let (logs, guard) = crate::util::test_log_capture::install();
 
-            log_update_contract_failure(&make_contract_key(2), &missing_parameters_failure());
+            log_update_contract_failure(&make_contract_key(2), &missing_parameters_failure(), true);
+            drop(guard);
 
+            let captured = logs.lock().unwrap();
             assert!(
-                logger.contains("ERROR"),
-                "real failures must remain ERROR-level, got: {:?}",
-                logger.logs()
+                captured.iter().any(|l| l.contains("evicted_during_relay")),
+                "expected the eviction-race event, got: {captured:?}"
             );
             assert!(
-                logger.contains("Failed to update contract value"),
-                "expected ERROR message text, got: {:?}",
-                logger.logs()
+                !captured
+                    .iter()
+                    .any(|l| l.starts_with("ERROR") || l.starts_with("WARN")),
+                "an eviction race must not log at WARN or ERROR, got: {captured:?}"
+            );
+        }
+
+        /// #5809: the race is recognised by the executor's error text, so pin
+        /// that the executor still produces it where a contract's parameters
+        /// are missing, and that the test fixture uses the same text.
+        #[test]
+        fn the_executor_still_reports_missing_parameters_in_the_text_the_race_matches() {
+            let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            // Comment lines dropped, so a commented-out copy cannot satisfy it.
+            let executor = compact(
+                &include_str!("../contract/executor/runtime/executor_impl.rs")
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+            assert!(
+                executor.contains("cause:\"missingcontractparameters\".into()"),
+                "executor_impl.rs no longer reports \"missing contract parameters\"; \
+                 update `is_missing_contract_parameters` and this pin together"
+            );
+            assert!(missing_parameters_failure().is_missing_contract_parameters());
+        }
+
+        #[test]
+        fn relayed_apply_lost_its_contract_only_when_missing_and_no_longer_held() {
+            use crate::node::ApplyOrigin;
+            let relay = ApplyOrigin::NetworkRelay;
+            assert!(relayed_apply_lost_its_contract(relay, true, || false));
+            assert!(!relayed_apply_lost_its_contract(relay, true, || true));
+            assert!(!relayed_apply_lost_its_contract(relay, false, || false));
+            assert!(!relayed_apply_lost_its_contract(relay, false, || true));
+        }
+
+        /// A client's own update for a contract this node does not hold is a
+        /// failure the client must see, not an eviction race: only relayed
+        /// applies passed a hosting gate that an eviction can overtake.
+        #[test]
+        fn a_non_relay_apply_never_counts_as_losing_its_contract() {
+            use crate::node::ApplyOrigin;
+            assert!(
+                !relayed_apply_lost_its_contract(ApplyOrigin::ClientLocal, true, || false),
+                "a client apply must keep its missing-parameters error"
+            );
+        }
+
+        #[test]
+        fn update_contract_failure_logs_error_for_real_failure() {
+            // Order-independent capture (#4927), like its #5809 twin above.
+            let (logs, guard) = crate::util::test_log_capture::install();
+
+            log_update_contract_failure(
+                &make_contract_key(2),
+                &missing_parameters_failure(),
+                false,
+            );
+            drop(guard);
+
+            let captured = logs.lock().unwrap();
+            assert!(
+                captured.iter().any(
+                    |l| l.starts_with("ERROR") && l.contains("Failed to update contract value")
+                ),
+                "real failures must remain ERROR-level, got: {captured:?}"
             );
         }
 
@@ -2571,7 +2982,7 @@ mod tests {
         fn update_contract_failure_logs_error_for_out_of_gas() {
             let logger = TestLogger::new().capture_logs().with_level("info").init();
 
-            log_update_contract_failure(&make_contract_key(1), &out_of_gas_failure());
+            log_update_contract_failure(&make_contract_key(1), &out_of_gas_failure(), false);
 
             assert!(
                 logger.contains("ERROR"),
@@ -2656,7 +3067,7 @@ mod tests {
         fn update_contract_failure_logs_debug_for_queue_full() {
             let logger = TestLogger::new().capture_logs().with_level("debug").init();
 
-            log_update_contract_failure(&make_contract_key(1), &queue_full_failure());
+            log_update_contract_failure(&make_contract_key(1), &queue_full_failure(), false);
 
             assert!(
                 logger.contains("queue_full"),
@@ -2822,7 +3233,7 @@ mod tests {
         fn update_contract_failure_logs_debug_for_scheduler_timeout() {
             let (messages, guard) = crate::util::test_log_capture::install();
 
-            log_update_contract_failure(&make_contract_key(1), &scheduler_timeout_failure());
+            log_update_contract_failure(&make_contract_key(1), &scheduler_timeout_failure(), false);
             drop(guard);
 
             let logs = messages.lock().unwrap().clone();
@@ -4309,5 +4720,191 @@ mod tests {
                 && !uc_body.contains("notify_contract_handler_prioritized("),
             "update_contract must route all contract-handler calls through notify_contract_handler_for_priority"
         );
+    }
+}
+
+#[cfg(test)]
+mod broadcast_dedup_forget_tests {
+    use super::BroadcastDedupCache;
+    use freenet_stdlib::prelude::{CodeHash, ContractInstanceId, ContractKey};
+    use tokio::time::Instant;
+
+    fn key(seed: u8) -> ContractKey {
+        ContractKey::from_id_and_code(
+            ContractInstanceId::new([seed; 32]),
+            CodeHash::new([seed; 32]),
+        )
+    }
+
+    /// #5809: `forget` removes exactly the forgotten payload, for its own
+    /// contract and payload kind, and leaves every other entry a duplicate.
+    #[test]
+    fn forget_removes_only_that_payload() {
+        let cache = BroadcastDedupCache::new();
+        let now = Instant::now();
+        let (a, b) = (key(1), key(2));
+        assert!(!cache.check_and_insert(&a, b"x", true, now));
+        assert!(!cache.check_and_insert(&a, b"y", true, now));
+        assert!(!cache.check_and_insert(&a, b"x", false, now));
+        assert!(!cache.check_and_insert(&b, b"x", true, now));
+
+        cache.forget(&a, b"x", true);
+
+        assert!(!cache.check_and_insert(&a, b"x", true, now), "forgotten");
+        // The copy let through re-records the payload, so a further copy is a
+        // duplicate again: forgetting admits ONE more merge, never several.
+        assert!(cache.check_and_insert(&a, b"x", true, now), "re-recorded");
+        assert!(
+            cache.check_and_insert(&a, b"y", true, now),
+            "other payload kept"
+        );
+        assert!(
+            cache.check_and_insert(&a, b"x", false, now),
+            "full-state twin kept"
+        );
+        assert!(
+            cache.check_and_insert(&b, b"x", true, now),
+            "other contract kept"
+        );
+    }
+
+    /// Forgetting the last entry drops the contract's queue, and forgetting
+    /// something never recorded is a no-op.
+    #[test]
+    fn forget_drops_an_emptied_contract_and_ignores_unknown_payloads() {
+        let cache = BroadcastDedupCache::new();
+        let now = Instant::now();
+        let a = key(3);
+        cache.forget(&a, b"never", true);
+        assert!(!cache.entries.lock().contains(&a));
+        assert!(!cache.check_and_insert(&a, b"x", true, now));
+        cache.forget(&a, b"x", true);
+        assert!(!cache.entries.lock().contains(&a));
+    }
+
+    #[test]
+    fn sweep_expired_removes_idle_contracts_and_keeps_fresh_ones() {
+        let cache = BroadcastDedupCache::new();
+        let t0 = Instant::now();
+        // Sweeping an empty cache is a no-op returning 0.
+        assert_eq!(cache.sweep_expired(t0), 0);
+
+        let a = key(10);
+        let b = key(11);
+        let mixed = key(12);
+        assert!(!cache.check_and_insert(&a, b"old", true, t0));
+        assert!(!cache.check_and_insert(&mixed, b"mixed_old", true, t0));
+
+        // Exact TTL boundary must keep entries (strict `> DEDUP_TTL`).
+        let t_boundary = t0 + super::DEDUP_TTL;
+        assert_eq!(cache.sweep_expired(t_boundary), 0);
+        assert_eq!(cache.len(), 2);
+
+        // Insert fresh payloads for `b` and `mixed` at `t_boundary`.
+        assert!(!cache.check_and_insert(&b, b"fresh", true, t_boundary));
+        assert!(!cache.check_and_insert(&mixed, b"mixed_fresh", true, t_boundary));
+        assert_eq!(cache.len(), 3);
+
+        // Just past TTL for `t0`: `a` is dropped completely, `mixed` drops its
+        // expired front entry while keeping its fresh back entry, and `b` stays.
+        let t_sweep = t0 + super::DEDUP_TTL + std::time::Duration::from_secs(1);
+        assert_eq!(cache.sweep_expired(t_sweep), 1);
+        assert!(!cache.entries.lock().contains(&a));
+        assert!(cache.entries.lock().contains(&b));
+        assert!(cache.entries.lock().contains(&mixed));
+        assert!(
+            !cache.check_and_insert(&mixed, b"mixed_old", true, t_sweep),
+            "expired front entry must have been pruned from mixed queue"
+        );
+        assert!(
+            cache.check_and_insert(&mixed, b"mixed_fresh", true, t_sweep),
+            "fresh back entry must remain a duplicate"
+        );
+
+        // After all entries expire, the map shrinks back to 0.
+        let t_after = t_sweep + super::DEDUP_TTL + std::time::Duration::from_secs(1);
+        assert_eq!(cache.sweep_expired(t_after), 2);
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn remove_contract_drops_only_target_contract() {
+        let cache = BroadcastDedupCache::new();
+        let now = Instant::now();
+        let a = key(13);
+        let b = key(14);
+        assert!(!cache.check_and_insert(&a, b"payload_a", true, now));
+        assert!(!cache.check_and_insert(&b, b"payload_b", true, now));
+        assert_eq!(cache.len(), 2);
+
+        cache.remove_contract(&a);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.entries.lock().contains(&b));
+        assert!(
+            cache.check_and_insert(&b, b"payload_b", true, now),
+            "untouched contract must remain a duplicate"
+        );
+        assert!(
+            !cache.check_and_insert(&a, b"payload_a", true, now),
+            "removed contract must accept payload again"
+        );
+    }
+
+    #[test]
+    fn check_and_insert_caps_distinct_contracts_via_lru_and_sweeps_to_zero() {
+        let cache = BroadcastDedupCache::new();
+        let t0 = Instant::now();
+        let make_key = |i: usize| {
+            let mut id_bytes = [0u8; 32];
+            id_bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            ContractKey::from_id_and_code(
+                ContractInstanceId::new(id_bytes),
+                CodeHash::new([0x55; 32]),
+            )
+        };
+
+        // Fill exactly to capacity.
+        for i in 0..super::DEDUP_MAX_CONTRACTS {
+            assert!(!cache.check_and_insert(&make_key(i), b"p", true, t0));
+        }
+        assert_eq!(cache.len(), super::DEDUP_MAX_CONTRACTS);
+        assert_eq!(cache.evictions_at_cap(), 0);
+
+        // Re-touch key 0 so LRU promotes it ahead of key 1 (distinguishes LRU from FIFO).
+        let promoted = make_key(0);
+        let lru_victim = make_key(1);
+        assert!(cache.check_and_insert(&promoted, b"p", true, t0));
+
+        // Insert one more distinct contract: key 1 must be evicted while key 0 survives.
+        let overflow_key = make_key(super::DEDUP_MAX_CONTRACTS);
+        assert!(!cache.check_and_insert(&overflow_key, b"p", true, t0));
+        assert_eq!(cache.len(), super::DEDUP_MAX_CONTRACTS);
+        assert_eq!(cache.evictions_at_cap(), 1);
+        assert!(
+            cache.entries.lock().contains(&promoted),
+            "re-touched key must survive LRU eviction"
+        );
+        assert!(
+            !cache.entries.lock().contains(&lru_victim),
+            "least-recently-used key must be evicted at capacity"
+        );
+        assert!(cache.check_and_insert(&overflow_key, b"p", true, t0));
+        assert_eq!(cache.evictions_at_cap(), 1);
+
+        // Per-contract queue cap (DEDUP_MAX_ENTRIES_PER_CONTRACT = 64):
+        // inserting 65 distinct payloads into one contract evicts the oldest payload.
+        for j in 0..=super::DEDUP_MAX_ENTRIES_PER_CONTRACT {
+            let payload = format!("payload-{j}");
+            assert!(!cache.check_and_insert(&promoted, payload.as_bytes(), true, t0));
+        }
+        assert!(
+            !cache.check_and_insert(&promoted, b"payload-0", true, t0),
+            "oldest payload must be evicted once per-contract queue exceeds cap"
+        );
+
+        // Once expired, sweep_expired shrinks the cache back to 0.
+        let t_later = t0 + super::DEDUP_TTL + std::time::Duration::from_secs(1);
+        assert_eq!(cache.sweep_expired(t_later), super::DEDUP_MAX_CONTRACTS);
+        assert_eq!(cache.len(), 0);
     }
 }

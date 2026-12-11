@@ -542,21 +542,113 @@ fn finalize_host_subscribe_fetches_before_register() {
         .find("fetch_contract_if_missing(")
         .expect("finalize_host_subscribe must fetch the body");
     let register_pos = body
-        .find("register_downstream_subscriber(")
+        .find("register_downstream_subscriber_if_hosted(")
         .expect("finalize_host_subscribe must register the downstream subscriber");
-    let announce_pos = body
+    // `finalize_host_subscribe` itself: fetch, then `register_host` (admit and
+    // register), then announce.
+    let fin_end = body
+        .find("/// Admit the contract, register the requester")
+        .expect("register_host doc anchor must follow finalize_host_subscribe");
+    let fin = &body[..fin_end];
+    let announce_pos = fin
         .find("announce_contract_hosted(")
         .expect("finalize_host_subscribe must announce hosting (state-gated)");
+    let register_host_call = fin
+        .find("register_host(")
+        .expect("finalize_host_subscribe must call register_host");
+    assert!(
+        fetch_pos < register_host_call && register_host_call < announce_pos,
+        "finalize_host_subscribe must fetch, then register_host, then announce"
+    );
 
+    // Admit-before-register: a node registers a downstream subscriber only for
+    // a contract it hosts, so the admission result gates the registration.
+    let admit_pos = body
+        .find("ensure_subscribed_contract_hosted(")
+        .expect("finalize_host_subscribe must admit the contract into the hosting cache");
+    assert!(
+        fetch_pos < admit_pos && admit_pos < register_pos,
+        "ensure_subscribed_contract_hosted must come AFTER the fetch and BEFORE \
+         register_downstream_subscriber (admit-before-register)"
+    );
+    assert!(
+        body[admit_pos..register_pos].contains("return Err(cause);"),
+        "a failed admission must return before register_downstream_subscriber"
+    );
+    assert!(
+        {
+            let before = body[..admit_pos].trim_end();
+            before.ends_with("match")
+                && before[..before.len() - 5]
+                    .trim_end()
+                    .ends_with("let pending =")
+        },
+        "the admission result must gate registration (`match ensure_...` with an `Err` arm)"
+    );
+    // The insert re-checks that the contract is hosted, under the hosting-cache
+    // lock that eviction takes, so an eviction after admission cannot leave a
+    // subscriber behind.
+    let code_only = |src: &str| -> String {
+        src.lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(|line| line.chars())
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    };
+    let fn_body = |header: &str| -> String {
+        let start = SOURCE
+            .find(header)
+            .unwrap_or_else(|| panic!("{header} must exist"));
+        let end = SOURCE[start..]
+            .find("\n}\n")
+            .map(|o| start + o)
+            .unwrap_or_else(|| panic!("{header} body must end"));
+        code_only(&SOURCE[start..end])
+    };
+    assert!(
+        fn_body("async fn register_host(").contains(
+            "register_downstream_subscriber_if_hosted(op_manager,&key,requester_addr,source_addr,tx,warn_suffix,)"
+        ),
+        "register_host must register through the hosted-only registration"
+    );
+    let if_hosted = fn_body("pub(crate) async fn register_downstream_subscriber_if_hosted(");
+    assert!(
+        if_hosted.contains("add_downstream_subscriber_if_hosted("),
+        "the registration must use the hosted-only insert"
+    );
+    assert!(
+        !if_hosted.contains("ring.add_downstream_subscriber("),
+        "the registration has no unchecked branch"
+    );
+    // No production code in the subscribe, relay-subscribe or GET modules may
+    // add a downstream subscriber without the hosted check.
+    for (name, src) in [
+        ("subscribe.rs", SOURCE),
+        ("subscribe/op_ctx_task.rs", include_str!("op_ctx_task.rs")),
+        ("get/op_ctx_task.rs", include_str!("../get/op_ctx_task.rs")),
+    ] {
+        let production = src.split("#[cfg(test)]").next().expect("source");
+        assert!(
+            !code_only(production).contains("ring.add_downstream_subscriber("),
+            "{name}: a downstream subscriber must be added through \
+             register_downstream_subscriber_if_hosted"
+        );
+    }
+    assert!(
+        body.matches("ensure_subscribed_contract_hosted(op_manager")
+            .count()
+            == 1,
+        "admission must not be repeated after the register call"
+    );
     assert!(
         fetch_pos < register_pos,
         "fetch_contract_if_missing must come BEFORE register_downstream_subscriber \
          (register-after-state, step 10 §1b) — else a stateless relay creates a phantom"
     );
     assert!(
-        register_pos < announce_pos,
-        "register_downstream_subscriber must come BEFORE announce_contract_hosted \
-         (register the demand, then advertise the host)"
+        register_pos > register_host_call,
+        "register_downstream_subscriber is reached only through register_host, which \
+         precedes the announce"
     );
     assert!(
         !body.contains("add_local_client"),
@@ -584,7 +676,7 @@ fn finalize_host_subscribe_fetches_before_register() {
         .find("if !have_body")
         .expect("finalize_host_subscribe must guard on !have_body");
     assert!(
-        guard_pos < register_pos,
+        guard_pos < register_host_call,
         "the `if !have_body {{ return; }}` guard must precede register_downstream_subscriber \
          so a fetch-fail registers NOTHING (no phantom)"
     );

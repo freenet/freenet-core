@@ -302,6 +302,9 @@ labelled_counters! {
         /// consumer that has not let go. Nothing evicts one. Read it as a
         /// consumer that is slow to take what it was given.
         CompleteChargePastAge => "complete_charge_past_age",
+        /// Evicted: below its minimum progress rate
+        /// (`peer_connection::streaming::stream_below_floor`).
+        EvictedBelowRate => "evicted_below_rate",
     }
 }
 
@@ -1125,6 +1128,13 @@ pub struct TransportMetrics {
     // entry (LRU on `last_seen_tick`).
     per_peer_stats: crate::util::DecisionDashMap<SocketAddr, PeerTransferStats>,
 
+    // Slow-path-only session refcounts and bounded closed-peer fence for
+    // `per_peer_stats`. Hot-path updates hit `per_peer_stats.get(&addr)` and
+    // never acquire this lock; slow-path updates take a shared read lock so
+    // concurrent inserts/fenced probes do not serialize against each other.
+    // Strict lock order: `peer_lifecycle` -> `per_peer_stats`.
+    peer_lifecycle: parking_lot::RwLock<PeerLifecycle>,
+
     // Monotonically increasing tick stamped onto each per-peer entry on
     // update. Used purely for LRU ordering — no wall-clock semantics, so
     // simulation determinism is unaffected.
@@ -1154,6 +1164,20 @@ pub struct TransportMetrics {
     /// and packets dropped because the channel was full (reset each snapshot).
     inbound_queue_depth_hwm: AtomicU32,
     inbound_queue_drops: AtomicU64,
+    /// Gateway legacy intros dropped undecrypted because the global decrypt bucket was empty.
+    gw_intro_bucket_drops: AtomicU64,
+    /// Gateway legacy intros deferred because their sender group was demoted and the decrypt bucket was under half full.
+    gw_intro_demotion_denials: AtomicU64,
+    /// Pending gateway handshakes evicted to admit a newer one at the pending limit.
+    gw_handshake_evictions: AtomicU64,
+    /// Gateway legacy intros refused undecrypted because the current restart-ramp window had no slot left.
+    gw_ramp_window_full_refusals: AtomicU64,
+    /// Gateway legacy intros refused undecrypted because the sender's address group had used its share of the current restart-ramp window.
+    gw_ramp_group_share_refusals: AtomicU64,
+    /// Gateway legacy intros decrypted and then refused by the restart ramp's slot take (expected 0: the window-full check runs first).
+    gw_ramp_refusals_after_decrypt: AtomicU64,
+    /// Gateway legacy intros decrypted and admitted by the ramp but dropped because no session key could be drawn.
+    gw_intro_no_session_key: AtomicU64,
 
     /// QUIC upgrade control messages received (#5940 e1, reset each
     /// snapshot).
@@ -1165,11 +1189,15 @@ pub struct TransportMetrics {
     /// Never-reset twin of `upgrade_decline_suppressed`.
     cumulative_upgrade_decline_suppressed: AtomicU64,
 
-    /// Packets that would have completed a hole-punch handshake on the
-    /// side that answered the remote's intro, dropped because they were not
-    /// encrypted under that attempt's inbound session key; one count per
-    /// packet, not per attempt (reset each snapshot). The handshake stays
-    /// pending, so a later packet under that key still completes it.
+    /// Packets that would have completed a handshake, dropped because they
+    /// were not encrypted under that attempt's inbound session key; one
+    /// count per packet, not per attempt (reset each snapshot). Two paths
+    /// count here, unlabelled: the hole-punch side that answered the
+    /// remote's intro, and the wait for the ack after answering an intro
+    /// with one (a gateway admitting a joiner, or any peer accepting a
+    /// restarted peer). Either way the drop does not end the handshake, so
+    /// a later packet under that key still completes it before its
+    /// deadline.
     handshake_unauthenticated_dropped: AtomicU64,
 
     /// Connection identity decisions this period, by [`ConnIdentity`]
@@ -1224,10 +1252,25 @@ pub struct TransportMetrics {
     /// many acceptors as its acceptor limit (reset each snapshot). Not counted
     /// as failures above.
     connect_native_decision_over_cap: AtomicU64,
-    /// Native setups this node did not admit as acceptor, deciding UDP
-    /// instead (`connect::native::NativeSetupAdmission`) (reset each
-    /// snapshot).
+    /// Native setups this node did not admit as acceptor
+    /// (`connect::native::NativeSetupAdmission`) (reset each snapshot). With
+    /// UDP each is decided UDP (equal to the second count below); without
+    /// UDP each declines the joiner (the first count below), and a refusal
+    /// can also be for a joiner this node would have refused anyway, since
+    /// the setup is admitted before `should_accept` is asked.
     connect_native_admission_refused: AtomicU64,
+    /// Declines of a joiner as acceptor, without UDP, because this node could
+    /// not admit its native setup: the CONNECT went on to another acceptor or
+    /// was rejected (#6615). Per decline, so a retried request counts again,
+    /// and a relay near the target that only skips its extra accept (its
+    /// forward was already chosen) counts too, so this overstates how many
+    /// CONNECTs were redirected (reset each snapshot). Always 0 while UDP
+    /// exists.
+    connect_native_setup_declined: AtomicU64,
+    /// Native setups this node could not admit as acceptor and decided UDP
+    /// for instead, which happens only while UDP exists (#6615) (reset each
+    /// snapshot).
+    connect_native_refused_decided_udp: AtomicU64,
     /// Control pairs this node left out of the connect arms as acceptor
     /// because it had no room for a native setup (reset each snapshot).
     connect_native_admission_control_dropped: AtomicU64,
@@ -1733,6 +1776,15 @@ thread_local! {
     pub(crate) static NATIVE_CONTROL_DROPPED_ON_THIS_THREAD: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
 
+    /// Test-only: joiners declined for lack of native setup room on this
+    /// thread (#6615).
+    pub(crate) static NATIVE_SETUPS_DECLINED_ON_THIS_THREAD: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+
+    /// Test-only: refused native setups decided UDP on this thread (#6615).
+    pub(crate) static NATIVE_REFUSED_DECIDED_UDP_ON_THIS_THREAD: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+
     /// Test-only: native setups not admitted as acceptor on this thread.
     pub(crate) static NATIVE_ADMISSIONS_REFUSED_ON_THIS_THREAD: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
@@ -1790,6 +1842,98 @@ impl Default for PeerTransferStats {
     }
 }
 
+/// Tracks active per-peer transport sessions and recently torn-down peers.
+///
+/// Only acquired on the slow path (inserting a previously absent address into
+/// `per_peer_stats`, or opening/closing/removing a peer session). Never
+/// acquired on the hot path where `per_peer_stats` already holds `addr`.
+/// Strict lock order: `peer_lifecycle` -> `per_peer_stats`.
+#[derive(Debug, Default)]
+struct PeerLifecycle {
+    /// Active session / connection handle refcounts per normalized peer address.
+    /// Entries are deleted as soon as the count returns to 0.
+    active: std::collections::BTreeMap<SocketAddr, usize>,
+    /// Recently torn-down peers whose `per_peer_stats` entry must not be
+    /// recreated by late in-flight packets (such as QUIC `CONNECTION_CLOSE`,
+    /// draining replies, or late `PathReport` ticks) until a new session starts
+    /// for that address. Bounded to `MAX_TRACKED_PEERS` (oldest-tick eviction).
+    closed: std::collections::BTreeMap<SocketAddr, u64>,
+}
+
+impl PeerLifecycle {
+    fn is_closed(&self, addr: &SocketAddr) -> bool {
+        self.closed.contains_key(addr)
+    }
+
+    /// Register a new active session handle for `addr`.
+    /// Returns `true` if `addr` transitioned from 0 to 1 active handles.
+    fn begin(&mut self, addr: SocketAddr) -> bool {
+        self.closed.remove(&addr);
+        let count = self.active.entry(addr).or_insert(0);
+        *count += 1;
+        *count == 1
+    }
+
+    /// Release one active session handle for `addr`.
+    /// Returns `true` if this was the last active handle (`1 -> 0`) and `addr`
+    /// is now fenced in `closed`.
+    fn end(&mut self, addr: SocketAddr, tick: u64) -> bool {
+        let last = match self.active.entry(addr) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let count = entry.get_mut();
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    entry.remove();
+                    true
+                } else {
+                    false
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(_) => false,
+        };
+        if last {
+            if !self.closed.contains_key(&addr) && self.closed.len() >= MAX_TRACKED_PEERS {
+                if let Some(oldest) = self
+                    .closed
+                    .iter()
+                    .min_by_key(|(_, closed_tick)| **closed_tick)
+                    .map(|(a, _)| *a)
+                {
+                    self.closed.remove(&oldest);
+                }
+            }
+            self.closed.insert(addr, tick);
+        }
+        last
+    }
+}
+
+/// RAII handle keeping a peer's `per_peer_stats` session open for the lifetime
+/// of a connection or handshake attempt.
+///
+/// When the last guard for an address drops, its `per_peer_stats` entry is
+/// removed and late in-flight updates for that address cannot recreate it until
+/// a new session begins.
+#[derive(Debug)]
+pub(crate) struct PeerStatsGuard {
+    metrics: &'static TransportMetrics,
+    addr: SocketAddr,
+}
+
+impl PeerStatsGuard {
+    pub(crate) fn new(metrics: &'static TransportMetrics, addr: SocketAddr) -> Self {
+        let addr = super::normalize_mapped_addr(addr);
+        metrics.begin_peer_session(addr);
+        Self { metrics, addr }
+    }
+}
+
+impl Drop for PeerStatsGuard {
+    fn drop(&mut self) {
+        self.metrics.end_peer_session(self.addr);
+    }
+}
+
 impl Default for TransportMetrics {
     fn default() -> Self {
         Self::new()
@@ -1833,6 +1977,7 @@ impl TransportMetrics {
             per_peer_stats: crate::util::decision_dashmap_with_shards(
                 crate::util::VERY_HOT_DASHMAP_SHARDS,
             ),
+            peer_lifecycle: parking_lot::RwLock::new(PeerLifecycle::default()),
             per_peer_tick: AtomicU64::new(0),
             loss: LossCounters::default(),
             nat_detail: NatDetailCounters::default(),
@@ -1841,6 +1986,13 @@ impl TransportMetrics {
             transfer_ack_time_max_ms: AtomicU64::new(0),
             inbound_queue_depth_hwm: AtomicU32::new(0),
             inbound_queue_drops: AtomicU64::new(0),
+            gw_intro_bucket_drops: AtomicU64::new(0),
+            gw_intro_demotion_denials: AtomicU64::new(0),
+            gw_handshake_evictions: AtomicU64::new(0),
+            gw_ramp_window_full_refusals: AtomicU64::new(0),
+            gw_ramp_group_share_refusals: AtomicU64::new(0),
+            gw_ramp_refusals_after_decrypt: AtomicU64::new(0),
+            gw_intro_no_session_key: AtomicU64::new(0),
             upgrade_control_received: AtomicU64::new(0),
             cumulative_upgrade_control_received: AtomicU64::new(0),
             upgrade_decline_suppressed: AtomicU64::new(0),
@@ -1861,6 +2013,8 @@ impl TransportMetrics {
             connect_native_decision_native_unsupported: AtomicU64::new(0),
             connect_native_decision_over_cap: AtomicU64::new(0),
             connect_native_admission_refused: AtomicU64::new(0),
+            connect_native_setup_declined: AtomicU64::new(0),
+            connect_native_refused_decided_udp: AtomicU64::new(0),
             connect_native_admission_control_dropped: AtomicU64::new(0),
             connect_native_rescued_by_udp_joiner: AtomicU64::new(0),
             connect_native_rescued_by_udp_acceptor: AtomicU64::new(0),
@@ -2210,6 +2364,45 @@ impl TransportMetrics {
         self.inbound_queue_drops.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Gateway legacy intros dropped undecrypted because the global decrypt bucket was empty.
+    pub(crate) fn record_gw_intro_bucket_drop(&self) {
+        self.gw_intro_bucket_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Gateway legacy intros deferred because their sender group was demoted and the decrypt bucket was under half full.
+    pub(crate) fn record_gw_intro_demotion_denied(&self) {
+        self.gw_intro_demotion_denials
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Pending gateway handshakes evicted to admit a newer one at the pending limit.
+    pub(crate) fn record_gw_handshake_eviction(&self) {
+        self.gw_handshake_evictions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Gateway legacy intros refused undecrypted because the current restart-ramp window had no slot left.
+    pub(crate) fn record_gw_ramp_window_full(&self) {
+        self.gw_ramp_window_full_refusals
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Gateway legacy intros refused undecrypted because the sender's address group had used its share of the current restart-ramp window.
+    pub(crate) fn record_gw_ramp_group_share(&self) {
+        self.gw_ramp_group_share_refusals
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Gateway legacy intros decrypted and then refused by the restart ramp's slot take (expected 0: the window-full check runs first).
+    pub(crate) fn record_gw_ramp_refused_after_decrypt(&self) {
+        self.gw_ramp_refusals_after_decrypt
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Gateway legacy intros decrypted and admitted by the ramp but dropped because no session key could be drawn.
+    pub(crate) fn record_gw_intro_no_session_key(&self) {
+        self.gw_intro_no_session_key.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// A QUIC upgrade control message arrived on an established connection
     /// (#5940 e1). Counted once per distinct packet.
     pub(crate) fn record_upgrade_control_received(&self) {
@@ -2227,8 +2420,9 @@ impl TransportMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// A packet from `remote` that would have completed a hole-punch
-    /// handshake was dropped because it was not encrypted under the
+    /// A packet from `remote` that would have completed a handshake (the
+    /// hole-punch ack, or the ack wait of a gateway or of a peer accepting
+    /// a restarted peer) was dropped because it was not encrypted under the
     /// attempt's inbound session key (`remote` is never exported).
     pub(crate) fn record_handshake_unauthenticated_dropped(&self, remote: SocketAddr) {
         #[cfg(test)]
@@ -2560,7 +2754,28 @@ impl TransportMetrics {
         NATIVE_CONTROL_DROPPED_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
     }
 
-    /// This node did not admit a native setup as acceptor and decided UDP.
+    /// This node, without UDP, declined a joiner as acceptor because it
+    /// could not admit the native setup, so the CONNECT went on to another
+    /// acceptor or was rejected (#6615). Counted per decline: a joiner
+    /// declined again on a retried request counts again.
+    pub(crate) fn record_connect_native_setup_declined(&self) {
+        self.connect_native_setup_declined
+            .fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        NATIVE_SETUPS_DECLINED_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
+    }
+
+    /// This node could not admit a native setup as acceptor and decided UDP
+    /// for the joiner instead (#6615). On a node with UDP this equals
+    /// `connect_native_admission_refused`.
+    pub(crate) fn record_connect_native_refused_decided_udp(&self) {
+        self.connect_native_refused_decided_udp
+            .fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        NATIVE_REFUSED_DECIDED_UDP_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
+    }
+
+    /// This node did not admit a native setup as acceptor.
     pub(crate) fn record_connect_native_admission_refused(&self) {
         self.connect_native_admission_refused
             .fetch_add(1, Ordering::Relaxed);
@@ -2966,6 +3181,7 @@ impl TransportMetrics {
     /// tracked in the per-peer table. `None` if the peer is not tracked (it
     /// was evicted by LRU or already removed).
     pub fn peer_bytes(&self, addr: SocketAddr) -> Option<(u64, u64)> {
+        let addr = super::normalize_mapped_addr(addr);
         self.per_peer_stats.get(&addr).map(|s| {
             (
                 s.bytes_sent.load(Ordering::Relaxed),
@@ -3339,12 +3555,11 @@ impl TransportMetrics {
     /// every byte we put on the wire (including NAT-traversal probes that
     /// never produce a stream).
     ///
-    /// `remote_addr` MUST be the canonical (un-mapped) form used elsewhere in
-    /// the system — the same form `recv_from` returns after
-    /// `normalize_mapped_addr`. Mismatched callers (e.g. passing a
-    /// `::ffff:x.x.x.x` mapped target on a dual-stack socket) would create a
-    /// duplicate per-peer entry that the dashboard cannot join against
-    /// `connected_peers[].address`.
+    /// `remote_addr` should be the canonical (un-mapped) form used elsewhere in
+    /// the system (the same form `recv_from` returns after
+    /// `normalize_mapped_addr`); `record_per_peer` also normalizes IPv4-mapped
+    /// IPv6 addresses defensively so mapped callers cannot create duplicate
+    /// per-peer entries.
     pub fn record_packet_sent(&self, remote_addr: SocketAddr, bytes: u64) {
         self.cumulative_bytes_sent
             .fetch_add(bytes, Ordering::Relaxed);
@@ -3463,6 +3678,7 @@ impl TransportMetrics {
         bytes: u64,
         field: impl Fn(&PeerTransferStats) -> &AtomicU64,
     ) {
+        let addr = super::normalize_mapped_addr(addr);
         let tick = self.per_peer_tick.fetch_add(1, Ordering::Relaxed) + 1;
 
         if let Some(entry) = self.per_peer_stats.get(&addr) {
@@ -3471,11 +3687,34 @@ impl TransportMetrics {
             return;
         }
 
-        // The capacity check / eviction / insert isn't atomic across threads,
-        // so the table may transiently hold up to MAX_TRACKED_PEERS + a small
-        // burst — acceptable for a dashboard counter.
-        if self.per_peer_stats.len() >= MAX_TRACKED_PEERS {
-            self.evict_oldest_peer();
+        // Slow path: take a shared read lock on `peer_lifecycle` so concurrent
+        // slow-path callers do not serialize against each other while still
+        // synchronizing atomically against `end_peer_session` (which takes a
+        // write lock before inserting into `closed` and removing from
+        // `per_peer_stats`). Concurrent inserts under the read lock may
+        // transiently overshoot `MAX_TRACKED_PEERS` by a small burst, and the
+        // `while` loop drains any overshoot back down on subsequent inserts.
+        let lifecycle = self.peer_lifecycle.read();
+        if lifecycle.is_closed(&addr) {
+            return;
+        }
+        // Re-check after acquiring the lifecycle lock in case another writer
+        // inserted concurrently while we waited.
+        if let Some(entry) = self.per_peer_stats.get(&addr) {
+            field(&entry).fetch_add(bytes, Ordering::Relaxed);
+            entry.last_seen_tick.store(tick, Ordering::Relaxed);
+            return;
+        }
+        // Bounded eviction loop: drains any transient concurrent overshoot
+        // without spinning indefinitely if other threads concurrently insert.
+        let to_evict = self
+            .per_peer_stats
+            .len()
+            .saturating_sub(MAX_TRACKED_PEERS - 1);
+        for _ in 0..to_evict {
+            if !self.evict_oldest_peer() {
+                break;
+            }
         }
         let entry = self.per_peer_stats.entry(addr).or_default();
         field(&entry).fetch_add(bytes, Ordering::Relaxed);
@@ -3484,24 +3723,73 @@ impl TransportMetrics {
 
     /// Remove the per-peer entry whose `last_seen_tick` is smallest.
     ///
-    /// O(MAX_TRACKED_PEERS) but called only on insert into a full table.
-    fn evict_oldest_peer(&self) {
+    /// Projects `(addr, tick)` per entry so each shard read guard is released
+    /// as iteration advances across shards rather than pinning the minimum
+    /// shard's read lock for the entire scan. Returns `false` if the map was
+    /// empty (or the chosen entry was concurrently removed).
+    fn evict_oldest_peer(&self) -> bool {
         let oldest = self
             .per_peer_stats
             .iter()
-            .min_by_key(|entry| entry.value().last_seen_tick.load(Ordering::Relaxed))
-            .map(|entry| *entry.key());
-        if let Some(addr) = oldest {
+            .map(|entry| {
+                (
+                    *entry.key(),
+                    entry.value().last_seen_tick.load(Ordering::Relaxed),
+                )
+            })
+            .min_by_key(|(_, tick)| *tick)
+            .map(|(addr, _)| addr);
+        match oldest {
+            Some(addr) => self.per_peer_stats.remove(&addr).is_some(),
+            None => false,
+        }
+    }
+
+    /// Begin tracking a transport session or connection for `addr`.
+    ///
+    /// Returns an RAII guard that removes `addr` from `per_peer_stats` and
+    /// fences it against late in-flight updates when the last active guard for
+    /// `addr` drops.
+    pub(crate) fn track_peer(&'static self, addr: SocketAddr) -> PeerStatsGuard {
+        PeerStatsGuard::new(self, addr)
+    }
+
+    /// Begin a per-peer stats session for `addr`.
+    ///
+    /// Clears any post-teardown fence so a reconnected peer records traffic
+    /// normally, and drops any stale `per_peer_stats` entry when transitioning
+    /// from 0 to 1 active sessions so a reconnect always starts fresh.
+    pub(crate) fn begin_peer_session(&self, addr: SocketAddr) {
+        let addr = super::normalize_mapped_addr(addr);
+        let mut lifecycle = self.peer_lifecycle.write();
+        if lifecycle.begin(addr) {
+            self.per_peer_stats.remove(&addr);
+        }
+    }
+
+    /// End one per-peer stats session for `addr`.
+    ///
+    /// When the last active session for `addr` ends, removes its
+    /// `per_peer_stats` entry and records `addr` in the bounded closed fence
+    /// so late in-flight updates cannot recreate the entry until a new session
+    /// begins.
+    pub(crate) fn end_peer_session(&self, addr: SocketAddr) {
+        let addr = super::normalize_mapped_addr(addr);
+        let tick = self.per_peer_tick.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut lifecycle = self.peer_lifecycle.write();
+        if lifecycle.end(addr, tick) {
             self.per_peer_stats.remove(&addr);
         }
     }
 
     /// Remove a peer's per-peer stats.
     ///
-    /// Called when the connection to `addr` is torn down so the slot becomes
-    /// available for a new peer immediately, instead of relying on LRU
-    /// eviction to clean up after the connection-level state is gone.
+    /// Called when the connection to `addr` is torn down or replaced so the
+    /// slot becomes available immediately and a replacement starts fresh,
+    /// instead of relying on LRU eviction to clean up stale entries.
     pub fn remove_peer(&self, addr: SocketAddr) {
+        let addr = super::normalize_mapped_addr(addr);
+        let _lifecycle = self.peer_lifecycle.write();
         self.per_peer_stats.remove(&addr);
     }
 
@@ -3588,6 +3876,13 @@ impl TransportMetrics {
             max_transfer_ack_time_ms: (acked > 0).then_some(ack_max),
             inbound_queue_depth_hwm: get32(&self.inbound_queue_depth_hwm),
             inbound_queue_drops: get64(&self.inbound_queue_drops),
+            gw_intro_bucket_drops: get64(&self.gw_intro_bucket_drops),
+            gw_intro_demotion_denials: get64(&self.gw_intro_demotion_denials),
+            gw_handshake_evictions: get64(&self.gw_handshake_evictions),
+            gw_ramp_window_full_refusals: get64(&self.gw_ramp_window_full_refusals),
+            gw_ramp_group_share_refusals: get64(&self.gw_ramp_group_share_refusals),
+            gw_ramp_refusals_after_decrypt: get64(&self.gw_ramp_refusals_after_decrypt),
+            gw_intro_no_session_key: get64(&self.gw_intro_no_session_key),
             upgrade_control_received: get64(&self.upgrade_control_received),
             upgrade_decline_suppressed: get64(&self.upgrade_decline_suppressed),
             handshake_unauthenticated_dropped: get64(&self.handshake_unauthenticated_dropped),
@@ -3611,6 +3906,8 @@ impl TransportMetrics {
             connect_native_demotions: 0,
             connect_native_acceptor_demotions: 0,
             connect_native_admission_refused: get64(&self.connect_native_admission_refused),
+            connect_native_setup_declined: get64(&self.connect_native_setup_declined),
+            connect_native_refused_decided_udp: get64(&self.connect_native_refused_decided_udp),
             connect_native_admission_control_dropped: get64(
                 &self.connect_native_admission_control_dropped,
             ),
@@ -3744,6 +4041,9 @@ impl TransportMetrics {
             ),
             inbound_stream_complete_charge_past_age: get32(
                 &self.inbound_stream_outcomes[InboundStreamOutcome::CompleteChargePastAge as usize],
+            ),
+            inbound_stream_evicted_below_rate: get32(
+                &self.inbound_stream_outcomes[InboundStreamOutcome::EvictedBelowRate as usize],
             ),
             nat_attempts_connect_joiner: get32(&attempts[NatAttemptOrigin::ConnectJoiner as usize]),
             nat_attempts_connect_acceptor: get32(
@@ -4315,12 +4615,28 @@ pub struct TransportSnapshot {
     pub inbound_queue_depth_hwm: u32,
     /// Inbound packets the listener dropped because that channel was full.
     pub inbound_queue_drops: u64,
+    /// Gateway legacy intros dropped undecrypted because the global decrypt bucket was empty.
+    pub gw_intro_bucket_drops: u64,
+    /// Gateway legacy intros deferred because their sender group was demoted and the decrypt bucket was under half full.
+    pub gw_intro_demotion_denials: u64,
+    /// Pending gateway handshakes evicted to admit a newer one at the pending limit.
+    pub gw_handshake_evictions: u64,
+    /// Gateway legacy intros refused undecrypted because the current restart-ramp window had no slot left.
+    pub gw_ramp_window_full_refusals: u64,
+    /// Gateway legacy intros refused undecrypted because the sender's address group had used its share of the current restart-ramp window.
+    pub gw_ramp_group_share_refusals: u64,
+    /// Gateway legacy intros decrypted and then refused by the restart ramp's slot take (expected 0: the window-full check runs first).
+    pub gw_ramp_refusals_after_decrypt: u64,
+    /// Gateway legacy intros decrypted and admitted by the ramp but dropped because no session key could be drawn.
+    pub gw_intro_no_session_key: u64,
     /// QUIC upgrade control messages received (#5940 e1).
     pub upgrade_control_received: u64,
     /// `Decline` replies to upgrade offers held back by the per-connection gate.
     pub upgrade_decline_suppressed: u64,
-    /// Hole-punch handshake packets dropped because they were not
-    /// encrypted under the attempt's inbound session key (per packet).
+    /// Handshake-completion packets (hole-punch, or the ack wait of a
+    /// gateway or of a peer accepting a restarted peer) dropped because they
+    /// were not encrypted under the attempt's inbound session key (per
+    /// packet).
     pub handshake_unauthenticated_dropped: u64,
     /// Times the QUIC endpoint went down while the node held it; the node
     /// then runs with QUIC off (#5940 e4).
@@ -4365,8 +4681,13 @@ pub struct TransportSnapshot {
     pub connect_native_demotions: u64,
     /// Retired: always 0, as [`Self::connect_native_demotions`].
     pub connect_native_acceptor_demotions: u64,
-    /// Native setups not admitted as acceptor (decided UDP instead).
+    /// Native setups not admitted as acceptor.
     pub connect_native_admission_refused: u64,
+    /// Declines of a joiner as acceptor, without UDP, for a native setup that
+    /// could not be admitted (#6615). Always 0 while UDP exists.
+    pub connect_native_setup_declined: u64,
+    /// Native setups not admitted as acceptor that were decided UDP (#6615).
+    pub connect_native_refused_decided_udp: u64,
     /// Control pairs left out of the arms for lack of setup room.
     pub connect_native_admission_control_dropped: u64,
     /// UDP dials that connected after a native setup that failed on the
@@ -4515,6 +4836,7 @@ pub struct TransportSnapshot {
     pub inbound_stream_evicted_age: u32,
     pub inbound_stream_stream_id_on_both_paths: u32,
     pub inbound_stream_complete_charge_past_age: u32,
+    pub inbound_stream_evicted_below_rate: u32,
     /// Outbound NAT traversals started during the period, by
     /// [`NatAttemptOrigin`] (the field suffix is its label). They sum to
     /// `nat_traversal_attempts`, up to a snapshot race.
@@ -4829,6 +5151,13 @@ impl TransportSnapshot {
             max_transfer_ack_time_ms,
             inbound_queue_depth_hwm,
             inbound_queue_drops,
+            gw_intro_bucket_drops,
+            gw_intro_demotion_denials,
+            gw_handshake_evictions,
+            gw_ramp_window_full_refusals,
+            gw_ramp_group_share_refusals,
+            gw_ramp_refusals_after_decrypt,
+            gw_intro_no_session_key,
             upgrade_control_received,
             upgrade_decline_suppressed,
             handshake_unauthenticated_dropped,
@@ -4848,6 +5177,8 @@ impl TransportSnapshot {
             connect_native_demotions,
             connect_native_acceptor_demotions,
             connect_native_admission_refused,
+            connect_native_setup_declined,
+            connect_native_refused_decided_udp,
             connect_native_admission_control_dropped,
             connect_native_rescued_by_udp_joiner,
             connect_native_rescued_by_udp_acceptor,
@@ -4908,6 +5239,7 @@ impl TransportSnapshot {
             inbound_stream_evicted_age,
             inbound_stream_stream_id_on_both_paths,
             inbound_stream_complete_charge_past_age,
+            inbound_stream_evicted_below_rate,
             nat_attempts_connect_joiner,
             nat_attempts_connect_acceptor,
             nat_attempts_gateway,
@@ -5020,6 +5352,13 @@ impl TransportSnapshot {
         self.max_transfer_ack_time_ms = max_transfer_ack_time_ms;
         self.inbound_queue_depth_hwm = inbound_queue_depth_hwm;
         self.inbound_queue_drops = inbound_queue_drops;
+        self.gw_intro_bucket_drops = gw_intro_bucket_drops;
+        self.gw_intro_demotion_denials = gw_intro_demotion_denials;
+        self.gw_handshake_evictions = gw_handshake_evictions;
+        self.gw_ramp_window_full_refusals = gw_ramp_window_full_refusals;
+        self.gw_ramp_group_share_refusals = gw_ramp_group_share_refusals;
+        self.gw_ramp_refusals_after_decrypt = gw_ramp_refusals_after_decrypt;
+        self.gw_intro_no_session_key = gw_intro_no_session_key;
         self.upgrade_control_received = upgrade_control_received;
         self.upgrade_decline_suppressed = upgrade_decline_suppressed;
         self.handshake_unauthenticated_dropped = handshake_unauthenticated_dropped;
@@ -5040,6 +5379,8 @@ impl TransportSnapshot {
         self.connect_native_demotions = connect_native_demotions;
         self.connect_native_acceptor_demotions = connect_native_acceptor_demotions;
         self.connect_native_admission_refused = connect_native_admission_refused;
+        self.connect_native_setup_declined = connect_native_setup_declined;
+        self.connect_native_refused_decided_udp = connect_native_refused_decided_udp;
         self.connect_native_admission_control_dropped = connect_native_admission_control_dropped;
         self.connect_native_rescued_by_udp_joiner = connect_native_rescued_by_udp_joiner;
         self.connect_native_rescued_by_udp_acceptor = connect_native_rescued_by_udp_acceptor;
@@ -5105,6 +5446,7 @@ impl TransportSnapshot {
         self.inbound_stream_evicted_age = inbound_stream_evicted_age;
         self.inbound_stream_stream_id_on_both_paths = inbound_stream_stream_id_on_both_paths;
         self.inbound_stream_complete_charge_past_age = inbound_stream_complete_charge_past_age;
+        self.inbound_stream_evicted_below_rate = inbound_stream_evicted_below_rate;
         self.nat_attempts_connect_joiner = nat_attempts_connect_joiner;
         self.nat_attempts_connect_acceptor = nat_attempts_connect_acceptor;
         self.nat_attempts_gateway = nat_attempts_gateway;
@@ -5257,12 +5599,28 @@ struct SnapshotExtras {
     pub inbound_queue_depth_hwm: u32,
     /// Inbound packets the listener dropped because that channel was full.
     pub inbound_queue_drops: u64,
+    /// Gateway legacy intros dropped undecrypted because the global decrypt bucket was empty.
+    pub gw_intro_bucket_drops: u64,
+    /// Gateway legacy intros deferred because their sender group was demoted and the decrypt bucket was under half full.
+    pub gw_intro_demotion_denials: u64,
+    /// Pending gateway handshakes evicted to admit a newer one at the pending limit.
+    pub gw_handshake_evictions: u64,
+    /// Gateway legacy intros refused undecrypted because the current restart-ramp window had no slot left.
+    pub gw_ramp_window_full_refusals: u64,
+    /// Gateway legacy intros refused undecrypted because the sender's address group had used its share of the current restart-ramp window.
+    pub gw_ramp_group_share_refusals: u64,
+    /// Gateway legacy intros decrypted and then refused by the restart ramp's slot take (expected 0: the window-full check runs first).
+    pub gw_ramp_refusals_after_decrypt: u64,
+    /// Gateway legacy intros decrypted and admitted by the ramp but dropped because no session key could be drawn.
+    pub gw_intro_no_session_key: u64,
     /// QUIC upgrade control messages received (#5940 e1).
     pub upgrade_control_received: u64,
     /// `Decline` replies to upgrade offers held back by the per-connection gate.
     pub upgrade_decline_suppressed: u64,
-    /// Hole-punch handshake packets dropped because they were not
-    /// encrypted under the attempt's inbound session key (per packet).
+    /// Handshake-completion packets (hole-punch, or the ack wait of a
+    /// gateway or of a peer accepting a restarted peer) dropped because they
+    /// were not encrypted under the attempt's inbound session key (per
+    /// packet).
     pub handshake_unauthenticated_dropped: u64,
     /// Times the QUIC endpoint went down while the node held it; the node
     /// then runs with QUIC off (#5940 e4).
@@ -5307,8 +5665,13 @@ struct SnapshotExtras {
     pub connect_native_demotions: u64,
     /// Retired: always 0, as [`Self::connect_native_demotions`].
     pub connect_native_acceptor_demotions: u64,
-    /// Native setups not admitted as acceptor (decided UDP instead).
+    /// Native setups not admitted as acceptor.
     pub connect_native_admission_refused: u64,
+    /// Declines of a joiner as acceptor, without UDP, for a native setup that
+    /// could not be admitted (#6615). Always 0 while UDP exists.
+    pub connect_native_setup_declined: u64,
+    /// Native setups not admitted as acceptor that were decided UDP (#6615).
+    pub connect_native_refused_decided_udp: u64,
     /// Control pairs left out of the arms for lack of setup room.
     pub connect_native_admission_control_dropped: u64,
     /// UDP dials that connected after a native setup that failed on the
@@ -5450,6 +5813,7 @@ struct SnapshotExtras {
     pub inbound_stream_evicted_age: u32,
     pub inbound_stream_stream_id_on_both_paths: u32,
     pub inbound_stream_complete_charge_past_age: u32,
+    pub inbound_stream_evicted_below_rate: u32,
     /// Outbound NAT traversals started during the period, by
     /// [`NatAttemptOrigin`] (the field suffix is its label). They sum to
     /// `nat_traversal_attempts`, up to a snapshot race.
@@ -5587,6 +5951,13 @@ impl SnapshotExtras {
             || self.observed_addr_reports != 0
             || self.transfers_acked != 0
             || self.inbound_queue_drops != 0
+            || self.gw_intro_bucket_drops != 0
+            || self.gw_intro_demotion_denials != 0
+            || self.gw_handshake_evictions != 0
+            || self.gw_ramp_window_full_refusals != 0
+            || self.gw_ramp_group_share_refusals != 0
+            || self.gw_ramp_refusals_after_decrypt != 0
+            || self.gw_intro_no_session_key != 0
             || self.upgrade_control_received != 0
             || self.upgrade_decline_suppressed != 0
             || self.handshake_unauthenticated_dropped != 0
@@ -5602,6 +5973,8 @@ impl SnapshotExtras {
             || self.connect_native_decision_native_unsupported != 0
             || self.connect_native_decision_over_cap != 0
             || self.connect_native_admission_refused != 0
+            || self.connect_native_setup_declined != 0
+            || self.connect_native_refused_decided_udp != 0
             || self.connect_native_admission_control_dropped != 0
             || self.connect_native_rescued_by_udp_joiner != 0
             || self.connect_native_rescued_by_udp_acceptor != 0
@@ -5661,6 +6034,7 @@ impl SnapshotExtras {
             || self.inbound_stream_evicted_age != 0
             || self.inbound_stream_stream_id_on_both_paths != 0
             || self.inbound_stream_complete_charge_past_age != 0
+            || self.inbound_stream_evicted_below_rate != 0
             || self.nat_attempts_connect_joiner != 0
             || self.nat_attempts_connect_acceptor != 0
             || self.nat_attempts_gateway != 0
@@ -6531,6 +6905,175 @@ mod tests {
         assert!(metrics.per_peer_snapshot().is_empty());
     }
 
+    #[test]
+    fn test_peer_session_teardown_fences_late_updates_and_reconnect_starts_fresh() {
+        let metrics = TransportMetrics::new();
+        let addr: std::net::SocketAddr = "10.0.0.15:5015".parse().unwrap();
+        let mapped: std::net::SocketAddr = "[::ffff:10.0.0.15]:5015".parse().unwrap();
+
+        // Session 1 starts and exchanges traffic in both directions (UDP + QUIC).
+        metrics.begin_peer_session(addr);
+        metrics.record_packet_sent(addr, 100);
+        metrics.record_packet_received(addr, 200);
+        metrics.record_quic_received(Some(addr), 50);
+        assert_eq!(metrics.peer_bytes(addr), Some((100, 250)));
+        assert_eq!(metrics.peer_bytes(mapped), Some((100, 250)));
+
+        // Teardown removes the per-peer entry immediately while preserving cumulative totals.
+        metrics.end_peer_session(addr);
+        assert_eq!(metrics.peer_bytes(addr), None);
+        assert!(metrics.per_peer_snapshot().is_empty());
+        assert_eq!(metrics.cumulative_bytes_sent(), 100);
+        assert_eq!(metrics.cumulative_bytes_received(), 250);
+
+        // Late in-flight updates after teardown (e.g. QUIC CONNECTION_CLOSE or
+        // racing PathReport tick) still update cumulative counters, but MUST NOT
+        // recreate the per-peer entry.
+        metrics.record_packet_sent(addr, 42);
+        metrics.record_packet_sent(mapped, 18);
+        metrics.record_packet_received(addr, 30);
+        metrics.record_quic_received(Some(addr), 20);
+        assert_eq!(metrics.peer_bytes(addr), None);
+        assert!(metrics.per_peer_snapshot().is_empty());
+        assert_eq!(metrics.cumulative_bytes_sent(), 160);
+        assert_eq!(metrics.cumulative_bytes_received(), 300);
+
+        // Reconnect unfences the address and starts fresh with only new bytes.
+        metrics.begin_peer_session(addr);
+        assert_eq!(metrics.peer_bytes(addr), None);
+        metrics.record_packet_sent(addr, 64);
+        metrics.record_quic_received(Some(addr), 128);
+        assert_eq!(metrics.peer_bytes(addr), Some((64, 128)));
+
+        // Overlapping handles (e.g. ConnectionEntry + PeerConnection, or
+        // held_native / QUIC upgrade): ending one handle must not remove or
+        // fence the peer while another handle remains active.
+        metrics.begin_peer_session(addr);
+        metrics.end_peer_session(addr);
+        assert_eq!(metrics.peer_bytes(addr), Some((64, 128)));
+        metrics.record_packet_sent(addr, 16);
+        assert_eq!(metrics.peer_bytes(addr), Some((80, 128)));
+
+        // Ending the last handle removes and fences again.
+        metrics.end_peer_session(addr);
+        assert_eq!(metrics.peer_bytes(addr), None);
+        metrics.record_packet_sent(addr, 10);
+        assert_eq!(metrics.peer_bytes(addr), None);
+
+        // Unmatched end_peer_session for an untracked peer must be a no-op and
+        // must not fence that peer.
+        let untracked: std::net::SocketAddr = "10.0.0.16:5016".parse().unwrap();
+        metrics.end_peer_session(untracked);
+        metrics.record_packet_sent(untracked, 77);
+        assert_eq!(metrics.peer_bytes(untracked), Some((77, 0)));
+
+        // Starting a fresh session (0 -> 1) clears any stale pre-session entry.
+        metrics.begin_peer_session(untracked);
+        assert_eq!(
+            metrics.peer_bytes(untracked),
+            None,
+            "0 -> 1 session start must clear stale pre-session per_peer_stats"
+        );
+        metrics.record_packet_sent(untracked, 12);
+        assert_eq!(metrics.peer_bytes(untracked), Some((12, 0)));
+
+        // remove_peer normalizes mapped IPv6 and clears stats without fencing
+        // the active session; begin/end also normalize mapped IPv6.
+        let untracked_mapped: std::net::SocketAddr = "[::ffff:10.0.0.16]:5016".parse().unwrap();
+        metrics.remove_peer(untracked_mapped);
+        assert_eq!(metrics.peer_bytes(untracked), None);
+        metrics.record_packet_sent(untracked, 24);
+        assert_eq!(metrics.peer_bytes(untracked), Some((24, 0)));
+        metrics.end_peer_session(untracked_mapped);
+        assert_eq!(metrics.peer_bytes(untracked), None);
+        metrics.record_packet_sent(untracked, 10);
+        assert_eq!(metrics.peer_bytes(untracked), None);
+        metrics.begin_peer_session(untracked_mapped);
+        metrics.record_packet_sent(untracked, 15);
+        assert_eq!(metrics.peer_bytes(untracked), Some((15, 0)));
+        metrics.end_peer_session(untracked);
+        assert_eq!(metrics.peer_bytes(untracked), None);
+    }
+
+    #[test]
+    fn test_peer_lifecycle_closed_fence_is_bounded() {
+        let metrics = TransportMetrics::new();
+        let total = MAX_TRACKED_PEERS + 32;
+        let addr_of = |i: usize| -> std::net::SocketAddr {
+            format!("10.2.{}.{}:{}", i / 256, i % 256, 6000 + i)
+                .parse()
+                .unwrap()
+        };
+        for i in 0..total {
+            let addr = addr_of(i);
+            metrics.begin_peer_session(addr);
+            metrics.record_packet_sent(addr, 10);
+            metrics.end_peer_session(addr);
+        }
+        assert!(metrics.per_peer_snapshot().is_empty());
+        {
+            let lifecycle = metrics.peer_lifecycle.read();
+            assert!(lifecycle.active.is_empty());
+            assert_eq!(lifecycle.closed.len(), MAX_TRACKED_PEERS);
+            for i in 0..32 {
+                assert!(
+                    !lifecycle.is_closed(&addr_of(i)),
+                    "oldest closed peer {i} must have been evicted"
+                );
+            }
+            for i in 32..total {
+                assert!(
+                    lifecycle.is_closed(&addr_of(i)),
+                    "newest closed peer {i} must remain fenced"
+                );
+            }
+        }
+        // Newest closed peers stay fenced against late sends.
+        let newest = addr_of(total - 1);
+        metrics.record_packet_sent(newest, 99);
+        assert_eq!(metrics.peer_bytes(newest), None);
+    }
+
+    #[test]
+    fn test_peer_lifecycle_concurrent_record_and_teardown_no_resurrection() {
+        use std::sync::{Arc, Barrier};
+        let metrics = Arc::new(TransportMetrics::new());
+        let addr: std::net::SocketAddr = "10.3.0.1:7001".parse().unwrap();
+
+        for _round in 0..32 {
+            metrics.begin_peer_session(addr);
+            let start = Arc::new(Barrier::new(3));
+            let m_writer = Arc::clone(&metrics);
+            let s_writer = Arc::clone(&start);
+            let writer = std::thread::spawn(move || {
+                s_writer.wait();
+                for _ in 0..200 {
+                    m_writer.record_packet_sent(addr, 16);
+                    m_writer.record_packet_received(addr, 16);
+                    m_writer.record_quic_received(Some(addr), 8);
+                }
+            });
+            let m_reader = Arc::clone(&metrics);
+            let s_reader = Arc::clone(&start);
+            let reader = std::thread::spawn(move || {
+                s_reader.wait();
+                for _ in 0..50 {
+                    let _ = m_reader.per_peer_snapshot();
+                    let _ = m_reader.peer_bytes(addr);
+                }
+            });
+            start.wait();
+            metrics.end_peer_session(addr);
+            writer.join().expect("writer");
+            reader.join().expect("reader");
+            assert_eq!(
+                metrics.peer_bytes(addr),
+                None,
+                "concurrent writers must not resurrect per_peer_stats after end_peer_session"
+            );
+        }
+    }
+
     /// Sentinel values (`u32::MAX` / `u64::MAX`) must be mapped to 0 in the
     /// read-snapshot — the dashboard displays them as "0ms" / "0 B", not
     /// garbage. No samples are ever recorded, so the sentinels survive.
@@ -6682,6 +7225,42 @@ mod tests {
         let snap = metrics.take_snapshot().expect("a drop is activity");
         assert_eq!(snap.inbound_queue_depth_hwm, 17);
         assert_eq!(snap.inbound_queue_drops, 1);
+    }
+
+    /// Each gateway intro counter reaches its own snapshot field and resets.
+    #[test]
+    fn gateway_intro_counters_reach_snapshot_and_reset() {
+        let metrics = TransportMetrics::new();
+        type Record = fn(&TransportMetrics);
+        let record: [(Record, u64); 7] = [
+            (TransportMetrics::record_gw_intro_bucket_drop, 2),
+            (TransportMetrics::record_gw_intro_demotion_denied, 3),
+            (TransportMetrics::record_gw_handshake_eviction, 5),
+            (TransportMetrics::record_gw_ramp_window_full, 7),
+            (TransportMetrics::record_gw_ramp_group_share, 11),
+            (TransportMetrics::record_gw_ramp_refused_after_decrypt, 13),
+            (TransportMetrics::record_gw_intro_no_session_key, 17),
+        ];
+        for (f, n) in record {
+            for _ in 0..n {
+                f(&metrics);
+            }
+        }
+        let fields = |snap: &TransportSnapshot| {
+            [
+                snap.gw_intro_bucket_drops,
+                snap.gw_intro_demotion_denials,
+                snap.gw_handshake_evictions,
+                snap.gw_ramp_window_full_refusals,
+                snap.gw_ramp_group_share_refusals,
+                snap.gw_ramp_refusals_after_decrypt,
+                snap.gw_intro_no_session_key,
+            ]
+        };
+        let snap = metrics.take_snapshot().expect("the counters are activity");
+        assert_eq!(fields(&snap), [2, 3, 5, 7, 11, 13, 17]);
+        let again = metrics.take_snapshot().unwrap_or_default();
+        assert_eq!(fields(&again), [0; 7]);
     }
 
     /// The QUIC-native connect counters reach the snapshot by kind and reset;
@@ -7438,6 +8017,7 @@ mod tests {
             InboundStreamOutcome::StreamIdOnBothPaths => {
                 snap.inbound_stream_stream_id_on_both_paths
             }
+            InboundStreamOutcome::EvictedBelowRate => snap.inbound_stream_evicted_below_rate,
             InboundStreamOutcome::CompleteChargePastAge => {
                 snap.inbound_stream_complete_charge_past_age
             }
@@ -8504,6 +9084,13 @@ mod tests {
             "max_transfer_ack_time_ms",
             "inbound_queue_depth_hwm",
             "inbound_queue_drops",
+            "gw_intro_bucket_drops",
+            "gw_intro_demotion_denials",
+            "gw_handshake_evictions",
+            "gw_ramp_window_full_refusals",
+            "gw_ramp_group_share_refusals",
+            "gw_ramp_refusals_after_decrypt",
+            "gw_intro_no_session_key",
             "upgrade_control_received",
             "upgrade_decline_suppressed",
             "handshake_unauthenticated_dropped",
@@ -8523,6 +9110,8 @@ mod tests {
             "connect_native_demotions",
             "connect_native_acceptor_demotions",
             "connect_native_admission_refused",
+            "connect_native_setup_declined",
+            "connect_native_refused_decided_udp",
             "connect_native_admission_control_dropped",
             "connect_native_rescued_by_udp_joiner",
             "connect_native_rescued_by_udp_acceptor",
@@ -8581,6 +9170,7 @@ mod tests {
             "inbound_stream_evicted_age",
             "inbound_stream_stream_id_on_both_paths",
             "inbound_stream_complete_charge_past_age",
+            "inbound_stream_evicted_below_rate",
             "nat_attempts_connect_joiner",
             "nat_attempts_connect_acceptor",
             "nat_attempts_gateway",

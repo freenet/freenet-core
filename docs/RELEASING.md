@@ -76,7 +76,7 @@ Within ~30–60 minutes you should see:
 3. A `vX.Y.Z` git tag pushed on the release commit and a **draft** GitHub
    release created, which triggers `Build and Cross-Compile`.
 4. Cross-compile builds Linux musl + macOS (Intel + arm64) + Windows
-   (Authenticode-signed) + signed DMG and attaches all 14 artifacts to the
+   (Authenticode-signed) + signed DMG and attaches all 16 artifacts to the
    draft release.
 5. Still inside that job, in this order: **Gate A** (the blocking auto-update
    pre-flight, see "Release gates" below) → `freenet` and `fdev` published to
@@ -106,7 +106,7 @@ published.
 | `MATRIX_ACCESS_TOKEN` | release-announce.yml | Matrix job warns + skips. |
 | `RELEASE_AGENT_HMAC_NOVA` | gateway-update.yml, release-announce.yml | nova update + River announce fail (HTTP 401). |
 | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | cross-compile.yml `build-x86_64-windows` (Authenticode signing) | **Does NOT degrade gracefully — this one fails the release.** See "Windows code signing" below. |
-| `FREENET_RELEASE_SIGNING_KEY` | cross-compile.yml (`Sign SHA256SUMS.txt`) | **Fails the release** in `attach-to-release`, while it is still a draft. Clients (`REQUIRE_RELEASE_SIGNATURE = true`), Docker image builds, and gateway rollouts require a verified manifest signature and refuse an unsigned or mis-signed release. `scripts/install.sh` requires a 64-byte `SHA256SUMS.txt.sig` and verifies it with OpenSSL >= 3.0 (warning when OpenSSL >= 3.0 is unavailable, such as stock macOS LibreSSL); `scripts/install.ps1` requires a 64-byte `SHA256SUMS.txt.sig`, verifies it when OpenSSL >= 3.0 is on `PATH`, and verifies Windows Authenticode signatures. PEM-encoded ed25519 private key. Its public half has eight in-repo copies that must all change on rotation: `update.rs` `FREENET_RELEASE_PUBKEY` (the node's updater), the Ed25519 entry of `crates/core/src/bin/commands/update/release-keys/release-keyset.bin` (re-derive it and re-sign `release-keys/fixture/release` through the `verify-signing-key` job; see "Hybrid release signing" below), `docker/freenet-node/release-signing-key.der` and `docker/freenet-gateway/release-signing-key.der` (image builds), `RELEASE_PUBKEY_HEX` in `scripts/gateway-auto-update.sh` (gateway rollouts), `RELEASE_PUBKEY_HEX` in `scripts/install.sh` (Unix installer), `$releasePubkeyHex` in `scripts/install.ps1` (Windows installer), and `EXPECTED_PUBKEY_HEX` in `.github/workflows/cross-compile.yml` (dry-run verification); also sync the mirrored copies of `install.sh` and `install.ps1` in `freenet/web` (`hugo-site/static/`). Tests fail if the in-repo copies drift. |
+| `FREENET_RELEASE_SIGNING_KEY` | cross-compile.yml (`Sign SHA256SUMS.txt`) | **Fails the release** in `attach-to-release`, while it is still a draft. Clients (`REQUIRE_RELEASE_SIGNATURE = true`), Docker image builds, and gateway rollouts require a verified manifest signature and refuse an unsigned or mis-signed release. `scripts/install.sh` requires a 64-byte `SHA256SUMS.txt.sig` and verifies it with OpenSSL >= 3.0 (warning when OpenSSL >= 3.0 is unavailable, such as stock macOS LibreSSL); `scripts/install.ps1` requires a 64-byte `SHA256SUMS.txt.sig`, verifies it when OpenSSL >= 3.0 is on `PATH`, and verifies Windows Authenticode signatures. PEM-encoded ed25519 private key. Its public half has eight in-repo copies that must all change on rotation: `update.rs` `FREENET_RELEASE_PUBKEY` (the node's updater), the Ed25519 entry of `crates/core/src/bin/commands/update/release-keys/release-keyset.bin` (re-derive it and re-sign `release-keys/fixture/release` through the `verify-signing-key` job; see "Hybrid release signing" below), `docker/freenet-node/release-signing-key.der` (image builds and `.github/workflows/install-e2e.yml`) and `docker/freenet-gateway/release-signing-key.der` (image builds), `RELEASE_PUBKEY_HEX` in `scripts/gateway-auto-update.sh` (gateway rollouts), `RELEASE_PUBKEY_HEX` in `scripts/install.sh` (Unix installer), `$releasePubkeyHex` in `scripts/install.ps1` (Windows installer), and `EXPECTED_PUBKEY_HEX` in `.github/workflows/cross-compile.yml` (dry-run verification); also sync the mirrored copies of `install.sh` and `install.ps1` in `freenet/web` (`hugo-site/static/`). Tests fail if the in-repo copies drift. |
 
 To validate `FREENET_RELEASE_SIGNING_KEY` without cutting a release, run the
 `Build and Cross-Compile` workflow via `workflow_dispatch`: its
@@ -292,9 +292,11 @@ publish or Gate B run for it.
       explains).
 
 **What losing the Ed25519 release key means.** Without it there is no
-`SHA256SUMS.txt.sig`, and everything that verifies only `.sig` cannot install
-the release: nodes older than #6564, `scripts/install.sh`, `scripts/install.ps1`,
-`scripts/gateway-auto-update.sh` and the Docker image builds. Those need a new
+`SHA256SUMS.txt.sig`, and everything that verifies `.sig` fails closed:
+nodes older than #6564, `scripts/install.sh`, `scripts/install.ps1`,
+`scripts/gateway-auto-update.sh`, the Docker image builds, and
+`.github/workflows/install-e2e.yml` (which also passes `--expect release` to
+`verify-release`). Those need a new
 Ed25519 key (all the copies in the table above) and, for old nodes, a manual
 reinstall. Nodes since #6564 keep auto-updating through the recovery key set.
 
@@ -1117,7 +1119,7 @@ gh workflow run release.yml
             └─→ gh release create --draft (release exists but draft)
     cross-compile.yml: matrix builds + DMG sign/notarize
     cross-compile.yml: attach-to-release
-            └─→ uploads 14 artifacts
+            └─→ uploads 16 artifacts
             └─→ Gate A: auto-update pre-flight   ← BLOCKING
             └─→ cargo publish freenet            ← IRREVERSIBLE, and the first
             └─→ cargo publish fdev                 irreversible step in the run
@@ -1514,13 +1516,173 @@ Raise it only when required by compatibility or network health: either to cut
 off versions that cannot rejoin by themselves (such as 0.2.120 and 0.2.121,
 which cannot detect updates, #5221) or to establish a protocol-bridge floor once
 the fleet has moved past it (such as 0.2.157, `FORMAT_2_BRIDGE_MIN_FLOOR`,
-required before shipping 1.0.0 with wire format 2). Set it to the lowest release
-that satisfies the requirement, and no higher.
+which 1.0.0 with wire format 2 requires; that raise is done and
+`min-compatible-version` is 0.2.157, so this procedure serves later raises).
+Set it to the lowest release that satisfies the requirement, and no higher.
 
 Before raising it:
 
 - **Count what it cuts.** It is a single threshold, so it also refuses every
-  older release. Count the peers below the new value in telemetry.
+  older release. Count the peers below the new value from the gateways'
+  `gateway_joins` record, not from fleet telemetry: node telemetry is opt-in
+  for 1.0 (#6516), so the peers a floor cuts off are the ones least likely to
+  report. `gateway_joins` is a field of the hourly `join_versions` event (#5940,
+  `crates/core/src/transport/join_versions.rs`). Each gateway counts every
+  successful inbound handshake by the joiner's version, whether or not the
+  joiner has telemetry on, and uploads the counts once an hour (the project
+  gateways report at about :39 and :49 past the hour, so a window shorter than
+  an hour or two can miss them). Run it on nova with the project gateways as the
+  only reporters. Pass the log files as arguments, with `sudo` in front, rather
+  than piping them in: a failed read is then an error, where a pipe from `cat`
+  looks like an empty input.
+
+  The newest data is in the collector's raw logs. Name `logs.jsonl` first: if
+  the collector rotates it during the read, the open file is still read to the
+  end, and the rotated copy is not on the list. Then re-run `ls` on the
+  directory afterwards and add any `logs-*.jsonl` newer than your list.
+
+  ```bash
+  sudo nice -n 19 ionice -c3 scripts/gateway_joins_below_floor.sh \
+      --reporter 5.9.111.215:31337 --reporter 5.9.111.215:31338 <new-floor> \
+      /mnt/media/freenet-telemetry/logs.jsonl /mnt/media/freenet-telemetry/logs-*.jsonl
+  ```
+
+  The raw logs hold about 35 hours (21 rotated files of about 5 GB, about 70 GB
+  a day); reading them all takes on the order of an hour at this priority. Run
+  the commands from the repository root, in bash (in fish an unmatched glob is
+  an error). The shadow archive keeps `join_versions` longer, but it is young:
+  it holds `join_versions` only from the `shadow-2026-12-10T19-58-54.655` file
+  onward (admin 7ef0482), so at first it is shorter than the raw logs, and it
+  grows by about 12 files a day. Each `shadow-*.jsonl.gz` is about 20 MB, covers
+  one rotated raw file (an hour or two), and reads in about 2.4 seconds, so a
+  week is about 3.5 minutes. The script decompresses gzip input (detected by its
+  first two bytes). Replace the date glob below with the range you want:
+
+  ```bash
+  sudo nice -n 19 scripts/gateway_joins_below_floor.sh \
+      --reporter 5.9.111.215:31337 --reporter 5.9.111.215:31338 <new-floor> \
+      /mnt/media/freenet-telemetry-shadow/shadow-2026-12-1*.jsonl.gz
+  ```
+
+  Archived records carry the OTLP `resource` (and so the reporter's version)
+  only in files extracted after admin 614fdc8 (2026-12-10 23:05 UTC); as of
+  2026-12-10 no archived file does. A record without it cannot have its `older`
+  and `newer` resolved: they stay in the unresolved lines, and a floor inside a
+  gateway's window then reads as unresolved rather than as below. The flat
+  with-`resource` path is tested only on fixtures until such files exist. The
+  two sources overlap in time; use one at a time, or the same handshakes count
+  twice. An archive file is written under a `.tmp` name and renamed when
+  complete, so a half-written file never matches the glob.
+
+  Read the output in this order:
+
+  - **Is there data?** The script exits 3 and prints `NO_DATA` when it finds no
+    valid `gateway_joins` cells. That means no data (a failed read, a collector
+    gap, gateways with telemetry off, a `--reporter` that matches nothing, or
+    only empty `gateway_joins`), not zero peers below the floor. Do not raise a
+    floor on it.
+  - **How much time does it cover?** The `span` row is the first and last event
+    time observed. Each event covers the hour before its timestamp, so the data
+    begins up to an hour before the first `span` time. Check the span against
+    what you meant to cover.
+  - **Who reported?** One `reporter` row per `peer_id` and `service.version`,
+    with the number of records. Any node can upload a `join_versions` event with
+    any `gateway_joins` and any `peer_id`: the `peer_id` is self-declared, so
+    `--reporter` is not authentication. It matches the address after the `@`
+    exactly, which only narrows the input to the addresses you name; a forged
+    upload that claims one of them passes. Safeguards that remain: the script
+    rejects cells that are not a whole number from 0 to `--max-cell` (default
+    100000) or `"<5"` and counts them (`skipped_invalid_cells`, which also
+    counts a transport value that is not an object); it warns on stderr, and
+    shows `duplicate_reporter_hours`, when one address has more than one record
+    in the same clock hour (a gateway reports once an hour). It also rejects
+    what the emitter cannot produce and counts it: a transport other than
+    `legacy_intro` or `native`, more than 67 labels in a transport, a label that
+    is not a canonical X.Y.Z (no leading zeros, no trailing newline), an exact
+    label outside the reporter's window (its own series back 31 patches, or an
+    earlier series) when the reporter's version is known, a raw collector record
+    whose `service.version` is missing or not X.Y.Z (only a flat archive record
+    may lack it), a reporter's total for one clock hour above `--max-hour-total`
+    (default 50000: the largest real gateway hour in the archive since 2026-12-10
+    is 1253, so this is about 40 times that; the cap bounds label multiplication
+    but does not make a forged record small next to a short window, since a
+    forgery just under it can still move the share of a two-hour window from
+    about 1% to about 90%), a timestamp before `join_versions`
+    shipped (2026-11-12, #6199) or more than 5 minutes ahead of the clock, and
+    unparseable lines. Records with the same address, `peer_id`, time and body (a retried
+    upload batch, or the same record read from a raw log and an archive file)
+    count once; an archive record from before the extractor kept
+    `service.version` has none (`?`), which matches any version, while two
+    differing known versions are kept as a duplicate hour. Two different records
+    from one address in one hour are a duplicate hour. The timestamp checks apply
+    only to records inside the `--since-hours` window. With `--reporter`, any of `skipped_invalid_cells`,
+    `skipped_records_bad_timestamp`, `skipped_records_bad_shape` or
+    `duplicate_reporter_hours` above zero makes the script exit 4 after printing
+    (checked before the no-data exit, so a record whose cells are all rejected
+    is exit 4, not 3): the counts are then not the gateways' alone and must not
+    be used. A
+    `--reporter` that matched no record is warned about. These checks catch
+    records a real gateway could not have written. Accepted limits, which the
+    checks do not close because the `peer_id` is self-declared: a forgery that
+    copies a real record's shape under a gateway's address; numeric cells of 1
+    to 4, which the emitter writes as `"<5"` (the hour total still bounds them);
+    and a raw record with no `service.version`, which the extractor stores as a
+    flat record the script accepts, so it is rejected from the raw logs but passes
+    from the archive. Treat a reporter row you do not recognise as a reason to
+    look, not as data.
+  - **The counts.** `below_floor_handshakes` is what the new floor would cut;
+    `at_or_above_handshakes` is what it keeps; `below_share_of_handshakes` is
+    the share cut, as a minimum and a maximum. The share leaves out `unknown`
+    (joiners whose version the gateway did not learn). There is no fixed
+    threshold: record the share in the PR, as the 0.2.157 raise did for active
+    peers (96.24% already at or above it).
+
+  How to read the counts:
+
+  - **Handshakes, not nodes.** A node adds one handshake each time it joins a
+    gateway, so a restart or a reconnect counts again. A version with many
+    handshakes may be a few nodes that keep reconnecting. A node that stays
+    connected for the whole window adds nothing, so zero handshakes for a
+    version means no node of it rejoined in the window, not that none exists.
+  - **The `"<5"` bucket.** A cell with 1 to 4 handshakes (one version, one
+    gateway, one transport, one hour) is reported as `"<5"`. `min` counts such
+    a cell as 1 and `max` as 4. Decide on `max`.
+  - **`older` and `newer`.** `older` is outside the labelled windows (the
+    reporter's own series back 31 patches, plus, when its floor is in an earlier
+    series, that floor's series forward 31 patches); `newer` is above the
+    reporter. The script resolves them from the reporter's own
+    `service.version`. For a floor in the reporter's series at or above the
+    start of its window, every `older` peer is below the floor, and every
+    `newer` peer is at or above it when the floor is not above the reporter. A
+    gateway that lags the floor (its version below the new floor) can see
+    `newer` peers that are below it, and a floor below the reporter's window
+    can sit inside `older`; those stay in `unresolved_older_handshakes` and
+    `unresolved_newer_handshakes`, which the share's minimum and maximum
+    treat as either side. If they are large, work out which side they fall on
+    before raising the floor.
+  - **Only peers that can join today.** A gateway refuses a joiner below its
+    own floor in the handshake, before the join is counted
+    (`connection_handler.rs`, the `is_compatible` check precedes
+    `record_gateway_join`), so `gateway_joins` shows nothing below the floor
+    the reporting gateway runs. Those peers are already cut off. A gateway still
+    on an older release has an older floor and does count them. The count
+    therefore answers the question for a new floor at or above the current one.
+
+  Blind spots: only joins through the gateways you filtered to are counted. A
+  node that bootstraps only through a third-party gateway, or that has not
+  rejoined in the span, is invisible. Anyone who completes handshakes with a
+  gateway can inflate its counts under a version of their choosing, so a small
+  count of an odd version is not evidence of a real peer population. The
+  procedure also needs the project gateways to keep telemetry on: the reporter
+  does not start when `telemetry.enabled` is false
+  (`spawn_join_versions_reporter_if_enabled`), so the opt-in change in #6516
+  must leave the gateways' telemetry on, or this count disappears.
+
+  Optional cross-checks, not inputs to the decision: the `neighbours` field of
+  the same event (live connections by version, reported only by nodes with
+  telemetry on, but it includes peers whose own telemetry is off), and fleet
+  telemetry for peers that do report. If either disagrees with `gateway_joins`,
+  say so in the PR that raises the floor.
 - **Tell the affected operators.** Announce the change to their operators
   with the release. A refused node whose update check works starts a normal
   auto-update. A node that cannot detect updates (0.2.120/0.2.121) updates
@@ -1989,6 +2151,72 @@ Gate A does not have the case-2 failure mode: it runs a binary built from the
 same tree as the canary, so a reword there is self-consistent. Gate B is the
 only place an OLDER binary's log is read.
 
+## Cold-install E2E verification (macOS & Windows)
+
+`.github/workflows/install-e2e.yml` is a standing manual (`workflow_dispatch`)
+check that exercises the public cold-install paths on fresh `macos-latest` and
+`windows-latest` runners:
+
+- **macOS (`macos-install-e2e`)**: resolves `latest` once (or uses the pinned
+  tag) and downloads `Freenet.dmg` plus `SHA256SUMS.txt`, `.sig`, and `.sigset`
+  from GitHub Releases; verifies the Ed25519 manifest signature fail-closed with
+  OpenSSL 3+, the DMG SHA-256, Apple notarization (`xcrun stapler validate`) on
+  both the DMG and `Freenet.app`, `codesign --verify --deep --strict` pinned to
+  Team ID `R55ZESJCXG` with hardened runtime, Gatekeeper `Notarized Developer
+  ID` (`spctl`), universal `x86_64` + `arm64` binaries (`freenet-bin` and
+  `fdev`), hybrid `.sigset` via `freenet-bin verify-release --expect release`,
+  and exact `--version` match; boots a cold node twice with clean `HOME` and
+  `--disable-auto-update`, asserting live network connectivity, River HTTP 200
+  fetch, clean `SIGTERM` exit 0, and Peer ID persistence; runs
+  `https://freenet.org/install.sh` with `FREENET_NO_SERVICE=1` asserting Ed25519
+  verification and version match; and verifies the River desktop DMG (manifest
+  expiry when `latest`, SHA-256, notarization on DMG and `River.app`, pinned
+  `codesign` + Gatekeeper, and exact `river --version`).
+- **Windows (`windows-install-e2e`)**: resolves `latest` once (or uses the
+  pinned tag) and downloads `freenet.exe` plus `SHA256SUMS.txt`, `.sig`, and
+  `.sigset`; verifies Ed25519 `.sig` fail-closed with OpenSSL 3+, SHA-256,
+  Authenticode (`Valid`, RFC3161 timestamp, `CN=Freenet Project Inc` +
+  `O=Freenet Project Inc`), hybrid `.sigset` via `freenet.exe verify-release
+  --expect release`, and exact `--version` match; boots a cold node twice with isolated `--data-dir` and
+  `--config-dir` (plus `--disable-auto-update`) to confirm isolated state
+  creation, live network connectivity, River HTTP 200 fetch, and Peer ID
+  persistence; runs `https://freenet.org/install.ps1` under stock Windows
+  PowerShell 5.1 (`powershell.exe`, asserting Ed25519 verification and version
+  match) plus `freenet.exe service install`, HKCU Run registry + `service status`
+  registration checks, and `service uninstall --keep-data` cleanup; and verifies
+  the River desktop Windows installer and zip (SHA-256 against `SHA256SUMS.txt`,
+  plus manifest expiry and `windows-x86_64` zip hash cross-check when
+  `river_desktop_version=latest`, Authenticode `CN` + `O` on both the installer
+  and `river.exe`, strict zip allowlist + clean isolated execution, and exact
+  `river.exe --version`).
+
+Independent steps (`M2`/`M3` and `W2`/`W3`) use `if: ${{ !cancelled() }}` so
+diagnostics from every installer path are collected in a single run while still
+failing the job if any step fails. A failure isolated to `M3` or `W3` points to
+a River desktop artifact or `freenet.org` manifest issue rather than
+`freenet-core`.
+
+Run it before cutting a release to confirm the live public install paths and
+hosted web installers are healthy, and again right after a release publishes to
+verify the new `vX.Y.Z` artifacts end-to-end:
+
+```bash
+# Pre-release baseline against the current published latest release and live River manifest:
+gh workflow run install-e2e.yml --repo freenet/freenet-core --ref main
+
+# Post-release verification pinned to a specific published Freenet tag (v0.2.172+):
+gh workflow run install-e2e.yml --repo freenet/freenet-core --ref main \
+    --field freenet_release_tag=vX.Y.Z
+
+# Optional: pin a specific River desktop version instead of resolving from freenet.org:
+gh workflow run install-e2e.yml --repo freenet/freenet-core --ref main \
+    --field freenet_release_tag=vX.Y.Z \
+    --field river_desktop_version=0.1.8
+```
+
+This workflow downloads public GitHub Release URLs and live `https://freenet.org`
+installers, so it only tests published releases (not unpublished drafts).
+
 ## Post-release verification
 
 After the cascade completes, do these checks (or use the `freenet-release`
@@ -1996,7 +2224,7 @@ verification skill if you have it):
 
 1. <https://crates.io/crates/freenet> shows the new version.
 2. <https://github.com/freenet/freenet-core/releases/tag/vX.Y.Z> is
-   published (not draft) with 14 assets.
+   published (not draft) with 16 assets.
 3. `curl https://nova.locut.us/release-agent/version` returns the new version,
    and `systemctl is-active freenet-gateway freenet-gateway-2` on nova reports
    both units `active`. These are separate checks: the first confirms the
@@ -2014,6 +2242,9 @@ verification skill if you have it):
    it is red, read the job log before concluding anything: a red job can mean
    the fleet is stranded OR that the run was environmental (exit 75, quiet ⚠️
    Matrix message, re-run it). See "If Gate B fails" above.
+7. Run the standing cold-install check against the new tag
+   (`gh workflow run install-e2e.yml --repo freenet/freenet-core --ref main --field freenet_release_tag=vX.Y.Z`)
+   and confirm both `macOS cold install E2E` and `Windows cold install E2E` pass.
 
 [PR #4135]: https://github.com/freenet/freenet-core/pull/4135
 [river#241]: https://github.com/freenet/river/issues/241

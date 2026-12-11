@@ -4,40 +4,60 @@
 //! [`delegate_subscriptions::restore_from_storage`] puts each persisted
 //! `(contract, delegate)` pair back into the in-memory registry, which is what
 //! routes a contract's state changes to the delegate as `ContractNotification`s.
-//! A LIVE subscribe also takes two more things, and a restored one must take
-//! exactly the same two, no more:
+//! A restored pair must then take the demand a LIVE subscribe to the same
+//! contract takes. Which that is depends on whether this node already hosts
+//! the contract.
 //!
-//!  1. a network subscription, so updates to the contract reach this node;
-//!  2. one `InterestManager::add_local_client` refcount, recorded in
-//!     [`delegate_interest`] so the ordinary removal paths
-//!     (`UnregisterDelegate`, contract removal) give it back.
+//! **Hosted with state.** The live delegate SUBSCRIBE arm (`contract.rs`, its
+//! `local_key` case) takes one `InterestManager::add_local_client` refcount
+//! and records the hold through `contract::record_delegate_demand`, with no
+//! network subscribe; the renewal sweep subscribes upstream later
+//! (`contracts_needing_renewal`, branch 2). Restore does the same, in
+//! [`establish_hosted_locally`], synchronously in [`spawn_reestablish`] before
+//! the event loop runs, so from the first eviction decision the contract
+//! ranks as local demand (#6733). Which pairs qualify, and where that test
+//! differs from the live arm's, is on [`establish_hosted_locally`]. Durable
+//! delegate subscriptions exist only on the redb backend, so nothing is
+//! restored on a sqlite-only build.
 //!
-//! Both come from `run_executor_subscribe`, the same entry point the live
-//! network path uses (`contract::run_contract_op_off_loop`), which also covers
-//! the local-hit case. The hold is recorded through
-//! `contract::record_delegate_demand`, the same function the live paths use,
-//! so a restored subscription also counts as local demand (`contract_in_use`,
-//! the eviction ranking's local tier, #4669) exactly as a live one does.
-//! Nothing here registers demand a live subscribe would not.
+//! Before #6733 every pair went through `run_executor_subscribe`, which
+//! completes locally only while the node has not joined; at the first attempt
+//! (15 s in) it has usually joined, so a hosted pair waited for a network
+//! subscribe a live one would not need, and its contract ranked as an
+//! unsubscribed copy meanwhile.
+//!
+//! **Everything else** goes through `run_executor_subscribe`, the entry point
+//! the live network path uses (`contract::run_contract_op_off_loop`), which
+//! takes the refcount, and on success records the hold through the same
+//! `record_delegate_demand`. Either way the ordinary removal paths
+//! (`UnregisterDelegate`, contract removal) give the demand back, and the
+//! contract counts as local demand (`contract_in_use`, the eviction ranking's
+//! local tier, #4669) exactly as after a live subscribe.
 //!
 //! # Pacing, and why there is no thundering herd
 //!
-//! One background task per node, and it re-establishes pairs ONE AT A TIME,
-//! so a restart never has more than one restore subscribe in flight. It waits
-//! [`FIRST_ATTEMPT_DELAY`] (jittered) before the first attempt so the node has
-//! joined the ring, spaces attempts by [`BETWEEN_ATTEMPTS`], and re-establishes
-//! at most [`MAX_REESTABLISH_PER_STARTUP`] pairs per boot, chosen round-robin
-//! across delegates in a random order each boot (see [`select_for_reestablish`]),
-//! so no one delegate can take the whole budget and no fixed tail is starved
-//! boot after boot. Pairs that fail are
-//! retried in later rounds with jittered exponential backoff, at most
-//! [`MAX_ROUNDS`] rounds, and then left alone until the next boot. A failure
-//! never removes the subscription: the registry entry and the persisted row
-//! stay, so local commits still notify the delegate and the next boot tries
-//! again.
+//! Hosted pairs take no network subscribe here, so they are all established at
+//! once and the pacing below does not apply to them. Their upstream
+//! subscriptions come from the renewal sweep at its own rate, the same budget
+//! a live local subscribe draws on (#5564).
+//!
+//! The remaining pairs go to one background task per node, which
+//! re-establishes them ONE AT A TIME, so a restart never has more than one
+//! restore subscribe in flight. It waits [`FIRST_ATTEMPT_DELAY`] (jittered)
+//! before the first attempt so the node has joined the ring, spaces attempts
+//! by [`BETWEEN_ATTEMPTS`], and re-establishes at most
+//! [`MAX_REESTABLISH_PER_STARTUP`] of them per boot, chosen round-robin across
+//! delegates in a random order each boot (see [`select_for_reestablish`]), so
+//! no one delegate can take the whole budget and no fixed tail is starved
+//! boot after boot. Pairs that fail are retried in later rounds with jittered
+//! exponential backoff, at most [`MAX_ROUNDS`] rounds, and then left alone
+//! until the next boot. A failure never removes the subscription: the registry
+//! entry and the persisted row stay, so local commits still notify the
+//! delegate and the next boot tries again.
 //!
 //! [`delegate_subscriptions::restore_from_storage`]: crate::wasm_runtime::delegate_subscriptions::restore_from_storage
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -90,13 +110,19 @@ enum Attempt {
     Retry,
 }
 
-/// Spawn the background task that re-establishes `restored`. A no-op when
-/// nothing was restored, so a node with no delegate subscriptions spawns
+/// Establish the hosted pairs in `restored` locally, then spawn the background
+/// task that re-establishes the rest. `code_hash_of` is the contract store's
+/// code lookup (`RuntimePool::code_hash_from_id`). Spawns nothing when no pair
+/// is left for the network, so a node with no delegate subscriptions spawns
 /// nothing.
 pub(crate) fn spawn_reestablish(
     op_manager: Arc<OpManager>,
-    mut restored: Vec<(ContractInstanceId, DelegateKey)>,
+    restored: Vec<(ContractInstanceId, DelegateKey)>,
+    code_hash_of: impl Fn(&ContractInstanceId) -> Option<CodeHash>,
 ) {
+    // Hosted pairs first, all of them: the per-boot cap below paces NETWORK
+    // subscribes, and these take none.
+    let mut restored = establish_hosted_locally(&op_manager, restored, &code_hash_of);
     if restored.is_empty() {
         return;
     }
@@ -225,6 +251,79 @@ async fn reestablish(
         "Gave up re-establishing some restored delegate subscriptions this boot; \
          they remain registered and persisted, and are retried at the next boot"
     );
+}
+
+/// Take the live local branch for every restored pair whose contract this
+/// node holds, and return the pairs left for the network.
+///
+/// Takes what the delegate SUBSCRIBE arm's `local_key` case in `contract.rs`
+/// takes: one `add_local_client` refcount, then `record_delegate_demand`, with
+/// no network subscribe. "Holds" means all of:
+/// - the contract is in the hosting cache, so eviction could rank it (a held
+///   contract outside the cache has nothing to protect and keeps the network
+///   path);
+/// - its code is in the contract store under the key the cache holds, as the
+///   live arm's `lookup_key` requires (a cache key restored from the #4978
+///   fallback hash, with no code row, goes to the network, which fetches the
+///   code);
+/// - its state is present (`contract_state_present`, the test
+///   `rehydrate_local_hosting_interest` applied just before);
+/// - it is not banned; a banned pair is left to [`reestablish_one`], which
+///   refuses it as a live subscribe would.
+///
+/// One known gap against the live arm's read of the state: on a redb read
+/// error `contract_state_present` assumes present.
+///
+/// No `broadcast_change_interests` here, unlike the live branch. The node has
+/// no connections yet, and the rehydrate already registered hosting interest
+/// for these contracts on the same `contract_state_present` answer, so
+/// `add_local_client` does not newly make the node interested; the interest
+/// heartbeat advertises it once peers connect. That depends on
+/// `NetworkContractHandler::build` calling the rehydrate before
+/// [`spawn_reestablish`], which
+/// `network_handler_build_restores_delegate_subscriptions` pins.
+fn establish_hosted_locally(
+    op_manager: &Arc<OpManager>,
+    restored: Vec<(ContractInstanceId, DelegateKey)>,
+    code_hash_of: &dyn Fn(&ContractInstanceId) -> Option<CodeHash>,
+) -> Vec<(ContractInstanceId, DelegateKey)> {
+    if restored.is_empty() {
+        return restored;
+    }
+    let hosted: HashMap<ContractInstanceId, ContractKey> = op_manager
+        .ring
+        .hosting_contract_keys()
+        .into_iter()
+        .map(|key| (*key.id(), key))
+        .collect();
+    let mut remaining = Vec::new();
+    let mut established = 0usize;
+    for (contract, delegate) in restored {
+        let local = hosted.get(&contract).filter(|key| {
+            code_hash_of(&contract).as_ref() == Some(key.code_hash())
+                && op_manager.ring.contract_state_present(key)
+                && crate::operations::reject_if_contract_banned(op_manager, &contract).is_ok()
+        });
+        let Some(key) = local else {
+            remaining.push((contract, delegate));
+            continue;
+        };
+        op_manager.interest_manager.add_local_client(key);
+        // `false` = this node already held the pair (cannot happen before the
+        // event loop runs, but `record_delegate_demand` handles it the same way
+        // the live path does: it gives back the extra refcount).
+        if super::record_delegate_demand(op_manager, contract, &delegate, *key) {
+            established += 1;
+        }
+    }
+    if established > 0 {
+        tracing::info!(
+            established,
+            left_for_network = remaining.len(),
+            "Re-established restored delegate subscriptions for hosted contracts locally (#6733)"
+        );
+    }
+    remaining
 }
 
 /// Re-establish one pair: run the same subscribe a live delegate subscribe
@@ -359,15 +458,19 @@ mod tests {
     }
 
     /// Wiring pin: the restore must actually run at startup, and in the right
-    /// place. After `rehydrate_local_hosting_interest` (so a restored subscribe
-    /// sees locally hosted contracts as local) and inside `build`, which returns
-    /// before the event loop exists (so no delegate runs while its
-    /// subscriptions are missing). The behavioural restart test in
+    /// place. After `rehydrate_local_hosting_interest` (so the hosted pairs it
+    /// establishes locally already have hosting interest registered, which is
+    /// why `establish_hosted_locally` sends no interest broadcast) and inside
+    /// `build`, which returns before the event loop exists (so no delegate runs
+    /// while its subscriptions are missing). The behavioural restart test in
     /// `delegate_notification_wasm_tests` proves `restore_from_storage` works;
-    /// this proves the node calls it.
+    /// this proves the node calls it, and with the contract store's code
+    /// lookup: the tests inject that lookup, so a constant there (`|_| None`
+    /// sends every hosted pair back to the network) would pass all of them.
     ///
-    /// Mutation-checked: deleting or commenting out either call, or moving the
-    /// restore above the rehydrate, fails this test.
+    /// Mutation-checked: deleting or commenting out either call, moving the
+    /// restore above the rehydrate, or passing a constant lookup fails this
+    /// test.
     #[test]
     fn network_handler_build_restores_delegate_subscriptions() {
         let body = network_handler_build_body();
@@ -387,6 +490,12 @@ mod tests {
         assert!(
             restore < spawn,
             "re-establish what was restored, after restoring it"
+        );
+        let call = &body[spawn..];
+        let call = &call[..call.find(';').expect("spawn_reestablish call ends")];
+        assert!(
+            call.contains("executor.code_hash_from_id("),
+            "spawn_reestablish must get the contract store's code lookup: {call}"
         );
     }
 
@@ -668,5 +777,228 @@ mod tests {
         }
         assert_eq!(ROUND_BACKOFF.delay(0), FIRST_ATTEMPT_DELAY);
         assert!(total < Duration::from_secs(60 * 60), "schedule {total:?}");
+    }
+
+    /// A distinct `(contract, delegate, key)` for index `i`, for tests that need
+    /// more pairs than `pair`'s single seed byte gives.
+    fn indexed_pair(i: u16) -> (ContractInstanceId, DelegateKey, ContractKey) {
+        let mut id = [0xA5; 32];
+        id[0..2].copy_from_slice(&i.to_be_bytes());
+        id[31] = 0xE8;
+        let contract = ContractInstanceId::new(id);
+        let delegate = DelegateKey::new(id, CodeHash::new([0xE8; 32]));
+        let key = ContractKey::from_id_and_code(contract, CodeHash::new([0x11; 32]));
+        (contract, delegate, key)
+    }
+
+    /// The contract store's code lookup for the `indexed_pair` keys: code held.
+    fn code_held(_: &ContractInstanceId) -> Option<CodeHash> {
+        Some(CodeHash::new([0x11; 32]))
+    }
+
+    fn host(op: &OpManager, key: &ContractKey) {
+        let _ = op.ring.host_contract(
+            *key,
+            1024,
+            crate::ring::AccessType::Put,
+            crate::ring::HostingCause::Other,
+        );
+    }
+
+    fn restore_pair(contract: ContractInstanceId, delegate: &DelegateKey) {
+        delegate_subscriptions::subscribe(
+            contract,
+            delegate,
+            delegate_subscriptions::Durability::InMemoryOnly,
+        );
+    }
+
+    /// #6733 regression: a restored pair for a contract this node hosts ranks
+    /// as local demand as soon as `spawn_reestablish` returns, which is before
+    /// the event loop runs, exactly as a live subscribe to a hosted contract
+    /// would. Before the fix it waited for a network subscribe (15 s at the
+    /// earliest, often never), and its contract ranked as an unsubscribed copy
+    /// in every eviction decision meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn a_restored_pair_for_a_hosted_contract_is_local_demand_when_spawn_returns() {
+        let (op, _g) = op_manager("restore-hosted-local").await;
+        let (contract, delegate, key) = indexed_pair(1);
+        host(&op, &key);
+        restore_pair(contract, &delegate);
+        assert_eq!(op.ring.local_and_downstream_counts(&key), (0, 0));
+
+        spawn_reestablish(op.clone(), vec![(contract, delegate.clone())], code_held);
+
+        assert_eq!(op.ring.local_and_downstream_counts(&key), (1, 0));
+        assert!(op.ring.contract_in_use(&key));
+        // With no network subscribe from restore, the upstream subscription
+        // comes from the renewal sweep, as after a live local subscribe.
+        assert!(op.ring.contracts_needing_renewal().contains(&key));
+        // The interest refcount a live subscribe takes, which the hold's
+        // release gives back (nothing else registered interest here).
+        assert!(op.interest_manager.has_local_interest(&key));
+        assert!(delegate_interest::holds(
+            &contract,
+            &delegate,
+            op.node_identity
+        ));
+        // The ordinary removal path gives all of it back.
+        cleanup(&contract, &delegate);
+        assert_eq!(op.ring.local_and_downstream_counts(&key), (0, 0));
+        assert!(!op.ring.contract_in_use(&key));
+        assert!(!op.interest_manager.has_local_interest(&key));
+    }
+
+    /// A pair whose contract is not hosted here has nothing to evict, and a
+    /// live subscribe would go to the network for it: it is left to the task.
+    #[tokio::test(start_paused = true)]
+    async fn a_restored_pair_for_an_unhosted_contract_is_left_for_the_network() {
+        let (op, _g) = op_manager("restore-unhosted").await;
+        let (contract, delegate, key) = indexed_pair(2);
+        restore_pair(contract, &delegate);
+        let left = establish_hosted_locally(&op, vec![(contract, delegate.clone())], &code_held);
+        assert_eq!(left, vec![(contract, delegate.clone())]);
+        assert_eq!(op.ring.local_and_downstream_counts(&key), (0, 0));
+        assert!(!delegate_interest::holds(
+            &contract,
+            &delegate,
+            op.node_identity
+        ));
+        cleanup(&contract, &delegate);
+    }
+
+    /// A live subscribe refuses a banned contract even when it is held
+    /// locally, so restore takes no local demand for one either.
+    #[tokio::test(start_paused = true)]
+    async fn a_restored_pair_for_a_banned_hosted_contract_takes_no_local_demand() {
+        let (op, _g) = op_manager("restore-banned-hosted").await;
+        let (contract, delegate, key) = indexed_pair(3);
+        host(&op, &key);
+        restore_pair(contract, &delegate);
+        op.ring.contract_ban_list.ban(
+            contract,
+            tokio::time::Instant::now() + Duration::from_secs(3600),
+            crate::ring::contract_ban_list::BanReason::AutoMad,
+        );
+        let left = establish_hosted_locally(&op, vec![(contract, delegate.clone())], &code_held);
+        assert_eq!(left.len(), 1, "left to reestablish_one, which refuses it");
+        assert_eq!(op.ring.local_and_downstream_counts(&key), (0, 0));
+        cleanup(&contract, &delegate);
+    }
+
+    /// A contract in the hosting cache whose state is not in the store is not
+    /// held: a live subscribe would fetch it from the network, and local demand
+    /// for it would rank a copy this node cannot serve above every unsubscribed
+    /// one. The storage handle makes `contract_state_present` a real lookup; the
+    /// other tests run without one, where it assumes present.
+    #[cfg(feature = "redb")]
+    #[tokio::test(start_paused = true)]
+    async fn a_restored_pair_for_a_hosted_contract_without_state_is_left_for_the_network() {
+        let (op, _g) = op_manager("restore-hosted-no-state").await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = crate::contract::storages::Storage::new(dir.path())
+            .await
+            .expect("storage");
+        op.ring.set_hosting_storage(storage);
+        let (contract, delegate, key) = indexed_pair(4);
+        host(&op, &key);
+        restore_pair(contract, &delegate);
+        assert!(!op.ring.contract_state_present(&key));
+
+        let left = establish_hosted_locally(&op, vec![(contract, delegate.clone())], &code_held);
+
+        assert_eq!(left, vec![(contract, delegate.clone())]);
+        assert_eq!(op.ring.local_and_downstream_counts(&key), (0, 0));
+        assert!(!op.interest_manager.has_local_interest(&key));
+        cleanup(&contract, &delegate);
+    }
+
+    /// What #6733 is for, asserted on the eviction itself rather than on its
+    /// inputs: with room for one unsubscribed copy, a hosted contract with a
+    /// restored delegate subscription is not counted against it, so the sweep
+    /// sheds nothing. Without the local step both copies are Tier 0, one over
+    /// the bound, and the sweep sheds one (the older, the restored room).
+    #[tokio::test(start_paused = true)]
+    async fn the_sweep_does_not_shed_a_hosted_contract_with_a_restored_subscription() {
+        let (op, _g) = op_manager("restore-hosted-sweep").await;
+        let (room, delegate, room_key) = indexed_pair(5);
+        let (_, _, other_key) = indexed_pair(6);
+        host(&op, &room_key);
+        host(&op, &other_key);
+        restore_pair(room, &delegate);
+        op.ring.configure_tier0_count_cap_for_test(1, false);
+
+        spawn_reestablish(op.clone(), vec![(room, delegate.clone())], code_held);
+        assert_eq!(op.ring.local_and_downstream_counts(&room_key), (1, 0));
+        let swept = op.ring.sweep_expired_hosting();
+
+        assert!(
+            swept.expired.is_empty(),
+            "nothing is over the Tier-0 bound: {:?}",
+            swept.expired
+        );
+        assert!(op.ring.is_hosting_contract(&room_key));
+        assert!(op.ring.is_hosting_contract(&other_key));
+        cleanup(&room, &delegate);
+    }
+
+    /// The control for the test above: the same two copies and bound, with the
+    /// restored pair never established, and the sweep does shed one. Without
+    /// this the test above could pass because the bound does not bind here.
+    #[tokio::test(start_paused = true)]
+    async fn without_the_restored_subscription_the_same_sweep_sheds_one() {
+        let (op, _g) = op_manager("restore-hosted-sweep-control").await;
+        let (_, _, room_key) = indexed_pair(7);
+        let (_, _, other_key) = indexed_pair(8);
+        host(&op, &room_key);
+        host(&op, &other_key);
+        op.ring.configure_tier0_count_cap_for_test(1, false);
+
+        let swept = op.ring.sweep_expired_hosting();
+
+        assert_eq!(swept.expired.len(), 1, "{:?}", swept.expired);
+    }
+
+    /// A cached key whose code the contract store does not hold (the #4978
+    /// fallback hash) is not held: the live arm's `lookup_key` would miss and
+    /// go to the network, which fetches the code.
+    #[tokio::test(start_paused = true)]
+    async fn a_restored_pair_for_a_hosted_contract_without_code_is_left_for_the_network() {
+        let (op, _g) = op_manager("restore-hosted-no-code").await;
+        let (contract, delegate, key) = indexed_pair(9);
+        host(&op, &key);
+        restore_pair(contract, &delegate);
+
+        let left = establish_hosted_locally(&op, vec![(contract, delegate.clone())], &|_| None);
+        assert_eq!(left, vec![(contract, delegate.clone())]);
+        // A code row under another hash than the cached key's is a miss too.
+        let other = CodeHash::new([0x22; 32]);
+        let left = establish_hosted_locally(&op, left, &|_| Some(other));
+        assert_eq!(left, vec![(contract, delegate.clone())]);
+        assert_eq!(op.ring.local_and_downstream_counts(&key), (0, 0));
+        cleanup(&contract, &delegate);
+    }
+
+    /// The per-boot cap paces network subscribes; a hosted pair takes none, so
+    /// every hosted pair is established, however many there are. Through
+    /// `spawn_reestablish`, so applying the cap before the local step fails it.
+    #[tokio::test(start_paused = true)]
+    async fn every_hosted_pair_is_established_past_the_network_cap() {
+        let (op, _g) = op_manager("restore-hosted-past-cap").await;
+        let n = u16::try_from(MAX_REESTABLISH_PER_STARTUP + 8).unwrap();
+        let pairs: Vec<_> = (100..100 + n).map(indexed_pair).collect();
+        for (contract, delegate, key) in &pairs {
+            host(&op, key);
+            restore_pair(*contract, delegate);
+        }
+        spawn_reestablish(
+            op.clone(),
+            pairs.iter().map(|(c, d, _)| (*c, d.clone())).collect(),
+            code_held,
+        );
+        for (contract, delegate, key) in &pairs {
+            assert_eq!(op.ring.local_and_downstream_counts(key), (1, 0));
+            cleanup(contract, delegate);
+        }
     }
 }

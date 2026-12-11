@@ -35,6 +35,28 @@ pub(crate) fn state_size_bucket(size_bytes: u64) -> usize {
         .unwrap_or(STATE_SIZE_BUCKET_UPPER_BOUNDS.len())
 }
 
+/// Summary of hosting decision telemetry extracted from a `RouterSnapshot` event.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RouterSnapshotHostingDecision {
+    pub contract_count: Option<u64>,
+    pub tier0_contract_count: Option<u64>,
+    pub tier0_count_cap: Option<u64>,
+    pub tier0_count_evictions_total: Option<u64>,
+    pub offer_declined_total: Option<u64>,
+    pub refused_growth_total: Option<u64>,
+    pub refused_growth_hosted_total: Option<u64>,
+    pub evictions_tier0_total: Option<u64>,
+    pub evictions_tier1_total: Option<u64>,
+    pub evictions_tier2_total: Option<u64>,
+    pub subscribed_evictions_total: Option<u64>,
+    pub shadow_price_disk: Option<f64>,
+    pub shadow_price_mem: Option<f64>,
+    pub shadow_price_cpu: Option<f64>,
+    pub shadow_price_bw: Option<f64>,
+    pub shadow_price_msgs: Option<f64>,
+    pub shadow_price_tier0_count: Option<f64>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[cfg_attr(test, derive(arbitrary::Arbitrary))]
 #[non_exhaustive]
@@ -249,6 +271,46 @@ impl EventKind {
                 info.success_events,
                 info.prediction_active,
             )),
+            EventKind::Connect(_)
+            | EventKind::Put(_)
+            | EventKind::Get(_)
+            | EventKind::Subscribe(_)
+            | EventKind::Route(_)
+            | EventKind::Update(_)
+            | EventKind::Transfer(_)
+            | EventKind::Lifecycle(_)
+            | EventKind::Ignored
+            | EventKind::Disconnected { .. }
+            | EventKind::Timeout { .. }
+            | EventKind::TransportSnapshot(_)
+            | EventKind::InterestSync(_)
+            | EventKind::RoutingDecision(_) => None,
+        }
+    }
+
+    /// Extract hosting decision telemetry from a `RouterSnapshot` event for
+    /// simulation tests.
+    pub fn router_snapshot_hosting_decision(&self) -> Option<RouterSnapshotHostingDecision> {
+        match self {
+            EventKind::RouterSnapshot(info) => Some(RouterSnapshotHostingDecision {
+                contract_count: info.hosting_contract_count,
+                tier0_contract_count: info.hosting_tier0_contract_count,
+                tier0_count_cap: info.hosting_tier0_count_cap,
+                tier0_count_evictions_total: info.hosting_tier0_count_evictions_total,
+                offer_declined_total: info.hosting_offer_declined_total,
+                refused_growth_total: info.hosting_refused_growth_total,
+                refused_growth_hosted_total: info.hosting_refused_growth_hosted_total,
+                evictions_tier0_total: info.hosting_evictions_tier0_total,
+                evictions_tier1_total: info.hosting_evictions_tier1_total,
+                evictions_tier2_total: info.hosting_evictions_tier2_total,
+                subscribed_evictions_total: info.hosting_subscribed_evictions_total,
+                shadow_price_disk: info.hosting_shadow_price_disk,
+                shadow_price_mem: info.hosting_shadow_price_mem,
+                shadow_price_cpu: info.hosting_shadow_price_cpu,
+                shadow_price_bw: info.hosting_shadow_price_bw,
+                shadow_price_msgs: info.hosting_shadow_price_msgs,
+                shadow_price_tier0_count: info.hosting_shadow_price_tier0_count,
+            }),
             EventKind::Connect(_)
             | EventKind::Put(_)
             | EventKind::Get(_)
@@ -541,6 +603,35 @@ impl EventKind {
         }
     }
 
+    /// The acceptor's address if this is a `ConnectEvent::ResponseReceived`
+    /// event with a known acceptor address; `None` otherwise.
+    #[allow(clippy::wildcard_enum_match_arm)]
+    pub fn connect_response_received_acceptor_addr(&self) -> Option<std::net::SocketAddr> {
+        match self {
+            EventKind::Connect(ConnectEvent::ResponseReceived { acceptor, .. }) => {
+                acceptor.socket_addr()
+            }
+            _ => None,
+        }
+    }
+
+    /// `(is_gateway, elapsed_ms)` if this is a `ConnectEvent::Connected` event;
+    /// `None` otherwise.
+    #[allow(clippy::wildcard_enum_match_arm)]
+    pub fn connect_connected_meta(&self) -> Option<(bool, Option<u64>)> {
+        match self {
+            EventKind::Connect(ConnectEvent::Connected {
+                connection_type,
+                elapsed_ms,
+                ..
+            }) => Some((
+                matches!(connection_type, ConnectionType::Gateway),
+                *elapsed_ms,
+            )),
+            _ => None,
+        }
+    }
+
     /// Returns the contract instance id if this is an UnsubscribeReceived event.
     #[allow(clippy::wildcard_enum_match_arm)]
     pub fn unsubscribe_received_instance_id(&self) -> Option<&ContractInstanceId> {
@@ -671,6 +762,27 @@ pub enum DisconnectReason {
     Unknown,
 }
 
+impl DisconnectReason {
+    /// Whether the connection ended because the peer went silent: the UDP
+    /// idle timeout or keep-alive, or a QUIC path closed by the
+    /// acknowledgement watch (the dark-path rule) or its stall count. Not a
+    /// peer that closed, a reset, or a drop this node decided (#6637).
+    pub(crate) fn is_peer_silence(&self) -> bool {
+        use crate::transport::QuicPathEnd;
+        match self {
+            Self::Timeout | Self::Unresponsive => true,
+            Self::Explicit(label) => QuicPathEnd::ALL
+                .iter()
+                .any(|end| end.label() == label && end.is_peer_silence()),
+            Self::Pruned
+            | Self::NetworkError(_)
+            | Self::RemoteDropped
+            | Self::ConnectionLimitReached
+            | Self::Unknown => false,
+        }
+    }
+}
+
 /// **Deprecated**: This conversion uses fragile substring matching which can break
 /// if error message formats change. Use DisconnectReason enum variants directly instead.
 ///
@@ -715,13 +827,13 @@ pub(crate) enum ConnectEvent {
         /// Type of connection (direct, relayed, gateway).
         connection_type: ConnectionType,
         /// Smoothed RTT to the peer in milliseconds, if available.
-        /// This is measured via the transport layer's RTT estimation.
+        /// Currently `None` on ring-add emissions (`NetEventLog::connected`).
         latency_ms: Option<u64>,
         /// Number of open connections this peer has after this connection.
         /// Helps identify if a peer is having widespread connectivity issues.
         this_peer_connection_count: usize,
-        /// The peer that initiated the connection (joiner).
-        /// Helps trace connection establishment patterns.
+        /// The peer that initiated the connection (joiner), when known.
+        /// Currently `None` on ring-add emissions (`NetEventLog::connected`).
         initiated_by: Option<PeerId>,
     },
     /// Connection process finished (legacy event - see RequestSent/RequestReceived/ResponseReceived for detailed tracking).
@@ -1276,6 +1388,8 @@ pub(crate) enum StreamAbortCause {
     /// The assembled payload was structurally invalid (key mismatch, missing
     /// state, or a bad fragment reported by the transport).
     PayloadInvalid,
+    /// A claimed stream's bytes arrived below its minimum progress rate.
+    BelowMinimumRate,
 }
 
 impl StreamAbortCause {
@@ -1287,6 +1401,7 @@ impl StreamAbortCause {
             StreamAbortCause::Cancelled => "cancelled",
             StreamAbortCause::Deserialize => "deserialize",
             StreamAbortCause::PayloadInvalid => "payload_invalid",
+            StreamAbortCause::BelowMinimumRate => "below_minimum_rate",
         }
     }
 }
@@ -2188,4 +2303,101 @@ pub enum InterestSyncEvent {
         /// Blake3 hash of the current state (hex string).
         state_hash: String,
     },
+}
+
+#[cfg(test)]
+mod peer_silence_tests {
+    use super::DisconnectReason;
+    use crate::transport::QuicPathEnd;
+
+    /// The QUIC path ends listed in `QuicPathEnd::ALL` have distinct labels.
+    /// The match below lists every variant, so adding one fails to compile
+    /// here; whoever adds it must then also add it to `ALL` (a variant missing
+    /// from `ALL` reads as not silence, the behaviour before #6637).
+    #[test]
+    fn quic_path_end_labels_in_all_are_distinct_and_every_variant_is_matched() {
+        let labels: std::collections::HashSet<_> =
+            QuicPathEnd::ALL.iter().map(|end| end.label()).collect();
+        assert_eq!(labels.len(), QuicPathEnd::ALL.len());
+        for end in QuicPathEnd::ALL {
+            // A new variant fails to compile here: add it to `ALL` too.
+            match end {
+                QuicPathEnd::Stalled
+                | QuicPathEnd::NotAcknowledging
+                | QuicPathEnd::SendAborts
+                | QuicPathEnd::PeerOverBudget
+                | QuicPathEnd::RefusedData
+                | QuicPathEnd::PeerRefusedData
+                | QuicPathEnd::ReceiveTaskPanicked
+                | QuicPathEnd::ClosedByPeer
+                | QuicPathEnd::ClosedLocally
+                | QuicPathEnd::Lost => {}
+            }
+        }
+    }
+
+    /// #6637: only a close for the peer's silence counts; a GET waits for
+    /// such a peer and for no other.
+    #[test]
+    fn only_a_close_for_silence_is_peer_silence() {
+        for (reason, silent) in [
+            (DisconnectReason::Timeout, true),
+            (DisconnectReason::Unresponsive, true),
+            (
+                DisconnectReason::Explicit(QuicPathEnd::NotAcknowledging.label().into()),
+                true,
+            ),
+            (
+                DisconnectReason::Explicit(QuicPathEnd::Stalled.label().into()),
+                true,
+            ),
+            (
+                DisconnectReason::Explicit(QuicPathEnd::ClosedByPeer.label().into()),
+                false,
+            ),
+            (
+                DisconnectReason::Explicit(QuicPathEnd::ClosedLocally.label().into()),
+                false,
+            ),
+            (
+                DisconnectReason::Explicit(QuicPathEnd::Lost.label().into()),
+                false,
+            ),
+            (DisconnectReason::Explicit("evicted".into()), false),
+            (DisconnectReason::Pruned, false),
+            (DisconnectReason::RemoteDropped, false),
+            (
+                DisconnectReason::NetworkError("transport_closed".into()),
+                false,
+            ),
+            (DisconnectReason::ConnectionLimitReached, false),
+            (DisconnectReason::Unknown, false),
+        ] {
+            assert_eq!(reason.is_peer_silence(), silent, "{reason:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod hosting_decision_tests {
+    use super::EventKind;
+
+    /// #4868: the simulation summary carries the refused-growth counters from
+    /// their own snapshot fields.
+    #[test]
+    fn router_snapshot_hosting_decision_carries_refused_growth() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.hosting_offer_declined_total = Some(3);
+        info.hosting_refused_growth_total = Some(11);
+        info.hosting_refused_growth_hosted_total = Some(4);
+        let decision = EventKind::RouterSnapshot(Box::new(info))
+            .router_snapshot_hosting_decision()
+            .expect("a router snapshot has a hosting decision summary");
+        assert_eq!(decision.refused_growth_total, Some(11));
+        assert_eq!(decision.refused_growth_hosted_total, Some(4));
+        assert_eq!(decision.offer_declined_total, Some(3));
+    }
 }

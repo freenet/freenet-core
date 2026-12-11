@@ -1,13 +1,20 @@
 //! # Lock Ordering
 //!
-//! To prevent deadlocks, all `RwLock`-protected fields in [`ConnectionManager`] **must** be
+//! To prevent deadlocks, nested locks in [`ConnectionManager`] **must** be
 //! acquired in the following order whenever multiple locks are held simultaneously:
 //!
+//! 0. `unreachable_joiners` (`Mutex`, nested above `location_for_peer`,
+//!    `connections_by_location`, and `pending_reservations` in
+//!    `should_accept_first_hop_fallback`; never acquired while holding any of
+//!    those locks)
 //! 1. `location_for_peer`
 //! 2. `connections_by_location`
 //! 3. `pending_reservations`
-//! 4. `own_addr` (nested under `connections_by_location` in `apply_observed_address`
-//!    and `prune_connection` -> `forget_pruned_peer`; never acquires any lock above)
+//! 4. Leaf per-peer state (`own_addr`, `ready_peers`, `connected_since`,
+//!    `peer_health`, `preseeded`), nested under `connections_by_location` in
+//!    `apply_observed_address`, `add_connection_detailed`, and
+//!    `prune_connection` -> `forget_pruned_peer`; none of these ever acquire
+//!    any lock above.
 //!
 //! Acquiring locks in any other order risks an ABBA deadlock. This ordering was established
 //! after a deadlock introduced in PR #3091 (fixed in PR #3095), where
@@ -48,7 +55,8 @@ pub(crate) struct TransientEntry {
     /// (`ConnectionManager::hold_transient`). Such an entry is exempt from
     /// age expiry: it is given back only when the connection is promoted
     /// (`drop_transient`, `add_connection`) or closed
-    /// (`Ring::prune_connection`, which every teardown path calls). Its life
+    /// (`Ring::prune_connection` or `Ring::prune_unpromoted_transport`, one of
+    /// which every teardown path calls). Its life
     /// is bounded ONLY by its connection closing, through the zombie sweep or
     /// the transport idle timeout; nothing guarantees that a connection held
     /// open indefinitely is ever closed, which is the known gap in #5922 (no
@@ -103,6 +111,61 @@ const PENDING_RESERVATION_TTL: Duration = Duration::from_secs(60);
 /// avoid blocking initial bootstrap. With fewer than 3 connections the gap
 /// score is too noisy to be useful.
 const KLEINBERG_FILTER_MIN_CONNECTIONS: usize = 3;
+
+/// The share of `max_connections`, as numerator over
+/// [`UNREACHABLE_JOINER_FILL_DENOMINATOR`], up to which a first hop admits a
+/// stranded joiner (#6247 `ConnectFailed`, #6735 `Rejected`,
+/// [`ConnectionManager::should_accept_first_hop_fallback`]), counting open
+/// connections and pending reservations. The rest stays for connections chosen
+/// by the topology filter. Three quarters, not a half: the gateway in #6247
+/// held about 100 of its 200 connections when it left the joiner stranded, so
+/// a half would have refused it.
+const UNREACHABLE_JOINER_FILL_NUMERATOR: usize = 3;
+const UNREACHABLE_JOINER_FILL_DENOMINATOR: usize = 4;
+
+/// How many live ring connections or pending reservations from one source (an
+/// IPv4 address, or an IPv6 /48) a first hop may hold, AND how many fallback
+/// admissions that source may take within [`UNREACHABLE_JOINER_REPORT_WINDOW`],
+/// for the first-hop fallback to still admit another joiner from that source
+/// (#6247, #6735). Users behind one carrier-grade NAT share an address, so the
+/// bound is above one, but one host cannot take more than this many slots or
+/// burn more than this many rate-window admissions by cycling connections. IPv6
+/// is grouped by /48, not by the /64 of the transient budget, because one
+/// subscriber is commonly delegated a /56 or a /48 and so holds hundreds of
+/// /64s; peer locations mask IPv6 to /48 for the same reason.
+const UNREACHABLE_JOINER_PER_SOURCE: usize = 2;
+
+/// Failure reports (`ConnectFailed` under #6247, or failed downstream-rejected
+/// transactions under #6735) for one joiner, within
+/// [`UNREACHABLE_JOINER_REPORT_WINDOW`], after which a first hop takes the
+/// joiner itself.
+///
+/// Three, because a stranded joiner produces few reports. The 2026-12-07
+/// joiner's CONNECT went through its gateway about 5 times before the gateway
+/// dropped its transient connection, and the regression simulation's
+/// partitioned node sends 5 reports in 600 s; a threshold above that never
+/// fires for the case it exists for. Ordinary joiners also see some punch
+/// failures or rejections; what bounds the gateway's cost of admitting them is
+/// the fill ceiling, the per-source bound and the admission rate, not this
+/// count.
+pub(crate) const UNREACHABLE_JOINER_MIN_REPORTS: u32 = 3;
+
+/// How long a first hop keeps a joiner's fallback failure reports
+/// ([`UNREACHABLE_JOINER_MIN_REPORTS`]) counted from its most recent report.
+const UNREACHABLE_JOINER_REPORT_WINDOW: Duration = Duration::from_secs(600);
+
+/// How many joiners a first hop keeps fallback failure reports for. At the
+/// bound, expired entries are pruned first and then the oldest entry of the
+/// largest non-loopback source is dropped, so one address cycling ports cannot
+/// evict honest joiners' reports or grow memory past the cap.
+const UNREACHABLE_JOINER_MAX_TRACKED: usize = 1024;
+
+/// How many joiners the first-hop fallback may admit per
+/// [`UNREACHABLE_JOINER_REPORT_WINDOW`], as a divisor of `max_connections`
+/// (at least one): 20 per 10 minutes for a 200-connection gateway. The fill
+/// ceiling bounds how many such joiners a first hop holds; this bounds how
+/// fast it can reach it.
+const UNREACHABLE_JOINER_ADMISSIONS_DIVISOR: usize = 10;
 
 // ---------------------------------------------------------------------------
 // Nearest-neighbor ring lattice (successor + predecessor base edges)
@@ -205,6 +268,33 @@ pub(crate) fn nn_lattice_enabled() -> bool {
     #[cfg(not(any(test, feature = "testing")))]
     {
         true
+    }
+}
+
+/// Atomic outcome of [`ConnectionManager::add_connection_detailed`] (#6707).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RingAddOutcome {
+    /// Connection was rejected (e.g. own address or capacity cap).
+    Rejected,
+    /// Address was not in the ring; inserted as a new ring peer.
+    AddedNew,
+    /// Address was in the ring under a different public key; replaced with the
+    /// new peer identity.
+    ReplacedKey,
+    /// Address was already in the ring under the same public key (idempotent
+    /// re-add or location relocation).
+    UpdatedSamePeer,
+}
+
+impl RingAddOutcome {
+    pub(crate) fn is_added(self) -> bool {
+        !matches!(self, Self::Rejected)
+    }
+
+    /// True when the ring gained a new peer identity (`AddedNew` or
+    /// `ReplacedKey`), false for same-peer relocation/re-add or rejection.
+    pub(crate) fn is_new_peer(self) -> bool {
+        matches!(self, Self::AddedNew | Self::ReplacedKey)
     }
 }
 
@@ -584,6 +674,92 @@ fn is_invalid_observed_addr(addr: &SocketAddr) -> bool {
 /// creation timestamp, and monotonic ownership token.
 type PendingReservationEntry = (Location, Instant, u64);
 
+/// The source unit of the first-hop fallback per-source bound
+/// ([`UNREACHABLE_JOINER_PER_SOURCE`]): an IPv4 address (IPv4-mapped IPv6
+/// included) or an IPv6 /48.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum JoinerSource {
+    V4(u32),
+    V6Prefix48(u64),
+}
+
+impl JoinerSource {
+    fn of(addr: SocketAddr) -> Self {
+        match addr.ip() {
+            std::net::IpAddr::V4(v4) => JoinerSource::V4(u32::from(v4)),
+            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => JoinerSource::V4(u32::from(v4)),
+                None => JoinerSource::V6Prefix48((u128::from(v6) >> 80) as u64),
+            },
+        }
+    }
+}
+
+/// Which failure path triggered a first-hop fallback admission (#6247, #6735).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FirstHopFallbackCause {
+    /// Repeated `ConnectMsg::ConnectFailed` reports for relayed acceptors (#6247).
+    UnreachableAcceptor,
+    /// Repeated failed CONNECT transactions with downstream `ConnectMsg::Rejected` (#6735).
+    RepeatedRejected,
+}
+
+/// Outcome counts of the first-hop fallback admission (#6247, #6735),
+/// cumulative since start, so how often each path fires and which bound
+/// refuses can be read from the log line every decision emits.
+///
+/// Both paths share one per-joiner report counter, so `admitted_unreachable`
+/// and `admitted_rejected` reflect the threshold-crossing event that triggered
+/// admission.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UnreachableJoinerCounts {
+    pub admitted: u64,
+    pub admitted_unreachable: u64,
+    pub admitted_rejected: u64,
+    pub refused_known: u64,
+    pub refused_ceiling: u64,
+    pub refused_source: u64,
+    pub refused_rate: u64,
+}
+
+/// Which bound decided a first-hop fallback admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnreachableVerdict {
+    Admitted,
+    Known,
+    Ceiling,
+    Source,
+    Rate,
+}
+
+#[derive(Default)]
+struct UnreachableJoiners {
+    /// Joiner address -> (failure reports, time of the last report).
+    reports: std::collections::HashMap<SocketAddr, (u32, Instant)>,
+    /// Start of the current admission rate window and total admissions in it.
+    rate_window: Option<(Instant, usize)>,
+    /// Admissions in the current `rate_window` attributed to
+    /// [`FirstHopFallbackCause::RepeatedRejected`] (#6735). Capped at
+    /// `(rate_cap / 2).max(1)` so saturation waves cannot starve
+    /// `#6247` (`UnreachableAcceptor`) joiners of the shared window.
+    rejected_admitted_in_window: usize,
+    /// Per-source admissions in the current `rate_window` (non-loopback only;
+    /// cleared when `rate_window` rolls over). Stops one IPv4 or IPv6 /48 from
+    /// burning the gateway's entire global rate cap by repeatedly admitting and
+    /// dropping its own slot. Bounded by `rate_cap` entries.
+    source_admissions: std::collections::HashMap<JoinerSource, usize>,
+    counts: UnreachableJoinerCounts,
+}
+
+/// The most silence closes [`ConnectionManager`] remembers (#6637). Read
+/// only by a GET just woken by the close, so a few recent entries suffice.
+const SILENT_CLOSES_MAX: usize = 256;
+
+/// How long a recorded silence close counts (#6637). A GET reads it as soon
+/// as the close orphans its attempt, so this only has to cover the event
+/// loop delivering that.
+const SILENT_CLOSE_FRESH: Duration = Duration::from_secs(10);
+
 #[derive(Clone)]
 pub(crate) struct ConnectionManager {
     /// Pending connection reservations, keyed by socket address.
@@ -591,8 +767,28 @@ pub(crate) struct ConnectionManager {
     /// monotonic ownership token so an exiting attempt can release only its
     /// own reservation without wiping a newer one.
     pending_reservations: Arc<RwLock<BTreeMap<SocketAddr, PendingReservationEntry>>>,
+    /// Failure reports per joiner and the admission rate window for the
+    /// first-hop fallback admission (#6247, #6735). Bounded by
+    /// [`UNREACHABLE_JOINER_MAX_TRACKED`]; entries expire after
+    /// [`UNREACHABLE_JOINER_REPORT_WINDOW`].
+    unreachable_joiners: Arc<Mutex<UnreachableJoiners>>,
     /// Monotonic token allocator for `pending_reservations` entries.
     next_reservation_token: Arc<AtomicU64>,
+    /// Peers whose connection was recently closed because they went silent
+    /// ([`crate::tracing::DisconnectReason::is_peer_silence`]), with when
+    /// (#6637). Read by a client GET whose first hop dropped, to tell a peer
+    /// cut off for silence (worth waiting for) from one that left or that
+    /// this node dropped. Bounded: at most [`SILENT_CLOSES_MAX`] entries,
+    /// oldest replaced first, and an entry older than [`SILENT_CLOSE_FRESH`]
+    /// is ignored.
+    silent_closes: Arc<Mutex<std::collections::VecDeque<(SocketAddr, tokio::time::Instant)>>>,
+    /// Addresses whose ring entry a simulation injected with no transport
+    /// (`apply_preseeded_connections`, #4233), so the ghost sweep leaves them
+    /// for the transport made on first use (#6666). Written only by the
+    /// simulation harness, and compiled only into test and simulation
+    /// builds. Cleared when the entry is pruned.
+    #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+    preseeded: Arc<DashMap<SocketAddr, ()>>,
     /// Mapping from socket address to location for established and in-progress connections.
     /// Entries are added by `add_connection` (established) and `record_pending_location`
     /// (speculative, during `should_accept`). Removed by `prune_connection` and
@@ -777,7 +973,8 @@ pub(crate) struct ConnectionManager {
     connect_jitter_failures: Arc<parking_lot::Mutex<(u32, Option<Instant>)>>,
     /// Per-peer CONNECT acceptor reliability. Tracks success/attempt counts
     /// to estimate the probability that a peer can successfully accept a
-    /// connection (primarily: NAT hole-punch success rate).
+    /// connection (primarily: NAT hole-punch success rate). Bounded to
+    /// [`Self::ACCEPTOR_STATS_MAX_ENTRIES`] entries between periodic sweeps.
     ///
     /// Key: peer socket address
     /// Value: AcceptorStats (successes, attempts, last_updated)
@@ -981,7 +1178,11 @@ impl ConnectionManager {
             connections_by_location: Arc::new(RwLock::new(BTreeMap::new())),
             location_for_peer: Arc::new(RwLock::new(BTreeMap::new())),
             pending_reservations: Arc::new(RwLock::new(BTreeMap::new())),
+            unreachable_joiners: Arc::new(Mutex::new(UnreachableJoiners::default())),
+            #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+            preseeded: Arc::new(crate::util::compact_dashmap()),
             next_reservation_token: Arc::new(AtomicU64::new(1)),
+            silent_closes: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             topology_manager,
             own_location: own_location.into(),
             own_addr: Arc::new(Mutex::new(
@@ -1387,6 +1588,295 @@ impl ConnectionManager {
             self.record_pending_location(addr, location);
             Some(token)
         }
+    }
+
+    /// Records a first-hop fallback failure report for the joiner at `addr`
+    /// (`ConnectFailed` for a relayed acceptor under #6247, or a failed
+    /// transaction that saw a real downstream `Rejected` under #6735), and
+    /// returns the joiner's reports within [`UNREACHABLE_JOINER_REPORT_WINDOW`]
+    /// including this one. Kept across the joiner's CONNECT transactions: a
+    /// stranded joiner starts a new transaction after each one ends, so one
+    /// transaction rarely sees more than one failure.
+    pub fn record_unreachable_joiner_report(&self, addr: SocketAddr) -> u32 {
+        // A joiner that is already a ring peer of this node is not stranded:
+        // its maintenance CONNECTs fail punches like anyone's, and counting
+        // them would only send it through an admission that refuses it.
+        if self.location_for_peer.read().contains_key(&addr) {
+            return 0;
+        }
+        let now = Instant::now();
+        let mut state = self.unreachable_joiners.lock();
+        let reports = &mut state.reports;
+        if let Some((count, last)) = reports.get_mut(&addr) {
+            // The window runs from the LAST report, so a joiner retrying
+            // every few minutes keeps its count.
+            let within = now.duration_since(*last) <= UNREACHABLE_JOINER_REPORT_WINDOW;
+            *count = if within { count.saturating_add(1) } else { 1 };
+            *last = now;
+            return *count;
+        }
+        if reports.len() >= UNREACHABLE_JOINER_MAX_TRACKED {
+            reports.retain(|_, (_, last)| {
+                now.duration_since(*last) <= UNREACHABLE_JOINER_REPORT_WINDOW
+            });
+        }
+        if reports.len() >= UNREACHABLE_JOINER_MAX_TRACKED {
+            // Prefer evicting the oldest entry from the largest non-loopback
+            // source (when any source holds multiple entries) so one host
+            // cycling ephemeral ports cannot evict honest joiners' reports.
+            // Uses a BTreeMap (ordered by JoinerSource) and breaks ties by
+            // oldest entry timestamp for deterministic eviction.
+            let mut per_source: BTreeMap<JoinerSource, (usize, Instant)> = BTreeMap::new();
+            for (addr, (_, last)) in reports.iter() {
+                if !addr.ip().to_canonical().is_loopback() {
+                    per_source
+                        .entry(JoinerSource::of(*addr))
+                        .and_modify(|(count, oldest)| {
+                            *count += 1;
+                            if *last < *oldest {
+                                *oldest = *last;
+                            }
+                        })
+                        .or_insert((1, *last));
+                }
+            }
+            let dominant_source = per_source
+                .into_iter()
+                .filter(|(_, (count, _))| *count > 1)
+                .max_by(|(_, (c1, old1)), (_, (c2, old2))| c1.cmp(c2).then_with(|| old2.cmp(old1)))
+                .map(|(src, _)| src);
+            let victim = match dominant_source {
+                Some(src) => reports
+                    .iter()
+                    .filter(|(a, _)| {
+                        !a.ip().to_canonical().is_loopback() && JoinerSource::of(**a) == src
+                    })
+                    .min_by_key(|(a, (_, last))| (*last, *a))
+                    .map(|(a, _)| *a),
+                None => reports
+                    .iter()
+                    .min_by_key(|(a, (_, last))| (*last, *a))
+                    .map(|(a, _)| *a),
+            };
+            if let Some(victim) = victim {
+                reports.remove(&victim);
+            }
+        }
+        reports.insert(addr, (1, now));
+        1
+    }
+
+    /// Cumulative outcome counts of [`Self::should_accept_first_hop_fallback`].
+    #[cfg(test)]
+    pub fn unreachable_joiner_counts(&self) -> UnreachableJoinerCounts {
+        self.unreachable_joiners.lock().counts
+    }
+
+    /// Test convenience wrapper for [`Self::should_accept_first_hop_fallback`]
+    /// with [`FirstHopFallbackCause::UnreachableAcceptor`] (#6247).
+    #[cfg(test)]
+    pub fn should_accept_unreachable_joiner(&self, location: Location, addr: SocketAddr) -> bool {
+        self.should_accept_first_hop_fallback(
+            location,
+            addr,
+            FirstHopFallbackCause::UnreachableAcceptor,
+        )
+    }
+
+    /// Admission for a joiner this node can reach directly that no acceptor
+    /// could reach (#6247) or whose downstream relays repeatedly rejected it
+    /// (#6735), checked by the first hop of a CONNECT once the joiner has
+    /// [`UNREACHABLE_JOINER_MIN_REPORTS`] failure reports
+    /// ([`Self::record_unreachable_joiner_report`]). Reserves a slot like
+    /// [`Self::should_accept_with_token`] on success.
+    ///
+    /// It skips the topology filter (Kleinberg score, evaluator), whose refusal
+    /// is what left such joiners with no ring connection at all, and keeps hard
+    /// limits: never self, never an address already connected or pending, never
+    /// above [`UNREACHABLE_JOINER_FILL_NUMERATOR`] /
+    /// [`UNREACHABLE_JOINER_FILL_DENOMINATOR`] of `max_connections` counting
+    /// pending reservations, never more than [`UNREACHABLE_JOINER_PER_SOURCE`]
+    /// live ring connections/reservations OR admissions per window from the
+    /// joiner's source, and at most `max_connections /
+    /// UNREACHABLE_JOINER_ADMISSIONS_DIVISOR` total admissions per window,
+    /// with [`FirstHopFallbackCause::RepeatedRejected`] further capped at
+    /// `(rate_cap / 2).max(1)` so saturation waves reserve half of `rate_cap`
+    /// for [`FirstHopFallbackCause::UnreachableAcceptor`] (#6247).
+    /// Loopback sources are exempt from the per-source bound: every peer of a
+    /// loopback network shares the address.
+    ///
+    /// Admissions by this path are serialized by the `unreachable_joiners`
+    /// lock, which nothing takes while holding another lock, so two of them
+    /// cannot both pass the per-source or capacity check. A concurrent
+    /// [`Self::should_accept_with_token`] for the same address is refused by
+    /// the pending check made under the reservation guard.
+    pub(crate) fn should_accept_first_hop_fallback(
+        &self,
+        location: Location,
+        addr: SocketAddr,
+        cause: FirstHopFallbackCause,
+    ) -> bool {
+        if self.get_own_addr() == Some(addr) {
+            return false;
+        }
+        let now = Instant::now();
+        let ceiling = self.max_connections * UNREACHABLE_JOINER_FILL_NUMERATOR
+            / UNREACHABLE_JOINER_FILL_DENOMINATOR;
+        let rate_cap = (self.max_connections / UNREACHABLE_JOINER_ADMISSIONS_DIVISOR).max(1);
+        // Reserve half of `rate_cap` for #6247 (`UnreachableAcceptor`) whenever
+        // `rate_cap >= 2` so #6735 (`RepeatedRejected`) saturation waves cannot
+        // starve strict-NAT joiners of the shared window.
+        let rejected_rate_cap = (rate_cap / 2).max(1);
+        let source = JoinerSource::of(addr);
+        let loopback = addr.ip().to_canonical().is_loopback();
+
+        let mut state = self.unreachable_joiners.lock();
+        let (already_known, mut same_source_addrs) = {
+            let locations = self.location_for_peer.read();
+            let same: std::collections::HashSet<SocketAddr> = if loopback {
+                Default::default()
+            } else {
+                locations
+                    .keys()
+                    .filter(|a| JoinerSource::of(**a) == source)
+                    .copied()
+                    .collect()
+            };
+            (locations.contains_key(&addr), same)
+        };
+        let window_active = state.rate_window.is_some_and(|(start, _)| {
+            now.duration_since(start) <= UNREACHABLE_JOINER_REPORT_WINDOW
+        });
+        let admitted_in_window = if window_active {
+            state.rate_window.map_or(0, |(_, n)| n)
+        } else {
+            0
+        };
+        let rejected_admitted_in_window = if window_active {
+            state.rejected_admitted_in_window
+        } else {
+            0
+        };
+        let source_admitted_in_window = if !loopback && window_active {
+            state.source_admissions.get(&source).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let open = self.connection_count();
+        let token = self
+            .next_reservation_token
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (verdict, total, same_source) = {
+            let mut pending = self.pending_reservations.write();
+            let reserved = pending
+                .iter()
+                .filter(|(_, (_, created, _))| {
+                    now.duration_since(*created) <= PENDING_RESERVATION_TTL
+                })
+                .count();
+            let total = open + reserved;
+            // Count pending reservations from the source too: an admission
+            // records its peer location only after this lock is released.
+            if !loopback {
+                same_source_addrs.extend(
+                    pending
+                        .keys()
+                        .filter(|a| JoinerSource::of(**a) == source)
+                        .copied(),
+                );
+            }
+            let same_source = same_source_addrs.len();
+            let verdict = if already_known || pending.contains_key(&addr) {
+                UnreachableVerdict::Known
+            } else if total >= ceiling {
+                UnreachableVerdict::Ceiling
+            } else if same_source >= UNREACHABLE_JOINER_PER_SOURCE
+                || source_admitted_in_window >= UNREACHABLE_JOINER_PER_SOURCE
+            {
+                UnreachableVerdict::Source
+            } else if admitted_in_window >= rate_cap
+                || (cause == FirstHopFallbackCause::RepeatedRejected
+                    && rejected_admitted_in_window >= rejected_rate_cap)
+            {
+                UnreachableVerdict::Rate
+            } else {
+                pending.insert(addr, (location, now, token));
+                UnreachableVerdict::Admitted
+            };
+            (verdict, total, same_source)
+        };
+        match verdict {
+            UnreachableVerdict::Admitted => {
+                state.counts.admitted += 1;
+                match cause {
+                    FirstHopFallbackCause::UnreachableAcceptor => {
+                        state.counts.admitted_unreachable += 1;
+                    }
+                    FirstHopFallbackCause::RepeatedRejected => {
+                        state.counts.admitted_rejected += 1;
+                    }
+                }
+                state.reports.remove(&addr);
+                if window_active {
+                    if let Some((start, n)) = state.rate_window {
+                        state.rate_window = Some((start, n + 1));
+                    }
+                } else {
+                    state.source_admissions.clear();
+                    state.rejected_admitted_in_window = 0;
+                    state.rate_window = Some((now, 1));
+                }
+                if cause == FirstHopFallbackCause::RepeatedRejected {
+                    state.rejected_admitted_in_window += 1;
+                }
+                if !loopback {
+                    *state.source_admissions.entry(source).or_insert(0) += 1;
+                }
+            }
+            UnreachableVerdict::Known => state.counts.refused_known += 1,
+            UnreachableVerdict::Ceiling => state.counts.refused_ceiling += 1,
+            UnreachableVerdict::Source => state.counts.refused_source += 1,
+            UnreachableVerdict::Rate => state.counts.refused_rate += 1,
+        }
+        let counts = state.counts;
+        drop(state);
+        let admitted = verdict == UnreachableVerdict::Admitted;
+        macro_rules! log_verdict {
+            ($level:ident) => {
+                tracing::$level!(
+            %addr,
+            peer_location = %location,
+            ?cause,
+            ?verdict,
+            total,
+            ceiling,
+            same_source,
+            source_admitted_in_window,
+            admitted_in_window,
+            rate_cap,
+            rejected_admitted_in_window,
+            rejected_rate_cap,
+            max_connections = self.max_connections,
+            admitted_total = counts.admitted,
+            admitted_unreachable_total = counts.admitted_unreachable,
+            admitted_rejected_total = counts.admitted_rejected,
+            refused_known_total = counts.refused_known,
+            refused_ceiling_total = counts.refused_ceiling,
+            refused_source_total = counts.refused_source,
+            refused_rate_total = counts.refused_rate,
+            "First-hop fallback admission (#6247, #6735)"
+                )
+            };
+        }
+        if admitted {
+            log_verdict!(info);
+        } else {
+            log_verdict!(debug);
+        }
+        if admitted {
+            self.record_pending_location(addr, location);
+        }
+        admitted
     }
 
     /// Compute the Kleinberg gap score for a candidate connection.
@@ -2590,6 +3080,33 @@ impl ConnectionManager {
         }
     }
 
+    /// Record why the connection to `addr` was closed: for the peer's
+    /// silence or not (#6637). A close for another reason clears an earlier
+    /// silence record, so a later close at the same address is read as what
+    /// it was. See the `silent_closes` field.
+    pub(crate) fn record_close(&self, addr: SocketAddr, for_silence: bool) {
+        let mut closes = self.silent_closes.lock();
+        closes.retain(|(seen, _)| *seen != addr);
+        if !for_silence {
+            return;
+        }
+        if closes.len() >= SILENT_CLOSES_MAX {
+            closes.pop_front();
+        }
+        // tokio's clock, like the GET driver that reads this: paused and
+        // advanced by the simulation runtime, so deterministic there.
+        closes.push_back((addr, tokio::time::Instant::now()));
+    }
+
+    /// Whether the connection to `addr` was closed for silence within the
+    /// last [`SILENT_CLOSE_FRESH`] (#6637).
+    pub(crate) fn closed_for_silence(&self, addr: SocketAddr) -> bool {
+        self.silent_closes
+            .lock()
+            .iter()
+            .any(|(seen, at)| *seen == addr && at.elapsed() <= SILENT_CLOSE_FRESH)
+    }
+
     /// Drops a transient connection and returns its metadata, if it existed.
     /// Also decrements the transient budget counter.
     pub fn drop_transient(&self, addr: SocketAddr) -> Option<TransientEntry> {
@@ -3132,6 +3649,20 @@ impl ConnectionManager {
         pub_key: TransportPublicKey,
         was_reserved: bool,
     ) -> bool {
+        self.add_connection_detailed(loc, addr, pub_key, was_reserved)
+            .is_added()
+    }
+
+    /// Add a connection to the ring topology, atomically reporting whether the
+    /// peer is newly added, replaced an existing entry under a different public
+    /// key at `addr`, updated/relocated the same peer, or was rejected (#6707).
+    pub(crate) fn add_connection_detailed(
+        &self,
+        loc: Location,
+        addr: SocketAddr,
+        pub_key: TransportPublicKey,
+        was_reserved: bool,
+    ) -> RingAddOutcome {
         tracing::info!(
             addr = %addr,
             peer_location = %loc,
@@ -3154,7 +3685,7 @@ impl ConnectionManager {
             if was_reserved {
                 self.pending_reservations.write().remove(&addr);
             }
-            return false;
+            return RingAddOutcome::Rejected;
         }
         if was_reserved {
             self.pending_reservations.write().remove(&addr);
@@ -3199,7 +3730,7 @@ impl ConnectionManager {
         // same addr would over-count, never under-count — a spurious retryable
         // reject at worst, never a ceiling breach; on the real over-cap lattice
         // path `was_reserved` is reliably true.)
-        let count_after = {
+        let (count_after, outcome) = {
             let mut cbl = self.connections_by_location.write();
 
             // Relocation removal FIRST, tracking whether an established entry was
@@ -3230,6 +3761,35 @@ impl ConnectionManager {
                     }
                     if prev_list.is_empty() {
                         cbl.remove(&prev_loc);
+                    }
+                }
+            }
+            // Fallback when `location_for_peer` was missing or pointed to a
+            // stale bucket (mirrors `prune_connection` below, #6686 item 9):
+            // an established entry may still exist in `connections_by_location`.
+            // Extract it so a same-address relocation is treated as net-zero at
+            // `max_connections` instead of being rejected, and never inserts a
+            // duplicate `SocketAddr` below the cap.
+            if removed_established.is_none() {
+                let existing = cbl.iter().find_map(|(bucket_loc, conns)| {
+                    conns
+                        .iter()
+                        .position(|c| c.location.socket_addr() == Some(addr))
+                        .map(|pos| (*bucket_loc, pos))
+                });
+                if let Some((found_loc, pos)) = existing {
+                    tracing::warn!(
+                        addr = %addr,
+                        found_location = %found_loc,
+                        new_location = %loc,
+                        "add_connection: relocating an established connection with missing or stale location mapping"
+                    );
+                    if let Some(bucket) = cbl.get_mut(&found_loc) {
+                        let prev_conn = bucket.swap_remove(pos);
+                        removed_established = Some((found_loc, prev_conn));
+                        if bucket.is_empty() {
+                            cbl.remove(&found_loc);
+                        }
                     }
                 }
             }
@@ -3268,7 +3828,7 @@ impl ConnectionManager {
                     if was_reserved {
                         self.pending_reservations.write().remove(&addr);
                     }
-                    return false;
+                    return RingAddOutcome::Rejected;
                 }
             }
 
@@ -3277,15 +3837,32 @@ impl ConnectionManager {
             // idempotent re-add of the exact same (location, addr, pub_key)
             // peer (using exact `Location::cmp` to match BTreeMap / Distance),
             // while resetting age on a true ring relocation or peer key change.
-            if let Some((prev_loc, prev_conn)) = removed_established {
-                if prev_loc.cmp(&loc) == std::cmp::Ordering::Equal
-                    && prev_conn.location.pub_key() == conn.location.pub_key()
-                {
-                    conn.connected_at = prev_conn.connected_at;
-                    conn.bytes_at_connect = prev_conn.bytes_at_connect;
+            let outcome = match removed_established {
+                None => RingAddOutcome::AddedNew,
+                Some((prev_loc, prev_conn)) => {
+                    if prev_conn.location.pub_key() == conn.location.pub_key() {
+                        if prev_loc.cmp(&loc) == std::cmp::Ordering::Equal {
+                            conn.connected_at = prev_conn.connected_at;
+                            conn.bytes_at_connect = prev_conn.bytes_at_connect;
+                        }
+                        RingAddOutcome::UpdatedSamePeer
+                    } else {
+                        // A different peer key now owns this address; do not
+                        // inherit stale readiness from the replaced peer.
+                        self.ready_peers.remove(&addr);
+                        RingAddOutcome::ReplacedKey
+                    }
                 }
-            }
+            };
             cbl.entry(loc).or_default().push(conn);
+
+            // Track connection time and initialize health while still holding
+            // the `connections_by_location` write lock so a concurrent
+            // `prune_connection` (which also holds `connections_by_location`
+            // across `forget_pruned_peer`) cannot interleave and leave
+            // orphaned `connected_since` or `peer_health` entries.
+            self.connected_since.write().insert(addr, Instant::now());
+            self.peer_health.lock().init_peer(addr);
 
             // Count AFTER the insert, still under the same write guard. Because the
             // count-check above and this insert are now atomic, the ceiling holds
@@ -3300,7 +3877,7 @@ impl ConnectionManager {
                  region was bypassed (e.g. a new add site that inserts without it)",
                 self.max_connections,
             );
-            count_after
+            (count_after, outcome)
         };
 
         // Verify the insertion actually persisted — detect silent state corruption.
@@ -3339,13 +3916,7 @@ impl ConnectionManager {
             self.note_transient_promoted(&entry);
         }
 
-        // Track connection time for optimistic readiness timeout.
-        self.connected_since.write().insert(addr, Instant::now());
-
-        // Initialize health tracking for the new peer.
-        self.peer_health.lock().init_peer(addr);
-
-        true
+        outcome
     }
 
     fn prune_connection(&self, addr: SocketAddr, is_alive: bool) -> Option<Location> {
@@ -3390,10 +3961,13 @@ impl ConnectionManager {
                             cbl.remove(&loc);
                         }
                     }
-                    drop(locations_for_peer);
                     self.forget_pruned_peer(addr);
                     return Some(loc);
                 }
+                // Even when no ring entry existed (e.g. a transient link that
+                // delivered `ReadyState` before disconnecting), clear any
+                // stale per-peer readiness/health/timestamp entries.
+                self.forget_pruned_peer(addr);
                 tracing::debug!("no location found for peer, skip pruning");
                 return None;
             } else {
@@ -3409,6 +3983,7 @@ impl ConnectionManager {
         };
 
         let mut removed_established = false;
+        let mut removed_loc = loc;
         let cbl = &mut *self.connections_by_location.write();
         if let Some(bucket) = cbl.get_mut(&loc) {
             if let Some(pos) = bucket
@@ -3420,6 +3995,33 @@ impl ConnectionManager {
                 if bucket.is_empty() {
                     cbl.remove(&loc);
                 }
+            }
+        }
+        // Fallback when `location_for_peer` pointed to a stale bucket (e.g. a
+        // pending reservation recorded after a lost mapping, #6686): scan
+        // `connections_by_location` so an established ghost at another bucket
+        // is actually removed rather than left behind while reporting pruned.
+        if is_alive && !removed_established {
+            let existing = cbl.iter().find_map(|(bucket_loc, conns)| {
+                conns
+                    .iter()
+                    .position(|c| c.location.socket_addr() == Some(addr))
+                    .map(|pos| (*bucket_loc, pos))
+            });
+            if let Some((found_loc, pos)) = existing {
+                tracing::warn!(
+                    addr = %addr,
+                    mapped_location = %loc,
+                    found_location = %found_loc,
+                    "prune_connection: removing an established connection whose location mapping pointed to a stale bucket"
+                );
+                if let Some(bucket) = cbl.get_mut(&found_loc) {
+                    bucket.swap_remove(pos);
+                    if bucket.is_empty() {
+                        cbl.remove(&found_loc);
+                    }
+                }
+                removed_loc = found_loc;
             }
         }
 
@@ -3436,12 +4038,13 @@ impl ConnectionManager {
 
         self.forget_pruned_peer(addr);
 
-        Some(loc)
+        Some(removed_loc)
     }
 
-    /// Per-peer state every prune of an established connection clears,
-    /// shared by the normal path and the no-mapping (ghost) path so they
-    /// cannot drift apart.
+    /// Per-peer state cleared on prune, shared by the normal path, the
+    /// no-mapping (ghost) path, and the no-ring-entry alive path (e.g. a
+    /// transient connection that delivered `ReadyState` before closing) so
+    /// they cannot drift apart.
     fn forget_pruned_peer(&self, addr: SocketAddr) {
         #[cfg(any(test, feature = "testing"))]
         if let Some(own) = self.get_own_addr() {
@@ -3459,6 +4062,10 @@ impl ConnectionManager {
         self.connected_since.write().remove(&addr);
         // Health tracking
         self.peer_health.lock().remove_peer(addr);
+        // A simulation's preseed mark belongs to the entry just pruned, not
+        // to whatever is connected at this address next (#6666).
+        #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+        self.preseeded.remove(&addr);
     }
 
     /// Test-only: push a raw [`Connection`] straight into
@@ -3645,6 +4252,17 @@ impl ConnectionManager {
             .any(|conns| conns.iter().any(|c| c.location.socket_addr() == Some(addr)))
     }
 
+    /// The public key recorded on the established ring entry at exactly `addr`,
+    /// if one exists. No location or /24 fallback, and does not clone the map.
+    pub(crate) fn ring_key_at(&self, addr: SocketAddr) -> Option<TransportPublicKey> {
+        let connections = self.connections_by_location.read();
+        connections
+            .values()
+            .flatten()
+            .find(|c| c.location.socket_addr() == Some(addr))
+            .map(|c| c.location.pub_key().clone())
+    }
+
     pub fn has_connection_or_pending(&self, addr: SocketAddr) -> bool {
         // Drop the location_for_peer read-lock before acquiring connections_by_location
         // to avoid holding two read-locks across the dependent lookup (clippy:
@@ -3672,6 +4290,32 @@ impl ConnectionManager {
             return Instant::now().duration_since(*created) <= PENDING_RESERVATION_TTL;
         }
         false
+    }
+
+    /// Record that a simulation injected the ring entry at `addr` with no
+    /// transport (#4233). Simulation harness only.
+    #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+    pub(crate) fn mark_preseeded(&self, addr: SocketAddr) {
+        self.preseeded.insert(addr, ());
+    }
+
+    /// Whether [`Self::mark_preseeded`] recorded `addr`.
+    #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+    pub(crate) fn is_preseeded(&self, addr: SocketAddr) -> bool {
+        self.preseeded.contains_key(&addr)
+    }
+
+    /// Whether a CONNECT holds a pending reservation for exactly `addr` that
+    /// is younger than `PENDING_RESERVATION_TTL`. Unlike
+    /// [`Self::has_connection_or_pending`] it ignores established entries, so
+    /// the ghost sweep can ask about an address that has one (#6666).
+    pub(crate) fn has_fresh_pending_reservation(&self, addr: SocketAddr) -> bool {
+        self.pending_reservations
+            .read()
+            .get(&addr)
+            .is_some_and(|(_loc, created, _token)| {
+                Instant::now().duration_since(*created) <= PENDING_RESERVATION_TTL
+            })
     }
 
     pub(crate) fn inject_reservation(
@@ -3949,20 +4593,41 @@ impl ConnectionManager {
     /// After this period the peer reverts to the unknown-reliability prior (0.5).
     const ACCEPTOR_STATS_TTL: Duration = Duration::from_secs(30 * 60);
 
+    /// Upper bound on tracked acceptor reliability entries between periodic sweeps.
+    const ACCEPTOR_STATS_MAX_ENTRIES: usize = 1024;
+
     /// Record the outcome of a CONNECT attempt where `addr` was the acceptor.
     /// Increments the attempt count and, if `success`, the success count.
     pub fn record_acceptor_outcome(&self, addr: SocketAddr, success: bool, now: Instant) {
         let mut map = self.acceptor_reliability.write();
+        if !map.contains_key(&addr) && map.len() >= Self::ACCEPTOR_STATS_MAX_ENTRIES {
+            map.retain(|_, stats| {
+                now.duration_since(stats.last_updated) < Self::ACCEPTOR_STATS_TTL
+            });
+            if map.len() >= Self::ACCEPTOR_STATS_MAX_ENTRIES {
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, stats)| stats.last_updated)
+                    .map(|(a, _)| *a)
+                {
+                    map.remove(&oldest);
+                }
+            }
+        }
         let entry = map.entry(addr).or_insert(AcceptorStats {
             successes: 0,
             attempts: 0,
             last_updated: now,
         });
+        if now.duration_since(entry.last_updated) >= Self::ACCEPTOR_STATS_TTL {
+            entry.successes = 0;
+            entry.attempts = 0;
+        }
         entry.attempts = entry.attempts.saturating_add(1);
         if success {
             entry.successes = entry.successes.saturating_add(1);
         }
-        entry.last_updated = now;
+        entry.last_updated = entry.last_updated.max(now);
     }
 
     /// Return the estimated reliability of `addr` as a CONNECT acceptor.
@@ -6466,6 +7131,62 @@ mod tests {
         assert_eq!(cm.transient_count(), 0);
     }
 
+    // ============ Silence-close record (#6637) ============
+
+    /// A silence close is read back within `SILENT_CLOSE_FRESH`, inclusive,
+    /// and not a moment after.
+    #[tokio::test(start_paused = true)]
+    async fn a_silence_close_is_fresh_for_exactly_its_window() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, false);
+        let addr = make_addr(9001);
+        cm.record_close(addr, true);
+        tokio::time::advance(SILENT_CLOSE_FRESH).await;
+        assert!(cm.closed_for_silence(addr), "fresh at the window's end");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!cm.closed_for_silence(addr), "stale past the window");
+        assert!(!cm.closed_for_silence(make_addr(9002)), "never closed");
+    }
+
+    /// A close for another reason clears an earlier silence record at the
+    /// same address, and a repeated record replaces the earlier entry.
+    #[tokio::test(start_paused = true)]
+    async fn a_later_close_replaces_the_silence_record_at_its_address() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, false);
+        let addr = make_addr(9001);
+        cm.record_close(addr, true);
+        cm.record_close(addr, false);
+        assert!(
+            !cm.closed_for_silence(addr),
+            "a later non-silence close wins"
+        );
+        cm.record_close(addr, true);
+        tokio::time::advance(SILENT_CLOSE_FRESH).await;
+        cm.record_close(addr, true);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            cm.closed_for_silence(addr),
+            "re-recording restarts the window"
+        );
+        assert_eq!(cm.silent_closes.lock().len(), 1, "one entry per address");
+    }
+
+    /// The record holds at most `SILENT_CLOSES_MAX` entries, dropping the
+    /// oldest first.
+    #[tokio::test(start_paused = true)]
+    async fn the_silence_record_is_bounded_oldest_out_first() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, false);
+        let addrs: Vec<_> = (0..=SILENT_CLOSES_MAX)
+            .map(|i| make_addr(10_000 + i as u16))
+            .collect();
+        for addr in &addrs {
+            cm.record_close(*addr, true);
+        }
+        assert_eq!(cm.silent_closes.lock().len(), SILENT_CLOSES_MAX);
+        assert!(!cm.closed_for_silence(addrs[0]), "the oldest is dropped");
+        assert!(cm.closed_for_silence(addrs[1]));
+        assert!(cm.closed_for_silence(addrs[SILENT_CLOSES_MAX]));
+    }
+
     // ============ Basic ConnectionManager tests ============
 
     #[test]
@@ -7460,6 +8181,663 @@ mod tests {
         );
     }
 
+    fn public_addr(a: u8, b: u8, port: u16) -> SocketAddr {
+        SocketAddr::from(([203, 0, a, b], port))
+    }
+
+    /// #6247: the unreachable-joiner admission stops at three quarters of
+    /// `max_connections`, counting pending reservations, so such joiners can
+    /// never fill a gateway.
+    #[test]
+    fn unreachable_joiner_admission_stops_at_three_quarters_of_max() {
+        let cm = make_connection_manager(Some(make_addr(9000)), 1, 8, true);
+        let kp = TransportKeypair::new();
+        for i in 0..5u8 {
+            let addr = public_addr(1, i + 1, 1000);
+            cm.add_connection(
+                Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            );
+        }
+        assert_eq!(cm.connection_count(), 5);
+        // Ceiling 8 * 3 / 4 = 6: five open + none pending leaves one slot.
+        let first = public_addr(2, 1, 1000);
+        assert!(cm.should_accept_unreachable_joiner(Location::from_address(&first), first));
+        assert_eq!(
+            cm.get_reserved_connections(),
+            1,
+            "an admission reserves its slot"
+        );
+        // Five open + one pending reaches the ceiling.
+        let second = public_addr(2, 2, 1000);
+        assert!(!cm.should_accept_unreachable_joiner(Location::from_address(&second), second));
+        assert_eq!(
+            cm.get_reserved_connections(),
+            1,
+            "a refusal reserves nothing"
+        );
+    }
+
+    /// #6247: at most `UNREACHABLE_JOINER_PER_SOURCE` ring connections or
+    /// reservations from one source, so one host (or one carrier-grade NAT) cannot take the gateway
+    /// by this path; another source is unaffected.
+    #[test]
+    fn unreachable_joiner_admission_bounds_one_source() {
+        assert_eq!(UNREACHABLE_JOINER_PER_SOURCE, 2, "test assumes 2");
+        let cm = make_connection_manager(Some(make_addr(9100)), 1, 40, true);
+        let kp = TransportKeypair::new();
+        for port in [1000, 1001] {
+            let addr = public_addr(3, 7, port);
+            cm.add_connection(
+                Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            );
+        }
+        let same_source = public_addr(3, 7, 1002);
+        assert!(
+            !cm.should_accept_unreachable_joiner(Location::from_address(&same_source), same_source),
+            "a third connection from one source is refused"
+        );
+        let other_source = public_addr(3, 8, 1000);
+        assert!(
+            cm.should_accept_unreachable_joiner(
+                Location::from_address(&other_source),
+                other_source
+            )
+        );
+        // A pending admission counts toward its source too.
+        let other_again = public_addr(3, 8, 1001);
+        assert!(
+            cm.should_accept_unreachable_joiner(Location::from_address(&other_again), other_again)
+        );
+        let other_third = public_addr(3, 8, 1002);
+        assert!(
+            !cm.should_accept_unreachable_joiner(Location::from_address(&other_third), other_third),
+            "pending admissions count toward the source bound"
+        );
+    }
+
+    /// #6247: loopback peers all share one address, so the per-source bound
+    /// does not apply to them (a local test network); every other limit does.
+    #[test]
+    fn unreachable_joiner_admission_exempts_loopback_from_the_source_bound() {
+        let own = make_addr(9200);
+        let cm = make_connection_manager(Some(own), 1, 40, true);
+        let kp = TransportKeypair::new();
+        for port in [9201, 9202, 9203] {
+            let addr = make_addr(port);
+            cm.add_connection(
+                Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            );
+        }
+        let joiner = make_addr(9204);
+        assert!(cm.should_accept_unreachable_joiner(Location::from_address(&joiner), joiner));
+        assert!(
+            !cm.should_accept_unreachable_joiner(Location::from_address(&own), own),
+            "never admits itself"
+        );
+    }
+
+    /// #6247: an address already connected or pending is refused, as in
+    /// `should_accept`, so a repeated admission cannot double-count.
+    #[test]
+    fn unreachable_joiner_admission_refuses_a_known_address() {
+        let cm = make_connection_manager(Some(make_addr(9300)), 1, 40, true);
+        let kp = TransportKeypair::new();
+        let connected = public_addr(4, 1, 1000);
+        cm.add_connection(
+            Location::from_address(&connected),
+            connected,
+            kp.public().clone(),
+            false,
+        );
+        assert!(
+            !cm.should_accept_unreachable_joiner(Location::from_address(&connected), connected)
+        );
+        let joiner = public_addr(4, 2, 1000);
+        assert!(cm.should_accept_unreachable_joiner(Location::from_address(&joiner), joiner));
+        assert!(
+            !cm.should_accept_unreachable_joiner(Location::from_address(&joiner), joiner),
+            "a pending joiner is not admitted twice"
+        );
+        assert_eq!(cm.get_reserved_connections(), 1);
+    }
+
+    /// #6247: refusals are counted under the bound that made them.
+    #[test]
+    fn unreachable_joiner_admission_counts_each_refusal_by_cause() {
+        let cm = make_connection_manager(Some(make_addr(9400)), 1, 8, true);
+        let kp = TransportKeypair::new();
+        for i in 0..5u8 {
+            let addr = public_addr(5, i + 1, 1000);
+            cm.add_connection(
+                Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            );
+        }
+        let known = public_addr(5, 1, 1000);
+        assert!(!cm.should_accept_unreachable_joiner(Location::from_address(&known), known));
+        let first = public_addr(6, 1, 1000);
+        assert!(cm.should_accept_unreachable_joiner(Location::from_address(&first), first));
+        let second = public_addr(6, 2, 1000);
+        assert!(!cm.should_accept_unreachable_joiner(Location::from_address(&second), second));
+        assert_eq!(
+            cm.unreachable_joiner_counts(),
+            UnreachableJoinerCounts {
+                admitted: 1,
+                admitted_unreachable: 1,
+                admitted_rejected: 0,
+                refused_known: 1,
+                refused_ceiling: 1,
+                refused_source: 0,
+                refused_rate: 0,
+            }
+        );
+    }
+
+    /// #6247: IPv6 joiners are grouped by /48 for the source bound (one
+    /// subscriber commonly holds a whole /48 or /56), and an IPv4-mapped IPv6
+    /// address counts as its IPv4 address.
+    #[test]
+    fn unreachable_joiner_source_groups_ipv6_by_48_and_maps_ipv4() {
+        let v6 = |s: &str| -> SocketAddr { format!("[{s}]:1000").parse().unwrap() };
+        assert_eq!(
+            JoinerSource::of(v6("2001:db8:1:aaaa::1")),
+            JoinerSource::of(v6("2001:db8:1:bbbb::2")),
+            "two /64s of one /48 are one source"
+        );
+        assert_ne!(
+            JoinerSource::of(v6("2001:db8:1::1")),
+            JoinerSource::of(v6("2001:db8:2::1")),
+            "two /48s are two sources"
+        );
+        assert_eq!(
+            JoinerSource::of(v6("::ffff:203.0.3.7")),
+            JoinerSource::of(public_addr(3, 7, 1000)),
+            "an IPv4-mapped address is its IPv4 source"
+        );
+
+        let cm = make_connection_manager(Some(make_addr(9500)), 1, 40, true);
+        let kp = TransportKeypair::new();
+        for addr in [v6("2001:db8:1:aaaa::1"), v6("2001:db8:1:bbbb::2")] {
+            cm.add_connection(
+                Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            );
+        }
+        let same_48 = v6("2001:db8:1:cccc::3");
+        assert!(!cm.should_accept_unreachable_joiner(Location::from_address(&same_48), same_48));
+        let other_48 = v6("2001:db8:2::1");
+        assert!(cm.should_accept_unreachable_joiner(Location::from_address(&other_48), other_48));
+        assert_eq!(cm.unreachable_joiner_counts().refused_source, 1);
+    }
+
+    /// #6247: an IPv4-mapped loopback address is loopback, so it is exempt
+    /// from the per-source bound like a plain loopback address.
+    #[test]
+    fn unreachable_joiner_admission_treats_mapped_loopback_as_loopback() {
+        let cm = make_connection_manager(Some(make_addr(9600)), 1, 40, true);
+        let kp = TransportKeypair::new();
+        let mapped =
+            |port: u16| -> SocketAddr { format!("[::ffff:127.0.0.1]:{port}").parse().unwrap() };
+        for port in [9601, 9602, 9603] {
+            let addr = mapped(port);
+            cm.add_connection(
+                Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            );
+        }
+        let joiner = mapped(9604);
+        assert!(cm.should_accept_unreachable_joiner(Location::from_address(&joiner), joiner));
+    }
+
+    /// #6247: at most `max_connections / UNREACHABLE_JOINER_ADMISSIONS_DIVISOR`
+    /// admissions per window; the next window admits again.
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_joiner_admission_is_rate_limited_per_window() {
+        let cm = make_connection_manager(Some(make_addr(9700)), 1, 20, true);
+        assert_eq!(
+            20 / UNREACHABLE_JOINER_ADMISSIONS_DIVISOR,
+            2,
+            "test assumes 2"
+        );
+        for b in 1..=2u8 {
+            let addr = public_addr(7, b, 1000);
+            assert!(cm.should_accept_unreachable_joiner(Location::from_address(&addr), addr));
+        }
+        let third = public_addr(7, 3, 1000);
+        assert!(!cm.should_accept_unreachable_joiner(Location::from_address(&third), third));
+        assert_eq!(cm.unreachable_joiner_counts().refused_rate, 1);
+        tokio::time::advance(UNREACHABLE_JOINER_REPORT_WINDOW + Duration::from_secs(1)).await;
+        assert!(
+            cm.should_accept_unreachable_joiner(Location::from_address(&third), third),
+            "a new window admits again"
+        );
+    }
+
+    /// #6247: a reservation older than `PENDING_RESERVATION_TTL` does not
+    /// count toward the fill ceiling.
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_joiner_admission_ignores_stale_reservations() {
+        let cm = make_connection_manager(Some(make_addr(9800)), 1, 8, true);
+        let kp = TransportKeypair::new();
+        for i in 0..5u8 {
+            let addr = public_addr(8, i + 1, 1000);
+            cm.add_connection(
+                Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            );
+        }
+        // Ceiling 6: five open plus this reservation reach it while it is live.
+        let stale = public_addr(9, 1, 1000);
+        cm.inject_reservation(stale, Location::from_address(&stale), Instant::now());
+        let joiner = public_addr(9, 2, 1000);
+        assert!(!cm.should_accept_unreachable_joiner(Location::from_address(&joiner), joiner));
+        tokio::time::advance(PENDING_RESERVATION_TTL + Duration::from_secs(1)).await;
+        assert!(
+            cm.should_accept_unreachable_joiner(Location::from_address(&joiner), joiner),
+            "a stale reservation still counted toward the ceiling"
+        );
+    }
+
+    /// #6247: reports accumulate within the window, restart after it, and a
+    /// flood of addresses cannot grow the table past its bound.
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_joiner_reports_expire_and_stay_bounded() {
+        let cm = make_connection_manager(Some(make_addr(9900)), 1, 40, true);
+        let joiner = public_addr(10, 1, 1000);
+        for n in 1..=UNREACHABLE_JOINER_MIN_REPORTS {
+            assert_eq!(cm.record_unreachable_joiner_report(joiner), n);
+        }
+        tokio::time::advance(UNREACHABLE_JOINER_REPORT_WINDOW + Duration::from_secs(1)).await;
+        assert_eq!(
+            cm.record_unreachable_joiner_report(joiner),
+            1,
+            "reports older than the window are forgotten"
+        );
+        for i in 0..(UNREACHABLE_JOINER_MAX_TRACKED as u32 + 10) {
+            let addr = SocketAddr::from((std::net::Ipv4Addr::from(0xC633_0000 + i), 1000));
+            cm.record_unreachable_joiner_report(addr);
+        }
+        assert!(cm.unreachable_joiners.lock().reports.len() <= UNREACHABLE_JOINER_MAX_TRACKED);
+    }
+
+    /// #6247: an admission clears the joiner's reports, so a later relapse
+    /// starts counting from zero.
+    #[test]
+    fn unreachable_joiner_admission_clears_reports() {
+        let cm = make_connection_manager(Some(make_addr(9950)), 1, 40, true);
+        let joiner = public_addr(11, 1, 1000);
+        for _ in 0..UNREACHABLE_JOINER_MIN_REPORTS {
+            cm.record_unreachable_joiner_report(joiner);
+        }
+        assert!(cm.should_accept_unreachable_joiner(Location::from_address(&joiner), joiner));
+        assert!(
+            !cm.unreachable_joiners.lock().reports.contains_key(&joiner),
+            "an admission must clear the joiner's reports"
+        );
+        // Now a pending ring peer, so further reports are not counted at all.
+        assert_eq!(cm.record_unreachable_joiner_report(joiner), 0);
+    }
+
+    /// #6247: a joiner that is already a ring peer of this node is not
+    /// stranded, so its failed punches are not counted.
+    #[test]
+    fn unreachable_joiner_reports_skip_existing_ring_peers() {
+        let cm = make_connection_manager(Some(make_addr(9960)), 1, 40, true);
+        let peer = public_addr(12, 1, 1000);
+        cm.add_connection(
+            Location::from_address(&peer),
+            peer,
+            TransportKeypair::new().public().clone(),
+            false,
+        );
+        assert_eq!(cm.record_unreachable_joiner_report(peer), 0);
+        assert!(!cm.unreachable_joiners.lock().reports.contains_key(&peer));
+    }
+
+    /// #6247: the report window runs from the most recent report, so a joiner
+    /// that retries every few minutes keeps accumulating.
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_joiner_report_window_slides() {
+        let cm = make_connection_manager(Some(make_addr(9970)), 1, 40, true);
+        let joiner = public_addr(12, 2, 1000);
+        let step = UNREACHABLE_JOINER_REPORT_WINDOW * 2 / 3;
+        assert_eq!(cm.record_unreachable_joiner_report(joiner), 1);
+        tokio::time::advance(step).await;
+        assert_eq!(cm.record_unreachable_joiner_report(joiner), 2);
+        tokio::time::advance(step).await;
+        assert_eq!(
+            cm.record_unreachable_joiner_report(joiner),
+            3,
+            "reports less than a window apart must keep counting"
+        );
+    }
+
+    /// #6247: a reservation whose peer location is not recorded yet (an
+    /// admission between its reservation and `record_pending_location`, or a
+    /// normal-path reservation) still counts toward its source.
+    #[test]
+    fn unreachable_joiner_source_bound_counts_bare_reservations() {
+        let cm = make_connection_manager(Some(make_addr(9980)), 1, 40, true);
+        for port in [1000, 1001] {
+            let addr = public_addr(12, 3, port);
+            cm.inject_reservation(addr, Location::from_address(&addr), Instant::now());
+        }
+        let joiner = public_addr(12, 3, 1002);
+        assert!(
+            !cm.should_accept_unreachable_joiner(Location::from_address(&joiner), joiner),
+            "two reservations from one source must fill its bound"
+        );
+        assert_eq!(cm.unreachable_joiner_counts().refused_source, 1);
+    }
+
+    /// #6735: one non-loopback source cannot exhaust the global fallback rate
+    /// window by repeatedly admitting and dropping its own connection: it is
+    /// capped at `UNREACHABLE_JOINER_PER_SOURCE` admissions per window across
+    /// both causes even when its live connection count returns to zero, leaving
+    /// the rest of the gateway's window open for honest sources.
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_joiner_source_rate_cap_survives_disconnect_cycling() {
+        // max_connections = 60 -> ceiling = 45, global rate_cap = 6,
+        // rejected_rate_cap = 3 (> UNREACHABLE_JOINER_PER_SOURCE = 2, so the
+        // per-source cap is strictly decoupled from the RepeatedRejected sub-cap).
+        let cm = make_connection_manager(Some(make_addr(9985)), 1, 60, true);
+        for port in [1000u16, 1001] {
+            let addr = public_addr(13, 1, port);
+            assert!(cm.should_accept_first_hop_fallback(
+                Location::from_address(&addr),
+                addr,
+                FirstHopFallbackCause::RepeatedRejected,
+            ));
+            // Drop immediately so live + pending for this source returns to 0.
+            cm.clear_pending_reservations_for(&[addr]);
+            cm.location_for_peer.write().remove(&addr);
+        }
+        // 3rd attempt from the SAME source in the same window must be refused
+        // for BOTH RepeatedRejected and UnreachableAcceptor (cross-cause source
+        // accounting), even though live + pending for that source is 0.
+        let third_same_source = public_addr(13, 1, 1002);
+        assert!(
+            !cm.should_accept_first_hop_fallback(
+                Location::from_address(&third_same_source),
+                third_same_source,
+                FirstHopFallbackCause::RepeatedRejected,
+            ),
+            "one source must not burn more than UNREACHABLE_JOINER_PER_SOURCE admissions per window"
+        );
+        assert!(
+            !cm.should_accept_first_hop_fallback(
+                Location::from_address(&third_same_source),
+                third_same_source,
+                FirstHopFallbackCause::UnreachableAcceptor,
+            ),
+            "source_admissions cap must apply across both fallback causes"
+        );
+        assert_eq!(cm.unreachable_joiner_counts().refused_source, 2);
+        // Another honest source still has room in the global rate window (2/6 used).
+        let honest = public_addr(13, 2, 1000);
+        assert!(cm.should_accept_first_hop_fallback(
+            Location::from_address(&honest),
+            honest,
+            FirstHopFallbackCause::UnreachableAcceptor,
+        ));
+        assert_eq!(cm.unreachable_joiner_counts().admitted, 3);
+        assert_eq!(cm.unreachable_joiner_counts().admitted_rejected, 2);
+        assert_eq!(cm.unreachable_joiner_counts().admitted_unreachable, 1);
+
+        // After the 10-minute window rolls over, source_admissions must be
+        // cleared so the source gets a full fresh UNREACHABLE_JOINER_PER_SOURCE
+        // (2) quota, not just 1 call while !window_active, and is capped again
+        // on the 3rd attempt.
+        tokio::time::advance(UNREACHABLE_JOINER_REPORT_WINDOW + Duration::from_secs(1)).await;
+        for port in [1002u16, 1003] {
+            let addr = public_addr(13, 1, port);
+            assert!(
+                cm.should_accept_first_hop_fallback(
+                    Location::from_address(&addr),
+                    addr,
+                    FirstHopFallbackCause::RepeatedRejected,
+                ),
+                "post-rollover admission on port {port} must succeed (proves source_admissions cleared)"
+            );
+            cm.clear_pending_reservations_for(&[addr]);
+            cm.location_for_peer.write().remove(&addr);
+        }
+        let rollover_third = public_addr(13, 1, 1004);
+        assert!(
+            !cm.should_accept_first_hop_fallback(
+                Location::from_address(&rollover_third),
+                rollover_third,
+                FirstHopFallbackCause::RepeatedRejected,
+            ),
+            "3rd admission from the same source in the new window must be refused again"
+        );
+        assert_eq!(cm.unreachable_joiner_counts().refused_source, 3);
+    }
+
+    /// #6735: one source cycling ephemeral ports past `UNREACHABLE_JOINER_MAX_TRACKED`
+    /// evicts its own oldest entries first and cannot evict an honest joiner's
+    /// (or 2-peer CGNAT source's) accumulated reports; equal-count sources break
+    /// ties by oldest entry timestamp, and equal-timestamp victims break ties
+    /// deterministically by `SocketAddr`.
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_joiner_reports_evict_largest_source_first() {
+        let cm = make_connection_manager(Some(make_addr(9990)), 1, 40, true);
+        // Two honest peers sharing one CGNAT IPv4 (count = 2 > 1) so the
+        // `count > 1` comparator must genuinely choose the larger flooding
+        // source over the smaller honest multi-peer source.
+        let honest_a = public_addr(14, 1, 1000);
+        let honest_b = public_addr(14, 1, 1001);
+        assert_eq!(cm.record_unreachable_joiner_report(honest_a), 1);
+        assert_eq!(cm.record_unreachable_joiner_report(honest_a), 2);
+        assert_eq!(cm.record_unreachable_joiner_report(honest_b), 1);
+        assert_eq!(cm.record_unreachable_joiner_report(honest_b), 2);
+        tokio::time::advance(Duration::from_secs(5)).await;
+
+        // One noisy IPv4 cycles UNREACHABLE_JOINER_MAX_TRACKED + 50 ports.
+        for port in 1000u16..(1000 + UNREACHABLE_JOINER_MAX_TRACKED as u16 + 50) {
+            let noisy = public_addr(14, 2, port);
+            cm.record_unreachable_joiner_report(noisy);
+        }
+        assert!(cm.unreachable_joiners.lock().reports.len() <= UNREACHABLE_JOINER_MAX_TRACKED);
+        // Both honest CGNAT peers' 2 prior reports survived, so their next reports reach 3.
+        assert_eq!(
+            cm.record_unreachable_joiner_report(honest_a),
+            UNREACHABLE_JOINER_MIN_REPORTS,
+            "port-cycling flood from a larger source must not evict a smaller multi-peer source's reports"
+        );
+        assert_eq!(
+            cm.record_unreachable_joiner_report(honest_b),
+            UNREACHABLE_JOINER_MIN_REPORTS,
+            "second peer of the honest CGNAT source must also survive eviction"
+        );
+
+        // Equal-count tie-breaker: two sources with equal entry counts (512 each)
+        // must evict the older source first, and within the same timestamp pick
+        // the lexicographically smallest SocketAddr deterministically.
+        let cm_tie = make_connection_manager(Some(make_addr(9989)), 1, 40, true);
+        let half = UNREACHABLE_JOINER_MAX_TRACKED / 2;
+        for port in 2000u16..(2000 + half as u16) {
+            cm_tie.record_unreachable_joiner_report(public_addr(14, 3, port));
+        }
+        tokio::time::advance(Duration::from_secs(5)).await;
+        for port in 2000u16..(2000 + half as u16) {
+            cm_tie.record_unreachable_joiner_report(public_addr(14, 4, port));
+        }
+        tokio::time::advance(Duration::from_secs(5)).await;
+        // Trigger one eviction with a fresh 3rd source: older source (14, 3)
+        // must lose its lexicographically smallest equal-timestamp entry (port 2000),
+        // while newer equal-count source (14, 4) loses nothing.
+        cm_tie.record_unreachable_joiner_report(public_addr(14, 5, 2000));
+        {
+            let guard = cm_tie.unreachable_joiners.lock();
+            assert!(
+                !guard.reports.contains_key(&public_addr(14, 3, 2000)),
+                "older equal-count source must lose its smallest equal-timestamp SocketAddr first"
+            );
+            assert!(
+                guard.reports.contains_key(&public_addr(14, 3, 2001)),
+                "non-victim entry of older equal-count source must remain"
+            );
+            assert!(
+                guard.reports.contains_key(&public_addr(14, 4, 2000)),
+                "newer equal-count source must not be evicted before the older source"
+            );
+        }
+
+        // Same fair eviction across IPv6 /64s within one /48 prefix.
+        let cm_v6 = make_connection_manager(Some(make_addr(9991)), 1, 40, true);
+        let honest_v6: SocketAddr = "[2001:db8:a:1::1]:1000".parse().unwrap();
+        assert_eq!(cm_v6.record_unreachable_joiner_report(honest_v6), 1);
+        assert_eq!(cm_v6.record_unreachable_joiner_report(honest_v6), 2);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        for subnet in 0..(UNREACHABLE_JOINER_MAX_TRACKED + 20) {
+            let noisy_v6: SocketAddr = format!("[2001:db8:b:{subnet:x}::1]:1000").parse().unwrap();
+            cm_v6.record_unreachable_joiner_report(noisy_v6);
+        }
+        assert_eq!(
+            cm_v6.record_unreachable_joiner_report(honest_v6),
+            UNREACHABLE_JOINER_MIN_REPORTS,
+            "IPv6 /48 cycling /64s must not evict another /48's reports"
+        );
+    }
+
+    /// #6735: loopback and IPv4-mapped loopback stay exempt from `source_admissions`
+    /// past `UNREACHABLE_JOINER_PER_SOURCE` (so multi-node loopback sims work),
+    /// while an IPv6 /48 cycling disconnects across distinct /64s is capped at 2.
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_joiner_source_rate_cap_exempts_loopback_and_groups_ipv6_48() {
+        // max_connections = 60 -> ceiling = 45, global rate_cap = 6, rejected_rate_cap = 3.
+        let cm = make_connection_manager(Some(make_addr(9992)), 1, 60, true);
+        for port in [1001u16, 1002, 1003] {
+            let addr = make_addr(port);
+            assert!(
+                cm.should_accept_first_hop_fallback(
+                    Location::from_address(&addr),
+                    addr,
+                    FirstHopFallbackCause::RepeatedRejected,
+                ),
+                "loopback admission #{port} must be exempt from per-source window cap"
+            );
+        }
+        // IPv4-mapped loopback also stays exempt past UNREACHABLE_JOINER_PER_SOURCE.
+        for port in [2001u16, 2002, 2003] {
+            let addr: SocketAddr = format!("[::ffff:127.0.0.1]:{port}").parse().unwrap();
+            assert!(
+                cm.should_accept_first_hop_fallback(
+                    Location::from_address(&addr),
+                    addr,
+                    FirstHopFallbackCause::UnreachableAcceptor,
+                ),
+                "IPv4-mapped loopback admission #{port} must be exempt from per-source window cap"
+            );
+        }
+
+        // IPv6 /48 cycling disconnects across distinct /64s is capped at 2 per window.
+        let cm_v6 = make_connection_manager(Some(make_addr(9993)), 1, 60, true);
+        for s in [1u16, 2] {
+            let addr: SocketAddr = format!("[2001:db8:42:{s}::1]:1000").parse().unwrap();
+            assert!(cm_v6.should_accept_first_hop_fallback(
+                Location::from_address(&addr),
+                addr,
+                FirstHopFallbackCause::RepeatedRejected,
+            ));
+            cm_v6.clear_pending_reservations_for(&[addr]);
+            cm_v6.location_for_peer.write().remove(&addr);
+        }
+        let third_v6: SocketAddr = "[2001:db8:42:3::1]:1000".parse().unwrap();
+        assert!(!cm_v6.should_accept_first_hop_fallback(
+            Location::from_address(&third_v6),
+            third_v6,
+            FirstHopFallbackCause::RepeatedRejected,
+        ));
+        assert_eq!(cm_v6.unreachable_joiner_counts().refused_source, 1);
+    }
+
+    /// #6735: `RepeatedRejected` is capped at `(rate_cap / 2).max(1)` per
+    /// window so saturation traffic cannot starve #6247 (`UnreachableAcceptor`)
+    /// joiners of the shared window.
+    #[tokio::test(start_paused = true)]
+    async fn first_hop_fallback_reserves_half_of_rate_cap_for_unreachable_acceptors() {
+        // max_connections = 40 -> global rate_cap = 4, rejected_rate_cap = 2.
+        let cm = make_connection_manager(Some(make_addr(9994)), 1, 40, true);
+        for i in 1u8..=2 {
+            let addr = public_addr(15, i, 1000);
+            assert!(cm.should_accept_first_hop_fallback(
+                Location::from_address(&addr),
+                addr,
+                FirstHopFallbackCause::RepeatedRejected,
+            ));
+        }
+        // 3rd RepeatedRejected from a fresh source must hit the sub-cap.
+        let third_rej = public_addr(15, 3, 1000);
+        assert!(!cm.should_accept_first_hop_fallback(
+            Location::from_address(&third_rej),
+            third_rej,
+            FirstHopFallbackCause::RepeatedRejected,
+        ));
+        assert_eq!(cm.unreachable_joiner_counts().refused_rate, 1);
+
+        // #6247 UnreachableAcceptor still has the remaining 2 slots of rate_cap = 4.
+        for i in 4u8..=5 {
+            let addr = public_addr(15, i, 1000);
+            assert!(cm.should_accept_first_hop_fallback(
+                Location::from_address(&addr),
+                addr,
+                FirstHopFallbackCause::UnreachableAcceptor,
+            ));
+        }
+        // 5th total admission hits the global rate_cap.
+        let sixth = public_addr(15, 6, 1000);
+        assert!(!cm.should_accept_first_hop_fallback(
+            Location::from_address(&sixth),
+            sixth,
+            FirstHopFallbackCause::UnreachableAcceptor,
+        ));
+        assert_eq!(cm.unreachable_joiner_counts().refused_rate, 2);
+
+        // Window rollover resets rejected_admitted_in_window so the full
+        // rejected_rate_cap (2) is available in the new window (not just 1 call
+        // while !window_active) and the 3rd RepeatedRejected is refused again.
+        tokio::time::advance(UNREACHABLE_JOINER_REPORT_WINDOW + Duration::from_secs(1)).await;
+        for addr in [third_rej, public_addr(15, 7, 1000)] {
+            assert!(
+                cm.should_accept_first_hop_fallback(
+                    Location::from_address(&addr),
+                    addr,
+                    FirstHopFallbackCause::RepeatedRejected,
+                ),
+                "post-rollover RepeatedRejected admission for {addr} must succeed"
+            );
+        }
+        let rollover_third_rej = public_addr(15, 8, 1000);
+        assert!(
+            !cm.should_accept_first_hop_fallback(
+                Location::from_address(&rollover_third_rej),
+                rollover_third_rej,
+                FirstHopFallbackCause::RepeatedRejected,
+            ),
+            "3rd RepeatedRejected in the new window must hit the sub-cap again"
+        );
+        assert_eq!(cm.unreachable_joiner_counts().refused_rate, 3);
+    }
+
     /// Regression for the `add_connection` atomicity refactor's cap-bypass
     /// semantics (rule-review coverage-gap warning): a STALE `location_for_peer`
     /// entry with NO matching established `connections_by_location` entry (a
@@ -7610,8 +8988,9 @@ mod tests {
         let promote = fn_body(LIFECYCLE_SRC, "async fn promote_existing_connection(");
         let successful = fn_body(LIFECYCLE_SRC, "async fn handle_successful_connection(");
         assert!(
-            // Without `self`: rustfmt may break the call before the dot.
-            code_calls(connect_peer, ".promote_existing_connection(peer_addr"),
+            // Without `self` or arguments: rustfmt may wrap before the dot or
+            // after the opening paren.
+            code_calls(connect_peer, ".promote_existing_connection("),
             "handle_connect_peer must promote an existing connection through \
              promote_existing_connection, which holds the transient-promotion gate"
         );
@@ -10340,6 +11719,198 @@ mod tests {
         assert!(
             !take_captured.iter().any(|line| line.starts_with("WARN ")),
             "take_pending_reservation must not warn when absent; captured: {take_captured:?}"
+        );
+    }
+
+    #[test]
+    fn test_prune_alive_without_location_cleans_stale_ready_peer() {
+        let cm = make_connection_manager_with_readiness(Some(make_addr(8000)), 1, 10, false, 2);
+        let transient_addr = make_addr(9601);
+
+        // Simulate a ReadyState arriving on an unpromoted/transient link.
+        cm.mark_peer_ready(transient_addr);
+        assert!(cm.is_marked_ready(transient_addr));
+
+        // Tearing down the connection must clear ready_peers even when the peer
+        // never had an entry in location_for_peer.
+        cm.prune_alive_connection(transient_addr);
+        assert!(
+            !cm.is_marked_ready(transient_addr),
+            "prune_alive_connection must clear stale ready_peers entry without location mapping"
+        );
+    }
+
+    #[test]
+    fn test_add_connection_replaced_key_clears_stale_ready_state() {
+        let cm = make_connection_manager_with_readiness(Some(make_addr(8000)), 1, 10, false, 2);
+        let addr = make_addr(9602);
+        let key1 = TransportKeypair::new();
+        let key2 = TransportKeypair::new();
+
+        cm.add_connection(Location::new(0.25), addr, key1.public().clone(), false);
+        cm.mark_peer_ready(addr);
+        assert!(cm.is_marked_ready(addr));
+
+        // A different peer key taking over the same address must not inherit
+        // the replaced peer's readiness.
+        let outcome =
+            cm.add_connection_detailed(Location::new(0.25), addr, key2.public().clone(), false);
+        assert_eq!(outcome, RingAddOutcome::ReplacedKey);
+        assert!(
+            !cm.is_marked_ready(addr),
+            "ReplacedKey must clear stale ready_peers entry"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_acceptor_reliability_resets_expired_counts_on_new_outcome() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 1, 10, false);
+        let acceptor = make_addr(9603);
+        let t0 = Instant::now();
+
+        for _ in 0..5 {
+            cm.record_acceptor_outcome(acceptor, false, t0);
+        }
+
+        // Advance past TTL without running periodic cleanup first.
+        let t1 = t0 + ConnectionManager::ACCEPTOR_STATS_TTL + Duration::from_secs(1);
+        cm.record_acceptor_outcome(acceptor, true, t1);
+
+        // Expected fresh window: (1 + 1) / (1 + 2) = 2/3, not (1 + 1) / (6 + 2) = 2/8.
+        let rel = cm.peer_acceptor_reliability(acceptor, t1);
+        assert!(
+            (rel - (2.0 / 3.0)).abs() < 1e-9,
+            "expired acceptor counts must reset on a new outcome (got {rel})"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_acceptor_reliability_cap_evicts_expired_then_oldest() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 1, 10, false);
+        let cap = ConnectionManager::ACCEPTOR_STATS_MAX_ENTRIES;
+        let t0 = Instant::now();
+        let addr_of = |i: usize| -> SocketAddr {
+            SocketAddr::from(([10, 80, (i / 256) as u8, (i % 256) as u8], 9000))
+        };
+
+        // Record one entry at t0, then advance 10 seconds and fill the rest of
+        // the cap so `addr_of(0)` is the oldest entry.
+        cm.record_acceptor_outcome(addr_of(0), true, t0);
+        let t1 = t0 + Duration::from_secs(10);
+        for i in 1..cap {
+            cm.record_acceptor_outcome(addr_of(i), true, t1);
+        }
+        assert_eq!(cm.acceptor_reliability.read().len(), cap);
+
+        // Updating an already-tracked peer at capacity must not evict anyone.
+        cm.record_acceptor_outcome(addr_of(1), false, t1 + Duration::from_secs(1));
+        assert_eq!(cm.acceptor_reliability.read().len(), cap);
+        assert!(cm.acceptor_reliability.read().contains_key(&addr_of(0)));
+
+        // Inserting a brand-new peer when all entries are fresh evicts the
+        // oldest `last_updated` entry (`addr_of(0)`).
+        let fresh_new = addr_of(cap);
+        let t2 = t1 + Duration::from_secs(2);
+        cm.record_acceptor_outcome(fresh_new, true, t2);
+        {
+            let map = cm.acceptor_reliability.read();
+            assert_eq!(map.len(), cap);
+            assert!(
+                !map.contains_key(&addr_of(0)),
+                "oldest fresh acceptor must be evicted at capacity"
+            );
+            assert!(map.contains_key(&fresh_new));
+            assert!(map.contains_key(&addr_of(1)));
+        }
+
+        // Advance so `addr_of(2..cap)` at t1 expire while `addr_of(1)` and
+        // `fresh_new` remain fresh: inserting another new peer must sweep the
+        // expired entries first and spare the fresh ones.
+        let t3 = t1 + ConnectionManager::ACCEPTOR_STATS_TTL;
+        let another_new = addr_of(cap + 1);
+        cm.record_acceptor_outcome(another_new, true, t3);
+        let map = cm.acceptor_reliability.read();
+        assert_eq!(
+            map.len(),
+            3,
+            "all expired entries must be swept at capacity, leaving only the 3 fresh peers"
+        );
+        assert!(map.contains_key(&addr_of(1)), "fresh peer must survive");
+        assert!(map.contains_key(&fresh_new), "fresh peer must survive");
+        assert!(map.contains_key(&another_new));
+        assert!(
+            !map.contains_key(&addr_of(2)),
+            "expired peers must be swept before evicting fresh ones"
+        );
+        assert!(
+            !map.contains_key(&addr_of(3)),
+            "all expired peers must be swept, not only the smallest key"
+        );
+    }
+
+    #[test]
+    fn test_concurrent_add_and_prune_leaves_no_orphaned_per_peer_state() {
+        use std::sync::Barrier;
+
+        let cm = Arc::new(make_connection_manager(Some(make_addr(8000)), 1, 20, false));
+        let addr = make_addr(9610);
+        let key = TransportKeypair::new();
+        let pub_key = key.public().clone();
+        let mut observed_pruned = 0usize;
+
+        for round in 0..200 {
+            let start = Arc::new(Barrier::new(2));
+            let cm_add = Arc::clone(&cm);
+            let s_add = Arc::clone(&start);
+            let pk = pub_key.clone();
+            let cm_prune = Arc::clone(&cm);
+            let s_prune = Arc::clone(&start);
+            // Alternate spawn order across rounds so neither thread is
+            // systematically biased to release the barrier first on 1-2 vCPU runners.
+            let (t1, t2) = if round % 2 == 0 {
+                (
+                    std::thread::spawn(move || {
+                        s_add.wait();
+                        cm_add.add_connection(Location::new(0.4), addr, pk, false);
+                    }),
+                    std::thread::spawn(move || {
+                        s_prune.wait();
+                        cm_prune.prune_alive_connection(addr);
+                    }),
+                )
+            } else {
+                (
+                    std::thread::spawn(move || {
+                        s_prune.wait();
+                        cm_prune.prune_alive_connection(addr);
+                    }),
+                    std::thread::spawn(move || {
+                        s_add.wait();
+                        cm_add.add_connection(Location::new(0.4), addr, pk, false);
+                    }),
+                )
+            };
+            t1.join().expect("worker 1");
+            t2.join().expect("worker 2");
+
+            // Check invariant directly WITHOUT calling a cleanup prune first:
+            // whenever the peer is not in the ring, neither connected_since nor
+            // peer_health may retain an orphaned entry from a racing add.
+            if !cm.is_in_ring(addr) {
+                observed_pruned += 1;
+                assert!(
+                    cm.connected_since(addr).is_none(),
+                    "orphaned connected_since entry left after racing add + prune"
+                );
+                assert!(
+                    !cm.peer_health.lock().stats.contains_key(&addr),
+                    "orphaned peer_health entry left after racing add + prune"
+                );
+            }
+        }
+        assert!(
+            observed_pruned > 0,
+            "test must observe at least one round ending with peer pruned"
         );
     }
 }

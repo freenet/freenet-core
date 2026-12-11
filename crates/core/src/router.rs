@@ -296,8 +296,9 @@ pub(crate) struct NetworkEfficiencyV1 {
     /// subscribed, recent-but-unsubscribed.
     pub evict_n: [[u64; STATE_SIZE_BUCKET_COUNT]; 3],
     pub evict_b: [[u64; STATE_SIZE_BUCKET_COUNT]; 3],
-    /// Monotonic actual eviction victims by byte-budget zero-demand,
-    /// byte-budget in-use, and cost-pressure reason × state-size bucket.
+    /// Monotonic actual eviction victims by hard-axis zero-demand (disk,
+    /// resident memory, or Tier-0 contract count), hard-axis in-use, and
+    /// ongoing cost-pressure reason x state-size bucket.
     pub vict_n: [[u64; STATE_SIZE_BUCKET_COUNT]; 3],
     pub vict_b: [[u64; STATE_SIZE_BUCKET_COUNT]; 3],
     /// Per cost axis: total rate, floor, max attributed rate, max eligible
@@ -756,6 +757,20 @@ pub(crate) struct RouterSnapshotInfo {
     /// elsewhere). Populated by `Ring` on the snapshot cadence; `None` until the
     /// ring is built. Per-node aggregate scalar (current gauge, not monotonic).
     pub phantom_in_use_contracts: Option<u64>,
+    /// Contracts with a downstream subscriber that are not in the hosting
+    /// cache. A node registers a downstream subscriber only for a contract it
+    /// hosts, so this should read 0. Per-node current gauge, populated by
+    /// `Ring` on the snapshot cadence.
+    pub in_use_unhosted_contracts: Option<u64>,
+    /// Relayed SUBSCRIBEs that registered no downstream subscriber, by cause,
+    /// at most one per request: the contract-handler lane was overloaded, the
+    /// node could not host the contract (state or code missing or
+    /// mismatched), or the contract was evicted during the registration.
+    /// Monotonic per-node counters, populated by `Ring` on the snapshot
+    /// cadence.
+    pub subscribe_unadmitted_overload_total: Option<u64>,
+    pub subscribe_unadmitted_cannot_host_total: Option<u64>,
+    pub subscribe_unadmitted_evicted_total: Option<u64>,
     /// Terminal advertisement-consult counters (hosting redesign piece C,
     /// #4646; exported to central telemetry per #4658), populated by `Ring`
     /// from the per-node `network_status` singleton on the snapshot cadence.
@@ -1103,6 +1118,9 @@ pub(crate) struct RouterSnapshotInfo {
     /// `None` until the ring's snapshot task populates them.
     pub stream_recv_aborts_inactivity_total: Option<u64>,
     pub stream_recv_aborts_cancelled_total: Option<u64>,
+    /// Receiver aborts for a stream below its minimum progress rate; recorded
+    /// in transport `StreamHandle::assemble`, like `*_inactivity_total`.
+    pub stream_recv_aborts_below_min_rate_total: Option<u64>,
     pub stream_recv_aborts_claim_timeout_total: Option<u64>,
     pub stream_recv_aborts_deserialize_total: Option<u64>,
     pub stream_send_aborts_cwnd_total: Option<u64>,
@@ -1131,11 +1149,13 @@ pub(crate) struct RouterSnapshotInfo {
     pub relayed_subscribes_total: Option<u64>,
     pub relayed_updates_total: Option<u64>,
     /// Connect-event emission counters (aggregate precursor to retiring the
-    /// per-event `connect_connected` / `connect_rejected` firehose), populated by
-    /// `Ring` on the snapshot cadence. The per-event emission is NOT retired yet
-    /// (a downstream dashboard likely still consumes it — see the increment-site
-    /// TODO); these additive counters make a future retirement net-negative.
-    /// Monotonic lifetime totals. `None` until the ring's snapshot task populates.
+    /// per-event `connect_connected` / `connect_rejected` stream), populated by
+    /// `Ring` on the snapshot cadence. Since #6707, `connect_accepts_emitted`
+    /// counts newly established ring connections rather than `ConnectMsg::Response`
+    /// messages, so expect a step-down across that release boundary. The
+    /// per-event emission is NOT retired yet (a downstream dashboard still
+    /// consumes it; see the increment-site TODO). Monotonic lifetime totals.
+    /// `None` until the ring's snapshot task populates.
     pub connect_accepts_emitted: Option<u64>,
     pub connect_rejects_emitted: Option<u64>,
     /// Bootstrap-acceptance-churn counters (#4787): a restarted node's
@@ -1482,6 +1502,120 @@ pub(crate) struct RouterSnapshotInfo {
     pub link_loss_priced_decisions_total: Option<u64>,
     #[serde(default)]
     pub link_loss_changed_picks_total: Option<u64>,
+    /// Ring entries with no transport removed through the full prune path
+    /// (#6666), by any cause. Appended last with `serde(default)`.
+    #[serde(default)]
+    pub ghost_ring_entries_removed_total: Option<u64>,
+    /// The part of `ghost_ring_entries_removed_total` removed by the periodic
+    /// sweep (nothing dialled the entry); the rest followed a failed UDP
+    /// dial or a connection under another key promoted at the entry's
+    /// address. Appended last with `serde(default)`.
+    #[serde(default)]
+    pub ghost_ring_entries_removed_by_sweep_total: Option<u64>,
+    /// Cumulative passive transit hosting offers declined by the unified
+    /// decision without displacing subscribed or higher-value incumbents
+    /// (#4735, #6636). Appended last with `serde(default)`: the event log is
+    /// bincode, so field order is wire order.
+    #[serde(default)]
+    pub hosting_offer_declined_total: Option<u64>,
+    /// Currently installed Tier-0 (unsubscribed) hosted-contract count ceiling
+    /// (`DEFAULT_MAX_TIER0_HOSTED_CONTRACTS` = 8,192 in steady state; higher
+    /// while an over-bound node paces down). Appended last with `serde(default)`.
+    #[serde(default)]
+    pub hosting_tier0_count_cap: Option<u64>,
+    /// Current count of unsubscribed (Tier 0) hosted contracts counted against
+    /// `hosting_tier0_count_cap`. Subscribed (Tier 1/2) copies are excluded.
+    /// Appended last with `serde(default)`.
+    #[serde(default)]
+    pub hosting_tier0_contract_count: Option<u64>,
+    /// Monotonic evictions whose dominant binding resource axis was
+    /// `ResourceAxis::Tier0ContractCount`. Appended last with `serde(default)`.
+    #[serde(default)]
+    pub hosting_tier0_count_evictions_total: Option<u64>,
+    /// Monotonic unified hosting evictions partitioned by victim subscription
+    /// tier: Tier 0 (`Unsubscribed`), Tier 1 (`DownstreamSubscribed`), and
+    /// Tier 2 (`LocalSubscribed`). Their sum equals
+    /// `hosting_budget_evictions_total`; Tier 1 + Tier 2 equals
+    /// `hosting_subscribed_evictions_total`. Appended last with `serde(default)`.
+    #[serde(default)]
+    pub hosting_evictions_tier0_total: Option<u64>,
+    #[serde(default)]
+    pub hosting_evictions_tier1_total: Option<u64>,
+    #[serde(default)]
+    pub hosting_evictions_tier2_total: Option<u64>,
+    /// Latest Lagrangian dual shadow price for each of the 6 unified hosting
+    /// resource axes (`DiskBytes`, `ResidentMemBytes`, `UpdateCpuMicrosPerSec`,
+    /// `FanoutBandwidthBytesPerSec`, `UpdateMsgRatePerSec`,
+    /// `Tier0ContractCount`). All 0.0 when every ceiling has headroom.
+    /// Appended last with `serde(default)`.
+    #[serde(default)]
+    pub hosting_shadow_price_disk: Option<f64>,
+    #[serde(default)]
+    pub hosting_shadow_price_mem: Option<f64>,
+    #[serde(default)]
+    pub hosting_shadow_price_cpu: Option<f64>,
+    #[serde(default)]
+    pub hosting_shadow_price_bw: Option<f64>,
+    #[serde(default)]
+    pub hosting_shadow_price_msgs: Option<f64>,
+    #[serde(default)]
+    pub hosting_shadow_price_tier0_count: Option<f64>,
+    /// Cumulative growing UPDATEs and re-PUT merges refused by the
+    /// disk-budget gate (#4868), hosted or not, repeats included. A refused
+    /// relayed UPDATE is dropped and its full-state heal goes through the
+    /// same gate, so a count that keeps rising on a node means copies there
+    /// can be served stale. Appended last with `serde(default)`: the event
+    /// log is bincode, so field order is wire order.
+    #[serde(default)]
+    pub hosting_refused_growth_total: Option<u64>,
+    /// The subset of `hosting_refused_growth_total` whose contract was in the
+    /// hosting cache when refused (#4868): copies this node serves. Counts
+    /// attempts, so one stuck copy adds one per heal attempt. Appended last.
+    #[serde(default)]
+    pub hosting_refused_growth_hosted_total: Option<u64>,
+    /// The part of `ghost_ring_entries_removed_total` removed immediately after
+    /// a UDP dial to the ghost failed (#6686 item 4). Appended last with
+    /// `serde(default)`: the event log is bincode, so field order is wire order.
+    #[serde(default)]
+    pub ghost_ring_entries_removed_after_dial_failed_total: Option<u64>,
+    /// The part of `ghost_ring_entries_removed_total` removed when a connection
+    /// under another key was promoted at the ghost's address (#6686 item 4).
+    /// Appended last with `serde(default)`.
+    #[serde(default)]
+    pub ghost_ring_entries_removed_on_replace_total: Option<u64>,
+    /// Monotonic count of newly-arrived connections that relocated in place
+    /// over a pre-existing ghost under the same public key (#6686 item 4).
+    /// Separate from `ghost_ring_entries_removed_total`. Appended last with
+    /// `serde(default)`.
+    #[serde(default)]
+    pub ghost_ring_entries_same_key_relocated_total: Option<u64>,
+    /// Client GETs that entered the lost-route wait for a first hop closed for
+    /// silence (#6637, #6722), including zero-poll immediate rejoins when the
+    /// lost peer re-linked during earlier retries. Can exceed
+    /// `peer_back + not_back` only for in-flight or cancelled waits. Appended
+    /// last with `serde(default)`: the event log is bincode, so field order is
+    /// wire order.
+    #[serde(default)]
+    pub get_lost_route_waits_started_total: Option<u64>,
+    /// Lost-route waits that ended because an eligible lost first hop became a
+    /// routing candidate again (#6637, #6722). Appended last with
+    /// `serde(default)`.
+    #[serde(default)]
+    pub get_lost_route_wait_peer_back_total: Option<u64>,
+    /// Lost-route waits that ended without an eligible lost first hop returning
+    /// to ask (#6637, #6722): either hitting the wait deadline (with or without
+    /// a fallback peer) or ending mid-wait when every lost peer returned at an
+    /// already-excluded or ask-exhausted address. Appended last with
+    /// `serde(default)`.
+    #[serde(default)]
+    pub get_lost_route_wait_not_back_total: Option<u64>,
+    /// Client GETs that waited for a lost route and then succeeded with a
+    /// client-visible `GetResponse` (contract state delivered) (#6637, #6722),
+    /// after either a `peer_back` or a `not_back` post-wait fallback attempt
+    /// (so this counter can exceed `get_lost_route_wait_peer_back_total`).
+    /// Appended last with `serde(default)`.
+    #[serde(default)]
+    pub get_lost_route_wait_success_total: Option<u64>,
 }
 
 /// Plain-data lognormality check for one hierarchical log stage (#4485).
@@ -4143,6 +4277,10 @@ impl Router {
             notifications_dropped_channel_closed: None,
             notifications_no_local_subscriber: None,
             phantom_in_use_contracts: None,
+            in_use_unhosted_contracts: None,
+            subscribe_unadmitted_overload_total: None,
+            subscribe_unadmitted_cannot_host_total: None,
+            subscribe_unadmitted_evicted_total: None,
             // Terminal advertisement-consult counters (piece C, #4646),
             // populated by Ring from the network_status singleton on the
             // snapshot cadence (#4658).
@@ -4276,6 +4414,7 @@ impl Router {
             // network_status singleton on the snapshot cadence (Group B).
             stream_recv_aborts_inactivity_total: None,
             stream_recv_aborts_cancelled_total: None,
+            stream_recv_aborts_below_min_rate_total: None,
             stream_recv_aborts_claim_timeout_total: None,
             stream_recv_aborts_deserialize_total: None,
             stream_send_aborts_cwnd_total: None,
@@ -4394,6 +4533,30 @@ impl Router {
             link_loss_evicted_total: None,
             link_loss_priced_decisions_total: None,
             link_loss_changed_picks_total: None,
+            ghost_ring_entries_removed_total: None,
+            ghost_ring_entries_removed_by_sweep_total: None,
+            hosting_offer_declined_total: None,
+            hosting_tier0_count_cap: None,
+            hosting_tier0_contract_count: None,
+            hosting_tier0_count_evictions_total: None,
+            hosting_evictions_tier0_total: None,
+            hosting_evictions_tier1_total: None,
+            hosting_evictions_tier2_total: None,
+            hosting_shadow_price_disk: None,
+            hosting_shadow_price_mem: None,
+            hosting_shadow_price_cpu: None,
+            hosting_shadow_price_bw: None,
+            hosting_shadow_price_msgs: None,
+            hosting_shadow_price_tier0_count: None,
+            hosting_refused_growth_total: None,
+            hosting_refused_growth_hosted_total: None,
+            ghost_ring_entries_removed_after_dial_failed_total: None,
+            ghost_ring_entries_removed_on_replace_total: None,
+            ghost_ring_entries_same_key_relocated_total: None,
+            get_lost_route_waits_started_total: None,
+            get_lost_route_wait_peer_back_total: None,
+            get_lost_route_wait_not_back_total: None,
+            get_lost_route_wait_success_total: None,
         }
     }
 

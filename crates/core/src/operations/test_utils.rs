@@ -33,6 +33,21 @@ pub struct MockNetworkBridge {
     dropped_connections: Arc<Mutex<Vec<SocketAddr>>>,
     /// Records of (target_addr, stream_id, data) for all stream sends
     sent_streams: Arc<Mutex<Vec<(SocketAddr, crate::transport::StreamId, bytes::Bytes)>>>,
+    /// Every `pipe_stream` call, with the handle it was given.
+    piped_streams: Arc<Mutex<Vec<PipedStream>>>,
+    /// Addresses whose `pipe_stream` fails.
+    fail_pipe_addresses: Arc<Mutex<Vec<SocketAddr>>>,
+}
+
+/// One recorded `pipe_stream` call. `inbound` is the handle the caller gave
+/// the pipe, so a test can assemble it to see the bytes a real pipe would
+/// carry upstream.
+#[derive(Clone)]
+pub struct PipedStream {
+    pub target: SocketAddr,
+    pub outbound_stream_id: crate::transport::StreamId,
+    pub inbound: crate::transport::IncomingStream,
+    pub metadata: Option<bytes::Bytes>,
 }
 
 impl MockNetworkBridge {
@@ -71,11 +86,32 @@ impl MockNetworkBridge {
         self.sent_streams.lock().unwrap().clone()
     }
 
+    /// Get all piped streams as (target_addr, outbound_stream_id)
+    pub fn piped_streams(&self) -> Vec<(SocketAddr, crate::transport::StreamId)> {
+        self.piped_streams
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| (p.target, p.outbound_stream_id))
+            .collect()
+    }
+
+    /// The recorded `pipe_stream` calls, with their handles and metadata.
+    pub fn piped_stream_records(&self) -> Vec<PipedStream> {
+        self.piped_streams.lock().unwrap().clone()
+    }
+
+    /// Make `pipe_stream` to `addr` fail (after recording nothing).
+    pub fn fail_pipe_to(&self, addr: SocketAddr) {
+        self.fail_pipe_addresses.lock().unwrap().push(addr);
+    }
+
     /// Clear all recorded data
     pub fn clear(&self) {
         self.sent_messages.lock().unwrap().clear();
         self.dropped_connections.lock().unwrap().clear();
         self.sent_streams.lock().unwrap().clear();
+        self.piped_streams.lock().unwrap().clear();
     }
 }
 
@@ -112,13 +148,28 @@ impl NetworkBridge for MockNetworkBridge {
 
     async fn pipe_stream(
         &self,
-        _target_addr: SocketAddr,
-        _outbound_stream_id: crate::transport::StreamId,
-        _inbound_handle: crate::transport::IncomingStream,
-        _metadata: Option<bytes::Bytes>,
+        target_addr: SocketAddr,
+        outbound_stream_id: crate::transport::StreamId,
+        inbound_handle: crate::transport::IncomingStream,
+        metadata: Option<bytes::Bytes>,
         _stream_kind: crate::node::OutboundStreamKind,
     ) -> ConnResult<()> {
-        // Mock implementation - just succeed without doing anything
+        if self
+            .fail_pipe_addresses
+            .lock()
+            .unwrap()
+            .contains(&target_addr)
+        {
+            return Err(ConnectionError::SendNotCompleted(target_addr));
+        }
+        // Record the pipe and succeed. No bytes move here; a test reads them
+        // by assembling the recorded handle.
+        self.piped_streams.lock().unwrap().push(PipedStream {
+            target: target_addr,
+            outbound_stream_id,
+            inbound: inbound_handle,
+            metadata,
+        });
         Ok(())
     }
 }

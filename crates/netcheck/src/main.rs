@@ -122,10 +122,21 @@ pub struct GetArgs {
     pub gateway_spec: Vec<String>,
 
     /// Deadline for the ephemeral node to join the ring, seconds. Joined means
-    /// at least one ring connection, not just the gateway handshake. Missing it
-    /// ends the run before any GET. If every PUT succeeded, the run is published
-    /// as an error (the check could not run) rather than a findability failure;
-    /// a failed PUT still makes it a failure.
+    /// at least one ring connection, not just the gateway handshake. One
+    /// budget, counted from the node's start, covers both the wait for the
+    /// node's websocket API to answer and the wait for a ring connection (the
+    /// last poll can start up to one poll interval past it and run up to 5 s, so
+    /// about 7.5 s of overshoot). Missing it ends the run before
+    /// any GET and leaves a failed `join` record in the report saying why. If
+    /// the node was seen running with an empty ring, the record is under
+    /// dimension `ring` and the night is a `fail`, treated as a network
+    /// finding (#6247). If the harness lost the node (it did not start, its
+    /// API did not answer, its API connection dropped, or it never gave a
+    /// clean empty-ring answer), the record is under `getter` and the night
+    /// is an `error`.
+    ///
+    /// The join's latency is recorded on successful nights too, so the
+    /// published series shows whether this budget is tight.
     #[arg(long, default_value_t = 120)]
     pub join_timeout_secs: u64,
 }

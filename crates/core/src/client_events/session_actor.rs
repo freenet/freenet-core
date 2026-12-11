@@ -170,6 +170,22 @@ impl<T: TimeSource> SessionActor<T> {
                 client_id,
                 request_id,
             } => {
+                let now = self.time_source.now();
+                if let Some(pending) = self.pending_results.get_mut(&tx) {
+                    pending.touch(now);
+                    if pending.delivered_clients.insert(client_id) {
+                        let result_arc = pending.result.clone();
+                        self.client_request_ids.insert((tx, client_id), request_id);
+                        let mut recipients = HashSet::new();
+                        recipients.insert(client_id);
+                        self.deliver_result_to_clients(tx, recipients, result_arc);
+                    } else {
+                        self.client_request_ids.remove(&(tx, client_id));
+                    }
+                    self.cleanup_transaction_entry(tx, client_id);
+                    return;
+                }
+
                 self.client_transactions
                     .entry(tx)
                     .or_default()
@@ -185,21 +201,6 @@ impl<T: TimeSource> SessionActor<T> {
                     request_id,
                     self.client_transactions.get(&tx).map_or(0, |s| s.len())
                 );
-
-                let now = self.time_source.now();
-                if let Some(result_arc) = self.pending_results.get_mut(&tx).and_then(|pending| {
-                    pending.touch(now);
-                    if pending.delivered_clients.insert(client_id) {
-                        Some(pending.result.clone())
-                    } else {
-                        None
-                    }
-                }) {
-                    let mut recipients = HashSet::new();
-                    recipients.insert(client_id);
-                    self.deliver_result_to_clients(tx, recipients, result_arc);
-                    self.cleanup_transaction_entry(tx, client_id);
-                }
             }
             SessionMessage::ClientDisconnect { client_id } => {
                 self.cleanup_client_transactions(client_id);
@@ -325,6 +326,8 @@ impl<T: TimeSource> SessionActor<T> {
                 for client_id in waiting_clients {
                     if entry.delivered_clients.insert(client_id) {
                         recipients.insert(client_id);
+                    } else {
+                        self.client_request_ids.remove(&(tx, client_id));
                     }
                 }
             }
@@ -1293,6 +1296,97 @@ mod tests {
             assert!(
                 actor.pending_results.contains_key(&tx2),
                 "Second entry should remain (15s old)"
+            );
+        }
+
+        #[tokio::test]
+        async fn duplicate_delivery_cleans_up_client_request_id() {
+            let time_source = SharedMockTimeSource::new();
+            let (_session_tx, mut actor) = create_test_actor_with_time(time_source);
+
+            let tx = Transaction::new::<PutMsg>();
+            let client_id = ClientId::FIRST;
+            let req1 = RequestId::new();
+            let req2 = RequestId::new();
+            let result = Arc::new(Ok(HostResponse::Ok));
+
+            // First registration and delivery adds client_id to entry.delivered_clients.
+            actor
+                .client_transactions
+                .entry(tx)
+                .or_default()
+                .insert(client_id);
+            actor.client_request_ids.insert((tx, client_id), req1);
+            actor.handle_result_delivery(tx, result.clone()).await;
+            assert!(!actor.client_request_ids.contains_key(&(tx, client_id)));
+
+            // Second registration + delivery for the same (tx, client_id) while
+            // already in delivered_clients must still clean up client_request_ids.
+            actor
+                .client_transactions
+                .entry(tx)
+                .or_default()
+                .insert(client_id);
+            actor.client_request_ids.insert((tx, client_id), req2);
+            actor.handle_result_delivery(tx, result).await;
+            assert!(
+                !actor.client_request_ids.contains_key(&(tx, client_id)),
+                "duplicate delivery skip must remove (tx, client_id) from client_request_ids"
+            );
+        }
+
+        #[tokio::test]
+        async fn duplicate_register_transaction_cleans_up_maps_and_allows_ttl_prune() {
+            let time_source = SharedMockTimeSource::new();
+            let (_session_tx, mut actor) = create_test_actor_with_time(time_source.clone());
+
+            let tx = Transaction::new::<PutMsg>();
+            let client_id = ClientId::FIRST;
+            let req1 = RequestId::new();
+            let req2 = RequestId::new();
+            let result = Arc::new(Ok(HostResponse::Ok));
+
+            actor
+                .process_message(SessionMessage::RegisterTransaction {
+                    tx,
+                    client_id,
+                    request_id: req1,
+                })
+                .await;
+            actor
+                .process_message(SessionMessage::DeliverHostResponse {
+                    tx,
+                    response: result,
+                })
+                .await;
+            assert!(!actor.client_transactions.contains_key(&tx));
+            assert!(!actor.client_request_ids.contains_key(&(tx, client_id)));
+            assert!(actor.pending_results.contains_key(&tx));
+
+            // A duplicate RegisterTransaction for an already-delivered (tx, client_id)
+            // must not leave stale entries in client_transactions or client_request_ids,
+            // nor pin pending_results past PENDING_RESULT_TTL.
+            actor
+                .process_message(SessionMessage::RegisterTransaction {
+                    tx,
+                    client_id,
+                    request_id: req2,
+                })
+                .await;
+            assert!(
+                !actor.client_transactions.contains_key(&tx),
+                "duplicate RegisterTransaction must not leak client_transactions"
+            );
+            assert!(
+                !actor.client_request_ids.contains_key(&(tx, client_id)),
+                "duplicate RegisterTransaction must not leak client_request_ids"
+            );
+
+            time_source.advance_time(PENDING_RESULT_TTL + Duration::from_secs(1));
+            actor.prune_pending_results();
+            assert!(
+                !actor.pending_results.contains_key(&tx),
+                "pending_results entry must expire after TTL once duplicate registration is cleaned up"
             );
         }
     }

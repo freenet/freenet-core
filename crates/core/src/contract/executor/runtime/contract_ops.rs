@@ -186,8 +186,9 @@ impl Executor<Runtime> {
         // persist `key.code_hash()` into the hosting-metadata row used to
         // reconstruct the `ContractKey` on restart (`storages/redb.rs`,
         // `storages/sqlite.rs`). A placeholder hash there yields a hosting-cache
-        // key whose code half is zeros, so a later `remove_contract` computes
-        // the blob path from zeros and never reclaims the real `.wasm`.
+        // key whose code half is zeros. (`remove_contract` resolves the code
+        // hash from the contract index, so eviction still reclaims the real
+        // `.wasm`; the wrong hash in the durable row is what this prevents.)
         //
         // `unwrap_or` keeps the caller's key when nothing resolves, which does
         // NOT fully close that hole: local mode has no `code_blob_stored` gate
@@ -592,6 +593,7 @@ impl Executor<Runtime> {
                 // both callers, the fresh install and the re-store from a fetched
                 // copy. Reset before the write; clearing early only loses skips.
                 op_manager.ring.applied_payloads.reset(&key);
+                op_manager.broadcast_dedup_cache.remove_contract(&key);
             }
             if let Err(err) = self
                 .state_store
@@ -674,6 +676,10 @@ impl Executor<Runtime> {
     ) -> Result<ReclaimOutcome, ExecutorError> {
         let state_result = match self.state_store.delete(key).await {
             Ok(()) => {
+                self.recovery_guard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(key);
                 // Disk-usage accounting (#4683): drop this contract's state
                 // contribution from the aggregate on-disk total. Observational
                 // only in this PR. No-op until the tracker is seeded.
@@ -682,6 +688,7 @@ impl Executor<Runtime> {
                     // The state is gone: no recorded payload describes what a
                     // later install will hold (`crate::ring::applied_payloads`).
                     op_manager.ring.applied_payloads.reset(key);
+                    op_manager.broadcast_dedup_cache.remove_contract(key);
                 }
                 Ok(())
             }

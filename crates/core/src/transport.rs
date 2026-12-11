@@ -385,18 +385,15 @@ pub(crate) use self::quic::native::setup::{
 };
 pub(crate) use self::quic::upgrade::driver::NativeDial;
 pub(crate) use self::quic::{QuicAvailability, QuicAvailabilityWatch};
-// For the node's test that pins each end's disconnect label.
-#[cfg(test)]
+// The disconnect labels: pinned by the node's test of each end's label, and
+// read by `DisconnectReason::is_peer_silence` (#6637).
 pub(crate) use self::boundary::QuicPathEnd;
 pub(crate) use self::boundary::{
-    CloseReason, GatewayQuicRestart, InboundAcceptor, InboundExpectations, InboundStreamRegistry,
-    ListenerExit, NextConnection, ObservedSend, OutboundConnector, PeerConnectionApi,
-    PendingConnection, ReceiptStamp, StreamDeliveryCallback, StreamProgressObserver,
-    StreamSendOutcome,
+    CloseReason, GatewayQuicRestart, InboundAcceptor, InboundStreamRegistry, ListenerExit,
+    NextConnection, ObservedSend, OutboundConnector, PeerConnectionApi, PendingConnection,
+    ReceiptStamp, StreamDeliveryCallback, StreamProgressObserver, StreamSendOutcome,
 };
 pub use self::boundary::{IncomingChunks, IncomingStream, StreamIdentity};
-#[cfg(test)]
-pub(crate) use self::connection_handler::ExpectedInboundTracker;
 pub use self::connection_handler::create_connection_handler;
 pub(crate) use self::connection_handler::{UdpTransportConfig, open_udp_transport};
 pub use self::crypto::{TransportKeypair, TransportPublicKey};
@@ -449,6 +446,11 @@ pub enum TransportError {
     /// the operation layer retries or gives up as for a lost message.
     #[error("message to {0} not sent: the connection's send queue is full")]
     SendQueueFull(SocketAddr),
+    /// An outbound connection attempt was not queued because the UDP
+    /// listener's bounded connect queue stayed full past the enqueue timeout
+    /// (#5947). Local backpressure rather than a remote peer failure.
+    #[error("outbound connection to {0} not queued: transport connection queue full")]
+    ConnectQueueFull(SocketAddr),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
     /// An error only the UDP transport produces (a socket send or I/O
@@ -694,6 +696,7 @@ impl TransportError {
         match self {
             TransportError::OutboundStreamFailed(..)
             | TransportError::SendQueueFull(..)
+            | TransportError::ConnectQueueFull(..)
             | TransportError::Udp(UdpError(UdpErrorKind::SendFailed(..))) => ErrorScope::Transient,
             TransportError::Quic(QuicError(QuicErrorKind::Stopped { code }))
                 if quic::error::stop_is_retryable(*code) =>
@@ -1271,6 +1274,7 @@ mod tests {
                 }
                 TransportError::OutboundStreamFailed(_) => (ErrorScope::Transient, true, false),
                 TransportError::SendQueueFull(_) => (ErrorScope::Transient, true, false),
+                TransportError::ConnectQueueFull(_) => (ErrorScope::Transient, true, false),
                 TransportError::OutboundStreamInvalidLength(..) => {
                     (ErrorScope::Stream, false, false)
                 }
@@ -1325,6 +1329,7 @@ mod tests {
             TransportError::send_failed(addr, io::ErrorKind::NetworkUnreachable),
             TransportError::OutboundStreamFailed(addr),
             TransportError::SendQueueFull(addr),
+            TransportError::ConnectQueueFull(addr),
             TransportError::OutboundStreamInvalidLength(addr, 0),
             TransportError::from(io::Error::other("x")),
             TransportError::Other(anyhow::anyhow!("x")),

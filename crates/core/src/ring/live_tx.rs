@@ -35,6 +35,14 @@ struct TxStartTimes {
     rotated_at: Option<Instant>,
     retention: Duration,
     max_per_gen: usize,
+    /// Start times of transactions whose driver is still running, with the
+    /// number of live [`TxStartPin`]s for each. The generations above drop an
+    /// entry after 10 to 20 minutes (sooner when a generation fills), but a
+    /// GET with stream recovery, or any op over a slow link, can run longer.
+    /// Its terminal event then found no start and reported `elapsed_ms 0`.
+    /// An entry here lives exactly as long as the driver's pin, so it is
+    /// bounded by the number of running drivers.
+    pinned: HashMap<Transaction, (Instant, usize)>,
 }
 
 impl TxStartTimes {
@@ -45,6 +53,37 @@ impl TxStartTimes {
             rotated_at: None,
             retention,
             max_per_gen,
+            pinned: HashMap::new(),
+        }
+    }
+
+    /// Record `tx` like [`Self::record_start`] and hold its start time until
+    /// the matching [`Self::unpin`]. The pinned start is the first sighting:
+    /// an existing generation entry or pin wins over `now`.
+    fn pin(&mut self, tx: Transaction, now: Instant) {
+        if tx == *Transaction::NULL {
+            return;
+        }
+        if let Some((_, count)) = self.pinned.get_mut(&tx) {
+            *count += 1;
+            return;
+        }
+        self.record_start(tx, now);
+        // Read the start through `elapsed`, so a pin adopts only a start the
+        // ordinary lookup would still report (same age bound).
+        let start = self
+            .elapsed(tx, now)
+            .and_then(|since| now.checked_sub(since))
+            .unwrap_or(now);
+        self.pinned.insert(tx, (start, 1));
+    }
+
+    fn unpin(&mut self, tx: Transaction) {
+        if let Some((_, count)) = self.pinned.get_mut(&tx) {
+            *count -= 1;
+            if *count == 0 {
+                self.pinned.remove(&tx);
+            }
         }
     }
 
@@ -92,6 +131,11 @@ impl TxStartTimes {
         if tx == *Transaction::NULL {
             return None;
         }
+        // A running driver's start is held until it ends, however long that
+        // is, so the age bound below does not apply to it.
+        if let Some((start, _)) = self.pinned.get(&tx) {
+            return Some(now.saturating_duration_since(*start));
+        }
         let rotated = self.rotated_at?;
         let since_rotation = now.saturating_duration_since(rotated);
         let max_age = self.retention.saturating_mul(2);
@@ -112,6 +156,21 @@ impl TxStartTimes {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.current.len() + self.previous.len()
+    }
+}
+
+/// Keeps a transaction's start time for telemetry `elapsed_ms` while held.
+/// Returned by [`LiveTransactionTracker::pin_tx_start`]; dropping it releases
+/// the start time to the ordinary two-generation retention.
+#[must_use = "the start time is kept only while the pin is held"]
+pub(crate) struct TxStartPin {
+    tx_start_times: Arc<Mutex<TxStartTimes>>,
+    tx: Transaction,
+}
+
+impl Drop for TxStartPin {
+    fn drop(&mut self) {
+        self.tx_start_times.lock().unpin(self.tx);
     }
 }
 
@@ -223,6 +282,25 @@ impl LiveTransactionTracker {
         self.tx_start_times.lock().record_start(tx, now);
     }
 
+    /// Record `tx`'s start and keep it for as long as the returned pin lives.
+    ///
+    /// An operation driver holds the pin across its whole run, including the
+    /// emission of its terminal event, so that event reports the real
+    /// duration however long the run took. Without it the start falls out of
+    /// the generations after 10 to 20 minutes and the event reports 0.
+    pub(crate) fn pin_tx_start(&self, tx: Transaction, now: Instant) -> TxStartPin {
+        self.tx_start_times.lock().pin(tx, now);
+        TxStartPin {
+            tx_start_times: self.tx_start_times.clone(),
+            tx,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pinned_tx_starts_len(&self) -> usize {
+        self.tx_start_times.lock().pinned.len()
+    }
+
     /// Return the local monotonic duration since `tx` was first recorded, or
     /// `None` if `tx` has not been seen (or has expired). Read-only: never
     /// inserts on miss.
@@ -254,10 +332,24 @@ impl LiveTransactionTracker {
         // orphan window, errs toward over-counting — the safe direction for a
         // concurrency throttle (#4348 review).
         if let Some((_, txs)) = self.tx_per_peer.remove(&peer_addr) {
-            for tx in &txs {
-                self.peer_for_tx.remove(tx);
+            // Only remove and return transactions whose reverse index still
+            // points to this peer. If `tx` was rebound to another peer before
+            // `peer_addr` disconnected:
+            // (1) blindly removing `tx` from `peer_for_tx` would strand `tx` in
+            //     `tx_per_peer[new_peer]` until that peer disconnects; and
+            // (2) returning `tx` to callers would make `orphan_transaction`
+            //     prematurely tear down the driver waiting on `new_peer`.
+            let mut owned = Vec::with_capacity(txs.len());
+            for tx in txs {
+                if self
+                    .peer_for_tx
+                    .remove_if(&tx, |_, addr| *addr == peer_addr)
+                    .is_some()
+                {
+                    owned.push(tx);
+                }
             }
-            txs
+            owned
         } else {
             Vec::new()
         }
@@ -265,6 +357,18 @@ impl LiveTransactionTracker {
 
     pub(crate) fn has_live_connection(&self, peer_addr: SocketAddr) -> bool {
         self.tx_per_peer.contains_key(&peer_addr)
+    }
+
+    /// Returns true if `peer_addr` has at least one tracked transaction for
+    /// which `is_active` returns true.
+    pub(crate) fn has_active_transaction_for(
+        &self,
+        peer_addr: SocketAddr,
+        is_active: impl Fn(&Transaction) -> bool,
+    ) -> bool {
+        self.tx_per_peer
+            .get(&peer_addr)
+            .is_some_and(|txs| txs.iter().any(is_active))
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -559,6 +663,36 @@ mod tests {
     }
 
     #[test]
+    fn prune_old_peer_after_rebind_preserves_new_peer_reverse_index() {
+        let tracker = LiveTransactionTracker::new();
+        let addr1: SocketAddr = "127.0.0.1:9003".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.1:9004".parse().unwrap();
+        let rebound_tx = Transaction::new::<GetMsg>();
+        let owned_tx = Transaction::new::<GetMsg>();
+
+        tracker.add_transaction(addr1, rebound_tx);
+        tracker.add_transaction(addr1, owned_tx);
+        // Rebind rebound_tx to addr2 (e.g. retry on alternate route).
+        tracker.add_transaction(addr2, rebound_tx);
+
+        // Old peer disconnects while rebound_tx is still live on addr2:
+        // only owned_tx is returned as orphaned; rebound_tx stays live on addr2.
+        let pruned = tracker.prune_transactions_from_peer(addr1);
+        assert_eq!(pruned, vec![owned_tx]);
+        assert!(!tracker.has_live_connection(addr1));
+        assert!(tracker.has_live_connection(addr2));
+
+        // Now rebound_tx finishes: addr2's reverse index must still exist so tx is
+        // removed from tx_per_peer[addr2] rather than leaking until addr2 drops.
+        tracker.remove_finished_transaction(rebound_tx);
+        assert!(
+            !tracker.has_live_connection(addr2),
+            "rebound peer must be cleaned up when tx finishes after old peer pruned"
+        );
+        assert_eq!(tracker.active_transaction_count(), 0);
+    }
+
+    #[test]
     fn tx_start_times_first_sighting_wins_and_survives_remove_finished() {
         let tracker = LiveTransactionTracker::new();
         let addr: SocketAddr = "127.0.0.1:9010".parse().unwrap();
@@ -580,6 +714,60 @@ mod tests {
         assert_eq!(
             tracker.tx_elapsed(tx, t0 + Duration::from_millis(125)),
             Some(Duration::from_millis(125))
+        );
+    }
+
+    /// A pinned start survives capacity rotation and the age bound, keeps the
+    /// first sighting, nests (the last pin releases), and ignores NULL.
+    #[test]
+    fn pinned_tx_start_survives_rotation_and_releases_with_the_last_pin() {
+        let retention = Duration::from_secs(60);
+        let mut table = TxStartTimes::new(retention, 2);
+        let t0 = Instant::now();
+        let long = Transaction::new::<GetMsg>();
+
+        // First sighting before the pin wins over the pin's `now`.
+        table.record_start(long, t0);
+        table.pin(long, t0 + Duration::from_secs(5));
+        table.pin(long, t0 + Duration::from_secs(6));
+
+        // Fill and rotate the generations several times over, then go well
+        // past twice the retention.
+        for i in 0..10u64 {
+            table.record_start(Transaction::new::<GetMsg>(), t0 + Duration::from_secs(i));
+        }
+        let late = t0 + Duration::from_secs(1_000);
+        table.record_start(Transaction::new::<GetMsg>(), late);
+        assert_eq!(table.elapsed(long, late), Some(Duration::from_secs(1_000)));
+
+        // One of two pins released: still held.
+        table.unpin(long);
+        assert_eq!(table.elapsed(long, late), Some(Duration::from_secs(1_000)));
+        // The last pin released: ordinary retention again, long gone.
+        table.unpin(long);
+        assert_eq!(table.elapsed(long, late), None);
+        assert!(table.pinned.is_empty());
+        // An unmatched unpin is a no-op.
+        table.unpin(long);
+
+        table.pin(*Transaction::NULL, t0);
+        assert!(table.pinned.is_empty(), "NULL is never pinned");
+    }
+
+    #[test]
+    fn tx_start_pin_releases_on_drop() {
+        let tracker = LiveTransactionTracker::new();
+        let tx = Transaction::new::<GetMsg>();
+        let t0 = Instant::now();
+        {
+            let _pin = tracker.pin_tx_start(tx, t0);
+            assert_eq!(tracker.pinned_tx_starts_len(), 1);
+        }
+        assert_eq!(tracker.pinned_tx_starts_len(), 0);
+        // The ordinary entry recorded by the pin is still there.
+        assert_eq!(
+            tracker.tx_elapsed(tx, t0 + Duration::from_millis(10)),
+            Some(Duration::from_millis(10))
         );
     }
 
@@ -704,5 +892,25 @@ mod tests {
         let tb = Transaction::new::<GetMsg>();
         backward.record_start(tb, t0 + Duration::from_secs(10));
         assert_eq!(backward.elapsed(tb, t0), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn has_active_transaction_for_respects_predicate() {
+        let tracker = LiveTransactionTracker::new();
+        let peer: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let stale_tx = Transaction::new::<GetMsg>();
+        let live_tx = Transaction::new::<GetMsg>();
+
+        assert!(!tracker.has_active_transaction_for(peer, |_| true));
+
+        tracker.add_transaction(peer, stale_tx);
+        assert!(!tracker.has_active_transaction_for(peer, |tx| *tx == live_tx));
+        assert!(tracker.has_active_transaction_for(peer, |tx| *tx == stale_tx));
+
+        tracker.add_transaction(peer, live_tx);
+        assert!(tracker.has_active_transaction_for(peer, |tx| *tx == live_tx));
+
+        tracker.remove_finished_transaction(live_tx);
+        assert!(!tracker.has_active_transaction_for(peer, |tx| *tx == live_tx));
     }
 }

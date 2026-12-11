@@ -31,10 +31,10 @@ use crate::ring::Location;
 #[cfg(feature = "simulation_tests")]
 use crate::ring::PeerKey;
 use crate::transport::{
-    CongestionControlConfig, InboundExpectations, ListenerExit, OutboundConnector,
-    PeerConnectionApi, Socket, StreamId, StreamSendOutcome, TransportError, TransportHandle,
-    TransportKeypair, TransportPublicKey, UdpTransportConfig, UdpTransportSocket,
-    global_bandwidth::GlobalBandwidthManager, open_udp_transport,
+    CongestionControlConfig, ListenerExit, OutboundConnector, PeerConnectionApi, Socket, StreamId,
+    StreamSendOutcome, TransportError, TransportHandle, TransportKeypair, TransportPublicKey,
+    UdpTransportConfig, UdpTransportSocket, global_bandwidth::GlobalBandwidthManager,
+    open_udp_transport,
 };
 use crate::util::time_source::{DynTimeSource, InstantTimeSrc};
 use crate::{
@@ -55,6 +55,12 @@ mod broadcast_coalescer;
 mod connection_lifecycle;
 mod connection_map;
 mod dispatch;
+mod ghost_sweep;
+#[cfg(any(test, feature = "testing"))]
+pub use ghost_sweep::GhostRemovalTotals;
+pub(crate) use ghost_sweep::ghost_removal_totals;
+#[cfg(any(test, feature = "testing"))]
+pub use ghost_sweep::ghost_ring_entries_removed_this_thread;
 mod hosting_coalescer;
 mod identity;
 #[cfg(all(test, not(feature = "simulation_tests")))]
@@ -659,6 +665,17 @@ struct ConnectionEntry {
     /// this for the native connection kept beside a UDP entry) rather than
     /// dropped, because only one end may have finished the native setup.
     frame_seen: bool,
+    /// Whether this `ConnectionEntry` itself has been promoted into the ring
+    /// (`add_connection_reporting_with_tx` accepted it). Distinguishes a live
+    /// ring transport from a newly-arrived unpromoted transport sitting at an
+    /// address that still holds a pre-existing ghost ring entry (#6686).
+    promoted: bool,
+    /// Keeps `TRANSPORT_METRICS.per_peer_stats` live until the event loop
+    /// finishes `Ring::prune_connection` on `TransportClosed` (which reads
+    /// `connection_peer_bytes` after `peer_connection_listener` has already
+    /// dropped the transport connection). Dropping both this entry and the
+    /// transport connection removes and fences the per-peer stats slot.
+    _peer_stats: Option<crate::transport::metrics::PeerStatsGuard>,
 }
 
 /// A QUIC-native connection kept beside the UDP entry for the same peer
@@ -826,6 +843,9 @@ pub(in crate::node) struct P2pConnManager {
     /// Native connections kept beside a UDP entry until they carry a frame
     /// from the peer (see [`HeldNative`]). Keyed by the entry's address.
     held_native: HashMap<SocketAddr, HeldNative>,
+    /// Ring entries with no transport, and the UDP fallbacks owed to them
+    /// (`ghost_sweep`, #6666).
+    ghost_sweep: ghost_sweep::GhostSweep,
     conn_event_tx: Option<Sender<ConnEvent>>,
     key_pair: TransportKeypair,
     listening_ip: IpAddr,
@@ -882,8 +902,9 @@ pub(in crate::node) struct P2pConnManager {
     /// is open.
     transport_has_quic: bool,
     blocked_addresses: Option<HashSet<SocketAddr>>,
-    /// Per-contract retry count for broadcasts that found no targets yet.
-    broadcast_retries: HashMap<freenet_stdlib::prelude::ContractKey, u8>,
+    /// Per-contract retry count and timestamp for broadcasts that found no targets yet.
+    /// Bounded to `MAX_BROADCAST_STREAK_ENTRIES` and swept after `BROADCAST_RETRY_TTL`.
+    broadcast_retries: HashMap<freenet_stdlib::prelude::ContractKey, (u8, Instant)>,
     /// Tracks how many consecutive broadcast cycles found zero targets per contract.
     /// Used to suppress repetitive WARN logs after the first few failures.
     /// Bounded to MAX_BROADCAST_STREAK_ENTRIES to prevent unbounded growth from
@@ -1692,6 +1713,7 @@ impl P2pConnManager {
             connections,
             addr_by_pub_key: identity::KeyIndex::default(),
             held_native: HashMap::new(),
+            ghost_sweep: ghost_sweep::GhostSweep::default(),
             conn_event_tx: None,
             key_pair,
             listening_ip: listener_ip,
@@ -1893,6 +1915,7 @@ impl P2pConnManager {
             connections,
             addr_by_pub_key,
             held_native,
+            ghost_sweep,
             conn_event_tx: _,
             key_pair,
             listening_ip,
@@ -1922,7 +1945,6 @@ impl P2pConnManager {
         let TransportHandle {
             connector,
             acceptor,
-            expected_inbound,
             listener: mut listener_liveness,
             quic_endpoint: transport_has_quic,
             quic_availability,
@@ -1944,7 +1966,7 @@ impl P2pConnManager {
             "Network listener opened - ready to receive connections"
         );
 
-        let mut state = EventListenerState::new(expected_inbound);
+        let mut state = EventListenerState::new();
         state.peer_backoff =
             PeerConnectionBackoff::with_optional_base(op_manager.connect_backoff_base);
 
@@ -2000,6 +2022,7 @@ impl P2pConnManager {
             connections,
             addr_by_pub_key,
             held_native,
+            ghost_sweep,
             conn_event_tx: Some(conn_event_tx.clone()),
             key_pair,
             listening_ip,
@@ -2150,7 +2173,9 @@ impl P2pConnManager {
 
             if pending_claim_retry.take_due(Instant::now())
                 && ctx.addr_by_pub_key.may_have_pending_claims()
-                && ctx.retry_pending_claims(&handshake_cmd_sender).await
+                && ctx
+                    .retry_pending_claims(&handshake_cmd_sender, &mut state)
+                    .await
             {
                 // Work left: run the next pass as soon as no event waits.
                 pending_claim_retry.run_again_now(Instant::now());
@@ -2235,23 +2260,33 @@ impl P2pConnManager {
                     ctx.sweep_zombie_transports(
                         &handshake_cmd_sender,
                         &mut zombie_sweep_state,
+                        &mut state,
                         true,
                     )
                     .await;
                 }
                 zombie_sweep_state.report(Instant::now());
 
-                // Periodic cleanup of pending_op_results: remove entries where the
-                // receiver has been dropped (closed sender). This is a safety net for
-                // transactions that complete without emitting TransactionCompleted/TimedOut
-                // events, preventing unbounded HashMap growth.
+                // Ring entries with no transport (see `ghost_sweep`, #6666).
+                // Inline on this task, which owns the dial state it reads.
+                // Timed at the tick, not after the zombie sweep's awaits, so
+                // two sweeps are a full tick apart.
+                ctx.sweep_ghost_ring_entries(&mut state, last_stats_log)
+                    .await;
+
+                // Periodic cleanup (every 60s): reap closed pending_op_results
+                // senders, idle reply_sources, orphaned client waiters, and
+                // expired broadcast_retries to prevent unbounded growth.
                 const PENDING_OP_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
                 if state.last_pending_op_cleanup.elapsed() > PENDING_OP_CLEANUP_INTERVAL {
+                    let cleanup_now = Instant::now();
                     let before = state.pending_op_results.len();
                     state
                         .pending_op_results
                         .retain(|_tx, sender| !sender.is_closed());
-                    dispatch::sweep_reply_sources(&mut state, Instant::now());
+                    dispatch::sweep_reply_sources(&mut state, cleanup_now);
+                    dispatch::sweep_client_waiters(&mut state, cleanup_now);
+                    ctx.sweep_expired_broadcast_retries(cleanup_now);
                     let removed = before - state.pending_op_results.len();
                     if removed > 0 {
                         for _ in 0..removed {
@@ -2266,11 +2301,16 @@ impl P2pConnManager {
                             "Cleaned up closed pending_op_results senders"
                         );
                     }
-                    state.last_pending_op_cleanup = Instant::now();
+                    state.last_pending_op_cleanup = cleanup_now;
                 }
             } else if zombie_sweep_state.slice_due(Instant::now(), false) {
-                ctx.sweep_zombie_transports(&handshake_cmd_sender, &mut zombie_sweep_state, false)
-                    .await;
+                ctx.sweep_zombie_transports(
+                    &handshake_cmd_sender,
+                    &mut zombie_sweep_state,
+                    &mut state,
+                    false,
+                )
+                .await;
             }
 
             // Native connections kept beside a UDP entry that waited too long
@@ -2369,6 +2409,9 @@ impl P2pConnManager {
 
                             match peer_connection {
                                 Some(peer_connection) => {
+                                    // Any outbound message sent over a connection claims it
+                                    // away from version-probe-only ownership (#6703).
+                                    state.claim_probe_only_link(target_addr);
                                     // Short timeout avoids head-of-line blocking: if
                                     // the channel doesn't drain within 500ms the peer
                                     // is congested/dead, so we drop the message and
@@ -2595,7 +2638,7 @@ impl P2pConnManager {
                                                     tracing::error!(
                                                         tx = %tx,
                                                         peer_addr = %connected_addr,
-                                                        error = ?e,
+                                                        error = %e,
                                                         phase = "error",
                                                         "Failed to reschedule message after connection established"
                                                     );
@@ -2732,6 +2775,7 @@ impl P2pConnManager {
                             const SEND_TIMEOUT: std::time::Duration =
                                 std::time::Duration::from_millis(500);
                             if let Some(peer_connection) = ctx.connections.get(&target_addr) {
+                                state.claim_probe_only_link(target_addr);
                                 match tokio::time::timeout(
                                     SEND_TIMEOUT,
                                     peer_connection.sender.reserve(),
@@ -2812,6 +2856,7 @@ impl P2pConnManager {
                             const SEND_TIMEOUT: std::time::Duration =
                                 std::time::Duration::from_millis(500);
                             if let Some(peer_connection) = ctx.connections.get(&target_addr) {
+                                state.claim_probe_only_link(target_addr);
                                 match tokio::time::timeout(
                                     SEND_TIMEOUT,
                                     peer_connection.sender.reserve(),
@@ -3021,6 +3066,7 @@ impl P2pConnManager {
                                         peer_addr,
                                         &handshake_cmd_sender,
                                         reason,
+                                        &mut state,
                                     )
                                     .await
                                 {
@@ -3034,14 +3080,11 @@ impl P2pConnManager {
                             NodeEvent::DropStaleGatewayLink { addr, done } => {
                                 // Checked here, not only by the sender: the
                                 // gateway may have become a ring connection
-                                // while this event was queued (#5858).
-                                if ctx
-                                    .bridge
-                                    .op_manager
-                                    .ring
-                                    .connection_manager
-                                    .is_in_ring(addr)
-                                {
+                                // while this event was queued (#5858). Check
+                                // per-connection promotion so a pre-existing
+                                // ghost at `addr` does not spare an unpromoted
+                                // stale gateway link (#6686).
+                                if ctx.is_in_ring_for_this_conn(addr) {
                                     tracing::debug!(
                                         peer_addr = %addr,
                                         "Stale gateway link is now a ring connection - keeping it"
@@ -3053,6 +3096,7 @@ impl P2pConnManager {
                                         crate::tracing::DisconnectReason::Explicit(
                                             "stale_gateway_link".into(),
                                         ),
+                                        &mut state,
                                     )
                                     .await
                                 {
@@ -3069,7 +3113,37 @@ impl P2pConnManager {
                                     );
                                 }
                             }
+                            NodeEvent::ProbeGatewayVersion {
+                                gateway,
+                                tx,
+                                callback,
+                            } => {
+                                ctx.probe_gateway_version(
+                                    gateway,
+                                    tx,
+                                    Box::new(callback),
+                                    &handshake_cmd_sender,
+                                    &mut state,
+                                )
+                                .await?;
+                            }
+                            NodeEvent::DropProbeGatewayLink { addr, done } => {
+                                ctx.drop_probe_gateway_link(
+                                    addr,
+                                    &mut state,
+                                    &handshake_cmd_sender,
+                                )
+                                .await;
+                                // The sender waits on this with a timeout.
+                                if done.try_send(()).is_err() {
+                                    tracing::debug!(
+                                        peer_addr = %addr,
+                                        "Probe gateway link handled after its sender stopped waiting"
+                                    );
+                                }
+                            }
                             NodeEvent::DropAllConnections => {
+                                state.clear_probe_only_links();
                                 let all_addrs: Vec<SocketAddr> =
                                     ctx.connections.keys().copied().collect();
                                 tracing::warn!(
@@ -3089,6 +3163,7 @@ impl P2pConnManager {
                                         crate::tracing::DisconnectReason::Explicit(
                                             "suspend_resume".into(),
                                         ),
+                                        &mut state,
                                     )
                                     .await;
                                 }
@@ -3125,7 +3200,6 @@ impl P2pConnManager {
                                 P2pConnManager::handle_expect_peer_connection(
                                     addr,
                                     peer_key,
-                                    &state,
                                     &handshake_cmd_sender,
                                 );
                             }
@@ -3158,7 +3232,7 @@ impl P2pConnManager {
                                     Ok(Ok(())) => {}
                                     Ok(Err(send_error)) => {
                                         tracing::error!(
-                                            error = ?send_error,
+                                            error = %send_error,
                                             phase = "error",
                                             "Failed to send connections query result"
                                         );
@@ -3235,7 +3309,7 @@ impl P2pConnManager {
                                     Ok(Ok(())) => {}
                                     Ok(Err(send_error)) => {
                                         tracing::error!(
-                                            error = ?send_error,
+                                            error = %send_error,
                                             phase = "error",
                                             "Failed to send subscriptions query result"
                                         );
@@ -3419,7 +3493,7 @@ impl P2pConnManager {
                                     Ok(Ok(())) => {}
                                     Ok(Err(send_error)) => {
                                         tracing::error!(
-                                            error = ?send_error,
+                                            error = %send_error,
                                             phase = "error",
                                             "Failed to send node diagnostics query result"
                                         );
@@ -3436,7 +3510,7 @@ impl P2pConnManager {
                             NodeEvent::TransactionTimedOut(tx) => {
                                 // Clean up client subscription to prevent memory leak
                                 // Clients are not notified - transactions simply expire silently
-                                if let Some(clients) = state.tx_to_client.remove(&tx) {
+                                if let Some((clients, _)) = state.tx_to_client.pop(&tx) {
                                     tracing::debug!(
                                         tx = %tx,
                                         client_count = clients.len(),
@@ -3453,7 +3527,7 @@ impl P2pConnManager {
                             }
                             NodeEvent::TransactionCompleted(tx) => {
                                 // Clean up client subscription after successful completion
-                                state.tx_to_client.remove(&tx);
+                                state.tx_to_client.pop(&tx);
                                 // Clean up executor callback sender
                                 if state.pending_op_results.remove(&tx).is_some() {
                                     crate::config::GlobalTestMetrics::record_pending_op_remove();
@@ -3538,24 +3612,15 @@ impl P2pConnManager {
                                             phase = "response",
                                             "Sent standalone subscribe response to client"
                                         );
-                                        if let Some(clients) = state.tx_to_client.remove(&tx) {
+                                        if let Some((clients, _)) = state.tx_to_client.pop(&tx) {
                                             tracing::trace!(
                                                 tx = %tx,
                                                 client_count = clients.len(),
                                                 "Removed waiting clients for completed transaction"
                                             );
-                                        } else if let Some(pos) = state
-                                            .client_waiting_transaction
-                                            .iter()
-                                            .position(|(waiting, _)| match waiting {
-                                                WaitingTransaction::Subscription {
-                                                    contract_key,
-                                                } => contract_key == key.id(),
-                                                _ => false,
-                                            })
+                                        } else if let Some(clients) =
+                                            state.client_waiting_transaction.pop(key.id())
                                         {
-                                            let (_, clients) =
-                                                state.client_waiting_transaction.remove(pos);
                                             tracing::trace!(
                                                 tx = %tx,
                                                 contract = %key,
@@ -3571,6 +3636,11 @@ impl P2pConnManager {
                                         }
                                     }
                                     Err(e) => {
+                                        // Still reclaim waiter entries on channel send failure so
+                                        // dropped notifications cannot leak entries until sweep.
+                                        if state.tx_to_client.pop(&tx).is_none() {
+                                            state.client_waiting_transaction.pop(key.id());
+                                        }
                                         tracing::error!(
                                             tx = %tx,
                                             error = %e,
@@ -3670,6 +3740,8 @@ trait ConnectResultSender: Send {
         &mut self,
         result: crate::message::ConnectResult,
     ) -> Pin<Box<dyn Future<Output = Result<(), ()>> + Send + '_>>;
+
+    fn is_closed(&self) -> bool;
 }
 
 impl ConnectResultSender for mpsc::Sender<crate::message::ConnectResult> {
@@ -3678,6 +3750,10 @@ impl ConnectResultSender for mpsc::Sender<crate::message::ConnectResult> {
         result: crate::message::ConnectResult,
     ) -> Pin<Box<dyn Future<Output = Result<(), ()>> + Send + '_>> {
         async move { self.send(result).await.map_err(|_| ()) }.boxed()
+    }
+
+    fn is_closed(&self) -> bool {
+        mpsc::Sender::is_closed(self)
     }
 }
 
@@ -3693,7 +3769,7 @@ fn orphan_transaction(
     tx: Transaction,
     peer: SocketAddr,
 ) {
-    state.tx_to_client.remove(&tx);
+    state.tx_to_client.pop(&tx);
     if let Some(sender) = state.pending_op_results.remove(&tx) {
         // Best-effort: a full channel means a real reply is already queued, a
         // closed one means the driver already exited — both benign.
@@ -3830,6 +3906,8 @@ async fn fail_awaiting_connection(
 ) {
     // (2) drain both maps in lock-step.
     let pending_txs = state.awaiting_connection_txs.remove(&peer_addr);
+    state.probe_only_dials.remove(&peer_addr);
+    state.awaiting_promote.remove(&peer_addr);
 
     // (1) fail every awaiting callback — never leave one parked.
     if let Some(callbacks) = state.awaiting_connection.remove(&peer_addr) {
@@ -3867,16 +3945,43 @@ async fn fail_awaiting_connection(
 /// ([`EventListenerState::udp_beside_native`]): its transaction and callback.
 type BesideUdpRequester = (Transaction, Box<dyn ConnectResultSender>);
 
+/// Maximum distinct transactions or contracts tracked in client waiter maps.
+const MAX_CLIENT_WAITER_ENTRIES: usize = 4096;
+
+/// Maximum distinct clients tracked per contract in `client_waiting_transaction`.
+const MAX_WAITING_CLIENTS_PER_CONTRACT: usize = 256;
+
 struct EventListenerState {
-    expected_inbound: Arc<dyn InboundExpectations>,
-    pending_from_executor: HashSet<Transaction>,
-    /// Maps transactions to the set of clients waiting for their results.
-    /// Cleaned up via `TransactionTimedOut` and `TransactionCompleted` handlers.
-    tx_to_client: HashMap<Transaction, HashSet<ClientId>>,
-    client_waiting_transaction: Vec<(WaitingTransaction, HashSet<ClientId>)>,
+    /// Maps transactions to the set of clients waiting for their results and
+    /// the insertion timestamp. Cleaned up via `TransactionTimedOut`,
+    /// `TransactionCompleted`, and periodic `sweep_client_waiters`.
+    tx_to_client: lru::LruCache<Transaction, (HashSet<ClientId>, Instant)>,
+    /// Per-contract subscription waiters keyed by `ContractInstanceId`, with
+    /// per-client timestamps so hot contracts cannot accumulate stale ClientIds.
+    client_waiting_transaction:
+        lru::LruCache<freenet_stdlib::prelude::ContractInstanceId, HashMap<ClientId, Instant>>,
     awaiting_connection:
         crate::util::DecisionHashMap<SocketAddr, Vec<Box<dyn ConnectResultSender>>>,
     awaiting_connection_txs: HashMap<SocketAddr, Vec<Transaction>>,
+    /// Addresses whose in-flight dial in `awaiting_connection` was started
+    /// exclusively by `probe_gateway_version` and has not been joined by any
+    /// other caller (#6703).
+    probe_only_dials: HashSet<SocketAddr>,
+    /// Addresses whose in-flight `transient = true` dial in `awaiting_connection`
+    /// has been joined by a non-transient (`transient = false`) requester, so
+    /// `handle_successful_connection` must promote the connection into the ring
+    /// (#6703).
+    awaiting_promote: HashSet<SocketAddr>,
+    /// Connections (`addr -> connection_id`) opened exclusively by a gateway
+    /// version probe and not claimed by any other caller (#6703).
+    /// `drop_probe_gateway_link` only drops connections still recorded here.
+    ///
+    /// Bounded by the number of configured gateways (`O(|gateways|)`). Entries
+    /// are cleaned by `drop_probe_gateway_link` (on teardown, ring/reservation
+    /// claim, or stale `connection_id` mismatch), `TransportClosed`,
+    /// `handle_connect_peer` reuse, outbound traffic (`claim_probe_only_link`),
+    /// and `DropAllConnections` (`clear_probe_only_links`).
+    probe_only_links: HashMap<SocketAddr, u64>,
     /// Addresses whose pending dial (`awaiting_connection`) is a QUIC-native
     /// one. Removed when that dial ends.
     native_pending: HashSet<SocketAddr>,
@@ -3953,17 +4058,36 @@ impl ReplySources {
 }
 
 impl EventListenerState {
-    fn new(expected_inbound: Arc<dyn InboundExpectations>) -> Self {
+    /// Claim `addr` away from version-probe-only ownership when another caller
+    /// sends outbound traffic over the connection (#6703).
+    pub(super) fn claim_probe_only_link(&mut self, addr: SocketAddr) {
+        self.probe_only_links.remove(&addr);
+    }
+
+    /// Clear all version-probe-only ownership entries when dropping every
+    /// connection (`NodeEvent::DropAllConnections`, #6703).
+    pub(super) fn clear_probe_only_links(&mut self) {
+        self.probe_only_links.clear();
+    }
+
+    fn new() -> Self {
         Self {
-            expected_inbound,
-            pending_from_executor: HashSet::new(),
-            tx_to_client: HashMap::new(),
-            client_waiting_transaction: Vec::new(),
+            tx_to_client: lru::LruCache::sparse(
+                std::num::NonZeroUsize::new(MAX_CLIENT_WAITER_ENTRIES)
+                    .expect("MAX_CLIENT_WAITER_ENTRIES must be > 0"),
+            ),
+            client_waiting_transaction: lru::LruCache::sparse(
+                std::num::NonZeroUsize::new(MAX_CLIENT_WAITER_ENTRIES)
+                    .expect("MAX_CLIENT_WAITER_ENTRIES must be > 0"),
+            ),
             awaiting_connection: Default::default(),
             pending_op_results: HashMap::new(),
             reply_sources: HashMap::new(),
             last_pending_op_cleanup: Instant::now(),
             awaiting_connection_txs: HashMap::new(),
+            probe_only_dials: HashSet::new(),
+            awaiting_promote: HashSet::new(),
+            probe_only_links: HashMap::new(),
             native_pending: HashSet::new(),
             udp_beside_native: HashMap::new(),
             beside_udp_connected: HashSet::new(),
@@ -3996,7 +4120,6 @@ enum EventResult {
     Event(Box<ConnEvent>),
 }
 
-#[derive(Debug)]
 pub(super) enum ConnEvent {
     InboundMessage(IncomingMessage),
     OutboundMessage(NetMessage),
@@ -4059,6 +4182,78 @@ pub(super) enum ConnEvent {
     /// before it has been handled.
     #[cfg(test)]
     Barrier(tokio::sync::oneshot::Sender<()>),
+}
+
+impl std::fmt::Debug for ConnEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::{BytesPreview, OptBytesPreview};
+        match self {
+            Self::InboundMessage(msg) => f.debug_tuple("InboundMessage").field(msg).finish(),
+            Self::OutboundMessage(msg) => f.debug_tuple("OutboundMessage").field(msg).finish(),
+            Self::OutboundMessageWithTarget { target_addr, msg } => f
+                .debug_struct("OutboundMessageWithTarget")
+                .field("target_addr", target_addr)
+                .field("msg", msg)
+                .finish(),
+            Self::NodeAction(action) => f.debug_tuple("NodeAction").field(action).finish(),
+            Self::ClosedChannel(reason) => f.debug_tuple("ClosedChannel").field(reason).finish(),
+            Self::NativeFirstFrame {
+                remote_addr,
+                connection_id,
+            } => f
+                .debug_struct("NativeFirstFrame")
+                .field("remote_addr", remote_addr)
+                .field("connection_id", connection_id)
+                .finish(),
+            Self::TransportClosed {
+                remote_addr,
+                error,
+                connection_id,
+                reason,
+            } => f
+                .debug_struct("TransportClosed")
+                .field("remote_addr", remote_addr)
+                .field("error", error)
+                .field("connection_id", connection_id)
+                .field("reason", reason)
+                .finish(),
+            Self::StreamSend {
+                target_addr,
+                stream_id,
+                data,
+                metadata,
+                completion_tx,
+                progress,
+                stream_kind,
+            } => f
+                .debug_struct("StreamSend")
+                .field("target_addr", target_addr)
+                .field("stream_id", stream_id)
+                .field("data", &BytesPreview(data))
+                .field("metadata", &OptBytesPreview(metadata.as_deref()))
+                .field("has_completion_tx", &completion_tx.is_some())
+                .field("has_progress", &progress.is_some())
+                .field("stream_kind", stream_kind)
+                .finish(),
+            Self::PipeStream {
+                target_addr,
+                outbound_stream_id,
+                inbound_handle,
+                metadata,
+                stream_kind,
+            } => f
+                .debug_struct("PipeStream")
+                .field("target_addr", target_addr)
+                .field("outbound_stream_id", outbound_stream_id)
+                .field("inbound_handle", inbound_handle)
+                .field("metadata", &OptBytesPreview(metadata.as_deref()))
+                .field("stream_kind", stream_kind)
+                .finish(),
+            Self::SetPeerIdentity(pk) => f.debug_tuple("SetPeerIdentity").field(pk).finish(),
+            #[cfg(test)]
+            Self::Barrier(_) => f.write_str("Barrier(..)"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -4433,27 +4628,229 @@ async fn handle_peer_channel_message(
     Ok(())
 }
 
+/// Reports the closure to the event loop, then ends the connection's
+/// outbound queue. `dropped` is the number of commands the listener already
+/// dropped after the close; the total is logged once, here.
 async fn notify_transport_closed(
     sender: &Sender<ConnEvent>,
+    rx: &mut PeerConnChannelRecv,
     remote_addr: SocketAddr,
     error: TransportError,
     connection_id: u64,
     reason: crate::tracing::DisconnectReason,
+    mut dropped: usize,
 ) {
-    if sender
-        .send(ConnEvent::TransportClosed {
-            remote_addr,
-            error,
-            connection_id,
-            reason,
-        })
-        .await
-        .is_err()
-    {
+    let event = ConnEvent::TransportClosed {
+        remote_addr,
+        error,
+        connection_id,
+        reason,
+    };
+    // The connection is closing, so commands taken while this waits are
+    // dropped (and counted) rather than sent.
+    if !hand_over_conn_event(event, sender, rx, None, &mut dropped).await {
         tracing::debug!(
             remote = %remote_addr,
             "[CONN_LIFECYCLE] conn_events receiver dropped before handling closure event"
         );
+    }
+    report_dropped_commands(rx, remote_addr, dropped);
+}
+
+/// Closes the connection's outbound queue, counts the commands still in it,
+/// and logs once how many outbound commands the listener dropped after it
+/// stopped: `dropped` taken earlier, plus these. Closing first means nothing
+/// new can be reserved after it (a permit reserved before can still send).
+fn report_dropped_commands(rx: &mut PeerConnChannelRecv, remote_addr: SocketAddr, dropped: usize) {
+    rx.close();
+    let mut dropped = dropped;
+    while rx.try_recv().is_ok() {
+        dropped += 1;
+    }
+    #[cfg(test)]
+    DROPPED_AFTER_CLOSE.with(|count| count.set(count.get() + dropped));
+    if dropped > 0 {
+        tracing::info!(
+            to = %remote_addr,
+            dropped,
+            "[CONN_LIFECYCLE] Dropped outbound commands after the listener stopped"
+        );
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Total that `report_dropped_commands` reported on this thread, for tests.
+    static DROPPED_AFTER_CLOSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The listener's means of sending the commands on its outbound queue, used
+/// while it waits for room in `conn_events`.
+struct OutboundSend<'a> {
+    conn: &'a mut Box<dyn PeerConnectionApi>,
+    remote_addr: SocketAddr,
+    outbound_mix: &'a Arc<crate::node::network_bridge::outbound_message_mix::OutboundMix>,
+    propagation: &'a crate::operations::update::propagation_stats::PropagationSink,
+    native_wire: NativeWire,
+    transient_send_failures: &'a mut u64,
+    /// Set when a command fails with an error that closes the connection (a
+    /// failed send, or a `DropConnection` / `ClosedChannel` command). The
+    /// listener ends once the event it was holding has been handed over.
+    closed_by: Option<TransportError>,
+    /// Set when a command taken after `closed_by` also fails. Commands after
+    /// the close get the same best-effort pass that
+    /// `drain_pending_before_shutdown` gives them: each is attempted until
+    /// one fails, and the rest are dropped.
+    drain_stopped: bool,
+}
+
+/// What `OutboundSend::send` did with a command.
+enum CommandFate {
+    Attempted,
+    Dropped,
+}
+
+impl OutboundSend<'_> {
+    async fn send(&mut self, msg: Either<NetMessage, ConnEvent>) -> CommandFate {
+        if self.drain_stopped {
+            return CommandFate::Dropped;
+        }
+        let result = handle_peer_channel_message(
+            self.conn,
+            msg,
+            self.outbound_mix,
+            self.propagation,
+            self.native_wire,
+        )
+        .await;
+        let Err(error) = result else {
+            return CommandFate::Attempted;
+        };
+        if self.closed_by.is_some() {
+            tracing::debug!(
+                to = %self.remote_addr,
+                ?error,
+                "[CONN_LIFECYCLE] Error sending after the connection closed (expected)"
+            );
+            self.drain_stopped = true;
+        } else if error.closes_connection() {
+            tracing::debug!(
+                to = %self.remote_addr,
+                error = %error,
+                "[CONN_LIFECYCLE] Connection closed after channel command"
+            );
+            self.closed_by = Some(error);
+        } else {
+            warn_transient_send_failure(self.remote_addr, &error, self.transient_send_failures);
+        }
+        CommandFate::Attempted
+    }
+}
+
+/// Hands `event` to the event loop through `conn_events`. Returns false if
+/// the event loop's receiver is gone.
+///
+/// While `conn_events` is full the listener keeps taking commands off its
+/// outbound queue `rx`: with `outbound` it sends them on the connection, in
+/// queue order, until `OutboundSend::drain_stopped` is set (a send after the
+/// close failed), after which it drops them; without `outbound` (the
+/// connection is closing) it drops them. Each drop is added to `dropped`,
+/// which the caller reports once when the connection's listener ends
+/// (`report_dropped_commands`). The event loop waits up to 500 ms for
+/// room in `rx` when it sends to this peer, so a listener that waited on
+/// `conn_events` alone would leave the two tasks each waiting on the other's
+/// queue.
+///
+/// Inbound order is kept because the listener reads nothing more from the
+/// connection until `event` is handed over. Outbound order is kept because
+/// commands are taken from `rx` one at a time and each is sent before the
+/// next is taken.
+///
+/// While it waits the listener sends but does not poll `conn.recv()`, so the
+/// transport's ACK and resend handling for this connection pauses for the
+/// length of one wait.
+///
+/// Residual: a send of a taken command runs inside the wait, and until it
+/// returns neither `reserve` nor `rx` is polled. A transport send that stalls
+/// (congestion) therefore stalls the listener and, through the 500 ms
+/// timeout, the event loop's sends to this peer for that long, as the
+/// listener's main loop already does. That wait no longer depends on
+/// `conn_events`.
+async fn hand_over_conn_event(
+    event: ConnEvent,
+    conn_events: &Sender<ConnEvent>,
+    rx: &mut PeerConnChannelRecv,
+    mut outbound: Option<&mut OutboundSend<'_>>,
+    dropped: &mut usize,
+) -> bool {
+    // Room now: hand the event over at once, as the old `send().await` did,
+    // without building a `reserve` future. Neither path draws from an RNG
+    // (the wait below uses a biased select), so this split is not what keeps
+    // simulation runs reproducible; it keeps the common path as cheap as
+    // before.
+    let event = match conn_events.try_reserve() {
+        Ok(permit) => {
+            permit.send(event);
+            return true;
+        }
+        Err(mpsc::error::TrySendError::Closed(())) => return false,
+        Err(mpsc::error::TrySendError::Full(())) => event,
+    };
+    // One `reserve` future for the whole wait, so this listener keeps its
+    // place among the tasks waiting for room in `conn_events`.
+    let reserve = conn_events.reserve();
+    tokio::pin!(reserve);
+    let mut queue_open = true;
+    loop {
+        if !queue_open {
+            // Nothing more can arrive on `rx`, so waiting here holds up no
+            // sender.
+            return match reserve.await {
+                Ok(permit) => {
+                    permit.send(event);
+                    true
+                }
+                Err(_) => false,
+            };
+        }
+        // Biased toward `reserve` so the event goes as soon as there is room.
+        // The `rx` arm cannot starve it: `reserve` is polled first on every
+        // pass, and its arm ends the wait. Cancellation: `reserve` is never
+        // dropped while waiting (it is pinned outside the loop) and
+        // `rx.recv()` is cancel-safe, so no command or permit is lost.
+        tokio::select! {
+            biased;
+            permit = reserve.as_mut() => {
+                return match permit {
+                    Ok(permit) => {
+                        permit.send(event);
+                        true
+                    }
+                    Err(_) => false,
+                };
+            }
+            msg = rx.recv() => match msg {
+                // Residual (see the doc comment): this send runs with
+                // `reserve` and `rx` unpolled until it returns.
+                Some(msg) => match outbound.as_deref_mut() {
+                    Some(out) => {
+                        if let CommandFate::Dropped = out.send(msg).await {
+                            *dropped += 1;
+                        }
+                    }
+                    None => {
+                        // Dropping a `StreamSend` drops its `completion_tx`,
+                        // which the broadcast queue reads as not delivered
+                        // and which releases its permit.
+                        drop(msg);
+                        *dropped += 1;
+                    }
+                },
+                // The event loop dropped the queue's sender. The listener's
+                // main loop sees the same and ends after this hand-over.
+                None => queue_open = false,
+            },
+        }
     }
 }
 
@@ -4507,6 +4904,11 @@ async fn drain_pending_before_shutdown(
 ///
 /// IMPORTANT: Before exiting on any error path, we drain pending messages to prevent
 /// loss of messages that arrived during the select! wait.
+///
+/// Every event for the event loop (an inbound message, the native first-frame
+/// report, the closure report) goes through `hand_over_conn_event`. When
+/// `conn_events` is full, the listener keeps taking commands off `rx` while it
+/// waits there, because the event loop in turn waits for room in `rx`.
 // One more than clippy's default since #6143 added the propagation sink; the
 // arguments are this task's whole state, each passed once by its one spawn site.
 #[allow(clippy::too_many_arguments)]
@@ -4589,12 +4991,14 @@ async fn peer_connection_listener(
                             .await;
                             notify_transport_closed(
                                 &conn_events,
+                                &mut rx,
                                 remote_addr,
                                 error,
                                 connection_id,
                                 crate::tracing::DisconnectReason::NetworkError(
                                     "outbound_command_failed".into(),
                                 ),
+                                0,
                             )
                             .await;
                             return;
@@ -4613,12 +5017,14 @@ async fn peer_connection_listener(
                     // Channel disconnected means no more messages can arrive
                     notify_transport_closed(
                         &conn_events,
+                        &mut rx,
                         remote_addr,
                         TransportError::ConnectionClosed(remote_addr),
                         connection_id,
                         crate::tracing::DisconnectReason::Explicit(
                             "listener_channel_closed".into(),
                         ),
+                        0,
                     )
                     .await;
                     return;
@@ -4649,10 +5055,12 @@ async fn peer_connection_listener(
                                 drain_pending_before_shutdown(&mut rx, &mut conn, remote_addr, &outbound_mix, &propagation, native_wire).await;
                                 notify_transport_closed(
                                     &conn_events,
+                                    &mut rx,
                                     remote_addr,
                                     error,
                                     connection_id,
                                     crate::tracing::DisconnectReason::NetworkError("outbound_command_failed".into()),
+                                    0,
                                 )
                                 .await;
                                 return;
@@ -4667,12 +5075,14 @@ async fn peer_connection_listener(
                         // Channel closed means no more messages can arrive
                         notify_transport_closed(
                             &conn_events,
+                            &mut rx,
                             remote_addr,
                             TransportError::ConnectionClosed(remote_addr),
                             connection_id,
                             crate::tracing::DisconnectReason::Explicit(
                                 "listener_channel_closed".into(),
                             ),
+                            0,
                         )
                         .await;
                         return;
@@ -4712,34 +5122,71 @@ async fn peer_connection_listener(
                             // may not dequeue it for a while, and the zombie sweep
                             // must already see this transport as in use (#5654).
                             zombie_sweep::record_link_use_request(&link_use, &net_message, Instant::now());
+                            // Hand the message over while still sending
+                            // outbound (see `hand_over_conn_event`).
+                            let mut outbound = OutboundSend {
+                                conn: &mut conn,
+                                remote_addr,
+                                outbound_mix: &outbound_mix,
+                                propagation: &propagation,
+                                native_wire,
+                                transient_send_failures: &mut transient_send_failures,
+                                closed_by: None,
+                                drain_stopped: false,
+                            };
+                            // Commands dropped after a close, reported once
+                            // when the listener ends.
+                            let mut dropped = 0;
+                            let mut delivered = true;
                             if first_frame_pending {
                                 first_frame_pending = false;
-                                if conn_events
-                                    .send(ConnEvent::NativeFirstFrame {
-                                        remote_addr,
-                                        connection_id,
-                                    })
-                                    .await
-                                    .is_err()
-                                {
-                                    return;
-                                }
+                                let first_frame = ConnEvent::NativeFirstFrame {
+                                    remote_addr,
+                                    connection_id,
+                                };
+                                delivered = hand_over_conn_event(first_frame, &conn_events, &mut rx, Some(&mut outbound), &mut dropped).await;
                             }
-                            if conn_events
-                                .send(ConnEvent::InboundMessage(IncomingMessage::with_remote(
+                            if delivered {
+                                let inbound = ConnEvent::InboundMessage(IncomingMessage::with_remote(
                                     net_message,
                                     remote_addr,
-                                )))
-                                .await
-                                .is_err()
-                            {
+                                ));
+                                delivered = hand_over_conn_event(inbound, &conn_events, &mut rx, Some(&mut outbound), &mut dropped).await;
+                            }
+                            let OutboundSend { closed_by, drain_stopped, .. } = outbound;
+                            if !delivered {
                                 tracing::debug!(
                                     from = %remote_addr,
                                     "[CONN_LIFECYCLE] conn_events receiver dropped; stopping listener"
                                 );
                                 // Drain pending messages - they may still be sendable even if
                                 // the conn_events channel is closed
-                                drain_pending_before_shutdown(&mut rx, &mut conn, remote_addr, &outbound_mix, &propagation, native_wire).await;
+                                if !drain_stopped {
+                                    drain_pending_before_shutdown(&mut rx, &mut conn, remote_addr, &outbound_mix, &propagation, native_wire).await;
+                                }
+                                report_dropped_commands(&mut rx, remote_addr, dropped);
+                                return;
+                            }
+                            // A command taken while waiting closed the
+                            // connection: end as the main loop does, after the
+                            // message. The commands still queued continue the
+                            // best-effort pass that began during the wait,
+                            // unless a send in it already failed. (A closed
+                            // outbound queue is found by the next `try_recv`.)
+                            if let Some(error) = closed_by {
+                                if !drain_stopped {
+                                    drain_pending_before_shutdown(&mut rx, &mut conn, remote_addr, &outbound_mix, &propagation, native_wire).await;
+                                }
+                                notify_transport_closed(
+                                    &conn_events,
+                                    &mut rx,
+                                    remote_addr,
+                                    error,
+                                    connection_id,
+                                    crate::tracing::DisconnectReason::NetworkError("outbound_command_failed".into()),
+                                    dropped,
+                                )
+                                .await;
                                 return;
                             }
                         }
@@ -4761,10 +5208,12 @@ async fn peer_connection_listener(
                             ));
                             notify_transport_closed(
                                 &conn_events,
+                                &mut rx,
                                 remote_addr,
                                 transport_error,
                                 connection_id,
                                 crate::tracing::DisconnectReason::NetworkError("undecodable_message".into()),
+                                0,
                             )
                             .await;
                             return;
@@ -4793,7 +5242,7 @@ async fn peer_connection_listener(
                         // Label the disconnect (see disconnect_reason_for_close).
                         let reason = disconnect_reason_for_close(conn.close_reason());
                         drain_pending_before_shutdown(&mut rx, &mut conn, remote_addr, &outbound_mix, &propagation, native_wire).await;
-                        notify_transport_closed(&conn_events, remote_addr, error, connection_id, reason).await;
+                        notify_transport_closed(&conn_events, &mut rx, remote_addr, error, connection_id, reason, 0).await;
                         return;
                     }
                 }
@@ -4980,6 +5429,13 @@ impl Drop for EventLoopTimer {
         crate::config::GlobalTestMetrics::record_event_loop_event(self.0.elapsed());
     }
 }
+
+// Declared here, after the production code:
+// `event_loop_checks_records_and_sweeps_reply_sources` takes this file's
+// production code to end at the first `#[cfg(test)]` line followed by a `mod`
+// line, so a declaration near the top of the file would cut it short.
+#[cfg(test)]
+mod listener_backpressure_tests;
 
 #[cfg(test)]
 mod ring_transport_desync_tests {
@@ -6748,12 +7204,10 @@ pub(crate) mod tests {
     fn event_listener_state_drop_records_remaining_pending_op_removes() {
         use crate::config::GlobalTestMetrics;
         use crate::message::Transaction;
-        use crate::transport::ExpectedInboundTracker;
 
         let removes_before = GlobalTestMetrics::pending_op_removes();
 
-        let mut state =
-            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let mut state = super::EventListenerState::new();
         for _ in 0..3 {
             let (callback, _rx) = mpsc::channel(1);
             state
@@ -6797,12 +7251,9 @@ pub(crate) mod tests {
     #[test]
     fn event_listener_state_drop_empty_records_nothing() {
         use crate::config::GlobalTestMetrics;
-        use crate::transport::ExpectedInboundTracker;
 
         let removes_before = GlobalTestMetrics::pending_op_removes();
-        drop(super::EventListenerState::new(Arc::new(
-            ExpectedInboundTracker::empty_for_test(),
-        )));
+        drop(super::EventListenerState::new());
         assert_eq!(GlobalTestMetrics::pending_op_removes(), removes_before);
     }
 
@@ -6841,6 +7292,8 @@ pub(crate) mod tests {
                 remote_version: None,
                 native: false,
                 frame_seen: true,
+                promoted: false,
+                _peer_stats: None,
             },
         );
         let (tx2, _rx2) = mpsc::channel(1);
@@ -6856,6 +7309,8 @@ pub(crate) mod tests {
                 remote_version: None,
                 native: false,
                 frame_seen: true,
+                promoted: false,
+                _peer_stats: None,
             },
         );
 
@@ -8684,6 +9139,7 @@ pub(crate) mod tests {
             include_str!("p2p_protoc/broadcast.rs"),
             include_str!("p2p_protoc/dispatch.rs"),
             include_str!("p2p_protoc/connection_lifecycle.rs"),
+            include_str!("p2p_protoc/ghost_sweep.rs"),
         ]
         .join("\n")
     }
@@ -8819,11 +9275,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn connect_command_drop_fails_callbacks_without_backoff() {
         use crate::dev_tool::Transaction;
-        use crate::transport::ExpectedInboundTracker;
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-        let mut state =
-            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let mut state = super::EventListenerState::new();
         let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 45678);
         let tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
 
@@ -8899,10 +9353,32 @@ pub(crate) mod tests {
         let [branch] = ordinary[..] else {
             panic!("exactly one site fails awaiting callbacks via fail_awaiting_connection()");
         };
+        // The slot is released through `release_failed_dial`, which prunes the
+        // in-transit connection when the address has no ring entry and, for a
+        // ring entry with no transport (#6666), releases only the reservation
+        // and leaves the entry to the ghost sweep.
         assert!(
-            branch.contains("prune_in_transit_connection(peer_addr)"),
-            "#4145 SITE 6: the connect-command-drop branch must prune the in-transit \
+            branch.contains("self.release_failed_dial(peer_addr,"),
+            "#4145 SITE 6: the connect-command-drop branch must release the in-transit \
              connection slot so the dropped attempt does not leak a reservation."
+        );
+        const GHOST: &str = include_str!("p2p_protoc/ghost_sweep.rs");
+        let release = GHOST
+            .split_once("pub(super) fn release_failed_dial(")
+            .expect("release_failed_dial")
+            .1;
+        let release = &release[..release
+            .find("\n    }\n")
+            .expect("end of release_failed_dial")];
+        let prune = release
+            .find("cm.prune_in_transit_connection(addr);")
+            .expect("release_failed_dial prunes an address with no ring entry");
+        let reserve = release
+            .find("cm.release_pending_reservation(addr);")
+            .expect("release_failed_dial releases a ghost's reservation");
+        assert!(
+            release[..prune].contains("if !cm.is_in_ring(addr)") && prune < reserve,
+            "the bare in-transit prune is reached only for an address with no ring entry"
         );
         // Must NOT record backoff on this local-contention path.
         assert!(
@@ -9009,11 +9485,9 @@ pub(crate) mod tests {
         use super::dispatch::{
             install_pending_op_callback, record_request_target, waiter_for_message,
         };
-        use crate::transport::ExpectedInboundTracker;
         use std::net::SocketAddr;
 
-        let mut state =
-            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let mut state = super::EventListenerState::new();
         let tx = crate::dev_tool::Transaction::new::<crate::operations::connect::ConnectMsg>();
         let (request, rejected) = connect_request_and_rejection(tx);
         let downstream: SocketAddr = "203.0.113.50:5001".parse().unwrap();
@@ -9071,11 +9545,9 @@ pub(crate) mod tests {
         use super::dispatch::{
             install_pending_op_callback, record_request_target, waiter_for_message,
         };
-        use crate::transport::ExpectedInboundTracker;
         use std::net::SocketAddr;
 
-        let mut state =
-            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let mut state = super::EventListenerState::new();
         let tx = crate::dev_tool::Transaction::new::<crate::operations::connect::ConnectMsg>();
         let (request, rejected) = connect_request_and_rejection(tx);
         let first: SocketAddr = "203.0.113.51:5001".parse().unwrap();
@@ -9106,11 +9578,9 @@ pub(crate) mod tests {
         use super::dispatch::{
             install_pending_op_callback, record_request_target, sweep_reply_sources,
         };
-        use crate::transport::ExpectedInboundTracker;
         use std::net::SocketAddr;
 
-        let mut state =
-            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let mut state = super::EventListenerState::new();
         let peer: SocketAddr = "203.0.113.52:5001".parse().unwrap();
         let now = Instant::now();
         let waiting = crate::dev_tool::Transaction::new::<crate::operations::connect::ConnectMsg>();
@@ -9188,9 +9658,18 @@ pub(crate) mod tests {
             + event_loop[start..]
                 .find("\n                }\n")
                 .expect("end");
+        let cleanup_block = &event_loop[start..end];
         assert!(
-            event_loop[start..end].contains("dispatch::sweep_reply_sources(&mut state"),
+            cleanup_block.contains("dispatch::sweep_reply_sources(&mut state"),
             "the periodic cleanup sweeps reply sources"
+        );
+        assert!(
+            cleanup_block.contains("dispatch::sweep_client_waiters(&mut state"),
+            "the periodic cleanup sweeps client waiters"
+        );
+        assert!(
+            cleanup_block.contains("ctx.sweep_expired_broadcast_retries("),
+            "the periodic cleanup sweeps expired broadcast retries"
         );
     }
 
@@ -9229,11 +9708,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn op_execution_payload_must_not_clobber_live_waiter() {
         use crate::message::MessageStats; // for `msg.id()`
-        use crate::transport::ExpectedInboundTracker;
         use tokio::sync::mpsc::error::TryRecvError;
 
-        let mut state =
-            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let mut state = super::EventListenerState::new();
         let tx = crate::dev_tool::Transaction::new::<crate::operations::put::PutMsg>();
 
         // Step 1: the originator's live waiter (send_and_await's callback).
@@ -9298,10 +9775,7 @@ pub(crate) mod tests {
     /// about the INCUMBENT, and none observes what became of the newcomer.
     #[tokio::test]
     async fn install_pending_op_callback_drops_a_refused_newcomer() {
-        use crate::transport::ExpectedInboundTracker;
-
-        let mut state =
-            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let mut state = super::EventListenerState::new();
         let tx = crate::dev_tool::Transaction::new::<crate::operations::put::PutMsg>();
 
         // A live incumbent holds the slot.
@@ -9344,10 +9818,7 @@ pub(crate) mod tests {
     /// this pins the decision itself.
     #[tokio::test]
     async fn install_pending_op_callback_skips_a_closed_incoming_callback() {
-        use crate::transport::ExpectedInboundTracker;
-
-        let mut state =
-            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let mut state = super::EventListenerState::new();
         let tx = crate::dev_tool::Transaction::new::<crate::operations::put::PutMsg>();
 
         let (sender, receiver) = mpsc::channel::<crate::node::WaiterReply>(1);
@@ -9378,10 +9849,7 @@ pub(crate) mod tests {
     /// live; this test is what fails it.
     #[tokio::test]
     async fn install_pending_op_callback_replaces_a_closed_incumbent() {
-        use crate::transport::ExpectedInboundTracker;
-
-        let mut state =
-            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let mut state = super::EventListenerState::new();
         let tx = crate::dev_tool::Transaction::new::<crate::operations::put::PutMsg>();
 
         // A stale incumbent whose receiver is already gone.
@@ -9433,10 +9901,7 @@ pub(crate) mod tests {
     /// so the extracted function's branch coverage is legible on its own.
     #[tokio::test]
     async fn install_pending_op_callback_inserts_when_the_slot_is_empty() {
-        use crate::transport::ExpectedInboundTracker;
-
-        let mut state =
-            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let mut state = super::EventListenerState::new();
         let tx = crate::dev_tool::Transaction::new::<crate::operations::put::PutMsg>();
 
         let (sender, _rx) = mpsc::channel::<crate::node::WaiterReply>(1);

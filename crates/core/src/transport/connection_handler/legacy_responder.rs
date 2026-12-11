@@ -32,39 +32,59 @@ pub(super) const LEGACY_RESPONDER_DECRYPTS_PER_SEC: u64 = 20;
 
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 
-/// A global token bucket: refills at [`LEGACY_RESPONDER_DECRYPTS_PER_SEC`] and
-/// holds at most one second of tokens.
-pub(super) struct DecryptBucket<T: TimeSource> {
+/// A global token bucket for asymmetric decrypts: refills at `per_sec` tokens
+/// a second and holds at most `burst` tokens. It has no key, so it treats every
+/// sender alike.
+pub(in crate::transport) struct DecryptBucket<T: TimeSource> {
     time_source: T,
-    /// Available allowance in nanoseconds of refill; one decrypt costs
-    /// `NANOS_PER_SEC / rate`.
+    /// Nanoseconds of refill one decrypt costs: `NANOS_PER_SEC / per_sec`.
+    cost_nanos: u64,
+    /// Most allowance the bucket holds: `burst * cost_nanos`.
+    cap_nanos: u64,
+    /// Available allowance in nanoseconds of refill.
     allowance_nanos: u64,
     last_nanos: u64,
 }
 
 impl<T: TimeSource> DecryptBucket<T> {
-    const COST_NANOS: u64 = NANOS_PER_SEC / LEGACY_RESPONDER_DECRYPTS_PER_SEC;
-
-    pub(super) fn new(time_source: T) -> Self {
+    /// A full bucket refilling at `per_sec` (at least 1) and holding at most
+    /// `burst` (at least 1) tokens.
+    pub(in crate::transport) fn new(time_source: T, per_sec: u64, burst: u64) -> Self {
         let last_nanos = time_source.now_nanos();
+        let cost_nanos = NANOS_PER_SEC / per_sec.max(1);
+        let cap_nanos = cost_nanos.saturating_mul(burst.max(1));
         Self {
             time_source,
-            allowance_nanos: NANOS_PER_SEC,
+            cost_nanos,
+            cap_nanos,
+            allowance_nanos: cap_nanos,
             last_nanos,
         }
     }
 
-    /// Take one token; `false` means the intro must be dropped undecrypted.
-    pub(super) fn try_take(&mut self) -> bool {
+    fn refill(&mut self) {
         let now = self.time_source.now_nanos();
         let elapsed = now.saturating_sub(self.last_nanos);
         self.last_nanos = self.last_nanos.max(now);
         self.allowance_nanos = self
             .allowance_nanos
             .saturating_add(elapsed)
-            .min(NANOS_PER_SEC);
-        if self.allowance_nanos >= Self::COST_NANOS {
-            self.allowance_nanos -= Self::COST_NANOS;
+            .min(self.cap_nanos);
+    }
+
+    /// Whether the bucket holds at least half its burst. A sender that has
+    /// already caused many decrypts takes a token only while this holds, so
+    /// it cannot take the lower half from everyone else.
+    pub(in crate::transport) fn at_least_half_full(&mut self) -> bool {
+        self.refill();
+        self.allowance_nanos.saturating_mul(2) >= self.cap_nanos
+    }
+
+    /// Take one token; `false` means the intro must be dropped undecrypted.
+    pub(in crate::transport) fn try_take(&mut self) -> bool {
+        self.refill();
+        if self.allowance_nanos >= self.cost_nanos {
+            self.allowance_nanos -= self.cost_nanos;
             true
         } else {
             false
@@ -108,7 +128,11 @@ impl<T: TimeSource> LegacyResponder<T> {
 
     pub(super) fn with_reply_version(time_source: T, reply_version: &str) -> Self {
         Self {
-            bucket: DecryptBucket::new(time_source),
+            bucket: DecryptBucket::new(
+                time_source,
+                LEGACY_RESPONDER_DECRYPTS_PER_SEC,
+                LEGACY_RESPONDER_DECRYPTS_PER_SEC,
+            ),
             reply_version: reply_version.to_owned(),
         }
     }
@@ -240,6 +264,27 @@ mod tests {
             r.respond(&gw.secret, short.data()),
             Outcome::Invalid
         ));
+    }
+
+    /// An intro whose ephemeral key is a small-order point gets no reply,
+    /// even though its payload (a version and a key) is well formed.
+    #[test]
+    fn an_intro_with_a_small_order_ephemeral_key_gets_no_reply() {
+        use crate::transport::crypto::contributory_tests::{
+            intro_sealed_under_zero_key, small_order_encodings,
+        };
+        let gw = TransportKeypair::new();
+        let mut plain = vec![7u8; 24];
+        plain[..8].copy_from_slice(&version_cmp::PROTOC_VERSION);
+        for (i, point) in small_order_encodings().iter().enumerate() {
+            let vt = VirtualTime::new();
+            let mut r = responder(&vt);
+            let intro = intro_sealed_under_zero_key(point, &plain);
+            assert!(
+                matches!(r.respond(&gw.secret, &intro), Outcome::Invalid),
+                "encoding {i} must get no reply"
+            );
+        }
     }
 
     /// Past 20 intros a second the responder drops without decrypting. A

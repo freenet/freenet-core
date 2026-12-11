@@ -601,6 +601,26 @@ shared handle_peer_interests_hashes helper):
     downstream map is still load-bearing for UPDATE forwarding through chain
     hops; the fix is fetch-then-register, not never-register and not
     repair-or-drop.
+  → admit-before-register: the downstream subscriber is registered only for a
+    contract that is in the hosting cache. finalize_host_subscribe fetches,
+    admits (ensure_subscribed_contract_hosted, which returns the pending
+    formation or an UnadmittedCause: lane overload, cannot host, evicted),
+    then registers; the registration itself re-checks hosting under the
+    hosting-cache lock that eviction takes (add_downstream_subscriber_if_hosted),
+    so a contract evicted since admission gains no subscriber. A refused
+    admission registers nothing and the requester gets the fetch-failure
+    answer, so its next renewal retries. A local-hit SUBSCRIBE requires state
+    AND code (has_contract_for_relay treats state without code as Missing and
+    the request routes onward). The relay GET paths register a subscribe=true
+    requester through the same hosted-only call, after the hosting step; that
+    check is on hosting, not code. Never add a downstream subscriber through
+    ring.add_downstream_subscriber (test-only); pins in subscribe/tests.rs and
+    the GET and subscribe drivers forbid it.
+  → in_use_unhosted_contracts (router snapshot and OTLP) gauges contracts with a
+    downstream subscriber that are not in the hosting cache, and
+    subscribe_unadmitted_{lane_overload,cannot_host,evicted}_total count
+    requests that ended unregistered. The gauge should read 0; a persistent
+    non-zero value means a registration path bypassed admission.
 ```
 
 ### Cleanup Exemptions Must Be Bounded
@@ -632,7 +652,8 @@ CORRECT:
 ```
 
 **Audit targets:**
-- All `prune_connection` / `drop_connection` call sites — verify all related maps are cleaned up
+- All `prune_connection` / `drop_connection` call sites — verify all related maps are cleaned up; live transport teardown routes through `prune_connection_for_teardown` (`connection_lifecycle.rs`), which delegates unpromoted transports (`!entry.promoted`) sitting over a pre-existing ghost to `Ring::prune_unpromoted_transport` so only the transport's own address-keyed state (dashboard, transient slot, readiness mark, silence record, tracked txs) is cleaned up while the ghost stays intact for `ghost_sweep` under its real key; lifecycle checks on an open transport must distinguish `is_in_ring_for_this_conn` (`entry.promoted && cm.is_in_ring`) from raw `cm.is_in_ring`
+- `remove_ghost`, `release_failed_dial` and `replace_ring_entry_at` (`p2p_protoc/ghost_sweep.rs`, #6666, #6686) — the paths that remove a ring entry with no transport (`replace_ring_entry_at`, called from `handle_successful_connection` and `promote_existing_connection`, calls `prune_ghost` directly and skips the `GhostBlocker` checks by design because the arriving connection owns the address): verify `remove_ghost` still goes through `Ring::prune_connection` plus inline orphaned-transaction wake, unready broadcast, and peer-state forget; verify `replace_ring_entry_at` goes through `Ring::prune_replaced_ghost` (preserving the arriving transport's transient slot, dashboard entry, and per-address wire byte totals), wakes orphaned transactions inline, defers `became_unready` across promotion (suppressing a net-zero flap and flushing via `flush_deferred_ready_state` on refusal), and keeps the old key's neighbour state only when bound to an open transport elsewhere (`KeyBound`); and verify every path acts on the exact address only and every `GhostBlocker` still ends on its own
 - All `retain()` / sweep loops: verify exemption conditions are bounded (TTL, absolute age, or a lifecycle event)
 - `ConnectionManager` fields — verify each map has a documented cleanup owner
 
@@ -773,6 +794,50 @@ WRONG: gateway/early relays accepting regardless of distance to the target.
 WHY:   the connection lands wherever the request passed through, so the
        joiner's gap-targeted desired_location is ignored.
 See: RelayState::handle_request in operations/connect.rs
+
+EXCEPTION (#6247, #6735): a joiner no acceptor can reach or whose downstream
+relays are all full. The FIRST hop (the joiner is its upstream and it holds a
+transport at the joiner's address) takes the joiner itself, away from the
+target, once the joiner has UNREACHABLE_JOINER_MIN_REPORTS (3) failure reports
+within 10 minutes, counted across the joiner's transactions:
+  - #6247 (`ConnectFailed`): only for ConnectFailed reports naming an acceptor
+    whose answer this relay passed upstream, one report per answer
+    (RelayedAcceptors, RelayState::accept_unreachable_joiner).
+  - #6735 (`Rejected`): at most one report per failed transaction (when all
+    retry hops and normal terminus acceptance are exhausted, right before
+    sending Rejected upstream), only when at least one real (non-synthetic)
+    downstream Rejected arrived, no Response was already relayed in that
+    transaction, the request arrived with non-degenerate routing budgets
+    (`ttl >= max_ttl.min(MIN_REJECTED_FALLBACK_TTL)` where
+    `MIN_REJECTED_FALLBACK_TTL = 5` and `ttl >= 2`, plus
+    `uphill_budget >= MIN_REJECTED_FALLBACK_UPHILL_BUDGET` = 4), and its
+    incoming `visited` bloom filter was sparse
+    (`<= MAX_REJECTED_FALLBACK_VISITED_BITS`, 40 bits: `own` + `gateway` + up
+    to ~8 failed dials; this excludes both crafted dense filters and
+    well-connected peers with `>= 10` connections in `initial_join_procedure`).
+    Note: peers with 1..8 connections still in `initial_join_procedure` below
+    `min_connections` can still reach an unconnected gateway with a sparse
+    filter and cannot be distinguished from 0-connection joiners without an
+    untrusted wire claim.
+Any node can be a first hop; on a gateway it is the common case. Not counted
+for a joiner that is already this node's ring peer (`location_for_peer` skips
+maintenance `acquire_new` / `LatticeProbe` CONNECTs). Both paths share one
+report table (1024 entries max, evicting the oldest entry of the largest
+non-loopback source first with deterministic oldest-timestamp tie-breaking so
+one port-cycling IP cannot evict honest reports) and one admission gate
+(`ConnectionManager::should_accept_first_hop_fallback`, with per-cause counters
+and logs): no topology filter, at most 3/4 of max_connections (open + pending),
+at most 2 per source (IPv4 address or IPv6 /48; loopback exempt) both
+live+pending AND admitted per 10-minute window (so one host cycling disconnects
+cannot exhaust the global rate cap, and a real non-loopback CGNAT burst admits
+at most 2 peers per IPv4 via this path), at most max_connections/10 total
+admissions per 10 minutes (with `RepeatedRejected` capped at `(rate_cap / 2).max(1)`
+so saturation traffic cannot starve `#6247` strict-NAT joiners), and operator
+blocklist. Do not raise the report threshold without evidence that stranded
+joiners produce more reports (the observed #6247 case produced about 5 before
+its gateway dropped it), and do not widen this to non-first hops: most joiners
+fail some punches or rejections and still connect elsewhere, which the rate
+and fill bounds absorb.
 ```
 
 ## Common Patterns

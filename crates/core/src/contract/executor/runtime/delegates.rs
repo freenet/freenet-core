@@ -160,14 +160,16 @@ impl Executor<Runtime> {
         let arr = (&cipher).into();
         let cipher = XChaCha20Poly1305::new(arr);
         let nonce = nonce.into();
-        if let Some(contract) = origin_contract {
-            self.delegate_origin_ids
-                .entry(key.clone())
-                .or_default()
-                .push(*contract);
-        }
         match self.runtime.register_delegate(delegate, cipher, nonce) {
-            Ok(_) => Ok(key),
+            Ok(_) => {
+                if let Some(contract) = origin_contract {
+                    let origins = self.delegate_origin_ids.entry(key.clone()).or_default();
+                    if !origins.contains(contract) {
+                        origins.push(*contract);
+                    }
+                }
+                Ok(key)
+            }
             Err(err) => {
                 tracing::warn!(
                     delegate_key = %key,

@@ -1179,6 +1179,7 @@ impl QuicEndpoint {
             .sources
             .allow(addr)
             .ok_or(QuicConnectError::AllowSetFull)?;
+        let peer_stats = super::TRANSPORT_METRICS.track_peer(addr);
         let holds = Arc::new(self.cap_holds.like());
         let connecting = socket::with_poller_holds(&holds, || {
             self.endpoint
@@ -1192,6 +1193,7 @@ impl QuicEndpoint {
             peer,
             self.health.clone(),
             holds,
+            peer_stats,
         ))
     }
 }
@@ -1523,6 +1525,7 @@ impl JoinerIncoming {
     /// it. The charge comes back with the connection, to be held until the
     /// join ends or is promoted.
     pub(crate) async fn establish(self) -> Result<(QuicConnection, JoinerCharge), JoinerError> {
+        let peer_stats = super::TRANSPORT_METRICS.track_peer(self.source());
         self.ticket.keep();
         let connecting =
             socket::with_poller_holds(&self.cap_holds, || self.incoming.accept_with(self.config))?;
@@ -1539,6 +1542,7 @@ impl JoinerIncoming {
                 peer,
                 self.health,
                 self.cap_holds,
+                peer_stats,
             ),
             self.charge,
         ))
@@ -1623,6 +1627,7 @@ impl QuicIncoming {
     /// `a_*_panic_during_connect_ends_the_handshake` tests.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn establish(self) -> Result<QuicConnection, quinn::ConnectionError> {
+        let peer_stats = super::TRANSPORT_METRICS.track_peer(self.source());
         let connecting =
             socket::with_poller_holds(&self.cap_holds, || self.incoming.accept_with(self.config))?;
         let connection = connecting.await?;
@@ -1633,6 +1638,7 @@ impl QuicIncoming {
             self.peer,
             self.health,
             self.cap_holds,
+            peer_stats,
         ))
     }
 }
@@ -1650,6 +1656,11 @@ pub(crate) struct QuicConnection {
     /// This connection's record of cap-held transmits, for the path's watch,
     /// stall count and send gaps.
     cap_holds: Arc<socket::CapHolds>,
+    /// Keeps `TRANSPORT_METRICS.per_peer_stats` tracked for this peer while
+    /// the connection lives, and removes + fences it on drop (after
+    /// `QuicConnection::drop` initiates the close so async `CONNECTION_CLOSE`
+    /// datagrams cannot recreate the entry).
+    _peer_stats: super::metrics::PeerStatsGuard,
 }
 
 impl std::fmt::Debug for QuicConnection {
@@ -1668,6 +1679,7 @@ impl QuicConnection {
         peer: PeerKey,
         health: Arc<EndpointHealth>,
         cap_holds: Arc<socket::CapHolds>,
+        peer_stats: super::metrics::PeerStatsGuard,
     ) -> Self {
         let mut availability = health.watch();
         let mut adapter_panic = health.adapter_panic_watch();
@@ -1733,6 +1745,7 @@ impl QuicConnection {
             closer,
             peer,
             cap_holds,
+            _peer_stats: peer_stats,
         }
     }
 

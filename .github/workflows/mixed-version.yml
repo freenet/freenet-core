@@ -224,6 +224,11 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
           FREENET_TEST_DOCKER_NAT: "1"
+          # The harness passes RUST_LOG into every node container. At `error`
+          # alone the nodes' log files are empty, so a network that fails to
+          # form leaves nothing to diagnose it with (#6611). Transport, connect
+          # and the network bridge decide whether a pair forms.
+          RUST_LOG: error,freenet::transport=info,freenet::operations::connect=info,freenet::node::network_bridge=info
           FREENET_BINARY_PATH: ${{ github.workspace }}/mixed-version-head/freenet-n
           FREENET_NPRIME_BINARY_PATH: ${{ github.workspace }}/mixed-version-head/freenet-nprime
           FREENET_MIXED_VERSIONS: ${{ github.workspace }}/mixed-version-bins/versions.json

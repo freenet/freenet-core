@@ -1485,12 +1485,47 @@ fn register_ring_metrics(meter: &opentelemetry::metrics::Meter, sources: RingSou
         })
         .build();
 
+    let _hosting_evictions_by_tier = meter
+        .u64_observable_counter("freenet.hosting.evictions_by_tier")
+        .with_description("Unified hosting evictions partitioned by victim subscription tier")
+        .with_callback(move |observer| {
+            if let Some(u) = (sources.unified_hosting)() {
+                for tier in crate::ring::SubscriptionTier::ALL {
+                    observer.observe(
+                        u.evictions_by_tier[tier.index()],
+                        &[KeyValue::new("tier", tier.as_str())],
+                    );
+                }
+            }
+        })
+        .build();
+
     let _hosting_offer_declined = meter
         .u64_observable_counter("freenet.hosting.offer_declined")
         .with_description("Passive transit hosting offers declined without displacing incumbents")
         .with_callback(move |observer| {
             if let Some(u) = (sources.unified_hosting)() {
                 observer.observe(u.offer_declined_total, &[]);
+            }
+        })
+        .build();
+
+    let _hosting_refused_growth = meter
+        .u64_observable_counter("freenet.hosting.refused_growth")
+        .with_description(
+            "Growing UPDATEs and re-PUT merges refused by the hosting disk-budget gate, \
+             by whether the contract was hosted (#4868)",
+        )
+        .with_callback(move |observer| {
+            if let Some(u) = (sources.unified_hosting)() {
+                // `refused_growth` reads each disjoint atomic once, so both
+                // series are monotonic and the subtraction cannot underflow.
+                let r = u.refused_growth;
+                observer.observe(r.hosted, &[KeyValue::new("hosted", "true")]);
+                observer.observe(
+                    r.total.saturating_sub(r.hosted),
+                    &[KeyValue::new("hosted", "false")],
+                );
             }
         })
         .build();
@@ -2166,9 +2201,14 @@ mod tests {
         }
         fn unified() -> Option<crate::node::network_status::OtelUnifiedHostingSnapshot> {
             Some(crate::node::network_status::OtelUnifiedHostingSnapshot {
-                shadow_prices: [0.0, 0.0, 0.0, 0.0, 0.0],
-                evictions_by_axis: [1, 0, 0, 0, 0],
+                shadow_prices: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                evictions_by_axis: [1, 0, 0, 0, 0, 2],
+                evictions_by_tier: [3, 5, 7],
                 offer_declined_total: 2,
+                refused_growth: crate::ring::RefusedGrowthCounts {
+                    total: 11,
+                    hosted: 4,
+                },
                 alt_retrievability_samples: 30,
                 alt_retrievability_skill: Some(0.15),
             })
@@ -3182,7 +3222,9 @@ mod tests {
             "freenet.node.contracts.hosted.bytes",
             "freenet.hosting.shadow_price",
             "freenet.hosting.evictions",
+            "freenet.hosting.evictions_by_tier",
             "freenet.hosting.offer_declined",
+            "freenet.hosting.refused_growth",
             "freenet.hosting.alt_retrievability.skill",
             "freenet.hosting.alt_retrievability.samples",
             "freenet.connect.gateway_failures",
@@ -3235,6 +3277,69 @@ mod tests {
                 gauge("freenet.bootstrap.connect_attempts_before_first_connection").map(|(v, _)| v),
                 Some(3)
             );
+
+            // Pin distinct per-tier eviction counter values so tier labels cannot be transposed.
+            #[allow(clippy::wildcard_enum_match_arm)]
+            let tier_counts: std::collections::BTreeMap<String, u64> = exported
+                .iter()
+                .flat_map(|rm| rm.scope_metrics())
+                .flat_map(|sm| sm.metrics())
+                .filter(|m| m.name() == "freenet.hosting.evictions_by_tier")
+                .flat_map(|m| match m.data() {
+                    AggregatedMetrics::U64(MetricData::Sum(s)) => s
+                        .data_points()
+                        .filter_map(|p| {
+                            let tier = p
+                                .attributes()
+                                .find(|kv| kv.key.as_str() == "tier")
+                                .map(|kv| kv.value.as_str().into_owned())?;
+                            Some((tier, p.value()))
+                        })
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                })
+                .collect();
+            assert_eq!(
+                tier_counts.get("unsubscribed").copied(),
+                Some(3),
+                "unsubscribed tier counter must match evictions_by_tier[0]"
+            );
+            assert_eq!(
+                tier_counts.get("downstream_subscribed").copied(),
+                Some(5),
+                "downstream_subscribed tier counter must match evictions_by_tier[1]"
+            );
+            assert_eq!(
+                tier_counts.get("local_subscribed").copied(),
+                Some(7),
+                "local_subscribed tier counter must match evictions_by_tier[2]"
+            );
+
+            // #4868: refused growth split by `hosted`, from a fixture of 11
+            // refusals of which 4 hosted.
+            // The wildcard skips the instrument kinds this counter is not.
+            #[allow(clippy::wildcard_enum_match_arm)]
+            let refused: std::collections::BTreeMap<String, u64> = exported
+                .iter()
+                .flat_map(|rm| rm.scope_metrics())
+                .flat_map(|sm| sm.metrics())
+                .filter(|m| m.name() == "freenet.hosting.refused_growth")
+                .flat_map(|m| match m.data() {
+                    AggregatedMetrics::U64(MetricData::Sum(s)) => s
+                        .data_points()
+                        .filter_map(|p| {
+                            let hosted = p
+                                .attributes()
+                                .find(|kv| kv.key.as_str() == "hosted")
+                                .map(|kv| kv.value.as_str().into_owned())?;
+                            Some((hosted, p.value()))
+                        })
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                })
+                .collect();
+            assert_eq!(refused.get("true").copied(), Some(4), "hosted refusals");
+            assert_eq!(refused.get("false").copied(), Some(7), "unhosted refusals");
         }
 
         // ...and by attribute, since a collector-side dashboard filters on
@@ -3298,17 +3403,25 @@ mod tests {
             ("freenet.node.contracts.hosted", "reason=local_client"),
             ("freenet.node.contracts.hosted", "reason=downstream"),
             ("freenet.node.contracts.hosted", "reason=subscribed"),
-            // Every unified 5-axis hosting label (#6636).
+            // Every unified 6-axis hosting label (#6636 + Tier-0 count bound).
             ("freenet.hosting.shadow_price", "axis=disk_bytes"),
             ("freenet.hosting.shadow_price", "axis=resident_mem_bytes"),
             ("freenet.hosting.shadow_price", "axis=update_cpu_us_s"),
             ("freenet.hosting.shadow_price", "axis=fanout_bw_bytes_s"),
             ("freenet.hosting.shadow_price", "axis=update_msgs_s"),
+            ("freenet.hosting.shadow_price", "axis=tier0_contract_count"),
             ("freenet.hosting.evictions", "axis=disk_bytes"),
             ("freenet.hosting.evictions", "axis=resident_mem_bytes"),
             ("freenet.hosting.evictions", "axis=update_cpu_us_s"),
             ("freenet.hosting.evictions", "axis=fanout_bw_bytes_s"),
             ("freenet.hosting.evictions", "axis=update_msgs_s"),
+            ("freenet.hosting.evictions", "axis=tier0_contract_count"),
+            ("freenet.hosting.evictions_by_tier", "tier=unsubscribed"),
+            (
+                "freenet.hosting.evictions_by_tier",
+                "tier=downstream_subscribed",
+            ),
+            ("freenet.hosting.evictions_by_tier", "tier=local_subscribed"),
             ("freenet.node.contracts.hosted", "reason=local_access"),
             ("freenet.node.contracts.hosted", "reason=abandoned"),
             ("freenet.node.contracts.hosted", "reason=restored"),

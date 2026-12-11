@@ -145,19 +145,30 @@ pub(super) fn service_status(system: bool) -> Result<()> {
 
     if registered {
         println!("Freenet autostart is registered.");
-        // Check if actually running
-        let running = std::process::Command::new("tasklist")
-            .args(["/fi", "imagename eq freenet.exe", "/fo", "csv", "/nh"])
-            .output()
-            .map(|o| {
-                let stdout = String::from_utf8_lossy(&o.stdout);
-                stdout.contains("freenet.exe")
-            })
-            .unwrap_or(false);
+        // Check if a service process (wrapper or node) is running, excluding
+        // this `service status` process itself. Falling back to `tasklist`
+        // (also excluding our own PID) keeps status working if PowerShell
+        // cannot enumerate processes.
+        let our_pid = std::process::id();
+        let running = match list_freenet_processes() {
+            Some(processes) => has_running_service_process(&processes, our_pid),
+            None => std::process::Command::new("tasklist")
+                .args(["/fi", "imagename eq freenet.exe", "/fo", "csv", "/nh"])
+                .output()
+                .map(|o| {
+                    o.status.success()
+                        && tasklist_csv_has_other_freenet(
+                            &String::from_utf8_lossy(&o.stdout),
+                            our_pid,
+                        )
+                })
+                .unwrap_or(false),
+        };
         if running {
             println!("Freenet is currently running.");
         } else {
             println!("Freenet is not currently running.");
+            std::process::exit(3);
         }
     } else {
         println!("Freenet autostart is not registered.");
@@ -274,6 +285,29 @@ pub(super) fn parse_freenet_process_listing(stdout: &str) -> Vec<(u32, String)> 
         .collect()
 }
 
+/// Return whether any listed process (other than `current_pid`) is a running
+/// Freenet service process (`service run-wrapper` or `network`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(super) fn has_running_service_process(processes: &[(u32, String)], current_pid: u32) -> bool {
+    processes
+        .iter()
+        .any(|(pid, cmdline)| *pid != current_pid && classify_freenet_process(cmdline).is_some())
+}
+
+/// Parse `tasklist /fi "imagename eq freenet.exe" /fo csv /nh` output and
+/// return whether any `freenet.exe` process other than `current_pid` is listed.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(super) fn tasklist_csv_has_other_freenet(stdout: &str, current_pid: u32) -> bool {
+    stdout.lines().any(|line| {
+        let mut cols = line.trim().split(',');
+        let image = cols.next().map(|c| c.trim_matches('"')).unwrap_or("");
+        let pid = cols
+            .next()
+            .and_then(|c| c.trim_matches('"').parse::<u32>().ok());
+        image.eq_ignore_ascii_case("freenet.exe") && pid.is_some_and(|p| p != current_pid)
+    })
+}
+
 /// Enumerate `freenet.exe` processes and their command lines via PowerShell.
 ///
 /// Uses `Get-CimInstance` rather than `wmic`, which is deprecated and no
@@ -295,7 +329,7 @@ fn list_freenet_processes() -> Option<Vec<(u32, String)>> {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Get-CimInstance Win32_Process -Filter \"Name='freenet.exe'\" | \
+            "Get-CimInstance Win32_Process -Filter \"Name='freenet.exe'\" -ErrorAction Stop | \
              ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }",
         ])
         .output()

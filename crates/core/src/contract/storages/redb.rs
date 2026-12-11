@@ -67,10 +67,112 @@ const COMPACTION_MARKER_TABLE: TableDefinition<&[u8], u64> =
 /// Key under which the post-compaction file size is stored.
 const COMPACTION_MARKER_KEY: &[u8] = b"settled_at_bytes";
 
+/// Key under which the sum of `HostingMetadata::size_bytes` at settlement is
+/// stored, paired with [`COMPACTION_MARKER_HELD_FOR_KEY`].
+///
+/// Stored as additional keys in [`COMPACTION_MARKER_TABLE`] so older releases
+/// (which read only [`COMPACTION_MARKER_KEY`]) remain forward- and
+/// backward-compatible without any schema change.
+const COMPACTION_MARKER_HELD_KEY: &[u8] = b"settled_held_bytes";
+
+/// Key recording the exact `settled_at_bytes` value that
+/// [`COMPACTION_MARKER_HELD_KEY`] was written alongside. If a rollback to an
+/// older release later compacts and overwrites only [`COMPACTION_MARKER_KEY`],
+/// this mismatch detects the stale held-state value and falls back to comparing
+/// current held state against `settled_at_bytes`.
+const COMPACTION_MARKER_HELD_FOR_KEY: &[u8] = b"settled_held_for_bytes";
+
 /// How much the file must grow past the last settled size before compaction is
 /// worth attempting again. Compaction cannot help until genuinely new dead
 /// space has accumulated, and the marker records where it bottomed out.
 const COMPACTION_REGROWTH_FACTOR: f64 = 1.25;
+
+/// Fraction of the held hosted-state sum at last compaction at or below which
+/// the settled marker is lifted (a 40% drop).
+///
+/// redb reuses freed pages without shrinking the file, so a node that compacted
+/// at e.g. 20 GiB and later trims to 5 GiB stays within
+/// [`COMPACTION_REGROWTH_FACTOR`] forever unless a large drop in held state
+/// also lifts the marker (#5853).
+///
+/// Stricter than `1.0 - MIN_COMPACTION_RECLAIM_FRACTION` (0.75) so normal
+/// restart-to-restart hosting churn does not trigger futile stats walks, while
+/// loose enough that desktop peers settled in the 8.5-10 GiB range or
+/// restarting midway through #6729's paced shrink to 5 GiB still lift the
+/// marker and reclaim their dead space.
+const COMPACTION_HELD_SHRINK_FACTOR: f64 = 0.6;
+
+/// Minimum free disk space on the database mount required before running
+/// trailing-slack trim or [`Database::compact`].
+///
+/// redb compacts in-place by relocating high pages into lower free slots, which
+/// normally reuses space inside the file on non-CoW mounts. However, even
+/// `Database::drop` commits `ALLOCATOR_STATE_TABLE` before trimming, and
+/// `compact()` can need transient disk space (buddy-allocator `grow()`, CoW
+/// blocks on APFS/Btrfs/ZFS or sparse holes, and commit/repair metadata). An
+/// `ENOSPC` mid-trim or mid-compaction can leave the file needing repair on
+/// reopen, which fails startup on a full disk.
+///
+/// Pre-trim requires at least `MIN_COMPACTION_FREE_DISK_BYTES` (64 MiB) before
+/// any stats walk or close/reopen. Pre-compaction scales as `in_use_bytes / 8`
+/// clamped to `[MIN_COMPACTION_FREE_DISK_BYTES, MAX_COMPACTION_FREE_DISK_BYTES]`
+/// (64-256 MiB): enough to protect a nearly full disk from `ENOSPC` during
+/// startup compaction without trapping a tight-disk peer (e.g. 300 MiB free
+/// with a bloated 20 GiB file) from reclaiming 15 GiB. On CoW filesystems with
+/// snapshots (e.g. APFS) or heavily sparse files, a single relocation commit
+/// can transiently need more than 256 MiB; if `compact()` exhausts the disk to
+/// 0 bytes, no data is lost (redb's commit protocol preserves the last durable
+/// slot), but reopening to repair will still require space to be freed first.
+const MIN_COMPACTION_FREE_DISK_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_COMPACTION_FREE_DISK_BYTES: u64 = 256 * 1024 * 1024;
+const COMPACTION_FREE_DISK_IN_USE_DIVISOR: u64 = 8;
+
+/// Persisted snapshot of where the last compaction settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CompactionMarker {
+    settled_bytes: u64,
+    /// Sum of `HostingMetadata::size_bytes` when `settled_bytes` was recorded,
+    /// or `None` if written (or later overwritten) by a pre-#5853 build.
+    settled_held_bytes: Option<u64>,
+}
+
+/// Result of reading the held hosted-state sum from `HOSTING_METADATA_TABLE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldStateRead {
+    /// Sum of `HostingMetadata::size_bytes` across valid 32-byte-keyed rows.
+    Bytes(u64),
+    /// `HOSTING_METADATA_TABLE` is absent or empty while `STATE_TABLE` still
+    /// holds rows (an unmigrated legacy database, a crash before migration, or
+    /// a test fixture without hosting metadata). Kept distinct from `Bytes(0)`
+    /// so startup does not mistake unpopulated metadata for "all contracts
+    /// evicted" or persist `settled_held_bytes = Some(0)` before
+    /// `HostingManager::load_from_storage` runs.
+    Unpopulated,
+}
+
+impl HeldStateRead {
+    fn as_bytes(self) -> Option<u64> {
+        match self {
+            Self::Bytes(b) => Some(b),
+            Self::Unpopulated => None,
+        }
+    }
+}
+
+/// Decision made by consulting [`CompactionMarker`] before running the
+/// full-file `pages_in_use_bytes` walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkerDecision {
+    /// File has not regrown past the factor and held state has not shrunk
+    /// past [`COMPACTION_HELD_SHRINK_FACTOR`].
+    Skip,
+    /// File grew past `settled_bytes * COMPACTION_REGROWTH_FACTOR`.
+    Regrown,
+    /// Held hosted state fell to at most `COMPACTION_HELD_SHRINK_FACTOR` of
+    /// the recorded baseline (`settled_held_bytes`, or `settled_bytes` for a
+    /// legacy marker).
+    HeldShrank,
+}
 
 /// What the startup reclaim pass decided. Returned so the decision itself is
 /// observable: asserting on the resulting file size cannot distinguish "the gate
@@ -86,10 +188,15 @@ pub(crate) enum ReclaimOutcome {
     TrimSufficed,
     /// A full compaction ran.
     Compacted,
-    /// Already compacted at (about) this size; compaction cannot help until the
-    /// file grows further.
+    /// Already compacted at (about) this size and held state has not shrunk
+    /// sharply; compaction cannot help until the file grows or state is shed.
     AlreadySettled,
-    /// Could not be determined (stat, stats or transaction failure); skipped.
+    /// Not enough free space on the database mount to compact safely; skipped
+    /// without updating the marker so a later restart can reclaim once space
+    /// is available.
+    InsufficientDiskSpace,
+    /// Could not be determined (stat, stats, free-space read, or transaction
+    /// failure); skipped.
     Undetermined,
 }
 
@@ -135,6 +242,57 @@ fn compaction_is_worthwhile(file_bytes: u64, in_use_bytes: u64) -> bool {
     let meets_fraction =
         (reclaimable as f64) >= (file_bytes as f64) * MIN_COMPACTION_RECLAIM_FRACTION;
     meets_floor && meets_fraction
+}
+
+/// Decide whether an existing [`CompactionMarker`] still suppresses compaction
+/// or has been lifted by file regrowth or a sharp drop in held hosted state.
+///
+/// Pure so every boundary and legacy-fallback case is unit-testable without
+/// constructing a multi-hundred-MiB database.
+fn marker_decision(
+    marker: CompactionMarker,
+    file_bytes: u64,
+    current_held_bytes: Option<u64>,
+) -> MarkerDecision {
+    if (file_bytes as f64) > (marker.settled_bytes as f64) * COMPACTION_REGROWTH_FACTOR {
+        return MarkerDecision::Regrown;
+    }
+    let Some(current_held) = current_held_bytes else {
+        // `None` represents `HeldStateRead::Unpopulated` (missing/empty
+        // `HOSTING_METADATA_TABLE` while `STATE_TABLE` is non-empty); do not
+        // mistake unpopulated metadata for "0 bytes held".
+        return MarkerDecision::Skip;
+    };
+    let baseline = marker.settled_held_bytes.unwrap_or(marker.settled_bytes);
+    // A zero baseline means no held state was recorded when compaction settled
+    // (for example a database holding only non-state tables); held state cannot
+    // shrink further from zero, so do not trigger a repeat stats walk.
+    if baseline > 0 && (current_held as f64) <= (baseline as f64) * COMPACTION_HELD_SHRINK_FACTOR {
+        return MarkerDecision::HeldShrank;
+    }
+    MarkerDecision::Skip
+}
+
+/// Free disk space required on the database mount before running
+/// [`Database::compact`] for a database with `in_use_bytes` of live pages.
+fn compaction_required_free_disk_bytes(in_use_bytes: u64) -> u64 {
+    (in_use_bytes / COMPACTION_FREE_DISK_IN_USE_DIVISOR).clamp(
+        MIN_COMPACTION_FREE_DISK_BYTES,
+        MAX_COMPACTION_FREE_DISK_BYTES,
+    )
+}
+
+/// Directory whose mount free space governs compaction of `db_path`.
+///
+/// Resolves symlinks first so a `db` file symlinked onto another mount checks
+/// that target mount, then takes its parent directory (required on Windows by
+/// `GetDiskFreeSpaceExW`), falling back to `.` for bare relative filenames.
+fn compaction_mount_dir(db_path: &Path) -> std::path::PathBuf {
+    let resolved = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+    match resolved.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    }
 }
 
 const CONTRACT_PARAMS_TABLE: TableDefinition<&[u8], &[u8]> =
@@ -494,6 +652,17 @@ fn redb_write_error_is_poison(e: &redb::Error) -> bool {
 static POISON_RECOVERY_TRIGGERED: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// A contract-index row as read by [`ReDb::contract_index_entry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractIndexEntry {
+    /// No row for the instance.
+    Absent,
+    /// A row holding a 32-byte code hash.
+    Valid(CodeHash),
+    /// A row whose value is not a 32-byte code hash.
+    Malformed,
+}
+
 /// ReDb wraps a redb Database in Arc for thread-safe sharing.
 /// redb supports MVCC (multiple concurrent readers, single writer) internally,
 /// so multiple clones of ReDb can safely access the same database.
@@ -705,30 +874,58 @@ impl ReDb {
     /// is not merely awkward, it is unrepresentable without reworking that
     /// sharing.
     ///
-    /// Three stages, cheapest first, so an already-healthy node pays almost
+    /// Six stages, cheapest first, so an already-healthy node pays almost
     /// nothing:
     ///
     /// 1. Skip outright when the file is below the absolute floor; reclaimable
     ///    can never exceed the file, so no measurement is needed.
-    /// 2. Measure, and skip unless the dead space clears both gates.
-    /// 3. Close and reopen before compacting. Dropping the handle runs redb's
+    /// 2. Check the settled compaction marker (`settled_at_bytes` plus the
+    ///    cheap `HOSTING_METADATA_TABLE` sum); skip unless the file regrew past
+    ///    [`COMPACTION_REGROWTH_FACTOR`] or held state fell to at most
+    ///    [`COMPACTION_HELD_SHRINK_FACTOR`] of its baseline.
+    /// 3. Pre-trim free-disk floor (`MIN_COMPACTION_FREE_DISK_BYTES`): skip
+    ///    before any full-file tree walk or close/reopen on a critically full
+    ///    disk so startup never risks a failed `ALLOCATOR_STATE_TABLE` commit
+    ///    and repair on reopen.
+    /// 4. Measure live pages via `WriteTransaction::stats()`, and skip unless
+    ///    dead space clears both gates.
+    /// 5. Close and reopen before compacting. Dropping the handle runs redb's
     ///    maximum-shrink trim, which returns *trailing* slack for free. That
     ///    slack is not dead space: it re-grows on the next write, and a node
     ///    that exits uncleanly (this binary calls `std::process::exit`, so the
     ///    destructor is skipped) can present 40% of it with zero fragmentation.
-    ///    Re-measuring after the trim keeps a crash-restart loop from paying a
-    ///    full rewrite for space a `ftruncate` already recovered.
+    ///    If trimming shrank the file, re-measure to see if `ftruncate` alone
+    ///    sufficed; otherwise reuse stage 4's `in_use_bytes` to avoid a second
+    ///    full-file walk.
+    /// 6. Check post-trim free-disk headroom (`compaction_required_free_disk_bytes`)
+    ///    and run [`Database::compact`], recording the new settled marker.
     ///
-    /// Returns the handle to use, reopening it if the file was touched. A
-    /// compaction error is not fatal, but the handle is NOT reusable after one:
-    /// redb latches an I/O failure and every later `begin_write` returns
-    /// `PreviousIo`, which would turn a survivable compaction failure into a
-    /// node that cannot start. So the handle is always reopened on that path.
+    /// Returns the handle to use, reopening it if the file was touched or if
+    /// any read/write/compaction error may have latched redb's `io_failed` flag
+    /// or invalidated its allocator state — otherwise `initialize_database`'s
+    /// own `begin_write` would fail startup with `PreviousIo` or `Corrupted`.
     fn reclaim_free_pages(
         db: Database,
         db_path: &Path,
         page_cache_bytes: usize,
     ) -> Result<Database, redb::Error> {
+        Self::reclaim_free_pages_with_free_disk(
+            db,
+            db_path,
+            page_cache_bytes,
+            crate::ring::disk_available_bytes,
+        )
+    }
+
+    fn reclaim_free_pages_with_free_disk<F>(
+        db: Database,
+        db_path: &Path,
+        page_cache_bytes: usize,
+        free_disk_bytes: F,
+    ) -> Result<Database, redb::Error>
+    where
+        F: Fn(&Path) -> Option<u64>,
+    {
         let file_bytes = match std::fs::metadata(db_path) {
             Ok(m) => m.len(),
             Err(e) => {
@@ -742,8 +939,8 @@ impl ReDb {
             }
         };
 
-        // Reclaimable can never exceed the file, so anything under the floor is
-        // decided without paying for a stats read.
+        // Stage 1: reclaimable can never exceed the file, so anything under the
+        // floor is decided without paying for a stats read.
         if file_bytes < MIN_COMPACTION_RECLAIM_BYTES {
             tracing::info!(
                 db_path = ?db_path,
@@ -755,26 +952,131 @@ impl ReDb {
             return Ok(db);
         }
 
-        // A previous compaction recorded where it bottomed out. Free space below
-        // that point is space compaction provably cannot reclaim, so re-running
-        // it would burn a full-file pass to achieve nothing.
-        if let Some(settled_bytes) = Self::read_compaction_marker(&db) {
-            if (file_bytes as f64) <= (settled_bytes as f64) * COMPACTION_REGROWTH_FACTOR {
+        // Stage 2: a previous compaction recorded where it bottomed out and how
+        // much hosted state was held at that point. Skip while the file stays
+        // within the regrowth factor AND held state has not dropped sharply (#5853).
+        let marker = match Self::read_compaction_marker(&db) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(
+                    db_path = ?db_path,
+                    error = %e,
+                    phase = "compaction_skipped",
+                    "Could not read compaction marker; reopening and skipping compaction"
+                );
+                drop(db);
+                record_reclaim(ReclaimOutcome::Undetermined);
+                return Self::reopen_after_trim(db_path, page_cache_bytes);
+            }
+        };
+        let mut cached_held: Option<HeldStateRead> = None;
+        let mut marker_bypassed_by_shrink: Option<CompactionMarker> = None;
+        if let Some(marker) = marker {
+            // Avoid scanning HOSTING_METADATA_TABLE when file regrowth alone
+            // already lifts the marker.
+            if (file_bytes as f64) > (marker.settled_bytes as f64) * COMPACTION_REGROWTH_FACTOR {
                 tracing::info!(
                     db_path = ?db_path,
                     file_bytes,
-                    settled_bytes,
-                    phase = "compaction_skipped",
-                    "Contract database already compacted at this size; skipping"
+                    settled_bytes = marker.settled_bytes,
+                    phase = "compaction_marker_lifted",
+                    reason = "regrown",
+                    "Contract database grew past settled size; re-evaluating compaction"
                 );
-                record_reclaim(ReclaimOutcome::AlreadySettled);
-                return Ok(db);
+            } else {
+                let held = match Self::read_held_state_bytes(&db) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        tracing::warn!(
+                            db_path = ?db_path,
+                            error = %e,
+                            phase = "compaction_skipped",
+                            "Could not read hosting metadata sum; reopening and skipping compaction"
+                        );
+                        drop(db);
+                        record_reclaim(ReclaimOutcome::Undetermined);
+                        return Self::reopen_after_trim(db_path, page_cache_bytes);
+                    }
+                };
+                cached_held = Some(held);
+                match marker_decision(marker, file_bytes, held.as_bytes()) {
+                    MarkerDecision::Skip => {
+                        tracing::info!(
+                            db_path = ?db_path,
+                            file_bytes,
+                            settled_bytes = marker.settled_bytes,
+                            settled_held_bytes = ?marker.settled_held_bytes,
+                            held_state = ?held,
+                            phase = "compaction_skipped",
+                            "Contract database already compacted at this size; skipping"
+                        );
+                        record_reclaim(ReclaimOutcome::AlreadySettled);
+                        return Ok(db);
+                    }
+                    MarkerDecision::Regrown => {
+                        unreachable!("regrowth branch handled before reading hosting metadata");
+                    }
+                    MarkerDecision::HeldShrank => {
+                        tracing::info!(
+                            db_path = ?db_path,
+                            file_bytes,
+                            settled_bytes = marker.settled_bytes,
+                            settled_held_bytes = ?marker.settled_held_bytes,
+                            held_state = ?held,
+                            phase = "compaction_marker_lifted",
+                            reason = "held_state_shrank",
+                            "Hosted state shrank sharply since last compaction; re-evaluating compaction"
+                        );
+                        marker_bypassed_by_shrink = Some(marker);
+                    }
+                }
             }
         }
 
-        let Some(in_use_bytes) = Self::pages_in_use_bytes(&db, db_path) else {
-            record_reclaim(ReclaimOutcome::Undetermined);
-            return Ok(db);
+        // Stage 3: check the minimum free-disk floor BEFORE running a full-file
+        // stats walk or dropping/reopening the handle (`Database::drop` commits
+        // `ALLOCATOR_STATE_TABLE` before `ftruncate`, so a 0-free-byte disk can
+        // fail close + repair on reopen). Do NOT update the marker on skip.
+        let mount_dir = compaction_mount_dir(db_path);
+        match free_disk_bytes(&mount_dir) {
+            None => {
+                tracing::warn!(
+                    db_path = ?db_path,
+                    mount_dir = ?mount_dir,
+                    file_bytes,
+                    required_free_bytes = MIN_COMPACTION_FREE_DISK_BYTES,
+                    phase = "compaction_skipped",
+                    reason = "unreadable_disk_space",
+                    "Could not read available disk space on database mount; skipping compaction"
+                );
+                record_reclaim(ReclaimOutcome::Undetermined);
+                return Ok(db);
+            }
+            Some(avail) if avail < MIN_COMPACTION_FREE_DISK_BYTES => {
+                tracing::warn!(
+                    db_path = ?db_path,
+                    mount_dir = ?mount_dir,
+                    file_bytes,
+                    available_free_bytes = avail,
+                    required_free_bytes = MIN_COMPACTION_FREE_DISK_BYTES,
+                    phase = "compaction_skipped",
+                    reason = "insufficient_disk_space",
+                    "Insufficient free disk space to safely trim or compact contract database; skipping"
+                );
+                record_reclaim(ReclaimOutcome::InsufficientDiskSpace);
+                return Ok(db);
+            }
+            Some(_) => {}
+        }
+
+        // Stage 4: measure live pages and check worthwhileness.
+        let in_use_bytes = match Self::pages_in_use_bytes(&db, db_path) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                drop(db);
+                record_reclaim(ReclaimOutcome::Undetermined);
+                return Self::reopen_after_trim(db_path, page_cache_bytes);
+            }
         };
         if !compaction_is_worthwhile(file_bytes, in_use_bytes) {
             tracing::info!(
@@ -784,15 +1086,32 @@ impl ReDb {
                 phase = "compaction_skipped",
                 "Contract database compaction not worthwhile; skipping"
             );
+            // If held-state shrink (or a legacy marker missing the held key)
+            // lifted the marker yet stats show compaction is not worthwhile,
+            // refresh the marker's held-state baseline without raising
+            // `settled_bytes`, so future restarts do not repeat the full-file
+            // stats walk. (`HostingManager::load_from_storage` raises the
+            // baseline again if it migrates rows that were missing metadata.)
+            let healthy = if let Some(old_marker) = marker_bypassed_by_shrink {
+                let refreshed_settled = old_marker.settled_bytes.min(file_bytes);
+                let held_bytes = cached_held.and_then(HeldStateRead::as_bytes);
+                Self::write_compaction_marker(&db, db_path, refreshed_settled, held_bytes)
+            } else {
+                true
+            };
             record_reclaim(ReclaimOutcome::NotWorthwhile);
-            return Ok(db);
+            return if healthy {
+                Ok(db)
+            } else {
+                drop(db);
+                Self::reopen_after_trim(db_path, page_cache_bytes)
+            };
         }
 
-        // Trim trailing slack for free, then re-measure. Dropping the handle is
-        // the only public route to redb's maximum-shrink (`set_shrink_policy` is
-        // crate-private). Reaching here already means we were about to rewrite
-        // the whole file, so the close/reopen is cheap by comparison — and a
-        // healthy node never gets here, because the gate above declines first.
+        // Stage 5: trim trailing slack for free, then re-measure only if
+        // trimming actually shrank the file. Dropping the handle is the only
+        // public route to redb's maximum-shrink (`set_shrink_policy` is
+        // crate-private).
         drop(db);
         let db = Self::reopen_after_trim(db_path, page_cache_bytes)?;
         let trimmed_bytes = match std::fs::metadata(db_path) {
@@ -809,9 +1128,20 @@ impl ReDb {
                 return Ok(db);
             }
         };
-        let Some(in_use_bytes) = Self::pages_in_use_bytes(&db, db_path) else {
-            record_reclaim(ReclaimOutcome::Undetermined);
-            return Ok(db);
+        // Only pay for a second full-file `pages_in_use_bytes` walk when
+        // trimming actually shrank the file; if `trimmed_bytes >= file_bytes`,
+        // no user data changed and the stage-4 measurement still holds.
+        let in_use_bytes = if trimmed_bytes < file_bytes {
+            match Self::pages_in_use_bytes(&db, db_path) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    drop(db);
+                    record_reclaim(ReclaimOutcome::Undetermined);
+                    return Self::reopen_after_trim(db_path, page_cache_bytes);
+                }
+            }
+        } else {
+            in_use_bytes
         };
         if !compaction_is_worthwhile(trimmed_bytes, in_use_bytes) {
             tracing::info!(
@@ -822,7 +1152,60 @@ impl ReDb {
                 phase = "compaction_trim_sufficed",
                 "Trailing slack trimmed; full compaction not needed"
             );
+            let healthy = if let Some(old_marker) = marker_bypassed_by_shrink {
+                let refreshed_settled = old_marker.settled_bytes.min(trimmed_bytes);
+                let held_bytes = cached_held.and_then(HeldStateRead::as_bytes);
+                Self::write_compaction_marker(&db, db_path, refreshed_settled, held_bytes)
+            } else {
+                true
+            };
             record_reclaim(ReclaimOutcome::TrimSufficed);
+            return if healthy {
+                Ok(db)
+            } else {
+                drop(db);
+                Self::reopen_after_trim(db_path, page_cache_bytes)
+            };
+        }
+
+        // Stage 6: re-check free space AFTER trailing-slack trim (which may
+        // have freed gigabytes) against the live-size-scaled compaction
+        // headroom. Do NOT update the marker on skip so a later restart
+        // reclaims once space is freed.
+        let required_free_bytes = compaction_required_free_disk_bytes(in_use_bytes);
+        let reclaimable_bytes = trimmed_bytes.saturating_sub(in_use_bytes);
+        let available_free_bytes = match free_disk_bytes(&mount_dir) {
+            Some(avail) => avail,
+            None => {
+                tracing::warn!(
+                    db_path = ?db_path,
+                    mount_dir = ?mount_dir,
+                    now_bytes = trimmed_bytes,
+                    in_use_bytes,
+                    reclaimable_bytes,
+                    required_free_bytes,
+                    phase = "compaction_skipped",
+                    reason = "unreadable_disk_space",
+                    "Could not read available disk space on database mount; skipping compaction"
+                );
+                record_reclaim(ReclaimOutcome::Undetermined);
+                return Ok(db);
+            }
+        };
+        if available_free_bytes < required_free_bytes {
+            tracing::warn!(
+                db_path = ?db_path,
+                mount_dir = ?mount_dir,
+                now_bytes = trimmed_bytes,
+                in_use_bytes,
+                reclaimable_bytes,
+                available_free_bytes,
+                required_free_bytes,
+                phase = "compaction_skipped",
+                reason = "insufficient_disk_space",
+                "Insufficient free disk space to compact contract database safely; skipping"
+            );
+            record_reclaim(ReclaimOutcome::InsufficientDiskSpace);
             return Ok(db);
         }
 
@@ -830,12 +1213,16 @@ impl ReDb {
         // in this crate (see .claude/rules/code-style.md). The pair also makes
         // an interrupted compaction diagnosable — redb's `compact` is not
         // resumable, so a kill in this window forces a repair on next open
-        // (two-phase commit throughout, so no data is lost).
+        // (crash-safe via redb's checksums, secondary commit slot, and
+        // two-phase commit on `drain_pending_free_pages`, so no data is lost).
         tracing::info!(
             db_path = ?db_path,
             was_bytes = file_bytes,
             now_bytes = trimmed_bytes,
             in_use_bytes,
+            reclaimable_bytes,
+            available_free_bytes,
+            required_free_bytes,
             phase = "compaction_start",
             "Compacting contract database to reclaim free pages"
         );
@@ -846,18 +1233,38 @@ impl ReDb {
                 let now_bytes = std::fs::metadata(db_path)
                     .map(|m| m.len())
                     .unwrap_or(trimmed_bytes);
+                let (settled_held_bytes, held_read_healthy) = match cached_held {
+                    Some(h) => (h.as_bytes(), true),
+                    None => match Self::read_held_state_bytes(&db) {
+                        Ok(h) => (h.as_bytes(), true),
+                        Err(e) => {
+                            tracing::warn!(
+                                db_path = ?db_path,
+                                error = %e,
+                                "Could not read hosting metadata sum after compaction; reopening"
+                            );
+                            (None, false)
+                        }
+                    },
+                };
                 tracing::info!(
                     db_path = ?db_path,
                     was_bytes = file_bytes,
                     now_bytes,
+                    settled_held_bytes = ?settled_held_bytes,
                     compacted,
                     phase = "compaction_done",
                     "Contract database compaction finished"
                 );
-                // Record where it settled. Whatever free space remains at this
-                // size is unreclaimable, so the next start must not try again
-                // until the file has grown past it.
-                let healthy = Self::write_compaction_marker(&db, db_path, now_bytes);
+                // Record where it settled alongside the held-state sum. Whatever
+                // free space remains at this size is unreclaimable, so the next
+                // start skips until the file grows past it or held state shrinks
+                // sharply.
+                let healthy = if held_read_healthy {
+                    Self::write_compaction_marker(&db, db_path, now_bytes, settled_held_bytes)
+                } else {
+                    false
+                };
                 record_reclaim(ReclaimOutcome::Compacted);
                 if healthy {
                     Ok(db)
@@ -925,36 +1332,132 @@ impl ReDb {
         Err(e.into())
     }
 
-    /// The file size the last compaction settled at, if one has been recorded.
+    /// The file size and held hosted-state sum the last compaction settled at,
+    /// if a marker has been recorded.
     ///
-    /// A missing table or key simply means no compaction has completed yet, so
-    /// every failure here reads as "no marker" and lets the normal gate decide.
-    fn read_compaction_marker(db: &Database) -> Option<u64> {
-        let txn = db.begin_read().ok()?;
-        let table = txn.open_table(COMPACTION_MARKER_TABLE).ok()?;
-        let value = table.get(COMPACTION_MARKER_KEY).ok()??.value();
-        Some(value)
+    /// A missing table or `settled_at_bytes` key returns `Ok(None)`. Real
+    /// backend/storage errors are returned as `Err` so the caller can reopen
+    /// rather than hand a `PreviousIo`-latched `Database` to
+    /// `initialize_database`.
+    ///
+    /// If `settled_held_for_bytes` is absent (pre-#5853 build) or does not
+    /// match `settled_at_bytes` (rollback to an older build compacted and
+    /// overwrote only `settled_at_bytes`), `settled_held_bytes` is returned as
+    /// `None` so the caller falls back to comparing against `settled_bytes`.
+    fn read_compaction_marker(db: &Database) -> Result<Option<CompactionMarker>, redb::Error> {
+        let txn = db.begin_read()?;
+        Self::read_compaction_marker_in_txn(&txn)
     }
 
-    /// Record where compaction bottomed out.
+    fn read_compaction_marker_in_txn(
+        txn: &ReadTransaction,
+    ) -> Result<Option<CompactionMarker>, redb::Error> {
+        let table = match txn.open_table(COMPACTION_MARKER_TABLE) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let Some(settled_bytes) = table.get(COMPACTION_MARKER_KEY)?.map(|g| g.value()) else {
+            return Ok(None);
+        };
+        let held_for_bytes = table
+            .get(COMPACTION_MARKER_HELD_FOR_KEY)?
+            .map(|g| g.value());
+        let settled_held_bytes = if held_for_bytes == Some(settled_bytes) {
+            table.get(COMPACTION_MARKER_HELD_KEY)?.map(|g| g.value())
+        } else {
+            None
+        };
+        Ok(Some(CompactionMarker {
+            settled_bytes,
+            settled_held_bytes,
+        }))
+    }
+
+    /// Cheap sum of `HostingMetadata::size_bytes` across valid 32-byte-keyed
+    /// rows of [`HOSTING_METADATA_TABLE`].
     ///
-    /// Returns `false` if the write failed in a way that may have poisoned the
-    /// handle, so the caller can reopen rather than hand a latched `Database` to
-    /// `initialize_database` — whose own `begin_write` would then return
-    /// `PreviousIo` and fail startup. That is the same failure mode the
-    /// compaction-error path reopens for, and this write runs immediately after
-    /// a whole-file rewrite, the highest-I/O-risk moment in the function.
+    /// Unlike `WriteTransaction::stats()`, which walks every page of every
+    /// table in the file, `HOSTING_METADATA_TABLE` holds one 50-byte row per
+    /// hosted contract, and `table.len()` is O(1) in redb's btree header.
     ///
-    /// A benign failure (and there is no way to persist the marker) only costs
-    /// a re-evaluation on the next start, which is the pre-marker behaviour.
-    fn write_compaction_marker(db: &Database, db_path: &Path, settled_bytes: u64) -> bool {
-        // Each redb call returns a different error type; they converge on the
-        // umbrella `redb::Error` here so a single classifier can judge them.
+    /// Returns [`HeldStateRead::Unpopulated`] if `HOSTING_METADATA_TABLE` is
+    /// missing or empty while `STATE_TABLE` is non-empty, [`HeldStateRead::Bytes`]
+    /// otherwise, and `Err` on a storage/transaction failure so the caller can
+    /// reopen a potentially poisoned handle rather than treating an I/O error
+    /// as zero held bytes.
+    fn read_held_state_bytes(db: &Database) -> Result<HeldStateRead, redb::Error> {
+        let txn = db.begin_read()?;
+        let state_is_non_empty = match txn.open_table(STATE_TABLE) {
+            Ok(state_tbl) => state_tbl.len()? > 0,
+            Err(redb::TableError::TableDoesNotExist(_)) => false,
+            Err(e) => return Err(e.into()),
+        };
+        let table = match txn.open_table(HOSTING_METADATA_TABLE) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => {
+                return Ok(if state_is_non_empty {
+                    HeldStateRead::Unpopulated
+                } else {
+                    HeldStateRead::Bytes(0)
+                });
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if table.len()? == 0 {
+            return Ok(if state_is_non_empty {
+                HeldStateRead::Unpopulated
+            } else {
+                HeldStateRead::Bytes(0)
+            });
+        }
+        let mut total: u64 = 0;
+        let mut valid_rows: usize = 0;
+        for entry in table.iter()? {
+            let (k, v) = entry?;
+            if k.value().len() != 32 {
+                continue;
+            }
+            if let Some(meta) = HostingMetadata::from_bytes(v.value()) {
+                valid_rows += 1;
+                total = total.saturating_add(meta.size_bytes);
+            }
+        }
+        if valid_rows == 0 && state_is_non_empty {
+            return Ok(HeldStateRead::Unpopulated);
+        }
+        Ok(HeldStateRead::Bytes(total))
+    }
+
+    /// Record where compaction bottomed out, alongside the held-state sum.
+    ///
+    /// Returns `false` if the write failed, so the caller reopens the handle
+    /// rather than handing a `PreviousIo`-latched or allocator-state-invalidated
+    /// `Database` to `initialize_database` (whose own `begin_write` would fail
+    /// startup). Any commit failure in redb can invalidate the handle's
+    /// in-memory `AllocatorStateLatch`, so every error triggers a reopen.
+    #[must_use]
+    fn write_compaction_marker(
+        db: &Database,
+        db_path: &Path,
+        settled_bytes: u64,
+        settled_held_bytes: Option<u64>,
+    ) -> bool {
         let result: Result<(), redb::Error> = (|| {
             let txn = db.begin_write()?;
             {
                 let mut table = txn.open_table(COMPACTION_MARKER_TABLE)?;
                 table.insert(COMPACTION_MARKER_KEY, settled_bytes)?;
+                if let Some(held) = settled_held_bytes {
+                    table.insert(COMPACTION_MARKER_HELD_KEY, held)?;
+                    table.insert(COMPACTION_MARKER_HELD_FOR_KEY, settled_bytes)?;
+                } else {
+                    // Clear any previous held-state pairing so a later open
+                    // falls back to `settled_bytes` instead of reading a stale
+                    // held sum.
+                    table.remove(COMPACTION_MARKER_HELD_KEY)?;
+                    table.remove(COMPACTION_MARKER_HELD_FOR_KEY)?;
+                }
             }
             txn.commit()?;
             Ok(())
@@ -962,28 +1465,95 @@ impl ReDb {
         match result {
             Ok(()) => true,
             Err(e) => {
-                // redb latches an I/O failure on the instance, so anything in
-                // that class means the handle is no longer usable for writes.
                 let poisoned = redb_write_error_is_poison(&e);
                 tracing::warn!(
                     db_path = ?db_path,
                     error = %e,
                     poisoned,
-                    "Could not record the compaction marker; the next start will re-evaluate"
+                    "Could not record the compaction marker; reopening so startup stays healthy"
                 );
-                !poisoned
+                false
             }
         }
     }
 
-    /// Bytes held by pages the btrees actually occupy, or `None` if it could not
-    /// be determined (in which case the caller skips compaction).
+    /// Raise an existing compaction marker's `settled_held_bytes` up to at
+    /// least `total_held_bytes` after `HostingManager::load_from_storage`
+    /// migrates `STATE_TABLE` rows that lacked `HOSTING_METADATA_TABLE` rows
+    /// when `ReDb::new` ran (#5853).
+    ///
+    /// Closes the eviction-lag crash window where `HOSTING_METADATA_TABLE` was
+    /// temporarily lower than `STATE_TABLE` during startup reclaim (causing
+    /// `NotWorthwhile` to lower `settled_held_bytes`) before `load_from_storage`
+    /// resurrected those rows back into `HOSTING_METADATA_TABLE`.
+    ///
+    /// No-op when no compaction marker exists, when the marker has no valid
+    /// `settled_held_bytes` pairing, or when the stored `settled_held_bytes`
+    /// is already `>= total_held_bytes`.
+    pub(crate) fn raise_compaction_marker_held_bytes(
+        &self,
+        total_held_bytes: u64,
+    ) -> Result<(), redb::Error> {
+        let Some(marker) = self.read_guarded(Self::read_compaction_marker_in_txn)? else {
+            return Ok(());
+        };
+        let Some(existing_held) = marker.settled_held_bytes else {
+            return Ok(());
+        };
+        if existing_held >= total_held_bytes {
+            return Ok(());
+        }
+        let txn = self.begin_write()?;
+        {
+            let mut table = txn.open_table(COMPACTION_MARKER_TABLE)?;
+            // Re-verify the full marker pairing and monotonic raise condition
+            // atomically inside the write transaction.
+            let current_settled = table.get(COMPACTION_MARKER_KEY)?.map(|g| g.value());
+            let current_held_for = table
+                .get(COMPACTION_MARKER_HELD_FOR_KEY)?
+                .map(|g| g.value());
+            let current_held = table.get(COMPACTION_MARKER_HELD_KEY)?.map(|g| g.value());
+            if current_settled == Some(marker.settled_bytes)
+                && current_held_for == Some(marker.settled_bytes)
+                && current_held.is_some_and(|h| h < total_held_bytes)
+            {
+                table.insert(COMPACTION_MARKER_HELD_KEY, total_held_bytes)?;
+                table.insert(COMPACTION_MARKER_HELD_FOR_KEY, marker.settled_bytes)?;
+            }
+        }
+        Self::commit_guarded(txn)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_compaction_marker(
+        &self,
+        settled_bytes: u64,
+        settled_held_bytes: Option<u64>,
+    ) {
+        assert!(Self::write_compaction_marker(
+            &self.db,
+            Path::new("test_db"),
+            settled_bytes,
+            settled_held_bytes,
+        ));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_compaction_marker_held_bytes(&self) -> Option<u64> {
+        Self::read_compaction_marker(&self.db)
+            .expect("read compaction marker")
+            .and_then(|m| m.settled_held_bytes)
+    }
+
+    /// Bytes held by pages the btrees actually occupy, or `Err` if sizing
+    /// failed (in which case the caller reopens the handle and skips
+    /// compaction).
     ///
     /// `stats` lives on the write transaction, so one is opened purely to read
     /// it and explicitly aborted. `WriteTransaction::new` performs no disk
     /// writes and `abort` consumes the transaction, so nothing is left behind;
     /// redb's own `Database::new` uses the same begin/read/abort shape.
-    fn pages_in_use_bytes(db: &Database, db_path: &Path) -> Option<u64> {
+    fn pages_in_use_bytes(db: &Database, db_path: &Path) -> Result<u64, redb::Error> {
         let txn = match db.begin_write() {
             Ok(txn) => txn,
             Err(e) => {
@@ -992,7 +1562,7 @@ impl ReDb {
                     error = %e,
                     "Could not open a transaction to size the contract database; skipping compaction"
                 );
-                return None;
+                return Err(e.into());
             }
         };
         let stats = txn.stats();
@@ -1004,21 +1574,19 @@ impl ReDb {
                 error = %e,
                 "Could not abort the sizing transaction; skipping compaction"
             );
-            return None;
+            return Err(e.into());
         }
         match stats {
-            Ok(stats) => Some(
-                stats
-                    .allocated_pages()
-                    .saturating_mul(stats.page_size() as u64),
-            ),
+            Ok(stats) => Ok(stats
+                .allocated_pages()
+                .saturating_mul(stats.page_size() as u64)),
             Err(e) => {
                 tracing::warn!(
                     db_path = ?db_path,
                     error = %e,
                     "Could not read contract database stats; skipping compaction"
                 );
-                None
+                Err(e.into())
             }
         }
     }
@@ -1423,6 +1991,42 @@ impl ReDb {
                 None => Ok(None),
             }
         })
+    }
+
+    /// The index row for `instance_id`, telling a row whose value is not a
+    /// 32-byte code hash apart from an absent row. [`Self::get_contract_index`]
+    /// reports such a row as an `Io(InvalidData)` error, which a caller cannot
+    /// tell apart from a read failure without matching on the error kind.
+    pub fn contract_index_entry(
+        &self,
+        instance_id: &ContractInstanceId,
+    ) -> Result<ContractIndexEntry, redb::Error> {
+        self.read_guarded(|txn| {
+            let tbl = txn.open_table(CONTRACT_INDEX_TABLE)?;
+            Ok(match tbl.get(instance_id.as_ref())? {
+                Some(v) => match <[u8; 32]>::try_from(v.value()) {
+                    Ok(bytes) => ContractIndexEntry::Valid(CodeHash::from(&bytes)),
+                    Err(_) => ContractIndexEntry::Malformed,
+                },
+                None => ContractIndexEntry::Absent,
+            })
+        })
+    }
+
+    /// Write a raw contract-index row, bypassing the 32-byte value shape, so
+    /// tests can build the malformed rows the read paths must handle.
+    #[cfg(test)]
+    pub(crate) fn insert_raw_contract_index_row(
+        &self,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), redb::Error> {
+        let txn = self.begin_write()?;
+        {
+            let mut tbl = txn.open_table(CONTRACT_INDEX_TABLE)?;
+            tbl.insert(key, value)?;
+        }
+        Self::commit_guarded(txn)
     }
 
     /// Remove a contract index entry
@@ -3037,7 +3641,10 @@ mod tests {
         // Plant the marker: "compaction already bottomed out at this size".
         {
             let db = Database::create(&db_path).unwrap();
-            ReDb::write_compaction_marker(&db, &db_path, file_bytes);
+            let held = ReDb::read_held_state_bytes(&db).unwrap().as_bytes();
+            assert!(ReDb::write_compaction_marker(
+                &db, &db_path, file_bytes, held
+            ));
             drop(db);
         }
 
@@ -3071,7 +3678,7 @@ mod tests {
         let after = std::fs::metadata(&db_path).unwrap().len();
         let marker = {
             let db = Database::create(&db_path).unwrap();
-            let m = ReDb::read_compaction_marker(&db);
+            let m = ReDb::read_compaction_marker(&db).unwrap();
             drop(db);
             m
         };
@@ -3079,8 +3686,13 @@ mod tests {
         // Written from the post-compaction size, before the marker's own commit
         // grows the file slightly, so allow a small delta.
         assert!(
-            marker.abs_diff(after) < 8 * 1024 * 1024,
-            "marker {marker} should record the settled size {after}"
+            marker.settled_bytes.abs_diff(after) < 8 * 1024 * 1024,
+            "marker {} should record the settled size {after}",
+            marker.settled_bytes
+        );
+        assert_eq!(
+            marker.settled_held_bytes, None,
+            "bloat_database has STATE_TABLE rows with no HOSTING_METADATA_TABLE, so held must stay Unpopulated (None) rather than recording a bogus 0"
         );
     }
 
@@ -3137,25 +3749,181 @@ mod tests {
     /// constant survives mutation: the sibling tests sit far either side of it.
     #[test]
     fn compaction_marker_regrowth_boundary() {
-        // The decision the marker path makes is
-        //   file_bytes <= settled_bytes * COMPACTION_REGROWTH_FACTOR  -> skip
         let settled: u64 = 400 * 1024 * 1024;
-        let threshold = (settled as f64) * COMPACTION_REGROWTH_FACTOR;
-        let skips = |file: u64| (file as f64) <= threshold;
+        let marker = CompactionMarker {
+            settled_bytes: settled,
+            settled_held_bytes: Some(300 * 1024 * 1024),
+        };
+        let unchanged_held = Some(300 * 1024 * 1024);
 
         // 1.25 x 400 MiB = exactly 500 MiB.
-        assert!(
-            skips(500 * 1024 * 1024),
+        assert_eq!(
+            marker_decision(marker, 500 * 1024 * 1024, unchanged_held),
+            MarkerDecision::Skip,
             "exactly at the threshold must skip"
         );
-        assert!(
-            !skips(500 * 1024 * 1024 + 1),
+        assert_eq!(
+            marker_decision(marker, 500 * 1024 * 1024 + 1, unchanged_held),
+            MarkerDecision::Regrown,
             "one byte past the threshold must re-evaluate"
         );
         // Well inside: a settled database at its own size.
-        assert!(skips(settled));
+        assert_eq!(
+            marker_decision(marker, settled, unchanged_held),
+            MarkerDecision::Skip
+        );
         // Well past: genuine regrowth.
-        assert!(!skips(settled * 2));
+        assert_eq!(
+            marker_decision(marker, settled * 2, unchanged_held),
+            MarkerDecision::Regrown
+        );
+        // Regrowth takes precedence over both `None` (unpopulated metadata) and
+        // held-state shrink (so `marker_bypassed_by_shrink` is not conflated).
+        assert_eq!(
+            marker_decision(marker, settled * 2, None),
+            MarkerDecision::Regrown
+        );
+        assert_eq!(
+            marker_decision(marker, settled * 2, Some(0)),
+            MarkerDecision::Regrown
+        );
+        // Degenerate legacy marker with settled_bytes == 0.
+        let zero_legacy = CompactionMarker {
+            settled_bytes: 0,
+            settled_held_bytes: None,
+        };
+        assert_eq!(
+            marker_decision(zero_legacy, 0, Some(0)),
+            MarkerDecision::Skip
+        );
+        assert_eq!(
+            marker_decision(zero_legacy, 1, Some(0)),
+            MarkerDecision::Regrown
+        );
+    }
+
+    /// Pin `COMPACTION_HELD_SHRINK_FACTOR`, the zero-baseline non-loop guard,
+    /// unpopulated-metadata conservatism, and legacy marker fallback.
+    #[test]
+    fn compaction_marker_held_shrink_boundary() {
+        const MIB: u64 = 1024 * 1024;
+        let marker = CompactionMarker {
+            settled_bytes: 20_000 * MIB,
+            settled_held_bytes: Some(10_000 * MIB),
+        };
+
+        // 0.6 x 10,000 MiB = exactly 6,000 MiB.
+        assert_eq!(
+            marker_decision(marker, 20_000 * MIB, Some(6_000 * MIB)),
+            MarkerDecision::HeldShrank,
+            "held state at exactly COMPACTION_HELD_SHRINK_FACTOR must lift the marker"
+        );
+        assert_eq!(
+            marker_decision(marker, 20_000 * MIB, Some(6_000 * MIB + 1)),
+            MarkerDecision::Skip,
+            "one byte above COMPACTION_HELD_SHRINK_FACTOR must still skip"
+        );
+        // #6729 mid-paced-shrink / 9.5 GiB -> 5 GiB desktop trim lifts the marker.
+        let mid_shrink_marker = CompactionMarker {
+            settled_bytes: 12_000 * MIB,
+            settled_held_bytes: Some(9_500 * MIB),
+        };
+        assert_eq!(
+            marker_decision(mid_shrink_marker, 12_000 * MIB, Some(5_000 * MIB)),
+            MarkerDecision::HeldShrank
+        );
+        // Evicting every contract (0 held) lifts a non-zero baseline.
+        assert_eq!(
+            marker_decision(marker, 20_000 * MIB, Some(0)),
+            MarkerDecision::HeldShrank
+        );
+        // Unpopulated metadata (`None`) must not masquerade as 0 held.
+        assert_eq!(
+            marker_decision(marker, 20_000 * MIB, None),
+            MarkerDecision::Skip
+        );
+
+        // Zero baseline: DB settled with 0 hosted contracts (e.g. non-state
+        // tables only) must not loop on every restart.
+        let zero_held_marker = CompactionMarker {
+            settled_bytes: 400 * MIB,
+            settled_held_bytes: Some(0),
+        };
+        assert_eq!(
+            marker_decision(zero_held_marker, 400 * MIB, Some(0)),
+            MarkerDecision::Skip,
+            "0 held against a 0 baseline must not trigger a shrink loop"
+        );
+
+        // Legacy marker (no settled_held_bytes): falls back to settled_bytes.
+        // 0.6 x 20,000 MiB = 12,000 MiB.
+        let legacy = CompactionMarker {
+            settled_bytes: 20_000 * MIB,
+            settled_held_bytes: None,
+        };
+        assert_eq!(
+            marker_decision(legacy, 20_000 * MIB, Some(12_000 * MIB)),
+            MarkerDecision::HeldShrank
+        );
+        assert_eq!(
+            marker_decision(legacy, 20_000 * MIB, Some(12_000 * MIB + 1)),
+            MarkerDecision::Skip
+        );
+        assert_eq!(
+            marker_decision(legacy, 20_000 * MIB, None),
+            MarkerDecision::Skip
+        );
+    }
+
+    #[test]
+    fn compaction_required_free_disk_bytes_bounds() {
+        const MIB: u64 = 1024 * 1024;
+        // Pin exact literal bounds (64 MiB floor, in_use / 8 slope, 256 MiB ceiling)
+        // plus interior neighbors so constant mutations cannot slip through.
+        assert_eq!(compaction_required_free_disk_bytes(0), 64 * MIB);
+        assert_eq!(compaction_required_free_disk_bytes(512 * MIB), 64 * MIB);
+        assert_eq!(
+            compaction_required_free_disk_bytes(512 * MIB + 8),
+            64 * MIB + 1
+        );
+        assert_eq!(compaction_required_free_disk_bytes(1024 * MIB), 128 * MIB);
+        assert_eq!(
+            compaction_required_free_disk_bytes(2048 * MIB - 8),
+            256 * MIB - 1
+        );
+        assert_eq!(compaction_required_free_disk_bytes(2048 * MIB), 256 * MIB);
+        assert_eq!(
+            compaction_required_free_disk_bytes(50 * 1024 * MIB),
+            256 * MIB
+        );
+        assert_eq!(compaction_required_free_disk_bytes(u64::MAX), 256 * MIB);
+    }
+
+    #[test]
+    fn compaction_mount_dir_resolves_parent_bare_name_and_symlinks() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("db");
+        std::fs::File::create(&db_path).unwrap();
+        let canonical_dir = std::fs::canonicalize(temp_dir.path()).unwrap();
+        assert_eq!(compaction_mount_dir(&db_path), canonical_dir);
+
+        // Bare relative filename with empty parent falls back to `.`.
+        assert_eq!(
+            compaction_mount_dir(Path::new("nonexistent_bare_db_name_5853")),
+            Path::new(".")
+        );
+
+        #[cfg(unix)]
+        {
+            let link_dir = TempDir::new().unwrap();
+            let link_path = link_dir.path().join("db");
+            std::os::unix::fs::symlink(&db_path, &link_path).unwrap();
+            assert_eq!(
+                compaction_mount_dir(&link_path),
+                canonical_dir,
+                "symlinked db file must resolve to the target file's mount directory"
+            );
+        }
     }
 
     /// The marker must not wedge compaction shut: once the file grows well past
@@ -3204,6 +3972,1044 @@ mod tests {
             Some(ReclaimOutcome::Compacted),
             "a database that grew past its marker must be compactable again; got {:?}",
             last_reclaim()
+        );
+    }
+
+    /// Seed `count` contracts of `size` bytes into BOTH `STATE_TABLE` and
+    /// `HOSTING_METADATA_TABLE` (keys `start..start + count`, 32-byte key ids).
+    fn seed_hosted_contracts(db_path: &Path, start: usize, count: usize, size: usize) {
+        let db = Database::create(db_path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut state_tbl = txn.open_table(STATE_TABLE).unwrap();
+            let mut meta_tbl = txn.open_table(HOSTING_METADATA_TABLE).unwrap();
+            let value = vec![0xCDu8; size];
+            for i in start..(start + count) {
+                let mut key = [0u8; 32];
+                key[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                state_tbl.insert(&key[..], value.as_slice()).unwrap();
+                let meta =
+                    HostingMetadata::new(1_700_000_000_000, 1, size as u64, [0x11; 32], false);
+                meta_tbl
+                    .insert(&key[..], meta.to_bytes().as_slice())
+                    .unwrap();
+            }
+        }
+        txn.commit().unwrap();
+        drop(db);
+    }
+
+    /// Evict contracts in `indices` from BOTH `STATE_TABLE` and
+    /// `HOSTING_METADATA_TABLE`, mirroring `HostingManager` eviction + state
+    /// deletion.
+    fn evict_hosted_contracts(db_path: &Path, indices: impl IntoIterator<Item = usize>) {
+        let db = Database::create(db_path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut state_tbl = txn.open_table(STATE_TABLE).unwrap();
+            let mut meta_tbl = txn.open_table(HOSTING_METADATA_TABLE).unwrap();
+            for i in indices {
+                let mut key = [0u8; 32];
+                key[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                state_tbl.remove(&key[..]).unwrap();
+                meta_tbl.remove(&key[..]).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+        drop(db);
+    }
+
+    /// Regression test for #5853: a node that compacted at a higher hosted-state
+    /// watermark and later sheds a large share of its hosted data (for example
+    /// under #6729's 5 GiB desktop cap) must compact on the next restart instead
+    /// of staying pinned at the old file size forever.
+    #[tokio::test]
+    async fn compaction_resumes_after_held_state_halves() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("db");
+        const KIB: usize = 1024;
+        const MIB: usize = 1024 * 1024;
+        // 768 KiB fits in a 1 MiB redb buddy page (avoiding 2x page doubling).
+        let value_size = 768 * KIB;
+
+        // Seed 240 contracts (~245 MiB file), evict 80 -> 160 live (120 MiB held),
+        // compact to establish the settled marker around ~165 MiB.
+        seed_hosted_contracts(&db_path, 0, 240, value_size);
+        evict_hosted_contracts(&db_path, (0..240).filter(|i| i % 3 == 0));
+
+        clear_last_reclaim();
+        let store = ReDb::new(temp_dir.path()).await.unwrap();
+        drop(store);
+        assert_eq!(
+            last_reclaim(),
+            Some(ReclaimOutcome::Compacted),
+            "initial bloated fixture must compact to establish the settled marker"
+        );
+        let settled_file_bytes = std::fs::metadata(&db_path).unwrap().len();
+        assert!(
+            settled_file_bytes >= 140 * MIB as u64,
+            "settled file should hold ~160 MiB of pages; got {settled_file_bytes}"
+        );
+        // Pin that the initial compaction (`cached_held == None`) read and
+        // persisted the held-state sum beside `settled_at_bytes`.
+        {
+            let db = Database::create(&db_path).unwrap();
+            let marker = ReDb::read_compaction_marker(&db)
+                .unwrap()
+                .expect("initial compaction must record marker");
+            assert_eq!(
+                marker.settled_held_bytes,
+                Some((160 * value_size) as u64),
+                "initial compaction must persist exact held-state sum"
+            );
+            drop(db);
+        }
+
+        // Unchanged restart: marker must hold (no repeat compaction).
+        clear_last_reclaim();
+        let store = ReDb::new(temp_dir.path()).await.unwrap();
+        drop(store);
+        assert_eq!(
+            last_reclaim(),
+            Some(ReclaimOutcome::AlreadySettled),
+            "unchanged settled DB must skip compaction"
+        );
+
+        // Trim hosted state sharply: 160 -> 70 contracts (52.5 MiB <= 120 * 0.6 = 72 MiB).
+        // The file stays within 1.25x of the marker, which is the exact #5853 trap.
+        let kept_before: Vec<usize> = (0..240).filter(|i| i % 3 != 0).collect();
+        assert_eq!(kept_before.len(), 160);
+        evict_hosted_contracts(&db_path, kept_before.iter().copied().take(90));
+        let expected = state_contents(&db_path);
+        assert_eq!(expected.len(), 70);
+
+        let before_recompact = std::fs::metadata(&db_path).unwrap().len();
+        assert!(
+            (before_recompact as f64) <= (settled_file_bytes as f64) * COMPACTION_REGROWTH_FACTOR,
+            "precondition: file must stay within regrowth factor so only HeldShrank can lift the marker"
+        );
+
+        clear_last_reclaim();
+        let store = ReDb::new(temp_dir.path()).await.unwrap();
+        drop(store);
+        assert_eq!(
+            last_reclaim(),
+            Some(ReclaimOutcome::Compacted),
+            "shedding hosted state past COMPACTION_HELD_SHRINK_FACTOR must lift the marker and compact; got {:?}",
+            last_reclaim()
+        );
+
+        let after_recompact = std::fs::metadata(&db_path).unwrap().len();
+        assert!(
+            after_recompact < before_recompact - 64 * MIB as u64,
+            "compaction must return the trimmed space to the OS: {before_recompact} -> {after_recompact}"
+        );
+        assert_eq!(
+            state_contents(&db_path),
+            expected,
+            "compaction must preserve all surviving rows byte-for-byte"
+        );
+        {
+            let db = Database::create(&db_path).unwrap();
+            let marker = ReDb::read_compaction_marker(&db)
+                .unwrap()
+                .expect("re-compaction must record updated marker");
+            assert_eq!(
+                marker.settled_held_bytes,
+                Some((70 * value_size) as u64),
+                "re-compaction must persist updated held-state sum"
+            );
+            drop(db);
+        }
+
+        // Re-settled: the next restart must skip compaction again.
+        clear_last_reclaim();
+        let store = ReDb::new(temp_dir.path()).await.unwrap();
+        drop(store);
+        assert_eq!(
+            last_reclaim(),
+            Some(ReclaimOutcome::AlreadySettled),
+            "after compacting the trimmed DB, the next restart must settle; got {:?}",
+            last_reclaim()
+        );
+    }
+
+    /// Upgrade compatibility for #5853: a marker written by an older release
+    /// contains only `settled_at_bytes` (no held-state key). If held state is
+    /// now at most `COMPACTION_HELD_SHRINK_FACTOR` of `settled_at_bytes`,
+    /// startup must lift the marker and compact once.
+    #[tokio::test]
+    async fn compaction_resumes_on_legacy_marker_without_held_key() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("db");
+        const KIB: usize = 1024;
+        let value_size = 768 * KIB;
+
+        seed_hosted_contracts(&db_path, 0, 160, value_size);
+        // Evict 3 of every 4 contracts -> 40 * 768 KiB = 30 MiB held in a ~165-260 MiB file.
+        evict_hosted_contracts(&db_path, (0..160).filter(|i| i % 4 != 0));
+        let expected = state_contents(&db_path);
+        assert_eq!(expected.len(), 40);
+
+        let file_bytes = std::fs::metadata(&db_path).unwrap().len();
+        // Write ONLY the legacy key, mimicking a pre-fix binary.
+        {
+            let db = Database::create(&db_path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(COMPACTION_MARKER_TABLE).unwrap();
+                table.insert(COMPACTION_MARKER_KEY, file_bytes).unwrap();
+            }
+            txn.commit().unwrap();
+            drop(db);
+        }
+
+        clear_last_reclaim();
+        let store = ReDb::new(temp_dir.path()).await.unwrap();
+        drop(store);
+        assert_eq!(
+            last_reclaim(),
+            Some(ReclaimOutcome::Compacted),
+            "legacy marker must be lifted when held state <= shrink_factor * settled_at_bytes; got {:?}",
+            last_reclaim()
+        );
+        let after = std::fs::metadata(&db_path).unwrap().len();
+        assert!(
+            after < file_bytes / 2,
+            "legacy marker compaction must reclaim the dead space: {file_bytes} -> {after}"
+        );
+        assert_eq!(state_contents(&db_path), expected);
+
+        // After compacting, the marker must now carry the new held-state sum.
+        let marker = {
+            let db = Database::create(&db_path).unwrap();
+            let m = ReDb::read_compaction_marker(&db).unwrap();
+            drop(db);
+            m
+        }
+        .expect("compaction must persist the upgraded marker");
+        assert_eq!(
+            marker.settled_held_bytes,
+            Some((40 * value_size) as u64),
+            "upgraded marker must record the held hosted-state sum"
+        );
+    }
+
+    /// Upgrade compatibility: an untrimmed database with a legacy marker
+    /// (missing `settled_held_bytes`) whose held state is still above
+    /// `COMPACTION_HELD_SHRINK_FACTOR` of `settled_at_bytes` must skip
+    /// compaction without paying for a stats walk.
+    #[tokio::test]
+    async fn compaction_skips_legacy_marker_when_held_state_still_high() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("db");
+        const KIB: usize = 1024;
+        // 768 KiB + btree leaf header fits inside a 1 MiB redb buddy page
+        // (an exact 1 MiB value spills into a 2 MiB buddy page, making held
+        // bytes slightly under half the file even when 100% live).
+        let value_size = 768 * KIB;
+
+        // Seed 240 contracts, evict 80, and compact once to obtain a realistic
+        // settled file (~165 MiB) holding 160 * 768 KiB = 120 MiB (~73% > 60%).
+        seed_hosted_contracts(&db_path, 0, 240, value_size);
+        evict_hosted_contracts(&db_path, (0..240).filter(|i| i % 3 == 0));
+
+        clear_last_reclaim();
+        let store = ReDb::new(temp_dir.path()).await.unwrap();
+        drop(store);
+        assert_eq!(last_reclaim(), Some(ReclaimOutcome::Compacted));
+
+        // Strip the new keys so the marker looks identical to a pre-#5853 build.
+        let file_bytes = std::fs::metadata(&db_path).unwrap().len();
+        let expected_held = (160 * value_size) as u64;
+        assert!(
+            (expected_held as f64) > (file_bytes as f64) * COMPACTION_HELD_SHRINK_FACTOR,
+            "fixture precondition: held {expected_held} must exceed shrink factor of {file_bytes}"
+        );
+        {
+            let db = Database::create(&db_path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(COMPACTION_MARKER_TABLE).unwrap();
+                table.insert(COMPACTION_MARKER_KEY, file_bytes).unwrap();
+                table.remove(COMPACTION_MARKER_HELD_KEY).unwrap();
+                table.remove(COMPACTION_MARKER_HELD_FOR_KEY).unwrap();
+            }
+            txn.commit().unwrap();
+            drop(db);
+        }
+
+        clear_last_reclaim();
+        let store = ReDb::new(temp_dir.path()).await.unwrap();
+        drop(store);
+        assert_eq!(
+            last_reclaim(),
+            Some(ReclaimOutcome::AlreadySettled),
+            "legacy marker with held state still high must stay settled; got {:?}",
+            last_reclaim()
+        );
+    }
+
+    /// Rollback + re-upgrade safety: if an older build ran after this build,
+    /// compacted at a larger size, and overwrote only `settled_at_bytes`
+    /// (leaving an older smaller `settled_held_bytes`), `settled_held_for_bytes`
+    /// mismatches `settled_at_bytes` and forces the legacy fallback so a
+    /// subsequent shed still compacts.
+    #[tokio::test]
+    async fn compaction_recovers_after_rollback_overwrote_settled_bytes() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("db");
+        const KIB: usize = 1024;
+        const MIB: usize = 1024 * 1024;
+        let value_size = 768 * KIB;
+
+        seed_hosted_contracts(&db_path, 0, 160, value_size);
+        // Leave 40 * 768 KiB = 30 MiB live in a ~165-260 MiB file.
+        evict_hosted_contracts(&db_path, (0..160).filter(|i| i % 4 != 0));
+        let expected = state_contents(&db_path);
+        let file_bytes = std::fs::metadata(&db_path).unwrap().len();
+        let current_held = (40 * value_size) as u64; // 30 MiB
+
+        // Simulate: new build once settled at 80 MiB file / 45 MiB held, then
+        // a rolled-back older build later compacted at `file_bytes` and
+        // overwrote only `COMPACTION_MARKER_KEY`.
+        // Without `settled_held_for_bytes`, comparing 30 MiB against stale
+        // 45 MiB * 0.6 = 27 MiB would wrongly return AlreadySettled.
+        assert!((current_held as f64) > ((45 * MIB) as f64) * COMPACTION_HELD_SHRINK_FACTOR);
+        assert!((current_held as f64) <= (file_bytes as f64) * COMPACTION_HELD_SHRINK_FACTOR);
+        {
+            let db = Database::create(&db_path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(COMPACTION_MARKER_TABLE).unwrap();
+                table.insert(COMPACTION_MARKER_KEY, file_bytes).unwrap();
+                table
+                    .insert(COMPACTION_MARKER_HELD_KEY, (45 * MIB) as u64)
+                    .unwrap();
+                table
+                    .insert(COMPACTION_MARKER_HELD_FOR_KEY, (80 * MIB) as u64)
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+            drop(db);
+        }
+
+        clear_last_reclaim();
+        let store = ReDb::new(temp_dir.path()).await.unwrap();
+        drop(store);
+        assert_eq!(
+            last_reclaim(),
+            Some(ReclaimOutcome::Compacted),
+            "mismatched settled_held_for_bytes must ignore stale held sum and compact; got {:?}",
+            last_reclaim()
+        );
+        assert_eq!(state_contents(&db_path), expected);
+    }
+
+    /// If held-state shrink lifts the marker (or a legacy marker had a small
+    /// held sum relative to non-state tables) and `pages_in_use_bytes` shows
+    /// compaction is `NotWorthwhile`, refresh the marker's held baseline
+    /// without raising `settled_bytes`, so subsequent restarts do not repeat
+    /// the full-file stats walk forever.
+    #[tokio::test]
+    async fn compaction_refreshes_marker_when_held_shrank_but_not_worthwhile() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("db");
+        const KIB: usize = 1024;
+        const MIB: usize = 1024 * 1024;
+        let value_size = 768 * KIB;
+
+        // 140 * 768 KiB (~105 MiB) in STATE_TABLE with ZERO deleted rows
+        // (healthy, <25% free), so `compaction_is_worthwhile` is false.
+        let db = Database::create(&db_path).unwrap();
+        {
+            let txn = db.begin_write().unwrap();
+            {
+                let mut state_tbl = txn.open_table(STATE_TABLE).unwrap();
+                let mut meta_tbl = txn.open_table(HOSTING_METADATA_TABLE).unwrap();
+                let value = vec![0x77u8; value_size];
+                for i in 0..140usize {
+                    let mut key = [0u8; 32];
+                    key[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                    state_tbl.insert(&key[..], value.as_slice()).unwrap();
+                    // Only 20 contracts (~15 MiB) recorded in hosting metadata so
+                    // held <= 0.6 * settled even though the file is full of live pages.
+                    if i < 20 {
+                        let meta = HostingMetadata::new(
+                            1_700_000_000_000,
+                            1,
+                            value_size as u64,
+                            [0x22; 32],
+                            false,
+                        );
+                        meta_tbl
+                            .insert(&key[..], meta.to_bytes().as_slice())
+                            .unwrap();
+                    }
+                }
+            }
+            txn.commit().unwrap();
+        }
+        drop(db);
+
+        // Trim any initial doubling slack so `compaction_is_worthwhile` is false.
+        let store = ReDb::new(temp_dir.path()).await.unwrap();
+        drop(store);
+        let file_bytes = std::fs::metadata(&db_path).unwrap().len();
+        assert!(file_bytes >= MIN_COMPACTION_RECLAIM_BYTES);
+
+        // Plant a legacy marker strictly BELOW `file_bytes` (still within 1.25x)
+        // to pin the invariant that NotWorthwhile refresh does NOT raise `settled_bytes`.
+        let lower_settled = file_bytes - 12 * MIB as u64;
+        assert!(
+            (file_bytes as f64) <= (lower_settled as f64) * COMPACTION_REGROWTH_FACTOR,
+            "precondition: file_bytes {file_bytes} must stay within 1.25x of {lower_settled}"
+        );
+        {
+            let db = Database::create(&db_path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(COMPACTION_MARKER_TABLE).unwrap();
+                table.insert(COMPACTION_MARKER_KEY, lower_settled).unwrap();
+                table.remove(COMPACTION_MARKER_HELD_KEY).unwrap();
+                table.remove(COMPACTION_MARKER_HELD_FOR_KEY).unwrap();
+            }
+            txn.commit().unwrap();
+            drop(db);
+        }
+
+        // First open: legacy fallback lifts the marker, stats see a healthy DB
+        // -> NotWorthwhile, and marker is refreshed without raising settled_bytes.
+        clear_last_reclaim();
+        let store = ReDb::new(temp_dir.path()).await.unwrap();
+        drop(store);
+        assert_eq!(
+            last_reclaim(),
+            Some(ReclaimOutcome::NotWorthwhile),
+            "healthy DB lifted by legacy fallback must report NotWorthwhile"
+        );
+        let refreshed = {
+            let db = Database::create(&db_path).unwrap();
+            let m = ReDb::read_compaction_marker(&db).unwrap();
+            drop(db);
+            m
+        }
+        .expect("marker must remain present after NotWorthwhile refresh");
+        assert_eq!(
+            refreshed.settled_bytes, lower_settled,
+            "NotWorthwhile refresh must NOT raise settled_bytes from {lower_settled} to {file_bytes}"
+        );
+        assert_eq!(
+            refreshed.settled_held_bytes,
+            Some((20 * value_size) as u64),
+            "NotWorthwhile refresh must record the current held sum"
+        );
+
+        // Second open: refreshed marker records settled_held_bytes, so startup
+        // immediately skips without another stats walk.
+        clear_last_reclaim();
+        let store = ReDb::new(temp_dir.path()).await.unwrap();
+        drop(store);
+        assert_eq!(
+            last_reclaim(),
+            Some(ReclaimOutcome::AlreadySettled),
+            "refreshed marker must stop repeated stats walks on subsequent restarts; got {:?}",
+            last_reclaim()
+        );
+    }
+
+    /// When held-state shrink lifts the marker and trailing-slack trim alone
+    /// brings dead space below the compaction gate (`TrimSufficed`), refresh
+    /// the marker with `old_settled.min(trimmed_bytes)` and the new held sum so
+    /// subsequent restarts hit `AlreadySettled`.
+    #[tokio::test]
+    async fn compaction_refreshes_marker_when_held_shrank_and_trim_sufficed() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("db");
+        const KIB: usize = 1024;
+        let value_size = 768 * KIB;
+
+        // 200 * 768 KiB (~200 MiB of 1 MiB buddy pages) pushes redb past its
+        // ~192 MiB doubling step to ~384 MiB (~184 MiB of trailing growth slack,
+        // clearing both the 64 MiB floor and 25% fraction). Write the marker in
+        // the SAME transaction BEFORE the bulk rows so no later commit allocates
+        // a small page at the tail that would pin trailing free space. Passing
+        // the still-open `db` directly to `reclaim_free_pages_with_free_disk`
+        // models an unclean exit whose trailing slack is reclaimed by stage-5
+        // `drop(db)` maximum-shrink trim (`TrimSufficed`).
+        let row_count = 200usize;
+        let current_held = (row_count * value_size) as u64;
+        let prior_settled = 400 * 1024 * 1024u64;
+        let db = open_database_with_cache(&db_path, PAGE_CACHE_MIN_BYTES).unwrap();
+        {
+            let txn = db.begin_write().unwrap();
+            {
+                let mut marker_tbl = txn.open_table(COMPACTION_MARKER_TABLE).unwrap();
+                marker_tbl
+                    .insert(COMPACTION_MARKER_KEY, prior_settled)
+                    .unwrap();
+                marker_tbl
+                    .insert(COMPACTION_MARKER_HELD_KEY, current_held * 3)
+                    .unwrap();
+                marker_tbl
+                    .insert(COMPACTION_MARKER_HELD_FOR_KEY, prior_settled)
+                    .unwrap();
+
+                let mut state_tbl = txn.open_table(STATE_TABLE).unwrap();
+                let mut meta_tbl = txn.open_table(HOSTING_METADATA_TABLE).unwrap();
+                let value = vec![0x66u8; value_size];
+                for i in 0..row_count {
+                    let mut key = [0u8; 32];
+                    key[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                    state_tbl.insert(&key[..], value.as_slice()).unwrap();
+                    let meta = HostingMetadata::new(
+                        1_700_000_000_000,
+                        1,
+                        value_size as u64,
+                        [0x33; 32],
+                        false,
+                    );
+                    meta_tbl
+                        .insert(&key[..], meta.to_bytes().as_slice())
+                        .unwrap();
+                }
+            }
+            txn.commit().unwrap();
+        }
+        let pre_reclaim_bytes = std::fs::metadata(&db_path).unwrap().len();
+        let pre_in_use = ReDb::pages_in_use_bytes(&db, &db_path).unwrap();
+        assert!(
+            (pre_reclaim_bytes as f64) <= (prior_settled as f64) * COMPACTION_REGROWTH_FACTOR,
+            "precondition: file {pre_reclaim_bytes} must stay within 1.25x of {prior_settled}"
+        );
+        assert!(
+            compaction_is_worthwhile(pre_reclaim_bytes, pre_in_use),
+            "precondition: trailing slack must clear both gates before trim; file={pre_reclaim_bytes} in_use={pre_in_use}"
+        );
+
+        // First verify stage-3 pre-trim floor runs BEFORE `drop(db)` trim:
+        // with free space 1 byte below MIN_COMPACTION_FREE_DISK_BYTES, the
+        // file must stay inflated at `pre_reclaim_bytes` and marker untouched.
+        clear_last_reclaim();
+        let db =
+            ReDb::reclaim_free_pages_with_free_disk(db, &db_path, PAGE_CACHE_MIN_BYTES, |_| {
+                Some(MIN_COMPACTION_FREE_DISK_BYTES - 1)
+            })
+            .unwrap();
+        assert_eq!(last_reclaim(), Some(ReclaimOutcome::InsufficientDiskSpace));
+        assert_eq!(
+            std::fs::metadata(&db_path).unwrap().len(),
+            pre_reclaim_bytes,
+            "stage-3 pre-trim floor must skip BEFORE drop(db) trims trailing slack"
+        );
+        assert_eq!(
+            ReDb::read_compaction_marker(&db).unwrap(),
+            Some(CompactionMarker {
+                settled_bytes: prior_settled,
+                settled_held_bytes: Some(current_held * 3),
+            })
+        );
+
+        clear_last_reclaim();
+        let disk_calls = std::cell::Cell::new(0usize);
+        let db =
+            ReDb::reclaim_free_pages_with_free_disk(db, &db_path, PAGE_CACHE_MIN_BYTES, |_| {
+                disk_calls.set(disk_calls.get() + 1);
+                Some(MAX_COMPACTION_FREE_DISK_BYTES * 2)
+            })
+            .unwrap();
+        let trimmed_bytes = std::fs::metadata(&db_path).unwrap().len();
+        assert_eq!(
+            last_reclaim(),
+            Some(ReclaimOutcome::TrimSufficed),
+            "trailing-only slack must resolve via TrimSufficed; inflated={pre_reclaim_bytes} trimmed={trimmed_bytes}"
+        );
+        // Only the stage-3 pre-trim floor check ran; stage-6 compaction check did not.
+        assert_eq!(disk_calls.get(), 1);
+        let marker = ReDb::read_compaction_marker(&db)
+            .unwrap()
+            .expect("TrimSufficed refresh must keep marker present");
+        assert!(
+            trimmed_bytes < prior_settled,
+            "precondition: trim must shrink below prior_settled ({prior_settled} -> {trimmed_bytes})"
+        );
+        // `write_compaction_marker` commits after reading `trimmed_bytes`, so
+        // the file may grow by a few pages after recording the marker.
+        assert!(
+            marker.settled_bytes < prior_settled
+                && marker.settled_bytes.abs_diff(trimmed_bytes) < 8 * 1024 * 1024,
+            "TrimSufficed refresh should record trimmed size (~{trimmed_bytes}), got {}",
+            marker.settled_bytes
+        );
+        assert_eq!(marker.settled_held_bytes, Some(current_held));
+        drop(db);
+
+        // Next startup must settle immediately without another stats walk.
+        clear_last_reclaim();
+        let store = ReDb::new(temp_dir.path()).await.unwrap();
+        drop(store);
+        assert_eq!(last_reclaim(), Some(ReclaimOutcome::AlreadySettled));
+    }
+
+    /// Free-disk headroom gate: on a nearly full disk (both stage-3 pre-trim
+    /// floor and stage-6 pre-compaction headroom) or unreadable mount stats,
+    /// compaction must be skipped without failing startup and WITHOUT modifying
+    /// an existing lifted marker, so a later restart still lifts and compacts
+    /// once space becomes available.
+    #[tokio::test]
+    async fn compaction_skips_cleanly_on_insufficient_disk_space_and_preserves_marker() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("db");
+        const KIB: usize = 1024;
+        const MIB: usize = 1024 * 1024;
+        let value_size = 768 * KIB;
+        let expected_mount_dir = std::fs::canonicalize(temp_dir.path()).unwrap();
+
+        // Bloated DB (~165-260 MiB file, 40 * 768 KiB = 30 MiB live) that clears both gates.
+        seed_hosted_contracts(&db_path, 0, 160, value_size);
+        evict_hosted_contracts(&db_path, (0..160).filter(|i| i % 4 != 0));
+        let expected = state_contents(&db_path);
+        let before = std::fs::metadata(&db_path).unwrap().len();
+        let in_use = {
+            let db = Database::create(&db_path).unwrap();
+            let n = ReDb::pages_in_use_bytes(&db, &db_path).unwrap();
+            drop(db);
+            n
+        };
+        let required = compaction_required_free_disk_bytes(in_use);
+
+        // Plant an EXISTING settled marker that `HeldShrank` lifts (30 MiB <= 200 MiB * 0.6).
+        // Low-disk skips must leave this exact marker untouched so space recovery later compacts.
+        let prior_marker = CompactionMarker {
+            settled_bytes: before,
+            settled_held_bytes: Some((200 * MIB) as u64),
+        };
+        {
+            let db = Database::create(&db_path).unwrap();
+            assert!(ReDb::write_compaction_marker(
+                &db,
+                &db_path,
+                prior_marker.settled_bytes,
+                prior_marker.settled_held_bytes,
+            ));
+            drop(db);
+        }
+
+        // 1. Stage-3 pre-trim floor: 1 byte below MIN_COMPACTION_FREE_DISK_BYTES ->
+        //    InsufficientDiskSpace before stats walk or drop/reopen, marker untouched.
+        clear_last_reclaim();
+        {
+            let db = open_database_with_cache(&db_path, PAGE_CACHE_MIN_BYTES).unwrap();
+            let seen_dir = std::cell::RefCell::new(None);
+            let db = ReDb::reclaim_free_pages_with_free_disk(
+                db,
+                &db_path,
+                PAGE_CACHE_MIN_BYTES,
+                |dir| {
+                    *seen_dir.borrow_mut() = Some(dir.to_path_buf());
+                    Some(MIN_COMPACTION_FREE_DISK_BYTES - 1)
+                },
+            )
+            .expect("low disk space must not fail startup");
+            assert_eq!(
+                seen_dir.into_inner().as_deref(),
+                Some(expected_mount_dir.as_path())
+            );
+            let store = ReDb::initialize_database(db, PAGE_CACHE_MIN_BYTES)
+                .expect("returned handle must remain usable for writes");
+            drop(store);
+        }
+        assert_eq!(last_reclaim(), Some(ReclaimOutcome::InsufficientDiskSpace));
+        assert_eq!(std::fs::metadata(&db_path).unwrap().len(), before);
+        {
+            let db = Database::create(&db_path).unwrap();
+            assert_eq!(
+                ReDb::read_compaction_marker(&db).unwrap(),
+                Some(prior_marker),
+                "stage-3 low-disk skip must leave the existing lifted marker untouched"
+            );
+            drop(db);
+        }
+        assert_eq!(state_contents(&db_path), expected);
+
+        // 2. Stage-3 unreadable disk stats (`None`) -> Undetermined, marker untouched.
+        clear_last_reclaim();
+        {
+            let db = open_database_with_cache(&db_path, PAGE_CACHE_MIN_BYTES).unwrap();
+            let db = ReDb::reclaim_free_pages_with_free_disk(
+                db,
+                &db_path,
+                PAGE_CACHE_MIN_BYTES,
+                |dir| {
+                    assert_eq!(dir, expected_mount_dir.as_path());
+                    None
+                },
+            )
+            .expect("unreadable mount stats must not fail startup");
+            let store = ReDb::initialize_database(db, PAGE_CACHE_MIN_BYTES)
+                .expect("returned handle must remain usable");
+            drop(store);
+        }
+        assert_eq!(last_reclaim(), Some(ReclaimOutcome::Undetermined));
+        {
+            let db = Database::create(&db_path).unwrap();
+            assert_eq!(
+                ReDb::read_compaction_marker(&db).unwrap(),
+                Some(prior_marker),
+                "unreadable mount stats must leave the existing lifted marker untouched"
+            );
+            drop(db);
+        }
+
+        // 3. Stage-6 post-trim headroom: pass stage-3 floor on call 1, fail stage-6
+        //    right before `db.compact()` on call 2 -> InsufficientDiskSpace, marker untouched.
+        clear_last_reclaim();
+        {
+            let db = open_database_with_cache(&db_path, PAGE_CACHE_MIN_BYTES).unwrap();
+            let call = std::cell::Cell::new(0usize);
+            let db = ReDb::reclaim_free_pages_with_free_disk(
+                db,
+                &db_path,
+                PAGE_CACHE_MIN_BYTES,
+                |dir| {
+                    assert_eq!(dir, expected_mount_dir.as_path());
+                    let n = call.get();
+                    call.set(n + 1);
+                    if n == 0 {
+                        Some(MIN_COMPACTION_FREE_DISK_BYTES)
+                    } else {
+                        Some(required - 1)
+                    }
+                },
+            )
+            .expect("stage-6 low disk space must not fail startup");
+            assert_eq!(
+                call.get(),
+                2,
+                "must exercise both stage-3 and stage-6 checks"
+            );
+            let store = ReDb::initialize_database(db, PAGE_CACHE_MIN_BYTES)
+                .expect("returned handle must remain usable");
+            drop(store);
+        }
+        assert_eq!(last_reclaim(), Some(ReclaimOutcome::InsufficientDiskSpace));
+        {
+            let db = Database::create(&db_path).unwrap();
+            assert_eq!(
+                ReDb::read_compaction_marker(&db).unwrap(),
+                Some(prior_marker),
+                "stage-6 low-disk skip must leave the existing lifted marker untouched"
+            );
+            drop(db);
+        }
+        assert_eq!(state_contents(&db_path), expected);
+
+        // 4. Exactly at required free space -> untouched marker lifts and compacts.
+        clear_last_reclaim();
+        {
+            let db = open_database_with_cache(&db_path, PAGE_CACHE_MIN_BYTES).unwrap();
+            let db = ReDb::reclaim_free_pages_with_free_disk(
+                db,
+                &db_path,
+                PAGE_CACHE_MIN_BYTES,
+                |dir| {
+                    assert_eq!(dir, expected_mount_dir.as_path());
+                    Some(required)
+                },
+            )
+            .unwrap();
+            let store = ReDb::initialize_database(db, PAGE_CACHE_MIN_BYTES).unwrap();
+            drop(store);
+        }
+        assert_eq!(last_reclaim(), Some(ReclaimOutcome::Compacted));
+        let after = std::fs::metadata(&db_path).unwrap().len();
+        assert!(
+            after < 64 * MIB as u64,
+            "once disk space is available, compaction must reclaim dead pages: {before} -> {after}"
+        );
+        assert_eq!(state_contents(&db_path), expected);
+    }
+
+    /// Fast unit coverage for `read_held_state_bytes`, `write_compaction_marker`
+    /// clearing (`None`), partial marker keys, and `raise_compaction_marker_held_bytes`.
+    #[test]
+    fn held_state_read_marker_clearing_and_migration_raise_invariants() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("db");
+
+        // 1. Fresh empty DB (no tables yet) -> Bytes(0).
+        {
+            let db = open_database_with_cache(&db_path, PAGE_CACHE_MIN_BYTES).unwrap();
+            assert_eq!(
+                ReDb::read_held_state_bytes(&db).unwrap(),
+                HeldStateRead::Bytes(0)
+            );
+            drop(db);
+        }
+
+        // 2. Non-empty STATE_TABLE with missing or empty HOSTING_METADATA_TABLE -> Unpopulated.
+        {
+            let db = open_database_with_cache(&db_path, PAGE_CACHE_MIN_BYTES).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut state_tbl = txn.open_table(STATE_TABLE).unwrap();
+                state_tbl.insert(&[1u8; 32][..], &[0xAAu8; 16][..]).unwrap();
+            }
+            txn.commit().unwrap();
+            assert_eq!(
+                ReDb::read_held_state_bytes(&db).unwrap(),
+                HeldStateRead::Unpopulated,
+                "missing metadata table with live state rows must read as Unpopulated"
+            );
+            // Open an empty HOSTING_METADATA_TABLE too.
+            let txn = db.begin_write().unwrap();
+            {
+                let _meta = txn.open_table(HOSTING_METADATA_TABLE).unwrap();
+            }
+            txn.commit().unwrap();
+            assert_eq!(
+                ReDb::read_held_state_bytes(&db).unwrap(),
+                HeldStateRead::Unpopulated,
+                "empty metadata table with live state rows must read as Unpopulated"
+            );
+            // Malformed-only / non-32-byte metadata rows with live state -> Unpopulated.
+            let txn = db.begin_write().unwrap();
+            {
+                let mut meta_tbl = txn.open_table(HOSTING_METADATA_TABLE).unwrap();
+                meta_tbl.insert(&[9u8; 32][..], &[0u8; 10][..]).unwrap();
+                meta_tbl.insert(&[9u8; 16][..], &[0u8; 50][..]).unwrap();
+            }
+            txn.commit().unwrap();
+            assert_eq!(
+                ReDb::read_held_state_bytes(&db).unwrap(),
+                HeldStateRead::Unpopulated,
+                "malformed-only metadata rows with live state must read as Unpopulated"
+            );
+            // Clean up malformed rows and evict the sole STATE_TABLE row: both
+            // tables exist and are empty -> Bytes(0) (all contracts evicted).
+            let txn = db.begin_write().unwrap();
+            {
+                let mut meta_tbl = txn.open_table(HOSTING_METADATA_TABLE).unwrap();
+                meta_tbl.remove(&[9u8; 32][..]).unwrap();
+                meta_tbl.remove(&[9u8; 16][..]).unwrap();
+                let mut state_tbl = txn.open_table(STATE_TABLE).unwrap();
+                state_tbl.remove(&[1u8; 32][..]).unwrap();
+            }
+            txn.commit().unwrap();
+            assert_eq!(
+                ReDb::read_held_state_bytes(&db).unwrap(),
+                HeldStateRead::Bytes(0),
+                "empty metadata table with empty STATE_TABLE (all evicted) must read as Bytes(0)"
+            );
+            drop(db);
+        }
+
+        // 3. Valid 50-byte row + legacy 49-byte row + malformed <49-byte row +
+        //    non-32-byte key row + u64::MAX saturation.
+        {
+            let db = open_database_with_cache(&db_path, PAGE_CACHE_MIN_BYTES).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut meta_tbl = txn.open_table(HOSTING_METADATA_TABLE).unwrap();
+                let m50 = HostingMetadata::new(100, 1, 1_000, [0x11; 32], true);
+                meta_tbl
+                    .insert(&[1u8; 32][..], m50.to_bytes().as_slice())
+                    .unwrap();
+                // 49-byte legacy entry (without local_client_access byte).
+                let m49 = HostingMetadata::new(100, 0, 2_500, [0x22; 32], false);
+                meta_tbl
+                    .insert(&[2u8; 32][..], &m49.to_bytes()[..49])
+                    .unwrap();
+                // Malformed <49-byte value: skipped.
+                meta_tbl.insert(&[3u8; 32][..], &[0u8; 12][..]).unwrap();
+                // Non-32-byte key: ignored to match HostingManager::load_from_storage.
+                let m_bad_key = HostingMetadata::new(100, 1, 999_999, [0x33; 32], false);
+                meta_tbl
+                    .insert(&[4u8; 16][..], m_bad_key.to_bytes().as_slice())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+            assert_eq!(
+                ReDb::read_held_state_bytes(&db).unwrap(),
+                HeldStateRead::Bytes(3_500)
+            );
+            // Overflow saturation.
+            let txn = db.begin_write().unwrap();
+            {
+                let mut meta_tbl = txn.open_table(HOSTING_METADATA_TABLE).unwrap();
+                let huge = HostingMetadata::new(100, 1, u64::MAX, [0x44; 32], false);
+                meta_tbl
+                    .insert(&[5u8; 32][..], huge.to_bytes().as_slice())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+            assert_eq!(
+                ReDb::read_held_state_bytes(&db).unwrap(),
+                HeldStateRead::Bytes(u64::MAX)
+            );
+            drop(db);
+        }
+
+        // 4. `write_compaction_marker(..., None)` clears stale held keys even
+        //    when `settled_bytes` stays identical, and partial keys yield `None`.
+        {
+            let db = open_database_with_cache(&db_path, PAGE_CACHE_MIN_BYTES).unwrap();
+            assert!(ReDb::write_compaction_marker(&db, &db_path, 500, Some(300)));
+            assert_eq!(
+                ReDb::read_compaction_marker(&db).unwrap(),
+                Some(CompactionMarker {
+                    settled_bytes: 500,
+                    settled_held_bytes: Some(300),
+                })
+            );
+            assert!(ReDb::write_compaction_marker(&db, &db_path, 500, None));
+            assert_eq!(
+                ReDb::read_compaction_marker(&db).unwrap(),
+                Some(CompactionMarker {
+                    settled_bytes: 500,
+                    settled_held_bytes: None,
+                }),
+                "writing None must clear prior held keys even at the same settled_bytes"
+            );
+
+            // Partial key: `settled_held_for_bytes` present without `settled_held_bytes`.
+            let txn = db.begin_write().unwrap();
+            {
+                let mut t = txn.open_table(COMPACTION_MARKER_TABLE).unwrap();
+                t.insert(COMPACTION_MARKER_KEY, 500).unwrap();
+                t.insert(COMPACTION_MARKER_HELD_FOR_KEY, 500).unwrap();
+                t.remove(COMPACTION_MARKER_HELD_KEY).unwrap();
+            }
+            txn.commit().unwrap();
+            assert_eq!(
+                ReDb::read_compaction_marker(&db).unwrap(),
+                Some(CompactionMarker {
+                    settled_bytes: 500,
+                    settled_held_bytes: None,
+                })
+            );
+            drop(db);
+        }
+
+        // 5. `raise_compaction_marker_held_bytes` (eviction-lag resurrection recovery).
+        {
+            let db = open_database_with_cache(&db_path, PAGE_CACHE_MIN_BYTES).unwrap();
+            // Clear marker completely: raise with no marker must remain None.
+            {
+                let txn = db.begin_write().unwrap();
+                {
+                    let mut t = txn.open_table(COMPACTION_MARKER_TABLE).unwrap();
+                    t.remove(COMPACTION_MARKER_KEY).unwrap();
+                    t.remove(COMPACTION_MARKER_HELD_KEY).unwrap();
+                    t.remove(COMPACTION_MARKER_HELD_FOR_KEY).unwrap();
+                }
+                txn.commit().unwrap();
+            }
+            let store = ReDb::initialize_database(db, PAGE_CACHE_MIN_BYTES).unwrap();
+            store.raise_compaction_marker_held_bytes(16_000).unwrap();
+            assert_eq!(ReDb::read_compaction_marker(&store.db).unwrap(), None);
+
+            // Legacy marker (None held): raise must be a no-op.
+            assert!(ReDb::write_compaction_marker(
+                &store.db, &db_path, 20_000, None
+            ));
+            store.raise_compaction_marker_held_bytes(16_000).unwrap();
+            assert_eq!(
+                ReDb::read_compaction_marker(&store.db).unwrap(),
+                Some(CompactionMarker {
+                    settled_bytes: 20_000,
+                    settled_held_bytes: None,
+                })
+            );
+            // Plant a poisoned-low held baseline (5_000) and raise to 16_000.
+            assert!(ReDb::write_compaction_marker(
+                &store.db,
+                &db_path,
+                20_000,
+                Some(5_000)
+            ));
+            store.raise_compaction_marker_held_bytes(16_000).unwrap();
+            assert_eq!(
+                ReDb::read_compaction_marker(&store.db).unwrap(),
+                Some(CompactionMarker {
+                    settled_bytes: 20_000,
+                    settled_held_bytes: Some(16_000),
+                })
+            );
+            // Lower value must never lower an already-higher baseline.
+            store.raise_compaction_marker_held_bytes(8_000).unwrap();
+            assert_eq!(
+                ReDb::read_compaction_marker(&store.db).unwrap(),
+                Some(CompactionMarker {
+                    settled_bytes: 20_000,
+                    settled_held_bytes: Some(16_000),
+                })
+            );
+        }
+    }
+
+    /// Backend I/O errors during marker/held-state reads or marker writes must
+    /// surface as `Err` / `false` (never silently returning `Ok(None)` or `true`)
+    /// so `reclaim_free_pages` drops and reopens the latched handle instead of
+    /// passing a poisoned `Database` to `initialize_database`.
+    #[test]
+    #[serial_test::serial(redb_poison_recovery)]
+    fn compaction_helpers_surface_backend_io_errors_for_reopen() {
+        let dummy_path = Path::new("in_memory_db");
+        let make_seeded_db = || {
+            let backend = FailingBackend::new();
+            let db = Database::builder()
+                .set_cache_size(0)
+                .create_with_backend(backend.clone())
+                .unwrap();
+            {
+                let txn = db.begin_write().unwrap();
+                {
+                    let mut meta_tbl = txn.open_table(HOSTING_METADATA_TABLE).unwrap();
+                    let meta = HostingMetadata::new(1, 1, 1024, [0x55; 32], false);
+                    meta_tbl
+                        .insert(&[1u8; 32][..], meta.to_bytes().as_slice())
+                        .unwrap();
+                }
+                txn.commit().unwrap();
+            }
+            assert!(ReDb::write_compaction_marker(
+                &db,
+                dummy_path,
+                1000,
+                Some(1024)
+            ));
+            (backend, db)
+        };
+
+        // Use an independent `FailingBackend` per helper so each hits a fresh
+        // backend `Io` error rather than short-circuiting on `PreviousIo`.
+        let (b1, db1) = make_seeded_db();
+        b1.start_failing();
+        assert!(
+            ReDb::read_compaction_marker(&db1).is_err(),
+            "backend I/O failure reading marker must return Err so caller reopens"
+        );
+
+        let (b2, db2) = make_seeded_db();
+        b2.start_failing();
+        assert!(
+            ReDb::read_held_state_bytes(&db2).is_err(),
+            "backend I/O failure reading hosting metadata must return Err so caller reopens"
+        );
+
+        let (b3, db3) = make_seeded_db();
+        b3.start_failing();
+        assert!(
+            ReDb::pages_in_use_bytes(&db3, dummy_path).is_err(),
+            "backend I/O failure reading stats must return Err so caller reopens"
+        );
+
+        let (b4, db4) = make_seeded_db();
+        b4.start_failing();
+        assert!(
+            !ReDb::write_compaction_marker(&db4, dummy_path, 2000, Some(1024)),
+            "backend I/O failure writing marker must return false so caller reopens"
         );
     }
 

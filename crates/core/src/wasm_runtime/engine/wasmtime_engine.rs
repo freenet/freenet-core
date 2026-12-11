@@ -27,7 +27,8 @@
 //! - **Guards against JIT bombs** – pathological compilation that takes excessive time
 //!   - Avoids input-length-bounded recursion
 //!   - Avoids quadratic or higher algorithmic complexity
-//! - **Security-first optimizations** – consciously avoids riskier optimization techniques
+//! - **Security-first optimizations** – Cranelift's optimizer is designed to avoid
+//!   riskier techniques (a property of Cranelift in general, at any opt level)
 //! - **Production-vetted** for untrusted code at scale:
 //!   - Fastly Compute@Edge (serverless functions)
 //!   - Firefox SpiderMonkey (WebAssembly baseline compiler)
@@ -38,27 +39,62 @@
 //! - <https://www.fastly.com/blog/how-we-vetted-cranelift-for-secure-sandboxing-in-compute-edge>
 //! - <https://docs.wasmtime.dev/security.html>
 //!
-//! ## Optimization Level: None
+//! ## Optimization Level: Speed
 //!
-//! We configure Cranelift with `OptLevel::None` for maximum simplicity:
+//! Cranelift runs at `OptLevel::Speed`, wasmtime's default (#6688):
 //!
 //! ```rust,ignore
-//! wasmtime_config.cranelift_opt_level(OptLevel::None);
+//! wasmtime_config.cranelift_opt_level(OptLevel::Speed);
 //! ```
 //!
-//! **Rationale:**
-//! - Simpler compiler = smaller attack surface
-//! - Optimization passes add complexity (even though Cranelift's are security-hardened)
-//! - For untrusted code, we prioritize safety over performance
-//! - Memory benefits come from bounded on-demand reservations and explicit cleanup, not optimizations
-//! - Fast, minimal optimization for maximum safety
+//! From February to December 2026 this was `OptLevel::None` (#2966), chosen to
+//! keep the compiler small for untrusted code, without a measurement. #6688
+//! measured both on wasmtime 48 (release build, x86-64 only; aarch64 is not
+//! measured), on the River room contract and chat delegate, the Harvest contract
+//! and delegate, a web container, a 20 MB module that is over the node's size
+//! limit, and synthetic modules shaped against the compile limits:
+//!
+//! - Guest CPU: on the River chat delegate's 200-member update notification,
+//!   446-453 ms instead of 542-595 ms (thread CPU, three runs each). On SHA-3,
+//!   BLAKE3, Ed25519, CBOR and BTreeMap loops, from 3% more (BTreeMap, within
+//!   run-to-run noise) to 28% less, median about 8% less. Real calls also pay
+//!   instantiation and host-call costs, so the saving per call is smaller.
+//! - Compiled code: 9-18% smaller, so the module cache and the on-disk compile
+//!   cache hold more modules in the same budget.
+//! - Compile, deployed modules: 3-16% more CPU time (medians of 3-5 runs on a
+//!   loaded host, so a few points are noise). Peak VmData with 4 compile
+//!   threads is about 6-16% lower.
+//! - Compile, synthetic modules near the scan limits (many empty or branching
+//!   loops, if/else chains with 200 live locals, 400k straight-line operators,
+//!   4000 locals, 1000-deep blocks): from 96% less CPU (straight-line code the
+//!   optimizer folds) to 5-25% more on the rest (one noisy 4-thread run of the
+//!   if/else module read 40% more). Peak VmData on the four measured was within
+//!   1%. The costliest took 11 s CPU at `Speed` against the worker's 30 s cap,
+//!   and the largest VmData peak was 366 MiB at `Speed` (370 MiB at `None`)
+//!   against its 624 MiB floor (`compile_worker::caps`).
+//!
+//! Security: `Speed` is the configuration wasmtime ships by default and fuzzes
+//! most. Contracts keep explicit bounds checks under a 256 MiB reservation,
+//! while delegates on 64-bit hosts with sufficient virtual address space use
+//! wasmtime's default 4 GiB reservation + 32 MiB guard (#6690). Of the Cranelift security
+//! advisories reviewed in #6688 (to wasmtime 48.0.11), all but one were in IR
+//! construction, instruction selection, register allocation or code emission,
+//! which run at every opt level. The one tied to an optimization pass
+//! (GHSA-pv4f-cfmc-gph7, LICM) let code escape FUEL accounting; it is fixed in
+//! 48.0.11, and fuel is off by default here (preemption is epoch-based). That
+//! is a judgement from the advisory record and wasmtime's fuzzing, not a proof:
+//! optimizer bugs fixed without an advisory do not appear in it.
+//!
+//! The opt level changes stack frame sizes, so the recursion depth at which a
+//! guest hits the 512 KiB stack limit differs between nodes on either side of
+//! this change (as it already differs between architectures).
 //!
 //! **Alternatives considered:**
-//! - `OptLevel::SpeedAndSize` – more optimizations, slightly higher complexity
-//!   - Still safe (Cranelift's optimizations are security-hardened)
-//!   - We chose `None` to minimize risk for untrusted contracts
+//! - `OptLevel::SpeedAndSize` – produced byte-identical code size to `Speed` on
+//!   these modules with slightly more compile CPU, and run time with no
+//!   consistent difference (single runs, within noise)
 //! - Winch compiler – Wasmtime's baseline compiler
-//!   - Even simpler than Cranelift with `OptLevel::None`
+//!   - Simpler than Cranelift, slower code
 //!   - Could be added as a future configuration option
 //!
 //! ## WebAssembly Sandbox
@@ -74,14 +110,27 @@
 //!
 //! Additional runtime protections:
 //!
-//! - **Explicit bounds checks** – wasmtime emits bounds checks at every
-//!   memory access (the small reservation disables guard-page-based
-//!   elimination); ResourceLimiter caps memory at `DEFAULT_MAX_MEMORY_PAGES`
-//! - **Guard region** – one-page backstop for tiny-offset overruns
-//!   (see "Memory Management" below)
+//! - **Bounds checking** – contracts use a 256 MiB linear-memory reservation and
+//!   64 KiB guard region, so Cranelift emits explicit bounds checks with Spectre
+//!   guards (`select_spectre_guard`) on every memory access. On eligible 64-bit
+//!   hosts (64-bit Windows and macOS, plus 64-bit Unix targets with `RLIMIT_AS`
+//!   unlimited or >= 64 GiB; 32-bit targets and Unix variants without
+//!   `RLIMIT_AS` such as OpenBSD fail closed to `Bounded`), the node's single
+//!   serialized delegate executor uses wasmtime's default 4 GiB reservation +
+//!   32 MiB guard (with a 32 MiB pre-guard from `guard_before_linear_memory = true`), letting Cranelift elide explicit
+//!   bounds checks on 32-bit accesses with static offsets <= 32 MiB (#6690).
+//!   Any out-of-bounds access past the instance's accessible length (capped at
+//!   `DEFAULT_MAX_MEMORY_PAGES` = 256 MiB by `ResourceLimiter`) lands in the
+//!   `PROT_NONE` / `PAGE_NOACCESS` guard reservation and traps via hardware fault
+//!   (no valid PTE to read speculatively); accesses with offsets > 32 MiB and
+//!   bulk memory operations (`memory.copy`, `memory.fill`, hardened for
+//!   GHSA-2w65-gj86-pqc2 in wasmtime 48.0.11) keep explicit bounds checks with
+//!   `select_spectre_guard`.
 //! - **Stack overflow guard pages** – abort on stack overflow
 //! - **Memory zeroing** – clears memory between instantiations
-//! - **Spectre mitigations** – bounds check protection with dynamic memory
+//! - **Spectre mitigations** – hardware guard pages on elided 4 GiB delegate
+//!   accesses; `select_spectre_guard` on all explicit bounds checks and bulk
+//!   memory operations
 //! - **Rust memory safety** – prevents entire classes of vulnerabilities
 //!
 //! # Memory Management
@@ -89,16 +138,32 @@
 //! ## On-Demand Instance Allocation
 //!
 //! Uses wasmtime's on-demand allocation — each instance gets its own
-//! mmap'd virtual memory region, allocated at instantiation. The
+//! mmap'd virtual memory region, allocated at instantiation. For contracts, the
 //! reservation is sized to match `DEFAULT_MAX_MEMORY_PAGES` (256 MiB)
 //! rather than wasmtime's 4 GiB default, keeping virtual memory usage
-//! manageable on low-RAM hosts (#3986). Instance memory is only freed
-//! when the Store itself is dropped; see `STORE_REFRESH_THRESHOLD` and
-//! `replace_store()` for periodic reclamation.
+//! manageable on low-RAM / 39-bit ARM64 hosts across up to 16 Stores x 500
+//! retired instances (#3986).
 //!
-//! ## Compact Code Generation (Cranelift)
-//!
-//! Generates efficient machine code with low per-contract footprint.
+//! For the node's single serialized delegate executor (`PooledDelegateRunner`),
+//! a separate `Engine` uses a 4 GiB reservation + 32 MiB guard (`4.0625 GiB` VA
+//! per instance, zero physical/swap/overcommit commitment via `PROT_NONE` +
+//! `MAP_NORESERVE` on Linux and `VirtualAlloc(MEM_RESERVE, PAGE_NOACCESS)` on
+//! Windows) paired with `DELEGATE_STORE_REFRESH_THRESHOLD = 1` (#6690). That
+//! refreshes the delegate Store after every call, keeping delegate VA at
+//! `4.06 GiB` active / `0 GiB` idle (`8.12 GiB` transiently during a single
+//! overlapping timeout handoff with a live epoch ticker, < 1.6% of 39-bit
+//! ARM64's 512 GiB VA; repeated timeouts under hung blocking host I/O or a dead
+//! epoch ticker can hold additional abandoned Stores until their blocking
+//! threads unwind). Single-executor local mode (`freenet local`) stays on
+//! `Bounded`. Measured on x86-64
+//! with wasmtime 48.0.11 (`OptLevel::Speed`), removing bounds checks cuts River
+//! chat-delegate 200-member notification CPU by ~29% (446-453 ms -> 316-318 ms,
+//! #6688), cuts delegate compile CPU by ~24%, and shrinks compiled delegate code
+//! by ~22% (3.16 MiB -> 2.48 MiB), with ~100 us/call Store-refresh + instantiate
+//! latency (faster than accumulating 500 retired instances at 256 MiB). Instance
+//! memory is only freed when the Store itself is dropped; see
+//! `STORE_REFRESH_THRESHOLD`, `DELEGATE_STORE_REFRESH_THRESHOLD`, and
+//! `replace_store()` for reclamation.
 //!
 //! ## Proper Memory Cleanup
 //!
@@ -285,14 +350,8 @@ fn install_in<R: Send>(
     }
 }
 
-/// Compile `code` on the shared compile pool, exactly as the node does.
-#[cfg(target_os = "linux")]
-pub(crate) fn compile_module_in_pool(engine: &Engine, code: &[u8]) -> wasmtime::Result<Module> {
-    run_in_compile_pool(|| Module::new(engine, code)).and_then(|compiled| compiled)
-}
-
 /// The engine the compile worker process uses (see
-/// [`WasmtimeEngine::create_worker_engine`]). Named here so code outside this
+/// [`WasmtimeEngine::create_worker_engine_with_reservation`]). Named here so code outside this
 /// file does not name the backend crate.
 #[cfg(target_os = "linux")]
 pub(crate) type WorkerEngine = Engine;
@@ -306,32 +365,73 @@ pub(crate) enum WorkerCompile {
     OutOfMemory(String),
     /// The module is not valid WebAssembly.
     Invalid(String),
-    /// Compiling failed although the module validates.
+    /// Compiling failed for a non-module reason (for example the compile thread
+    /// pool failed to start, or compilation failed although the module validates).
     Internal(String),
 }
 
 /// Whether `error` (or anything in its chain) says the system ran out of memory.
-#[cfg(target_os = "linux")]
 fn is_out_of_memory(error: &wasmtime::Error) -> bool {
-    error.chain().any(|cause| {
+    // First pass: zero-allocation typed checks across the entire chain, so a
+    // wrapped OOM error (e.g. `.context(...)` around `std::io::Error`) never
+    // allocates while the process is already out of memory.
+    if error.is::<wasmtime::OutOfMemory>() {
+        return true;
+    }
+    if error.chain().any(|cause| {
+        if cause.is::<wasmtime::OutOfMemory>() {
+            return true;
+        }
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
-            if io.raw_os_error() == Some(12) {
+            if io.kind() == std::io::ErrorKind::OutOfMemory {
+                return true;
+            }
+            #[cfg(unix)]
+            if io.raw_os_error() == Some(libc::ENOMEM) {
                 return true;
             }
         }
-        let text = cause.to_string();
-        text.contains("Cannot allocate memory")
+        false
+    }) {
+        return true;
+    }
+    // Second pass: text fallback for stringified OOM errors (e.g. musl's
+    // capitalized `Out of memory`), skipping `wasmparser::BinaryReaderError` so
+    // untrusted module strings (such as a duplicate export named "out of memory")
+    // cannot spoof OOM.
+    error.chain().any(|cause| {
+        if cause.is::<wasmparser::BinaryReaderError>() {
+            return false;
+        }
+        let mut text = cause.to_string();
+        text.make_ascii_lowercase();
+        text.contains("cannot allocate memory")
             || text.contains("out of memory")
-            || text.contains("memory allocation of")
+            || (text.contains("memory allocation of") && text.contains("failed"))
     })
 }
 
-/// Compile `code` on the shared compile pool and classify how it ended; the
-/// compiled module is dropped.
+/// Compile `code` on `pool` using `compile` and `validate`, and classify how it
+/// ended; the compiled module is dropped.
+///
+/// When `pool` failed to start, returns `WorkerCompile::Internal` directly
+/// without blaming the module (`OverMemory` would poison the 24-hour verdict
+/// cache on an environmental fault) and without calling `Module::validate` (so
+/// wasmtime's `run_maybe_parallel` cannot touch rayon's unbounded global pool).
 #[cfg(target_os = "linux")]
-pub(crate) fn compile_and_classify(engine: &WorkerEngine, code: &[u8]) -> WorkerCompile {
+fn compile_and_classify_with(
+    pool: &Result<rayon::ThreadPool, String>,
+    engine: &WorkerEngine,
+    code: &[u8],
+    compile: impl FnOnce(&Engine, &[u8]) -> wasmtime::Result<Module> + Send,
+    validate: impl FnOnce(&Engine, &[u8]) -> wasmtime::Result<()> + Send,
+) -> WorkerCompile {
     use super::compile_limits::bounded_text;
-    match compile_module_in_pool(engine, code) {
+    let pool = match pool {
+        Ok(pool) => pool,
+        Err(reason) => return WorkerCompile::Internal(bounded_text(reason)),
+    };
+    match pool.install(|| compile(engine, code)) {
         Ok(module) => {
             drop(module);
             WorkerCompile::Compiled
@@ -340,12 +440,31 @@ pub(crate) fn compile_and_classify(engine: &WorkerEngine, code: &[u8]) -> Worker
             if is_out_of_memory(&error) {
                 return WorkerCompile::OutOfMemory(bounded_text(&error));
             }
-            match Module::validate(engine, code) {
+            // Validate inside the bounded compile pool: `Module::validate` uses
+            // `engine.run_maybe_parallel`, which would otherwise initialize
+            // rayon's global thread pool (one thread per host core).
+            match pool.install(|| validate(engine, code)) {
+                Err(invalid) if is_out_of_memory(&invalid) => {
+                    WorkerCompile::OutOfMemory(bounded_text(&invalid))
+                }
                 Err(invalid) => WorkerCompile::Invalid(bounded_text(&invalid)),
                 Ok(()) => WorkerCompile::Internal(bounded_text(&error)),
             }
         }
     }
+}
+
+/// Compile `code` on the shared compile pool and classify how it ended; the
+/// compiled module is dropped.
+#[cfg(target_os = "linux")]
+pub(crate) fn compile_and_classify(engine: &WorkerEngine, code: &[u8]) -> WorkerCompile {
+    compile_and_classify_with(
+        compile_pool(),
+        engine,
+        code,
+        |e, c| Module::new(e, c),
+        Module::validate,
+    )
 }
 
 /// Run `f` so that wasmtime's parallel compilation uses [`compile_pool`].
@@ -429,13 +548,15 @@ enum CompileFailure {
 
 /// `validated` is the engine's own validation of the module whose compile
 /// failed with `error`. Only an invalid module is a property of the bytes; every
-/// other failure may be transient and is not remembered.
+/// other failure (including out-of-memory during validation) may be transient
+/// and is not remembered.
 fn classify_compile_failure(
     validated: wasmtime::Result<()>,
     error: &wasmtime::Error,
 ) -> CompileFailure {
     use super::compile_limits::{CompileRefusal, bounded_text};
     match validated {
+        Err(invalid) if is_out_of_memory(&invalid) => CompileFailure::Other(bounded_text(&invalid)),
         Err(invalid) => CompileFailure::Invalid(CompileRefusal::Malformed(bounded_text(&invalid))),
         Ok(()) => CompileFailure::Other(bounded_text(error)),
     }
@@ -469,6 +590,34 @@ fn compile_coalesced_with(
     kind: CodeKind,
     code: &[u8],
     new_module: &dyn Fn(&Engine, &[u8]) -> wasmtime::Result<Module>,
+) -> Result<Module, WasmError> {
+    compile_coalesced_in(
+        compile_pool,
+        engine,
+        verdicts,
+        isolation,
+        kind,
+        code,
+        new_module,
+        &Module::validate,
+    )
+}
+
+/// Injectable-pool and validator seam for [`compile_coalesced_with`].
+///
+/// `get_pool` is evaluated lazily inside the post-failure validation fallback
+/// so pre-filter rejections, verdict-cache hits, and `isolation.admit()` never
+/// trigger `OnceLock` initialization of [`compile_pool`].
+#[allow(clippy::too_many_arguments)]
+fn compile_coalesced_in<'a>(
+    get_pool: impl FnOnce() -> &'a Result<rayon::ThreadPool, String>,
+    engine: &Engine,
+    verdicts: &CompileVerdictCache,
+    isolation: &Isolation,
+    kind: CodeKind,
+    code: &[u8],
+    new_module: &dyn Fn(&Engine, &[u8]) -> wasmtime::Result<Module>,
+    validate: &(dyn Fn(&Engine, &[u8]) -> wasmtime::Result<()> + Sync),
 ) -> Result<Module, WasmError> {
     use super::compile_limits::{check_input_size, check_module};
     // The coarse acceptance check covers contract code always and delegate code
@@ -548,14 +697,27 @@ fn compile_coalesced_with(
         Ok(module) => Ok(module),
         // Only a module the engine itself finds invalid is remembered: that is a
         // property of the bytes. Any other failure is not, so a transient fault
-        // never refuses valid code.
-        Err(error) => match classify_compile_failure(Module::validate(engine, code), &error) {
-            CompileFailure::Invalid(refusal) => {
-                tracing::info!(reason = %refusal, "WASM module refused before compilation");
-                verdicts.insert(input_hash, refusal.clone());
-                Err(WasmError::CompileRefused(refusal))
+        // never refuses valid code. Skip validation when the compile error is
+        // already OOM or when the bounded compile pool did not start, and run
+        // validation inside the bounded pool so wasmtime's `run_maybe_parallel`
+        // cannot spawn rayon's global thread pool.
+        Err(error) if is_out_of_memory(&error) => Err(WasmError::Compile(
+            super::compile_limits::bounded_text(&error),
+        )),
+        Err(error) => match get_pool() {
+            Ok(pool) => {
+                match classify_compile_failure(pool.install(|| validate(engine, code)), &error) {
+                    CompileFailure::Invalid(refusal) => {
+                        tracing::info!(reason = %refusal, "WASM module refused before compilation");
+                        verdicts.insert(input_hash, refusal.clone());
+                        Err(WasmError::CompileRefused(refusal))
+                    }
+                    CompileFailure::Other(message) => Err(WasmError::Compile(message)),
+                }
             }
-            CompileFailure::Other(message) => Err(WasmError::Compile(message)),
+            Err(_) => Err(WasmError::Compile(super::compile_limits::bounded_text(
+                &error,
+            ))),
         },
     };
 
@@ -678,7 +840,8 @@ const _: () = assert!(
     "WASM_STACK_SIZE must leave at least 3x OS stack headroom on WASM execution threads"
 );
 
-/// Refresh the Store after this many cumulative instance creations.
+/// Refresh the Store after this many cumulative instance creations (contracts
+/// and bounded-reservation Stores).
 ///
 /// wasmtime's Store uses arena-style allocation for instances. When an Instance
 /// handle is dropped, the underlying mmap (`memory_reservation` + guard, see
@@ -698,6 +861,182 @@ const _: () = assert!(
 /// arena's RESIDENT footprint, which is what OOM-kills a peer — see
 /// [`store_arena_budget_bytes`], the companion byte bound (#5268).
 const STORE_REFRESH_THRESHOLD: u64 = 500;
+
+/// Refresh threshold for a delegate Store using [`MemoryReservation::GuardElided`]
+/// (4 GiB + 32 MiB pre/post guards = 4.0625 GiB VA per instance, #6690).
+///
+/// Refreshing after every single completed delegate call keeps delegate VA at
+/// 4.06 GiB active and 0 GiB idle (8.12 GiB transiently during a single
+/// overlapping timeout handoff with a live epoch ticker), which is < 1.6% of a
+/// 39-bit ARM64 kernel's 512 GiB user address space (Raspberry Pi OS 64-bit)
+/// and 15x lower than the 125 GiB worst-case VA a 500-instance bounded Store
+/// can accumulate. Repeated timeouts under hung blocking host I/O or a dead
+/// epoch ticker can retain additional abandoned Stores until their blocking
+/// threads unwind. Measured overhead on Linux x86-64 is ~100 us/call
+/// (indistinguishable from K=2..8 and faster than retaining hundreds of
+/// instances).
+const DELEGATE_STORE_REFRESH_THRESHOLD: u64 = 1;
+
+/// Hard instance-count ceiling before a [`MemoryReservation::GuardElided`]
+/// Store force-refreshes even when orphaned instances prevent
+/// `instances.is_empty()` from being true.
+///
+/// For 256 MiB bounded Stores, waiting for `STORE_MAX_AGE` (4 hours) is safe.
+/// At 4.0625 GiB per guard-elided instance, waiting 4 hours would allow a
+/// leaked instance to exhaust 39-bit ARM64 VA (~125 calls). Because the
+/// delegate executor is serialized and normally holds at most one live
+/// instance, reaching 4 cumulative instances without `instances.is_empty()`
+/// indicates leaked entries and warrants immediate reclamation (<= 16.25 GiB).
+const GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD: u64 = 4;
+
+/// Contract / bounded linear-memory reservation (256 MiB, matching
+/// `DEFAULT_MAX_MEMORY_PAGES * WASM_PAGE_SIZE`).
+const WASM_MEMORY_RESERVATION_BYTES: u64 = DEFAULT_MAX_MEMORY_PAGES as u64 * WASM_PAGE_SIZE as u64;
+
+/// Contract / bounded linear-memory guard size (64 KiB, one wasm page).
+const WASM_MEMORY_GUARD_BYTES: u64 = WASM_PAGE_SIZE as u64;
+
+/// Delegate guard-elided linear-memory reservation (4 GiB, wasmtime's 64-bit
+/// default so Cranelift can elide explicit bounds checks on 32-bit memories).
+const DELEGATE_MEMORY_RESERVATION_BYTES: u64 = 1u64 << 32;
+
+/// Delegate guard-elided linear-memory guard size (32 MiB, wasmtime's 64-bit
+/// default; covers static load/store offsets up to 32 MiB and places a 32 MiB
+/// `PROT_NONE` pre-guard before linear memory).
+const DELEGATE_MEMORY_GUARD_BYTES: u64 = 32u64 << 20;
+
+/// Minimum `RLIMIT_AS` required on Unix to enable the 4 GiB guard-elided
+/// delegate reservation. Leaves > 7x margin above the 8.12 GiB worst-case
+/// delegate VA handoff plus contract Stores and process mappings; containers or
+/// shells with tighter `ulimit -v` / `LimitAS` fall back cleanly to 256 MiB.
+pub(super) const MIN_RLIMIT_AS_FOR_GUARD_ELIDED: u64 = 64u64 << 30;
+
+/// Linear-memory virtual reservation profile for a wasmtime [`Engine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemoryReservation {
+    /// 256 MiB reservation + 64 KiB guard (`DEFAULT_MAX_MEMORY_PAGES`). Used
+    /// for contracts and as the fallback for delegates on 32-bit hosts or tight
+    /// `RLIMIT_AS`.
+    Bounded,
+    /// 4 GiB reservation + 32 MiB guard (wasmtime's 64-bit default) so
+    /// Cranelift elides explicit bounds checks on 32-bit memory accesses with
+    /// static offsets <= 32 MiB (#6690). Paired automatically with
+    /// [`DELEGATE_STORE_REFRESH_THRESHOLD`] (1) on the single serialized
+    /// delegate Store.
+    GuardElided,
+}
+
+fn store_refresh_threshold_for(reservation: MemoryReservation) -> u64 {
+    match reservation {
+        MemoryReservation::Bounded => STORE_REFRESH_THRESHOLD,
+        MemoryReservation::GuardElided => DELEGATE_STORE_REFRESH_THRESHOLD,
+    }
+}
+
+/// Pure eligibility rule for enabling [`MemoryReservation::GuardElided`] on the
+/// delegate engine. `rlimit_as == None` means unlimited (`RLIM_INFINITY` or a
+/// platform without `RLIMIT_AS`, such as 64-bit Windows).
+fn delegate_memory_reservation_for(is_64_bit: bool, rlimit_as: Option<u64>) -> MemoryReservation {
+    if !is_64_bit {
+        return MemoryReservation::Bounded;
+    }
+    match rlimit_as {
+        None => MemoryReservation::GuardElided,
+        Some(limit) if limit >= MIN_RLIMIT_AS_FOR_GUARD_ELIDED => MemoryReservation::GuardElided,
+        Some(_) => MemoryReservation::Bounded,
+    }
+}
+
+/// Decide the linear-memory reservation profile for the node's dedicated
+/// delegate executor on this host.
+pub(crate) fn delegate_memory_reservation() -> MemoryReservation {
+    #[cfg(all(
+        target_pointer_width = "64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+            target_os = "illumos",
+            target_os = "solaris",
+        )
+    ))]
+    {
+        let mut rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `getrlimit` writes into the provided `rlimit` struct and
+        // retains no reference after returning.
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut rlim) };
+        if rc != 0 {
+            tracing::warn!(
+                "getrlimit(RLIMIT_AS) failed; keeping 256 MiB delegate memory reservation"
+            );
+            return MemoryReservation::Bounded;
+        }
+        let limit = if rlim.rlim_cur == libc::RLIM_INFINITY {
+            None
+        } else {
+            // `rlim_t` is `u64` on 64-bit Linux and `i64` on FreeBSD. Fail
+            // closed to 0 (Bounded) on any unexpected negative value.
+            #[allow(clippy::useless_conversion)]
+            Some(u64::try_from(rlim.rlim_cur).unwrap_or(0))
+        };
+        delegate_memory_reservation_for(true, limit)
+    }
+    #[cfg(all(target_pointer_width = "64", any(windows, target_os = "macos")))]
+    {
+        // 64-bit Windows has a 128 TiB user VA space and VirtualAlloc(MEM_RESERVE,
+        // PAGE_NOACCESS) incurs zero commit charge. 64-bit macOS has a 47-bit
+        // (128 TiB) user VA space where XNU aliases `RLIMIT_RSS == RLIMIT_AS`
+        // and does not enforce `RLIMIT_AS` on `mmap`, so checking `RLIMIT_AS`
+        // there would falsely reject nodes configured with a desktop RSS cap.
+        // Non-macOS Apple targets (iOS/tvOS/watchOS) have tighter VA budgets
+        // and fall through to the fail-closed `Bounded` branch below.
+        delegate_memory_reservation_for(true, None)
+    }
+    #[cfg(not(all(
+        target_pointer_width = "64",
+        any(
+            windows,
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+            target_os = "illumos",
+            target_os = "solaris",
+        )
+    )))]
+    {
+        // Fail closed on 32-bit targets and Unix variants without `RLIMIT_AS`
+        // (such as OpenBSD, which enforces `RLIMIT_DATA` on anonymous `mmap`).
+        delegate_memory_reservation_for(false, None)
+    }
+}
+
+fn worker_identity_flags(enable_metering: bool, reservation: MemoryReservation) -> u8 {
+    #[cfg(target_os = "linux")]
+    {
+        use super::compile_worker::protocol::{FLAG_CONSUME_FUEL, FLAG_LARGE_MEMORY_RESERVATION};
+        let mut flags = 0u8;
+        if enable_metering {
+            flags |= FLAG_CONSUME_FUEL;
+        }
+        if reservation == MemoryReservation::GuardElided {
+            flags |= FLAG_LARGE_MEMORY_RESERVATION;
+        }
+        flags
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (enable_metering, reservation);
+        0
+    }
+}
 
 /// Fraction of the memory the node may use that all Store arenas together may
 /// hold in retired-but-unreclaimed instance memory before refreshing.
@@ -1083,12 +1422,21 @@ fn register_engine_in(reg: &mut Vec<EngineWeak>, engine: &Engine) -> Vec<Engine>
     live
 }
 
+#[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
+thread_local! {
+    /// Per-thread count of `register_engine_for_epoch` calls so tests can verify
+    /// registration without racing concurrent tests on the process-global registry.
+    static EPOCH_REGISTER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Register `engine` with the global epoch ticker, starting the ticker thread
 /// on first use. Called once per freshly-created backend engine (in
 /// [`WasmtimeEngine::create_engine`]); clones sharing the same backend
 /// (`new_with_shared_backend`) share the one registered weak ref, since
 /// `increment_epoch` on a shared `Engine` covers all its stores.
 fn register_engine_for_epoch(engine: &Engine) {
+    #[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
+    EPOCH_REGISTER_CALLS.with(|c| c.set(c.get() + 1));
     let live_engines = {
         let mut reg = epoch_engine_registry()
             .lock()
@@ -1404,15 +1752,152 @@ fn arm_epoch_deadline(
     guard
 }
 
-/// The backend engine shared by every executor of a pool, with the cache of
-/// remembered refusals that goes with it. Compiled modules belong to the engine
-/// that compiled them, and a refusal is a property of the bytes, so both are
-/// shared: one compile, one refusal, one memory bound for the whole pool.
+/// A backend engine shared by executors that share a `ModuleCache`, together
+/// with its compile-refusal cache and compile-isolation handle. Contract pool
+/// executors share one `Bounded` backend, while `PooledDelegateRunner` derives
+/// a separate `GuardElided` backend on eligible hosts (#6690); both backends
+/// share one on-disk `wasmtime::Cache` and one compile-worker `MemoryBudget`.
 #[derive(Clone)]
 pub(crate) struct SharedBackend {
     engine: Engine,
     verdicts: Arc<CompileVerdictCache>,
     isolation: Arc<Isolation>,
+    /// On-disk compilation cache cloned when deriving the delegate backend so
+    /// both engines share one `Arc<CacheState>` and one cleanup worker.
+    cache: Option<Cache>,
+    memory_reservation: MemoryReservation,
+    enable_metering: bool,
+}
+
+impl SharedBackend {
+    /// Derive the backend engine for the node's single serialized delegate
+    /// executor (`PooledDelegateRunner`, #6690).
+    ///
+    /// On eligible 64-bit hosts (64-bit Windows and macOS, plus 64-bit Unix
+    /// targets whose `RLIMIT_AS` is unlimited or >= 64 GiB), builds a separate
+    /// `Engine` using [`MemoryReservation::GuardElided`] (4 GiB reservation +
+    /// 32 MiB guard) while sharing this backend's on-disk `wasmtime::Cache` and
+    /// compile-worker `Isolation` memory budget/status. On 32-bit hosts,
+    /// OpenBSD/non-macOS Apple targets, containers with tight `RLIMIT_AS`, or a
+    /// failed delegate compile-worker startup probe, returns a clone of `self`
+    /// (`Bounded`).
+    pub(crate) fn for_delegates(&self, time: DynTimeSource) -> Result<Self, ContractError> {
+        let reservation = delegate_memory_reservation();
+        let backend = self.for_delegates_with_reservation(time, reservation)?;
+        match backend.memory_reservation {
+            MemoryReservation::GuardElided => {
+                tracing::info!(
+                    reservation_bytes = DELEGATE_MEMORY_RESERVATION_BYTES,
+                    guard_bytes = DELEGATE_MEMORY_GUARD_BYTES,
+                    "Delegate executor using guard-elided 4 GiB linear-memory reservation"
+                );
+            }
+            MemoryReservation::Bounded => {
+                tracing::info!(
+                    reservation_bytes = WASM_MEMORY_RESERVATION_BYTES,
+                    guard_bytes = WASM_MEMORY_GUARD_BYTES,
+                    "Delegate executor using bounded 256 MiB linear-memory reservation"
+                );
+            }
+        }
+        Ok(backend)
+    }
+
+    pub(crate) fn for_delegates_with_reservation(
+        &self,
+        time: DynTimeSource,
+        reservation: MemoryReservation,
+    ) -> Result<Self, ContractError> {
+        let flags = worker_identity_flags(self.enable_metering, reservation);
+        self.for_delegates_inner(time, reservation, flags)
+    }
+
+    fn for_delegates_inner(
+        &self,
+        time: DynTimeSource,
+        reservation: MemoryReservation,
+        flags: u8,
+    ) -> Result<Self, ContractError> {
+        if reservation == self.memory_reservation {
+            return Ok(self.clone());
+        }
+        if reservation == MemoryReservation::GuardElided && !cfg!(target_pointer_width = "64") {
+            return Ok(self.clone());
+        }
+        let config = RuntimeConfig {
+            enable_metering: self.enable_metering,
+            ..RuntimeConfig::default()
+        };
+        let mut wasmtime_config = WasmtimeEngine::base_wasmtime_config_for(&config, reservation);
+        if let Some(cache) = &self.cache {
+            wasmtime_config.cache(Some(cache.clone()));
+        }
+        let engine =
+            Engine::new(&wasmtime_config).map_err(|e| WasmError::Other(anyhow::anyhow!(e)))?;
+        let engine_id = engine_compat_id(&engine);
+        let Some(isolation) = self.isolation.try_derive_for_engine(engine_id, flags) else {
+            tracing::warn!(
+                delegate_engine_compat_id = engine_id,
+                "Delegate guard-elided compile-worker startup probe failed while contract \
+                 isolation is healthy; falling back to Bounded 256 MiB engine for delegates"
+            );
+            return Ok(self.clone());
+        };
+        register_engine_for_epoch(&engine);
+        Ok(Self {
+            engine,
+            verdicts: Arc::new(CompileVerdictCache::new(time, engine_id)),
+            isolation: Arc::new(isolation),
+            cache: self.cache.clone(),
+            memory_reservation: reservation,
+            enable_metering: self.enable_metering,
+        })
+    }
+
+    #[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
+    pub(crate) fn for_delegates_with_flags_for_tests(
+        &self,
+        time: DynTimeSource,
+        reservation: MemoryReservation,
+        flags: u8,
+    ) -> Result<Self, ContractError> {
+        self.for_delegates_inner(time, reservation, flags)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn same_engine_for_tests(&self, other: &Self) -> bool {
+        Engine::same(&self.engine, &other.engine)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn memory_reservation_for_tests(&self) -> MemoryReservation {
+        self.memory_reservation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn engine_compat_id_for_tests(&self) -> u64 {
+        engine_compat_id(&self.engine)
+    }
+
+    #[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
+    pub(crate) fn isolation_accepted_len_for_tests(&self) -> usize {
+        self.isolation.accepted_len()
+    }
+
+    #[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
+    pub(crate) fn isolation_is_degraded_for_tests(&self) -> bool {
+        self.isolation.is_degraded()
+    }
+
+    #[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
+    pub(crate) fn wait_for_dry_runs_for_tests(&self) {
+        self.isolation.wait_for_dry_runs();
+    }
+
+    #[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
+    pub(crate) fn epoch_register_calls_on_this_thread_for_tests() -> usize {
+        EPOCH_REGISTER_CALLS.with(std::cell::Cell::get)
+    }
 }
 
 /// Wasmtime 27.x backend implementation.
@@ -1421,7 +1906,7 @@ pub(crate) struct WasmtimeEngine {
     engine: Engine,
     /// The Store holds runtime state (memory, globals, etc).
     /// Taken during blocking operations, restored after. Recreated on timeout/panic
-    /// or when `lifetime_instances` exceeds `STORE_REFRESH_THRESHOLD`.
+    /// or when `lifetime_instances` exceeds `store_refresh_threshold`.
     store: Option<Store<HostState>>,
     /// Linker pre-configured with all host functions. Shared (`Arc`) so the
     /// blocking job that instantiates a module can own a handle to it.
@@ -1441,8 +1926,18 @@ pub(crate) struct WasmtimeEngine {
     /// timeout — see [`EPOCH_TICK_PERIOD`].
     epoch_deadline_ticks: u64,
     /// Instances created in the current Store; reset on `replace_store`.
-    /// See [`STORE_REFRESH_THRESHOLD`].
+    /// Compared against [`Self::store_refresh_threshold`].
     lifetime_instances: u64,
+    /// Cumulative instance count at which the Store is replaced when idle:
+    /// [`STORE_REFRESH_THRESHOLD`] (500) for bounded-reservation engines and
+    /// [`DELEGATE_STORE_REFRESH_THRESHOLD`] (1) for guard-elided delegate
+    /// engines (#6690).
+    store_refresh_threshold: u64,
+    /// Linear-memory reservation profile of [`Self::engine`].
+    memory_reservation: MemoryReservation,
+    /// Shared on-disk compile cache handle attached to [`Self::engine`], kept
+    /// so [`Self::clone_backend_engine`] preserves it for `for_delegates`.
+    cache: Option<Cache>,
     /// Linear-memory bytes belonging to instances that have finished but whose
     /// allocation the current Store's arena still holds; reset on
     /// `replace_store`. Measured at `drop_instance` time (memory only grows
@@ -1451,8 +1946,9 @@ pub(crate) struct WasmtimeEngine {
     /// [`store_arena_budget_bytes`].
     ///
     /// Approximate on purpose: it counts the guest's linear memory, which
-    /// dominates, and misses instances leaked without engine cleanup — those
-    /// stay covered by [`STORE_REFRESH_THRESHOLD`] and [`STORE_MAX_AGE`].
+    /// dominates, and misses instances leaked without engine cleanup: those
+    /// stay covered by `store_refresh_threshold`, [`GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD`],
+    /// and [`STORE_MAX_AGE`].
     retired_instance_bytes: u64,
     /// Retired-instance bytes this Store may hold before it is refreshed.
     /// Resolved once per engine from the node's memory limit and pool size,
@@ -1833,7 +2329,7 @@ impl ResourceLimiter for HostState {
     /// Wasmtime's `Store` has a monotonic instance counter (never decremented)
     /// with a default limit of 10,000. We disable it because the Store is
     /// long-lived; virtual memory is reclaimed by periodic `replace_store()`
-    /// calls instead (see [`STORE_REFRESH_THRESHOLD`]).
+    /// calls instead (see `store_refresh_threshold`).
     fn instances(&self) -> usize {
         usize::MAX
     }
@@ -1901,7 +2397,7 @@ impl WasmEngine for WasmtimeEngine {
     type Module = Module;
 
     fn new(config: &RuntimeConfig, host_mem: bool) -> Result<Self, ContractError> {
-        let (engine, max_fuel, enabled_metering) = Self::create_engine(config)?;
+        let (engine, max_fuel, enabled_metering, cache) = Self::create_engine(config)?;
         let verdicts = Arc::new(CompileVerdictCache::new(
             Arc::new(InstantTimeSrc::new()),
             engine_compat_id(&engine),
@@ -1939,6 +2435,7 @@ impl WasmEngine for WasmtimeEngine {
             .into());
         }
 
+        let memory_reservation = MemoryReservation::Bounded;
         Ok(Self {
             engine,
             store: Some(store),
@@ -1949,6 +2446,9 @@ impl WasmEngine for WasmtimeEngine {
             max_fuel,
             epoch_deadline_ticks,
             lifetime_instances: 0,
+            store_refresh_threshold: store_refresh_threshold_for(memory_reservation),
+            memory_reservation,
+            cache,
             retired_instance_bytes: 0,
             arena_budget_bytes: config
                 .store_arena_budget_bytes
@@ -2002,6 +2502,19 @@ impl WasmEngine for WasmtimeEngine {
         module: &Module,
         req_bytes: usize,
     ) -> Result<InstanceHandle, WasmError> {
+        // Defense-in-depth orphan VA bound: if leaked handles prevented
+        // `drop_instance` from ever running on a `GuardElided` delegate Store,
+        // force-refresh before mapping another 4.06 GiB reservation.
+        if self.memory_reservation == MemoryReservation::GuardElided
+            && self.lifetime_instances >= GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD
+        {
+            tracing::warn!(
+                lifetime_instances = self.lifetime_instances,
+                orphaned_instances = self.instances.len(),
+                "Force-refreshing guard-elided engine store before create_instance to bound orphaned VA"
+            );
+            self.replace_store();
+        }
         // Ids come from the one process-global allocator, never from the
         // caller. See `native_api::NEXT_INSTANCE_ID` for why (#4213 / #5023).
         let id = native_api::next_instance_id();
@@ -2103,10 +2616,13 @@ impl WasmEngine for WasmtimeEngine {
         self.instances.remove(&handle.id);
         MEM_ADDR.remove(&handle.id);
 
-        let threshold_exceeded = self.lifetime_instances >= STORE_REFRESH_THRESHOLD;
+        let threshold_exceeded = self.lifetime_instances >= self.store_refresh_threshold;
         let arena_over_budget = self.retired_instance_bytes >= self.arena_budget_bytes;
         let store_expired = self.store_created_at.elapsed() >= STORE_MAX_AGE;
 
+        let guard_elided_orphan_cap_exceeded = self.memory_reservation
+            == MemoryReservation::GuardElided
+            && self.lifetime_instances >= GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD;
         if self.instances.is_empty() && (threshold_exceeded || arena_over_budget) {
             self.note_refresh_cadence(arena_over_budget);
             // Normal path: all instances dropped and either bound exceeded.
@@ -2120,7 +2636,9 @@ impl WasmEngine for WasmtimeEngine {
                 lifetime_instances = self.lifetime_instances,
                 retired_instance_bytes = self.retired_instance_bytes,
                 arena_budget_bytes = self.arena_budget_bytes,
-                reason = if arena_over_budget {
+                reason = if threshold_exceeded && self.store_refresh_threshold <= 1 {
+                    "instance_count"
+                } else if arena_over_budget {
                     "arena_bytes"
                 } else {
                     "instance_count"
@@ -2128,7 +2646,9 @@ impl WasmEngine for WasmtimeEngine {
                 "Refreshing engine store to reclaim memory"
             );
             self.replace_store();
-        } else if (threshold_exceeded || arena_over_budget) && store_expired {
+        } else if ((threshold_exceeded || arena_over_budget) && store_expired)
+            || guard_elided_orphan_cap_exceeded
+        {
             // Safety net: orphaned instances (leaked without engine cleanup) are
             // preventing is_empty() from being true. After STORE_MAX_AGE, force
             // a refresh to bound memory growth. The orphaned Instance handles
@@ -2569,13 +3089,16 @@ impl WasmtimeEngine {
         config: &RuntimeConfig,
         time: DynTimeSource,
     ) -> Result<SharedBackend, ContractError> {
-        let (engine, _, _) = Self::create_engine(config)?;
+        let (engine, _, enabled_metering, cache) = Self::create_engine(config)?;
         let engine_id = engine_compat_id(&engine);
         let isolation = Self::create_isolation(config, &engine);
         Ok(SharedBackend {
             engine,
             verdicts: Arc::new(CompileVerdictCache::new(time, engine_id)),
             isolation,
+            cache,
+            memory_reservation: MemoryReservation::Bounded,
+            enable_metering: enabled_metering,
         })
     }
 
@@ -2593,6 +3116,30 @@ impl WasmtimeEngine {
             .as_ref()
             .and_then(|d| d.parent())
             .map(|p| p.join("compile-accepted"));
+        // Preserve the delegate engine's accepted-modules file across restarts
+        // when delegates actually use the compile worker (dry-run or hosted
+        // enforce) and this host enables the guard-elided delegate reservation
+        // (#6690), so opening the contract engine's accepted set does not prune
+        // it. Non-hosted enforce nodes never run delegates through the worker
+        // and skip building a throwaway engine here.
+        let mut keep_engine_ids = Vec::new();
+        let delegates_use_worker = matches!(
+            config.compile_isolation,
+            crate::config::CompileIsolationMode::DryRun
+        ) || (config.compile_isolation
+            == crate::config::CompileIsolationMode::Enforce
+            && config.compile_isolation_delegates);
+        if accepted_dir.is_some()
+            && delegates_use_worker
+            && delegate_memory_reservation() == MemoryReservation::GuardElided
+        {
+            if let Ok(delegate_eng) = Self::create_worker_engine_with_reservation(
+                config.enable_metering,
+                MemoryReservation::GuardElided,
+            ) {
+                keep_engine_ids.push(engine_compat_id(&delegate_eng));
+            }
+        }
         #[cfg(test)]
         let test_seam = config.compile_worker_test.clone();
         #[cfg(not(test))]
@@ -2601,9 +3148,11 @@ impl WasmtimeEngine {
             test_seam,
             &IsolationConfig {
                 mode: config.compile_isolation,
+                explicit: config.compile_isolation_explicit,
                 isolate_delegates: config.compile_isolation_delegates,
                 accepted_dir,
                 consume_fuel: config.enable_metering,
+                keep_engine_ids,
             },
             engine_compat_id(engine),
             metrics,
@@ -2620,6 +3169,7 @@ impl WasmtimeEngine {
             .unwrap_or_else(|| Arc::new(CompileMetrics::default()));
         Arc::new(Isolation::inert(
             config.compile_isolation,
+            config.compile_isolation_explicit,
             config.compile_isolation_delegates,
             metrics,
         ))
@@ -2633,6 +3183,9 @@ impl WasmtimeEngine {
             engine: self.engine.clone(),
             verdicts: self.verdicts.clone(),
             isolation: self.isolation.clone(),
+            cache: self.cache.clone(),
+            memory_reservation: self.memory_reservation,
+            enable_metering: self.enabled_metering,
         }
     }
 
@@ -2649,9 +3202,16 @@ impl WasmtimeEngine {
             engine: backend,
             verdicts,
             isolation,
+            cache,
+            memory_reservation,
+            enable_metering: backend_enable_metering,
         } = backend;
+        debug_assert_eq!(
+            config.enable_metering, backend_enable_metering,
+            "RuntimeConfig::enable_metering must match SharedBackend's compiled Engine"
+        );
         let max_fuel = Self::compute_max_fuel(config);
-        let enabled_metering = config.enable_metering;
+        let enabled_metering = backend_enable_metering;
 
         let mut linker = Linker::new(&backend);
         Self::register_host_functions(&mut linker)?;
@@ -2689,6 +3249,9 @@ impl WasmtimeEngine {
             max_fuel,
             epoch_deadline_ticks,
             lifetime_instances: 0,
+            store_refresh_threshold: store_refresh_threshold_for(memory_reservation),
+            memory_reservation,
+            cache,
             retired_instance_bytes: 0,
             arena_budget_bytes: config
                 .store_arena_budget_bytes
@@ -2702,10 +3265,19 @@ impl WasmtimeEngine {
         })
     }
 
-    /// The wasmtime configuration every engine of this node uses, without the
-    /// compile cache. The compile worker builds its engine from the same function,
-    /// so a module the worker accepts is judged by the engine that compiles it.
+    /// The wasmtime configuration every contract engine of this node uses,
+    /// without the compile cache.
     pub(crate) fn base_wasmtime_config(config: &RuntimeConfig) -> Config {
+        Self::base_wasmtime_config_for(config, MemoryReservation::Bounded)
+    }
+
+    /// The wasmtime configuration for `reservation`, without the compile cache.
+    /// The compile worker builds its engine from the same function, so a module
+    /// the worker accepts is judged by the exact engine that compiles it.
+    pub(crate) fn base_wasmtime_config_for(
+        config: &RuntimeConfig,
+        reservation: MemoryReservation,
+    ) -> Config {
         let mut wasmtime_config = Config::new();
 
         // Enable fuel metering if requested
@@ -2763,60 +3335,59 @@ impl WasmtimeEngine {
         wasmtime_config.debug_symbols(false);
 
         // ==================================================================
-        // MEMORY MANAGEMENT (#3986, #2941, #2942, #2928)
+        // MEMORY MANAGEMENT (#3986, #2941, #2942, #2928, #6690)
         // ==================================================================
         //
         // Wasmtime defaults to a 4 GiB linear-memory reservation + 32 MiB
-        // guard region per WASM instance on 64-bit hosts. Both are virtual
-        // mappings, but the kernel still rejects mmap() once total
-        // reservations exceed the system's overcommit limit. On low-RAM
-        // hosts (e.g. Raspberry Pi 4 4 GB) contract UPDATEs start failing
-        // with `mmap failed to reserve 0x104000000 bytes` after only a
-        // couple of concurrent instantiations (#3986).
+        // pre/post guard region per WASM instance on 64-bit hosts (4.0625 GiB
+        // virtual address space via `PROT_NONE | MAP_NORESERVE` on Linux or
+        // `VirtualAlloc(MEM_RESERVE, PAGE_NOACCESS)` on Windows; zero physical,
+        // swap, or Linux overcommit charge).
         //
-        // We bound both knobs to the cap we already enforce. The
-        // ResourceLimiter on `HostState` rejects any `memory.grow` past
-        // `DEFAULT_MAX_MEMORY_PAGES` (256 MiB), so reserving a 4 GiB
-        // address space beyond that is wasted virtual memory — the kernel
-        // accounts for it under overcommit, but no contract can ever use
-        // it. Matching the reservation to the actual cap keeps wasmtime's
-        // mmap small enough for low-RAM hosts while preserving identical
-        // semantics for contracts.
+        // Two profiles are supported:
         //
-        // The smaller guard region (one wasm page) means wasmtime emits
-        // explicit bounds checks for memory accesses instead of relying
-        // on SIGSEGV at the guard page. Bounds-check elimination via
-        // large guards only kicks in when the reservation covers the full
-        // 32-bit wasm address space (4 GiB); with a 256 MiB reservation
-        // the optimization is already disabled, so the guard size has no
-        // additional perf impact. Correctness is unchanged because
-        // ResourceLimiter is the actual source of truth.
+        // 1. `MemoryReservation::Bounded` (contracts and fallback):
+        //    256 MiB reservation (`DEFAULT_MAX_MEMORY_PAGES * WASM_PAGE_SIZE`)
+        //    + 64 KiB guard. Contract Stores can retain up to 500 retired
+        //    instance reservations across up to 16 pool workers; at 4 GiB per
+        //    instance that would reach ~2 TiB per Store and exhaust 39-bit
+        //    ARM64 user address space (512 GiB on Raspberry Pi OS 64-bit,
+        //    #3986). Explicit bounds checks with `select_spectre_guard` are
+        //    emitted for every linear-memory access.
         //
-        // `memory_reservation_for_growth` is also bounded to zero. Per
-        // wasmtime's docs `memory_reservation` is *ignored* if a module
-        // declares an initial linear memory larger than the reservation;
-        // wasmtime then falls back to allocating the declared minimum
-        // plus this growth reservation (default 2 GiB on 64-bit). The
-        // ResourceLimiter rejects such modules at instantiation before
-        // any mmap happens, but defaulting growth to zero is defense in
-        // depth — if any future code path bypasses the limiter, the
-        // 2 GiB ghost reservation no longer hides under it.
+        // 2. `MemoryReservation::GuardElided` (single serialized delegate
+        //    executor on 64-bit hosts with sufficient `RLIMIT_AS`, #6690):
+        //    4 GiB reservation + 32 MiB pre/post guard, paired automatically
+        //    with `DELEGATE_STORE_REFRESH_THRESHOLD = 1`. Cranelift elides
+        //    explicit bounds checks on 32-bit accesses with static offsets
+        //    <= 32 MiB; out-of-bounds accesses past the accessible length
+        //    trap on unmapped `PROT_NONE` / `PAGE_NOACCESS` pages (no valid
+        //    PTE for speculative loads), while larger static offsets and bulk
+        //    memory ops (`memory.copy` / `memory.fill`, GHSA-2w65-gj86-pqc2)
+        //    retain explicit bounds checks + `select_spectre_guard`.
         //
-        // On-demand allocation is still preferred over the pooling
-        // allocator: pooling pre-reserves ~4 GiB per slot regardless of
-        // these settings, leading to multi-TB virtual reservations that
-        // fail on CI runners and constrained environments (#2942).
-        const WASM_MEMORY_RESERVATION_BYTES: u64 =
-            DEFAULT_MAX_MEMORY_PAGES as u64 * WASM_PAGE_SIZE as u64;
-        const WASM_MEMORY_GUARD_BYTES: u64 = WASM_PAGE_SIZE as u64;
-        wasmtime_config.memory_reservation(WASM_MEMORY_RESERVATION_BYTES);
-        wasmtime_config.memory_guard_size(WASM_MEMORY_GUARD_BYTES);
+        // In both profiles, `HostState`'s `ResourceLimiter` caps accessible
+        // linear memory at `DEFAULT_MAX_MEMORY_PAGES` (256 MiB),
+        // `memory_reservation_for_growth` is pinned to 0 (defense in depth),
+        // `guard_before_linear_memory` is pinned to `true`, and on-demand
+        // allocation is used instead of the pooling allocator (#2942).
+        let (mem_reservation, mem_guard) = match reservation {
+            MemoryReservation::Bounded => (WASM_MEMORY_RESERVATION_BYTES, WASM_MEMORY_GUARD_BYTES),
+            MemoryReservation::GuardElided => (
+                DELEGATE_MEMORY_RESERVATION_BYTES,
+                DELEGATE_MEMORY_GUARD_BYTES,
+            ),
+        };
+        wasmtime_config.memory_reservation(mem_reservation);
+        wasmtime_config.memory_guard_size(mem_guard);
         wasmtime_config.memory_reservation_for_growth(0);
+        wasmtime_config.guard_before_linear_memory(true);
 
-        // Use OptLevel::None for maximum security with untrusted code
-        // Simpler compiler = smaller attack surface
-        // Memory benefits come from bounded on-demand reservations and proper cleanup, not optimizations
-        wasmtime_config.cranelift_opt_level(OptLevel::None);
+        // wasmtime's default opt level; see "Optimization Level" in the module
+        // docs for the measurements and the security reasoning (#6688). This is
+        // part of the compile-cache key, so changing it recompiles every cached
+        // module once on upgrade.
+        wasmtime_config.cranelift_opt_level(OptLevel::Speed);
 
         // Disable native (DWARF) unwind-info registration (#4549).
         //
@@ -2849,16 +3420,33 @@ impl WasmtimeEngine {
     /// The engine of the compile worker: the node's configuration without the
     /// compile cache (the worker must not write the node's cache directory) and
     /// without epoch registration (it never runs guest code).
-    #[cfg(target_os = "linux")]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn create_worker_engine(enable_metering: bool) -> Result<Engine, String> {
+        Self::create_worker_engine_with_reservation(enable_metering, MemoryReservation::Bounded)
+    }
+
+    /// The engine of the compile worker for a given linear-memory reservation
+    /// profile, without the compile cache (the worker must not write the node's
+    /// cache directory) and without epoch registration (it never runs guest code).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn create_worker_engine_with_reservation(
+        enable_metering: bool,
+        reservation: MemoryReservation,
+    ) -> Result<Engine, String> {
+        if reservation == MemoryReservation::GuardElided && !cfg!(target_pointer_width = "64") {
+            return Err("guard-elided memory reservation requires a 64-bit host".to_string());
+        }
         let config = RuntimeConfig {
             enable_metering,
             ..RuntimeConfig::default()
         };
-        Engine::new(&Self::base_wasmtime_config(&config)).map_err(|e| e.to_string())
+        Engine::new(&Self::base_wasmtime_config_for(&config, reservation))
+            .map_err(|e| e.to_string())
     }
 
-    fn create_engine(config: &RuntimeConfig) -> Result<(Engine, u64, bool), ContractError> {
+    fn create_engine(
+        config: &RuntimeConfig,
+    ) -> Result<(Engine, u64, bool, Option<Cache>), ContractError> {
         let mut wasmtime_config = Self::base_wasmtime_config(config);
         let max_fuel = Self::compute_max_fuel(config);
 
@@ -2881,16 +3469,19 @@ impl WasmtimeEngine {
         if let Some(limit) = config.wasmtime_cache_size_bytes {
             cache_config.with_files_total_size_soft_limit(limit);
         }
-        match Cache::new(cache_config) {
+        let shared_cache = match Cache::new(cache_config) {
             Ok(cache) => {
+                let cloned = cache.clone();
                 wasmtime_config.cache(Some(cache));
                 tracing::info!("Wasmtime compilation cache enabled");
+                Some(cloned)
             }
             Err(e) => {
                 // Cache is an optimization — don't fail node startup if it can't initialize
                 tracing::warn!("Failed to initialize wasmtime compilation cache: {e}");
+                None
             }
-        }
+        };
 
         let engine =
             Engine::new(&wasmtime_config).map_err(|e| WasmError::Other(anyhow::anyhow!(e)))?;
@@ -2900,7 +3491,7 @@ impl WasmtimeEngine {
         // engine; `new_with_shared_backend` reuses the already-registered one.
         register_engine_for_epoch(&engine);
 
-        Ok((engine, max_fuel, config.enable_metering))
+        Ok((engine, max_fuel, config.enable_metering, shared_cache))
     }
 
     /// Instantiate `module`, run its `__frnt_set_id`, and ensure request memory —
@@ -2979,8 +3570,10 @@ impl WasmtimeEngine {
     ///
     /// Drops the old Store (freeing all accumulated virtual memory mappings)
     /// and creates a fresh one. Called by `drop_instance` when
-    /// `lifetime_instances >= STORE_REFRESH_THRESHOLD` and no instances are live,
-    /// and by `recover_store` after a timeout/panic.
+    /// `lifetime_instances >= self.store_refresh_threshold` or
+    /// `retired_instance_bytes >= self.arena_budget_bytes` (with no live
+    /// instances, or via the orphaned-instance backstop), and by
+    /// `recover_store` after a timeout/panic.
     fn replace_store(&mut self) {
         // A fresh meter too: a guest abandoned by the backstop keeps writing to
         // the OLD store's meter, which must not leak into this store's accounting.
@@ -3001,6 +3594,9 @@ impl WasmtimeEngine {
         // waking the ticker; every guest call re-arms via `arm_epoch_deadline`,
         // keeping the invariant "a live store always has a future deadline".
         init_store_epoch_deadline(&mut store, self.epoch_deadline_ticks);
+        for id in self.instances.keys() {
+            MEM_ADDR.remove(id);
+        }
         self.instances.clear();
         self.store = Some(store);
         self.lifetime_instances = 0;
@@ -3024,7 +3620,10 @@ impl WasmtimeEngine {
     fn note_refresh_cadence(&mut self, arena_over_budget: bool) {
         // `lifetime_instances` counts creations in the CURRENT Store and resets
         // on every replace, so 1 here means this Store served exactly one call.
-        if !arena_over_budget || self.lifetime_instances > 1 {
+        // When `store_refresh_threshold <= 1` (the guard-elided delegate Store,
+        // #6690), refreshing after every call is the intended VA bound, not an
+        // arena-budget thrash.
+        if self.store_refresh_threshold <= 1 || !arena_over_budget || self.lifetime_instances > 1 {
             return;
         }
         let now = Instant::now();
@@ -4258,6 +4857,343 @@ mod tests {
         assert_eq!(install_in(compile_pool(), || 7).unwrap(), 7);
     }
 
+    /// `is_out_of_memory` recognizes typed `wasmtime::OutOfMemory`, `io::Error`
+    /// OOM (including wrapped in `.context(...)`), and glibc/musl OOM text, while
+    /// rejecting `EAGAIN` and attacker-controlled `wasmparser::BinaryReaderError`
+    /// strings (such as a duplicate export named `"out of memory"`).
+    #[test]
+    fn is_out_of_memory_recognizes_typed_and_text_oom_without_wasmparser_spoofing() {
+        // Pin wasmtime::OutOfMemory's Display prefix, which
+        // `compile_worker::supervisor::panic_allocation_failure` matches.
+        assert!(
+            wasmtime::OutOfMemory::new(4096)
+                .to_string()
+                .starts_with("out of memory (failed to allocate ")
+        );
+
+        // Context wrapper whose Display panics: proves pass 1 detects typed
+        // OOM causes across the full chain without formatting outer context
+        // frames (and fails if `wasmtime::OutOfMemory` or `std::io::Error`
+        // typed checks are removed or collapsed into the text pass).
+        #[derive(Debug)]
+        struct PanicOnDisplay;
+        impl std::fmt::Display for PanicOnDisplay {
+            fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                panic!("is_out_of_memory must not format outer context before checking typed OOM")
+            }
+        }
+
+        assert!(is_out_of_memory(&wasmtime::Error::from(
+            wasmtime::OutOfMemory::new(4096)
+        )));
+        assert!(is_out_of_memory(
+            &wasmtime::Error::from(wasmtime::OutOfMemory::new(4096)).context(PanicOnDisplay)
+        ));
+        // Custom message does not match any fallback substring, so this fails
+        // if the typed `ErrorKind::OutOfMemory` check is removed.
+        assert!(is_out_of_memory(
+            &wasmtime::Error::from(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                "custom arena exhausted",
+            ))
+            .context(PanicOnDisplay)
+        ));
+        #[cfg(unix)]
+        assert!(is_out_of_memory(
+            &wasmtime::Error::from(std::io::Error::from_raw_os_error(libc::ENOMEM))
+                .context(PanicOnDisplay)
+        ));
+        for msg in [
+            "Cannot allocate memory (os error 12)",
+            "Out of memory (os error 12)",
+            "allocator returned out of memory",
+            "memory allocation of 4096 bytes failed",
+        ] {
+            assert!(
+                is_out_of_memory(&wasmtime::Error::msg(msg)),
+                "expected OOM for {msg:?}"
+            );
+        }
+        assert!(
+            !is_out_of_memory(&wasmtime::Error::msg("memory allocation of 4096 bytes")),
+            "truncated phrase without 'failed' must not classify as OOM"
+        );
+        assert!(
+            !is_out_of_memory(&wasmtime::Error::msg(
+                "the compile thread pool did not start: Resource temporarily unavailable (os error 11)"
+            )),
+            "EAGAIN must not classify as OOM"
+        );
+        #[cfg(unix)]
+        assert!(
+            !is_out_of_memory(&wasmtime::Error::from(std::io::Error::from_raw_os_error(
+                libc::EAGAIN
+            ))),
+            "io::Error EAGAIN must not classify as OOM"
+        );
+        // Crafted invalid WASM with duplicate exports named "out of memory"
+        // produces a `wasmparser::BinaryReaderError` containing that string;
+        // neither `Module::validate` nor `Module::new` may classify it as OOM.
+        let crafted = wat::parse_str(
+            r#"(module (func (export "out of memory")) (func (export "out of memory")))"#,
+        )
+        .expect("wat parses");
+        let engine = Engine::default();
+        let val_err = Module::validate(&engine, &crafted).expect_err("duplicate export is invalid");
+        assert!(
+            val_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("out of memory"),
+            "precondition: error text contains the export name: {val_err}"
+        );
+        assert!(
+            !is_out_of_memory(&val_err),
+            "Module::validate BinaryReaderError with crafted export name must not classify as OOM"
+        );
+        let new_err = Module::new(&engine, &crafted).expect_err("duplicate export fails compile");
+        assert!(
+            new_err
+                .chain()
+                .any(|c| c.to_string().to_ascii_lowercase().contains("out of memory")),
+            "precondition: Module::new error chain contains the export name: {new_err:#}"
+        );
+        assert!(
+            !is_out_of_memory(&new_err),
+            "Module::new BinaryReaderError with crafted export name must not classify as OOM"
+        );
+    }
+
+    /// `compile_and_classify_with` never blames the module or invokes
+    /// `Module::validate` when `compile_pool()` failed to start (for either
+    /// ENOMEM or EAGAIN), runs both `compile` and `validate` inside the bounded
+    /// pool, short-circuits on compile OOM, classifies validation OOM as
+    /// `OutOfMemory`, and classifies a valid module with a non-OOM compile
+    /// error as `Internal`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compile_and_classify_bounds_validation_and_handles_pool_and_oom_failures() {
+        let engine = WasmtimeEngine::create_worker_engine(false).expect("worker engine");
+        let invalid_bytes = b"\0asm\x01\0\0\0\xff";
+
+        // Pool startup failures (whether ENOMEM or EAGAIN) are environmental
+        // (`Internal`), never cached as `OverMemory` or `Invalid`, and never
+        // call `validate` (which would touch rayon's global pool).
+        for reason in [
+            "the compile thread pool did not start: Out of memory (os error 12)",
+            "the compile thread pool did not start: Resource temporarily unavailable (os error 11)",
+        ] {
+            let failed: Result<rayon::ThreadPool, String> = Err(reason.to_string());
+            let out = compile_and_classify_with(
+                &failed,
+                &engine,
+                invalid_bytes,
+                |_, _| panic!("compile must not run when pool failed"),
+                |_, _| panic!("validate must not run when pool failed"),
+            );
+            assert!(
+                matches!(out, WorkerCompile::Internal(_)),
+                "expected Internal for pool error {reason:?}"
+            );
+        }
+
+        // With a dedicated 1-thread pool, verify both `compile` and `validate`
+        // actually execute inside that pool (fails if `pool.install` is removed).
+        let custom_pool = Ok(rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("1-thread pool"));
+        let compiled_in_pool = std::sync::atomic::AtomicBool::new(false);
+        let validated_in_pool = std::sync::atomic::AtomicBool::new(false);
+        let out = compile_and_classify_with(
+            &custom_pool,
+            &engine,
+            invalid_bytes,
+            |_, _| {
+                assert_eq!(rayon::current_num_threads(), 1);
+                assert!(rayon::current_thread_index().is_some());
+                compiled_in_pool.store(true, Ordering::SeqCst);
+                Err(wasmtime::Error::msg("compile failed"))
+            },
+            |e, c| {
+                assert_eq!(rayon::current_num_threads(), 1);
+                assert!(rayon::current_thread_index().is_some());
+                validated_in_pool.store(true, Ordering::SeqCst);
+                Module::validate(e, c)
+            },
+        );
+        assert!(compiled_in_pool.load(Ordering::SeqCst));
+        assert!(validated_in_pool.load(Ordering::SeqCst));
+        assert!(matches!(out, WorkerCompile::Invalid(_)));
+
+        // Compile OOM short-circuits without calling `validate`.
+        let out = compile_and_classify_with(
+            &custom_pool,
+            &engine,
+            invalid_bytes,
+            |_, _| Err(wasmtime::Error::from(wasmtime::OutOfMemory::new(4096))),
+            |_, _| panic!("validate must not run when compile error is OOM"),
+        );
+        assert!(matches!(out, WorkerCompile::OutOfMemory(_)));
+
+        // If `validate` itself hits OOM, classify as `OutOfMemory`, not `Invalid`.
+        let out = compile_and_classify_with(
+            &custom_pool,
+            &engine,
+            invalid_bytes,
+            |_, _| Err(wasmtime::Error::msg("compile failed")),
+            |_, _| Err(wasmtime::Error::from(wasmtime::OutOfMemory::new(4096))),
+        );
+        assert!(matches!(out, WorkerCompile::OutOfMemory(_)));
+
+        // Non-OOM compile error on a valid module classifies as `Internal`.
+        let out = compile_and_classify_with(
+            &custom_pool,
+            &engine,
+            invalid_bytes,
+            |_, _| Err(wasmtime::Error::msg("transient backend error")),
+            |_, _| Ok(()),
+        );
+        assert!(matches!(out, WorkerCompile::Internal(_)));
+    }
+
+    /// `compile_coalesced_in` runs `Module::validate` inside the supplied
+    /// bounded pool, skips validation when `pool` failed to start or when the
+    /// compile error is already OOM, never caches OOM or transient errors as
+    /// `Malformed`, and caches genuine `Malformed` validation failures.
+    #[test]
+    fn compile_coalesced_bounds_validation_and_never_caches_oom_as_malformed() {
+        let backend = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
+        let valid_code = wat::parse_str("(module (func (export \"f\")))").unwrap();
+        let hash = *blake3::hash(&valid_code).as_bytes();
+
+        // 0. Pre-filter rejection must NOT eagerly initialize `get_pool`.
+        let verdicts = CompileVerdictCache::new(
+            Arc::new(InstantTimeSrc::new()),
+            engine_compat_id(&backend.engine),
+        );
+        let err = compile_coalesced_in(
+            || panic!("get_pool must not run before pre-filter / admission"),
+            &backend.engine,
+            &verdicts,
+            &backend.isolation,
+            CodeKind::Contract,
+            b"not-wasm",
+            &|_, _| panic!("new_module must not run on pre-filter rejection"),
+            &|_, _| panic!("validate must not run on pre-filter rejection"),
+        )
+        .expect_err("invalid text must be refused by pre-filter");
+        assert!(matches!(err, WasmError::CompileRefused(_)), "{err:?}");
+
+        // 1. Failed pool: returns transient `Compile`, never calls `validate`, leaves cache empty.
+        let failed_pool: Result<rayon::ThreadPool, String> = Err("no threads".to_string());
+        let err = compile_coalesced_in(
+            || &failed_pool,
+            &backend.engine,
+            &verdicts,
+            &backend.isolation,
+            CodeKind::Contract,
+            &valid_code,
+            &|_, _| Err(wasmtime::Error::msg("pool failed")),
+            &|_, _| panic!("validate must not run when pool failed"),
+        )
+        .expect_err("must fail transiently");
+        assert!(matches!(err, WasmError::Compile(_)), "{err:?}");
+        assert!(verdicts.get(&hash).is_none());
+
+        // 2. OOM from `new_module`: short-circuits before `get_pool` and `validate`, leaves cache empty.
+        let custom_pool = Ok(rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("1-thread pool"));
+        let err = compile_coalesced_in(
+            || panic!("get_pool must not run when compile error is already OOM"),
+            &backend.engine,
+            &verdicts,
+            &backend.isolation,
+            CodeKind::Contract,
+            &valid_code,
+            &|_, _| Err(wasmtime::Error::from(wasmtime::OutOfMemory::new(8192))),
+            &|_, _| panic!("validate must not run when compile error is OOM"),
+        )
+        .expect_err("must fail transiently on OOM");
+        assert!(matches!(err, WasmError::Compile(_)), "{err:?}");
+        assert!(verdicts.get(&hash).is_none());
+
+        // 3. Non-OOM compile error + OOM from `validate`: runs inside `custom_pool`,
+        // returns transient `Compile`, and does NOT cache a permanent `Malformed` refusal.
+        let ran_in_pool = std::sync::atomic::AtomicBool::new(false);
+        let err = compile_coalesced_in(
+            || &custom_pool,
+            &backend.engine,
+            &verdicts,
+            &backend.isolation,
+            CodeKind::Contract,
+            &valid_code,
+            &|_, _| Err(wasmtime::Error::msg("transient failure")),
+            &|_, _| {
+                assert_eq!(rayon::current_num_threads(), 1);
+                assert!(rayon::current_thread_index().is_some());
+                ran_in_pool.store(true, Ordering::SeqCst);
+                Err(wasmtime::Error::from(wasmtime::OutOfMemory::new(4096)))
+            },
+        )
+        .expect_err("must fail transiently");
+        assert!(ran_in_pool.load(Ordering::SeqCst));
+        assert!(matches!(err, WasmError::Compile(_)), "{err:?}");
+        assert!(verdicts.get(&hash).is_none());
+
+        // 4. Non-OOM compile error + `validate -> Ok(())`: runs inside `custom_pool`,
+        // returns transient `Compile`, and leaves cache empty.
+        let ran_case4 = std::sync::atomic::AtomicBool::new(false);
+        let err = compile_coalesced_in(
+            || &custom_pool,
+            &backend.engine,
+            &verdicts,
+            &backend.isolation,
+            CodeKind::Contract,
+            &valid_code,
+            &|_, _| Err(wasmtime::Error::msg("disk I/O error")),
+            &|e, c| {
+                assert_eq!(rayon::current_num_threads(), 1);
+                assert!(rayon::current_thread_index().is_some());
+                ran_case4.store(true, Ordering::SeqCst);
+                Module::validate(e, c)
+            },
+        )
+        .expect_err("must fail transiently");
+        assert!(ran_case4.load(Ordering::SeqCst));
+        assert!(matches!(err, WasmError::Compile(_)), "{err:?}");
+        assert!(verdicts.get(&hash).is_none());
+
+        // 5. Non-OOM compile error + non-OOM validation failure: classifies as
+        // `CompileRefused(Malformed)` and caches the refusal in `verdicts`.
+        let err = compile_coalesced_in(
+            || &custom_pool,
+            &backend.engine,
+            &verdicts,
+            &backend.isolation,
+            CodeKind::Contract,
+            &valid_code,
+            &|_, _| Err(wasmtime::Error::msg("compile error")),
+            &|_, _| Err(wasmtime::Error::msg("invalid opcode")),
+        )
+        .expect_err("must refuse invalid module");
+        assert!(
+            matches!(
+                err,
+                WasmError::CompileRefused(
+                    crate::wasm_runtime::engine::compile_limits::CompileRefusal::Malformed(_)
+                )
+            ),
+            "{err:?}"
+        );
+        assert!(matches!(
+            verdicts.get(&hash),
+            Some(crate::wasm_runtime::engine::compile_limits::CompileRefusal::Malformed(_))
+        ));
+    }
+
     /// The coarse acceptance check covers contract code on every node and
     /// delegate code only on hosted nodes: a delegate over the size limit
     /// compiles on a node that is not hosted, is refused on a hosted one, and a
@@ -4470,25 +5406,29 @@ mod tests {
         let engine = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
         let code = nested_blocks(3);
         let hash = *blake3::hash(&code).as_bytes();
-        let failing = |_: &Engine, _: &[u8]| -> wasmtime::Result<Module> {
-            Err(wasmtime::Error::msg("out of memory"))
-        };
-        let result = compile_coalesced_with(
-            &engine.engine,
-            &engine.verdicts,
-            &engine.isolation,
-            CodeKind::Contract,
-            &code,
-            &failing,
-        );
-        assert!(
-            matches!(result, Err(WasmError::Compile(_))),
-            "a failure of a valid module is a compile error, not a refusal"
-        );
-        assert!(
-            engine.verdicts.get(&hash).is_none(),
-            "a transient failure must not be remembered"
-        );
+        // Exercise both an OOM transient error (short-circuits before validation)
+        // and a non-OOM transient error (runs `Module::validate` inside `compile_pool`).
+        for msg in ["out of memory", "disk I/O error"] {
+            let failing = |_: &Engine, _: &[u8]| -> wasmtime::Result<Module> {
+                Err(wasmtime::Error::msg(msg))
+            };
+            let result = compile_coalesced_with(
+                &engine.engine,
+                &engine.verdicts,
+                &engine.isolation,
+                CodeKind::Contract,
+                &code,
+                &failing,
+            );
+            assert!(
+                matches!(result, Err(WasmError::Compile(_))),
+                "a failure ({msg}) of a valid module is a compile error, not a refusal"
+            );
+            assert!(
+                engine.verdicts.get(&hash).is_none(),
+                "a transient failure ({msg}) must not be remembered"
+            );
+        }
         // The same bytes compile once the fault is gone.
         let ok = |e: &Engine, c: &[u8]| Module::new(e, c);
         assert!(
@@ -4807,7 +5747,7 @@ mod tests {
     #[test]
     fn the_engine_refuses_the_proposals_the_scan_refuses() {
         let config = RuntimeConfig::default();
-        let (engine, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
+        let (engine, _, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
         assert_eq!(
             engine.get_wasm_features(),
             crate::wasm_runtime::engine::compile_limits::accepted_features(),
@@ -4880,7 +5820,7 @@ mod tests {
     #[test]
     fn test_module_compilation() {
         let config = RuntimeConfig::default();
-        let (engine, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
+        let (engine, _, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
 
         let result = Module::new(&engine, SIMPLE_WASM);
         assert!(result.is_ok(), "Failed to compile simple WASM module");
@@ -8162,7 +9102,7 @@ mod tests {
         // Wasmer's Vec<CodeMemory> never shrinks, but wasmtime should free the code.
 
         let config = RuntimeConfig::default();
-        let (engine, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
+        let (engine, _, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
 
         // Compile multiple modules and drop them
         for _ in 0..10 {
@@ -8179,7 +9119,7 @@ mod tests {
         // Verify repeated module instantiation succeeds under OnDemand allocation
         // (pooling-allocator is intentionally compiled out in Cargo.toml).
         let config = RuntimeConfig::default();
-        let (engine, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
+        let (engine, _, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
 
         for _ in 0..5 {
             let module = Module::new(&engine, SIMPLE_WASM).unwrap();
@@ -8339,7 +9279,7 @@ mod tests {
         );
 
         // Production config: `debug_symbols(false)` omits per-function ELF symbols.
-        let (engine, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
+        let (engine, _, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
         let without_syms = engine.precompile_module(&wasm).unwrap();
         assert!(
             !without_syms.windows(fn_sym.len()).any(|w| w == fn_sym),
@@ -8594,18 +9534,114 @@ mod tests {
         }
     }
 
+    /// The node's engines compile with Cranelift's optimizer on (#6688). The
+    /// module below is mostly redundant arithmetic that the optimizer folds
+    /// away, so each engine the node actually builds (the backend engine, and on
+    /// Linux the compile worker's) must produce clearly less machine code than
+    /// the shared configuration with `OptLevel::None`. Building through the real
+    /// constructors means an opt-level override added after
+    /// `base_wasmtime_config` fails here too.
     #[test]
-    fn test_cranelift_optimization() {
-        // Verify cranelift optimization is enabled by checking module size
-        let config = RuntimeConfig::default();
-        let (engine, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
+    fn engine_config_compiles_with_the_optimizer_on() {
+        let mut body = String::from("local.get 0\n");
+        for i in 0..200 {
+            body.push_str(&format!("i32.const {i}\ni32.add\ni32.const {i}\ni32.sub\n"));
+        }
+        let code = wat::parse_str(format!(
+            "(module (func (export \"f\") (param i32) (result i32)\n{body}))"
+        ))
+        .unwrap();
+        // Machine code of the module's own functions; the whole image is
+        // page-padded and would hide the difference.
+        let text_len = |engine: &Engine| {
+            let module = Module::new(engine, &code).unwrap();
+            module.functions().map(|f| f.len).sum::<usize>()
+        };
 
-        let module = Module::new(&engine, SIMPLE_WASM).unwrap();
+        let mut unoptimized = WasmtimeEngine::base_wasmtime_config(&RuntimeConfig::default());
+        unoptimized.cranelift_opt_level(OptLevel::None);
+        let unoptimized_len = text_len(&Engine::new(&unoptimized).unwrap());
+        assert!(
+            unoptimized_len > 0,
+            "the module compiled to no machine code"
+        );
 
-        // With SpeedAndSize optimization, the compiled code should be compact.
-        // We can't easily measure the exact size without internals access,
-        // but we verify it compiles successfully.
-        assert!(module.exports().count() > 0, "Module should have exports");
+        let backend = WasmtimeEngine::create_backend_engine(
+            &RuntimeConfig::default(),
+            Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+        )
+        .unwrap()
+        .engine;
+        #[allow(unused_mut)]
+        let mut engines = vec![("backend", backend)];
+        #[cfg(target_os = "linux")]
+        engines.push((
+            "compile worker",
+            WasmtimeEngine::create_worker_engine(false).unwrap(),
+        ));
+        for (label, engine) in engines {
+            let optimized_len = text_len(&engine);
+            assert!(
+                optimized_len * 2 < unoptimized_len,
+                "{label} engine compiled {optimized_len} bytes vs {unoptimized_len} bytes at \
+                 OptLevel::None; expected the optimizer to remove most of the redundant arithmetic"
+            );
+        }
+    }
+
+    /// A runaway loop whose body has work the optimizer can move (a pure,
+    /// loop-invariant product of the parameters, which LICM may hoist) next to
+    /// memory traffic it cannot remove is still preempted by the epoch deadline
+    /// under the node's optimized configuration (#6688). The empty
+    /// `INFINITE_LOOP_WAT` covers the bare loop; this covers a loop where the
+    /// mid-end has work to do next to the epoch check.
+    #[test]
+    fn epoch_preemption_stops_an_optimizable_loop() {
+        const WAT: &str = r#"
+            (module
+              (memory 1)
+              (func (export "spin") (param i64 i64 i64) (result i64)
+                (local $acc i64)
+                (loop $l
+                  (local.set $acc
+                    (i64.add (local.get $acc)
+                      (i64.add (i64.load (i32.const 8))
+                        (i64.mul (local.get 0) (local.get 1)))))
+                  (i64.store (i32.const 64) (local.get $acc))
+                  (br $l))
+                unreachable))
+        "#;
+        let engine = WasmtimeEngine::create_backend_engine(
+            &RuntimeConfig::default(),
+            Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+        )
+        .unwrap()
+        .engine;
+        let module = Module::new(&engine, wat::parse_str(WAT).unwrap()).unwrap();
+        let mut store = Store::new(&engine, HostState::new(DEFAULT_MAX_MEMORY_PAGES));
+        store.limiter(|s| s);
+        let _epoch_guard = arm_epoch_deadline(&mut store, 2, None);
+        let instance = Linker::new(&engine)
+            .instantiate(&mut store, &module)
+            .unwrap();
+        let func = instance
+            .get_typed_func::<(i64, i64, i64), i64>(&mut store, "spin")
+            .unwrap();
+
+        let start = std::time::Instant::now();
+        let err = func
+            .call(&mut store, (3, 5, 0))
+            .expect_err("the loop must be preempted by the epoch deadline");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "epoch preemption took too long ({:?})",
+            start.elapsed()
+        );
+        assert!(
+            err.downcast_ref::<wasmtime::Trap>()
+                .is_some_and(|t| matches!(t, wasmtime::Trap::Interrupt)),
+            "preemption must surface as a Trap::Interrupt, got: {err:?}"
+        );
     }
 
     /// Verify that host function namespaces and names match what freenet-stdlib
@@ -8670,7 +9706,7 @@ mod tests {
         "#;
 
         let config = RuntimeConfig::default();
-        let (engine, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
+        let (engine, _, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
 
         let mut linker = Linker::new(&engine);
         WasmtimeEngine::register_host_functions(&mut linker).expect("host function registration");
@@ -8692,7 +9728,7 @@ mod tests {
     #[test]
     fn test_ensure_memory_grows_when_needed() {
         let config = RuntimeConfig::default();
-        let (engine, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
+        let (engine, _, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
 
         // WAT module with only 1 page (64 KB) of initial memory
         let wat = r#"
@@ -8743,7 +9779,7 @@ mod tests {
         use std::time::Duration;
 
         let config = RuntimeConfig::default();
-        let (engine, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
+        let (engine, _, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
 
         println!("Compiling 100 modules...");
         for i in 0..100 {
@@ -8781,7 +9817,7 @@ mod tests {
         }
 
         let config = RuntimeConfig::default();
-        let (engine, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
+        let (engine, _, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
 
         // Measure baseline RSS
         let baseline_rss = get_rss_bytes();
@@ -10499,6 +11535,823 @@ mod tests {
             local_map.contains_key(&h2)
                 && Arc::ptr_eq(local_map.get(&h2).unwrap().value(), &replacement),
             "stale guard must not remove a replaced Arc entry"
+        );
+    }
+
+    // =====================================================================
+    // Delegate linear-memory reservation & bounds-check elision (#6690)
+    // =====================================================================
+
+    #[test]
+    fn delegate_memory_reservation_eligibility_boundaries() {
+        assert_eq!(
+            delegate_memory_reservation_for(false, None),
+            MemoryReservation::Bounded,
+            "32-bit hosts must stay on 256 MiB bounded reservation"
+        );
+        assert_eq!(
+            delegate_memory_reservation_for(false, Some(u64::MAX)),
+            MemoryReservation::Bounded
+        );
+        assert_eq!(
+            delegate_memory_reservation_for(true, None),
+            MemoryReservation::GuardElided,
+            "64-bit hosts with unlimited RLIMIT_AS use GuardElided"
+        );
+        assert_eq!(
+            delegate_memory_reservation_for(true, Some(MIN_RLIMIT_AS_FOR_GUARD_ELIDED)),
+            MemoryReservation::GuardElided
+        );
+        assert_eq!(
+            delegate_memory_reservation_for(true, Some(MIN_RLIMIT_AS_FOR_GUARD_ELIDED - 1)),
+            MemoryReservation::Bounded,
+            "RLIMIT_AS below threshold must fall back to Bounded"
+        );
+        assert_eq!(
+            delegate_memory_reservation_for(true, Some(0)),
+            MemoryReservation::Bounded
+        );
+    }
+
+    #[cfg(all(target_pointer_width = "64", any(windows, target_os = "macos")))]
+    #[test]
+    fn delegate_memory_reservation_enables_guard_elided_on_windows_and_macos_64bit() {
+        assert_eq!(
+            delegate_memory_reservation(),
+            MemoryReservation::GuardElided,
+            "64-bit Windows and macOS hosts must select GuardElided"
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn delegate_engine_elides_bounds_checks_and_differs_from_contract_engine() {
+        fn count_files(dir: &std::path::Path) -> usize {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return 0;
+            };
+            let mut total = 0;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    total += count_files(&path);
+                } else {
+                    total += 1;
+                }
+            }
+            total
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tmp.path().join("wasmtime-cache");
+        let config = RuntimeConfig {
+            wasmtime_cache_dir: Some(cache_dir.clone()),
+            ..RuntimeConfig::default()
+        };
+        let time: DynTimeSource = Arc::new(InstantTimeSrc::new());
+        let contract_backend =
+            WasmtimeEngine::create_backend_engine(&config, time.clone()).expect("contract backend");
+        let delegate_backend = contract_backend
+            .for_delegates_with_reservation(time.clone(), MemoryReservation::GuardElided)
+            .expect("delegate backend");
+
+        assert!(
+            contract_backend.cache.is_some() && delegate_backend.cache.is_some(),
+            "contract and delegate backends must share the configured disk cache"
+        );
+        assert_eq!(
+            contract_backend.memory_reservation_for_tests(),
+            MemoryReservation::Bounded
+        );
+        assert_eq!(
+            delegate_backend.memory_reservation_for_tests(),
+            MemoryReservation::GuardElided
+        );
+        assert_ne!(
+            contract_backend.engine_compat_id_for_tests(),
+            delegate_backend.engine_compat_id_for_tests(),
+            "contract and delegate engines must have distinct compile-cache / compat IDs"
+        );
+
+        let mut contract_engine =
+            WasmtimeEngine::new_with_shared_backend(&config, false, contract_backend).unwrap();
+        let mut delegate_engine =
+            WasmtimeEngine::new_with_shared_backend(&config, false, delegate_backend).unwrap();
+        assert_eq!(
+            contract_engine.store_refresh_threshold,
+            STORE_REFRESH_THRESHOLD
+        );
+        assert_eq!(
+            delegate_engine.store_refresh_threshold,
+            DELEGATE_STORE_REFRESH_THRESHOLD
+        );
+
+        // Independent dynamic-index loads/stores with static offsets strictly
+        // above 64 KiB (65_536..196_608, all <= 32 MiB): under GuardElided
+        // (4 GiB + 32 MiB guard), Cranelift drops every explicit bounds check +
+        // select_spectre_guard, shrinking the compiled machine code (measured
+        // via `module.functions()` so ELF page padding cannot hide the delta).
+        // Keeping every offset >= 64 KiB also pins DELEGATE_MEMORY_GUARD_BYTES:
+        // reverting the guard back to 64 KiB would force explicit bounds checks
+        // on every single access.
+        let mut body = String::new();
+        for i in 0..32u32 {
+            let off = 65_536 + i * 4096;
+            body.push_str(&format!(
+                "(local.set $p (i32.add (local.get $p) (i32.const 17)))\n\
+                 (local.set $acc (i64.xor (local.get $acc) (i64.load offset={off} (local.get $p))))\n\
+                 (i64.store offset={off} (local.get $p) (local.get $acc))\n"
+            ));
+        }
+        let wat = format!(
+            r#"(module
+              (memory (export "memory") 4)
+              (func (export "f") (param $p i32) (result i64)
+                (local $acc i64)
+                {body}
+                (local.get $acc)))"#
+        );
+        let wasm = wat::parse_str(&wat).unwrap();
+
+        let files_before = count_files(&cache_dir);
+        // Compile on the delegate engine FIRST to prove `wasmtime_config.cache(Some(...))`
+        // actually installed the shared disk cache on the delegate `Engine`.
+        let delegate_mod = delegate_engine.compile(&wasm).unwrap();
+        let files_after_delegate = count_files(&cache_dir);
+        assert!(
+            files_after_delegate > files_before,
+            "delegate engine must populate the shared wasmtime disk cache \
+             (before={files_before}, after_delegate={files_after_delegate})"
+        );
+        let contract_mod = contract_engine.compile_contract(&wasm).unwrap();
+        let files_after_contract = count_files(&cache_dir);
+        assert!(
+            files_after_contract > files_after_delegate,
+            "contract and delegate engines must store distinct non-colliding entries \
+             in the shared disk cache (after_delegate={files_after_delegate}, \
+             after_contract={files_after_contract})"
+        );
+        let contract_text: usize = contract_mod.functions().map(|f| f.len).sum();
+        let delegate_text: usize = delegate_mod.functions().map(|f| f.len).sum();
+        assert!(
+            delegate_text > 0 && delegate_text < contract_text,
+            "guard-elided delegate engine must emit less machine code than \
+             explicit-bounds-checked contract engine (delegate={delegate_text} B, \
+             contract={contract_text} B)"
+        );
+
+        // Directly pin the 32 MiB post-guard boundary on the delegate engine:
+        // static offsets just inside 32 MiB (31 MiB..31.125 MiB) elide bounds
+        // checks, while offsets just past 32 MiB (32 MiB + 4 KiB..) must emit
+        // explicit bounds checks + select_spectre_guard, producing larger code.
+        let build_offset_wasm = |base_offset: u32| {
+            let mut b = String::new();
+            for i in 0..32u32 {
+                let off = base_offset + i * 4096;
+                b.push_str(&format!(
+                    "(local.set $p (i32.add (local.get $p) (i32.const 17)))\n\
+                     (local.set $acc (i64.xor (local.get $acc) (i64.load offset={off} (local.get $p))))\n\
+                     (i64.store offset={off} (local.get $p) (local.get $acc))\n"
+                ));
+            }
+            wat::parse_str(format!(
+                r#"(module
+                  (memory (export "memory") 4)
+                  (func (export "f") (param $p i32) (result i64)
+                    (local $acc i64)
+                    {b}
+                    (local.get $acc)))"#
+            ))
+            .unwrap()
+        };
+        let inside_32m_text: usize = delegate_engine
+            .compile(&build_offset_wasm(31 << 20))
+            .unwrap()
+            .functions()
+            .map(|f| f.len)
+            .sum();
+        let past_32m_text: usize = delegate_engine
+            .compile(&build_offset_wasm((32 << 20) + 4096))
+            .unwrap()
+            .functions()
+            .map(|f| f.len)
+            .sum();
+        assert!(
+            inside_32m_text < past_32m_text,
+            "offsets inside 32 MiB guard ({inside_32m_text} B) must emit less code than \
+             offsets past 32 MiB guard ({past_32m_text} B)"
+        );
+
+        // Fuel-metering (`enable_metering: true`) must propagate cleanly from
+        // contract backend to derived GuardElided delegate backend and Store.
+        let metered_cfg = RuntimeConfig {
+            enable_metering: true,
+            ..RuntimeConfig::default()
+        };
+        let metered_contract =
+            WasmtimeEngine::create_backend_engine(&metered_cfg, time.clone()).unwrap();
+        let metered_delegate = metered_contract
+            .for_delegates_with_reservation(time, MemoryReservation::GuardElided)
+            .unwrap();
+        assert_eq!(
+            metered_delegate.memory_reservation_for_tests(),
+            MemoryReservation::GuardElided
+        );
+        assert_ne!(
+            metered_delegate.engine_compat_id_for_tests(),
+            engine_compat_id(&delegate_engine.engine),
+            "fuel-metered delegate engine must have a distinct compat ID from unmetered"
+        );
+        let mut metered_engine =
+            WasmtimeEngine::new_with_shared_backend(&metered_cfg, false, metered_delegate).unwrap();
+        let metered_mod = metered_engine.compile(SIMPLE_WASM).unwrap();
+        let metered_h = metered_engine.create_instance(&metered_mod, 1024).unwrap();
+        metered_engine.drop_instance(&metered_h);
+        #[cfg(target_os = "linux")]
+        {
+            let worker_eng = WasmtimeEngine::create_worker_engine_with_reservation(
+                false,
+                MemoryReservation::GuardElided,
+            )
+            .unwrap();
+            assert_eq!(
+                engine_compat_id(&worker_eng),
+                engine_compat_id(&delegate_engine.engine),
+                "delegate worker engine must match delegate backend engine_compat_id"
+            );
+            let worker_text: usize = Module::new(&worker_eng, &wasm)
+                .unwrap()
+                .functions()
+                .map(|f| f.len)
+                .sum();
+            assert_eq!(
+                worker_text, delegate_text,
+                "delegate worker engine must emit identical machine code size"
+            );
+        }
+
+        // Keys hash raw WASM bytes + params only, never compiled code or engine tunables.
+        let expected_hash = *blake3::hash(&wasm).as_bytes();
+        let code = freenet_stdlib::prelude::DelegateCode::from(wasm.clone());
+        let contract_code = freenet_stdlib::prelude::ContractCode::from(wasm);
+        assert_eq!(
+            code.hash().as_ref(),
+            &expected_hash,
+            "DelegateCode::hash must equal raw BLAKE3(wasm_bytes)"
+        );
+        assert_eq!(
+            contract_code.hash().as_ref(),
+            &expected_hash,
+            "ContractCode::hash must equal raw BLAKE3(wasm_bytes)"
+        );
+        let params = freenet_stdlib::prelude::Parameters::from(vec![1u8, 2, 3]);
+        let key =
+            freenet_stdlib::prelude::DelegateKey::from_params(code.hash().to_string(), &params)
+                .expect("valid delegate key");
+        assert_eq!(
+            key.code_hash().as_ref(),
+            &expected_hash,
+            "DelegateKey must carry the raw WASM hash"
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn delegate_guard_elided_enforces_oob_trap_limiter_bulk_ops_and_epoch() {
+        let config = RuntimeConfig {
+            max_execution_seconds: 0.3,
+            ..RuntimeConfig::default()
+        };
+        let time: DynTimeSource = Arc::new(InstantTimeSrc::new());
+        let contract_backend =
+            WasmtimeEngine::create_backend_engine(&config, time.clone()).unwrap();
+        let delegate_backend = contract_backend
+            .for_delegates_with_reservation(time, MemoryReservation::GuardElided)
+            .unwrap();
+        let mut engine =
+            WasmtimeEngine::new_with_shared_backend(&config, false, delegate_backend).unwrap();
+
+        // Confirm the delegate Engine was registered with the global epoch ticker.
+        {
+            let registry = epoch_engine_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                registry.iter().any(|weak| weak
+                    .upgrade()
+                    .is_some_and(|e| Engine::same(&e, &engine.engine))),
+                "delegate engine must be registered in epoch_engine_registry"
+            );
+        }
+
+        // 1. OOB read past accessible 1-page memory (64 KiB), at the upper 32 MiB
+        //    post-guard boundary (u32::MAX - 3 + 32 MiB - 4), and past the 32 MiB
+        //    guard (explicit select_spectre_guard path at offset = 33 MiB) must trap.
+        // 2. memory.grow past DEFAULT_MAX_MEMORY_PAGES (4096) must return -1 via ResourceLimiter.
+        // 3. Bulk memory.copy / memory.fill OOB must trap as Runtime (GHSA-2w65-gj86-pqc2 path).
+        // 4. Infinite loop must be preempted by the global epoch ticker on the
+        //    delegate engine (tested directly with a 2-tick Store deadline so
+        //    CI scheduler jitter cannot race the wall-clock backstop).
+        let wat = r#"
+        (module
+          (memory (export "memory") 1)
+          (func (export "read_at") (param $off i64) (param i64) (param i64) (result i64)
+            (i64.extend_i32_u (i32.load (i32.wrap_i64 (local.get $off)))))
+          (func (export "write_at") (param $off i64) (param $val i64) (param i64) (result i64)
+            (i32.store (i32.wrap_i64 (local.get $off)) (i32.wrap_i64 (local.get $val)))
+            (i64.const 0))
+          (func (export "read_hi_guard") (param $idx i64) (param i64) (param i64) (result i64)
+            (i64.extend_i32_u (i32.load offset=33554428 (i32.wrap_i64 (local.get $idx)))))
+          (func (export "read_past_guard") (param $idx i64) (param i64) (param i64) (result i64)
+            (i64.extend_i32_u (i32.load offset=34603008 (i32.wrap_i64 (local.get $idx)))))
+          (func (export "try_grow") (param $pages i64) (param i64) (param i64) (result i64)
+            (i64.extend_i32_s (memory.grow (i32.wrap_i64 (local.get $pages)))))
+          (func (export "bulk_fill") (param $dst i64) (param $len i64) (param i64) (result i64)
+            (memory.fill (i32.wrap_i64 (local.get $dst)) (i32.const 0xAA) (i32.wrap_i64 (local.get $len)))
+            (i64.const 0))
+          (func (export "bulk_copy") (param $dst i64) (param $src i64) (param $len i64) (result i64)
+            (memory.copy (i32.wrap_i64 (local.get $dst)) (i32.wrap_i64 (local.get $src)) (i32.wrap_i64 (local.get $len)))
+            (i64.const 0))
+          (func (export "spin") (param i64) (param i64) (param i64) (result i64)
+            (loop $l (br $l))
+            (i64.const 0)))
+        "#;
+        let module = engine.compile(&wat::parse_str(wat).unwrap()).unwrap();
+        let h = engine.create_instance(&module, 1024).unwrap();
+
+        // In-bounds read succeeds.
+        assert_eq!(engine.call_3i64(&h, "read_at", 0, 0, 0).unwrap(), 0);
+        // OOB reads at 64 KiB (just past 1 page), 1 MiB, and 1 GiB (inside 4 GiB reservation)
+        // must all trap as memory faults rather than reading unmapped/host memory.
+        for oob_off in [65_536i64, 1 << 20, 1 << 30] {
+            let err = engine
+                .call_3i64(&h, "read_at", oob_off, 0, 0)
+                .expect_err("OOB read in guard-elided reservation must trap");
+            assert!(
+                matches!(err, WasmError::Runtime(_)),
+                "expected Runtime trap for oob offset {oob_off}, got {err:?}"
+            );
+        }
+        // Upper 32 MiB post-guard boundary: effective address u32::MAX - 3 + (32 MiB - 4)
+        // = 4 GiB + 32 MiB - 8, still inside the PROT_NONE post-guard.
+        let hi_guard_err = engine
+            .call_3i64(&h, "read_hi_guard", i64::from(u32::MAX - 3), 0, 0)
+            .expect_err("read at top of 32 MiB post-guard must trap");
+        assert!(
+            matches!(hi_guard_err, WasmError::Runtime(_)),
+            "expected Runtime trap at upper post-guard boundary, got {hi_guard_err:?}"
+        );
+        // Static offset > 32 MiB (33 MiB) must use explicit bounds check + select_spectre_guard
+        // and trap cleanly.
+        let past_guard_err = engine
+            .call_3i64(&h, "read_past_guard", 0, 0, 0)
+            .expect_err("read with offset exceeding 32 MiB guard must trap");
+        assert!(
+            matches!(past_guard_err, WasmError::Runtime(_)),
+            "expected Runtime trap past 32 MiB guard, got {past_guard_err:?}"
+        );
+        // ResourceLimiter still allows in-bounds memory.grow(1) and rejects
+        // growth past 256 MiB (4096 pages), while OOB writes past the new
+        // accessible length (2 pages = 128 KiB) still trap in the PROT_NONE guard.
+        assert_eq!(
+            engine.call_3i64(&h, "try_grow", 1, 0, 0).unwrap(),
+            1,
+            "in-bounds memory.grow(1) must return previous page count 1"
+        );
+        engine.call_3i64(&h, "write_at", 65_536, 0x1234, 0).unwrap();
+        assert_eq!(
+            engine.call_3i64(&h, "read_at", 65_536, 0, 0).unwrap(),
+            0x1234,
+            "grown page must be readable and writable"
+        );
+        let oob_write_err = engine
+            .call_3i64(&h, "write_at", 131_072, 0x5678, 0)
+            .expect_err("OOB write past grown 2-page memory must trap");
+        assert!(
+            matches!(oob_write_err, WasmError::Runtime(_)),
+            "expected Runtime trap for OOB write at 128 KiB, got {oob_write_err:?}"
+        );
+        assert_eq!(
+            engine
+                .call_3i64(&h, "try_grow", i64::from(DEFAULT_MAX_MEMORY_PAGES), 0, 0)
+                .unwrap(),
+            -1,
+            "growing past DEFAULT_MAX_MEMORY_PAGES must fail under GuardElided"
+        );
+        // Bulk memory OOB traps as Runtime (memory is now 2 pages = 131_072 B).
+        let fill_err = engine
+            .call_3i64(&h, "bulk_fill", 131_066, 16, 0)
+            .expect_err("bulk_fill OOB must trap");
+        assert!(
+            matches!(fill_err, WasmError::Runtime(_)),
+            "expected Runtime trap for bulk_fill OOB, got {fill_err:?}"
+        );
+        let copy_err = engine
+            .call_3i64(&h, "bulk_copy", 0, 131_066, 16)
+            .expect_err("bulk_copy OOB must trap");
+        assert!(
+            matches!(copy_err, WasmError::Runtime(_)),
+            "expected Runtime trap for bulk_copy OOB, got {copy_err:?}"
+        );
+        engine.drop_instance(&h);
+
+        // Epoch preemption fires directly on the delegate Engine via the global
+        // ticker (invoked directly on a Store with a 2-tick deadline, matching
+        // sibling epoch-preemption tests, so CI scheduler jitter cannot race the
+        // 50 ms wall-clock backstop margin).
+        let mut epoch_store = Store::new(&engine.engine, HostState::new(DEFAULT_MAX_MEMORY_PAGES));
+        epoch_store.limiter(|s| s);
+        let _epoch_guard = arm_epoch_deadline(&mut epoch_store, 2, None);
+        let epoch_instance = Linker::new(&engine.engine)
+            .instantiate(&mut epoch_store, &module)
+            .expect("instantiate for epoch test");
+        let spin_fn = epoch_instance
+            .get_typed_func::<(i64, i64, i64), i64>(&mut epoch_store, "spin")
+            .expect("spin export");
+        let spin_started = Instant::now();
+        let spin_err = spin_fn
+            .call(&mut epoch_store, (0, 0, 0))
+            .expect_err("infinite loop must be preempted by delegate engine epoch ticker");
+        assert!(
+            spin_started.elapsed() < Duration::from_secs(5),
+            "delegate epoch preemption took too long ({:?})",
+            spin_started.elapsed()
+        );
+        assert!(
+            spin_err
+                .downcast_ref::<wasmtime::Trap>()
+                .is_some_and(|t| matches!(t, wasmtime::Trap::Interrupt)),
+            "expected Trap::Interrupt from delegate epoch ticker, got {spin_err:?}"
+        );
+        assert!(
+            matches!(
+                classify_runtime_error(false, &mut epoch_store, spin_err),
+                WasmError::Timeout
+            ),
+            "delegate epoch interrupt must classify as WasmError::Timeout"
+        );
+
+        // Oversized initial memory (5000 pages > 4096 cap) is still rejected at instantiation.
+        let oversized_wat = r#"(module (memory (export "memory") 5000))"#;
+        let oversized_mod = engine
+            .compile(&wat::parse_str(oversized_wat).unwrap())
+            .unwrap();
+        assert!(
+            engine.create_instance(&oversized_mod, 1024).is_err(),
+            "initial memory > DEFAULT_MAX_MEMORY_PAGES must still be rejected under GuardElided"
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn delegate_guard_elided_orphan_force_refreshes_at_threshold() {
+        let config = RuntimeConfig::default();
+        let time: DynTimeSource = Arc::new(InstantTimeSrc::new());
+        let contract_backend =
+            WasmtimeEngine::create_backend_engine(&config, time.clone()).unwrap();
+        let delegate_backend = contract_backend
+            .for_delegates_with_reservation(time, MemoryReservation::GuardElided)
+            .unwrap();
+        let mut engine =
+            WasmtimeEngine::new_with_shared_backend(&config, false, delegate_backend).unwrap();
+        let module = engine.compile(SIMPLE_WASM).unwrap();
+
+        // Leak one instance without dropping it so `self.instances.is_empty()`
+        // stays false on subsequent normal drops. Populate `MEM_ADDR` the way
+        // `RunningInstance::new` does so we verify `replace_store` actually
+        // removes leaked entries (not vacuously).
+        let leaked = engine.create_instance(&module, 1024).unwrap();
+        record_mem_addr(&mut engine, &leaked);
+        assert!(MEM_ADDR.contains_key(&leaked.id));
+        assert_eq!(engine.lifetime_instances, 1);
+
+        // Below GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD, the orphan keeps
+        // the Store from refreshing (we haven't hit the cap yet).
+        for step in 2..GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD {
+            let h = engine.create_instance(&module, 1024).unwrap();
+            engine.drop_instance(&h);
+            assert_eq!(
+                engine.lifetime_instances, step,
+                "Store should not force-refresh before orphan threshold"
+            );
+            assert!(engine.instances.contains_key(&leaked.id));
+        }
+
+        // At GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD, drop_instance must
+        // force-refresh the Store without waiting 4 hours (STORE_MAX_AGE).
+        let final_h = engine.create_instance(&module, 1024).unwrap();
+        engine.drop_instance(&final_h);
+        assert_eq!(
+            engine.lifetime_instances, 0,
+            "guard-elided orphan cap must force-refresh the Store"
+        );
+        assert!(
+            engine.instances.is_empty(),
+            "force-refresh must clear orphaned instances"
+        );
+        assert!(
+            !MEM_ADDR.contains_key(&leaked.id),
+            "replace_store must clean up leaked MEM_ADDR entries"
+        );
+
+        // Defense-in-depth: even if leaked instances never call drop_instance,
+        // create_instance itself force-refreshes once lifetime_instances reaches
+        // GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD.
+        let mut leaked_ids = Vec::new();
+        for _ in 0..GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD {
+            let h = engine.create_instance(&module, 1024).unwrap();
+            record_mem_addr(&mut engine, &h);
+            assert!(MEM_ADDR.contains_key(&h.id));
+            leaked_ids.push(h.id);
+        }
+        assert_eq!(
+            engine.lifetime_instances,
+            GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD
+        );
+        let fresh = engine.create_instance(&module, 1024).unwrap();
+        assert_eq!(
+            engine.lifetime_instances, 1,
+            "create_instance must force-refresh a GuardElided Store at the orphan cap"
+        );
+        assert_eq!(engine.instances.len(), 1);
+        assert!(engine.instances.contains_key(&fresh.id));
+        for id in leaked_ids {
+            assert!(!MEM_ADDR.contains_key(&id));
+        }
+        engine.drop_instance(&fresh);
+
+        // Negative control: a Bounded contract engine with 1 orphaned instance
+        // must NOT force-refresh at GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD
+        // (tested through both drop_instance at 4 and create_instance at 4 -> 5).
+        let mut bounded_engine =
+            WasmtimeEngine::new_with_shared_backend(&config, false, contract_backend).unwrap();
+        let bounded_mod = bounded_engine.compile_contract(SIMPLE_WASM).unwrap();
+        let bounded_leaked = bounded_engine.create_instance(&bounded_mod, 1024).unwrap();
+        for _ in 1..=GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD {
+            let h = bounded_engine.create_instance(&bounded_mod, 1024).unwrap();
+            bounded_engine.drop_instance(&h);
+        }
+        assert_eq!(
+            bounded_engine.lifetime_instances,
+            GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD + 1,
+            "Bounded contract engine must not trigger GuardElided orphan force-refresh"
+        );
+        assert!(bounded_engine.instances.contains_key(&bounded_leaked.id));
+        bounded_engine.drop_instance(&bounded_leaked);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn delegate_guard_elided_refreshes_without_false_cadence_warning() {
+        let config = RuntimeConfig::default();
+        let time: DynTimeSource = Arc::new(InstantTimeSrc::new());
+        let contract_backend =
+            WasmtimeEngine::create_backend_engine(&config, time.clone()).unwrap();
+        let delegate_backend = contract_backend
+            .for_delegates_with_reservation(time, MemoryReservation::GuardElided)
+            .unwrap();
+        let mut engine =
+            WasmtimeEngine::new_with_shared_backend(&config, false, delegate_backend).unwrap();
+        // Force arena_over_budget = true on a 1-page module to verify
+        // note_refresh_cadence stays silent when store_refresh_threshold == 1.
+        engine.set_store_arena_budget_bytes(1024);
+        let module = engine.compile(SIMPLE_WASM).unwrap();
+        let h = engine.create_instance(&module, 1024).unwrap();
+        engine.drop_instance(&h);
+        assert_eq!(
+            engine.lifetime_instances, 0,
+            "guard-elided delegate store must refresh immediately after every call"
+        );
+        assert!(
+            engine.last_cadence_warn.is_none(),
+            "1-instance delegate store refresh must not trigger a false cadence warning"
+        );
+    }
+
+    /// Subprocess test verifying that a guard-elided delegate engine refreshes
+    /// its Store after every single call (`DELEGATE_STORE_REFRESH_THRESHOLD = 1`),
+    /// keeping peak VmSize across 10 sequential calls to ~1 instance (~4.06 GiB)
+    /// and returning VmSize to baseline when idle.
+    #[test]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn delegate_store_refreshes_every_instance_and_bounds_vm_size() {
+        use std::process::Command;
+
+        const SUBPROCESS_ENV: &str = "__FREENET_6690_DELEGATE_VM_SUBPROCESS";
+        if std::env::var_os(SUBPROCESS_ENV).is_some() {
+            fn read_vm_size_bytes() -> u64 {
+                let status = std::fs::read_to_string("/proc/self/status").unwrap();
+                status
+                    .lines()
+                    .find_map(|l| l.strip_prefix("VmSize:"))
+                    .and_then(|r| r.split_whitespace().next()?.parse::<u64>().ok())
+                    .expect("VmSize")
+                    * 1024
+            }
+
+            let config = RuntimeConfig::default();
+            let time: DynTimeSource = Arc::new(InstantTimeSrc::new());
+            let contract_backend =
+                WasmtimeEngine::create_backend_engine(&config, time.clone()).unwrap();
+            let delegate_backend = contract_backend
+                .for_delegates_with_reservation(time, MemoryReservation::GuardElided)
+                .unwrap();
+            let mut engine =
+                WasmtimeEngine::new_with_shared_backend(&config, false, delegate_backend).unwrap();
+            let module = engine.compile(SIMPLE_WASM).unwrap();
+
+            // Settle one-shot allocations.
+            let h0 = engine.create_instance(&module, 1024).unwrap();
+            engine.drop_instance(&h0);
+            let baseline = read_vm_size_bytes();
+
+            let mut peak_growth = 0u64;
+            for _ in 0..10 {
+                let h = engine.create_instance(&module, 1024).unwrap();
+                let live_growth = read_vm_size_bytes().saturating_sub(baseline);
+                peak_growth = peak_growth.max(live_growth);
+                engine.drop_instance(&h);
+                assert_eq!(engine.lifetime_instances, 0);
+            }
+            let end_growth = read_vm_size_bytes().saturating_sub(baseline);
+
+            // Live instance must actually reserve ~4 GiB (> 3.5 GiB, proving
+            // GuardElided is active) while peak across 10 sequential calls must
+            // stay under 6 GiB (proving Store refreshes every call instead of
+            // accumulating 40 GiB).
+            assert!(
+                (3_500 * 1024 * 1024..6 * 1024 * 1024 * 1024).contains(&peak_growth),
+                "expected 1-instance guard-elided VmSize peak in [3.5 GiB, 6 GiB), got {} MiB",
+                peak_growth / (1024 * 1024)
+            );
+            assert!(
+                end_growth < 512 * 1024 * 1024,
+                "idle delegate VmSize must return near baseline after drop_instance, got +{} MiB",
+                end_growth / (1024 * 1024)
+            );
+            return;
+        }
+
+        let output = Command::new("/proc/self/exe")
+            .args([
+                "--exact",
+                "wasm_runtime::engine::wasmtime_engine::tests::delegate_store_refreshes_every_instance_and_bounds_vm_size",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(SUBPROCESS_ENV, "1")
+            .output()
+            .expect("spawn subprocess");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "delegate VM subprocess failed or ran 0 tests:\nstdout: {stdout}\nstderr: {stderr}"
+        );
+    }
+
+    /// Subprocess test verifying both sides of live `getrlimit(RLIMIT_AS)`
+    /// selection in `delegate_memory_reservation()`:
+    /// - when `RLIMIT_AS` is unlimited or `>= 64 GiB`, `delegate_memory_reservation()`
+    ///   selects `GuardElided` and `for_delegates()` derives a distinct engine;
+    /// - when `RLIMIT_AS` is below `64 GiB` (including the exact boundary and an
+    ///   8 GiB cap), `delegate_memory_reservation()` falls back to `Bounded` and
+    ///   `for_delegates()` reuses the contract engine.
+    #[test]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn delegate_rlimit_as_fallback_runs_in_constrained_subprocess() {
+        use std::process::Command;
+
+        const SUBPROCESS_ENV: &str = "__FREENET_6690_RLIMIT_AS_SUBPROCESS";
+        if std::env::var_os(SUBPROCESS_ENV).is_some() {
+            let mut initial = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `getrlimit` writes into `initial` synchronously.
+            let rc = unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut initial) };
+            assert_eq!(rc, 0, "getrlimit(RLIMIT_AS) failed");
+
+            let config = RuntimeConfig::default();
+            let time: DynTimeSource = Arc::new(InstantTimeSrc::new());
+
+            // 1. Positive path: if the test host has unlimited or >= 64 GiB
+            //    RLIMIT_AS (normal 64-bit Linux CI/dev), verify the live
+            //    `delegate_memory_reservation()` and `for_delegates()` select
+            //    `GuardElided` (would fail if the feature were silently disabled).
+            let initially_eligible = initial.rlim_cur == libc::RLIM_INFINITY
+                || initial.rlim_cur >= MIN_RLIMIT_AS_FOR_GUARD_ELIDED;
+            if initially_eligible {
+                assert_eq!(
+                    delegate_memory_reservation(),
+                    MemoryReservation::GuardElided,
+                    "unconstrained 64-bit Linux host must select GuardElided"
+                );
+                let c_backend =
+                    WasmtimeEngine::create_backend_engine(&config, time.clone()).unwrap();
+                let d_backend = c_backend.for_delegates(time.clone()).unwrap();
+                assert_eq!(
+                    d_backend.memory_reservation_for_tests(),
+                    MemoryReservation::GuardElided
+                );
+                assert!(
+                    !c_backend.same_engine_for_tests(&d_backend),
+                    "eligible host must derive a distinct GuardElided delegate Engine"
+                );
+                assert_ne!(
+                    c_backend.engine_compat_id_for_tests(),
+                    d_backend.engine_compat_id_for_tests(),
+                    "eligible host must derive a distinct GuardElided compat ID"
+                );
+            }
+
+            // 2. Exact live threshold boundary when rlim_max allows setting 64 GiB.
+            let max_allows_threshold = initial.rlim_max == libc::RLIM_INFINITY
+                || initial.rlim_max >= MIN_RLIMIT_AS_FOR_GUARD_ELIDED;
+            if max_allows_threshold {
+                let at_threshold = libc::rlimit {
+                    rlim_cur: MIN_RLIMIT_AS_FOR_GUARD_ELIDED,
+                    rlim_max: initial.rlim_max,
+                };
+                // SAFETY: `setrlimit` reads `at_threshold` synchronously and affects
+                // only this isolated test subprocess.
+                let rc = unsafe { libc::setrlimit(libc::RLIMIT_AS, &at_threshold) };
+                assert_eq!(rc, 0);
+                assert_eq!(
+                    delegate_memory_reservation(),
+                    MemoryReservation::GuardElided,
+                    "RLIMIT_AS == 64 GiB must still select GuardElided"
+                );
+
+                let below_threshold = libc::rlimit {
+                    rlim_cur: MIN_RLIMIT_AS_FOR_GUARD_ELIDED - 4096,
+                    rlim_max: initial.rlim_max,
+                };
+                // SAFETY: `setrlimit` reads `below_threshold` synchronously and affects
+                // only this isolated test subprocess.
+                let rc = unsafe { libc::setrlimit(libc::RLIMIT_AS, &below_threshold) };
+                assert_eq!(rc, 0);
+                assert_eq!(
+                    delegate_memory_reservation(),
+                    MemoryReservation::Bounded,
+                    "RLIMIT_AS == 64 GiB - 4 KiB must fall back to Bounded"
+                );
+            }
+
+            // 3. Constrained 8 GiB cap (clamped to outer rlim_max if tighter).
+            let limit: libc::rlim_t = if initial.rlim_max == libc::RLIM_INFINITY {
+                8 * 1024 * 1024 * 1024
+            } else {
+                (8 * 1024 * 1024 * 1024).min(initial.rlim_max)
+            };
+            let rlim = libc::rlimit {
+                rlim_cur: limit,
+                rlim_max: limit,
+            };
+            // SAFETY: `setrlimit` reads `rlim` synchronously and affects only
+            // this isolated test subprocess.
+            let rc = unsafe { libc::setrlimit(libc::RLIMIT_AS, &rlim) };
+            assert_eq!(rc, 0, "setrlimit(RLIMIT_AS, {limit}) failed");
+
+            assert_eq!(
+                delegate_memory_reservation(),
+                MemoryReservation::Bounded,
+                "RLIMIT_AS = {limit} must select Bounded reservation"
+            );
+            let contract_backend =
+                WasmtimeEngine::create_backend_engine(&config, time.clone()).unwrap();
+            let delegate_backend = contract_backend.for_delegates(time).unwrap();
+            assert_eq!(
+                delegate_backend.memory_reservation_for_tests(),
+                MemoryReservation::Bounded
+            );
+            assert!(
+                contract_backend.same_engine_for_tests(&delegate_backend),
+                "fallback must reuse the exact contract wasmtime::Engine instance"
+            );
+            let mut engine =
+                WasmtimeEngine::new_with_shared_backend(&config, false, delegate_backend).unwrap();
+            let module = engine.compile(SIMPLE_WASM).unwrap();
+            let h = engine.create_instance(&module, 1024).unwrap();
+            engine.drop_instance(&h);
+            return;
+        }
+
+        let output = Command::new("/proc/self/exe")
+            .args([
+                "--exact",
+                "wasm_runtime::engine::wasmtime_engine::tests::delegate_rlimit_as_fallback_runs_in_constrained_subprocess",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(SUBPROCESS_ENV, "1")
+            .output()
+            .expect("spawn subprocess");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "RLIMIT_AS fallback subprocess failed or ran 0 tests:\nstdout: {stdout}\nstderr: {stderr}"
         );
     }
 }

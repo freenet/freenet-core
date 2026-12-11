@@ -1464,7 +1464,7 @@ impl DelegateCallEnv {
         }
         tracing::error!(
             delegate = %self.delegate_key,
-            secret_id = ?secret_id,
+            secret_id = %secret_id,
             error = %e,
             "secret read I/O failure (not an absent secret); poisoning this delegate call"
         );
@@ -2469,7 +2469,7 @@ pub(super) mod delegate_secrets {
             Err(e) => {
                 tracing::debug!(
                     delegate = %env.delegate_key,
-                    secret_id = ?secret_id,
+                    secret_id = %secret_id,
                     error = %e,
                     "get_secret_len: secret not found or storage error"
                 );
@@ -2568,7 +2568,7 @@ pub(super) mod delegate_secrets {
             Err(e) => {
                 tracing::debug!(
                     delegate = %env.delegate_key,
-                    secret_id = ?secret_id,
+                    secret_id = %secret_id,
                     error = %e,
                     "get_secret: secret not found or storage error"
                 );
@@ -2719,7 +2719,7 @@ pub(super) mod delegate_secrets {
             Err(e) => {
                 tracing::debug!(
                     delegate = %env.delegate_key,
-                    secret_id = ?secret_id,
+                    secret_id = %secret_id,
                     error = %e,
                     "has_secret: secret not found or storage error"
                 );
@@ -2791,7 +2791,7 @@ pub(super) mod delegate_secrets {
                 // any error here is a real storage failure, not absence.
                 tracing::error!(
                     delegate = %env.delegate_key,
-                    secret_id = ?secret_id,
+                    secret_id = %secret_id,
                     error = %e,
                     "delegate remove_secret failed"
                 );

@@ -121,6 +121,11 @@ enum Command {
     /// (#6564), not for everyday use.
     #[command(hide = true)]
     VerifyRelease(VerifyReleaseCommand),
+    /// Print compile-time build metadata and feature state. Release-pipeline
+    /// gate (#6748) asserting shipped binaries were built without the `testing`
+    /// feature; not for everyday use.
+    #[command(hide = true)]
+    BuildInfo,
 }
 
 /// Build metadata embedded at compile time
@@ -130,6 +135,15 @@ mod build_info {
     pub const GIT_DIRTY: &str = env!("GIT_DIRTY");
     pub const BUILD_TIMESTAMP: &str = env!("BUILD_TIMESTAMP");
 }
+
+// Belt-and-suspenders: the `freenet` binary and library crates belong to the
+// same package, so Cargo resolves `testing` identically for both; pin it at
+// compile time so `freenet build-info` cannot ever disagree with the library
+// crate's `#[cfg(feature = "testing")]` sites (#6748).
+const _: () = assert!(
+    freenet::TESTING_FEATURE == cfg!(feature = "testing"),
+    "freenet binary and library crates must agree on the `testing` feature"
+);
 
 /// Raise the process's `RLIMIT_NOFILE` (open file-descriptor) soft limit up to
 /// its hard limit, so a busy node does not hit `EMFILE` ("No file descriptors
@@ -289,6 +303,29 @@ async fn run_network(config: Config) -> anyhow::Result<()> {
     let clients = serve_client_api(config.ws_api.clone())
         .await
         .with_context(|| "failed to start HTTP/WebSocket client API")?;
+
+    // #6664: record for the `freenet update` a supervisor runs after this node
+    // exits whether auto-update is disabled here (the operator's flag or a
+    // dirty build), now that this node holds its client API port. Written no
+    // earlier: a second start that loses to a running node (exit 43) must not
+    // change the running node's record.
+    let recorded = commands::auto_update::record_auto_update_opt_out(auto_update_is_disabled(
+        build_info::GIT_DIRTY,
+        config.disable_auto_update,
+    ));
+    if recorded {
+        tracing::info!(
+            disable_auto_update = config.disable_auto_update,
+            dirty_build = !build_info::GIT_DIRTY.is_empty(),
+            "Auto-update opt-out record reconciled (#6664)"
+        );
+    } else {
+        tracing::warn!(
+            disable_auto_update = config.disable_auto_update,
+            dirty_build = !build_info::GIT_DIRTY.is_empty(),
+            "Auto-update opt-out record could not be updated; the reason is on stderr (#6664)"
+        );
+    }
 
     // Register the freenet:// link handler for a managed install whose
     // registration is missing or stale (#5726). This is how installs that
@@ -2140,6 +2177,20 @@ pub(crate) fn format_version_output(
     )
 }
 
+/// Format the key=value stdout emitted by `freenet build-info` (#6748).
+pub(crate) fn format_build_info_output(
+    version: &str,
+    git_commit: &str,
+    git_dirty: &str,
+    build_timestamp: &str,
+    testing: bool,
+    testing_marker: &str,
+) -> String {
+    format!(
+        "version={version}\ngit_commit={git_commit}{git_dirty}\nbuild_timestamp={build_timestamp}\ntesting={testing}\nmarker={testing_marker}\n"
+    )
+}
+
 fn run_node(config_args: ConfigArgs) -> anyhow::Result<()> {
     if config_args.version {
         print!(
@@ -2199,6 +2250,9 @@ fn run_node(config_args: ConfigArgs) -> anyhow::Result<()> {
         // Same reason: the empty-gateways.toml warning (#5552) is recorded by
         // `build()`, which then overwrites the file.
         config.log_ignored_empty_gateways_file();
+        // Same reason: a legacy `compile-isolation = "off"` read as the default,
+        // or a failed config.toml rewrite, is recorded by `build()`.
+        config.log_config_file_notes();
         // UDP-only tuning keys are accepted-and-ignored once legacy UDP is removed.
         config.log_udp_only_settings();
         // The logger is needed before this info which is why it's here instead of above
@@ -2278,12 +2332,31 @@ fn quic_ignore_crash_breaker_from(matches: &clap::ArgMatches) -> Option<bool> {
 }
 
 fn freenet_main() -> anyhow::Result<()> {
+    // #6739: first, so an install that lands while this process runs is always
+    // dated after it; the probation commit uses this to tell a marker that
+    // protects the binary that replaced this process from a stale one.
+    commands::rollback::note_process_start();
     // Parsed in two steps so the node arms can see where a value came from
     // (`quic_ignore_crash_breaker_from`); errors exit as `Cli::parse` does.
     // Decided before parsing, which would reject arguments macOS adds (#6093).
     let argv: Vec<_> = std::env::args_os().collect();
     let app_launch = cfg!(target_os = "macos") && commands::service::is_macos_app_launch(&argv);
     let parser = <Cli as clap::CommandFactory>::command();
+    // #6664: a node start without `--disable-auto-update` clears this binary's
+    // auto-update opt-out record BEFORE parsing, so a start clap rejects (an
+    // argument only a newer release knows, exit 2) cannot leave the record in
+    // place for the post-exit `freenet update` to honour. The record is
+    // written only later, by a running node (`run_network`).
+    if !app_launch {
+        let subcommands: Vec<String> = parser
+            .get_subcommands()
+            .flat_map(|c| std::iter::once(c.get_name()).chain(c.get_all_aliases()))
+            .map(str::to_string)
+            .collect();
+        if commands::auto_update::is_node_start_without_opt_out(&argv, &subcommands) {
+            commands::auto_update::record_auto_update_opt_out(false);
+        }
+    }
     let matches = if app_launch {
         parser.get_matches_from(argv.iter().take(1))
     } else {
@@ -2333,6 +2406,24 @@ fn freenet_main() -> anyhow::Result<()> {
         }
         Some(Command::Uninstall(cmd)) => cmd.run(),
         Some(Command::VerifyRelease(cmd)) => cmd.run(),
+        Some(Command::BuildInfo) => {
+            // Printing `TESTING_FEATURE_MARKER` here keeps its bytes referenced
+            // from `main()`, preventing LTO / `--gc-sections` / Mach-O
+            // `-dead_strip` from dropping the static marker scanned on
+            // cross-compile runners (#6748). Do not drop the `marker=` line.
+            print!(
+                "{}",
+                format_build_info_output(
+                    build_info::VERSION,
+                    build_info::GIT_COMMIT,
+                    build_info::GIT_DIRTY,
+                    build_info::BUILD_TIMESTAMP,
+                    freenet::TESTING_FEATURE,
+                    freenet::TESTING_FEATURE_MARKER,
+                )
+            );
+            Ok(())
+        }
         // Launched by the OS with an untrusted link from any website: no
         // config build (it fetches gateways), no node, no setup wizard.
         Some(Command::Open(cmd)) => cmd.run(cli.config.config_paths.config_dir.as_deref()),
@@ -2346,6 +2437,13 @@ fn freenet_main() -> anyhow::Result<()> {
             rt.block_on(commands::secrets_cmd::run(cfg))
         }
         Some(Command::Network { mut config }) => {
+            // #6700: record this process's version for the post-stop `freenet
+            // update` of the same systemd unit run, which is the binary ON DISK
+            // and so not this one once an install replaces it. Written first,
+            // before anything that can fail, so the record exists for as much
+            // of this process's life as possible. A no-op unless systemd
+            // started this process directly (see `should_record_running_node`).
+            commands::rollback::record_running_node(build_info::VERSION);
             config.mode = Some(OperationMode::Network);
             // `--disable-auto-update` placed BEFORE the subcommand lands in the
             // top-level `cli.config`, which this arm otherwise discards. Merge it
@@ -3165,6 +3263,148 @@ mod tests {
         assert!(auto_update_is_disabled("src/main.rs", true));
     }
 
+    /// The production half of this file, code lines only, so a commented-out
+    /// call cannot satisfy a pin (#6664).
+    fn production_code() -> String {
+        let src = include_str!("freenet.rs").replace("\r\n", "\n");
+        src.split_once(concat!("#[cfg(test)]\n", "mod tests {"))
+            .expect("test module")
+            .0
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The body of the top-level `fn` whose signature starts with `sig`.
+    fn top_level_body(code: &str, sig: &str) -> String {
+        let at = code
+            .find(&format!("\n{sig}"))
+            .unwrap_or_else(|| panic!("`{sig}` not found"));
+        let body = &code[at + 1..];
+        body[..body.find("\n}\n").expect("end of fn")].to_string()
+    }
+
+    /// #6664: a running node writes the auto-update opt-out record only after
+    /// it holds its client API port, so a second start that exits 43 never
+    /// changes it; and it bases the record on `auto_update_is_disabled`, so a
+    /// dirty build (which never self-updates) records it too.
+    #[test]
+    fn the_opt_out_record_is_written_by_the_node_once_it_holds_its_port() {
+        let code = production_code();
+        let run = top_level_body(&code, "async fn run_network(config: Config)");
+        let pos = |needle: &str| {
+            run.find(needle)
+                .unwrap_or_else(|| panic!("run_network no longer contains `{needle}`"))
+        };
+        let existing = pos("check_for_existing_process(&config)?;");
+        let bound = pos("serve_client_api(config.ws_api.clone())");
+        let write =
+            pos("commands::auto_update::record_auto_update_opt_out(auto_update_is_disabled(");
+        assert!(
+            existing < bound && bound < write,
+            "the write must follow the port"
+        );
+        assert_eq!(
+            run.matches("record_auto_update_opt_out(").count(),
+            1,
+            "one write site in run_network"
+        );
+        let call = &run[write..write + run[write..].find(';').expect("end of call")];
+        let call: String = call.split_whitespace().collect();
+        assert!(
+            call.contains(
+                "auto_update_is_disabled(build_info::GIT_DIRTY,config.disable_auto_update,)"
+            ),
+            "the record must follow the same decision as the node's own check: {call}"
+        );
+        // The dirty-build half of that decision.
+        assert!(super::auto_update_is_disabled("-dirty", false));
+        assert!(!super::auto_update_is_disabled("", false));
+
+        // And nowhere else writes it: the early path only ever clears.
+        let main = top_level_body(&code, "fn freenet_main()");
+        let clear = main
+            .find("commands::auto_update::record_auto_update_opt_out(false);")
+            .expect("freenet_main clears the record for a flagless node start");
+        let parse = main.find("parser.get_matches()").expect("parse");
+        assert!(
+            clear < parse,
+            "the clear must run before clap can reject the arguments"
+        );
+        assert_eq!(
+            code.matches("record_auto_update_opt_out(").count(),
+            2,
+            "exactly the early clear and the late write"
+        );
+    }
+
+    /// The pre-parse classifier against the CLI's real subcommands: a typo'd
+    /// or future argument still counts as a node start, and the subcommands
+    /// that start no node are recognised by their real names (#6664).
+    #[test]
+    fn the_pre_parse_node_start_check_uses_the_real_subcommands() {
+        let mut parser = <super::Cli as clap::CommandFactory>::command();
+        // Built, so clap's generated `help` argument is listed too.
+        parser.build();
+        let subs: Vec<String> = parser
+            .get_subcommands()
+            .flat_map(|c| std::iter::once(c.get_name()).chain(c.get_all_aliases()))
+            .map(str::to_string)
+            .collect();
+        let argv = |args: &[&str]| -> Vec<std::ffi::OsString> {
+            std::iter::once("freenet")
+                .chain(args.iter().copied())
+                .map(Into::into)
+                .collect()
+        };
+        let starts = |args: &[&str]| {
+            super::commands::auto_update::is_node_start_without_opt_out(&argv(args), &subs)
+        };
+        assert!(starts(&[]));
+        assert!(starts(&["network"]));
+        assert!(starts(&["local"]));
+        assert!(starts(&["network", "--not-a-flag-yet"]));
+        assert!(!starts(&["network", "--disable-auto-update"]));
+        assert!(!starts(&["--disable-auto-update", "network"]));
+        // The help and version flags print and exit, so they must leave the
+        // record alone. Their spellings come from the real CLI, so renaming
+        // one (or adding a short form) fails here until the scan knows it.
+        let mut info_flags = Vec::new();
+        for id in ["help", "version"] {
+            let arg = parser
+                .get_arguments()
+                .find(|a| a.get_id() == id)
+                .unwrap_or_else(|| panic!("the CLI has no `{id}` argument"));
+            if let Some(short) = arg.get_short() {
+                info_flags.push(format!("-{short}"));
+            }
+            if let Some(long) = arg.get_long() {
+                info_flags.push(format!("--{long}"));
+            }
+        }
+        assert!(info_flags.contains(&"-v".to_string()), "{info_flags:?}");
+        for flag in &info_flags {
+            assert!(!starts(&[flag]), "`{flag}` starts no node");
+            assert!(
+                !starts(&["network", flag]),
+                "`network {flag}` starts no node"
+            );
+        }
+        for sub in [
+            "update",
+            "service",
+            "uninstall",
+            "open",
+            "secrets",
+            "verify-release",
+            "build-info",
+        ] {
+            assert!(subs.iter().any(|s| s == sub), "`{sub}` is a subcommand");
+            assert!(!starts(&[sub]), "`{sub}` starts no node");
+        }
+    }
+
     #[test]
     fn disable_auto_update_flag_honored_before_or_after_subcommand() {
         use super::{Cli, Command};
@@ -3347,6 +3587,43 @@ mod tests {
                 "`{arm}` must take the override from quic_ignore_crash_breaker_from"
             );
         }
+    }
+
+    /// #6700: the `network` arm, the one the systemd units start, records the
+    /// running version for its post-stop run, as its first statement. Without the call the post-stop
+    /// run never knows the stopped process's version, so a crash of a process
+    /// an install replaced is charged to the new version again. Line comments
+    /// are stripped first, so a commented-out call does not satisfy this.
+    #[test]
+    fn the_network_arm_records_the_running_version_for_the_post_stop_run() {
+        let src = strip_line_comments(include_str!("freenet.rs"));
+        let prod = production_region(&src);
+        let arm = braced_block(prod, "Some(Command::Network { mut config }) => {");
+        // The FIRST statement, not merely present: everything before it is time
+        // this process can crash without a record, and a crash then is counted
+        // against whatever version is installed.
+        assert!(
+            squeeze(arm).starts_with(&squeeze(
+                "commands::rollback::record_running_node(build_info::VERSION);"
+            )),
+            "record_running_node must be the first statement of the `network` arm (#6700)"
+        );
+    }
+
+    /// #6739: `freenet_main` records the process start time as its FIRST
+    /// statement. Recorded later, an install landing in between would be dated
+    /// before this process and its marker discarded as stale again. Line
+    /// comments are stripped first, so a commented-out call does not satisfy
+    /// this.
+    #[test]
+    fn freenet_main_records_the_process_start_first() {
+        let src = strip_line_comments(include_str!("freenet.rs"));
+        let prod = production_region(&src);
+        let body = braced_block(prod, "fn freenet_main() -> anyhow::Result<()> {");
+        assert!(
+            squeeze(body).starts_with(&squeeze("commands::rollback::note_process_start();")),
+            "note_process_start must be the first statement of freenet_main (#6739)"
+        );
     }
 
     /// The subcommand's own value wins; the top-level one only fills a gap.
@@ -5510,5 +5787,68 @@ mod tests {
                 "runtime builder must wire {expected}"
             );
         }
+    }
+
+    #[test]
+    fn build_info_subcommand_parses_and_does_not_clear_auto_update_opt_out() {
+        use clap::{CommandFactory, Parser};
+        use std::ffi::OsString;
+
+        let parser = super::Cli::command();
+        let build_info_cmd = parser
+            .get_subcommands()
+            .find(|c| c.get_name() == "build-info")
+            .expect("hidden build-info subcommand must appear in parser.get_subcommands()");
+        assert!(
+            build_info_cmd.is_hide_set(),
+            "build-info must stay hidden from everyday --help output"
+        );
+        let subcommands: Vec<String> = parser
+            .get_subcommands()
+            .flat_map(|c| std::iter::once(c.get_name()).chain(c.get_all_aliases()))
+            .map(str::to_string)
+            .collect();
+
+        let argv: Vec<OsString> = ["freenet", "build-info"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        assert!(
+            !super::commands::auto_update::is_node_start_without_opt_out(&argv, &subcommands),
+            "freenet build-info must not clear the auto-update opt-out record"
+        );
+
+        let cli = super::Cli::try_parse_from(["freenet", "build-info"])
+            .expect("freenet build-info must parse cleanly");
+        assert!(matches!(cli.command, Some(super::Command::BuildInfo)));
+
+        let out = super::format_build_info_output(
+            "0.2.174",
+            "abc123def456",
+            "-dirty",
+            "2026-12-09T00:00:00Z",
+            freenet::TESTING_FEATURE,
+            freenet::TESTING_FEATURE_MARKER,
+        );
+        assert!(out.lines().any(|l| l == "version=0.2.174"), "{out}");
+        assert!(
+            out.lines().any(|l| l == "git_commit=abc123def456-dirty"),
+            "{out}"
+        );
+        assert!(
+            out.lines()
+                .any(|l| l == "build_timestamp=2026-12-09T00:00:00Z"),
+            "{out}"
+        );
+        let expected_testing = format!("testing={}", cfg!(feature = "testing"));
+        assert!(
+            out.lines().any(|l| l == expected_testing),
+            "build-info output missing `{expected_testing}`:\n{out}"
+        );
+        let expected_marker = format!("marker={}", freenet::TESTING_FEATURE_MARKER);
+        assert!(
+            out.lines().any(|l| l == expected_marker),
+            "build-info output missing `{expected_marker}`:\n{out}"
+        );
     }
 }

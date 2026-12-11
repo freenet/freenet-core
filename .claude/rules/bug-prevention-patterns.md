@@ -273,8 +273,10 @@ red test is to look at the diff.
 while the test is holding a path to it, and the child fails to spawn with
 `NotFound` — nothing to do with the code under test. In `crates/core` this is
 `wasm_runtime::engine::wasmtime_engine::tests::{test_instance_virtual_memory_reservation_bounded_3986,
-test_store_refresh_reduces_vm_maps}`, which re-run themselves as subprocesses to
-measure VM maps in isolation. The binary crate has more since #5799, which
+test_store_refresh_reduces_vm_maps, delegate_store_refreshes_every_instance_and_bounds_vm_size,
+delegate_rlimit_as_fallback_runs_in_constrained_subprocess}`, which re-run
+themselves as subprocesses to measure VM maps or `RLIMIT_AS` in isolation. The
+binary crate has more since #5799, which
 re-exec the test binary instead of forking so a child inherits no other test's
 file lock: `commands::service::tests::wrapper_lock_is_exclusive` (runs its
 assertions in a re-executed child), the `commands::rollback::tests::LockHelper`
@@ -295,7 +297,7 @@ Failed to spawn subprocess: Os { code: 2, kind: NotFound, ... }
 Not reachable in CI, which does not run concurrent cargo against one target dir.
 It is routine on a workstation running several agents, where a second `cargo
 clippy`, `cargo build` or `cargo test` in another shell is enough. **Before
-investigating a failure in these two, check whether anything else was
+investigating a failure in these subprocess tests, check whether anything else was
 building**, and re-run them with the target dir to yourself; they pass in an
 isolated run. Same species as the row above — a property of how the suite is
 run, misread as a property of what it tests.
@@ -1224,11 +1226,18 @@ data ramp reached 100%, the fleet upload/download ratio read 2.41.
 
 Fix shape: `recycle::PathReport::report` feeds the connection's authenticated
 stream-read byte count (`ConnRanges::read_bytes`) into
-`TransportMetrics::record_quic_received`. Do NOT use quinn's `udp_rx`: it is
+`TransportMetrics::record_quic_received` (skipping per-peer attribution once
+`quinn::Connection::close_reason()` is set, and on drop). Do NOT use quinn's `udp_rx`: it is
 incremented before decryption, so a datagram with a live connection ID and bad
 ciphertext inflates it (#3999). The cost is a unit difference: payload only, not
 the whole datagram the sent side counts (about 4% on a bulk transfer, more for
 ack-only traffic). Never call `record_packet_received` for QUIC (double count).
+Teardown cleanup is RAII-guarded via `TransportMetrics::track_peer`
+(`PeerStatsGuard`) on UDP handshakes/`RemoteConnection`, QUIC
+dials/accepts/`QuicConnection`, and `ConnectionEntry`: dropping the last guard
+for a peer removes its `per_peer_stats` slot and fences it against late
+in-flight updates (such as quinn's async `CONNECTION_CLOSE`) until a new session
+starts.
 Audit question when adding a transport: *for each direction, where is it
 metered, and is it the same layer?* Pinned by
 `received_wire_bytes_count_only_authenticated_reads` (real path lifecycle, forged

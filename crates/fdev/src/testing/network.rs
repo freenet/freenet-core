@@ -379,6 +379,15 @@ async fn handle_incoming_messages(
     Ok(())
 }
 
+const MAX_ERROR_PREVIEW_CHARS: usize = 256;
+
+fn bounded_text_preview(text: &str) -> String {
+    match text.char_indices().nth(MAX_ERROR_PREVIEW_CHARS) {
+        None => text.to_owned(),
+        Some((byte_idx, _)) => format!("{}...", &text[..byte_idx]),
+    }
+}
+
 async fn process_message(message: Message, supervisor: &Arc<Supervisor>) -> anyhow::Result<()> {
     match message {
         Message::Binary(bytes) => {
@@ -387,11 +396,31 @@ async fn process_message(message: Message, supervisor: &Arc<Supervisor>) -> anyh
             handle_peer_message(peer_msg, supervisor).await
         }
         Message::Text(error_msg) => {
-            tracing::error!("Received error message: {:?}", error_msg);
+            let preview = bounded_text_preview(&error_msg);
+            tracing::error!(
+                len = error_msg.len(),
+                preview = %preview,
+                "Received error message"
+            );
             Ok(())
         }
-        _ => {
-            tracing::error!("Received unexpected message: {:?}", message);
+        other => {
+            let (kind, len, close_code) = match &other {
+                Message::Ping(b) => ("Ping", b.len(), None),
+                Message::Pong(b) => ("Pong", b.len(), None),
+                Message::Close(frame) => (
+                    "Close",
+                    frame.as_ref().map_or(0, |f| f.reason.len()),
+                    frame.as_ref().map(|f| f.code),
+                ),
+                Message::Text(_) | Message::Binary(_) => unreachable!(),
+            };
+            tracing::error!(
+                kind,
+                len,
+                ?close_code,
+                "Received unexpected WebSocket message"
+            );
             Ok(())
         }
     }
@@ -404,7 +433,7 @@ async fn handle_peer_message(
     match peer_msg {
         PeerMessage::Event(event) => {
             // TODO: Implement actual event handling logic here.
-            tracing::info!("Received event: {:?}", event);
+            tracing::info!(event_bytes = event.len(), "Received event");
             Ok(())
         }
         // Handle Status messages.
@@ -674,5 +703,17 @@ mod tests {
             !prod.contains("set_var("),
             "production code in testing/network.rs must not call env::set_var"
         );
+    }
+
+    #[test]
+    fn bounded_text_preview_caps_ascii_and_multibyte_utf8() {
+        assert_eq!(bounded_text_preview("short"), "short");
+        let exact = "a".repeat(MAX_ERROR_PREVIEW_CHARS);
+        assert_eq!(bounded_text_preview(&exact), exact);
+
+        let long_utf8 = "é".repeat(MAX_ERROR_PREVIEW_CHARS + 50);
+        let preview = bounded_text_preview(&long_utf8);
+        assert!(preview.ends_with("..."));
+        assert_eq!(preview.chars().count(), MAX_ERROR_PREVIEW_CHARS + 3);
     }
 }

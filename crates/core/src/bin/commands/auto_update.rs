@@ -69,8 +69,8 @@ pub const EXIT_CODE_UPDATE_NEEDED: i32 = 42;
 /// If the panic comes only after 300 s or more of runtime, every run resets
 /// the in-process wrapper's failure count, so the count never reaches 3: the
 /// wrapper never gives up, restarts the node after its initial backoff each
-/// time, and runs `freenet update` for a 46 only while a probation marker
-/// exists.
+/// time, and runs `freenet update` for a 46 only while an unexpired
+/// probation marker exists.
 ///
 /// Not in the systemd unit's `SuccessExitStatus`, so the journal shows a
 /// failure; that list does not change the start limit, which counts every
@@ -181,6 +181,239 @@ pub(crate) const LOCKOUT_RETRY_FILE: &str = "update_lockout_retry";
 
 /// The install-failure lockout counter (#3934).
 pub(crate) const UPDATE_FAILURES_FILE: &str = "update_failures";
+
+/// The record of which binaries' nodes were last started with auto-update
+/// disabled (#6664), in [`state_dir`]. `--disable-auto-update` reaches only
+/// `freenet network`; the `freenet update` every supervisor runs after the
+/// node exits never sees it, so this is how that run learns the operator
+/// opted out.
+///
+/// It holds a SET of binaries, so two installations sharing a state directory
+/// keep separate opt-outs. Its lifecycle, from `freenet_main` and
+/// `run_network` in `bin/freenet.rs`:
+///
+/// - **Removed early.** Before argument parsing, any start of a node (`network`,
+///   `local`, or no subcommand) whose arguments do not contain
+///   `--disable-auto-update` removes this binary's entry. A start that then
+///   fails, even one clap rejects, can never leave a stale opt-out behind.
+///   Two starts are not recognised this early (a macOS app launch, which
+///   Finder gives its own arguments, and a flag value that spells a
+///   subcommand); their node reconciles late like every node, so one of them
+///   that fails before holding its port leaves the entry in place.
+/// - **Written late.** Only once a network node has bound its client API port,
+///   so a second start that loses to a running node (exit 43) never writes.
+///   Written when auto-update is disabled for the node
+///   (`auto_update_is_disabled`: the flag or a dirty build), removed otherwise.
+///
+/// Readers honour it only for their own binary. Anything else, including an
+/// absent, unreadable or corrupt record, means NOT opted out: this record can
+/// only ever hold an update back, so every doubt resolves towards updating.
+/// To clear a stale one by hand, delete the file.
+pub(crate) const AUTO_UPDATE_OPT_OUT_FILE: &str = "auto_update_opt_out.json";
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct AutoUpdateOptOut {
+    /// The binaries opted out, each canonicalised.
+    exes: Vec<PathBuf>,
+}
+
+/// `exe` canonicalised, or as given when that fails (a deleted or moved
+/// binary): the comparison then falls back to the literal path.
+fn canonical_exe(exe: &std::path::Path) -> PathBuf {
+    fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf())
+}
+
+/// The record in `dir`: `None` when there is none, `Some(Err)` when there is
+/// one that cannot be read or parsed.
+fn read_opt_out_at(dir: &std::path::Path) -> Option<Result<AutoUpdateOptOut>> {
+    let raw = match fs::read(dir.join(AUTO_UPDATE_OPT_OUT_FILE)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(Err(e.into())),
+        Ok(raw) => raw,
+    };
+    Some(serde_json::from_slice(&raw).map_err(Into::into))
+}
+
+/// Whether the node running as `exe` last started with auto-update disabled,
+/// per the record in `dir`. False unless a well-formed record lists `exe`.
+pub(crate) fn auto_update_opted_out_at(dir: &std::path::Path, exe: &std::path::Path) -> bool {
+    let Some(Ok(record)) = read_opt_out_at(dir) else {
+        return false;
+    };
+    let exe = canonical_exe(exe);
+    record
+        .exes
+        .iter()
+        .any(|listed| !listed.as_os_str().is_empty() && canonical_exe(listed) == exe)
+}
+
+/// Whether this binary's node last started with auto-update disabled. False
+/// when there is no state directory or the running binary cannot be found.
+pub(crate) fn auto_update_opted_out() -> bool {
+    match (state_dir(), std::env::current_exe()) {
+        (Some(dir), Ok(exe)) => auto_update_opted_out_at(&dir, &exe),
+        _ => false,
+    }
+}
+
+/// Add `exe` to the record in `dir` when `disabled`, otherwise take it out,
+/// leaving other binaries' entries alone. A record that cannot be read or
+/// parsed lists nothing anyone may rely on, so it is replaced (or, when
+/// removing, deleted). Run under the record lock, so two nodes starting at
+/// once cannot lose each other's entries.
+pub(crate) fn record_auto_update_opt_out_at(
+    dir: &std::path::Path,
+    exe: &std::path::Path,
+    disabled: bool,
+) -> Result<()> {
+    // Clearing a record that is not there is the common case (every flagless
+    // start, before argument parsing), so it touches no lock and creates no
+    // directory. Anything at the path, even a dangling link or a directory,
+    // goes through the locked removal below.
+    if !disabled
+        && matches!(
+            fs::symlink_metadata(dir.join(AUTO_UPDATE_OPT_OUT_FILE)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        )
+    {
+        return Ok(());
+    }
+    super::rollback::with_record_lock(dir, || {
+        let path = dir.join(AUTO_UPDATE_OPT_OUT_FILE);
+        let exe = canonical_exe(exe);
+        let mut record = match read_opt_out_at(dir) {
+            None if !disabled => return Ok(()),
+            None => AutoUpdateOptOut::default(),
+            Some(Ok(record)) => record,
+            Some(Err(_)) if disabled => AutoUpdateOptOut::default(),
+            Some(Err(_)) => return remove_record_path(&path),
+        };
+        let before = record.exes.len();
+        record
+            .exes
+            .retain(|listed| !listed.as_os_str().is_empty() && canonical_exe(listed) != exe);
+        if disabled {
+            record.exes.push(exe);
+        } else if record.exes.len() == before {
+            return Ok(());
+        }
+        if record.exes.is_empty() {
+            return remove_record_path(&path);
+        }
+        super::rollback::atomic_write_record(&path, &serde_json::to_vec(&record)?)
+    })
+}
+
+/// Remove whatever is at `path`, including a directory in its place, since
+/// anything left there is a record a reader must not trust.
+fn remove_record_path(path: &std::path::Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) if path.is_dir() => Ok(fs::remove_dir_all(path)?),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// [`record_auto_update_opt_out_at`] for this binary. Best-effort: a failure
+/// goes to stderr, which every supervisor captures, because the early removal
+/// runs before the logger exists. Failing to WRITE the record only means the
+/// post-exit update does not honour the opt-out (the behaviour before #6664).
+/// Failing to REMOVE one is the case that could hold back a node that has not
+/// opted out, so it says so plainly.
+///
+/// Returns whether the record now says what was asked. The node logs the
+/// result once its logger exists, so the log file does not report success
+/// for a write that failed.
+pub(crate) fn record_auto_update_opt_out(disabled: bool) -> bool {
+    let Some(dir) = state_dir() else {
+        if disabled {
+            eprintln!(
+                "freenet: no updater state directory, so the post-exit update cannot see that \
+                 auto-update is disabled (#6664)"
+            );
+        }
+        return false;
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("freenet: cannot locate this binary to record the auto-update opt-out: {e}");
+            return false;
+        }
+    };
+    let result = record_auto_update_opt_out_at(&dir, &exe, disabled);
+    if let Err(e) = &result {
+        if disabled {
+            eprintln!(
+                "freenet: could not record the auto-update opt-out in {} ({e:#}); the update a \
+                 supervisor runs after this node exits will not honour it (#6664)",
+                dir.display()
+            );
+        } else {
+            eprintln!(
+                "freenet: ERROR: could not remove this binary from the auto-update opt-out \
+                 record {} ({e:#}); until it is removed, the update a supervisor runs after this \
+                 node exits will not install releases. Delete the file by hand (#6664)",
+                dir.join(AUTO_UPDATE_OPT_OUT_FILE).display()
+            );
+        }
+    }
+    result.is_ok()
+}
+
+/// Whether `args` (the full argv, program name first) start a node without
+/// `--disable-auto-update`, decided BEFORE argument parsing so that a start
+/// clap rejects still clears this binary's opt-out (#6664). `subcommands` is
+/// every subcommand name and alias the CLI defines.
+///
+/// Deliberately coarse, and wrong only in the direction of clearing the
+/// opt-out, which can never stop an update. Only the arguments before a `--`
+/// are looked at, since `--` ends option parsing; then:
+/// - the exact token `--disable-auto-update` means not a flagless start. Any
+///   other spelling (`--disable-auto-update=false`, which clap rejects because
+///   the flag takes no value) does not, so such a start still clears, and a
+///   node that really is opted out writes its entry back once it runs;
+/// - the help flags (`-h`, `--help`) start no node anywhere, so they leave
+///   the record alone. The version flags (`-v`, `--version`) do so only when
+///   no subcommand follows them: `freenet -v` and `freenet network -v` print
+///   the version, but `freenet -v network` runs a node, because the `network`
+///   and `local` arms use their own arguments and drop the top-level ones;
+/// - otherwise the FIRST argument that names a subcommand decides: `network`
+///   or `local` start a node, any other (`update`, `service`, `help`, ...)
+///   does not, and none at all is the bare `freenet` node start. A flag value
+///   that happens to spell a subcommand (`--id update network`) therefore
+///   reads as not a node start; the node still reconciles the record once it
+///   holds its port.
+pub(crate) fn is_node_start_without_opt_out(
+    args: &[std::ffi::OsString],
+    subcommands: &[String],
+) -> bool {
+    let args: Vec<std::borrow::Cow<'_, str>> = args
+        .iter()
+        .skip(1)
+        .map(|a| a.to_string_lossy())
+        .take_while(|a| a.as_ref() != "--")
+        .collect();
+    let names_subcommand = |a: &str| a == "help" || subcommands.iter().any(|s| s == a);
+    let first_subcommand = args.iter().position(|a| names_subcommand(a));
+    let opt_out_or_info = |at: usize, a: &str| match a {
+        "--disable-auto-update" | "-h" | "--help" => true,
+        "-v" | "--version" => !matches!(first_subcommand, Some(sub) if sub > at),
+        _ => false,
+    };
+    if args
+        .iter()
+        .enumerate()
+        .any(|(at, a)| opt_out_or_info(at, a))
+    {
+        return false;
+    }
+    match first_subcommand {
+        None => true,
+        Some(sub) => matches!(args[sub].as_ref(), "network" | "local"),
+    }
+}
 
 /// Non-API "latest release" URL (#5102).
 ///
@@ -4464,6 +4697,27 @@ mod tests {
         );
     }
 
+    /// The compile worker is this binary re-run with a hidden argument, so
+    /// `run_compile_worker_if_requested()` must be the first statement of
+    /// `main`, before logging or any config build: it is also what records that
+    /// this binary can serve as a worker, and without it the default
+    /// `compile-isolation` mode silently runs as `off` (see `compile_worker.rs`).
+    /// Comment lines are skipped, so commenting the call out fails this pin.
+    #[test]
+    fn compile_worker_entry_point_is_the_first_statement_of_main() {
+        let src = include_str!("../freenet.rs").replace("\r\n", "\n");
+        let body = fn_body(&src, "fn main() {");
+        let first = body
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with("//"))
+            .expect("main has a statement");
+        assert_eq!(
+            first, "freenet::run_compile_worker_if_requested();",
+            "the first statement of main must be the compile worker entry point"
+        );
+    }
+
     /// Slice out a function body: from `signature` to the function's closing
     /// brace (the next `\n}\n`, i.e. a `}` at column 0).
     ///
@@ -6449,6 +6703,277 @@ mod update_state_summary_tests {
                 summary[key].as_str().unwrap().chars().count(),
                 SUMMARY_TEXT_MAX_CHARS,
                 "{key}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod auto_update_opt_out_tests {
+    //! #6664: the record that tells a supervisor-run `freenet update` the
+    //! node was started with auto-update disabled. It can only ever hold an
+    //! update back, so everything short of a well-formed record listing this
+    //! binary must read as NOT opted out.
+    use super::*;
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    fn record(dir: &Path) -> PathBuf {
+        dir.join(AUTO_UPDATE_OPT_OUT_FILE)
+    }
+
+    fn binary(dir: &Path, name: &str) -> PathBuf {
+        let exe = dir.join(name);
+        fs::write(&exe, b"bin").unwrap();
+        exe
+    }
+
+    #[test]
+    fn a_start_with_auto_update_off_records_it_and_one_with_it_on_clears_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let exe = binary(dir, "freenet");
+        assert!(!auto_update_opted_out_at(dir, &exe), "nothing recorded yet");
+
+        record_auto_update_opt_out_at(dir, &exe, true).unwrap();
+        assert!(auto_update_opted_out_at(dir, &exe));
+        // Refreshed on every start: writing again neither fails nor duplicates.
+        record_auto_update_opt_out_at(dir, &exe, true).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(record(dir)).unwrap()).unwrap();
+        assert_eq!(raw["exes"].as_array().map(Vec::len), Some(1));
+
+        record_auto_update_opt_out_at(dir, &exe, false).unwrap();
+        assert!(!record(dir).exists(), "the last entry gone, the file goes");
+        assert!(!auto_update_opted_out_at(dir, &exe));
+        record_auto_update_opt_out_at(dir, &exe, false).unwrap();
+        assert!(!record(dir).exists(), "clearing nothing creates nothing");
+    }
+
+    /// Clearing when there is no record does no I/O: no lock file and no
+    /// state directory appear.
+    #[test]
+    fn clearing_nothing_creates_no_directory_or_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("not-yet-created");
+        let exe = binary(tmp.path(), "freenet");
+        record_auto_update_opt_out_at(&dir, &exe, false).unwrap();
+        assert!(
+            !dir.exists(),
+            "clearing nothing must not create the state dir"
+        );
+        let empty = tmp.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        record_auto_update_opt_out_at(&empty, &exe, false).unwrap();
+        assert_eq!(
+            fs::read_dir(&empty).unwrap().count(),
+            0,
+            "clearing nothing must not take the record lock"
+        );
+    }
+
+    /// A start the pre-parse scan does not recognise skips the early clear;
+    /// the running node's late write with the flag off must then clear it.
+    #[test]
+    fn the_late_write_clears_what_the_early_scan_missed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let exe = binary(dir, "freenet");
+        record_auto_update_opt_out_at(dir, &exe, true).unwrap();
+        let start = argv(&["--id", "update", "network"]);
+        assert!(
+            !is_node_start_without_opt_out(&start, &subs()),
+            "this start is one the early scan misses"
+        );
+        assert!(
+            auto_update_opted_out_at(dir, &exe),
+            "so nothing cleared yet"
+        );
+        record_auto_update_opt_out_at(dir, &exe, false).unwrap();
+        assert!(!auto_update_opted_out_at(dir, &exe));
+    }
+
+    #[test]
+    fn two_installations_sharing_a_state_directory_keep_separate_opt_outs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let a = binary(dir, "freenet-a");
+        let b = binary(dir, "freenet-b");
+        record_auto_update_opt_out_at(dir, &a, true).unwrap();
+        record_auto_update_opt_out_at(dir, &b, true).unwrap();
+        assert!(auto_update_opted_out_at(dir, &a));
+        assert!(auto_update_opted_out_at(dir, &b));
+
+        record_auto_update_opt_out_at(dir, &a, false).unwrap();
+        assert!(
+            !auto_update_opted_out_at(dir, &a),
+            "a cleared its own entry"
+        );
+        assert!(auto_update_opted_out_at(dir, &b), "b's entry survives");
+
+        // A binary that never opted out clears nothing of b's.
+        let c = binary(dir, "freenet-c");
+        record_auto_update_opt_out_at(dir, &c, false).unwrap();
+        assert!(auto_update_opted_out_at(dir, &b));
+        assert!(!auto_update_opted_out_at(dir, &c));
+    }
+
+    #[test]
+    fn the_record_matches_the_binary_however_it_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let exe = binary(dir, "freenet");
+        record_auto_update_opt_out_at(dir, &exe, true).unwrap();
+        assert!(auto_update_opted_out_at(
+            dir,
+            &dir.join(".").join("freenet")
+        ));
+        #[cfg(unix)]
+        {
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&exe, &link).unwrap();
+            assert!(auto_update_opted_out_at(dir, &link));
+            // And removal through the link removes the same entry.
+            record_auto_update_opt_out_at(dir, &link, false).unwrap();
+            assert!(!auto_update_opted_out_at(dir, &exe));
+        }
+    }
+
+    #[test]
+    fn anything_but_a_well_formed_record_listing_this_binary_is_not_opted_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let exe = binary(dir, "freenet");
+        let exe_json = serde_json::to_string(&canonical_exe(&exe)).unwrap();
+        for body in [
+            String::new(),
+            "disable-auto-update".into(),
+            "{}".into(),
+            "null".into(),
+            r#"{"exes":[]}"#.into(),
+            r#"{"exes":[""]}"#.into(),
+            r#"{"exes":7}"#.into(),
+            r#"{"exes":["/nonexistent/other/freenet"]}"#.into(),
+            // The shape before the set: one binary, a different key.
+            format!(r#"{{"exe":{exe_json}}}"#),
+            "\u{0}\u{1}garbage".into(),
+        ] {
+            fs::write(record(dir), &body).unwrap();
+            assert!(!auto_update_opted_out_at(dir, &exe), "{body:?}");
+        }
+        fs::remove_file(record(dir)).unwrap();
+        fs::create_dir(record(dir)).unwrap();
+        assert!(!auto_update_opted_out_at(dir, &exe), "unreadable");
+        let empty = tempfile::tempdir().unwrap();
+        assert!(!auto_update_opted_out_at(empty.path(), &exe), "absent");
+        // Control: the same binary IS opted out by a well-formed record.
+        fs::remove_dir(record(dir)).unwrap();
+        fs::write(record(dir), format!(r#"{{"exes":[{exe_json}]}}"#)).unwrap();
+        assert!(auto_update_opted_out_at(dir, &exe), "control");
+    }
+
+    #[test]
+    fn clearing_removes_a_corrupt_or_unreadable_record_and_writing_replaces_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let exe = binary(dir, "freenet");
+        fs::write(record(dir), "garbage").unwrap();
+        record_auto_update_opt_out_at(dir, &exe, false).unwrap();
+        assert!(!record(dir).exists(), "corrupt record");
+        fs::create_dir(record(dir)).unwrap();
+        record_auto_update_opt_out_at(dir, &exe, false).unwrap();
+        assert!(!record(dir).exists(), "directory in its place");
+        fs::write(record(dir), "garbage").unwrap();
+        record_auto_update_opt_out_at(dir, &exe, true).unwrap();
+        assert!(
+            auto_update_opted_out_at(dir, &exe),
+            "rewritten over garbage"
+        );
+    }
+
+    fn argv(args: &[&str]) -> Vec<OsString> {
+        std::iter::once("freenet")
+            .chain(args.iter().copied())
+            .map(OsString::from)
+            .collect()
+    }
+
+    fn subs() -> Vec<String> {
+        [
+            "network",
+            "local",
+            "service",
+            "update",
+            "uninstall",
+            "open",
+            "secrets",
+            "verify-release",
+            "build-info",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    #[test]
+    fn node_starts_without_the_flag_are_recognised_before_parsing() {
+        for args in [
+            &[][..],
+            &["network"],
+            &["local"],
+            &["network", "--an-option-only-a-newer-release-knows"],
+            &["--config-dir", "/x", "network"],
+            &["--is-gateway"],
+            // Not clearly another subcommand, so a node start.
+            &["networkk"],
+            // Not the flag: clap rejects a value on it, and the start clears.
+            &["network", "--disable-auto-update=false"],
+            &["network", "--disable-auto-update=true"],
+            // After `--` nothing is an option.
+            &["network", "--", "--disable-auto-update"],
+            &["--", "--version"],
+            // A version flag before the subcommand is dropped: a node runs.
+            &["-v", "network"],
+            &["--version", "network"],
+            &["-v", "local"],
+            // `-V` is not this CLI's version flag.
+            &["network", "-V"],
+        ] {
+            assert!(
+                is_node_start_without_opt_out(&argv(args), &subs()),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opt_outs_info_flags_and_other_subcommands_are_not() {
+        for args in [
+            &["network", "--disable-auto-update"][..],
+            &["--disable-auto-update", "network"],
+            &["--disable-auto-update"],
+            &["--version"],
+            &["-v"],
+            &["network", "-v"],
+            &["--help"],
+            &["network", "-h"],
+            // Help is honoured wherever it appears.
+            &["-h", "network"],
+            &["--help", "local"],
+            &["network", "--version"],
+            &["update"],
+            &["update", "--force"],
+            &["service", "install"],
+            &["help"],
+            &["help", "network"],
+            &["secrets", "status"],
+            &["--config-dir", "/x", "uninstall"],
+            // A flag value spelled as a subcommand reads as that subcommand.
+            &["--config-dir", "update", "network"],
+            &["--id", "update", "network"],
+        ] {
+            assert!(
+                !is_node_start_without_opt_out(&argv(args), &subs()),
+                "{args:?}"
             );
         }
     }

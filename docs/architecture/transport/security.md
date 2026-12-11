@@ -58,7 +58,7 @@ Alice                                                Bob
 
 ✅ **Authentication**
 - AEAD tags on every packet (128-bit)
-- Intro packets prove possession of private key
+- Intro packets decrypt only under the recipient's private key; a non-contributory X25519 shared secret is refused (RFC 7748 section 6.1)
 - Failed authentication → packet dropped
 
 ✅ **Integrity**
@@ -170,10 +170,17 @@ Alice                                                Bob
 
 ### DoS Protection
 
-**Rate Limiting on Asymmetric Operations:**
-- Minimum 1 second between intro packet decryption attempts per source IP
-- Prevents crypto exhaustion attacks
+**Bounds on Asymmetric Operations (gateway intros):**
+- A global decrypt bucket, 400 per second with a burst of 100, before any X25519 decrypt
+- A sender group (IPv4 address, IPv6 /64) that caused 32 decrypts in 10 s is demoted: it may use the upper half of the bucket, and one token per second below it
+- During the restart ramp an intro arriving once the window's slots are taken is refused before decrypt, and each sender group takes at most half of each window (at least one slot), demoted or not; a group can therefore be refused for the rest of a window
+- At most 1024 pending handshakes; at the limit the oldest is evicted
+- Restart intros on an established session, and intros from an address recently refused for its version: at most one per second per IP:port, then the bounds above. A restart intro starts a handshake beside the session, which is kept until that handshake is authenticated; a repeat of the same intro is answered by the pending restart handshake, and an intro carrying a different key replaces it (an intro from such an address that would not reach the gateway intro path, because the node is not a gateway or holds a live state for the address, takes a decrypt token instead and is routed as usual once compatible)
 - Expired entries cleaned up every 60 seconds
+
+**Limits of these bounds:**
+- Grouping is by source address. Intros whose source addresses are not the sender's own get no grouping; for them only the global decrypt bucket and the pending-handshake limit apply.
+- With the bucket at 400 handshakes per second, a pending handshake is evicted only after about (1024 - 100) / 400 = 2.3 s of newer ones. That is a best case under saturation, not a guarantee: a joiner whose handshake takes longer to complete can be evicted and has to retry.
 
 **Purpose:** X25519 operations are more expensive than symmetric crypto, so rate limiting prevents attackers from overwhelming the node with handshake attempts.
 
@@ -304,7 +311,7 @@ Alice                                                Bob
 
 **Metrics to Monitor:**
 - Failed decryption rate (indicates tampering or key mismatch)
-- Intro packet rate per IP (DoS detection)
+- Gateway intro refusals by cause (`gw_intro_bucket_drops`, `gw_intro_demotion_denials`, `gw_ramp_window_full_refusals`, `gw_ramp_group_share_refusals`, `gw_ramp_refusals_after_decrypt`, `gw_intro_no_session_key`) and pending-handshake evictions (`gw_handshake_evictions`)
 - Connection rejections due to version mismatch
 - Unexpected disconnections (may indicate MITM attempts)
 

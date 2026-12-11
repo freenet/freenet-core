@@ -172,6 +172,9 @@ NEVER add a wait to: the listener loop, the handshake tasks
 polling recv), or anything inside PeerConnection::recv (ACKs, Pong, receipts,
 retransmits, ack_ok). recv is a cancellable select! branch that changes state
 before it sends (answered_connection_ack, receipts taken before the NoOp).
+The one wait on another task's queue in the listener loop is its hand-over to
+the event loop's conn_events (hand_over_conn_event in p2p_protoc.rs), which
+must keep servicing the outbound queue rx while it waits.
 
 Unpaced debt is capped at DEBT_LIMIT (1 s at the cap); the rest is forgiven
 (sent uncharged) and counted. Over any interval ending at a paced send the
@@ -284,6 +287,23 @@ sent_packet_tracker::held_cap_debt_cannot_stop_abandonment.
 ### Flight-size release invariant (issue #4345)
 
 ```
+Charge-side invariant (issue #5852):
+  - Every tracked UDP send (`packet_sending_paced` on both `Either::Left` and
+    `Either::Right`, and `UdpSender::send_tracked`) MUST call
+    `on_send_with_token(packet_size)` immediately before `report_sent_tagged`,
+    outside `sent_tracker.lock()`, with no `.await` between them, and ONLY
+    after `socket.send_to` / `send_to_paced` succeeds.
+  - Never pre-charge before serialization or `send_to`: serialization errors,
+    transient `send_to` errors, and dropped/cancelled futures then leave zero
+    bytes charged and do not mutate BBR's `delivery_sampler`.
+  - On `packet_sending_paced`'s `Either::Right` split-receipts branch, charging
+    right after the payload datagram succeeds (and before `send_untracked_receipts`)
+    ensures that if a trailing receipt `NoOp` fails, the sent payload stays
+    charged once and tracked once, avoiding both leaks and double-releases.
+  - Charging before `sent_tracker.lock()` establishes happens-before to any
+    concurrent ACK, abandon, or `drop_stream` release (even with `Relaxed`
+    flightsize atomics in LEDBAT/FixedRate).
+
 Flight size has THREE release paths. ACK is the normal one; the other two
 exist so a stream whose ACKs never arrive (lossy path / starved reverse-ACK
 channel) cannot pin flight size at cwnd and stall every subsequent stream
@@ -412,9 +432,11 @@ plus `egress_bytes`, `egress_bytes_waited`, `egress_wait_us_sum` / `_max`,
 `egress_debt_forgiven_bytes`; all zero without
 `total-bandwidth-limit`), QUIC upgrade control messages received
 (`upgrade_control_received`), Decline replies held back
-(`upgrade_decline_suppressed`) and hole-punch handshake packets dropped,
-one count per packet, because they were not encrypted under the attempt's
-inbound session key (`handshake_unauthenticated_dropped`), QUIC endpoint deaths
+(`upgrade_decline_suppressed`) and handshake-completion packets
+(hole-punch, or the ack wait after answering an intro: a gateway admitting a
+joiner, or a peer accepting a restarted peer) dropped, one count per
+packet, because they were not encrypted under the attempt's inbound
+session key (`handshake_unauthenticated_dropped`), QUIC endpoint deaths
 (`quic_endpoint_down`), panics the QUIC socket adapter caught
 (`quic_adapter_panicked`, once per endpoint; the process keeps running
 and no breaker state is left), QUIC crash-loop breaker trips at startup
@@ -449,7 +471,12 @@ dropped unanswered past the per-CONNECT cap on refused acceptors,
 that removed native demotion; the keys stay because the snapshot JSON is
 additive and older nodes still report them),
 `connect_native_admission_refused` for each native setup it did not admit as
-acceptor (deciding UDP instead),
+acceptor, `connect_native_refused_decided_udp` for each of those it decided
+UDP for instead (all of them while UDP exists), and
+`connect_native_setup_declined` for each time, without UDP, it declined a
+joiner for that reason so the CONNECT went on or was rejected (#6615;
+always 0 while UDP exists, and counted again when a retried request is
+declined again),
 `connect_native_admission_control_dropped` for each control pair it left out
 of the arms as acceptor for lack of setup room,
 `connect_native_rescued_by_udp_{joiner,acceptor}` for each UDP dial that
@@ -561,6 +588,9 @@ handshake; `native` is a QUIC-native join, counted by a gateway when its
 native dial gives a connection (zero in production until native connects
 are on). It is not a `KnownShadowRollup`: its admission and drop
 counts are in the per-type `tel_t` row like any other event.
+`scripts/gateway_joins_below_floor.sh` reads `gateway_joins` for the
+minimum-compatible-version raise procedure in docs/RELEASING.md; a Rust test in
+`join_versions.rs` pins the names it depends on.
 
 ### Shadow demand / queue / OS-counter / class telemetry (Phase 1.6)
 
@@ -646,7 +676,7 @@ NAT traversal:
   1. Send multiple intro packets — `NAT_TRAVERSAL_MAX_ATTEMPTS` (40 in release builds, 10 under `cfg(test)`) at a ~250 ms cadence (200 ms receive wait + 50 ms `INITIAL_INTERVAL`), capped by a 3 s `overall_deadline` (so ~12 attempts at production settings)
   2. Use exponential backoff: 50ms → 300ms → 1s → 5s
   3. First relay observes external address (ObservedAddress msg)
-  4. Rate limit: 1 intro packet/second per source IP
+  4. Gateway intros from unknown addresses: a global decrypt bucket (400/s, burst 100) before any X25519 decrypt; a group (IPv4 address, IPv6 /64; in `test`/`testing` builds a loopback or unspecified sender is its own group per socket address, because every simulation node shares `::1` and would otherwise be one group held to half of each ramp window) that has caused 32 decrypts in 10 s is demoted (it takes a token only from the upper half of the bucket, plus one per second below it; demotion never stops a group entirely); during the restart ramp an intro arriving once the window's slots are taken is refused before decrypt, and each group takes at most half of each window, so a group can be refused for the rest of a window; at most 1024 pending handshakes, evicting the oldest at the limit (never a restart handshake the remote has answered; if only those are pending, the new one is refused). An intro from an address recently refused for its version takes the same path, after a 1/s per-IP:port limit, when the gateway has no state (or only a closed one) at the address; otherwise (a non-gateway, or a gateway with a live state such as a NAT traversal there) it is decrypted after that limit and a decrypt token, and a compatible one clears the entry and is routed as usual
   5. Gateway ramp-up: 5/s for 30s, 20/s for 2min, unlimited after (per path; native admission has its own ramp, see "WHEN admitting native joiners")
      (prevents thundering herd after gateway restart)
 
@@ -679,11 +709,113 @@ answered the remote's intro):
     even though this side is answering; the drop log adds
     arm = "remote_inbound".
 
+Ack wait after answering an intro (gateway_connection: a gateway admitting
+a joiner, or any peer accepting a restarted peer via accept_restarted_peer):
+  → Same rule as the hole-punch arm: completes only on a packet under the
+    attempt's inbound key; any other packet is dropped and counted in
+    `handshake_unauthenticated_dropped` and the wait continues.
+  → The deadline (5 s, GATEWAY_HANDSHAKE_DEADLINE) is fixed when the wait starts and the sleep is
+    created once, so dropped packets never extend it.
+  → While the wait runs the listener ignores further intros from the
+    address as duplicates (uncounted), except on an established address,
+    where a pending restart answers a repeat of its intro and a different
+    intro may replace it (below). Packets the listener drops because
+    the handshake's channel is full (GATEWAY_HANDSHAKE_CHANNEL_CAPACITY)
+    are not counted either.
+  → On a gateway, a joiner whose ack was lost or rejected starts a new
+    handshake only after the deadline, and an eviction at the
+    pending-handshake cap still ends the wait early.
+  → On the restart path (non-gateway) these waits are tracked in the
+    pending-handshake count (`gw_pending`) as on a gateway, but no cap is
+    applied to them: a restart needs an established or recently closed
+    connection at the address, so there is at most one such wait per
+    address. A failed wait on a recently
+    closed address clears it, so the remote reconnects through CONNECT
+    rather than another intro; on an established address it leaves the
+    session as it was. A restart wait that outlived its session (below) and
+    then fails puts the address back in RecentlyClosed from when the
+    session ended, so a restarted peer can still reconnect directly while
+    that entry lasts (until the next sweep). The 1/s slot is recorded when
+    the intro arrives, before the decrypt, and the reconnect path never
+    clears it, so a late copy of the intro is dropped rather than starting
+    a restart on the new session.
+
 Restart detection (all peers, not just gateways):
-  → If an intro packet arrives on an established connection, attempt
-    asymmetric decryption (rate-limited to 1/sec per IP).
-  → If valid: the remote peer restarted. Tear down stale session and
-    accept a fresh handshake (server-side, same as gateway_connection).
+  → The listener decides every intro for an established address; the
+    session never receives one and never decrypts asymmetrically.
+  → An intro on an established address is decrypted at most once per
+    second per IP:port (on a gateway, also through the gateway intro
+    bounds). The 1/s slot is taken, before any decrypt, by the first
+    intro-typed packet to arrive in it; on a gateway, only by one of at
+    least GW_MIN_INTRO_LEN bytes. Others are dropped. For a second after a
+    gateway admits a handshake, further intros from that address are
+    dropped.
+  → If valid and compatible: the remote may have restarted. Start a
+    server-side handshake (same as gateway_connection) and KEEP the
+    session until the new handshake is authenticated. The state is
+    `Established` with `restart: Some(PendingRestart)`, at most one per
+    address, counted (on a gateway) toward the 1024 pending handshakes
+    under its own `seq`.
+  → A joiner resends one intro, unchanged, until it hears an answer. A
+    valid intro carrying the SAME key as the pending restart's intro is a
+    repeat: the listener sends that handshake's ack again (same inbound
+    key, from its own task) and keeps the handshake, so whichever ack
+    reaches the remote first completes it. The first ack completes the
+    restart when the round trip is under the joiner's 3 s attempt
+    deadline; a lost ack is recovered by a repeat's ack when the round
+    trip is under about 2 s. Beyond that, the joiner's next attempt (a new
+    intro) recovers.
+  → A valid intro carrying a DIFFERENT key (same 1/s limit and, on a
+    gateway, the same bounds) REPLACES the pending restart: the old task
+    is cancelled and the new handshake takes over its pending-count entry,
+    so the replacement evicts no other handshake. A restart the remote has
+    already answered (a packet under its key reached it) is not replaced:
+    a different intro then is dropped before it takes a ramp slot or a
+    session key. Nor is it evicted at the pending-handshake bound: the
+    oldest other handshake is, and if every pending handshake is an
+    answered restart the new one is refused (each ends when its task next
+    runs).
+  → The fast restart path answers the intro admitted in the address's 1/s
+    slot. Otherwise the old session ends at the idle timeout (120 s) and
+    the peer reconnects through CONNECT.
+  → While it is pending, the listener tries packets from the address under
+    the inbound key from the handshake's ack, within a budget of
+    RESTART_TRIAL_BURST (16) refilling at RESTART_TRIAL_REFILL_PER_SEC
+    (200/s): one that decrypts goes to the handshake, every other packet
+    to the session, and a packet that arrives while the budget is empty
+    goes to the session untried. One pending restart therefore costs at
+    most 16 + 200 x 5 s extra symmetric decrypts over its deadline. A
+    replacement starts with a fresh burst and replacements take the 1/s
+    slot, so any one-second window, which can hold the replaced burst and
+    the new one, sees at most 2 x 16 + 200 such decrypts from an address.
+    Traffic from the address below 200 packets/s never empties the budget,
+    so the remote's answer is tried; sustained traffic above 200 packets/s
+    from the address while a restart is pending can leave the answer
+    untried, and the old session then ends at the idle timeout as above.
+  → A dial to the address (start_nat_traversal) while a restart is pending
+    is refused, and the restart goes on as an ordinary GatewayHandshake,
+    as when the session ends first: the remote is about to use the
+    restart's keys.
+  → The swap happens when the handshake completes with a packet under that
+    key (the same proof `traverse_nat` completion uses):
+    complete_gateway_handshake replaces the session's sender, which ends
+    the old session, and the new one is delivered. A legitimate restart
+    reconnects one round trip after its intro.
+  → A handshake that fails, times out (5 s) or is evicted leaves the
+    session untouched. If the session ends first (mark_closed, sweep), the
+    handshake continues as an ordinary GatewayHandshake.
+  → No intro is ever forwarded to an established session. A hole-punch
+    intro is built once per attempt, so every resend is identical, and
+    this side becomes established only on a packet the remote sends after
+    it stopped sending intros, so a remote still sending intros never
+    holds the session's keys. Lost handshake packets are recovered by the
+    ack paths instead: the side that answered an intro resends its ack on
+    its retry timer, an established session answers a repeated connection
+    ack once, and, while a restart is pending on an established address, a
+    lost restart ack is recovered by the remote's next resend of its intro,
+    answered with the pending handshake's ack. Once the restart has become
+    an ordinary GatewayHandshake (the session ended, or a dial was
+    refused), repeated intros are dropped as for any gateway handshake.
   → This lets restarted peers reconnect via existing NAT holes without
     full gateway re-bootstrap (#3671).
 ```
@@ -709,8 +841,15 @@ tracks for retransmission:
     one loops forever between two peers.
   → ShortMessage / StreamFragment / Upgrade: acked within
     ACK_CHECK_INTERVAL (100 ms), and RE-ACKED when a duplicate arrives (a
-    duplicate means our receipt was lost). A duplicate is never delivered
-    (or, for Upgrade, processed) twice.
+    duplicate means our receipt was lost). A duplicate inside the dedup
+    window is never delivered (or, for Upgrade, processed) twice. The window
+    is RETAIN_TIME (60 s) and at most MAX_TRACKED_PACKETS ids per connection
+    (received_packet_tracker.rs); at that count the OLDEST ids are evicted,
+    so a busy connection's window is shorter than 60 s. A repeat past the
+    window is processed again: stream fragments and Upgrade are idempotent,
+    a ShortMessage is dispatched again. DO NOT refuse new ids at the cap
+    instead: their receipts would be lost and the sender would retransmit
+    them to the end of its budget.
   → NoOp: acked only for a remote below UNTRACKED_ACK_NOOP_MIN_VERSION
     or of unknown version (old releases track their ack-only NoOps).
     From a remote at/above the floor it is fire-and-forget.
@@ -958,7 +1097,7 @@ Token reservation:
 ### WHEN a joiner dials a gateway natively (#5940, phase B; on since the floor release, `GATEWAY_NATIVE_JOIN_PERCENT`)
 
 - **The joiner alone decides**, in the handshake driver (`handshake::connect_outbound`, `GatewayJoinPolicy`): a UDP dial with origin `Gateway` tries a native join first only if `NativeConnectState::plan_gateway_join` says `NativeFirst` (can dial native, gateway marked `native = true` in the index, pair bucket below the percent, and not cooling down while `breaker::udp_fallback()` is true). Do not move the decision into the connect op or the event loop.
-- **Fallback and cooldown are gated on `breaker::udp_fallback()`.** While `breaker::udp_fallback()` is true, a failed native join runs the ordinary UDP dial at once in the same task, and cools that gateway down for `GATEWAY_NATIVE_FAILURE_COOLDOWN` ONLY when the UDP fallback succeeds (if UDP also fails, such as during a gateway restart, transient outage, or a phase D gateway rejecting legacy UDP, no cooldown is recorded). If a UDP dial during `LegacyCoolingDown` fails, the stale cooldown is cleared immediately so the next join retries QUIC native. When `breaker::udp_fallback()` is false, `plan_gateway_join` never returns `LegacyCoolingDown`, `record_gateway_join` (including via `gateway_link_closed`) never inserts a cooldown, and a failed native gateway join fails directly (`ConnectionError::Timeout` on `TimedOut`, `ConnectionError::FailedConnectOp` otherwise) without dialling UDP, keeping `DialTransport::Udp` and `native_outcome = None` on `Event::OutboundFailed` so lifecycle peer backoff still applies without affecting P2P native metrics.
+- **Fallback and cooldown are gated on `breaker::udp_fallback()`.** While `breaker::udp_fallback()` is true, a failed native join runs the ordinary UDP dial at once in the same task, and cools that gateway down for `GATEWAY_NATIVE_FAILURE_COOLDOWN` ONLY when the UDP fallback succeeds (if UDP also fails on the wire, such as during a gateway restart, transient outage, or a phase D gateway rejecting legacy UDP, no cooldown is recorded and any concurrent cooldown is cleared). If a wire-level UDP dial during `LegacyCoolingDown` fails, the stale cooldown is cleared immediately so the next join retries QUIC native; local non-wire failures (`ConnectionError::ConnectQueueFull` or an already-exhausted join budget) preserve any existing cooldown. When `breaker::udp_fallback()` is false, `plan_gateway_join` never returns `LegacyCoolingDown`, `record_gateway_join` (including via `gateway_link_closed`) never inserts a cooldown, and a failed native gateway join fails directly (`ConnectionError::Timeout` on `TimedOut`, `ConnectionError::FailedConnectOp` otherwise) without dialling UDP, keeping `DialTransport::Udp` and `native_outcome = None` on `Event::OutboundFailed` so lifecycle peer backoff still applies without affecting P2P native metrics.
 - **The emitted event names the transport that connected** (`DialTransport::native_now()` on a native join), so the lifecycle's native arm handles it; `connection_lifecycle.rs` needs no gateway-join special case.
 - **`setup::join_native` is the client whatever the key order and never punches**; `NativeDial::join` selects it in `QuicUpgrades::run_native_setup`. Its ends are counted as `gateway_native_join_*` by the driver, never as `connect_native_setup_*` (the peer-to-peer comparison reads only that).
 - **A gateway hands a completed native join to the node** (`QuicUpgrades::hand_off_join`, `try_send` onto the listener's `native_joins` queue; full or no node: closed, `quic_gateway_admission_handoff_full`; finished after its stack was replaced by an endpoint rebuild: closed, `stack_gone`). Every stack the listener builds, the first and each rebuilt one, gets the same hand-off (`start_quic_stack`'s `join_handoff`). The connection holds the joiner's charge until the node promotes it under the proven key (`set_peer_identity` calls `JoinerCharge::promote`), and drops it with the connection. Do not mark a gateway in the index before it runs a release with this hand-off: an older gateway closes a completed join after the Hello, and a joiner whose setup succeeded has no fallback.
@@ -1960,7 +2099,8 @@ quinn's endpoint-to-connection datagram queue, send-side packet records and
 the buffers behind sent data, allocators other than jemalloc, CRYPTO-frame
 reassembly (`crypto_buffer_size` 16 KiB, charged in the fixed charge). Some quinn terms depend on
 traffic rate and time rather than configuration, as the UDP transport's
-dedup window and sent-packet tracker do, so the per-path ceiling (memory
+dedup window (capped by count, `MAX_TRACKED_PACKETS`, but rate-dependent
+below the cap) and sent-packet tracker do, so the per-path ceiling (memory
 gate M2, #5940) cannot be the sum of these measurements alone. The node
 aggregate sums this memory as the fixed charge and floor grant per connection
 at the QUIC connection cap, plus the buffer budget (above). Shadow paths carry no data, so
@@ -2517,30 +2657,60 @@ Setup admission: before deciding Native, the acceptor admits the setup
   one source (put::stream_admission::Source: an IPv4 address or an IPv6 /64;
   loopback counted per port for local test networks), and only with a known
   address. Another CONNECT to a pending address shares its entry (a
-  refcount). A refusal decides Udp at once (counted
-  connect_native_admission_refused), so a joiner never waits out the native
-  fallback because the acceptor had no room; the pair is in neither arm, and
-  a control pair at an acceptor with no room (acceptor_setup_room) leaves
-  the control arm too. The admission is a SetupTicket carried in the
-  AcceptOutcome into dispatch_expect_connection_from and dropped at the
-  acceptor's native dial deadline (NATIVE_CONNECT_WITHIN after the dispatch,
+  refcount). While UDP exists (breaker::udp_fallback()) a refusal decides
+  Udp at once (counted connect_native_refused_decided_udp), so a joiner
+  never waits out the native fallback because the acceptor had no room.
+  Without UDP a Udp decision cannot be dialled, so the node reads its native
+  plan BEFORE should_accept (RelayState::plan_acceptance; should_accept
+  reserves a connection slot) and a refusal (Full or SourceFull, this
+  node's own state; NoAddress cannot occur there, since a node plans only
+  once the joiner's address is known, and is declined too) makes it decline
+  the joiner as a node that cannot accept does (#6615,
+  connect_native_setup_declined): a near-terminus relay only forwards, a
+  terminus routes uphill, and with no uphill hop, budget or TTL left the
+  joiner is rejected and retries later. A declined private joiner is
+  rejected as out of scope (no other hop may take it); the decline, not
+  the #6378 scope line, records it. An admitted plan that should_accept
+  then refuses is dropped, releasing its slot. A gateway answering its own
+  direct joiner holds a transport to it, so that pair is Held: no setup is
+  admitted and the joiner is never declined there. Only an acceptor that
+  runs this rule declines; an older acceptor still decides Udp for a
+  refused setup, which a node without UDP cannot dial. A refused pair is
+  in neither arm, and a control pair at an acceptor with no room
+  (acceptor_setup_room) leaves the control arm too. The admission is a
+  SetupTicket carried in the AcceptOutcome into
+  dispatch_expect_connection_from and dropped at the acceptor's native
+  dial deadline (NATIVE_CONNECT_WITHIN after the dispatch,
   which ends every window the setup can run in, however late it starts), not
   at the dial's answer, which can come before the setup ends (a UDP
   connection beside it or from the joiner, a transient-budget refusal) or
-  never (a native request queued behind a stalled UDP dial); an
-  accept never dispatched (the retry branches drop one when they forward)
-  or a failed dispatch drops it and releases it. The source is the address
+  never (a native request queued behind a stalled UDP dial); an accept never
+  dispatched or a failed dispatch drops it and releases it. The source is the
+  address
   the CONNECT carries, which the joiner or a relay on its path chooses, so
   the per-source cap bounds honest crowding (one host, one CGNAT line), not
   a sender that forges addresses; what holds either way is the node cap,
-  and that a refused pair dials UDP at once. A control pair dropped for lack
-  of room is counted (connect_native_admission_control_dropped), so step 1
-  sees how much of the control arm load removed, beside the treated
+  and, while UDP exists, that a refused pair dials UDP at once. A control
+  pair dropped for lack of room is counted
+  (connect_native_admission_control_dropped), so step 1 sees how much of
+  the control arm load removed, beside the treated
   refusals (connect_native_admission_refused). Residuals: the cap bounds
   distinct pending addresses, not decisions; the node's own native dials as
   joiner take setup slots uncapped; loopback is counted per port only in
-  test builds; and after phase D a refusal cannot "decide UDP", so it will
-  need another answer (a Rejected).
+  test builds. Without UDP: connect_native_admission_refused also counts
+  refusals for joiners the node would have refused anyway (the plan is
+  read before should_accept), and so does a joiner should_accept would
+  have refused for being blocked, which is then counted as a decline and
+  not logged as blocked; a declined joiner lands on an uphill acceptor,
+  farther from its target, and a SourceFull source's joiners spread over
+  up to DEFAULT_UPHILL_BUDGET uphill hops, as a should_accept capacity
+  refusal already does; a joiner rejected at or above min_connections
+  takes the escalating location backoff (30 s to 600 s), so a cap full
+  for seconds can hold a region off for minutes; and a node whose pending
+  setups are held full turns joiners away rather than taking them over
+  UDP, whoever holds them (the setups are keyed by the address the CONNECT
+  carries), so the node cap then limits how many joiners it takes, not
+  only how they connect. Review these before UDP is removed (D-9).
 Existing transport: a native dial does not drop a connection the node
   already has to that peer; the joiner may have connected another way since
   the acceptor decided.
@@ -3010,6 +3180,20 @@ Inbound adapter: a Stream's payload goes into an ordinary StreamHandle,
     In simulation each stream's last armed timer stays in VirtualTime's
     pending wakeups until its deadline (VirtualSleep has no drop
     deregistration); the timer is replaced only when it fires.
+  → Progress floor (streaming::STREAM_PROGRESS_GRACE /
+    STREAM_PROGRESS_HORIZON / STREAM_PROGRESS_AGE_MULTIPLE): after a 30
+    s grace from admission an incomplete stream must have received at
+    least `declared * (t - grace) / (4 * 2 h)` bytes (about 5.75 KB/s
+    for a maximum-size stream; a compressed QUIC stream's wire bytes are
+    measured against its uncompressed length). Below it the transport
+    ends the stream (UDP: the inbound-stream sweep,
+    `EvictionReason::BelowRate`; QUIC: the reader timer), counted
+    `EvictedBelowRate`, and consumers see
+    `StreamError::BelowMinimumRate`. If this node's budget is throttling
+    the QUIC connection AT the cut it is counted `ThrottledBelowRate`
+    and GET does not blame the sending hop. Exempt once every byte is
+    read. Under simulation the grace becomes the 24 h idle timeout, so
+    the floor is off there.
   → Refused ids are NOT remembered: a stopped QUIC stream cannot deliver
     more bytes, and a new QUIC stream with that id carries the whole
     stream. A Stream id already held on the path is refused
@@ -3422,7 +3606,8 @@ Path recycling (quic/recycle.rs, #5940 step M6): besides the send-reset
     its streams round-robin, so a per-stream rate fails honest streams on a
     busy connection; the connection's rate does not. Invariant: to keep
     streams open past their first age a peer must keep its connection
-    delivering at the floor, 32 KiB/s, and 2 h ends even that. The bound
+    delivering at the age-extension rate, 32 KiB/s, and 2 h ends even that
+    (distinct from the per-stream progress floor above). The bound
     is per connection, not per stream: one stream at 32 KiB/s keeps every
     other stream of its connection, so holding a peer's charged streams
     (up to about 170 MB) costs it 32 KiB/s on average, as on main, where

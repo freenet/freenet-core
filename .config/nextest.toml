@@ -31,6 +31,22 @@ slow-timeout = { period = "300s", terminate-after = 2 }
 filter = "test(test_evicted_contracts_keep_no_interest_records)"
 slow-timeout = { period = "300s", terminate-after = 2 }
 
+# #6606: a 7-node simulation moving a 3 MiB state across relays whose uplinks
+# are capped at 48 KiB/s, so the body outlasts every relay deadline. 154-198s
+# wall-clock alone on nova, over the default 120s period. No retries: the run
+# is deterministic (fixed seed), so a retry could only hide a regression.
+[[profile.ci.overrides]]
+filter = "test(large_get_body_outlasting_relay_deadline_succeeds_through_relays_6606)"
+slow-timeout = { period = "300s", terminate-after = 2 }
+retries = 0
+
+# #6756: deterministic 5-node Turmoil simulation (fixed seed) cutting a relay
+# link mid-stream during a 1 MiB piped code-hash GET. No retries: deterministic
+# runs should fail immediately rather than being retried.
+[[profile.ci.overrides]]
+filter = "test(large_get_survives_mid_stream_relay_drop_6756)"
+retries = 0
+
 # #6237 merge-budget sims (non_settling_contract_is_bounded_by_merge_budget and
 # its _streaming variant): a 12-node / 2-gateway Turmoil simulation of 300
 # iterations with a quarter of contracts made non-settling, each run alone in a
@@ -60,15 +76,10 @@ slow-timeout = { period = "300s", terminate-after = 2 }
 filter = "test(lattice_probe_does_not_grow_degree_with_uptime)"
 slow-timeout = { period = "300s", terminate-after = 2 }
 
-# PUT stop rule: 24-node simulations that each move a streamed state (the
-# first test two 1.2 MB runs, taking about 4 minutes locally; the
-# under-connected-relay test, three runs taking 4 to 7.5 minutes locally. Both
-# are close to or over the default 240s cap on a slower runner).
-# retries = 0: a deterministic simulation, and three attempts would use most of
-# the Simulation job.
+# PUT stop rule: deterministic 5- and 6-peer simulations (~3.5 s in debug).
+# retries = 0: deterministic simulations must not mask flakes via retry.
 [[profile.ci.overrides]]
 filter = "test(test_streamed_put_continues_while_a_closer_peer_exists) | test(test_streamed_put_does_not_stop_at_an_under_connected_relay)"
-slow-timeout = { period = "300s", terminate-after = 3 }
 retries = 0
 
 # Mixed-version interop (freenet-ping-app, mixed_version_test.rs). Each test
@@ -233,14 +244,15 @@ slow-timeout = { period = "180s", terminate-after = 2 }
 retries = 0
 
 # Saturation on UDP gateway joins (#6492, connection_lifecycle tests): five
-# seeds in one test, because its premise is over the set (at least two seeds
-# must take longer than 75 s). Turmoil simulations on fixed seeds, so deterministic:
+# seeds in one test. Turmoil simulations on fixed seeds, so deterministic:
 # retries = 0. It is a lib test, so in CI it runs only in the Unit & Integration
 # job, built with that job's features; the `simulation_tests,testing` build's
 # timings do not apply. Measured on nova in the CI unit build: 98 to 120 s alone
-# and 203 s in a full `--lib` run. In the `simulation_tests,testing` build at load
-# average 34 on 16 cores it was killed at 240 s once and took 339 s once. Cap:
-# 600 s.
+# and 203 s in a full `--lib` run. After the version probe moved to its
+# production interval (#6626) it took 310 s alone at load average 30 on 16
+# cores; simulated join times rose only from 65-100 s to 90-125 s, so most of
+# that is load. In the `simulation_tests,testing` build it took 229 s at load
+# average 30. Cap: 600 s.
 [[profile.ci.overrides]]
 filter = "test(joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins)"
 slow-timeout = { period = "300s", terminate-after = 2 }
@@ -275,9 +287,44 @@ retries = 0
 [[profile.ci.overrides]]
 filter = "binary(quic_breaker_windows)"
 retries = 0
+
+# #6703 short-interval gateway version probe simulations on virtual time with
+# fixed seeds: deterministic, so retries waste runner time on real failures or
+# hide regressions. `native_gateway_version_probes_at_short_interval_bound_evictions`
+# runs 24 joiners through saturation plus 120 s of 10 s probing (measured 104-159 s
+# wall-clock locally in debug builds; `gateway_version_probes_do_not_promote_into_unsaturated_gateway_ring`
+# measured 14 s), so a 300 s period gives headroom on contended CI runners.
+[[profile.ci.overrides]]
+filter = "test(native_gateway_version_probes_at_short_interval_bound_evictions) | test(gateway_version_probes_do_not_promote_into_unsaturated_gateway_ring)"
+slow-timeout = { period = "300s", terminate-after = 2 }
+retries = 0
 # #6138 the QUIC data ramp over a 26 h virtual day: 772 s alone on nova and
 # 1536 s beside other simulations, against the profile's 1800 s cap. The
 # nightly step runs one test at a time, but give it room.
 [[profile.nightly.overrides]]
 filter = "test(test_quic_data_ramp_turns_on_every_pair_within_a_day)"
 slow-timeout = { period = "1200s", terminate-after = 2 }
+
+# #6664 opt-out tests start real nodes that bind a client API port and a UDP
+# network port chosen a moment earlier. Each start verifies the listener it
+# reaches is its own, so a stolen port can only fail a test, never pass one;
+# running the file's tests one at a time keeps them from stealing each
+# other's. Default-profile overrides also apply to every other profile.
+[test-groups]
+opt-out-nodes = { max-threads = 1 }
+# #6712 loopback `test-network` tests spawn real nodes via `freenet-test-network`,
+# which creates run directories with 1-second timestamp granularity (`!exists()`
+# check) and binds loopback ports via `UdpSocket::bind("127.0.0.1:0")` without an
+# in-process port-retry loop (even for TCP `ws_port`). Serializing them prevents
+# same-second temp-dir collisions and reduces port races in both local and CI
+# nextest runs; `[profile.ci]`'s `retries = 2` is intentionally retained here to
+# absorb `freenet-test-network`'s lack of an in-process port-retry loop.
+test-network-nodes = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "binary(update_honours_opt_out)"
+test-group = "opt-out-nodes"
+
+[[profile.default.overrides]]
+filter = "binary(gateway_inbound_identity) | binary(test_network_integration) | binary(connection_cap) | binary(diagnose_connectivity)"
+test-group = "test-network-nodes"

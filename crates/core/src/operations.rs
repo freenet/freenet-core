@@ -140,6 +140,24 @@ pub(crate) enum OpError {
     /// a timeout.
     #[error("contract {instance_id} is banned on this node; request rejected")]
     ContractBanned { instance_id: ContractInstanceId },
+
+    /// #5809: a relayed merge failed with "missing contract parameters"
+    /// because the contract was evicted after the relay driver's hosting
+    /// check and before the merge ran (the eviction rides the contract
+    /// handler's control lane, which overtakes the relay lane). Decided once,
+    /// in `update::update_contract`, so its log level and the driver's
+    /// handling cannot disagree. Only `ApplyOrigin::NetworkRelay` applies
+    /// return it. A broadcast receive counts it as `RxNotHosted`; a routed
+    /// `RequestUpdate` and a PUT `ProbeReconcile` route the write on toward
+    /// the hosts. The PUT originator's reverse-delta apply is also tagged
+    /// `NetworkRelay` but has no hosting gate; it treats any merge error as
+    /// best-effort, so there the variant only changes the log level.
+    ///
+    /// Hosting state is read after the failure, not captured at the gate, so
+    /// a contract evicted and hosted again before the failure returns is
+    /// reported as the original error (the pre-#5809 behaviour).
+    #[error("contract {key} was evicted before the relayed update could be merged")]
+    RelayedApplyLostContract { key: ContractKey },
 }
 
 impl OpError {
@@ -350,16 +368,57 @@ pub(crate) async fn admit_hosted_contract(
     verify_code_on_rehost: bool,
     is_relay: bool,
 ) -> AdmitHostedOutcome {
+    let (outcome, pending) = admit_hosted_contract_deferred(
+        op_manager,
+        key,
+        size_bytes,
+        access_type,
+        cause,
+        origin,
+        policy,
+        mark_local_client,
+        state_persisted_now,
+        verify_code_on_rehost,
+        is_relay,
+    )
+    .await;
+    if let Some(removed) = pending {
+        complete_host_formation(op_manager, key, removed).await;
+    }
+    outcome
+}
+
+/// [`admit_hosted_contract`] without the final [`complete_host_formation`]:
+/// the second value is `Some(removed)` when host formation is still to run
+/// (the caller then calls [`complete_host_formation`] with `removed`), so a
+/// caller that must reply first can do so before the network-bound announce.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn admit_hosted_contract_deferred(
+    op_manager: &OpManager,
+    key: ContractKey,
+    size_bytes: u64,
+    access_type: crate::ring::AccessType,
+    cause: crate::ring::HostingCause,
+    origin: crate::ring::DemandOrigin,
+    policy: crate::ring::AdmissionPolicy,
+    mark_local_client: bool,
+    state_persisted_now: bool,
+    verify_code_on_rehost: bool,
+    is_relay: bool,
+) -> (AdmitHostedOutcome, Option<Vec<ContractKey>>) {
     let access_result =
         op_manager
             .ring
             .admit_contract(key, size_bytes, access_type, cause, origin, policy);
     if !access_result.admitted {
-        return AdmitHostedOutcome {
-            admitted: false,
-            is_new: false,
-            forms_host: false,
-        };
+        return (
+            AdmitHostedOutcome {
+                admitted: false,
+                is_new: false,
+                forms_host: false,
+            },
+            None,
+        );
     }
 
     if mark_local_client {
@@ -410,17 +469,23 @@ pub(crate) async fn admit_hosted_contract(
         && (state_persisted_now || rehost_has_code)
         && op_manager.ring.is_hosting_contract(&key);
 
-    if forms_host {
-        complete_host_formation(op_manager, key, removed_contracts).await;
-    } else if !removed_contracts.is_empty() {
-        broadcast_change_interests(op_manager, Vec::new(), removed_contracts).await;
-    }
+    let pending = if forms_host {
+        Some(removed_contracts)
+    } else {
+        if !removed_contracts.is_empty() {
+            broadcast_change_interests(op_manager, Vec::new(), removed_contracts).await;
+        }
+        None
+    };
 
-    AdmitHostedOutcome {
-        admitted: true,
-        is_new: access_result.is_new,
-        forms_host,
-    }
+    (
+        AdmitHostedOutcome {
+            admitted: true,
+            is_new: access_result.is_new,
+            forms_host,
+        },
+        pending,
+    )
 }
 
 /// Side effects of a contract becoming hosted with its state held locally
@@ -905,6 +970,7 @@ pub(crate) fn reclaim_evicted_contract(
     // skips, so doing it here, before the bytes are (or are not) deleted, is
     // safe. See `crate::ring::applied_payloads`.
     op_manager.ring.applied_payloads.reset(&key);
+    op_manager.broadcast_dedup_cache.remove_contract(&key);
     if !op_manager.ring.may_merge_relayed_update(&key) {
         op_manager
             .ring

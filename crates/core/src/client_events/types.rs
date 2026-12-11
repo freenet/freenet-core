@@ -265,7 +265,9 @@ impl Display for OpenRequest<'_> {
         write!(
             f,
             "client request {{ client: {}, request_id: {}, req: {} }}",
-            &self.client_id, &self.request_id, &*self.request
+            self.client_id,
+            self.request_id,
+            crate::util::bounded_debug::ClientRequestSummary(&self.request)
         )
     }
 }
