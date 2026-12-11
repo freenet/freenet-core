@@ -23,6 +23,8 @@ use crate::{
 };
 
 pub(crate) mod kek;
+/// Used by the `freenet` binary's `service report`; not a stable API.
+#[doc(hidden)]
 pub mod report_redaction;
 mod secret;
 pub use kek::{

@@ -148,6 +148,22 @@ fn delivery<'a>(
     })
 }
 
+/// What a declined upload prints: that nothing was sent, the description
+/// back (it was typed for this report and is otherwise lost), and how to keep
+/// a copy. On stderr in `run`, with the question it answers.
+fn write_not_uploaded(writer: &mut impl Write, description: Option<&str>) -> Result<()> {
+    writeln!(writer, "Report not uploaded.")?;
+    if let Some(message) = description {
+        writeln!(writer, "Your description, so it is not lost:")?;
+        writeln!(writer, "{message}")?;
+    }
+    writeln!(
+        writer,
+        "To keep a copy instead, re-run with `--local <PATH>` to save it to a file."
+    )?;
+    Ok(())
+}
+
 /// Whether to upload, per `gate`: `--yes` uploads without reading anything,
 /// an interactive run asks, and a run with no way to ask is refused.
 fn upload_confirmed(
@@ -210,6 +226,10 @@ pub struct DiagnosticReport {
     pub auto_update_status: Option<String>,
     /// User's problem description
     pub user_message: Option<String>,
+    /// Whether `sanitize_report` had this user's home directory to rewrite
+    /// to `~`. Never sent: it only decides what the summary may promise.
+    #[serde(skip)]
+    pub home_rewritten: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -298,14 +318,7 @@ impl ReportCommand {
                 rt.block_on(self.upload_report(&report))?;
             }
             Delivery::NotUploaded => {
-                println!("Report not uploaded.");
-                if let Some(message) = &report.user_message {
-                    println!("Your description, so it is not lost:");
-                    println!("{message}");
-                }
-                println!(
-                    "To keep a copy instead, re-run with `--local <PATH>` to save it to a file."
-                );
+                write_not_uploaded(&mut io::stderr(), report.user_message.as_deref())?
             }
         }
 
@@ -359,8 +372,9 @@ impl ReportCommand {
             network_status_error,
             auto_update_status,
             user_message,
+            home_rewritten: false,
         };
-        sanitize_report(&mut report, dirs::home_dir().as_deref());
+        sanitize_report(&mut report, &home_spellings());
         Ok(report)
     }
 
@@ -457,13 +471,14 @@ impl ReportCommand {
             return Ok(None);
         }
 
-        // Interactive prompt
-        println!();
-        println!(
+        // Interactive prompt, on stderr like the confirmation question, so
+        // it is seen when stdout is redirected.
+        eprintln!();
+        eprintln!(
             "What issue are you experiencing? (Enter on empty line to finish, or just Enter to skip)"
         );
-        print!("> ");
-        io::stdout().flush()?;
+        eprint!("> ");
+        io::stderr().flush()?;
 
         let stdin = io::stdin();
         let mut lines = Vec::new();
@@ -477,8 +492,8 @@ impl ReportCommand {
             }
 
             lines.push(line);
-            print!("> ");
-            io::stdout().flush()?;
+            eprint!("> ");
+            io::stderr().flush()?;
         }
 
         if lines.is_empty() {
@@ -504,7 +519,15 @@ impl ReportCommand {
 
     fn save_local(&self, report: &DiagnosticReport, path: &Path) -> Result<()> {
         let json = serde_json::to_string_pretty(report)?;
-        fs::write(path, &json).context("Failed to write report to file")?;
+        // Owner-only on Unix: the file holds logs with peer addresses.
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options
+            .open(path)
+            .and_then(|mut file| file.write_all(json.as_bytes()))
+            .context("Failed to write report to file")?;
         println!();
         println!("Report saved to: {}", path.display());
         Ok(())
@@ -595,7 +618,10 @@ impl ReportCommand {
 /// confirmation that follows is an informed one.
 fn summary_lines(report: &DiagnosticReport) -> Vec<String> {
     let mut lines = vec!["The report contains:".to_string()];
-    lines.push(format!("  - Hostname: {}", report.system_info.hostname));
+    lines.push(format!(
+        "  - Hostname: {} (sent as is; it may contain your name)",
+        report.system_info.hostname
+    ));
     lines.push(format!(
         "  - Version: {} ({}{})",
         report.version_info.version,
@@ -616,15 +642,17 @@ fn summary_lines(report: &DiagnosticReport) -> Vec<String> {
         report.logs.main_log_original_size_bytes + report.logs.error_log_original_size_bytes;
     if original_size > filtered_size {
         lines.push(format!(
-            "  - Logs: {} (last {} min of {} on disk; {LOG_CONTENTS})",
+            "  - Logs: {} (last {} min of {} on disk; {})",
             format_bytes(filtered_size),
             LOG_RETENTION_MINUTES,
-            format_bytes(original_size)
+            format_bytes(original_size),
+            log_contents(report.home_rewritten)
         ));
     } else {
         lines.push(format!(
-            "  - Logs: {} ({LOG_CONTENTS})",
-            format_bytes(filtered_size)
+            "  - Logs: {} ({})",
+            format_bytes(filtered_size),
+            log_contents(report.home_rewritten)
         ));
     }
     if let Some(wrapper) = &report.logs.wrapper_log {
@@ -668,21 +696,29 @@ fn summary_lines(report: &DiagnosticReport) -> Vec<String> {
     lines
 }
 
-/// What the logs line of the summary says they contain.
-const LOG_CONTENTS: &str = "they include peer IP addresses, peer ids, contract keys and \
-     file paths, with your home directory shown as ~";
+/// What the logs line of the summary says they contain. Promises `~` only
+/// when there was a home directory to rewrite.
+fn log_contents(home_rewritten: bool) -> &'static str {
+    if home_rewritten {
+        "they include peer IP addresses, peer ids, contract keys and file paths; your \
+         home directory is shown as ~ and user names under /home, /Users and \
+         C:\\Users as <user>, other paths are sent as they are"
+    } else {
+        "they include peer IP addresses, peer ids, contract keys and file paths; user \
+         names under /home, /Users and C:\\Users are shown as <user>, other paths may \
+         contain your user name"
+    }
+}
 
 /// Everything that leaves the machine is made safe here, on the one report
 /// both `--local` and the upload use: the config is redacted
-/// ([`redact_config`]), and the home directory is rewritten to `~` in every
-/// free-text field the node or updater wrote, since paths under it carry the
-/// user name (the node logs its database and cache paths at INFO on every
-/// start). The user's own description is left as typed.
-fn sanitize_report(report: &mut DiagnosticReport, home: Option<&Path>) {
+/// ([`redact_config`]), and user names are taken out of paths in every
+/// free-text field the node or updater wrote ([`scrub_paths`]), since the
+/// node logs its database and cache paths at INFO on every start. `homes`
+/// are this user's home directory as spelled on this machine
+/// ([`home_spellings`]). The user's own description is left as typed.
+fn sanitize_report(report: &mut DiagnosticReport, homes: &[String]) {
     report.config = report.config.as_deref().map(redact_config);
-    let Some(home) = home.and_then(Path::to_str) else {
-        return;
-    };
     for text in [
         &mut report.logs.main_log,
         &mut report.logs.error_log,
@@ -695,27 +731,144 @@ fn sanitize_report(report: &mut DiagnosticReport, home: Option<&Path>) {
     .into_iter()
     .flatten()
     {
-        *text = scrub_home(text, home);
+        *text = scrub_paths(text, homes);
     }
+    report.home_rewritten = homes.iter().any(|home| usable_home(home).is_some());
     report.logs.main_log_size_bytes = report.logs.main_log.as_ref().map_or(0, |l| l.len() as u64);
     report.logs.error_log_size_bytes = report.logs.error_log.as_ref().map_or(0, |l| l.len() as u64);
 }
 
-/// `text` with `home` replaced by `~`, in the spellings a log can carry it:
-/// as is, with `\` doubled (Rust `Debug` and JSON escaping of a Windows
-/// path) and with `/` separators. A home of `/` or shorter is left alone,
-/// since rewriting it would mangle every path.
-fn scrub_home(text: &str, home: &str) -> String {
+/// This user's home directory as logs can spell it: as `home_dir` reports it
+/// and canonicalized (a symlinked home, or a Windows 8.3 / case variant).
+fn home_spellings() -> Vec<String> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let mut spellings: Vec<String> = [Some(home.clone()), fs::canonicalize(&home).ok()]
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.to_str().map(str::to_string))
+        .collect();
+    spellings.dedup();
+    spellings
+}
+
+/// Whether `c` ends a path segment: a separator, quote, bracket, delimiter
+/// or whitespace.
+fn is_path_boundary(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '/' | '\\'
+                | '"'
+                | '\''
+                | '`'
+                | ','
+                | ';'
+                | ':'
+                | '='
+                | '|'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+        )
+}
+
+/// `home` without trailing separators, if it names a directory below the
+/// root. `/`, `C:\` and `C:` give nothing to rewrite: every path would match.
+fn usable_home(home: &str) -> Option<&str> {
     let home = home.trim_end_matches(['/', '\\']);
-    if home.len() < 2 {
-        return text.to_string();
+    let last_separator = home.rfind(['/', '\\'])?;
+    (last_separator + 1 < home.len()).then_some(home)
+}
+
+/// Replaces `needle` with `replacement` where it ends at a path boundary
+/// (so `/home/al` does not match inside `/home/alice`). ASCII
+/// case-insensitive when `ignore_case` (Windows paths).
+fn replace_at_boundary(text: &str, needle: &str, replacement: &str, ignore_case: bool) -> String {
+    let (haystack, needle_cmp) = if ignore_case {
+        (text.to_ascii_lowercase(), needle.to_ascii_lowercase())
+    } else {
+        (text.to_string(), needle.to_string())
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut from = 0;
+    while let Some(found) = haystack[from..].find(&needle_cmp) {
+        let at = from + found;
+        let end = at + needle_cmp.len();
+        if text[end..].chars().next().is_none_or(is_path_boundary) {
+            out.push_str(&text[copied..at]);
+            out.push_str(replacement);
+            copied = end;
+            from = end;
+        } else {
+            from = at + text[at..].chars().next().map_or(1, char::len_utf8);
+        }
     }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// The directories whose next segment is a user name, lower-cased: Unix and
+/// macOS homes, and Windows profiles as written and with `\` doubled by
+/// `Debug` or JSON escaping.
+const USER_DIR_PREFIXES: &[&str] = &["/home/", "/users/", "\\users\\", "\\\\users\\\\"];
+
+/// Replaces the user-name segment after any [`USER_DIR_PREFIXES`] entry
+/// with `<user>`, whoever's it is (the node may run as another account than
+/// the one sending the report), matching the prefix case-insensitively.
+fn scrub_user_segments(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    while let Some((at, prefix_len)) = USER_DIR_PREFIXES
+        .iter()
+        .filter_map(|prefix| {
+            lower[copied..]
+                .find(prefix)
+                .map(|i| (copied + i, prefix.len()))
+        })
+        .min()
+    {
+        let name_start = at + prefix_len;
+        let name_len = text[name_start..]
+            .find(is_path_boundary)
+            .unwrap_or(text.len() - name_start);
+        out.push_str(&text[copied..name_start]);
+        if name_len > 0 {
+            out.push_str("<user>");
+        }
+        copied = name_start + name_len;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// `text` with user names taken out of paths: each of `homes` that names a
+/// directory ([`usable_home`]) becomes `~` where it ends at a path boundary,
+/// in the spellings a log can carry it (as is, `\` doubled, `/` separators;
+/// case-insensitively for a Windows path), and then any other user's name
+/// under [`USER_DIR_PREFIXES`] becomes `<user>`.
+fn scrub_paths(text: &str, homes: &[String]) -> String {
     let mut out = text.to_string();
-    if home.contains('\\') {
-        out = out.replace(&home.replace('\\', "\\\\"), "~");
-        out = out.replace(&home.replace('\\', "/"), "~");
+    for home in homes.iter().filter_map(|home| usable_home(home)) {
+        let windows = home.contains('\\') || home.as_bytes().get(1) == Some(&b':');
+        let mut spellings = vec![home.to_string()];
+        if home.contains('\\') {
+            spellings.insert(0, home.replace('\\', "\\\\"));
+            spellings.push(home.replace('\\', "/"));
+        }
+        for spelling in spellings {
+            out = replace_at_boundary(&out, &spelling, "~", windows);
+        }
     }
-    out.replace(home, "~")
+    scrub_user_segments(&out)
 }
 
 /// Context for a failed send, with the trust summary only when it explains the
@@ -1290,6 +1443,7 @@ mod tests {
             network_status_error: None,
             auto_update_status: None,
             user_message: None,
+            home_rewritten: false,
         }
     }
 
@@ -1644,6 +1798,7 @@ mod tests {
             network_status_error: None,
             auto_update_status: None,
             user_message: Some("Test message".to_string()),
+            home_rewritten: false,
         };
 
         let json = serde_json::to_string(&report).unwrap();
@@ -2234,7 +2389,9 @@ stack backtrace:
             ),
             "{collect}"
         );
-        assert!(collect.contains("network_status_error,auto_update_status,user_message,};"));
+        assert!(collect.contains(
+            "network_status_error,auto_update_status,user_message,home_rewritten:false,};"
+        ));
         // Printed in the summary: behaviour, not source.
         let mut report = sample_report();
         assert!(
@@ -2433,21 +2590,23 @@ stack backtrace:
         assert_eq!(collect.matches("collect_config(").count(), 1, "{collect}");
         assert!(collect.contains("config:raw_config,"), "{collect}");
         assert!(
-            collect.ends_with("sanitize_report(&mutreport,dirs::home_dir().as_deref());Ok(report)"),
+            collect.ends_with("sanitize_report(&mutreport,&home_spellings());Ok(report)"),
             "{collect}"
         );
         assert_eq!(collect.matches("Ok(").count(), 2, "{collect}");
     }
 
     /// The sentinel secrets a sample report is seeded with, as a node would
-    /// write them: config values, and the home directory in log lines.
-    const HOME: &str = "/home/sentinel-user";
+    /// write them: config values, this user's home directory (deliberately
+    /// outside `/home`, so only the home rewrite can remove it) and other
+    /// accounts' homes (only the generic user-segment rewrite can).
+    const HOME: &str = "/srv/sentinel-home";
 
     fn report_with_secrets() -> DiagnosticReport {
         let mut report = sample_report();
         report.config = Some(
             "mode = \"network\"\n\
-             transport_keypair = \"/home/sentinel-user/.local/share/freenet/keypair\"\n\
+             transport_keypair = \"/srv/sentinel-home/.local/share/freenet/keypair\"\n\
              public_network_address = \"198.51.100.77\"\n\
              public_port = 31777\n\
              otel-endpoint = \"https://otel.example/?token=SENTINEL-TOKEN\"\n\
@@ -2456,15 +2615,18 @@ stack backtrace:
         );
         report.logs.main_log = Some(
             "2026-12-10T00:00:00Z INFO Loading contract store \
-             db_path=/home/sentinel-user/.local/share/freenet/db\n"
+             db_path=/srv/sentinel-home/.local/share/freenet/db\n"
                 .to_string(),
         );
         report.logs.main_log_size_bytes = 999;
         report.logs.error_log =
-            Some("WARN cache at /home/sentinel-user/.cache/freenet failed\n".to_string());
-        report.logs.wrapper_log = Some("update to /home/sentinel-user/bin failed".to_string());
+            Some("WARN cache at /home/other-account/.cache/freenet failed\n".to_string());
+        report.logs.wrapper_log = Some("update to /srv/sentinel-home/bin failed".to_string());
+        report.network_status = Some(r#"{"data_dir":"/srv/sentinel-home/data"}"#.to_string());
+        report.network_status_error =
+            Some(r"failed to read C:\Users\WinSentinel\AppData\freenet".to_string());
         report.auto_update_status =
-            Some("failed: /home/sentinel-user/.local/bin/freenet busy".to_string());
+            Some("failed: /Users/macsentinel/.local/bin/freenet busy".to_string());
         report
     }
 
@@ -2513,7 +2675,7 @@ stack backtrace:
     async fn the_uploaded_payload_carries_no_secret_or_home_path() {
         use std::io::Read;
         let mut report = report_with_secrets();
-        sanitize_report(&mut report, Some(Path::new(HOME)));
+        sanitize_report(&mut report, &[HOME.to_string()]);
         let (url, body) = capturing_server().await;
         let command = ReportCommand {
             local: None,
@@ -2531,7 +2693,10 @@ stack backtrace:
             .read_to_string(&mut json)
             .unwrap();
         for sentinel in [
-            "sentinel-user",
+            "sentinel-home",
+            "other-account",
+            "WinSentinel",
+            "macsentinel",
             "198.51.100.77",
             "31777",
             "SENTINEL-TOKEN",
@@ -2551,28 +2716,113 @@ stack backtrace:
             "{main_log}"
         );
         assert_eq!(uploaded.logs.main_log_size_bytes, main_log.len() as u64);
+        let error_log = uploaded.logs.error_log.unwrap();
+        assert!(error_log.contains("/home/<user>/.cache"), "{error_log}");
+        assert_eq!(uploaded.network_status.unwrap(), r#"{"data_dir":"~/data"}"#);
+        assert_eq!(
+            uploaded.network_status_error.unwrap(),
+            r"failed to read C:\Users\<user>\AppData\freenet"
+        );
+    }
+
+    fn homes(home: &str) -> Vec<String> {
+        vec![home.to_string()]
     }
 
     #[test]
     fn the_home_directory_is_rewritten_in_every_spelling() {
         assert_eq!(
-            scrub_home("db=/home/al/db cache=/home/al/", "/home/al/"),
-            "db=~/db cache=~/"
+            scrub_paths(
+                "db=/srv/al/db cache=/srv/al/ end /srv/al",
+                &homes("/srv/al/")
+            ),
+            "db=~/db cache=~/ end ~"
         );
         let windows = r"C:\Users\Al";
         assert_eq!(
-            scrub_home(
-                r#"a=C:\Users\Al\db b="C:\\Users\\Al\\x" c=C:/Users/Al/y"#,
-                windows
+            scrub_paths(
+                r#"a=C:\Users\Al\db b="C:\\Users\\Al\\x" c=C:/Users/Al/y d=c:\users\AL\z"#,
+                &homes(windows)
             ),
-            r#"a=~\db b="~\\x" c=~/y"#
+            r#"a=~\db b="~\\x" c=~/y d=~\z"#
         );
-        // A root home would rewrite every path, so it is left alone.
-        assert_eq!(scrub_home("/var/log/x", "/"), "/var/log/x");
-        // No home: the config is still redacted.
+        // Every spelling given is rewritten (home_spellings adds the
+        // canonical one, e.g. a symlinked home).
+        assert_eq!(
+            scrub_paths(
+                "a=/u/al/x b=/data/al/y",
+                &["/u/al".to_string(), "/data/al".to_string()]
+            ),
+            "a=~/x b=~/y"
+        );
+        // A home at or near the root would rewrite every path.
+        for root in ["/", "", "C:", r"C:\", "C:/"] {
+            assert_eq!(usable_home(root), None, "{root:?}");
+            assert_eq!(
+                scrub_paths("/var/log/x C:x", &homes(root)),
+                "/var/log/x C:x"
+            );
+        }
+        // No home: the config is still redacted, and the summary does not
+        // promise a ~ rewrite.
         let mut report = report_with_secrets();
-        sanitize_report(&mut report, None);
+        sanitize_report(&mut report, &[]);
         assert!(!report.config.unwrap().contains("198.51.100.77"));
+        assert!(!report.home_rewritten);
+    }
+
+    /// The home is replaced only where it ends at a path boundary, so a
+    /// longer name sharing its prefix keeps its own path.
+    #[test]
+    fn the_home_rewrite_stops_at_a_path_boundary() {
+        assert_eq!(
+            scrub_paths("/rootfs/x /root/y \"/root\" /root", &homes("/root")),
+            "/rootfs/x ~/y \"~\" ~"
+        );
+        assert_eq!(
+            scrub_paths("/srv/alice/x /srv/al/y", &homes("/srv/al")),
+            "/srv/alice/x ~/y"
+        );
+    }
+
+    /// Any account's name under /home, /Users or C:\Users is removed, also
+    /// when the node runs as someone other than the user sending the report,
+    /// and whatever home this process thinks it has.
+    #[test]
+    fn other_accounts_user_names_are_removed() {
+        let text = r#"/home/bob/x /Users/Bob/x C:\Users\bob\x "C:\\Users\\bob\\x" c:\users\BOB~1\x /var/home/eve/y /home/"#;
+        assert_eq!(
+            scrub_paths(text, &homes("/srv/someone-else")),
+            r#"/home/<user>/x /Users/<user>/x C:\Users\<user>\x "C:\\Users\\<user>\\x" c:\users\<user>\x /var/home/<user>/y /home/"#
+        );
+        // Idempotent, and paths without a user directory are untouched.
+        let once = scrub_paths(text, &[]);
+        assert_eq!(scrub_paths(&once, &[]), once);
+        assert_eq!(
+            scrub_paths("/var/lib/freenet/db", &[]),
+            "/var/lib/freenet/db"
+        );
+    }
+
+    #[test]
+    fn a_declined_upload_says_so_and_returns_the_description() {
+        let mut out = Vec::new();
+        write_not_uploaded(&mut out, Some("node keeps disconnecting")).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("Report not uploaded."), "{out}");
+        assert!(out.contains("node keeps disconnecting"), "{out}");
+        assert!(out.contains("--local <PATH>"), "{out}");
+        let mut out = Vec::new();
+        write_not_uploaded(&mut out, None).unwrap();
+        assert!(!String::from_utf8(out).unwrap().contains("description"));
+        let src = include_str!("report.rs").replace("\r\n", "\n");
+        let run = item_code(&src, "    pub fn run(", "\n    }\n");
+        assert!(
+            run.contains(
+                "Delivery::NotUploaded=>{write_not_uploaded(&mutio::stderr(),report.user_message.as_deref())?}"
+            ),
+            "{run}"
+        );
     }
 
     /// The whole node config, seeded field by field, is classified in
@@ -2587,9 +2837,14 @@ stack backtrace:
         report.network_status = Some("{}".into());
         report.user_message = Some("it broke".into());
         report.system_info.hostname = "alice-laptop".into();
+        report.home_rewritten = true;
         let summary = summary_lines(&report).join("\n");
         for part in [
-            "Hostname: alice-laptop",
+            "Hostname: alice-laptop (sent as is; it may contain your name)",
+            "your home directory is shown as ~",
+            "ring location",
+            "public listening address",
+            "keys of the contracts it is subscribed to",
             "Logs: ",
             "peer IP addresses",
             "Config: ",
@@ -2599,6 +2854,10 @@ stack backtrace:
         ] {
             assert!(summary.contains(part), "missing {part}:\n{summary}");
         }
+        report.home_rewritten = false;
+        let summary = summary_lines(&report).join("\n");
+        assert!(!summary.contains("shown as ~"), "{summary}");
+        assert!(summary.contains("may contain your user name"), "{summary}");
     }
 
     #[test]
@@ -2794,6 +3053,7 @@ stack backtrace:
             network_status_error: None,
             auto_update_status: None,
             user_message: None,
+            home_rewritten: false,
         };
 
         // None case: field must be omitted from JSON so older server

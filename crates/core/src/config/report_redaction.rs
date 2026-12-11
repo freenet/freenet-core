@@ -125,8 +125,8 @@ pub fn normalize_config_key(key: &str) -> String {
 }
 
 /// The config as it goes into a report. Every table key is kept, at every
-/// level, so the report shows what the operator set. A top-level value is
-/// kept only if its key is in [`SAFE_CONFIG_KEYS`] (or in
+/// level, so the report shows what the operator set. A top-level scalar
+/// value is kept only if its key is in [`SAFE_CONFIG_KEYS`] (or in
 /// [`LOCAL_ONLY_ADDRESS_KEYS`] with a loopback or unspecified address);
 /// everything else, including every value inside a nested table (a key name
 /// there says nothing about what the table is), becomes [`REDACTED`].
@@ -140,7 +140,10 @@ pub fn redact_config(raw: &str) -> String {
     };
     for (key, value) in table.iter_mut() {
         let key = normalize_config_key(key);
-        let keep = SAFE_CONFIG_KEYS.contains(&key.as_str())
+        // Allowlisted keys hold scalars; a table or array under one is not
+        // what the allowlist reviewed, so it is redacted.
+        let scalar = !value.is_table() && !value.is_array();
+        let keep = (scalar && SAFE_CONFIG_KEYS.contains(&key.as_str()))
             || (LOCAL_ONLY_ADDRESS_KEYS.contains(&key.as_str())
                 && value
                     .as_str()
