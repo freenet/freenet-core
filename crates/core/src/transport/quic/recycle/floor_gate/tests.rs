@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use super::{
     CEIL_PERMILLE, FLOOR_COUNTS, FLOOR_GATE_STATE_BYTES, FLOOR_LABELS, FloorEvent, FloorGate,
-    FloorSlots, FloorState, LONG_CHUNK, LONG_WINDOW, MAX_HELD_SAMPLES, MAX_ROUNDS_KEPT, MIN_PKTS,
-    STALE, VETO_HOLD, floor_slots_for, mann_whitney_z,
+    FloorSlots, FloorState, MAX_HELD_SAMPLES, MAX_ROUNDS_KEPT, MIN_PKTS, STALE, VETO_HOLD,
+    floor_slots_for, mann_whitney_z,
 };
 
 const MS: Duration = Duration::from_millis(1);
@@ -337,10 +337,10 @@ const PER_ROUND: u32 = 100;
 /// A drop-tail buffer that another flow fills and then keeps full: the path
 /// runs at its base RTT for 100 rounds, then every round sits 30 ms higher
 /// and the buffer's overflow drops 4% of what is sent, for long past the
-/// 10 s window (30 s, inside `LONG_WINDOW`). The windowed reference becomes
-/// the full queue, so without the long reference those rounds read as empty
-/// and the overflow drops become a 4% floor. Depends on `LONG_SLACK` against
-/// the lowest round median of the last `LONG_WINDOW`.
+/// 10 s window. The windowed reference becomes the full queue, so without
+/// the long reference those rounds read as empty and the overflow drops
+/// become a 4% floor. Depends on `LONG_SLACK` against the lowest round
+/// median ever judged.
 #[test]
 fn a_queue_that_builds_and_stays_flat_is_not_read_as_empty() {
     let rtt = 50 * MS;
@@ -382,14 +382,13 @@ fn a_queue_that_builds_and_stays_flat_is_not_read_as_empty() {
 }
 
 /// The base RTT rises by 40 ms for good (a route change) on a path with 2%
-/// random loss. Until the long reference forgets the old base, every round
-/// reads busy and `p0` is 0, which is what keeps a flat queue from reading
-/// as empty; once `LONG_WINDOW` (plus one chunk) has passed, the new base is
-/// the reference and `p0` measures the loss again, within
-/// `LONG_WINDOW + LONG_CHUNK + 30 s` of the rise. Depends on the long
-/// reference forgetting.
+/// random loss, lasting more than 6 minutes. The
+/// long reference never forgets the old base, so every round keeps reading
+/// busy and nothing is excused: the same as the production loss gate after
+/// such a rise, and the price of never reading another flow's full buffer as
+/// an empty queue. Depends on the long reference never forgetting.
 #[test]
-fn a_lasting_rtt_rise_is_learned_after_the_long_window() {
+fn a_lasting_rtt_rise_is_not_learned() {
     let start = Instant::now();
     let mut state = FloorState::new(start, MTU);
     let per_round = 50;
@@ -399,37 +398,47 @@ fn a_lasting_rtt_rise_is_learned_after_the_long_window() {
     };
     let before = drive(&mut state, start, 41, 50 * MS, 400, per_round, flat, lossy);
     assert!(state.p0_at(before.end) > 0.01, "premise: a floor before");
-    // 60 s on the longer route: still read as a queue.
-    let rtt = 90 * MS;
-    let rise = before.end + 50 * MS;
-    let early = drive(&mut state, rise, 42, rtt, 667, per_round, flat, lossy);
-    assert_eq!(state.p0_at(early.end), 0.0, "the old base still holds");
-    let excused_early = count(&state, FloorEvent::Excused);
-    // On to LONG_WINDOW + LONG_CHUNK + 30 s after the rise.
-    let until = rise + LONG_WINDOW + LONG_CHUNK + Duration::from_secs(30);
-    let rounds = u32::try_from(
-        (until.saturating_duration_since(early.end).as_millis() / rtt.as_millis()) as u64,
-    )
-    .expect("rounds fit");
-    let late = drive(
+    // The old floor lingers for `STALE` (10 s) after the rise.
+    let lingering = drive(
         &mut state,
-        early.end + rtt,
-        43,
-        rtt,
-        rounds,
+        before.end + 90 * MS,
+        42,
+        90 * MS,
+        150,
         per_round,
         flat,
         lossy,
     );
-    let p0 = state.p0_at(late.end);
     assert!(
-        (0.01..0.03).contains(&p0),
-        "p0 {p0}: {:?}",
+        lingering.end.saturating_duration_since(before.end) > STALE,
+        "premise: past STALE"
+    );
+    let excused_before = count(&state, FloorEvent::Excused);
+    // More than 6 minutes on the longer route (4200 rounds of 90 ms).
+    let after = drive(
+        &mut state,
+        lingering.end + 90 * MS,
+        43,
+        90 * MS,
+        4200,
+        per_round,
+        flat,
+        lossy,
+    );
+    assert!(
+        after.end.saturating_duration_since(before.end) > Duration::from_secs(360),
+        "premise: longer than six minutes"
+    );
+    assert_eq!(state.p0_at(after.end), 0.0, "no floor on the new base");
+    assert_eq!(
+        count(&state, FloorEvent::Excused),
+        excused_before,
+        "nothing excused on the new base: {:?}",
         state.counts().read()
     );
     assert!(
-        count(&state, FloorEvent::Excused) > excused_early,
-        "losses excused again: {:?}",
+        count(&state, FloorEvent::BusyRound) > 4000,
+        "{:?}",
         state.counts().read()
     );
 }

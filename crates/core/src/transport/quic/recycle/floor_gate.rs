@@ -39,18 +39,22 @@
 //!    not with a minimum sample, cancels steady jitter. [`THR_MAX`] is below
 //!    CoDel's 5 ms target, so a CoDel queue at its target reads as a queue.
 //!    The median must also be within [`LONG_SLACK`] of the lowest round
-//!    median judged in the last [`LONG_WINDOW`] (5 minutes): a queue that
-//!    builds and then stays flat for longer than [`WINDOW`] (a drop-tail
-//!    buffer another flow keeps full) would otherwise become the windowed
-//!    reference, and its overflow drops would read as random loss. The long
-//!    reference forgets too, so a lasting rise in the base RTT (a route
-//!    change, Wi-Fi to cellular) stops every round reading busy once
-//!    [`LONG_WINDOW`] has passed; until then such a connection runs as
-//!    Cubic, as the loss gate does after the same rise. A queue that stays
-//!    flat for longer than [`LONG_WINDOW`], or that already stands when the
-//!    connection starts, has no lower median to compare with and is not
-//!    detected (see the `a_queue_standing_from_the_start_is_not_detected`
-//!    test): its overflow drops then set `p0`, at most [`CEIL_PERMILLE`].
+//!    median ever judged on the connection: a queue that builds and then
+//!    stays flat for longer than [`WINDOW`] (a drop-tail buffer another flow
+//!    keeps full, however long) would otherwise become the windowed
+//!    reference, and its overflow drops would read as random loss. This
+//!    minimum is never forgotten, as the production loss gate never forgets
+//!    its minimum RTT, so after a lasting rise in the base RTT FloorGate
+//!    behaves no worse than that gate: every round reads busy and the
+//!    connection runs as Cubic. Quinn connection migration is off in
+//!    Freenet, so an address change (Wi-Fi to cellular) ends the connection
+//!    and the next one starts fresh; a lasting rise on the same addresses
+//!    (a route change) is the remaining case, a known limit shared with the
+//!    loss gate (see `a_lasting_rtt_rise_is_not_learned`). A queue that
+//!    already stands when the connection starts has no lower median to
+//!    compare with and is not detected (see the
+//!    `a_queue_standing_from_the_start_is_not_detected` test): its overflow
+//!    drops then set `p0`, at most [`CEIL_PERMILLE`].
 //! 3. **`p0`**: lost over sent packets in empty-queue rounds only, forgotten
 //!    by [`DECAY_PERMILLE`] per empty round. Zero until [`MIN_PKTS`]
 //!    (forgotten) packets have been seen, capped at [`CEIL_PERMILLE`], and
@@ -68,7 +72,10 @@
 //!    a small round the margin is a large share (2 of 10 at `p0` 6%); a
 //!    tighter `2 * p0 * sent + 1` cap was measured and rejected (it doubled
 //!    completion time at 2% random loss in the lab, and still allowed 2 of
-//!    10). Persistent congestion, an event with no lost
+//!    10). With small packets the margin, counted in datagram equivalents
+//!    (bytes over the MTU), is more generous than for full-size packets, and
+//!    ten small lost packets give fewer veto samples than ten full ones.
+//!    Persistent congestion, an event with no lost
 //!    bytes (an ECN mark) and a loss in a round no longer kept always pass
 //!    untouched.
 //! 5. **Policer veto**: a one-sided Mann-Whitney test of lost against
@@ -109,7 +116,7 @@
 //! FloorGate that finds the pool empty runs the loss gate instead.
 //!
 //! The constants are those of the lab candidate measured in #6641 (runs4,
-//! the queue-correlation cap), plus [`LONG_WINDOW`]. Changing one needs the
+//! the queue-correlation cap), plus the long reference. Changing one needs the
 //! lab matrix rerun (`scripts/lab_floor_matrix.sh` on the `lab/floor-gate`
 //! branch) and the regression rows (`scripts/lab_floor_regression.sh` on the
 //! `lab/floor-gate-regression-v2` branch, with this file copied in).
@@ -196,24 +203,11 @@ const _: () = assert!(
 );
 
 /// A round reads as empty only if its median is within this of the lowest
-/// round median judged in the last [`LONG_WINDOW`]. Above `THR_MAX` so
+/// round median judged on the connection. Above `THR_MAX` so
 /// steady jitter, which moves every round median together, still cancels,
 /// and below the queueing a buffer someone else keeps full usually adds; a
 /// standing queue under it still reads as empty.
 pub(crate) const LONG_SLACK: Duration = Duration::from_millis(10);
-
-/// How long the reference for [`LONG_SLACK`] remembers a round median. Long
-/// against [`WINDOW`], so a queue has to stand flat for this long before it
-/// becomes the reference; short against a connection's life, so a lasting
-/// rise in the base RTT stops every round reading busy after it (a
-/// remembered median is dropped between this and this plus [`LONG_CHUNK`]
-/// after it was judged).
-pub(crate) const LONG_WINDOW: Duration = Duration::from_secs(300);
-/// The long reference keeps one minimum per chunk this long.
-pub(crate) const LONG_CHUNK: Duration = Duration::from_secs(15);
-/// Long-reference chunks kept: a whole [`LONG_WINDOW`] and the one being
-/// filled.
-const LONG_CHUNKS_KEPT: usize = (LONG_WINDOW.as_secs() / LONG_CHUNK.as_secs()) as usize + 1;
 
 /// RTT samples all unjudged rounds may hold together; past it a sample is
 /// not kept. Samples arrive only with acknowledgements, each batch of which
@@ -234,8 +228,7 @@ pub(crate) const FLOOR_GATE_STATE_BYTES: usize = SENDS_KEPT.next_power_of_two()
     + MAX_HISTORY.next_power_of_two()
         * (std::mem::size_of::<(Instant, u32)>() + std::mem::size_of::<HistRow>())
     + VETO_SAMPLES.next_power_of_two() * std::mem::size_of::<Sample>()
-    + MIN_CHUNKS_KEPT.next_power_of_two() * std::mem::size_of::<(Instant, Duration)>()
-    + LONG_CHUNKS_KEPT.next_power_of_two() * std::mem::size_of::<(Instant, u32)>();
+    + MIN_CHUNKS_KEPT.next_power_of_two() * std::mem::size_of::<(Instant, Duration)>();
 
 /// 1 s chunks of the minimum RTT kept: [`WINDOW`] of them and the one being
 /// filled.
@@ -386,9 +379,10 @@ pub(crate) fn floor_slots_for(cap: usize, percent: u8) -> usize {
 struct Round {
     start: Instant,
     width: Duration,
-    /// Bytes of every datagram sent in the round, ACK-only ones included
-    /// (quinn does not say which those are; they are small).
-    sent_bytes: u64,
+    /// Every datagram sent in the round, ACK-only ones included (quinn does
+    /// not say which those are; they are small), in full-size datagrams:
+    /// bytes over the MTU in force when they were sent.
+    sent: f64,
     /// Acknowledged packets: quinn acknowledges ack-eliciting packets only.
     acked: u32,
     /// RTT samples in microseconds (the first [`MAX_ROUND_SAMPLES`]); freed
@@ -451,9 +445,9 @@ pub(crate) struct FloorState {
     min_chunks: VecDeque<(Instant, Duration)>,
     /// `(judged at, median RTT in microseconds)` of judged rounds.
     medians: VecDeque<(Instant, u32)>,
-    /// `(chunk start, lowest round median judged in it)`, in microseconds,
-    /// over the last [`LONG_WINDOW`], oldest first.
-    long_mins: VecDeque<(Instant, u32)>,
+    /// Lowest round median ever judged on this connection, in microseconds.
+    /// Never forgotten.
+    long_min: Option<u32>,
     rounds: VecDeque<Round>,
     /// The rounds before this index are judged: rounds are judged oldest
     /// first, so the judged ones are always a prefix.
@@ -504,7 +498,7 @@ impl FloorState {
             srtt: None,
             min_chunks: VecDeque::new(),
             medians: VecDeque::new(),
-            long_mins: VecDeque::new(),
+            long_min: None,
             rounds: VecDeque::new(),
             judged_prefix: 0,
             held_samples: 0,
@@ -548,28 +542,6 @@ impl FloorState {
                     self.min_chunks.pop_front();
                 }
                 self.min_chunks.push_back((now, sample));
-            }
-        }
-    }
-
-    /// Remember a judged round's median in the long reference.
-    fn note_long(&mut self, now: Instant, median: u32) {
-        while self
-            .long_mins
-            .front()
-            .is_some_and(|(t, _)| now.saturating_duration_since(*t) > LONG_WINDOW)
-        {
-            self.long_mins.pop_front();
-        }
-        match self.long_mins.back_mut() {
-            Some((t, m)) if now.saturating_duration_since(*t) < LONG_CHUNK => {
-                *m = (*m).min(median);
-            }
-            _ => {
-                if self.long_mins.len() >= LONG_CHUNKS_KEPT {
-                    self.long_mins.pop_front();
-                }
-                self.long_mins.push_back((now, median));
             }
         }
     }
@@ -641,7 +613,7 @@ impl FloorState {
             } else {
                 0
             };
-            let (sent, lost) = (r.sent_bytes as f64 / self.mtu, r.lost);
+            let (sent, lost) = (r.sent, r.lost);
             let ended = r.start + r.width;
             // The reference is the lowest round median over the window, this
             // round included, so a steady jitter floor moves it with the
@@ -674,17 +646,12 @@ impl FloorState {
                     sent: sent as f32,
                     lost: lost as f32,
                 });
-                self.note_long(now, median);
+                self.long_min = Some(self.long_min.map_or(median, |m| m.min(median)));
             }
             let ref_median = self.medians.iter().map(|(_, m)| *m).min().unwrap_or(median);
             // A queue that stays flat past the window becomes the windowed
-            // reference; the long reference still sees it for LONG_WINDOW.
-            let long_ref = self
-                .long_mins
-                .iter()
-                .map(|(_, m)| *m)
-                .min()
-                .unwrap_or(median);
+            // reference; the long reference never forgets it.
+            let long_ref = self.long_min.unwrap_or(median);
             let empty = enough
                 && median <= ref_median.saturating_add(thr_us)
                 && median <= long_ref.saturating_add(long_slack_us);
@@ -898,9 +865,10 @@ impl FloorState {
     /// window `window`.
     pub(crate) fn on_sent(&mut self, now: Instant, bytes: u64, window: u64) {
         let width = self.srtt.unwrap_or(FIRST_ROUND_WIDTH).max(MIN_ROUND_WIDTH);
+        let mtu = self.mtu;
         match self.rounds.back_mut() {
             Some(r) if now < r.start + r.width => {
-                r.sent_bytes = r.sent_bytes.saturating_add(bytes);
+                r.sent += bytes as f64 / mtu;
             }
             _ => {
                 // A round never judged (nothing came back for it) is dropped
@@ -914,7 +882,7 @@ impl FloorState {
                 self.rounds.push_back(Round {
                     start: now,
                     width,
-                    sent_bytes: bytes,
+                    sent: bytes as f64 / mtu,
                     acked: 0,
                     rtts: Vec::new(),
                     lost: 0.0,
@@ -995,16 +963,16 @@ impl FloorState {
             self.counts.record(FloorEvent::Untouched);
             return Some(lost_bytes);
         }
-        let mtu = self.mtu;
         let r = &mut self.rounds[i];
-        let mean = p0 * r.sent_bytes as f64 / mtu;
+        let mean = p0 * r.sent;
         let allowance = if p0 > 0.0 {
             mean + f64::from(Z_MILLI) / 1000.0 * mean.sqrt()
         } else {
             0.0
         };
-        // Whole datagrams of the budget left; never negative.
-        let remaining = (allowance - r.excused).floor().max(0.0);
+        // The budget is whole datagrams; the loss may be fractional (one MTU
+        // and a short tail), so floor the allowance, not what is left of it.
+        let remaining = (allowance.floor() - r.excused).max(0.0);
         let excuse = remaining.min(lost);
         r.excused += excuse;
         if excuse >= lost {
