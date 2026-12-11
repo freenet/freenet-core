@@ -7480,7 +7480,8 @@ mod tests {
                     Err(_elapsed) => Ok(()),
                     Ok(exit) => Err(format!(
                         "a monitored task exited after the OpManager was dropped; \
-                         garbage_cleanup_task must park, not return (#4292): {exit}"
+                         a monitored task must park, not return (#4292). If it is \
+                         garbage_cleanup, its loop returned instead of parking: {exit}"
                     )),
                 }
             });
@@ -7495,8 +7496,9 @@ mod tests {
             Ok(Ok(())) => {}
             Ok(Err(msg)) => panic!("{msg}"),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
-                "the runtime never went idle after the OpManager was dropped: \
-                 garbage_cleanup_task is spinning on a closed channel (#6766)"
+                "the runtime never went idle after the OpManager was dropped: a task \
+                 is spinning (garbage_cleanup_task on its closed channel is the case \
+                 this test exists for, #6766), or a blocking task never finished"
             ),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 if let Err(panic) = runner.join() {
