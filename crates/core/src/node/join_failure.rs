@@ -104,7 +104,7 @@ mod tests {
     #[test]
     fn connect_rejected_site_records_with_isolation_decision() {
         let src = code(include_str!("../operations/connect/op_ctx_task.rs"));
-        let tail = after(&src, "ConnectMsg::Rejected {", 1200);
+        let tail = after(&src, "connect driver: explicit rejection from relay", 600);
         let squashed: String = tail.split_whitespace().collect();
         assert!(
             squashed.contains(
