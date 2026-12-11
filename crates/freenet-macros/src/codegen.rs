@@ -125,6 +125,8 @@ pub fn generate_test_code(args: FreenetTestArgs, input_fn: ItemFn) -> Result<Tok
 
     // Build the complete generated code
     let log_level = &args.log_level;
+    let precompile_contracts = &args.precompile_contracts;
+    let precompile_delegates = &args.precompile_delegates;
 
     // Generate tokio::test attribute with configuration
     let tokio_attr = generate_tokio_attr(&args);
@@ -142,11 +144,22 @@ pub fn generate_test_code(args: FreenetTestArgs, input_fn: ItemFn) -> Result<Tok
             // On CI, `cargo build --target wasm32-unknown-unknown` can take 30-60s
             // on cold cache; doing it inside the test timeout causes false failures.
             // Note: "test-contract-integration" is the standard contract used by all
-            // #[freenet_test] tests. Tests using different contracts would need to
-            // call ensure_contract_compiled() themselves before the timed section.
+            // #[freenet_test] tests. A test that loads any other contract or a
+            // delegate names it in `precompile_contracts` / `precompile_delegates`,
+            // since the test body runs inside the timeout (#6784).
             if let Err(e) = freenet::test_utils::ensure_contract_compiled("test-contract-integration") {
                 tracing::warn!("Failed to pre-compile test contract (will retry inside test): {}", e);
             }
+            #(
+                if let Err(e) = freenet::test_utils::ensure_contract_compiled(#precompile_contracts) {
+                    tracing::warn!("Failed to pre-compile contract {} (will retry inside test): {}", #precompile_contracts, e);
+                }
+            )*
+            #(
+                if let Err(e) = freenet::test_utils::ensure_delegate_compiled(#precompile_delegates) {
+                    tracing::warn!("Failed to pre-compile delegate {} (will retry inside test): {}", #precompile_delegates, e);
+                }
+            )*
 
             // 1. Setup TestLogger
             let mut __test_logger = TestLogger::new().with_json().with_level(#log_level);
