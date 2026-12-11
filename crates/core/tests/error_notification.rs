@@ -25,7 +25,7 @@ use std::{
 };
 use tokio::{select, time::timeout};
 use tokio_tungstenite::connect_async;
-use tracing::info;
+use tracing::{error, info};
 
 static RNG: LazyLock<Mutex<rand::rngs::StdRng>> = LazyLock::new(|| {
     use rand::SeedableRng;
@@ -809,19 +809,22 @@ async fn test_connection_drop_error_notification() -> anyhow::Result<()> {
     .boxed_local();
 
     // Once the peer has shut down, its future must not end the test: the
-    // assertions below run only after the gateway notices the vanished peer
-    // (#6788). Before this, the `select!` arm for the peer won right after the
-    // drop and the test passed without ever checking the response.
+    // assertions below run only after the client gets its answer (#6788).
+    // Before this, the `select!` arm for the peer won right after the drop and
+    // the test passed without ever checking the response.
     let peer = async move {
+        // `Node::run` returns `Result<Infallible>`, so the peer future only
+        // ever ends with an error: the requested shutdown, or a startup
+        // failure that otherwise shows up later as a closed shutdown channel.
         let Err(e) = peer.await;
-        info!("Peer node stopped: {e}");
-        std::future::pending::<()>().await
+        error!("Peer node stopped: {e}");
+        std::future::pending::<std::convert::Infallible>().await
     }
     .boxed_local();
 
     // Main test logic. The deadline covers startup (15 s), the drop (2 s) and
     // the response window below.
-    let test = tokio::time::timeout(Duration::from_secs(360), async move {
+    let test = tokio::time::timeout(Duration::from_secs(460), async move {
         // Wait for nodes to start and connect
         info!("Waiting for nodes to start up and connect...");
         tokio::time::sleep(Duration::from_secs(15)).await;
@@ -871,11 +874,13 @@ async fn test_connection_drop_error_notification() -> anyhow::Result<()> {
         // gateway prunes the peer at its 120 s transport idle timeout, but no
         // waiter is left to orphan-wake by then, so the #4313 orphan-wake path
         // is not what this test reaches on loopback; it is covered by the
-        // `connection_lifecycle` unit tests. ~258 s from drop to response; the
-        // window leaves margin for a loaded runner, and the test's nextest
+        // `connection_lifecycle` unit tests. ~258 s from drop to response in one
+        // measured run. The 240 s timeout restarts on each stream-progress
+        // tick, so later progress under load pushes the answer back; the
+        // window leaves 140 s of margin for that, and the test's nextest
         // slow-timeout is raised to match in `.config/nextest.toml`.
         info!("Waiting for response after connection drop...");
-        let response_result = timeout(Duration::from_secs(300), client.recv()).await;
+        let response_result = timeout(Duration::from_secs(400), client.recv()).await;
 
         // Whatever response (or error) the client gets, it MUST NOT carry the
         // FORBIDDEN_MARKER: an orphan-wake closing the waiter channel must
@@ -891,7 +896,7 @@ async fn test_connection_drop_error_notification() -> anyhow::Result<()> {
                      ({FORBIDDEN_MARKER:?}). Response was: {rendered}"
                 );
                 info!("✓ Received response after connection drop: {:?}", response);
-                info!("✓ Client properly handled connection drop scenario");
+                info!("✓ Client got a response after the connection drop");
             }
             Ok(Err(e)) => {
                 let rendered = e.to_string();
@@ -926,7 +931,7 @@ async fn test_connection_drop_error_notification() -> anyhow::Result<()> {
         result = gateway => {
             anyhow::bail!("Gateway exited before the test finished: {result:?}")
         }
-        _ = peer => unreachable!("the peer future never completes"),
+        never = peer => match never {},
         result = test => {
             result??;
             tokio::time::sleep(Duration::from_secs(1)).await;
