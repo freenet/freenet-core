@@ -43,8 +43,9 @@
 //! and then re-check ([`SubscribeFlights`]). Without that, N requests issued
 //! together all walk before the first NotFound is recorded. A waiter re-checks
 //! in two steps: if the key is armed, the window answers it; if the leader
-//! recorded a conclusive NotFound after the waiter joined, the waiter shares
-//! that answer even though the key has not armed ([`answer_follower_from_leader`]:
+//! recorded a conclusive NotFound after the waiter joined (any conclusive
+//! record for the key made after it joined counts, not only its leader's),
+//! the waiter shares that answer even though the key has not armed ([`answer_follower_from_leader`]:
 //! counted as suppressed, no strike), so N concurrent requests cost one walk
 //! on a fresh key too. A waiter that finds neither walks itself, in parallel
 //! with the other waiters; it does not queue behind them. So when the
@@ -187,6 +188,8 @@ struct Entry {
     /// Requests before this instant are answered locally. Equal to
     /// `last_not_found` while unarmed.
     until: Instant,
+    /// Sequence number of the latest record (see [`NotFoundBackoff::mark`]).
+    seq: u64,
 }
 
 impl Entry {
@@ -197,6 +200,7 @@ impl Entry {
             strikes: 0,
             last_not_found: now,
             until: now,
+            seq: 0,
         }
     }
 }
@@ -244,6 +248,8 @@ pub(crate) struct NotFoundBackoff {
     /// NotFound. Counted by [`record_if_conclusive`], the function that
     /// decides.
     inconclusive: AtomicU64,
+    /// Sequence number of the latest record on this node, over all keys.
+    record_seq: AtomicU64,
     flights: SubscribeFlights,
 }
 
@@ -253,6 +259,7 @@ impl Default for NotFoundBackoff {
             entries: crate::util::compact_dashmap::compact_dashmap(),
             suppressed: AtomicU64::new(0),
             inconclusive: AtomicU64::new(0),
+            record_seq: AtomicU64::new(0),
             flights: SubscribeFlights::default(),
         }
     }
@@ -307,13 +314,16 @@ impl NotFoundBackoff {
         if !self.entries.contains_key(&id) && self.entries.len() >= MAX_ENTRIES {
             self.evict_batch(now);
         }
+        let seq = self.record_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let mut entry = self.entries.entry(id).or_insert(Entry::fresh(now));
+        entry.seq = seq;
         if entry.armed && now < entry.until {
             entry.last_not_found = now;
             return entry.until - now;
         }
         if now.saturating_duration_since(entry.last_not_found) >= FORGET_AFTER {
             *entry = Entry::fresh(now);
+            entry.seq = seq;
         }
         let strikes = if entry.armed {
             entry.strikes.saturating_add(1)
@@ -360,9 +370,19 @@ impl NotFoundBackoff {
         (now < entry.until).then(|| entry.until - now)
     }
 
-    /// When the latest conclusive NotFound for `id` was recorded, armed or not.
-    pub(crate) fn last_recorded(&self, id: &ContractInstanceId) -> Option<Instant> {
-        self.entries.get(id).map(|e| e.last_not_found)
+    /// A point in this node's sequence of records. [`Self::recorded_since`]
+    /// tells whether a later record exists for a key. Sequence numbers, not
+    /// instants: under paused or coarse time a record made before a caller
+    /// joined can share its instant, and a sequence number cannot tie.
+    pub(crate) fn mark(&self) -> u64 {
+        self.record_seq.load(Ordering::SeqCst)
+    }
+
+    /// True if a conclusive NotFound for `id` (armed or not, in-window or
+    /// not) was recorded after `mark` and the entry still exists: a clear, a
+    /// PUT or a success since then removes it.
+    pub(crate) fn recorded_since(&self, id: &ContractInstanceId, mark: u64) -> bool {
+        self.entries.get(id).is_some_and(|e| e.seq > mark)
     }
 
     /// Forget `id`: the contract is known to exist.
@@ -487,22 +507,26 @@ pub(crate) async fn suppress_if_recently_not_found(
     Some(remaining)
 }
 
-/// A follower's check after the flight it joined has ended. `joined` is when
-/// it joined. If a conclusive NotFound for `id` was recorded at or after that
-/// instant, the leader's search answered the question the follower asked at
-/// the same moment, so the follower shares the answer instead of walking:
-/// returns `Some(time left)` (zero for a key that has not armed), counts it as
+/// A follower's check after the flight it joined has ended. `mark` is
+/// [`NotFoundBackoff::mark`] taken the moment the caller became a follower,
+/// before any store query. If ANY conclusive NotFound for `id` was recorded
+/// after that (normally the leader's, but a record from another search
+/// counts the same: it answers a question asked no earlier than the
+/// follower's), the follower shares it instead of walking: returns
+/// `Some(time left)` (zero for a key that has not armed), counts it as
 /// suppressed, and adds no strike. This is what keeps N concurrent requests
 /// for an unarmed key at one walk. A copy held locally overrides it, as in
 /// [`suppress_if_recently_not_found`]; a store that does not answer lets the
-/// follower walk.
+/// follower walk. The record is checked again after the store query, which
+/// can take a while: a success, PUT or clear in the meantime removes it, and
+/// nothing is answered or counted then.
 pub(crate) async fn answer_follower_from_leader(
     op_manager: &OpManager,
     id: ContractInstanceId,
-    joined: Instant,
+    mark: u64,
 ) -> Option<Duration> {
     let backoff = op_manager.ring.not_found_backoff();
-    if backoff.last_recorded(&id)? < joined {
+    if !backoff.recorded_since(&id, mark) {
         return None;
     }
     match local_presence(op_manager, id).await {
@@ -512,6 +536,9 @@ pub(crate) async fn answer_follower_from_leader(
             return None;
         }
         LocalPresence::Unknown => return None,
+    }
+    if !backoff.recorded_since(&id, mark) {
+        return None;
     }
     backoff.suppressed.fetch_add(1, Ordering::Relaxed);
     Some(
@@ -1027,6 +1054,42 @@ mod tests {
         let start = Instant::now();
         wait_for_leader(rx, FOLLOWER_WAIT_MAX).await;
         assert_eq!(start.elapsed(), FOLLOWER_WAIT_MAX, "bounded wait");
+    }
+
+    #[test]
+    fn the_suppressed_cause_names_the_window_or_a_moment_ago() {
+        let k = key(30);
+        assert!(
+            suppressed_cause(&k, Duration::from_secs(7)).contains("for 7s"),
+            "a running window is named"
+        );
+        let shared = suppressed_cause(&k, Duration::ZERO);
+        assert!(shared.contains("a moment ago"), "{shared}");
+        assert!(!shared.contains("for 1s"), "{shared}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mark_sees_only_later_records_and_a_clear_removes_them() {
+        let b = NotFoundBackoff::default();
+        let k = key(31);
+        let t = Instant::now();
+        b.record_not_found_with_jitter(k, t, 1.0);
+        let mark = b.mark();
+        assert!(!b.recorded_since(&k, mark), "same instant, earlier record");
+        b.record_not_found_with_jitter(k, t, 1.0);
+        assert!(b.recorded_since(&k, mark));
+        // Even a record inside an armed key's running window counts.
+        let armed = key(32);
+        arm(&b, armed, t);
+        let mark = b.mark();
+        b.record_not_found_with_jitter(armed, t + Duration::from_secs(3), 1.0);
+        assert!(b.recorded_since(&armed, mark));
+        b.clear(&k);
+        assert!(!b.recorded_since(&k, 0));
+        // A key forgotten and recorded afresh still has a higher sequence.
+        let mark = b.mark();
+        b.record_not_found_with_jitter(k, t + FORGET_AFTER * 3, 1.0);
+        assert!(b.recorded_since(&k, mark));
     }
 
     #[test]

@@ -1295,17 +1295,19 @@ async fn originator_gate(
             Ok(Some(lease))
         }
         Flight::Follower(rx) => {
+            // Taken before any store query: a record that lands during one
+            // is still ours to share.
+            let mark = op_manager.ring.not_found_backoff().mark();
             if local_presence(op_manager, instance_id).await == LocalPresence::Held {
                 return Ok(None);
             }
-            let joined = op_manager.ring.time_source.now();
             wait_for_leader(rx, FOLLOWER_WAIT_MAX).await;
             if let Some(remaining) = suppress_if_recently_not_found(op_manager, instance_id).await {
                 return Err(remaining);
             }
             // The leader may have recorded without arming the key: share its
             // answer rather than walk (see `answer_follower_from_leader`).
-            match answer_follower_from_leader(op_manager, instance_id, joined).await {
+            match answer_follower_from_leader(op_manager, instance_id, mark).await {
                 Some(remaining) => Err(remaining),
                 None => Ok(None),
             }
@@ -9867,6 +9869,97 @@ mod not_found_backoff_driver_tests {
             "{steady_per_hour}"
         );
         assert!(walks <= 40, "{walks} walks an hour, against 1495 before");
+    }
+
+    /// The follower's shared answer (`answer_follower_from_leader`) and the
+    /// cases where it must NOT answer: each returns None, counts nothing and
+    /// leaves the follower to walk.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_follower_shares_only_a_record_made_after_it_joined() {
+        use crate::operations::not_found_backoff::answer_follower_from_leader;
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store("nf-backoff-follower-share", 4).await;
+        let backoff = op_manager.ring.not_found_backoff();
+        let id = ContractInstanceId::new([0x7eu8; 32]);
+        let now = || tokio::time::Instant::now();
+
+        // No record at all: walks.
+        let mark = backoff.mark();
+        assert_eq!(
+            answer_follower_from_leader(&op_manager, id, mark).await,
+            None
+        );
+
+        // A record that predates the join (same instant, earlier in the
+        // sequence): walks.
+        backoff.record_not_found_with_jitter(id, now(), 1.0);
+        let mark = backoff.mark();
+        assert_eq!(
+            answer_follower_from_leader(&op_manager, id, mark).await,
+            None
+        );
+        assert_eq!(backoff.suppressed_total(), 0);
+
+        // A record after the join, key unarmed: shared, no strike.
+        let strikes_before = remaining(&op_manager, &id);
+        backoff.record_not_found_with_jitter(id, now(), 1.0);
+        assert_eq!(strikes_before, None);
+        assert_eq!(
+            answer_follower_from_leader(&op_manager, id, mark).await,
+            Some(Duration::ZERO),
+            "unarmed: shared with no window"
+        );
+        assert_eq!(backoff.suppressed_total(), 1);
+
+        // The store holds a copy: the entry is cleared and the follower walks.
+        let contract = crate::operations::test_utils::make_test_contract(&[5u8; 8]);
+        let held = *contract.key().id();
+        let mark = backoff.mark();
+        backoff.record_not_found_with_jitter(held, now(), 1.0);
+        *store.lock() = Some((
+            contract.key(),
+            freenet_stdlib::prelude::WrappedState::new(vec![1]),
+        ));
+        assert_eq!(
+            answer_follower_from_leader(&op_manager, held, mark).await,
+            None
+        );
+        assert!(!backoff.recorded_since(&held, 0), "Held clears the entry");
+        *store.lock() = None;
+
+        // The store does not answer: walks.
+        let label = "nf-backoff-follower-share";
+        let mark = backoff.mark();
+        backoff.record_not_found_with_jitter(id, now(), 1.0);
+        overload_client_lane(label);
+        assert_eq!(
+            answer_follower_from_leader(&op_manager, id, mark).await,
+            None
+        );
+        assert_eq!(backoff.suppressed_total(), 1, "nothing more was counted");
+    }
+
+    /// A success, PUT or clear that lands while the follower's store query is
+    /// in flight removes the record it was about to share: it walks and
+    /// counts nothing.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_clear_during_the_followers_store_query_makes_it_walk() {
+        use crate::operations::not_found_backoff::answer_follower_from_leader;
+        let (op_manager, _rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("nf-backoff-follower-clear", 4).await;
+        let backoff = op_manager.ring.not_found_backoff();
+        let id = ContractInstanceId::new([0x7fu8; 32]);
+        let mark = backoff.mark();
+        backoff.record_not_found_with_jitter(id, tokio::time::Instant::now(), 1.0);
+        // The first branch passes its pre-check and parks on the store query;
+        // the second then runs (one thread) and clears before the store
+        // answers.
+        let (answer, ()) =
+            tokio::join!(answer_follower_from_leader(&op_manager, id, mark), async {
+                backoff.clear(&id)
+            });
+        assert_eq!(answer, None, "the record was gone after the query");
+        assert_eq!(backoff.suppressed_total(), 0);
     }
 
     /// A search that is not all NotFound proves nothing and records nothing:
