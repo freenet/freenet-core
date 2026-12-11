@@ -58,6 +58,7 @@ pub const SAFE_CONFIG_KEYS: &[&str] = &[
     "transport-quic",
     "quic-max-paths",
     "quic-data-percent",
+    "quic-floor-gate-percent",
     "quic-ignore-crash-breaker",
     "skip-load-from-network",
     "ws-api-port",
