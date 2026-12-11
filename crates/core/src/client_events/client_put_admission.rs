@@ -34,11 +34,16 @@
 //!
 //! # Ordering
 //!
-//! A queued PUT has not been stored locally yet. So that a client's later
-//! GET, SUBSCRIBE or UPDATE of the same contract does not overtake it (and
-//! fail on a contract that is not stored yet), those requests wait while the
-//! client has a PUT of that contract queued ([`ClientPutAdmission::
-//! wait_for_queued_put`]). Requests for other contracts are not held.
+//! A queued PUT has not been stored locally yet, and may stay queued for
+//! minutes. Without a hold, the client's later GET, SUBSCRIBE or UPDATE of the
+//! same contract would run during that time and fail on a contract the node
+//! does not have. So those requests wait while the client has a PUT of that
+//! contract queued ([`ClientPutAdmission::wait_for_queued_put`]). They are
+//! released when the PUT is ADMITTED, not when it is stored: from there the
+//! two race exactly as an uncapped PUT and a pipelined request always have.
+//! The hold removes the new failure the cap would add; it does not order
+//! requests more strictly than before. Requests for other contracts, and
+//! other clients' requests, are not held.
 //!
 //! # Limits
 //!
@@ -48,6 +53,15 @@
 //! for the reply while keeping its connection open. That is what happened
 //! before this bound too (every such PUT ran at once); the bound only changes
 //! when it runs.
+//!
+//! A request held behind a queued PUT has no deadline either: it waits as
+//! long as any PUT of that contract from its client is queued, including PUTs
+//! queued after it. Both are bounded by the client's own queue
+//! ([`PER_CLIENT_QUEUED_STREAMING_PUTS`]).
+//!
+//! Only streaming PUTs from client connections are counted. A PUT under the
+//! streaming threshold is neither capped nor ordered behind a queued one, and
+//! a PUT a delegate issues through the executor does not pass through here.
 //!
 //! The state is per node (owned by `OpManager`), not process-global, so
 //! simulated nodes sharing a process do not share permits. An entry exists
@@ -271,6 +285,9 @@ impl ClientPutAdmission {
             // between the check above and the await below is not missed.
             notified.as_mut().enable();
             match self.clients.get(&client_id) {
+                // A slot replaced since the first check has a different
+                // `Notify`; go round again and wait on the current one.
+                Some(slot) if !Arc::ptr_eq(&slot.queue_changed, &queue_changed) => continue,
                 Some(slot) if slot.queued.contains_key(&key) => {}
                 _ => return,
             }
@@ -316,6 +333,13 @@ mod tests {
     use super::*;
     use futures::FutureExt;
 
+    /// Await `fut`, failing the test instead of hanging if it never completes.
+    async fn within<F: std::future::Future>(fut: F) -> F::Output {
+        tokio::time::timeout(std::time::Duration::from_secs(30), fut)
+            .await
+            .expect("timed out: the future this test waits on never completed")
+    }
+
     fn key() -> ContractInstanceId {
         ContractInstanceId::new([7u8; 32])
     }
@@ -339,7 +363,9 @@ mod tests {
         assert_eq!(adm.waiting(client), 1);
 
         drop(a);
-        let _c = third.await.expect("admitted once a permit is released");
+        let _c = within(third)
+            .await
+            .expect("admitted once a permit is released");
         assert_eq!(adm.waiting(client), 0);
     }
 
@@ -405,7 +431,7 @@ mod tests {
 
         adm.client_disconnected(client);
         assert_eq!(
-            waiter.await.unwrap(),
+            within(waiter).await.unwrap(),
             Err(PutAdmissionError::ClientGone),
             "a waiting PUT must not start for a client that is gone"
         );
@@ -467,7 +493,7 @@ mod tests {
         );
 
         drop(held);
-        let _admitted = put.await.unwrap();
+        let _admitted = within(put).await.unwrap();
         assert!(
             same.now_or_never().is_some(),
             "admitting the PUT releases the held request"
@@ -503,6 +529,37 @@ mod tests {
             put.now_or_never().expect("woken by close"),
             Err(PutAdmissionError::ClientGone)
         ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn held_until_every_queued_put_of_the_contract_is_admitted() {
+        let adm = admission(1, 8);
+        let client = ClientId::next();
+        let held = adm
+            .acquire(client, ContractInstanceId::new([1u8; 32]))
+            .await
+            .unwrap();
+
+        let mut first = Box::pin(adm.acquire(client, key()));
+        let mut second = Box::pin(adm.acquire(client, key()));
+        assert!((&mut first).now_or_never().is_none());
+        assert!((&mut second).now_or_never().is_none());
+        let mut same = Box::pin(adm.wait_for_queued_put(client, key()));
+        assert!((&mut same).now_or_never().is_none());
+
+        drop(held);
+        let first_permit = within(first).await.unwrap();
+        assert!(
+            (&mut same).now_or_never().is_none(),
+            "a second PUT of the contract is still queued, so the request stays held"
+        );
+
+        drop(first_permit);
+        let _second_permit = within(second).await.unwrap();
+        assert!(
+            same.now_or_never().is_some(),
+            "released once the last queued PUT of the contract is admitted"
+        );
     }
 
     #[test]

@@ -9144,13 +9144,6 @@ mod tests {
         &FULL[..cutoff]
     }
 
-    /// Isolate a named fn's body by brace-matching from its opening `{`
-    /// to the matching `}`, so a pin cannot silently run past the
-    /// function into unrelated source. The defect this replaces did
-    /// exactly that: a `"\nasync fn "` EOF scan on `drive_relay_put_streaming`
-    /// found no following top-level `async fn`, ran the "body" to EOF, and
-    /// swallowed the whole test module — so neutering the streaming call
-    /// site still left the pin green.
     /// #6679: the client's streaming-PUT permit rides on `inflight_put_guard`,
     /// so every place `drive_client_put_inner` hands off to a follow-up
     /// subscription (`maybe_subscribe_child`, directly or through
@@ -9160,7 +9153,8 @@ mod tests {
     #[test]
     fn client_put_drops_inflight_guard_before_every_follow_up_subscription() {
         let prod = production_source();
-        let body = extract_fn_body(prod, "async fn drive_client_put_inner(");
+        let body = without_line_comments(extract_fn_body(prod, "async fn drive_client_put_inner("));
+        let drop_stmt = "drop(inflight_put_guard.take());";
         let mut calls = 0;
         for call in ["maybe_subscribe_child(", "publish_locally_stored_put("] {
             for (at, _) in body.match_indices(call) {
@@ -9171,15 +9165,25 @@ mod tests {
                     continue;
                 }
                 calls += 1;
-                let window_start = at.saturating_sub(400);
-                let before = &body[window_start..at];
-                let drop_at = before.rfind("drop(inflight_put_guard.take());");
-                assert!(
-                    drop_at.is_some_and(|d| !before[d..].contains("\n    }")),
-                    "`{call}` at byte {at} of drive_client_put_inner must be \
-                     preceded in its own block by \
-                     `drop(inflight_put_guard.take());`"
-                );
+                let drop_at = body[..at].rfind(drop_stmt).unwrap_or_else(|| {
+                    panic!("`{call}` at byte {at} of drive_client_put_inner has no guard drop before it")
+                });
+                // The drop must be in the call's own block or an enclosing
+                // one: no `}` between them may close the block the drop is in.
+                let mut depth = 0i32;
+                for c in body[drop_at..at].chars() {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                    assert!(
+                        depth >= 0,
+                        "`{call}` at byte {at} of drive_client_put_inner must be \
+                         preceded in its own block by `{drop_stmt}`; the nearest \
+                         drop is in a block that has already closed"
+                    );
+                }
             }
         }
         assert_eq!(
@@ -9190,6 +9194,13 @@ mod tests {
         );
     }
 
+    /// Isolate a named fn's body by brace-matching from its opening `{`
+    /// to the matching `}`, so a pin cannot silently run past the
+    /// function into unrelated source. The defect this replaces did
+    /// exactly that: a `"\nasync fn "` EOF scan on `drive_relay_put_streaming`
+    /// found no following top-level `async fn`, ran the "body" to EOF, and
+    /// swallowed the whole test module — so neutering the streaming call
+    /// site still left the pin green.
     fn extract_fn_body<'a>(source: &'a str, signature_prefix: &str) -> &'a str {
         let start = source
             .find(signature_prefix)

@@ -3776,6 +3776,37 @@ mod disconnect_and_refusal_tests {
         );
     }
 
+    /// The PUT arm hands its permit to the driver: when the request returns,
+    /// the permit is still held (by the spawned driver, which a
+    /// current-thread runtime has not polled yet), so the client's slot is
+    /// still tracked. Dropping the permit at the call site instead would let
+    /// the request end and free the slot while the driver runs uncapped.
+    #[tokio::test(flavor = "current_thread")]
+    async fn put_arm_hands_its_permit_to_the_driver() {
+        let h = harness("put-cap-handoff", false, false, false).await;
+        let client = ClientId::next();
+        let streaming = h.op_manager.streaming_threshold + 1;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            process_open_request(
+                OpenRequest::new(client, Box::new(plain_put(streaming))),
+                h.op_manager.clone(),
+                None,
+            )
+            .then(|fut| fut),
+        )
+        .await
+        .expect("an uncapped client's PUT is admitted at once");
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(started_with_subscribe(client), vec![false]);
+        assert_eq!(h.op_manager.client_put_admission.waiting(client), 0);
+        assert_eq!(
+            h.op_manager.client_put_admission.tracked_clients(),
+            1,
+            "the driver must hold the client's streaming-PUT permit after the request returns"
+        );
+    }
+
     /// The cap is per client and only for PUTs that stream: another client's
     /// streaming PUT, and the busy client's own small PUT, start at once.
     #[tokio::test(flavor = "current_thread")]
@@ -3856,13 +3887,17 @@ mod disconnect_and_refusal_tests {
             super::client_put_admission::PER_CLIENT_QUEUED_STREAMING_PUTS
         );
 
-        let result = process_open_request(
-            OpenRequest::new(busy, Box::new(plain_put(streaming))),
-            h.op_manager.clone(),
-            None,
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            process_open_request(
+                OpenRequest::new(busy, Box::new(plain_put(streaming))),
+                h.op_manager.clone(),
+                None,
+            )
+            .then(|fut| fut),
         )
         .await
-        .await;
+        .expect("a PUT past the waiting bound is refused at once, not queued");
         assert!(
             matches!(result, Err(Error::ClientPutQueueFull)),
             "{result:?}"
@@ -3905,7 +3940,10 @@ mod disconnect_and_refusal_tests {
             .await
             .await
             .expect("disconnect is handled");
-        let result = queued.await.expect("request task");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), queued)
+            .await
+            .expect("the disconnect must end the waiting PUT")
+            .expect("request task");
         assert!(matches!(result, Err(Error::Disconnected)), "{result:?}");
         drop(held);
         assert!(started_with_subscribe(busy).is_empty());
@@ -4056,27 +4094,39 @@ mod disconnect_and_refusal_tests {
             .find("async fn process_open_request(")
             .expect("process_open_request exists");
         let body = &prod[body_start..];
-        for arm in [
-            "ContractRequest::Update { key, data } => {",
-            "ContractRequest::Subscribe { key, summary } => {",
-            "ContractRequest::Get {\n                        key,",
+        for (arm, wait) in [
+            (
+                "ContractRequest::Update { key, data } => {",
+                "op_manager.client_put_admission.wait_for_queued_put(client_id,*key.id()).await;",
+            ),
+            (
+                "ContractRequest::Subscribe { key, summary } => {",
+                "op_manager.client_put_admission.wait_for_queued_put(client_id,key).await;",
+            ),
+            (
+                "ContractRequest::Get {\n                        key,",
+                "op_manager.client_put_admission.wait_for_queued_put(client_id,key).await;",
+            ),
         ] {
             let at = body
                 .find(arm)
                 .unwrap_or_else(|| panic!("arm `{arm}` exists"));
-            let head = &body[at..at + 700];
-            let call = head
-                .find(".wait_for_queued_put(client_id,")
-                .unwrap_or_else(|| panic!("`{arm}` must wait for a queued PUT"));
-            let ready = head.find("ensure_peer_ready(").unwrap_or(usize::MAX);
+            let open = at + body[at..].find("=> {").expect("arm body") + "=> {".len();
+            // The arm's first statement, with comment lines and whitespace
+            // removed, so a commented-out or wrapped wait does not count.
+            let code: String = body[open..]
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .take(12)
+                .collect::<String>()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
             assert!(
-                call < ready,
-                "`{arm}` must wait for a queued PUT before doing anything else"
-            );
-            let line_start = head[..call].rfind('\n').map_or(0, |n| n + 1);
-            assert!(
-                !head[line_start..call].trim_start().starts_with("//"),
-                "`{arm}`: the wait is commented out"
+                code.starts_with(wait),
+                "`{arm}` must start by waiting for the client's queued PUT of the \
+                 same contract: expected `{wait}`, found `{}`",
+                &code[..code.len().min(120)]
             );
         }
     }
