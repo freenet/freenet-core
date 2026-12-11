@@ -31427,9 +31427,11 @@ fn run_local_hit_link_mesh(
         let d = (snap.location - key_loc).abs();
         let dist = d.min(1.0 - d);
         eprintln!(
-            "[6579 seed={seed:x}] {} loc={:.3} dist={dist:.3} lease={} {link:?}",
+            "[6579 seed={seed:x}] {} loc={:.3} dist={dist:.3} conn={} hosted={} lease={} {link:?}",
             snap.peer_addr,
             snap.location,
+            snap.connection_count,
+            snap.contracts.contains_key(&contract_id),
             snap.active_subscription_keys.contains(&contract_id),
         );
         if let Some(link) = link {
