@@ -1926,9 +1926,14 @@ pub struct QuicSendDetail {
     pub gate_verdicts: Vec<(String, u64)>,
     /// FloorGate's random-loss floor `p0` as of its latest judged round or
     /// loss event (rounds are judged about once per RTT while
-    /// acknowledgements arrive), in parts per million, read when the transfer ended. `None` unless the
-    /// controller is FloorGate. Defaulted, so JSON from before it decodes.
-    /// Connection.
+    /// acknowledgements arrive), in parts per million, read when the
+    /// transfer ended. `None` unless the controller is FloorGate. Connection.
+    ///
+    /// Defaulted, so JSON from before it decodes. The local event log
+    /// (`tracing::aof`) is bincode, where the default does nothing: a
+    /// transfer event with QUIC detail written before this field existed
+    /// does not decode and is skipped with a warning, as for earlier added
+    /// fields (`aof::tests::old_layout_quic_send_record_is_skipped_not_fatal`).
     #[serde(default)]
     pub floor_p0_ppm: Option<u64>,
 }
