@@ -1492,22 +1492,40 @@ mod version_discovery_tests {
 
     /// #6598: the counting checks must not see handshakes from other tests.
     /// This test supplies the competitor itself, a thread reporting a higher
-    /// version to the process-wide tracker the whole time, so the outcome
-    /// does not depend on which other tests happen to run alongside it.
+    /// version to the process-wide tracker, so the outcome does not depend on
+    /// which other tests happen to run alongside it. It fails, under nextest
+    /// too, if `VersionTracker`'s methods read the process-wide instance
+    /// instead of `self` (the counting tests above pass then whenever they
+    /// run alone, as nextest runs them).
     #[test]
     fn checks_are_isolated_from_process_wide_reports() {
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+
+        /// Stops the reporter even when an assertion below panics.
+        struct StopOnDrop(Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
 
         let stop = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = mpsc::channel();
         let reporter = std::thread::spawn({
             let stop = stop.clone();
             move || {
+                report_peer_version((0, 1, 200));
+                let _ = started_tx.send(());
                 while !stop.load(Ordering::Relaxed) {
                     report_peer_version((0, 1, 200));
                 }
             }
         });
+        let guard = StopOnDrop(stop);
+        // The competitor has reported before the first check runs.
+        started_rx.recv().unwrap();
 
         for _ in 0..10_000 {
             let tracker = VersionTracker::new();
@@ -1516,7 +1534,7 @@ mod version_discovery_tests {
             assert_eq!(tracker.trusted_highest(), Some((0, 1, 153)));
         }
 
-        stop.store(true, Ordering::Relaxed);
+        drop(guard);
         reporter.join().unwrap();
     }
 }
