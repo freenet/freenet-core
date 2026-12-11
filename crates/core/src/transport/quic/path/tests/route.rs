@@ -498,6 +498,44 @@ fn a_quiet_path_closes_after_eight_timeouts() {
     });
 }
 
+/// The stall close names the peer and the path's age, so a log can tell a
+/// path that never worked from one that stopped, and one peer's repeated
+/// closes from many peers' (gw2, 2026-12-10: the WARN carried neither).
+#[test]
+fn a_stall_close_logs_the_peer_and_the_path_age() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let p = paths_native("quic-route-stall-log").await;
+        assert!(!p.a.udp_fallback());
+        let remote = p.a.quinn_connection().remote_address();
+        let later = p.time().now_nanos() + QUIET;
+        let (logs, guard) = crate::util::test_log_capture::install();
+        for _ in 0..STALLED_SENDS_LIMIT {
+            p.a.settle(SendKind::Stream, &timeouts()[1], false, later);
+        }
+        drop(guard);
+        assert!(p.a.quinn_connection().close_reason().is_some(), "closed");
+        let captured = logs.lock().unwrap().clone();
+        let line = captured
+            .iter()
+            .find(|l| l.contains("closing the native connection"))
+            .unwrap_or_else(|| panic!("no stall-close WARN in {captured:?}"));
+        assert!(line.starts_with("WARN"), "{line}");
+        assert!(line.contains(&format!(" remote={remote}")), "{line}");
+        let age: u64 = line
+            .split(" age_secs=")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("no age_secs in {line}"));
+        assert!(
+            (QUIET / SECOND..QUIET / SECOND + 5).contains(&age),
+            "age {age}s, settled {}s after the path was built: {line}",
+            QUIET / SECOND
+        );
+    });
+}
+
 /// A send the pacer refused is held back on this side and is not a timeout:
 /// any number of them, past the window with nothing acknowledged, neither
 /// close the path nor make it suspect. A paced path whose sends really time out
