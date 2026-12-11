@@ -31327,3 +31327,133 @@ fn test_tier0_count_bound_over_bound_node_comes_down_gradually() {
     );
     assert_eq!(ring_snap.evictions_by_tier, [expected_evicted, 0, 0]);
 }
+
+/// Outcome of one `run_local_hit_link_mesh` run.
+#[derive(Debug)]
+struct LocalHitLinkObservation {
+    /// Hosts the renewal gate wants renewed toward the key, holding downstream
+    /// subscribers, that are neither the root nor linked to any upstream.
+    unlinked_hosts: Vec<String>,
+    /// Hosts the renewal gate wants renewed that hold downstream subscribers.
+    renewable_hosts: usize,
+    /// Subscribers whose stored state is not the final UPDATE's state.
+    stale_subscribers: Vec<String>,
+    subscribers: usize,
+}
+
+/// #6579: a mesh where subscribers keep renewing for several lease periods,
+/// then a node writes an UPDATE. Operations are spaced `op_gap` apart so the
+/// UPDATE comes after at least two 8-minute leases have been renewed.
+fn run_local_hit_link_mesh(
+    seed: u64,
+    network: &str,
+    nodes: usize,
+    max_conn: usize,
+    min_conn: usize,
+    subscriber_ids: &[usize],
+    op_gap: Duration,
+) -> LocalHitLinkObservation {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract};
+
+    setup_deterministic_state(seed);
+    let rt = create_runtime();
+    let contract = SimOperation::create_test_contract(0x65);
+    let contract_key = contract.key();
+    let contract_id = *contract_key.id();
+    register_crdt_contract(contract_id);
+
+    let sim = rt.block_on(async {
+        let mut sim = SimNetwork::new(network, 1, nodes, 7, 3, max_conn, min_conn, seed).await;
+        sim.with_transport_quic("off");
+        sim.with_controlled_op_interval(op_gap);
+        sim
+    });
+
+    let gateway = NodeLabel::gateway(network, 0);
+    let mut ops = vec![ScheduledOperation::new(
+        gateway.clone(),
+        SimOperation::Put {
+            contract: contract.clone(),
+            state: SimOperation::create_crdt_state(1, 0x01),
+            subscribe: true,
+        },
+    )];
+    for id in subscriber_ids {
+        ops.push(ScheduledOperation::new(
+            NodeLabel::node(network, *id),
+            SimOperation::Get {
+                contract_id,
+                return_contract_code: true,
+                subscribe: true,
+            },
+        ));
+    }
+    let update = SimOperation::create_crdt_state(100, 0x65);
+    ops.push(ScheduledOperation::new(
+        gateway.clone(),
+        SimOperation::Update {
+            key: contract_key,
+            data: update.clone(),
+        },
+    ));
+    let total = op_gap * (ops.len() as u32 + 2) + Duration::from_secs(180);
+    let result = sim.run_controlled_simulation(seed, ops, total, Duration::from_secs(90));
+    assert!(
+        result.turmoil_result.is_ok(),
+        "seed={seed:x}: sim failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let mut unlinked_hosts = Vec::new();
+    let mut renewable_hosts = 0;
+    for label in result.captured_node_labels() {
+        let Some(link) = result.node_subscription_link(&label, &contract_key) else {
+            continue;
+        };
+        eprintln!("[6579 seed={seed:x}] {label}: {link:?}");
+        if link.downstream > 0 && link.renews_toward_key && link.hosting {
+            renewable_hosts += 1;
+            if !link.is_root && link.upstream == 0 {
+                unlinked_hosts.push(label.to_string());
+            }
+        }
+    }
+    let mut stale_subscribers = Vec::new();
+    for id in subscriber_ids {
+        let label = NodeLabel::node(network, *id);
+        let state = result
+            .node_storages
+            .get(&label)
+            .and_then(|s| s.get_stored_state(&contract_key));
+        if state.as_ref().map(|s| s.as_ref()) != Some(update.as_slice()) {
+            stale_subscribers.push(label.to_string());
+        }
+    }
+    LocalHitLinkObservation {
+        unlinked_hosts,
+        renewable_hosts,
+        stale_subscribers,
+        subscribers: subscriber_ids.len(),
+    }
+}
+
+#[test_log::test]
+fn test_6579_explore() {
+    for (seed, nodes, max_c, min_c) in [
+        (0x6579_0001u64, 15usize, 10usize, 3usize),
+        (0x6579_0002, 24, 5, 3),
+        (0x6579_0003, 24, 5, 3),
+    ] {
+        let subs: Vec<usize> = (1..=nodes).step_by(2).collect();
+        let obs = run_local_hit_link_mesh(
+            seed,
+            &format!("l6579-{seed:x}"),
+            nodes,
+            max_c,
+            min_c,
+            &subs,
+            Duration::from_secs(90),
+        );
+        eprintln!("[6579 RESULT seed={seed:x} nodes={nodes} max={max_c}] {obs:?}");
+    }
+}
