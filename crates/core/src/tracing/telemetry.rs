@@ -10904,7 +10904,9 @@ mod tests {
     /// seconds. Tokio advances a paused clock only when no task is runnable,
     /// so a worker that spins keeps the `sleep` from completing and the
     /// watchdog fails the test; a worker that panics fails it through
-    /// `resume_unwind`.
+    /// `resume_unwind`. When the watchdog fires, the runner thread is left
+    /// spinning until the test process exits: a spinning task cannot be
+    /// stopped from outside its runtime.
     fn run_worker_for_two_virtual_minutes_then_shut_down(
         build: impl FnOnce(mpsc::Receiver<TelemetryCommand>) -> TelemetryWorker + Send + 'static,
         on_hang: &str,
@@ -10980,9 +10982,9 @@ mod tests {
     /// `u64::MAX / 2` seconds, and under `MissedTickBehavior::Delay` a late
     /// tick computes `now + period`, which overflowed `Instant` and panicked
     /// the worker. A huge configured interval did the same. Drives every
-    /// period `transport_snapshot_period` can return through a late tick,
-    /// deterministically: the first tick fires, then the paused clock is
-    /// advanced past the next deadline before the next `tick()`.
+    /// period `transport_snapshot_period` can return through a late FIRST
+    /// tick, the production trigger, deterministically: the paused clock is
+    /// advanced 1 s past the interval's first deadline before `tick()`.
     #[tokio::test(start_paused = true)]
     async fn transport_snapshot_period_survives_late_ticks() {
         assert_eq!(transport_snapshot_period(0), None, "0 disables snapshots");
@@ -10998,10 +11000,8 @@ mod tests {
             let period = transport_snapshot_period(configured).expect("enabled");
             let mut interval = tokio::time::interval(period);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            interval.tick().await;
-            tokio::time::advance(period + Duration::from_secs(1)).await;
+            tokio::time::advance(Duration::from_secs(1)).await;
             // Late tick: Delay computes `now + period` here.
-            interval.tick().await;
             interval.tick().await;
         }
     }
