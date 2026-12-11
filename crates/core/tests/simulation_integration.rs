@@ -31396,6 +31396,11 @@ fn run_local_hit_link_mesh(
             data: update.clone(),
         },
     ));
+    let addrs: std::collections::HashMap<String, Option<SocketAddr>> = std::iter::once(gateway.clone())
+        .chain(subscriber_ids.iter().map(|id| NodeLabel::node(network, *id)))
+        .map(|l| (l.to_string(), sim.node_address(&l)))
+        .collect();
+    eprintln!("[6579 seed={seed:x}] key_loc={:.3} addrs={addrs:?}", freenet::dev_tool::Location::from(&contract_key).as_f64());
     let total = op_gap * (ops.len() as u32 + 2) + Duration::from_secs(180);
     let result = sim.run_controlled_simulation(seed, ops, total, Duration::from_secs(90));
     assert!(
@@ -31406,15 +31411,25 @@ fn run_local_hit_link_mesh(
 
     let mut unlinked_hosts = Vec::new();
     let mut renewable_hosts = 0;
-    for label in result.captured_node_labels() {
-        let Some(link) = result.node_subscription_link(&label, &contract_key) else {
-            continue;
-        };
-        eprintln!("[6579 seed={seed:x}] {label}: {link:?}");
-        if link.downstream > 0 && link.renews_toward_key && link.hosting {
-            renewable_hosts += 1;
-            if !link.is_root && link.upstream == 0 {
-                unlinked_hosts.push(label.to_string());
+    let key_loc = freenet::dev_tool::Location::from(&contract_key).as_f64();
+    let mut snaps: Vec<_> = result.topology_snapshots.iter().collect();
+    snaps.sort_by(|a, b| a.location.partial_cmp(&b.location).unwrap());
+    for snap in snaps {
+        let link = snap.subscription_links.get(&contract_id);
+        let d = (snap.location - key_loc).abs();
+        let dist = d.min(1.0 - d);
+        eprintln!(
+            "[6579 seed={seed:x}] {} loc={:.3} dist={dist:.3} lease={} {link:?}",
+            snap.peer_addr,
+            snap.location,
+            snap.active_subscription_keys.contains(&contract_id),
+        );
+        if let Some(link) = link {
+            if link.downstream > 0 && link.renews_toward_key {
+                renewable_hosts += 1;
+                if !link.is_root && link.upstream == 0 {
+                    unlinked_hosts.push(snap.peer_addr.to_string());
+                }
             }
         }
     }
@@ -31426,7 +31441,10 @@ fn run_local_hit_link_mesh(
             .get(&label)
             .and_then(|s| s.get_stored_state(&contract_key));
         if state.as_ref().map(|s| s.as_ref()) != Some(update.as_slice()) {
-            stale_subscribers.push(label.to_string());
+            stale_subscribers.push(format!(
+                "{label} state_len={:?}",
+                state.as_ref().map(|s| s.as_ref().len())
+            ));
         }
     }
     LocalHitLinkObservation {

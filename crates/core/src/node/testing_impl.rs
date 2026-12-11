@@ -717,28 +717,6 @@ impl LinkWait {
     }
 }
 
-/// One node's place in a contract's subscription tree, read from its live
-/// Ring at the end of a controlled simulation. See
-/// [`ControlledSimulationResult::node_subscription_link`].
-#[cfg(any(test, feature = "testing"))]
-#[derive(Debug, Clone, Copy)]
-pub struct SubscriptionLink {
-    /// Downstream subscribers registered here.
-    pub downstream: usize,
-    /// Whether the renewal loop's gate (`reconcile_wants_renewal`) wants this
-    /// node to keep its place in the mesh by renewing toward the key.
-    pub renews_toward_key: bool,
-    /// Upstream peers recorded for the contract.
-    pub upstream: usize,
-    /// Whether this node is the contract's subscription root (no hosting
-    /// neighbour closer to the key).
-    pub is_root: bool,
-    /// Whether this node holds a live subscription lease.
-    pub subscribed: bool,
-    /// Whether this node hosts the contract.
-    pub hosting: bool,
-}
-
 /// How a controlled simulation's join-convergence barrier ended.
 #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
 #[derive(Debug, Clone, Copy)]
@@ -905,27 +883,6 @@ impl ControlledSimulationResult {
         self.node_rings
             .get(label)
             .and_then(|ring| ring.upstream_interest_count(key))
-    }
-
-    /// `label`'s place in `key`'s subscription tree at the end of the run, or
-    /// `None` when unmeasurable (the node never published its Ring, or its
-    /// `OpManager` was detached). Used by #6579 to check that every host the
-    /// renewal loop is meant to renew toward the key is linked upstream.
-    pub fn node_subscription_link(
-        &self,
-        label: &NodeLabel,
-        key: &ContractKey,
-    ) -> Option<SubscriptionLink> {
-        let ring = self.node_rings.get(label)?;
-        let op_manager = ring.upgrade_op_manager()?;
-        Some(SubscriptionLink {
-            downstream: ring.downstream_subscriber_peers(key).len(),
-            renews_toward_key: op_manager.reconcile_wants_renewal(key),
-            upstream: ring.upstream_interest_count(key)?,
-            is_root: ring.is_subscription_root(key),
-            subscribed: ring.is_subscribed(key),
-            hosting: ring.is_hosting_contract(key),
-        })
     }
 
     /// Labels of every node whose live Ring was captured (started and published
