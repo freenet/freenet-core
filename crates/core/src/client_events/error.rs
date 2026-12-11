@@ -16,6 +16,15 @@ pub(crate) enum Error {
     PeerNotJoined,
     #[error("No ring connections found")]
     EmptyRing,
+    /// The client already has the maximum number of streaming PUTs waiting
+    /// for one of its concurrent-PUT permits (#6679).
+    #[error(
+        "too many streaming PUTs queued for this client ({} in flight, {} waiting); \
+         retry once some have completed",
+        crate::client_events::client_put_admission::PER_CLIENT_STREAMING_PUTS,
+        crate::client_events::client_put_admission::PER_CLIENT_QUEUED_STREAMING_PUTS
+    )]
+    ClientPutQueueFull,
     #[error("Node error: {0}")]
     Node(String),
     #[error(transparent)]
@@ -39,6 +48,7 @@ impl std::fmt::Debug for Error {
                 .finish(),
             Self::PeerNotJoined => f.write_str("PeerNotJoined"),
             Self::EmptyRing => f.write_str("EmptyRing"),
+            Self::ClientPutQueueFull => f.write_str("ClientPutQueueFull"),
             Self::Node(msg) => f.debug_tuple("Node").field(&StrPreview(msg)).finish(),
             Self::Contract(err) => f.debug_tuple("Contract").field(err).finish(),
             Self::Op(err) => f.debug_tuple("Op").field(err).finish(),
