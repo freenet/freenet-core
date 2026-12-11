@@ -52,11 +52,22 @@ struct Recording<S> {
     /// While set, a datagram sent through this socket is lost on the way:
     /// the send reports success and nothing is delivered or logged.
     muted: Arc<std::sync::atomic::AtomicBool>,
+    /// When non-zero, every this-many-th datagram sent through this socket
+    /// is lost the same way (a fixed loss rate, the same on every run).
+    lose_every: Arc<std::sync::atomic::AtomicU64>,
+    sends: std::sync::atomic::AtomicU64,
 }
 
 impl<S: Socket> Recording<S> {
+    /// Whether this datagram is lost: muted, or the next one of every
+    /// `lose_every`.
     fn is_muted(&self) -> bool {
-        self.muted.load(std::sync::atomic::Ordering::SeqCst)
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.muted.load(SeqCst) {
+            return true;
+        }
+        let every = self.lose_every.load(SeqCst);
+        every > 0 && self.sends.fetch_add(1, SeqCst) % every == every - 1
     }
 
     fn note(&self, buf: &[u8], to: SocketAddr) {
@@ -386,6 +397,8 @@ pub(in crate::transport::quic) struct Pair {
     log: Arc<Mutex<Vec<Sent>>>,
     /// Loses every datagram `b` sends while set.
     pub(super) b_muted: Arc<std::sync::atomic::AtomicBool>,
+    /// Loses every this-many-th datagram `a` sends while non-zero.
+    pub(super) a_lose_every: Arc<std::sync::atomic::AtomicU64>,
     pumps: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -425,31 +438,37 @@ pub(in crate::transport::quic) async fn pair_with(
     register_address_network(b_addr, network);
     let log = Arc::new(Mutex::new(Vec::new()));
     let b_muted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let bind =
-        |addr: SocketAddr, cap: Option<EgressCap>, muted: Arc<std::sync::atomic::AtomicBool>| {
-            let time = time.clone();
-            let log = log.clone();
-            async move {
-                let inner = SimulationSocket::bind(addr).await.expect("sim bind");
-                Arc::new(DemuxSocket::wrap(
-                    Recording {
-                        inner,
-                        addr,
-                        time,
-                        log,
-                        muted,
-                    },
-                    cap,
-                ))
-            }
-        };
+    let a_lose_every = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let bind = |addr: SocketAddr,
+                cap: Option<EgressCap>,
+                muted: Arc<std::sync::atomic::AtomicBool>,
+                lose_every: Arc<std::sync::atomic::AtomicU64>| {
+        let time = time.clone();
+        let log = log.clone();
+        async move {
+            let inner = SimulationSocket::bind(addr).await.expect("sim bind");
+            Arc::new(DemuxSocket::wrap(
+                Recording {
+                    inner,
+                    addr,
+                    time,
+                    log,
+                    muted,
+                    lose_every,
+                    sends: Default::default(),
+                },
+                cap,
+            ))
+        }
+    };
     let a_socket = bind(
         a_addr,
         a_cap.map(|rate| EgressCap::new(rate, time.clone())),
         Arc::default(),
+        a_lose_every.clone(),
     )
     .await;
-    let b_socket = bind(b_addr, None, b_muted.clone()).await;
+    let b_socket = bind(b_addr, None, b_muted.clone(), Arc::default()).await;
     let a_keys = TransportKeypair::new();
     let b_keys = TransportKeypair::new();
     let a = QuicEndpoint::bind(a_socket.clone(), a_addr, time.clone(), &settings, &a_keys)
@@ -470,6 +489,7 @@ pub(in crate::transport::quic) async fn pair_with(
         b_socket,
         log,
         b_muted,
+        a_lose_every,
         pumps,
     }
 }
@@ -552,6 +572,8 @@ impl Pair {
                 time: self.time.clone(),
                 log: self.log.clone(),
                 muted: Arc::default(),
+                lose_every: Arc::default(),
+                sends: Default::default(),
             },
             None,
         ));
@@ -708,6 +730,10 @@ fn the_floor_gate_percent_chooses_the_controller_on_connect_and_accept() {
             assert_eq!(received.len(), 64 * 1024);
             assert_eq!(controller_of(&client), name, "connect at {percent}%");
             assert_eq!(controller_of(&server), name, "accept at {percent}%");
+            // At 0 the pool is empty, so a connection that was selected all
+            // the same would also run the loss gate: no refusal says none was.
+            assert_eq!(pair.a.floor.slots.refused(), 0, "a at {percent}%");
+            assert_eq!(pair.b.floor.slots.refused(), 0, "b at {percent}%");
         }
     })
 }
@@ -749,6 +775,8 @@ fn the_floor_gate_percent_chooses_the_controller_on_a_native_connection() {
             let (client, server) = (client.expect("client"), server.expect("server"));
             assert_eq!(controller_of(&client), name, "native dial at {percent}%");
             assert_eq!(controller_of(&server), name, "native accept at {percent}%");
+            assert_eq!(pair.a.floor.slots.refused(), 0, "a at {percent}%");
+            assert_eq!(pair.b.floor.slots.refused(), 0, "b at {percent}%");
             // The native dial takes the native FloorGate transport (its own
             // initial RTT), not the upgrade one, when selected.
             let core: &EndpointCore = &pair.a;
@@ -800,6 +828,7 @@ fn the_floor_gate_percent_chooses_the_controller_of_a_gateway_joiner() {
                 .expect("an admitted joiner")
                 .expect("the handshake proves a key");
             assert_eq!(controller_of(&server), name, "joiner at {percent}%");
+            assert_eq!(pair.b.floor.slots.refused(), 0, "gateway at {percent}%");
         }
     })
 }
@@ -832,7 +861,295 @@ fn a_selected_connection_with_no_free_slot_runs_the_loss_gate() {
         assert_eq!(controller_of(&client), "cubic_gate");
         assert_eq!(pool.refused(), refused + 1);
         assert_eq!(controller_of(&server), "cubic_floor");
+        let b_pool = pair.b.floor.slots.clone();
+        assert_eq!(b_pool.in_use(), 1, "the server's FloorGate holds a slot");
         drop(held);
+        assert_eq!(pool.in_use(), 0, "the held slots came back");
+        // The server's slot comes back once the connection has ended.
+        drop((client, server));
+        slots_settle(&pair.time, pool, b_pool, (0, 0)).await;
+    })
+}
+
+/// Drive `time` until the two pools hold `want` slots, failing if that takes
+/// more than two minutes of virtual time (a slot that never comes back).
+async fn slots_settle(
+    time: &VirtualTime,
+    a: Arc<super::recycle::floor_gate::FloorSlots>,
+    b: Arc<super::recycle::floor_gate::FloorSlots>,
+    want: (usize, usize),
+) {
+    let clock = time.clone();
+    drive(time, Duration::from_secs(120), async move {
+        while (a.in_use(), b.in_use()) != want {
+            clock.sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+}
+
+/// A FloorGate's slot comes back when its connection ends, on both sides:
+/// with one free slot per side, three connections in a row each run
+/// FloorGate, which they can only if the one before gave its slot back
+/// after both ends closed and dropped every handle. Then nothing is held.
+#[test]
+fn floor_gate_slots_come_back_when_connections_end() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair_with(
+            "quic-floor-slot-release",
+            net.addr(1),
+            net.addr(2),
+            None,
+            floor_settings(100),
+        )
+        .await;
+        let (pa, pb) = (pair.a.floor.slots.clone(), pair.b.floor.slots.clone());
+        let (ca, cb) = (pa.capacity(), pb.capacity());
+        assert!(ca >= 1 && cb >= 1, "premise: a pool on both sides");
+        let held_a: Vec<_> = std::iter::from_fn(|| pa.try_take()).take(ca - 1).collect();
+        let held_b: Vec<_> = std::iter::from_fn(|| pb.try_take()).take(cb - 1).collect();
+        for round in 0..3 {
+            let (received, client, server) = pair
+                .transfer(payload(64 * 1024), Duration::from_secs(60))
+                .await;
+            assert_eq!(received.len(), 64 * 1024);
+            assert_eq!(
+                controller_of(&client),
+                "cubic_floor",
+                "client, round {round}"
+            );
+            assert_eq!(
+                controller_of(&server),
+                "cubic_floor",
+                "server, round {round}"
+            );
+            assert_eq!((pa.in_use(), pb.in_use()), (ca, cb), "round {round}");
+            drop((client, server));
+            slots_settle(&pair.time, pa.clone(), pb.clone(), (ca - 1, cb - 1)).await;
+        }
+        assert_eq!((pa.refused(), pb.refused()), (0, 0));
+        drop((held_a, held_b));
+        assert_eq!((pa.in_use(), pb.in_use()), (0, 0));
+    })
+}
+
+/// A handshake that fails (the client expects another key than the server
+/// holds) gives back the slots both sides took for it: the next connection,
+/// with one free slot per side, still runs FloorGate on both.
+#[test]
+fn a_failed_handshake_gives_its_floor_gate_slots_back() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair_with(
+            "quic-floor-slot-failed",
+            net.addr(1),
+            net.addr(2),
+            None,
+            floor_settings(100),
+        )
+        .await;
+        let (pa, pb) = (pair.a.floor.slots.clone(), pair.b.floor.slots.clone());
+        let (ca, cb) = (pa.capacity(), pb.capacity());
+        let held_a: Vec<_> = std::iter::from_fn(|| pa.try_take()).take(ca - 1).collect();
+        let held_b: Vec<_> = std::iter::from_fn(|| pb.try_take()).take(cb - 1).collect();
+        let permit = pair.b.allow_peer(pair.a_addr, &pair.a_key()).expect("room");
+        let someone_else = TransportKeypair::new().public().clone();
+        let (a, b, b_addr) = (pair.a.clone(), pair.b.clone(), pair.b_addr);
+        let (pa2, pb2) = (pa.clone(), pb.clone());
+        let (client, server, taken) = drive(&pair.time, Duration::from_secs(60), async move {
+            let (client, server) = tokio::join!(a.connect(b_addr, &someone_else), async {
+                b.accept().await.expect("an attempt").establish().await
+            });
+            (client, server, (pa2.in_use(), pb2.in_use()))
+        })
+        .await;
+        assert!(client.is_err() && server.is_err(), "the handshake failed");
+        assert_eq!(
+            taken,
+            (ca, cb),
+            "premise: the attempt took a slot each side"
+        );
+        drop((client, server, permit));
+        slots_settle(&pair.time, pa.clone(), pb.clone(), (ca - 1, cb - 1)).await;
+        let (_, client, server) = pair.transfer(payload(1024), Duration::from_secs(60)).await;
+        assert_eq!(controller_of(&client), "cubic_floor");
+        assert_eq!(controller_of(&server), "cubic_floor");
+        assert_eq!((pa.refused(), pb.refused()), (0, 0));
+        drop((client, server, held_a, held_b));
+        slots_settle(&pair.time, pa, pb, (0, 0)).await;
+    })
+}
+
+/// At 50% the choice is made per connection from this node's key and the
+/// REMOTE address, on every path that builds a connection: an upgrade
+/// connect and accept, and a native dial and accept. Pairs are picked so
+/// that, on each side, the remote address selects differently from this
+/// side's own address, and so both outcomes appear on each side: passing
+/// the wrong address, or not choosing per connection, turns this red.
+#[test]
+fn at_fifty_percent_each_connection_follows_its_own_selection() {
+    use super::recycle::floor_selected;
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let name = |selected: bool| {
+            if selected {
+                "cubic_floor"
+            } else {
+                "cubic_gate"
+            }
+        };
+        // (native, the client's selection): each wanted once.
+        let mut wanted = vec![(false, true), (false, false), (true, true), (true, false)];
+        let mut tries = 0;
+        while !wanted.is_empty() {
+            tries += 1;
+            assert!(tries <= 400, "no pair found for {wanted:?}");
+            let net = crate::transport::test_net::subnet();
+            let pair = pair_with(
+                &format!("quic-floor-fifty-{tries}"),
+                net.addr(1),
+                net.addr(2),
+                None,
+                floor_settings(50),
+            )
+            .await;
+            let (a_key, b_key) = (pair.a_keys.public().clone(), pair.b_keys.public().clone());
+            let a_sel = floor_selected(&a_key, pair.b_addr, 50);
+            let b_sel = floor_selected(&b_key, pair.a_addr, 50);
+            let discriminating = a_sel != floor_selected(&a_key, pair.a_addr, 50)
+                && b_sel != floor_selected(&b_key, pair.b_addr, 50)
+                && a_sel != b_sel;
+            let Some(at) = wanted
+                .iter()
+                .position(|(_, client)| discriminating && *client == a_sel)
+            else {
+                continue;
+            };
+            let (native, _) = wanted.remove(at);
+            let (client, server) = if native {
+                let _permit = pair
+                    .b
+                    .allow_native_peer_for_test(pair.a_addr, pair.a_keys.public())
+                    .expect("room");
+                let (a, b, b_addr) = (pair.a.clone(), pair.b.clone(), pair.b_addr);
+                let (client, server) = drive(&pair.time, Duration::from_secs(60), async move {
+                    tokio::join!(a.dial_native_for_test(b_addr, &b_key), async {
+                        let attempt = b.accept().await.expect("an attempt");
+                        assert!(attempt.is_native());
+                        attempt.establish().await
+                    })
+                })
+                .await;
+                (client.expect("client"), server.expect("server"))
+            } else {
+                let (_, client, server) =
+                    pair.transfer(payload(1024), Duration::from_secs(60)).await;
+                (client, server)
+            };
+            assert_eq!(
+                controller_of(&client),
+                name(a_sel),
+                "client, native {native}"
+            );
+            assert_eq!(
+                controller_of(&server),
+                name(b_sel),
+                "server, native {native}"
+            );
+        }
+    })
+}
+
+/// A real FloorGate connection's decisions reach the path report and the
+/// transfer figures: with every 25th datagram the client sends lost, a
+/// transfer at 100% gives FloorGate loss events to decide, the node's
+/// `floor_*` counts receive exactly the change since the report was built
+/// (once, however often it reports), and the figures a transfer reads
+/// (`FiguresSource`, `path/transfer.rs`) carry the same counts and `p0`.
+#[test]
+fn a_lossy_floor_gate_transfer_reports_its_decisions() {
+    use super::path::transfer::FiguresSource;
+    use super::recycle::floor_gate::FLOOR_COUNTS;
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair_with(
+            "quic-floor-report",
+            net.addr(1),
+            net.addr(2),
+            None,
+            floor_settings(100),
+        )
+        .await;
+        let (client, server) = connected(&pair).await;
+        assert_eq!(controller_of(&client), "cubic_floor");
+        let counts = client
+            .inner()
+            .congestion_state()
+            .into_any()
+            .downcast::<super::recycle::CappedCubic>()
+            .expect("the capped controller")
+            .floor_counts()
+            .expect("FloorGate's counts");
+        let at_start = counts.read();
+        let node: &'static crate::transport::metrics::QuicDataCounters =
+            Box::leak(Box::new(crate::transport::metrics::QuicDataCounters::new()));
+        let mut report = super::recycle::PathReport::new(
+            client.inner().clone(),
+            node,
+            0,
+            None,
+            super::recycle::Carrying {
+                now: Arc::default(),
+                at_end: Arc::default(),
+            },
+        );
+        pair.a_lose_every
+            .store(25, std::sync::atomic::Ordering::SeqCst);
+        let (raw_client, raw_server) = (client.inner().clone(), server.inner().clone());
+        let data = payload(2 * MIB);
+        let received = drive(&pair.time, Duration::from_secs(300), async move {
+            let mut send = raw_client.open_uni().await.expect("open");
+            let (_, received) = tokio::join!(
+                async {
+                    send.write_all(&data).await.expect("write");
+                    send.finish().expect("finish");
+                },
+                async {
+                    let mut recv = raw_server.accept_uni().await.expect("accept");
+                    recv.read_to_end(4 * MIB).await.expect("read")
+                }
+            );
+            received
+        })
+        .await;
+        pair.a_lose_every
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(received.len(), 2 * MIB);
+        assert!(
+            client.inner().stats().path.lost_packets > 0,
+            "premise: loss"
+        );
+        let now = counts.read();
+        let delta: [u64; FLOOR_COUNTS] = std::array::from_fn(|i| now[i] - at_start[i]);
+        assert!(
+            delta[..4].iter().sum::<u64>() > 0,
+            "FloorGate decided loss events: {delta:?}"
+        );
+        report.report(Some(1));
+        report.report(Some(2));
+        assert_eq!(
+            node.snapshot(false).floor_loss,
+            delta.to_vec(),
+            "the node counts the change, once"
+        );
+        let figures = FiguresSource::of(&client).figures().expect("figures");
+        assert_eq!(figures.controller, "cubic_floor");
+        assert_eq!(figures.floor, Some((counts.read(), counts.p0_ppm())));
+        drop(report);
     })
 }
 
