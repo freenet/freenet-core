@@ -1309,6 +1309,13 @@ pub(super) enum DelegateEnvError {
     StorageError(String),
 }
 
+/// Count one refusal in `counter` and return the new total on the 1st, 2nd, 4th,
+/// 8th, ... refusal, so a guest looping on bad calls cannot flood the log.
+fn count_for_rate_limited_warn(counter: &std::sync::atomic::AtomicU64) -> Option<u64> {
+    let total = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    total.is_power_of_two().then_some(total)
+}
+
 /// Errors that can occur during delegate creation via `create_delegate_sync`.
 #[derive(Debug)]
 pub(super) enum DelegateCreateError {
@@ -1320,6 +1327,8 @@ pub(super) enum DelegateCreateError {
     NodeLimitExceeded,
     /// Invalid WASM bytes (e.g., exceeds size limit).
     InvalidWasm(String),
+    /// Parameters larger than `MAX_STORED_PARAMS_BYTES`.
+    InvalidParams(String),
     /// Delegate store or secret store operation failed.
     StoreFailed(String),
 }
@@ -1617,6 +1626,18 @@ impl DelegateCallEnv {
                 "WASM code size {} exceeds maximum {} bytes",
                 wasm_bytes.len(),
                 Self::MAX_WASM_CODE_SIZE
+            )));
+        }
+
+        // The parameters are written to the child's `.reg` record, and the node
+        // reads that record back only up to `MAX_STORED_PARAMS_BYTES`
+        // (`registered_params`), so larger parameters would be stored and
+        // never usable.
+        if params.len() > crate::contract::delegate_capabilities::MAX_STORED_PARAMS_BYTES {
+            return Err(DelegateCreateError::InvalidParams(format!(
+                "parameters size {} exceeds maximum {} bytes",
+                params.len(),
+                crate::contract::delegate_capabilities::MAX_STORED_PARAMS_BYTES
             )));
         }
 
@@ -2585,8 +2606,12 @@ pub(super) mod delegate_secrets {
     /// - `ERR_NOT_IN_PROCESS`: called outside process()
     /// - `ERR_STORAGE_FAILED`: storage operation failed, or an earlier secret
     ///   read in this call failed (the call is poisoned, #5857)
-    /// - `ERR_INVALID_PARAM`: invalid parameter (negative length)
+    /// - `ERR_INVALID_PARAM`: invalid parameter (negative length, a key longer
+    ///   than `MAX_SECRET_KEY_BYTES`, or a value longer than
+    ///   `MAX_SECRET_VALUE_BYTES` unless the key already holds a value at
+    ///   least that large)
     pub(crate) fn set_secret(key_ptr: i64, key_len: i32, val_ptr: i64, val_len: i32) -> i32 {
+        use crate::wasm_runtime::secrets_store::{MAX_SECRET_KEY_BYTES, MAX_SECRET_VALUE_BYTES};
         let id = current_instance_id();
         if id == -1 {
             tracing::warn!("delegate set_secret called outside process()");
@@ -2596,6 +2621,18 @@ pub(super) mod delegate_secrets {
             tracing::warn!(
                 "delegate set_secret called with negative lengths: key_len={key_len}, val_len={val_len}"
             );
+            return error_codes::ERR_INVALID_PARAM;
+        }
+        if key_len as usize > MAX_SECRET_KEY_BYTES {
+            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if let Some(total) = count_for_rate_limited_warn(&REFUSED) {
+                tracing::warn!(
+                    key_len,
+                    max_key = MAX_SECRET_KEY_BYTES,
+                    refused_total = total,
+                    "delegate set_secret refused: key too long"
+                );
+            }
             return error_codes::ERR_INVALID_PARAM;
         }
         let Some(info) = MEM_ADDR.get(&id) else {
@@ -2618,6 +2655,29 @@ pub(super) mod delegate_secrets {
         // `key_len` bytes within the WASM linear memory.
         let key_bytes = unsafe { std::slice::from_raw_parts(key_src, key_len as usize) };
         let secret_id = SecretsId::new(key_bytes.to_vec());
+        let scope = env.secret_scope();
+
+        // A value over the cap is accepted only as a rewrite of a value that is
+        // already stored at least that large (written before the cap existed),
+        // so such a delegate can still update it, never grow it. The stored size
+        // is estimated from the blob's file length; the quota still applies.
+        if val_len as usize > MAX_SECRET_VALUE_BYTES {
+            let stored =
+                env.secret_store()
+                    .stored_plaintext_len(&env.delegate_key, &secret_id, &scope);
+            if stored.is_none_or(|stored| val_len as u64 > stored) {
+                static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if let Some(total) = count_for_rate_limited_warn(&REFUSED) {
+                    tracing::warn!(
+                        val_len,
+                        max_value = MAX_SECRET_VALUE_BYTES,
+                        refused_total = total,
+                        "delegate set_secret refused: value too long"
+                    );
+                }
+                return error_codes::ERR_INVALID_PARAM;
+            }
+        }
 
         let Some(val_src) =
             validate_and_compute_ptr(val_ptr, info.start_ptr, val_len as usize, info.mem_size)
@@ -2637,7 +2697,6 @@ pub(super) mod delegate_secrets {
             tracing::error!("delegate set_secret refused: an earlier secret read failed");
             return error_codes::ERR_STORAGE_FAILED;
         }
-        let scope = env.secret_scope();
         // A write changes what a read returns, so the read memo must go before
         // the store is touched at all.
         env.invalidate_secret_memo();
@@ -2662,10 +2721,12 @@ pub(super) mod delegate_secrets {
                 // A refusal to replace a blob that does not authenticate
                 // (#6323) is already counted and logged, rate-limited, by the
                 // store; the guest sees the ordinary storage-failure code.
+                // The same goes for a write refused by the per-delegate quota.
                 if !matches!(
                     e.deref(),
                     crate::wasm_runtime::RuntimeInnerError::SecretStoreError(
                         SecretStoreError::ExistingBlobUnauthenticated(_)
+                            | SecretStoreError::DelegateQuotaExceeded { .. }
                     )
                 ) {
                     tracing::error!("delegate set_secret failed: {e}");
@@ -3278,6 +3339,13 @@ pub(super) mod delegate_management {
             Err(DelegateCreateError::InvalidWasm(msg)) => {
                 tracing::error!("delegate create_delegate: invalid WASM: {msg}");
                 delegate_mgmt_error_codes::ERR_INVALID_WASM
+            }
+            Err(DelegateCreateError::InvalidParams(msg)) => {
+                static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if count_for_rate_limited_warn(&REFUSED).is_some() {
+                    tracing::warn!("delegate create_delegate: invalid parameters: {msg}");
+                }
+                delegate_mgmt_error_codes::ERR_INVALID_PARAM
             }
             Err(DelegateCreateError::StoreFailed(msg)) => {
                 tracing::error!("delegate create_delegate: store failed: {msg}");
@@ -4035,6 +4103,165 @@ mod secret_read_memo_tests {
         assert!(
             crate::wasm_runtime::secrets_store::refused_unauthenticated_overwrites() > before,
             "the refusal must be counted"
+        );
+    }
+
+    /// `set_secret` refuses a key longer than `MAX_SECRET_KEY_BYTES` or a value
+    /// longer than `MAX_SECRET_VALUE_BYTES` with `ERR_INVALID_PARAM` and stores
+    /// nothing; keys and values at the limits are accepted.
+    #[tokio::test]
+    async fn set_secret_host_fn_bounds_key_and_value_length() {
+        use crate::wasm_runtime::secrets_store::{MAX_SECRET_KEY_BYTES, MAX_SECRET_VALUE_BYTES};
+        let mut f = fixture().await;
+        let run = |f: &mut Fixture, key: Vec<u8>, value: Vec<u8>| {
+            let mem = kv_mem(&key, &value);
+            let code = as_guest(f, 0x5ec0_0001, &mem, || host_set(&key, &value));
+            let stored = f
+                .secret_store
+                .get_secret(
+                    &delegate_key(),
+                    &SecretsId::new(key.clone()),
+                    SecretScope::Local,
+                )
+                .is_ok();
+            (code, stored)
+        };
+
+        let long_key = vec![b'k'; MAX_SECRET_KEY_BYTES + 1];
+        assert_eq!(
+            run(&mut f, long_key, b"v".to_vec()),
+            (error_codes::ERR_INVALID_PARAM, false)
+        );
+        let max_key = vec![b'k'; MAX_SECRET_KEY_BYTES];
+        assert_eq!(
+            run(&mut f, max_key, b"v".to_vec()),
+            (error_codes::SUCCESS, true)
+        );
+        let big_value = vec![0u8; MAX_SECRET_VALUE_BYTES + 1];
+        assert_eq!(
+            run(&mut f, b"big".to_vec(), big_value),
+            (error_codes::ERR_INVALID_PARAM, false)
+        );
+        let max_value = vec![0u8; MAX_SECRET_VALUE_BYTES];
+        assert_eq!(
+            run(&mut f, b"max".to_vec(), max_value),
+            (error_codes::SUCCESS, true)
+        );
+    }
+
+    /// A value stored before the value cap existed can still be rewritten
+    /// through `set_secret` at its stored size or smaller, but never grown, and
+    /// a new key cannot take an over-cap value. Fails if the stored-size
+    /// allowance is removed (the rewrites are refused) or made unconditional
+    /// (the growth and the new key are accepted).
+    #[tokio::test]
+    async fn set_secret_host_fn_allows_rewriting_an_oversized_value_without_growth() {
+        use crate::wasm_runtime::secrets_store::MAX_SECRET_VALUE_BYTES;
+        let mut f = fixture().await;
+        let big = MAX_SECRET_VALUE_BYTES + 1000;
+        // Written directly: the store has no value cap, which is how a value
+        // over the cap got there.
+        put(&mut f, b"old", &vec![1u8; big]);
+
+        let run = |f: &mut Fixture, key: &[u8], len: usize| {
+            let value = vec![2u8; len];
+            let mem = kv_mem(key, &value);
+            as_guest(f, 0x5ec0_0002, &mem, || host_set(key, &value))
+        };
+        assert_eq!(run(&mut f, b"old", big), error_codes::SUCCESS, "same size");
+        assert_eq!(
+            run(&mut f, b"old", big - 500),
+            error_codes::SUCCESS,
+            "smaller, still over the cap"
+        );
+        assert_eq!(
+            run(&mut f, b"old", big - 499),
+            error_codes::ERR_INVALID_PARAM,
+            "larger than what is stored now"
+        );
+        assert_eq!(
+            run(&mut f, b"old", MAX_SECRET_VALUE_BYTES),
+            error_codes::SUCCESS,
+            "at the cap needs no allowance"
+        );
+        assert_eq!(
+            run(&mut f, b"fresh", MAX_SECRET_VALUE_BYTES + 1),
+            error_codes::ERR_INVALID_PARAM,
+            "a new key is held to the cap"
+        );
+    }
+
+    /// The warn rate limit fires on the 1st, 2nd, 4th, 8th, ... refusal only.
+    #[test]
+    fn rate_limited_warn_fires_on_powers_of_two_only() {
+        let c = std::sync::atomic::AtomicU64::new(0);
+        let fired: Vec<u64> = (1..=9)
+            .filter_map(|_| super::count_for_rate_limited_warn(&c))
+            .collect();
+        assert_eq!(fired, vec![1, 2, 4, 8]);
+    }
+
+    /// A value stored in the pre-header format can be rewritten at its stored
+    /// size, and not one byte larger. Fails if the size is read as if the blob
+    /// had the current header.
+    #[tokio::test]
+    async fn set_secret_host_fn_rewrites_an_oversized_legacy_value_at_its_size() {
+        use crate::wasm_runtime::secrets_store::MAX_SECRET_VALUE_BYTES;
+        let mut f = fixture().await;
+        let big = MAX_SECRET_VALUE_BYTES + 1000;
+        let run = |f: &mut Fixture, key: &[u8], len: usize| {
+            let value = vec![2u8; len];
+            let mem = kv_mem(key, &value);
+            as_guest(f, 0x5ec0_0003, &mem, || host_set(key, &value))
+        };
+        // Not starting with the version byte: the stored size is exact.
+        f.secret_store.write_legacy_blob_for_test(
+            &delegate_key(),
+            &SecretsId::new(b"legacy".to_vec()),
+            big,
+            false,
+        );
+        assert_eq!(
+            run(&mut f, b"legacy", big + 1),
+            error_codes::ERR_INVALID_PARAM
+        );
+        assert_eq!(run(&mut f, b"legacy", big), error_codes::SUCCESS);
+        // Starting with the version byte (1 in 256 legacy blobs): read as the
+        // current format, 25 bytes small, so even a same-size rewrite is
+        // refused. This restrictive reading is deliberate.
+        f.secret_store.write_legacy_blob_for_test(
+            &delegate_key(),
+            &SecretsId::new(b"legacy-v1".to_vec()),
+            big,
+            true,
+        );
+        assert_eq!(
+            run(&mut f, b"legacy-v1", big),
+            error_codes::ERR_INVALID_PARAM
+        );
+        assert_eq!(run(&mut f, b"legacy-v1", big - 25), error_codes::SUCCESS);
+    }
+
+    /// A guest writes a key shaped like a freenet-migrate marker (which the
+    /// store accepts) over its quota: it is refused like any other write, so
+    /// the marker namespace is not a way around the per-delegate quota. Fails
+    /// if the quota is skipped for marker-shaped keys.
+    #[tokio::test]
+    async fn set_secret_host_fn_refuses_marker_shaped_key_over_quota() {
+        let mut f = fixture().await;
+        // Room for one small secret and `.keys`, no more.
+        f.secret_store.set_local_delegate_quota_for_test(2 * 4096);
+        put(&mut f, b"a", b"x");
+        let mut key = b"\0freenet-migrate/v1/pred-wip:".to_vec();
+        key.extend_from_slice(&[7u8; 32]);
+        let value = vec![1u8; 10_000];
+        let mem = kv_mem(&key, &value);
+        let code = as_guest(&mut f, 0x5ec0_0004, &mem, || host_set(&key, &value));
+        assert_eq!(code, error_codes::ERR_STORAGE_FAILED);
+        assert!(
+            f.secret_store
+                .get_secret(&delegate_key(), &SecretsId::new(key), SecretScope::Local)
+                .is_err()
         );
     }
 

@@ -35,12 +35,15 @@ use crate::contract::storages::Storage;
 use super::super::RuntimeResult;
 use super::super::secret_snapshots::{
     RestoreError, RetentionPolicy, SNAPSHOTS_DIR, SnapshotMetadata, list_snapshots,
-    restore_snapshot_file, snapshot_active_value, snapshot_dir_for, snapshot_dir_for_encoded,
-    thin_snapshots,
+    reclaimable_snapshots, restore_snapshot_file, snapshot_active_value, snapshot_dir_for,
+    snapshot_dir_for_encoded, thin_snapshots,
 };
 
 use super::kek_check::{self, BlobCensus, CheckAction, CheckFile, KekCheckState};
-use super::quota::{QuotaCommit, USER_QUOTA_TRACKER, apply_signed_delta};
+use super::quota::{
+    DEFAULT_LOCAL_DELEGATE_SECRET_QUOTA_BYTES, LOCAL_QUOTA_TRACKER, QuotaCommit,
+    USER_QUOTA_TRACKER, apply_signed_delta, local_file_charge,
+};
 use super::read_failures;
 #[cfg(test)]
 use super::sweep::USERS_DIR;
@@ -103,6 +106,39 @@ use super::kek_check::KEY_REGISTRY_FILE;
 /// view rather than growing without limit. Sized generously so realistic key
 /// families (River rooms, per-contact records) enumerate fully.
 const MAX_REGISTERED_KEYS_PER_SCOPE: usize = 4096;
+
+/// Largest secret key (the raw `SecretsId` bytes) a delegate may store through
+/// the `set_secret` host function. Real keys are short (River uses
+/// `room:<owner_vk>`, about 50 bytes); the bound keeps the `.keys` enumeration
+/// registry, which holds every raw key, small enough to read in one piece.
+pub(crate) const MAX_SECRET_KEY_BYTES: usize = 1024;
+
+/// Largest secret value a delegate may store through the `set_secret` host
+/// function.
+pub(crate) const MAX_SECRET_VALUE_BYTES: usize = 16 * 1024 * 1024;
+
+/// An upper bound on the `.keys` registry file this code writes. The registry
+/// holds at most [`MAX_REGISTERED_KEYS_PER_SCOPE`] keys of at most
+/// [`MAX_SECRET_KEY_BYTES`] each (longer keys are not registered), plus a
+/// 4-byte length per entry and the blob header and tag: about 4.2 MiB. Nothing
+/// reads this constant at run time; it pins the assertion below, which fails
+/// the build if the caps above are raised past it. The size a reader accepts is
+/// [`MAX_LEGACY_KEY_REGISTRY_FILE_BYTES`].
+const MAX_KEY_REGISTRY_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Largest `.keys` registry file `read_key_registry` will load. Releases before
+/// [`MAX_SECRET_KEY_BYTES`] capped the number of registered keys but not their
+/// length, so a registry they wrote can exceed [`MAX_KEY_REGISTRY_FILE_BYTES`]
+/// legitimately. Such a registry is loaded up to this bound with its keys over
+/// [`MAX_SECRET_KEY_BYTES`] dropped from enumeration (their values stay
+/// readable), and the next registry write stores the shorter list. A file past
+/// this bound is reported as malformed instead of being allocated in full.
+const MAX_LEGACY_KEY_REGISTRY_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+const _: () = assert!(
+    (HEADER_LEN + TAG_LEN + MAX_REGISTERED_KEYS_PER_SCOPE * (4 + MAX_SECRET_KEY_BYTES)) as u64
+        <= MAX_KEY_REGISTRY_FILE_BYTES
+);
 
 #[derive(thiserror::Error)]
 pub enum SecretStoreError {
@@ -169,6 +205,21 @@ pub enum SecretStoreError {
         limit: u64,
         attempted: u64,
     },
+    /// A Local-scope write was REJECTED because it would grow the delegate's
+    /// Local footprint (value blobs, `.keys` and `.snapshots/` under its
+    /// directory, excluding `users/`) past the per-delegate quota. Only growth
+    /// is refused: a delegate already over the quota keeps its data, can read
+    /// it, and can overwrite with values that do not grow the footprint.
+    /// Nothing is evicted. The numbers are byte counts in the quota's
+    /// per-file charge units.
+    #[error(
+        "delegate secret quota exceeded: used {used} bytes, limit {limit} bytes, attempted {attempted} more bytes"
+    )]
+    DelegateQuotaExceeded {
+        used: u64,
+        limit: u64,
+        attempted: u64,
+    },
 }
 
 impl std::fmt::Debug for SecretStoreError {
@@ -197,6 +248,16 @@ impl std::fmt::Debug for SecretStoreError {
                 attempted,
             } => f
                 .debug_struct("QuotaExceeded")
+                .field("used", used)
+                .field("limit", limit)
+                .field("attempted", attempted)
+                .finish(),
+            Self::DelegateQuotaExceeded {
+                used,
+                limit,
+                attempted,
+            } => f
+                .debug_struct("DelegateQuotaExceeded")
                 .field("used", used)
                 .field("limit", limit)
                 .field("attempted", attempted)
@@ -321,6 +382,12 @@ pub struct SecretsStore {
     /// config so they all carry the same limit, while the per-user *counters*
     /// they enforce it against live in the process-global [`QuotaTracker`].
     user_quota_limit_bytes: u64,
+    /// Per-delegate quota for [`SecretScope::Local`] storage, in bytes; `0`
+    /// disables it. Defaults to [`DEFAULT_LOCAL_DELEGATE_SECRET_QUOTA_BYTES`]
+    /// so every store, including the CLI's, enforces it; production passes the
+    /// operator value via [`Self::with_local_delegate_quota`]. Counters live
+    /// in the process-global [`LOCAL_QUOTA_TRACKER`].
+    local_quota_limit_bytes: u64,
 }
 
 /// HKDF info string for per-delegate DEK derivation. Versioned (`v1`)
@@ -458,7 +525,15 @@ impl SecretsStore {
             // the export harness) keeps enforcement disabled, so the Local
             // single-user path is byte-for-byte unchanged.
             user_quota_limit_bytes: 0,
+            local_quota_limit_bytes: DEFAULT_LOCAL_DELEGATE_SECRET_QUOTA_BYTES,
         })
+    }
+
+    /// Set the per-delegate Local-scope secret quota in bytes (`0` disables)
+    /// and return the store.
+    pub fn with_local_delegate_quota(mut self, limit_bytes: u64) -> Self {
+        self.local_quota_limit_bytes = limit_bytes;
+        self
     }
 
     /// Set the per-user on-disk secret-byte quota (#4561, P5 of #4381) and
@@ -647,6 +722,53 @@ impl SecretsStore {
         self.max_registered_keys_per_scope = cap;
     }
 
+    /// The per-delegate Local quota limit this store enforces (bytes; `0` =
+    /// disabled). Test/diagnostic accessor.
+    #[cfg(test)]
+    pub(crate) fn local_delegate_quota_limit_bytes(&self) -> u64 {
+        self.local_quota_limit_bytes
+    }
+
+    /// Change the per-delegate Local quota of an existing store.
+    #[cfg(test)]
+    pub(crate) fn set_local_delegate_quota_for_test(&mut self, limit_bytes: u64) {
+        self.local_quota_limit_bytes = limit_bytes;
+    }
+
+    /// Write a `len`-byte value at `key` in the pre-header format (raw AEAD
+    /// under the delegate's derived key and legacy nonce), bypassing the quota
+    /// and indexes. The first plaintext byte is chosen, from the cipher's
+    /// keystream, so the blob's first byte is `VERSION_V1` when `v1_prefix` is
+    /// set and is not otherwise: the 1-in-256 ambiguity as a fixed case.
+    #[cfg(test)]
+    pub(crate) fn write_legacy_blob_for_test(
+        &self,
+        delegate: &DelegateKey,
+        key: &SecretsId,
+        len: usize,
+        v1_prefix: bool,
+    ) {
+        let dek = self.derive_delegate_dek(delegate);
+        let target = if v1_prefix { VERSION_V1 } else { 0x02 };
+        let mut plaintext = vec![2u8; len];
+        plaintext[0] = 0;
+        let probe = dek
+            .cipher
+            .encrypt(&dek.legacy_nonce, plaintext.as_slice())
+            .expect("legacy encrypt");
+        // A stream cipher: the first ciphertext byte is the plaintext byte XOR
+        // the first keystream byte.
+        plaintext[0] = probe[0] ^ target;
+        let blob = dek
+            .cipher
+            .encrypt(&dek.legacy_nonce, plaintext.as_slice())
+            .expect("legacy encrypt");
+        assert_eq!(blob[0], target);
+        let dir = self.scope_dir(delegate, &SecretScope::Local);
+        fs::create_dir_all(&dir).expect("create delegate dir");
+        fs::write(dir.join(key.encode()), blob).expect("write legacy blob");
+    }
+
     /// The per-user quota limit this store enforces (bytes; `0` = disabled).
     /// Test/diagnostic accessor.
     #[cfg(test)]
@@ -720,6 +842,21 @@ impl SecretsStore {
         key: &SecretsId,
         scope: SecretScope<'_>,
         plaintext: Zeroizing<Vec<u8>>,
+    ) -> RuntimeResult<()> {
+        self.store_secret_inner(delegate, key, scope, plaintext, false)
+    }
+
+    /// [`store_secret`](Self::store_secret) with the per-delegate Local quota
+    /// refusal optionally waived. `quota_exempt` is passed only by the node's
+    /// own copy-forward completion-marker write; a guest write, whatever its
+    /// key looks like, always goes through `store_secret` and is enforced.
+    fn store_secret_inner(
+        &mut self,
+        delegate: &DelegateKey,
+        key: &SecretsId,
+        scope: SecretScope<'_>,
+        plaintext: Zeroizing<Vec<u8>>,
+        quota_exempt: bool,
     ) -> RuntimeResult<()> {
         // #6368: refuse every Local write while the KEK is mismatched, before
         // anything else is read, written or counted.
@@ -880,15 +1017,6 @@ impl SecretsStore {
             });
         }
 
-        fs::create_dir_all(&scope_path)?;
-        // Tighten EVERY segment from base_path down to the leaf, not just the
-        // leaf: `create_dir_all` makes the intermediate `users/<id>` (and
-        // `<delegate>` on a delegate's first write) under the umask. For Local
-        // the leaf IS `<delegate>`, so this is the same single chmod as before.
-        if let Err(e) = ensure_owner_only_tree(&self.base_path, &scope_path) {
-            tracing::warn!(path = %scope_path.display(), error = %e, "chmod scope dir tree failed");
-        }
-
         // Per-user secret-value snapshots are DISABLED (#4561): snapshots are an
         // overwrite/rollback HISTORY feature (a buggy/accidental overwrite can
         // be undone), NOT crash-recovery — crash-atomicity comes entirely from
@@ -901,6 +1029,57 @@ impl SecretsStore {
         // blobs + `.keys` to charge. `SecretScope::Local` is unchanged.
         let take_snapshots = self.snapshots_enabled && !matches!(scope, SecretScope::User { .. });
 
+        // A write that does not CHANGE the plaintext is not snapshotted
+        // (`active_plaintext_matches`): the snapshot would be a second,
+        // differently-nonced ciphertext for a value we already hold, so it
+        // buys no recovery and cannot be deduped away later. The check is
+        // fail-safe — any doubt about what is on disk means we snapshot. (A
+        // blob that does not authenticate or cannot be read never reaches here:
+        // the guard at the top refuses the write, #6323.)
+        let mut needs_snapshot = take_snapshots
+            && secret_file_path.exists()
+            && !self.active_plaintext_matches(&encryption, &secret_file_path, plaintext.as_slice());
+
+        // PER-DELEGATE LOCAL QUOTA. Checked before anything is written. A write
+        // that does not fit first reclaims the delegate's oldest snapshot
+        // history (never the newest snapshot of a key); if it still does not
+        // fit only because of the snapshot it would take, it is admitted
+        // WITHOUT that snapshot; a write that grows the footprint past the
+        // limit even with all reclaimable history gone is refused. The guard
+        // re-seeds the counter from disk if this call fails part-way.
+        let mut local_guard: Option<LocalQuotaGuard> = None;
+        if matches!(scope, SecretScope::Local) && self.local_quota_limit_bytes > 0 {
+            let admission = self
+                .admit_local_write(
+                    delegate,
+                    key,
+                    &scope_path,
+                    &secret_file_path,
+                    ciphertext.len() as u64,
+                    needs_snapshot,
+                    !quota_exempt,
+                )
+                .inspect_err(|e| {
+                    if matches!(e, SecretStoreError::IO(_)) {
+                        note_local_quota_io_failure(delegate, &scope_path, e);
+                    }
+                })?;
+            if needs_snapshot && !admission.keep_snapshot {
+                note_dropped_snapshot(delegate);
+                needs_snapshot = false;
+            }
+            local_guard = Some(admission.guard);
+        }
+
+        fs::create_dir_all(&scope_path)?;
+        // Tighten EVERY segment from base_path down to the leaf, not just the
+        // leaf: `create_dir_all` makes the intermediate `users/<id>` (and
+        // `<delegate>` on a delegate's first write) under the umask. For Local
+        // the leaf IS `<delegate>`, so this is the same single chmod as before.
+        if let Err(e) = ensure_owner_only_tree(&self.base_path, &scope_path) {
+            tracing::warn!(path = %scope_path.display(), error = %e, "chmod scope dir tree failed");
+        }
+
         // CRITICAL ORDER: hard-link prior value into snapshot history, write
         // new ciphertext to a tmp path, fsync, then atomically rename
         // tmp → active. This way:
@@ -911,17 +1090,6 @@ impl SecretsStore {
         //     inode and only `rename` makes it visible at the active path,
         //   - update index AFTER the active rename so a crash between rename
         //     and index-update still gives `get_secret` the new value.
-        //
-        // A write that does not CHANGE the plaintext is skipped entirely
-        // (`active_plaintext_matches`): the snapshot would be a second,
-        // differently-nonced ciphertext for a value we already hold, so it
-        // buys no recovery and cannot be deduped away later. The check is
-        // fail-safe — any doubt about what is on disk means we snapshot. (A
-        // blob that does not authenticate or cannot be read never reaches here:
-        // the guard at the top refuses the write, #6323.)
-        let needs_snapshot = take_snapshots
-            && secret_file_path.exists()
-            && !self.active_plaintext_matches(&encryption, &secret_file_path, plaintext.as_slice());
         if needs_snapshot
             && let Err(e) = self.snapshot_prior_value(&scope_path, key, &secret_file_path)
         {
@@ -999,6 +1167,9 @@ impl SecretsStore {
                 commit.new_blob_size as i128 - commit.old_blob_size as i128,
             );
         }
+        if let Some(guard) = &local_guard {
+            guard.apply(local_file_charge(ciphertext.len() as u64), guard.old_blob);
+        }
 
         // Update index in ReDb and in-memory only after the active path has
         // the new value durably committed. The Local and User indices live in
@@ -1037,7 +1208,288 @@ impl SecretsStore {
             }
         }
 
+        // Charge the real `.keys` and snapshot-history deltas this write
+        // produced (after `register_key` and thinning), then disarm the guard.
+        if let Some(guard) = local_guard.take() {
+            let keys_now = self.local_keys_charge(delegate);
+            guard.apply(keys_now, guard.old_keys);
+            match local_tree_charge(&snapshot_dir_for(&scope_path, key)) {
+                Ok(snaps_now) => {
+                    guard.apply(snaps_now, guard.old_snaps);
+                    guard.disarm();
+                }
+                // Leave the guard armed: it drops the counter, which then
+                // re-seeds from disk on the next write.
+                Err(e) => tracing::debug!(error = %e, "re-measuring snapshot history failed"),
+            }
+        }
+
         Ok(())
+    }
+
+    /// Admission check for a [`SecretScope::Local`] write against the
+    /// per-delegate quota. Measures the parts of the footprint this write
+    /// changes (value blob, `.keys`), seeds the delegate's counter from disk
+    /// on first touch, and decides whether the write fits with its snapshot,
+    /// fits only without it, or must be refused.
+    ///
+    /// When the write does not fit, the delegate's oldest snapshot history is
+    /// reclaimed first: oldest first across all its keys, always keeping the
+    /// newest snapshot of each key, and only as much as needed: enough for the
+    /// write with its snapshot if the history can provide that, else (for a
+    /// write that grows the footprint) enough for the data alone. Nothing is
+    /// deleted for a write that would be refused or cannot benefit. If the
+    /// write still does not fit with its own snapshot, it goes without the
+    /// snapshot. It is refused only when it grows the footprint and the live
+    /// data (value blobs and `.keys`, with the history that must stay) would
+    /// exceed the limit. History deleted for a write is not restored if a later
+    /// step of that write fails.
+    ///
+    /// A write that does not grow the footprint is always admitted, so a
+    /// delegate already over the quota can still overwrite with a value that
+    /// is not larger. With `enforce` false the write is never refused, never
+    /// reclaims history and takes no snapshot, but its charges are still
+    /// tracked.
+    #[allow(clippy::too_many_arguments)]
+    fn admit_local_write(
+        &self,
+        delegate: &DelegateKey,
+        key: &SecretsId,
+        scope_path: &Path,
+        secret_file_path: &Path,
+        new_blob_len: u64,
+        snapshot_wanted: bool,
+        enforce: bool,
+    ) -> Result<LocalAdmission, SecretStoreError> {
+        let limit = self.local_quota_limit_bytes;
+        let old_blob = match fs::symlink_metadata(secret_file_path) {
+            Ok(md) => local_file_charge(md.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(SecretStoreError::IO(e)),
+        };
+        let new_blob = local_file_charge(new_blob_len);
+        let old_keys = self.local_keys_charge(delegate);
+        let projected_keys =
+            match self.projected_keys_size_after_add(delegate, &SecretScope::Local, key) {
+                0 => 0,
+                len => local_file_charge(len),
+            };
+        let grows = new_blob.saturating_add(projected_keys) > old_blob.saturating_add(old_keys);
+
+        let mut current = self.local_counter(delegate)?;
+        // What the footprint would be with the write but no new snapshot.
+        let without_snapshot = |current: u64| {
+            current
+                .saturating_sub(old_blob)
+                .saturating_add(new_blob)
+                .saturating_sub(old_keys)
+                .saturating_add(projected_keys)
+        };
+        // A snapshot keeps the replaced blob's inode alive (it is hard-linked
+        // into the history), so it costs what the old blob cost.
+        let snapshot_cost = if snapshot_wanted { old_blob } else { 0 };
+        let fits = |current: u64| without_snapshot(current).saturating_add(snapshot_cost) <= limit;
+
+        if enforce && !fits(current) {
+            let candidates = match reclaimable_snapshots(scope_path) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::debug!(error = %e, "listing reclaimable snapshots failed");
+                    Vec::new()
+                }
+            };
+            let reclaimable: u64 = candidates
+                .iter()
+                .map(|c| local_file_charge(c.size_bytes))
+                .fold(0, u64::saturating_add);
+            // Refuse before deleting anything if the data cannot fit even with
+            // all reclaimable history gone.
+            if grows && without_snapshot(current).saturating_sub(reclaimable) > limit {
+                let attempted = without_snapshot(current).saturating_sub(current);
+                note_refused_over_delegate_quota(delegate, current, limit, attempted);
+                return Err(SecretStoreError::DelegateQuotaExceeded {
+                    used: current,
+                    limit,
+                    attempted,
+                });
+            }
+            // Pick what to reclaim for: the write with its snapshot if the
+            // history can make that fit; else, for a write that grows the
+            // footprint, only enough for the data; else nothing (history that
+            // cannot make the write fit is not worth deleting).
+            let with_snapshot_reachable = without_snapshot(current)
+                .saturating_add(snapshot_cost)
+                .saturating_sub(reclaimable)
+                <= limit;
+            let done = |cur: u64| {
+                if with_snapshot_reachable {
+                    fits(cur)
+                } else {
+                    without_snapshot(cur) <= limit
+                }
+            };
+            let mut freed: u64 = 0;
+            let mut files: u64 = 0;
+            let mut anomaly = false;
+            for c in &candidates {
+                if (!with_snapshot_reachable && !grows) || done(current.saturating_sub(freed)) {
+                    break;
+                }
+                match fs::remove_file(&c.path) {
+                    Ok(()) => {
+                        freed = freed.saturating_add(local_file_charge(c.size_bytes));
+                        files += 1;
+                    }
+                    Err(e) => {
+                        // A concurrent sweep or an I/O error: stop, and let the
+                        // counter re-seed from what is actually on disk.
+                        tracing::debug!(path = %c.path.display(), error = %e,
+                            "reclaiming snapshot history failed");
+                        anomaly = true;
+                        break;
+                    }
+                }
+            }
+            if files > 0 {
+                note_reclaimed_snapshots(delegate, files, freed);
+            }
+            if anomaly {
+                LOCAL_QUOTA_TRACKER.invalidate(&self.base_path, delegate);
+            } else {
+                LOCAL_QUOTA_TRACKER.sub_saturating(&self.base_path, delegate, freed);
+            }
+            current = self.local_counter(delegate)?;
+        }
+
+        let keep_snapshot = snapshot_wanted && enforce && fits(current);
+        if enforce && without_snapshot(current) > limit && grows {
+            let attempted = without_snapshot(current).saturating_sub(current);
+            note_refused_over_delegate_quota(delegate, current, limit, attempted);
+            return Err(SecretStoreError::DelegateQuotaExceeded {
+                used: current,
+                limit,
+                attempted,
+            });
+        }
+        // Measured last, after the counter is seeded and history reclaimed, so
+        // it is the history the counter currently includes.
+        let old_snaps = local_tree_charge(&snapshot_dir_for(scope_path, key))?;
+        Ok(LocalAdmission {
+            keep_snapshot,
+            guard: LocalQuotaGuard {
+                base_path: self.base_path.clone(),
+                delegate: delegate.clone(),
+                old_blob,
+                old_keys,
+                old_snaps,
+                armed: true,
+            },
+        })
+    }
+
+    /// The delegate's Local footprint counter, seeded from disk if absent.
+    fn local_counter(&self, delegate: &DelegateKey) -> Result<u64, SecretStoreError> {
+        self.local_counter_with_hook(delegate, &mut || {})
+    }
+
+    /// [`local_counter`](Self::local_counter) with `after_walk` run between the
+    /// disk walk and the insert, so a test can place an invalidation there. A
+    /// walk that an invalidation overtook is not inserted (it may count files
+    /// the invalidating sweep has since deleted); the walk is repeated, and
+    /// after a few attempts the walked value is used for this call only.
+    fn local_counter_with_hook(
+        &self,
+        delegate: &DelegateKey,
+        after_walk: &mut dyn FnMut(),
+    ) -> Result<u64, SecretStoreError> {
+        let mut seeded = 0;
+        for _ in 0..3 {
+            if let Some(t) = LOCAL_QUOTA_TRACKER.get(&self.base_path, delegate) {
+                return Ok(t);
+            }
+            let generation = LOCAL_QUOTA_TRACKER.generation();
+            seeded = self.seeded_local_total(delegate)?;
+            after_walk();
+            if LOCAL_QUOTA_TRACKER.seed_if_unchanged(
+                &self.base_path,
+                delegate.clone(),
+                seeded,
+                generation,
+            ) {
+                return Ok(LOCAL_QUOTA_TRACKER
+                    .get(&self.base_path, delegate)
+                    .unwrap_or(seeded));
+            }
+        }
+        Ok(seeded)
+    }
+
+    /// The size of the plaintext currently stored at `key` under `scope`, or
+    /// `None` if nothing is stored. Read from the file length and the first
+    /// byte, without decrypting: a blob starting with `VERSION_V1` carries the
+    /// version byte and nonce ([`HEADER_LEN`]) plus the tag; a legacy blob
+    /// (before the header existed) carries only the tag. The first byte of a
+    /// legacy blob is random, so about 1 in 256 of them are read as the current
+    /// format and reported 25 bytes too small; this is an allowance for
+    /// rewriting a value, not a security bound, so that is accepted.
+    pub(crate) fn stored_plaintext_len(
+        &self,
+        delegate: &DelegateKey,
+        key: &SecretsId,
+        scope: &SecretScope<'_>,
+    ) -> Option<u64> {
+        use std::io::Read;
+        let path = self.scope_dir(delegate, scope).join(key.encode());
+        let md = fs::symlink_metadata(&path).ok()?;
+        let mut first = [0u8; 1];
+        fs::File::open(&path).ok()?.read_exact(&mut first).ok()?;
+        let overhead = if first[0] == VERSION_V1 {
+            HEADER_LEN + TAG_LEN
+        } else {
+            TAG_LEN
+        };
+        Some(md.len().saturating_sub(overhead as u64))
+    }
+
+    /// Quota charge of the delegate's Local value blob for `key`, or `0` if
+    /// absent.
+    fn local_blob_charge(&self, delegate: &DelegateKey, key: &SecretsId) -> u64 {
+        let path = self
+            .scope_dir(delegate, &SecretScope::Local)
+            .join(key.encode());
+        match fs::symlink_metadata(path) {
+            Ok(md) => local_file_charge(md.len()),
+            Err(_) => 0,
+        }
+    }
+
+    /// Quota charge of the delegate's Local `.keys` registry, or `0` if absent.
+    fn local_keys_charge(&self, delegate: &DelegateKey) -> u64 {
+        match fs::symlink_metadata(self.key_registry_path(delegate, &SecretScope::Local)) {
+            Ok(md) => local_file_charge(md.len()),
+            Err(_) => 0,
+        }
+    }
+
+    /// The delegate's whole Local footprint as the quota charges it: every file
+    /// under its directory except the hosted `users/` tree. The counter's lazy
+    /// seed, so a restart rebuilds it from what is on disk.
+    fn seeded_local_total(&self, delegate: &DelegateKey) -> Result<u64, SecretStoreError> {
+        let dir = self.scope_dir(delegate, &SecretScope::Local);
+        let entries = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(SecretStoreError::IO(e)),
+        };
+        let mut total: u64 = 0;
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_name() == "users" {
+                continue;
+            }
+            total = total.saturating_add(local_tree_charge(&entry.path())?);
+        }
+        Ok(total)
     }
 
     /// Add `secret_key` to the index for `(delegate, scope)`, persisting to
@@ -1223,6 +1675,19 @@ impl SecretsStore {
             SecretScope::User { .. } => self.on_disk_blob_size(delegate, key, &scope),
             SecretScope::Local => 0,
         };
+        // PER-DELEGATE LOCAL QUOTA: measure what this removal frees, the same
+        // way the store path charges it. Only an already-seeded counter is
+        // adjusted; an unseeded one picks the removal up from disk.
+        let local_guard = (matches!(scope, SecretScope::Local)
+            && LOCAL_QUOTA_TRACKER.get(&self.base_path, delegate).is_some())
+        .then(|| LocalQuotaGuard {
+            base_path: self.base_path.clone(),
+            delegate: delegate.clone(),
+            old_blob: self.local_blob_charge(delegate, key),
+            old_keys: self.local_keys_charge(delegate),
+            old_snaps: local_tree_charge(&snap_dir).unwrap_or(u64::MAX),
+            armed: true,
+        });
 
         // Best-effort delete of the snapshot history. Removing a secret means
         // the user no longer wants any version of that value retained.
@@ -1331,6 +1796,18 @@ impl SecretsStore {
                     id,
                     keys_size_before - keys_size_after,
                 );
+            }
+        }
+        if let Some(guard) = local_guard {
+            // `old_snaps == u64::MAX` means the history could not be measured
+            // beforehand; leave the guard armed so the counter re-seeds.
+            if guard.old_snaps != u64::MAX
+                && let Ok(snaps_now) = local_tree_charge(&snap_dir)
+            {
+                guard.apply(self.local_blob_charge(delegate, key), guard.old_blob);
+                guard.apply(self.local_keys_charge(delegate), guard.old_keys);
+                guard.apply(snaps_now, guard.old_snaps);
+                guard.disarm();
             }
         }
 
@@ -1472,8 +1949,21 @@ impl SecretsStore {
         scope: &SecretScope<'_>,
     ) -> std::io::Result<Vec<Vec<u8>>> {
         let path = self.key_registry_path(delegate, scope);
-        let blob = match fs::read(&path) {
-            Ok(b) => b,
+        let blob = match read_bounded(&path, MAX_LEGACY_KEY_REGISTRY_FILE_BYTES) {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    max = MAX_LEGACY_KEY_REGISTRY_FILE_BYTES,
+                    "key registry larger than any registry a release has written; not loading \
+                     it (treated as malformed: left on disk, enumeration returns empty for this \
+                     scope; secret VALUES unaffected)"
+                );
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "key registry blob too large",
+                ));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => {
                 tracing::warn!(
@@ -1500,7 +1990,24 @@ impl SecretsStore {
         let encryption = self.encryption_for_scope_read(delegate, scope);
         let nonce = XNonce::from_slice(&blob[1..HEADER_LEN]);
         match encryption.cipher.decrypt(nonce, &blob[HEADER_LEN..]) {
-            Ok(plaintext) => Ok(decode_secret_key_list(&plaintext)),
+            Ok(plaintext) => {
+                let mut keys = decode_secret_key_list(&plaintext);
+                // A registry written before key lengths were bounded may hold
+                // keys this code no longer registers; drop them so the list,
+                // and the next write of it, stays within the current bound.
+                let before = keys.len();
+                keys.retain(|k| k.len() <= MAX_SECRET_KEY_BYTES);
+                if keys.len() != before {
+                    tracing::info!(
+                        path = %path.display(),
+                        dropped = before - keys.len(),
+                        max_key_bytes = MAX_SECRET_KEY_BYTES,
+                        "key registry holds keys longer than the current bound; dropping them \
+                         from enumeration (their values stay readable)"
+                    );
+                }
+                Ok(keys)
+            }
             Err(_) => {
                 tracing::warn!(
                     path = %path.display(),
@@ -1651,6 +2158,18 @@ impl SecretsStore {
             }
         };
         if keys.iter().any(|k| k.as_slice() == key.key()) {
+            return;
+        }
+        // A key longer than the host function accepts can still arrive through
+        // import or the CLI. It is stored but not registered, like a key past
+        // the cap, so the registry stays under `MAX_KEY_REGISTRY_FILE_BYTES`.
+        if key.key().len() > MAX_SECRET_KEY_BYTES {
+            tracing::warn!(
+                delegate = %delegate.encode(),
+                key_len = key.key().len(),
+                max = MAX_SECRET_KEY_BYTES,
+                "secret key too long to register for enumeration (value still stored)"
+            );
             return;
         }
         if keys.len() >= self.max_registered_keys_per_scope {
@@ -1832,6 +2351,16 @@ impl SecretsStore {
         // #6368: a restore also thins snapshot history, which deletes.
         self.refuse_if_kek_mismatched(delegate, &scope)?;
         let scope_path = self.scope_dir(delegate, &scope);
+        // A restore changes the Local footprint without maintaining the quota
+        // counter; drop it on every exit so the next write re-seeds from disk.
+        let _local_quota = matches!(scope, SecretScope::Local).then(|| LocalQuotaGuard {
+            base_path: self.base_path.clone(),
+            delegate: delegate.clone(),
+            old_blob: 0,
+            old_keys: 0,
+            old_snaps: 0,
+            armed: true,
+        });
 
         // Byte-level restore: find the snapshot, reversibly snapshot the
         // current active value, atomic tmp+fsync+rename onto the active
@@ -2366,8 +2895,10 @@ impl SecretsStore {
         if existing.iter().any(|k| k.as_slice() == key.key()) {
             return current; // already registered → no growth
         }
-        if existing.len() >= self.max_registered_keys_per_scope {
-            return current; // at cap → register_key won't add it
+        if existing.len() >= self.max_registered_keys_per_scope
+            || key.key().len() > MAX_SECRET_KEY_BYTES
+        {
+            return current; // at cap or key too long → register_key won't add it
         }
         let entry_len = 4u64.saturating_add(key.key().len() as u64);
         if current == 0 {
@@ -2646,6 +3177,17 @@ impl SecretsStore {
         overwrite: bool,
     ) -> RuntimeResult<bool> {
         self.refuse_if_kek_mismatched(delegate, &scope)?;
+        // Imports are not quota-checked (refusing one mid-restore would lose
+        // data the user legitimately held) and do not maintain the counter;
+        // drop it on every exit so the next write re-seeds from disk.
+        let _local_quota = matches!(scope, SecretScope::Local).then(|| LocalQuotaGuard {
+            base_path: self.base_path.clone(),
+            delegate: delegate.clone(),
+            old_blob: 0,
+            old_keys: 0,
+            old_snaps: 0,
+            armed: true,
+        });
         let encoded = bs58::encode(secret_hash)
             .with_alphabet(bs58::Alphabet::BITCOIN)
             .into_string();
@@ -2832,6 +3374,15 @@ impl SecretsStore {
     /// write discipline of `store_secret` / the live bundle import. The work is
     /// bounded by the predecessors' own on-disk secret count.
     ///
+    /// QUOTA: the copied value blobs and the copied enumeration registry are
+    /// written without an admission check against the successor's Local quota,
+    /// so a migration is never left partial for lack of room; the successor's
+    /// counter is dropped afterwards and re-seeded from disk. Only the
+    /// completion marker goes through `store_secret`, and that write is exempt
+    /// from refusal (it is tiny and bounded by the number of predecessors), so
+    /// an over-quota successor is still sealed. A guest write of a marker-shaped
+    /// key is quota-checked like any other.
+    ///
     /// HAS NO CALLER as of GHSA-824h-7x5x-wfmf: the H1 gate above is sound only
     /// if `origin_contract` is trustworthy, and it isn't — any HTTP client can
     /// forge an `origin_contract` value for an arbitrary public contract key
@@ -2852,6 +3403,16 @@ impl SecretsStore {
         let mut report = MigrationReport {
             successor: successor.clone(),
             per_predecessor: Vec::with_capacity(predecessors.len()),
+        };
+        // Copy-forward writes the successor's Local tree directly; drop its
+        // quota counter afterwards so the next write re-seeds from disk.
+        let _local_quota = LocalQuotaGuard {
+            base_path: self.base_path.clone(),
+            delegate: successor.clone(),
+            old_blob: 0,
+            old_keys: 0,
+            old_snaps: 0,
+            armed: true,
         };
 
         for predecessor in predecessors {
@@ -3216,11 +3777,15 @@ impl SecretsStore {
                 // so an all-collided predecessor (had data, nothing newly written)
                 // must still read as data-bearing, not as empty.
                 let marker_value = pred_done_marker_value(pm.copied + pm.skipped_existing > 0);
-                let marker_written = match self.store_secret(
+                // The node's own completion marker is exempt from the quota:
+                // it is tiny, bounded by the number of predecessors, and
+                // refusing it would leave the pair unsealed for good.
+                let marker_written = match self.store_secret_inner(
                     successor,
                     &marker_id,
                     SecretScope::Local,
                     Zeroizing::new(marker_value.to_vec()),
+                    true,
                 ) {
                     Ok(()) => {
                         // Durably verify it reads back before sealing the redb row.
@@ -3488,6 +4053,10 @@ impl SecretsStore {
     /// registry returns `Err` (enumeration degraded), never touching the
     /// already-migrated values; a fail-safe `read_key_registry` refuses to
     /// clobber an unreadable successor registry from empty.
+    ///
+    /// The registry write is not checked against the successor's Local quota:
+    /// copied bytes are exempt by policy (see `migrate_secrets`), and the
+    /// registry is bounded by the per-scope key cap and key length.
     fn copy_enumeration_registry_forward(
         &self,
         predecessor: &DelegateKey,
@@ -3870,6 +4439,188 @@ pub enum ExportScopeError {
     /// Counts only — non-secret, safe to surface.
     #[error("export secret count {actual} exceeds limit {limit}")]
     CountTooLarge { actual: usize, limit: usize },
+}
+
+/// Read `path` whole if it is at most `max` bytes. `Ok(None)` if it is larger;
+/// at most `max + 1` bytes are ever allocated, even if the file grows during
+/// the read.
+fn read_bounded(path: &Path, max: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max {
+        return Ok(None);
+    }
+    Ok(Some(buf))
+}
+
+/// Result of [`SecretsStore::admit_local_write`].
+struct LocalAdmission {
+    /// Whether the write may take its snapshot of the value it replaces.
+    keep_snapshot: bool,
+    guard: LocalQuotaGuard,
+}
+
+/// Carries the pre-write charges of a Local write or remove and keeps the
+/// delegate's quota counter honest: deltas are applied as each part commits,
+/// and if the operation stops part-way (an early `?` return) the guard drops
+/// the counter on `Drop`, so the next write re-seeds it from disk instead of
+/// trusting a value that no longer matches it.
+struct LocalQuotaGuard {
+    base_path: PathBuf,
+    delegate: DelegateKey,
+    old_blob: u64,
+    old_keys: u64,
+    old_snaps: u64,
+    armed: bool,
+}
+
+impl LocalQuotaGuard {
+    /// Move the counter from the `before` charge of one part to its `now`
+    /// charge.
+    fn apply(&self, now: u64, before: u64) {
+        LOCAL_QUOTA_TRACKER.apply_signed(
+            &self.base_path,
+            &self.delegate,
+            now as i128 - before as i128,
+        );
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for LocalQuotaGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            LOCAL_QUOTA_TRACKER.invalidate(&self.base_path, &self.delegate);
+        }
+    }
+}
+
+/// Quota charge of everything at `path`: one file's charge, or the sum over a
+/// directory tree. `0` if absent. Symlinks are charged as files and not
+/// followed.
+fn local_tree_charge(path: &Path) -> std::io::Result<u64> {
+    let md = match fs::symlink_metadata(path) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    if !md.is_dir() {
+        return Ok(local_file_charge(md.len()));
+    }
+    local_dir_charge(path)
+}
+
+/// Quota charge of the directory tree at `path`; `0` if it is gone. Split from
+/// [`local_tree_charge`] so the directory vanishing between its `stat` and the
+/// listing can be tested directly.
+fn local_dir_charge(path: &Path) -> std::io::Result<u64> {
+    let entries = match fs::read_dir(path) {
+        Ok(rd) => rd,
+        // Removed since the `symlink_metadata` above.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut total: u64 = 0;
+    for entry in entries {
+        match entry {
+            Ok(entry) => total = total.saturating_add(local_tree_charge(&entry.path())?),
+            // An entry removed while the directory was being read.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+/// Local-scope writes refused by the per-delegate quota since process start.
+static REFUSED_OVER_DELEGATE_QUOTA: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Count a refused over-quota write and log it at `warn!` on the 1st, 2nd, 4th,
+/// 8th, ... refusal, so a delegate retrying in a loop cannot flood the log.
+fn note_refused_over_delegate_quota(delegate: &DelegateKey, used: u64, limit: u64, attempted: u64) {
+    let total = REFUSED_OVER_DELEGATE_QUOTA.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if !total.is_power_of_two() {
+        return;
+    }
+    tracing::warn!(
+        delegate = %delegate.encode(),
+        used,
+        limit,
+        attempted,
+        refused_total = total,
+        "rejecting delegate secret write: it would exceed the per-delegate secret quota \
+         (local-delegate-secret-quota)"
+    );
+}
+
+/// Local writes that failed on an I/O error while the per-delegate quota was
+/// being measured, since process start.
+static LOCAL_QUOTA_IO_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Count a write that failed measuring the delegate's footprint and log it at
+/// `warn!` on the 1st, 2nd, 4th, 8th, ... failure.
+fn note_local_quota_io_failure(delegate: &DelegateKey, path: &Path, err: &SecretStoreError) {
+    let total = LOCAL_QUOTA_IO_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if !total.is_power_of_two() {
+        return;
+    }
+    tracing::warn!(
+        delegate = %delegate.encode(),
+        path = %path.display(),
+        error = %err,
+        failures_total = total,
+        "delegate secret write failed: could not measure the delegate's secret footprint \
+         for the per-delegate quota"
+    );
+}
+
+/// Snapshots a Local write went without because they would not fit the
+/// per-delegate quota, since process start.
+static DROPPED_SNAPSHOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Count a snapshot dropped to fit the per-delegate quota and log it at `warn!`
+/// on the 1st, 2nd, 4th, 8th, ... occurrence.
+fn note_dropped_snapshot(delegate: &DelegateKey) {
+    let total = DROPPED_SNAPSHOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if !total.is_power_of_two() {
+        return;
+    }
+    tracing::warn!(
+        delegate = %delegate.encode(),
+        dropped_total = total,
+        "delegate secret write went without a snapshot of the value it replaced: \
+         the snapshot would exceed the per-delegate secret quota (local-delegate-secret-quota)"
+    );
+}
+
+/// Snapshot files deleted to make room under the per-delegate quota, and the
+/// number of times that happened, since process start.
+static RECLAIMED_SNAPSHOT_FILES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static RECLAIM_EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Count snapshot history deleted for a write and log it at `warn!` on the 1st,
+/// 2nd, 4th, 8th, ... reclaim.
+fn note_reclaimed_snapshots(delegate: &DelegateKey, files: u64, charge: u64) {
+    RECLAIMED_SNAPSHOT_FILES.fetch_add(files, std::sync::atomic::Ordering::Relaxed);
+    let events = RECLAIM_EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if !events.is_power_of_two() {
+        return;
+    }
+    tracing::warn!(
+        delegate = %delegate.encode(),
+        files,
+        charge,
+        reclaims_total = events,
+        "deleted the oldest snapshot history of a delegate to fit a secret write under the \
+         per-delegate secret quota (local-delegate-secret-quota)"
+    );
 }
 
 /// Writes refused because an existing blob did not authenticate (#6323),
@@ -4421,7 +5172,8 @@ fn note_read_failure(
         | SecretStoreError::ExistingBlobUnauthenticated(_)
         // A refused write (#6368), never produced by a read.
         | SecretStoreError::KekMismatch
-        | SecretStoreError::QuotaExceeded { .. } => return,
+        | SecretStoreError::QuotaExceeded { .. }
+        | SecretStoreError::DelegateQuotaExceeded { .. } => return,
     };
     // Only now that a failure is being recorded is the hash worth computing.
     read_failures::record_failure(&delegate.to_string(), &blob_hash(), kind);
@@ -6267,7 +7019,8 @@ mod test {
             | SecretStoreError::MissingSecret(_)
             | SecretStoreError::ExistingBlobUnauthenticated(_)
             | SecretStoreError::KekMismatch
-            | SecretStoreError::QuotaExceeded { .. } => {
+            | SecretStoreError::QuotaExceeded { .. }
+            | SecretStoreError::DelegateQuotaExceeded { .. } => {
                 panic!("expected SnapshotNotFound, got {err:?}");
             }
         }
@@ -9468,10 +10221,11 @@ mod test {
         Ok(())
     }
 
-    /// INVARIANT: `SecretScope::Local` is NEVER quota-checked. A Local write far
-    /// past the configured limit succeeds, and the user tracker is untouched.
+    /// The per-user quota never applies to `SecretScope::Local`: a Local write
+    /// far past a 1-byte user quota succeeds (Local has its own per-delegate
+    /// quota, 64 MiB by default, tested below).
     #[tokio::test]
-    async fn local_scope_never_quota_checked() -> Result<(), Box<dyn std::error::Error>> {
+    async fn user_quota_does_not_apply_to_local_scope() -> Result<(), Box<dyn std::error::Error>> {
         let temp_dir = tempfile::tempdir()?;
         let secrets_dir = temp_dir.path().join("s");
         std::fs::create_dir_all(&secrets_dir)?;
@@ -9492,7 +10246,1180 @@ mod test {
         assert_eq!(
             got.len(),
             10_000,
-            "Local write must succeed regardless of quota"
+            "Local write must not be checked against the per-user quota"
+        );
+        Ok(())
+    }
+
+    /// One per-file charge unit of the Local quota.
+    const U: u64 = super::super::quota::LOCAL_QUOTA_FILE_CHARGE_UNIT;
+
+    /// `(used, limit, attempted)` of the `DelegateQuotaExceeded` refusal `r`
+    /// must be.
+    fn local_store_err(r: RuntimeResult<()>) -> (u64, u64, u64) {
+        let err = r.expect_err("write must be refused");
+        let RuntimeInnerError::SecretStoreError(SecretStoreError::DelegateQuotaExceeded {
+            used,
+            limit,
+            attempted,
+        }) = err.deref()
+        else {
+            panic!("expected DelegateQuotaExceeded, got {:?}", err.deref());
+        };
+        (*used, *limit, *attempted)
+    }
+
+    fn put_local(
+        store: &mut SecretsStore,
+        delegate: &DelegateKey,
+        key: &[u8],
+        value: Vec<u8>,
+    ) -> RuntimeResult<()> {
+        store.store_secret(
+            delegate,
+            &SecretsId::new(key.to_vec()),
+            SecretScope::Local,
+            Zeroizing::new(value),
+        )
+    }
+
+    /// The per-delegate Local quota refuses a write that would grow the
+    /// footprint past it, writes nothing for it, and frees room on remove.
+    /// Footprint here: one unit per value blob plus one for `.keys`.
+    #[tokio::test]
+    async fn local_quota_rejects_growth_past_limit() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+            .with_local_delegate_quota(4 * U);
+        store.set_snapshots_enabled(false);
+        let delegate = Delegate::from((&vec![0x41].into(), &vec![].into()));
+        let dk = delegate.key();
+
+        for k in [b"k1", b"k2", b"k3"] {
+            put_local(&mut store, dk, k, vec![7u8; 10])?;
+        }
+        assert_eq!(
+            local_store_err(put_local(&mut store, dk, b"k4", vec![7u8; 10])),
+            (4 * U, 4 * U, U)
+        );
+        assert!(matches!(
+            store.get_secret(dk, &SecretsId::new(b"k4".to_vec()), SecretScope::Local),
+            Err(SecretStoreError::MissingSecret(_))
+        ));
+        assert_eq!(
+            store.list_secret_keys(dk, SecretScope::Local, b"")?.len(),
+            3,
+            "a refused write must not register its key"
+        );
+
+        store.remove_secret(dk, &SecretsId::new(b"k1".to_vec()), SecretScope::Local)?;
+        put_local(&mut store, dk, b"k4", vec![7u8; 10])?;
+        Ok(())
+    }
+
+    /// The counter maintained by store/overwrite/remove always equals a fresh
+    /// walk of the disk, snapshots included, so it never drifts from what the
+    /// delegate actually holds.
+    #[tokio::test]
+    async fn local_quota_counter_matches_disk() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+        let delegate = Delegate::from((&vec![0x42].into(), &vec![].into()));
+        let dk = delegate.key();
+        let check = |store: &SecretsStore, step: &str| {
+            let tracked = super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk)
+                .expect("seeded");
+            assert_eq!(
+                tracked,
+                store.seeded_local_total(dk).unwrap(),
+                "counter != disk after {step}"
+            );
+        };
+
+        put_local(&mut store, dk, b"a", vec![1u8; 100])?;
+        check(&store, "first write");
+        put_local(&mut store, dk, b"a", vec![2u8; 5000])?;
+        check(&store, "overwrite with snapshot");
+        assert!(
+            !store
+                .list_snapshots(dk, &SecretsId::new(b"a".to_vec()), SecretScope::Local)?
+                .is_empty(),
+            "the overwrite must have taken a snapshot for this test to mean anything"
+        );
+        put_local(&mut store, dk, b"a", vec![3u8; 9000])?;
+        check(&store, "second overwrite");
+        put_local(&mut store, dk, b"b", vec![4u8; 20_000])?;
+        check(&store, "second key");
+        store.remove_secret(dk, &SecretsId::new(b"a".to_vec()), SecretScope::Local)?;
+        check(&store, "remove with snapshots");
+        Ok(())
+    }
+
+    /// After a restart the counter is rebuilt from disk: data written before
+    /// the restart still counts against the quota.
+    #[tokio::test]
+    async fn local_quota_counter_rebuilt_after_restart() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let delegate = Delegate::from((&vec![0x43].into(), &vec![].into()));
+        let dk = delegate.key();
+        let before;
+        {
+            let db = create_test_db(temp_dir.path()).await;
+            let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+                .with_local_delegate_quota(4 * U);
+            store.set_snapshots_enabled(false);
+            for k in [b"k1", b"k2", b"k3"] {
+                put_local(&mut store, dk, k, vec![7u8; 10])?;
+            }
+            before = super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk);
+        }
+        assert_eq!(before, Some(4 * U));
+        // The counter is in-memory only; a new process starts without it.
+        super::super::quota::local_quota_reset_for_test(&secrets_dir, dk);
+
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+            .with_local_delegate_quota(4 * U);
+        store.set_snapshots_enabled(false);
+        let (used, _, _) = local_store_err(put_local(&mut store, dk, b"k4", vec![7u8; 10]));
+        assert_eq!(used, 4 * U, "re-seeded from the data already on disk");
+        Ok(())
+    }
+
+    /// A delegate already over the quota (data written before the quota
+    /// existed) keeps its data: it can read it, overwrite with values that do
+    /// not grow the footprint (taking no snapshot for them), and remove. Only
+    /// growth is refused.
+    #[tokio::test]
+    async fn local_quota_existing_over_quota_delegate_keeps_working()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let delegate = Delegate::from((&vec![0x44].into(), &vec![].into()));
+        let dk = delegate.key();
+        let k1 = SecretsId::new(b"k1".to_vec());
+        let big = 3 * U as usize; // a 4-unit blob with the header and tag
+        {
+            let db = create_test_db(temp_dir.path()).await;
+            let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+                .with_local_delegate_quota(0);
+            put_local(&mut store, dk, b"k1", vec![1u8; big])?;
+            put_local(&mut store, dk, b"k2", vec![1u8; big])?;
+        }
+        super::super::quota::local_quota_reset_for_test(&secrets_dir, dk);
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+            .with_local_delegate_quota(2 * U);
+        assert_eq!(store.seeded_local_total(dk)?, 9 * U);
+
+        assert_eq!(
+            store.get_secret(dk, &k1, SecretScope::Local)?.len(),
+            big,
+            "reads keep working"
+        );
+        put_local(&mut store, dk, b"k1", vec![2u8; big])?;
+        assert_eq!(
+            store.get_secret(dk, &k1, SecretScope::Local)?.as_slice(),
+            vec![2u8; big].as_slice(),
+            "an equal-size overwrite goes through"
+        );
+        assert!(
+            store
+                .list_snapshots(dk, &k1, SecretScope::Local)?
+                .is_empty(),
+            "an over-quota overwrite takes no snapshot (it would grow the footprint)"
+        );
+        put_local(&mut store, dk, b"k1", vec![3u8; 10])?;
+        assert_eq!(store.get_secret(dk, &k1, SecretScope::Local)?.len(), 10);
+        // k1 is now one unit; growing it back is growth past the quota.
+        local_store_err(put_local(&mut store, dk, b"k1", vec![4u8; big]));
+        local_store_err(put_local(&mut store, dk, b"k3", vec![4u8; 1]));
+        store.remove_secret(dk, &SecretsId::new(b"k2".to_vec()), SecretScope::Local)?;
+        assert_eq!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk),
+            Some(store.seeded_local_total(dk)?)
+        );
+        Ok(())
+    }
+
+    /// When the write fits but its snapshot of the replaced value would not,
+    /// and there is no older history to reclaim, the write goes through
+    /// without the snapshot the footprint stays within the quota.
+    #[tokio::test]
+    async fn local_quota_skips_snapshot_that_would_not_fit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+            .with_local_delegate_quota(2 * U);
+        let delegate = Delegate::from((&vec![0x45].into(), &vec![].into()));
+        let dk = delegate.key();
+        let id = SecretsId::new(b"a".to_vec());
+
+        put_local(&mut store, dk, b"a", vec![1u8; 10])?;
+        put_local(&mut store, dk, b"a", vec![2u8; 10])?;
+        assert_eq!(
+            store.get_secret(dk, &id, SecretScope::Local)?.as_slice(),
+            &[2u8; 10]
+        );
+        assert!(
+            store
+                .list_snapshots(dk, &id, SecretScope::Local)?
+                .is_empty()
+        );
+        assert!(store.seeded_local_total(dk)? <= 2 * U);
+        Ok(())
+    }
+
+    /// Replace every `.snapshots` file of `files` (oldest first) with one named
+    /// for the matching stamp, so a test controls their age order across keys.
+    fn restamp(files: &[PathBuf], stamps: &[u64]) {
+        for (f, stamp) in files.iter().zip(stamps) {
+            std::fs::rename(f, f.with_file_name(format!("{stamp:020}"))).unwrap();
+        }
+    }
+
+    /// The snapshot files of `key` under delegate `dk`, oldest first.
+    fn snap_files(secrets_dir: &Path, dk: &DelegateKey, key: &[u8]) -> Vec<PathBuf> {
+        let dir = snapshot_dir_for(
+            &secrets_dir.join(dk.encode()),
+            &SecretsId::new(key.to_vec()),
+        );
+        list_snapshots(&dir)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.path)
+            .collect()
+    }
+
+    fn keep_all_history(store: &mut SecretsStore) {
+        store.retention = RetentionPolicy {
+            keep_last: 100,
+            buckets: vec![],
+            max_age: None,
+            max_total_bytes: None,
+        };
+    }
+
+    /// Write `key` `n` times with different one-unit values (so `n - 1`
+    /// snapshots of one unit each), with the quota off.
+    fn write_history(store: &mut SecretsStore, dk: &DelegateKey, key: &[u8], n: u8) {
+        for i in 0..n {
+            put_local(store, dk, key, vec![i; 10]).unwrap();
+        }
+    }
+
+    /// A delegate whose quota is full of old snapshot history can still write
+    /// new data: the oldest history is reclaimed, nothing else is touched, and
+    /// the counter matches the disk afterwards. Fails if the reclaim step is
+    /// removed (the write is refused).
+    #[tokio::test]
+    async fn local_quota_reclaims_old_history_for_new_data()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+            .with_local_delegate_quota(0);
+        keep_all_history(&mut store);
+        let delegate = Delegate::from((&vec![0x50].into(), &vec![].into()));
+        let dk = delegate.key();
+
+        write_history(&mut store, dk, b"a", 6);
+        let before = snap_files(&secrets_dir, dk, b"a");
+        assert_eq!(before.len(), 5);
+        // One blob, five snapshots and `.keys`.
+        assert_eq!(store.seeded_local_total(dk)?, 7 * U);
+
+        store = store.with_local_delegate_quota(7 * U);
+        super::super::quota::local_quota_reset_for_test(&secrets_dir, dk);
+        put_local(&mut store, dk, b"b", vec![9u8; 10])?;
+
+        assert_eq!(
+            store
+                .get_secret(dk, &SecretsId::new(b"b".to_vec()), SecretScope::Local)?
+                .as_slice(),
+            &[9u8; 10]
+        );
+        assert_eq!(
+            snap_files(&secrets_dir, dk, b"a"),
+            before[1..].to_vec(),
+            "exactly the oldest snapshot was reclaimed"
+        );
+        assert_eq!(store.seeded_local_total(dk)?, 7 * U);
+        assert_eq!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk),
+            Some(7 * U),
+            "counter equals the disk after the reclaim"
+        );
+        Ok(())
+    }
+
+    /// Reclaim goes oldest first across keys, and the newest snapshot of each
+    /// key stays: once only those are left a write that grows the live data is
+    /// refused. Fails if the order is reversed or the newest is not kept.
+    #[tokio::test]
+    async fn local_quota_reclaims_oldest_first_across_keys_and_keeps_newest()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+            .with_local_delegate_quota(0);
+        keep_all_history(&mut store);
+        let delegate = Delegate::from((&vec![0x51].into(), &vec![].into()));
+        let dk = delegate.key();
+
+        write_history(&mut store, dk, b"a", 4);
+        write_history(&mut store, dk, b"b", 4);
+        restamp(&snap_files(&secrets_dir, dk, b"a"), &[10, 30, 50]);
+        restamp(&snap_files(&secrets_dir, dk, b"b"), &[20, 40, 60]);
+        let stamps = |key: &[u8]| -> Vec<String> {
+            snap_files(&secrets_dir, dk, key)
+                .iter()
+                .map(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .trim_start_matches('0')
+                        .to_string()
+                })
+                .collect()
+        };
+        // Two blobs, six snapshots and `.keys`.
+        assert_eq!(store.seeded_local_total(dk)?, 9 * U);
+        store = store.with_local_delegate_quota(9 * U);
+        super::super::quota::local_quota_reset_for_test(&secrets_dir, dk);
+
+        for (key, a, b) in [
+            (b"c", vec!["30", "50"], vec!["20", "40", "60"]),
+            (b"d", vec!["30", "50"], vec!["40", "60"]),
+            (b"e", vec!["50"], vec!["40", "60"]),
+            (b"f", vec!["50"], vec!["60"]),
+        ] {
+            put_local(&mut store, dk, key, vec![7u8; 10])?;
+            assert_eq!(
+                (stamps(b"a"), stamps(b"b")),
+                (
+                    a.into_iter().map(String::from).collect::<Vec<_>>(),
+                    b.into_iter().map(String::from).collect::<Vec<_>>()
+                ),
+                "after writing {key:?}"
+            );
+        }
+        let (used, limit, attempted) =
+            local_store_err(put_local(&mut store, dk, b"g", vec![7u8; 10]));
+        assert_eq!((used, limit, attempted), (9 * U, 9 * U, U));
+        assert_eq!(
+            (stamps(b"a"), stamps(b"b")),
+            (vec!["50".to_string()], vec!["60".to_string()]),
+            "the newest snapshot of each key is never reclaimed"
+        );
+        Ok(())
+    }
+
+    /// A delegate whose live data alone exceeds the limit is refused, and the
+    /// refused write deletes none of its history. A write that does not grow
+    /// the footprint is still admitted, takes no snapshot, and leaves history
+    /// alone.
+    #[tokio::test]
+    async fn local_quota_refuses_when_live_data_exceeds_limit_and_deletes_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+            .with_local_delegate_quota(0);
+        keep_all_history(&mut store);
+        let delegate = Delegate::from((&vec![0x52].into(), &vec![].into()));
+        let dk = delegate.key();
+        write_history(&mut store, dk, b"a", 4);
+        let before = snap_files(&secrets_dir, dk, b"a");
+        assert_eq!(before.len(), 3);
+
+        // Live data is the blob and `.keys`: exactly 2 units.
+        store = store.with_local_delegate_quota(2 * U);
+        super::super::quota::local_quota_reset_for_test(&secrets_dir, dk);
+        assert_eq!(
+            local_store_err(put_local(&mut store, dk, b"b", vec![1u8; 10])),
+            (5 * U, 2 * U, U)
+        );
+        assert_eq!(
+            snap_files(&secrets_dir, dk, b"a"),
+            before,
+            "a refused write reclaims nothing"
+        );
+
+        put_local(&mut store, dk, b"a", vec![9u8; 10])?;
+        assert_eq!(
+            snap_files(&secrets_dir, dk, b"a"),
+            before,
+            "a write that does not grow is admitted, without a new snapshot and without deleting history that cannot make it fit"
+        );
+        Ok(())
+    }
+
+    /// The boundary of the snapshot-fit test: a snapshot is kept when the write
+    /// plus the snapshot come to exactly the limit, and dropped one byte over.
+    /// Fails if the comparison is made strict or off by one.
+    #[tokio::test]
+    async fn local_quota_snapshot_fit_boundary() -> Result<(), Box<dyn std::error::Error>> {
+        for (limit, kept, tag) in [(3 * U, true, 0x53u8), (3 * U - 1, false, 0x54u8)] {
+            let temp_dir = tempfile::tempdir()?;
+            let secrets_dir = temp_dir.path().join("s");
+            let db = create_test_db(temp_dir.path()).await;
+            let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+                .with_local_delegate_quota(limit);
+            let delegate = Delegate::from((&vec![tag].into(), &vec![].into()));
+            let dk = delegate.key();
+            // Blob and `.keys`: 2 units; the overwrite plus its snapshot: 3.
+            put_local(&mut store, dk, b"a", vec![1u8; 10])?;
+            put_local(&mut store, dk, b"a", vec![2u8; 10])?;
+            assert_eq!(
+                snap_files(&secrets_dir, dk, b"a").len(),
+                usize::from(kept),
+                "limit {limit}"
+            );
+        }
+        Ok(())
+    }
+
+    /// `local_file_charge` rounds up to whole units, one unit minimum.
+    #[test]
+    fn local_file_charge_rounds_to_units() {
+        use super::super::quota::local_file_charge;
+        assert_eq!(local_file_charge(0), U);
+        assert_eq!(local_file_charge(1), U);
+        assert_eq!(local_file_charge(U), U);
+        assert_eq!(local_file_charge(U + 1), 2 * U);
+    }
+
+    /// After a restart the counter is rebuilt from disk with snapshots on:
+    /// the total it reports is the hand-computed footprint (blob, one snapshot
+    /// and `.keys`), not whatever the walk code returns.
+    #[tokio::test]
+    async fn local_quota_restart_reseed_counts_snapshots() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let delegate = Delegate::from((&vec![0x55].into(), &vec![].into()));
+        let dk = delegate.key();
+        {
+            let db = create_test_db(temp_dir.path()).await;
+            let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+                .with_local_delegate_quota(0);
+            keep_all_history(&mut store);
+            write_history(&mut store, dk, b"a", 2);
+        }
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+            .with_local_delegate_quota(3 * U);
+        super::super::quota::local_quota_reset_for_test(&secrets_dir, dk);
+        // 1 unit blob + 1 unit snapshot + 1 unit `.keys`, and a new key is one
+        // more.
+        assert_eq!(
+            local_store_err(put_local(&mut store, dk, b"b", vec![1u8; 10])),
+            (3 * U, 3 * U, U)
+        );
+        Ok(())
+    }
+
+    /// A write that fails after admission leaves no stale counter: the guard
+    /// drops it, so the next write re-seeds from disk. The failure is a
+    /// directory squatting on the write's temporary path. Fails if the guard's
+    /// `Drop` does not invalidate.
+    #[tokio::test]
+    async fn local_quota_failed_write_invalidates_counter() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+        let delegate = Delegate::from((&vec![0x56].into(), &vec![].into()));
+        let dk = delegate.key();
+        let id = SecretsId::new(b"a".to_vec());
+        put_local(&mut store, dk, b"a", vec![1u8; 10])?;
+        assert!(super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk).is_some());
+
+        let tmp = store
+            .scope_dir(dk, &SecretScope::Local)
+            .join(id.encode())
+            .with_extension("tmp");
+        std::fs::create_dir_all(&tmp)?;
+        assert!(put_local(&mut store, dk, b"a", vec![2u8; 10]).is_err());
+        assert_eq!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk),
+            None,
+            "the counter must be dropped after a write that failed part-way"
+        );
+        Ok(())
+    }
+
+    /// A restore changes a Local footprint without maintaining the counter and
+    /// leaves it dropped. Fails if the restore's guard stops invalidating.
+    #[tokio::test]
+    async fn local_quota_counter_dropped_by_restore() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+        let delegate = Delegate::from((&vec![0x57].into(), &vec![].into()));
+        let dk = delegate.key();
+        let id = SecretsId::new(b"a".to_vec());
+        put_local(&mut store, dk, b"a", vec![1u8; 10])?;
+        put_local(&mut store, dk, b"a", vec![2u8; 10])?;
+        let ts = store
+            .list_snapshots(dk, &id, SecretScope::Local)?
+            .first()
+            .expect("a snapshot")
+            .timestamp_ms;
+        assert!(super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk).is_some());
+        store.restore_snapshot(dk, &id, SecretScope::Local, ts)?;
+        assert_eq!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk),
+            None
+        );
+        Ok(())
+    }
+
+    /// An import leaves the counter dropped. Fails if the import's guard stops
+    /// invalidating.
+    #[tokio::test]
+    async fn local_quota_counter_dropped_by_import() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+        let delegate = Delegate::from((&vec![0x57].into(), &vec![1].into()));
+        let dk = delegate.key();
+        put_local(&mut store, dk, b"b", vec![1u8; 10])?;
+        assert!(super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk).is_some());
+        store.import_secret_by_hash(
+            dk,
+            SecretsId::new(b"b".to_vec()).hash(),
+            SecretScope::Local,
+            Zeroizing::new(vec![5u8; 10]),
+            true,
+        )?;
+        assert_eq!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk),
+            None
+        );
+        Ok(())
+    }
+
+    /// A migration into a successor leaves the successor's counter dropped.
+    /// Fails if the migration's guard stops invalidating.
+    #[tokio::test]
+    async fn local_quota_counter_dropped_by_migrate() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        std::fs::create_dir_all(&secrets_dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+        let pred = Delegate::from((&vec![0x58].into(), &vec![1].into()));
+        let succ = Delegate::from((&vec![0x58].into(), &vec![2].into()));
+        put_local(&mut store, pred.key(), b"p", vec![1u8; 10])?;
+        put_local(&mut store, succ.key(), b"q", vec![1u8; 10])?;
+        assert!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, succ.key()).is_some()
+        );
+        store
+            .record_delegate_registration_origin(pred.key(), Some(TEST_ORIGIN))
+            .unwrap();
+        let report = store.migrate_secrets(
+            std::slice::from_ref(pred.key()),
+            succ.key(),
+            Some(TEST_ORIGIN),
+        );
+        assert_eq!(report.total_errors(), 0);
+        assert_eq!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, succ.key()),
+            None
+        );
+        Ok(())
+    }
+
+    /// Migrating into a successor whose quota is far too small copies every
+    /// value and still writes the completion marker, so the pair is sealed.
+    /// Fails if the marker write is subject to the quota.
+    #[tokio::test]
+    async fn migrate_seals_pair_when_successor_is_over_quota()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        std::fs::create_dir_all(&secrets_dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store =
+            SecretsStore::new(secrets_dir, Default::default(), db)?.with_local_delegate_quota(0);
+        let pred = Delegate::from((&vec![0x59].into(), &vec![1].into()));
+        let succ = Delegate::from((&vec![0x59].into(), &vec![2].into()));
+        for k in [b"k1", b"k2", b"k3"] {
+            put_local(&mut store, pred.key(), k, vec![3u8; 10])?;
+        }
+        store
+            .record_delegate_registration_origin(pred.key(), Some(TEST_ORIGIN))
+            .unwrap();
+        store = store.with_local_delegate_quota(U);
+
+        let report = store.migrate_secrets(
+            std::slice::from_ref(pred.key()),
+            succ.key(),
+            Some(TEST_ORIGIN),
+        );
+        assert_eq!(report.total_errors(), 0, "{:?}", report.per_predecessor);
+        assert_eq!(report.total_copied(), 3);
+        for k in [b"k1", b"k2", b"k3"] {
+            assert_eq!(
+                store
+                    .get_secret(succ.key(), &SecretsId::new(k.to_vec()), SecretScope::Local)?
+                    .as_slice(),
+                &[3u8; 10]
+            );
+        }
+        let marker_id = pred_done_marker_secret_id(pred.key());
+        store.get_secret(succ.key(), &marker_id, SecretScope::Local)?;
+        let again = store.migrate_secrets(
+            std::slice::from_ref(pred.key()),
+            succ.key(),
+            Some(TEST_ORIGIN),
+        );
+        assert!(
+            again.per_predecessor[0].already_migrated,
+            "the pair is sealed"
+        );
+        Ok(())
+    }
+
+    /// A directory that disappears before it is listed costs nothing, rather
+    /// than failing the measurement. Fails if the `NotFound` arm is removed.
+    #[test]
+    fn local_dir_charge_of_a_vanished_directory_is_zero() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(local_dir_charge(&temp.path().join("gone")).unwrap(), 0);
+        assert_eq!(local_tree_charge(&temp.path().join("gone")).unwrap(), 0);
+    }
+
+    /// The snapshot sweep leaves no stale counter on any exit after it has
+    /// thinned history: not when the global cap is off, and not when the total
+    /// is already under it. Fails if the invalidation is skipped on an early
+    /// return.
+    #[tokio::test]
+    async fn sweep_invalidates_counters_on_early_return() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::wasm_runtime::secret_snapshots::sweep_secret_snapshots;
+        for cap in [None, Some(u64::MAX)] {
+            let temp_dir = tempfile::tempdir()?;
+            let secrets_dir = temp_dir.path().join("s");
+            let db = create_test_db(temp_dir.path()).await;
+            let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+            keep_all_history(&mut store);
+            let delegate = Delegate::from((&vec![0x5a].into(), &vec![].into()));
+            let dk = delegate.key();
+            write_history(&mut store, dk, b"a", 5);
+            assert!(super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk).is_some());
+
+            let policy = RetentionPolicy {
+                keep_last: 1,
+                buckets: vec![],
+                max_age: None,
+                max_total_bytes: None,
+            };
+            sweep_secret_snapshots(&secrets_dir, &policy, cap, None, SystemTime::now());
+            assert_eq!(
+                snap_files(&secrets_dir, dk, b"a").len(),
+                1,
+                "the sweep thinned"
+            );
+            let tracked = super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk);
+            assert!(
+                tracked.is_none() || tracked == Some(store.seeded_local_total(dk)?),
+                "stale counter {tracked:?} after a sweep with cap {cap:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Build a delegate's history with the quota off: `n` writes of `key`.
+    async fn history_store(temp: &Path, secrets_dir: &Path) -> SecretsStore {
+        let db = create_test_db(temp).await;
+        let mut store = SecretsStore::new(secrets_dir.to_path_buf(), Default::default(), db)
+            .unwrap()
+            .with_local_delegate_quota(0);
+        keep_all_history(&mut store);
+        store
+    }
+
+    fn set_limit(store: &mut SecretsStore, secrets_dir: &Path, dk: &DelegateKey, limit: u64) {
+        store.set_local_delegate_quota_for_test(limit);
+        super::super::quota::local_quota_reset_for_test(secrets_dir, dk);
+    }
+
+    /// A delegate over the limit by live data alone, with history, overwrites a
+    /// value at the same size: nothing it deletes could help, so its history is
+    /// left alone. Fails if reclaim runs for a write it cannot help.
+    #[tokio::test]
+    async fn local_quota_same_size_overwrite_over_limit_keeps_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let mut store = history_store(temp_dir.path(), &secrets_dir).await;
+        let delegate = Delegate::from((&vec![0x60].into(), &vec![].into()));
+        let dk = delegate.key();
+        write_history(&mut store, dk, b"a", 4);
+        write_history(&mut store, dk, b"b", 1);
+        let before = snap_files(&secrets_dir, dk, b"a");
+        assert_eq!(before.len(), 3);
+        // Live: two blobs and `.keys` = 3 units, over a 2-unit limit.
+        set_limit(&mut store, &secrets_dir, dk, 2 * U);
+        put_local(&mut store, dk, b"b", vec![9u8; 10])?;
+        assert_eq!(
+            snap_files(&secrets_dir, dk, b"a"),
+            before,
+            "history that cannot make the write fit is not deleted"
+        );
+        Ok(())
+    }
+
+    /// A write that grows the footprint, where only the no-snapshot fit is
+    /// reachable, deletes just enough history for the data. Fails if it deletes
+    /// more than needed or none.
+    #[tokio::test]
+    async fn local_quota_growing_write_reclaims_only_what_data_needs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let mut store = history_store(temp_dir.path(), &secrets_dir).await;
+        let delegate = Delegate::from((&vec![0x61].into(), &vec![].into()));
+        let dk = delegate.key();
+        write_history(&mut store, dk, b"a", 4);
+        write_history(&mut store, dk, b"b", 2);
+        // a: blob + 3 snaps; b: blob + 1 snap; `.keys`: 4 + 2 + 1 = 7 units.
+        assert_eq!(store.seeded_local_total(dk)?, 7 * U);
+        let a_before = snap_files(&secrets_dir, dk, b"a");
+        let b_before = snap_files(&secrets_dir, dk, b"b");
+        restamp(&a_before, &[10, 20, 30]);
+        restamp(&b_before, &[40]);
+        // A new key whose blob is 2 units grows the footprint to 9; with the
+        // limit at 8, one unit of history must go (it has no snapshot to keep).
+        set_limit(&mut store, &secrets_dir, dk, 8 * U);
+        put_local(&mut store, dk, b"c", vec![1u8; (U as usize) + 100])?;
+        let a_now = snap_files(&secrets_dir, dk, b"a");
+        assert_eq!(a_now.len(), 2, "exactly one snapshot reclaimed, the oldest");
+        assert!(a_now[0].ends_with("00000000000000000020"));
+        assert_eq!(snap_files(&secrets_dir, dk, b"b").len(), 1);
+        assert_eq!(store.seeded_local_total(dk)?, 8 * U);
+        Ok(())
+    }
+
+    /// The previous value of a key with history is still snapshotted, and
+    /// restorable, when reclaim runs for its overwrite.
+    #[tokio::test]
+    async fn local_quota_overwrite_during_reclaim_keeps_restorable_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let mut store = history_store(temp_dir.path(), &secrets_dir).await;
+        let delegate = Delegate::from((&vec![0x62].into(), &vec![].into()));
+        let dk = delegate.key();
+        let id = SecretsId::new(b"a".to_vec());
+        write_history(&mut store, dk, b"a", 4); // values 0..=3
+        // blob + 3 snaps + keys = 5 units: exactly full.
+        set_limit(&mut store, &secrets_dir, dk, 5 * U);
+        put_local(&mut store, dk, b"a", vec![50u8; 10])?;
+        let snaps = snap_files(&secrets_dir, dk, b"a");
+        assert_eq!(snaps.len(), 3, "one reclaimed, one taken");
+        let newest = store.list_snapshots(dk, &id, SecretScope::Local)?;
+        let ts = newest.last().expect("snapshots").timestamp_ms;
+        store.restore_snapshot(dk, &id, SecretScope::Local, ts)?;
+        assert_eq!(
+            store.get_secret(dk, &id, SecretScope::Local)?.as_slice(),
+            &[3u8; 10],
+            "the value the overwrite replaced is the restorable one"
+        );
+        Ok(())
+    }
+
+    /// Reclaim and seeding are scoped to the writing delegate's Local tree:
+    /// another delegate's history and this delegate's hosted `users/` tree are
+    /// untouched and uncounted, and a User-scope write does not move the Local
+    /// counter.
+    #[tokio::test]
+    async fn local_quota_is_scoped_to_one_delegates_local_tree()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let mut store = history_store(temp_dir.path(), &secrets_dir).await;
+        let da = Delegate::from((&vec![0x63].into(), &vec![].into()));
+        let db_ = Delegate::from((&vec![0x64].into(), &vec![].into()));
+        let (a, b) = (da.key(), db_.key());
+        write_history(&mut store, a, b"a", 4);
+        write_history(&mut store, b, b"b", 4);
+        let ctx = UserSecretContext::from_token(b"scope-user");
+        store.store_secret(
+            a,
+            &SecretsId::new(b"u".to_vec()),
+            ctx.scope(),
+            Zeroizing::new(vec![1u8; 3 * U as usize]),
+        )?;
+        let users_dir = secrets_dir.join(a.encode()).join("users");
+        let users_before = std::fs::read_dir(&users_dir)?.count();
+        // a: blob + 3 snaps + keys; the user's file is not counted.
+        assert_eq!(store.seeded_local_total(a)?, 5 * U);
+        let b_before = snap_files(&secrets_dir, b, b"b");
+
+        set_limit(&mut store, &secrets_dir, a, 5 * U);
+        put_local(&mut store, a, b"c", vec![1u8; 10])?;
+        assert_eq!(snap_files(&secrets_dir, b, b"b"), b_before);
+        assert_eq!(snap_files(&secrets_dir, a, b"a").len(), 2);
+        assert_eq!(std::fs::read_dir(&users_dir)?.count(), users_before);
+        let tracked = super::super::quota::local_quota_tracked_for_test(&secrets_dir, a);
+        assert_eq!(tracked, Some(5 * U));
+
+        store.store_secret(
+            a,
+            &SecretsId::new(b"u2".to_vec()),
+            ctx.scope(),
+            Zeroizing::new(vec![1u8; 3 * U as usize]),
+        )?;
+        assert_eq!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, a),
+            tracked,
+            "a User-scope write leaves the Local counter alone"
+        );
+        Ok(())
+    }
+
+    /// A reclaim that deletes some history and then fails on one file leaves
+    /// the counter equal to the disk: the walk is redone, not guessed. The
+    /// failure is a snapshot directory with no write permission.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_quota_partial_reclaim_failure_leaves_counter_exact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let mut store = history_store(temp_dir.path(), &secrets_dir).await;
+        let delegate = Delegate::from((&vec![0x65].into(), &vec![].into()));
+        let dk = delegate.key();
+        write_history(&mut store, dk, b"a", 4);
+        write_history(&mut store, dk, b"b", 4);
+        restamp(&snap_files(&secrets_dir, dk, b"a"), &[20, 40, 60]);
+        restamp(&snap_files(&secrets_dir, dk, b"b"), &[10, 30, 50]);
+        // 2 blobs + 6 snapshots + `.keys` = 9 units; limit 9.
+        set_limit(&mut store, &secrets_dir, dk, 8 * U);
+        let a_dir = snap_files(&secrets_dir, dk, b"a")[0]
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        std::fs::set_permissions(&a_dir, std::fs::Permissions::from_mode(0o555))?;
+        if std::fs::File::create(a_dir.join("probe")).is_ok() {
+            // Running as a user that ignores permissions (root): the failure
+            // cannot be injected here.
+            std::fs::remove_file(a_dir.join("probe"))?;
+            std::fs::set_permissions(&a_dir, std::fs::Permissions::from_mode(0o755))?;
+            return Ok(());
+        }
+        // Writing c needs 2 units freed: b@10 is reclaimed, then a@20 cannot be.
+        let result = put_local(&mut store, dk, b"c", vec![1u8; 10]);
+        std::fs::set_permissions(&a_dir, std::fs::Permissions::from_mode(0o755))?;
+        assert!(result.is_err(), "the data still does not fit");
+        // 9 units minus the one reclaimed.
+        assert_eq!(store.seeded_local_total(dk)?, 8 * U);
+        assert_eq!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk),
+            Some(8 * U),
+            "the counter was re-seeded from the disk after the failure"
+        );
+        assert_eq!(snap_files(&secrets_dir, dk, b"b").len(), 2);
+        assert_eq!(snap_files(&secrets_dir, dk, b"a").len(), 3);
+        Ok(())
+    }
+
+    /// A seeding walk that an invalidation overtakes is not inserted: the sweep
+    /// deletes files after the walk counted them and invalidates, and the
+    /// stale total must not land afterwards. Fails if the generation check is
+    /// removed.
+    #[tokio::test]
+    async fn local_quota_seed_does_not_outlive_an_invalidation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let mut store = history_store(temp_dir.path(), &secrets_dir).await;
+        let delegate = Delegate::from((&vec![0x66].into(), &vec![].into()));
+        let dk = delegate.key();
+        write_history(&mut store, dk, b"a", 4);
+        super::super::quota::local_quota_reset_for_test(&secrets_dir, dk);
+        assert_eq!(store.seeded_local_total(dk)?, 5 * U);
+
+        let snaps = snap_files(&secrets_dir, dk, b"a");
+        let mut fired = false;
+        let total = store.local_counter_with_hook(dk, &mut || {
+            if !fired {
+                fired = true;
+                // The sweep: delete history after the walk, then invalidate.
+                for f in &snaps {
+                    std::fs::remove_file(f).unwrap();
+                }
+                super::super::quota::invalidate_local_quota_counters(&secrets_dir);
+            }
+        })?;
+        assert_eq!(total, 2 * U, "the walk was repeated after the invalidation");
+        assert_eq!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk),
+            Some(2 * U)
+        );
+        Ok(())
+    }
+
+    /// `stored_plaintext_len` is exact for both on-disk formats.
+    #[tokio::test]
+    async fn stored_plaintext_len_is_exact_for_both_formats()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let mut store = history_store(temp_dir.path(), &secrets_dir).await;
+        let delegate = Delegate::from((&vec![0x67].into(), &vec![].into()));
+        let dk = delegate.key();
+        let cur = SecretsId::new(b"cur".to_vec());
+        let old = SecretsId::new(b"old".to_vec());
+        put_local(&mut store, dk, b"cur", vec![1u8; 1000])?;
+        let v1 = SecretsId::new(b"v1prefix".to_vec());
+        store.write_legacy_blob_for_test(dk, &old, 1000, false);
+        store.write_legacy_blob_for_test(dk, &v1, 1000, true);
+        assert_eq!(
+            store.stored_plaintext_len(dk, &cur, &SecretScope::Local),
+            Some(1000)
+        );
+        assert_eq!(
+            store.stored_plaintext_len(dk, &old, &SecretScope::Local),
+            Some(1000),
+            "a legacy blob that does not start with the version byte is exact"
+        );
+        assert_eq!(
+            store.stored_plaintext_len(dk, &v1, &SecretScope::Local),
+            Some(1000 - 25),
+            "a legacy blob that starts with the version byte reads 25 bytes small"
+        );
+        assert_eq!(
+            store.stored_plaintext_len(dk, &SecretsId::new(b"none".to_vec()), &SecretScope::Local),
+            None
+        );
+        Ok(())
+    }
+
+    /// A sweep that deletes through its global cap invalidates the counters of
+    /// the tree it swept and no others: a second store's counter survives.
+    #[tokio::test]
+    async fn sweep_phase_two_invalidates_only_its_own_base_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::wasm_runtime::secret_snapshots::sweep_secret_snapshots;
+        let temp_dir = tempfile::tempdir()?;
+        let dir1 = temp_dir.path().join("s1");
+        let dir2 = temp_dir.path().join("s2");
+        let (t1, t2) = (temp_dir.path().join("t1"), temp_dir.path().join("t2"));
+        std::fs::create_dir_all(&t1)?;
+        std::fs::create_dir_all(&t2)?;
+        let mut s1 = history_store(&t1, &dir1).await;
+        let mut s2 = history_store(&t2, &dir2).await;
+        let delegate = Delegate::from((&vec![0x68].into(), &vec![].into()));
+        let dk = delegate.key();
+        for st in [&mut s1, &mut s2] {
+            st.set_local_delegate_quota_for_test(64 * 1024 * 1024);
+        }
+        write_history(&mut s1, dk, b"a", 5);
+        write_history(&mut s2, dk, b"a", 2);
+        let tracked = |d: &Path| super::super::quota::local_quota_tracked_for_test(d, dk);
+        assert!(tracked(&dir1).is_some() && tracked(&dir2).is_some());
+
+        let policy = RetentionPolicy {
+            keep_last: 100,
+            buckets: vec![],
+            max_age: None,
+            max_total_bytes: None,
+        };
+        let out = sweep_secret_snapshots(&dir1, &policy, Some(1), None, SystemTime::now());
+        assert!(out.global_evicted_files > 0, "phase 2 deleted files");
+        assert_eq!(snap_files(&dir1, dk, b"a").len(), 1, "newest kept");
+        assert!(tracked(&dir1).is_none(), "swept tree's counter dropped");
+        assert!(tracked(&dir2).is_some(), "another tree's counter survives");
+        Ok(())
+    }
+
+    /// Two keys that differ only in code hash name one directory and share one
+    /// counter, so a caller cannot address a second counter for it. Fails if
+    /// the counter is keyed by the whole `DelegateKey`.
+    #[tokio::test]
+    async fn local_quota_counter_is_shared_across_code_hashes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+        let delegate = Delegate::from((&vec![0x69].into(), &vec![].into()));
+        let dk = delegate.key();
+        let mut bytes = [0u8; 32];
+        bytes.copy_from_slice(dk.bytes());
+        let other = DelegateKey::new(bytes, CodeHash::new([0xaa; 32]));
+        assert_ne!(dk, &other);
+        put_local(&mut store, dk, b"a", vec![1u8; 10])?;
+        let tracked = super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk);
+        assert!(tracked.is_some());
+        assert_eq!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, &other),
+            tracked
+        );
+        Ok(())
+    }
+
+    /// A write whose quota measurement hits an I/O error fails with that error
+    /// and leaves no counter. The error is an unreadable directory among the
+    /// delegate's files.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_quota_measurement_io_error_fails_the_write()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+        let delegate = Delegate::from((&vec![0x6a].into(), &vec![].into()));
+        let dk = delegate.key();
+        let bad = secrets_dir.join(dk.encode()).join("unreadable");
+        std::fs::create_dir_all(&bad)?;
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o000))?;
+        let readable = std::fs::read_dir(&bad).is_ok();
+        let result = put_local(&mut store, dk, b"a", vec![1u8; 10]);
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755))?;
+        if readable {
+            // Permissions are not enforced for this user (root).
+            return Ok(());
+        }
+        let err = result.expect_err("must fail");
+        assert!(
+            matches!(
+                err.deref(),
+                RuntimeInnerError::SecretStoreError(SecretStoreError::IO(_))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk),
+            None
+        );
+        Ok(())
+    }
+
+    /// A `.keys` registry written before key lengths were bounded can exceed
+    /// what this code writes. It is still loaded: its short keys enumerate,
+    /// its long keys are dropped from enumeration, and the next registry write
+    /// stores only the short ones.
+    #[tokio::test]
+    async fn legacy_oversized_key_registry_keeps_its_short_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+        let delegate = Delegate::from((&vec![0x46].into(), &vec![].into()));
+        let dk = delegate.key();
+        put_local(&mut store, dk, b"seed", vec![1])?;
+
+        // A validly encrypted registry past the written bound: 9 keys of
+        // 1 MiB plus two short keys.
+        let mut keys: Vec<Vec<u8>> = (0u8..9).map(|i| vec![i; 1024 * 1024]).collect();
+        keys.push(b"seed".to_vec());
+        keys.push(b"short".to_vec());
+        let enc = store.encryption_for_scope_read(dk, &SecretScope::Local);
+        store.write_key_registry(dk, &SecretScope::Local, &enc, &keys)?;
+        let path = store.key_registry_path(dk, &SecretScope::Local);
+        assert!(std::fs::metadata(&path)?.len() > MAX_KEY_REGISTRY_FILE_BYTES);
+
+        let mut listed = store.list_secret_keys(dk, SecretScope::Local, b"")?;
+        listed.sort();
+        assert_eq!(listed, vec![b"seed".to_vec(), b"short".to_vec()]);
+
+        put_local(&mut store, dk, b"other", vec![1])?;
+        assert!(
+            std::fs::metadata(&path)?.len() <= MAX_KEY_REGISTRY_FILE_BYTES,
+            "the next registry write stores only the short keys"
+        );
+        let mut listed = store.list_secret_keys(dk, SecretScope::Local, b"")?;
+        listed.sort();
+        assert_eq!(
+            listed,
+            vec![b"other".to_vec(), b"seed".to_vec(), b"short".to_vec()]
+        );
+        Ok(())
+    }
+
+    /// A `.keys` registry larger than any release has written is not loaded:
+    /// it enumerates as empty (the corrupt-registry policy) and stays on disk.
+    #[tokio::test]
+    async fn oversized_key_registry_is_not_loaded() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        // The Local quota is off: the registry alone is past it, which is not
+        // what this test is about.
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+            .with_local_delegate_quota(0);
+        let delegate = Delegate::from((&vec![0x46].into(), &vec![].into()));
+        let dk = delegate.key();
+        put_local(&mut store, dk, b"seed", vec![1])?;
+
+        // A validly encrypted registry past the load bound (65 keys of 1 MiB).
+        let keys: Vec<Vec<u8>> = (0u8..65).map(|i| vec![i; 1024 * 1024]).collect();
+        let enc = store.encryption_for_scope_read(dk, &SecretScope::Local);
+        store.write_key_registry(dk, &SecretScope::Local, &enc, &keys)?;
+        let path = store.key_registry_path(dk, &SecretScope::Local);
+        let on_disk = std::fs::read(&path)?;
+        assert!(on_disk.len() as u64 > MAX_LEGACY_KEY_REGISTRY_FILE_BYTES);
+
+        assert!(
+            store
+                .list_secret_keys(dk, SecretScope::Local, b"")?
+                .is_empty()
+        );
+        // A registry write must not overwrite it.
+        put_local(&mut store, dk, b"other", vec![1])?;
+        assert_eq!(std::fs::read(&path)?, on_disk, "registry left untouched");
+        Ok(())
+    }
+
+    /// A key longer than `MAX_SECRET_KEY_BYTES` (possible through import or the
+    /// CLI, which do not go through the host function) is stored and readable
+    /// but not registered for enumeration, so the registry stays bounded.
+    #[tokio::test]
+    async fn overlong_key_is_stored_but_not_registered() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+        let delegate = Delegate::from((&vec![0x47].into(), &vec![].into()));
+        let dk = delegate.key();
+        let long = vec![b'x'; MAX_SECRET_KEY_BYTES + 1];
+        let at_max = vec![b'y'; MAX_SECRET_KEY_BYTES];
+        put_local(&mut store, dk, &long, vec![1])?;
+        put_local(&mut store, dk, &at_max, vec![2])?;
+        assert_eq!(
+            store
+                .get_secret(dk, &SecretsId::new(long.clone()), SecretScope::Local)?
+                .as_slice(),
+            &[1]
+        );
+        assert_eq!(
+            store.list_secret_keys(dk, SecretScope::Local, b"")?,
+            vec![at_max]
         );
         Ok(())
     }

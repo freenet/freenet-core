@@ -231,6 +231,17 @@ pub struct ConfigArgs {
     #[arg(long = "per-user-secret-quota", env = "PER_USER_SECRET_QUOTA")]
     pub per_user_secret_quota_bytes: Option<u64>,
 
+    /// Per-delegate secret-storage quota in bytes for this node's own (non-hosted)
+    /// delegate secrets. Limits the on-disk size of one delegate's secrets,
+    /// including their key index and overwrite history. Writes that would grow
+    /// past the quota are rejected; nothing is evicted, and a delegate already
+    /// over it keeps its data. Default: 64 MiB. Use `0` to disable.
+    #[arg(
+        long = "local-delegate-secret-quota",
+        env = "LOCAL_DELEGATE_SECRET_QUOTA"
+    )]
+    pub local_delegate_secret_quota_bytes: Option<u64>,
+
     /// Seconds of inactivity after which a hosted user's data is reclaimed by a
     /// background sweep. This keeps a public "try Freenet" node's storage
     /// bounded: a visitor who walks away has their namespace reclaimed. The
@@ -420,6 +431,7 @@ impl Default for ConfigArgs {
             max_hosting_disk: None,
             hosting_mem_share: None,
             per_user_secret_quota_bytes: None,
+            local_delegate_secret_quota_bytes: None,
             per_user_inactive_ttl_secs: None,
             inactive_user_sweep_interval_secs: None,
             module_cache_budget_bytes: None,
@@ -1416,6 +1428,8 @@ impl ConfigArgs {
             }
             self.per_user_secret_quota_bytes
                 .get_or_insert(cfg.per_user_secret_quota_bytes);
+            self.local_delegate_secret_quota_bytes
+                .get_or_insert(cfg.local_delegate_secret_quota_bytes);
             self.per_user_inactive_ttl_secs
                 .get_or_insert(cfg.per_user_inactive_ttl_secs);
             self.inactive_user_sweep_interval_secs
@@ -2108,6 +2122,9 @@ impl ConfigArgs {
             per_user_secret_quota_bytes: self
                 .per_user_secret_quota_bytes
                 .unwrap_or(crate::wasm_runtime::DEFAULT_PER_USER_SECRET_QUOTA_BYTES as u64),
+            local_delegate_secret_quota_bytes: self
+                .local_delegate_secret_quota_bytes
+                .unwrap_or(crate::wasm_runtime::DEFAULT_LOCAL_DELEGATE_SECRET_QUOTA_BYTES),
             per_user_inactive_ttl_secs: self
                 .per_user_inactive_ttl_secs
                 .unwrap_or(default_per_user_inactive_ttl_secs()),
@@ -2493,6 +2510,16 @@ pub struct Config {
         rename = "per-user-secret-quota"
     )]
     pub per_user_secret_quota_bytes: u64,
+    /// Per-delegate quota in bytes for [`crate::wasm_runtime::SecretScope::Local`]
+    /// secret storage: every file under the delegate's secrets directory except
+    /// the hosted `users/` tree (value blobs, `.keys`, `.snapshots/`), each
+    /// charged in 4 KiB units. Only growth past it is rejected; nothing is
+    /// evicted. Default 64 MiB; `0` disables.
+    #[serde(
+        default = "default_local_delegate_secret_quota_bytes",
+        rename = "local-delegate-secret-quota"
+    )]
+    pub local_delegate_secret_quota_bytes: u64,
     /// Inactivity TTL in seconds after which a HOSTED user's entire per-user
     /// data is reclaimed by a background sweep (#4561, P5 of #4381). Durable,
     /// real-calendar time (survives restarts). Default 2_592_000 (30 days);
@@ -3184,6 +3211,12 @@ fn default_hosting_mem_share() -> f64 {
 /// the store's fallback never drift apart.
 fn default_per_user_secret_quota_bytes() -> u64 {
     crate::wasm_runtime::DEFAULT_PER_USER_SECRET_QUOTA_BYTES as u64
+}
+
+/// Default per-delegate Local secret quota (64 MiB), from
+/// [`crate::wasm_runtime::DEFAULT_LOCAL_DELEGATE_SECRET_QUOTA_BYTES`].
+fn default_local_delegate_secret_quota_bytes() -> u64 {
+    crate::wasm_runtime::DEFAULT_LOCAL_DELEGATE_SECRET_QUOTA_BYTES
 }
 
 /// Default inactive-user TTL (30 days). Resolves to
@@ -14826,6 +14859,7 @@ shutdown-drain-secs = 42
             max_hosting_disk: None,
             hosting_mem_share: None,
             per_user_secret_quota_bytes: None,
+            local_delegate_secret_quota_bytes: None,
             per_user_inactive_ttl_secs: None,
             inactive_user_sweep_interval_secs: None,
             module_cache_budget_bytes: None,
@@ -14990,6 +15024,7 @@ shutdown-drain-secs = 42
             max_hosting_disk: 9_876_543_210,
             hosting_mem_share: 0.21,
             per_user_secret_quota_bytes: 7_654_321,
+            local_delegate_secret_quota_bytes: 5_432_109,
             per_user_inactive_ttl_secs: 1_234_567,
             inactive_user_sweep_interval_secs: 7_200,
             module_cache_budget_bytes: 987_654_321,
@@ -15142,6 +15177,7 @@ shutdown-drain-secs = 42
             max_hosting_disk,
             hosting_mem_share,
             per_user_secret_quota_bytes,
+            local_delegate_secret_quota_bytes,
             per_user_inactive_ttl_secs,
             inactive_user_sweep_interval_secs,
             module_cache_budget_bytes,
@@ -15184,6 +15220,10 @@ shutdown-drain-secs = 42
         assert_eq!(
             per_user_secret_quota_bytes, seed.per_user_secret_quota_bytes,
             "per_user_secret_quota_bytes"
+        );
+        assert_eq!(
+            local_delegate_secret_quota_bytes, seed.local_delegate_secret_quota_bytes,
+            "local_delegate_secret_quota_bytes"
         );
         assert_eq!(
             per_user_inactive_ttl_secs, seed.per_user_inactive_ttl_secs,

@@ -47,11 +47,13 @@ pub use user::{
     user_id,
 };
 
+pub(crate) use quota::invalidate_local_quota_counters;
 #[allow(unused_imports)]
 pub use quota::{
-    DEFAULT_PER_USER_INACTIVE_TTL_SECS, DEFAULT_PER_USER_SECRET_QUOTA_BYTES,
-    MAX_RECLAIMS_PER_SWEEP, SWEEP_MAX_GAP_INTERVAL_MULTIPLE,
+    DEFAULT_LOCAL_DELEGATE_SECRET_QUOTA_BYTES, DEFAULT_PER_USER_INACTIVE_TTL_SECS,
+    DEFAULT_PER_USER_SECRET_QUOTA_BYTES, MAX_RECLAIMS_PER_SWEEP, SWEEP_MAX_GAP_INTERVAL_MULTIPLE,
 };
+pub(crate) use store::{MAX_SECRET_KEY_BYTES, MAX_SECRET_VALUE_BYTES};
 
 #[allow(unused_imports)]
 pub use sweep::{
