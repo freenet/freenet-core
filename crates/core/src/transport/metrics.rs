@@ -6124,7 +6124,10 @@ static TRANSFER_EVENT_SENDER: LazyLock<parking_lot::RwLock<Option<mpsc::Sender<T
 
 /// Initialize the transfer event channel.
 /// Returns a receiver that the TelemetryWorker should poll.
-/// Should be called once during telemetry initialization.
+/// Should be called once during telemetry initialization. A second call
+/// replaces the global sender, which closes the previous receiver: that
+/// worker then stops receiving transfer events (it disables the arm rather
+/// than spinning, #6792) and only the newest one gets them.
 pub fn init_transfer_event_channel() -> mpsc::Receiver<TransferEvent> {
     let (tx, rx) = mpsc::channel(TRANSFER_EVENT_CHANNEL_CAPACITY);
     *TRANSFER_EVENT_SENDER.write() = Some(tx);

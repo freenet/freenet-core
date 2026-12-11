@@ -930,6 +930,63 @@ const INITIAL_BACKOFF_MS: u64 = 1000;
 /// Minimum transport snapshot interval (to prevent spamming telemetry)
 const MIN_TRANSPORT_SNAPSHOT_INTERVAL_SECS: u64 = 10;
 
+/// Maximum transport snapshot interval. The interval runs with
+/// `MissedTickBehavior::Delay`, which computes `now + period` for a late tick
+/// without overflow checking, so an unbounded configured period could panic
+/// the telemetry worker. One day is far beyond any useful snapshot cadence.
+const MAX_TRANSPORT_SNAPSHOT_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
+/// The transport snapshot period for a configured interval, or `None` when
+/// snapshots are disabled (`0`). Clamped to
+/// `[MIN_TRANSPORT_SNAPSHOT_INTERVAL_SECS, MAX_TRANSPORT_SNAPSHOT_INTERVAL_SECS]`.
+///
+/// Disabled must stay `None` (the caller then never polls a timer). Do NOT
+/// stand in a huge period for "never": a late tick under
+/// `MissedTickBehavior::Delay` computes `now + period`, and the former
+/// `u64::MAX / 2` seconds overflowed `Instant` and panicked the worker.
+fn transport_snapshot_period(configured_secs: u64) -> Option<Duration> {
+    let secs = match configured_secs {
+        0 => return None,
+        s if s < MIN_TRANSPORT_SNAPSHOT_INTERVAL_SECS => {
+            tracing::warn!(
+                "Transport snapshot interval {s}s is below minimum \
+                 {MIN_TRANSPORT_SNAPSHOT_INTERVAL_SECS}s, using minimum"
+            );
+            MIN_TRANSPORT_SNAPSHOT_INTERVAL_SECS
+        }
+        s if s > MAX_TRANSPORT_SNAPSHOT_INTERVAL_SECS => {
+            tracing::warn!(
+                "Transport snapshot interval {s}s is above maximum \
+                 {MAX_TRANSPORT_SNAPSHOT_INTERVAL_SECS}s, using maximum"
+            );
+            MAX_TRANSPORT_SNAPSHOT_INTERVAL_SECS
+        }
+        s => s,
+    };
+    Some(Duration::from_secs(secs))
+}
+
+/// The transport snapshot timer for a configured interval, or `None` when
+/// snapshots are disabled. Uses `MissedTickBehavior::Delay` for the same
+/// reason as the worker's batch interval: after a stall, `Burst` would fire
+/// every missed tick at once, and snapshots bypass the rate limit (#6001).
+fn transport_snapshot_interval(configured_secs: u64) -> Option<tokio::time::Interval> {
+    let mut interval = tokio::time::interval(transport_snapshot_period(configured_secs)?);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    Some(interval)
+}
+
+/// Waits for the next transport snapshot tick; never completes when
+/// snapshots are disabled. Cancel-safe: `Interval::tick` is.
+async fn next_transport_snapshot_tick(interval: &mut Option<tokio::time::Interval>) {
+    match interval {
+        Some(interval) => {
+            interval.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 /// Maximum backoff duration
 const MAX_BACKOFF_MS: u64 = 300_000; // 5 minutes
 
@@ -1571,27 +1628,12 @@ impl TelemetryWorker {
         // which bypass the rate limit (#6001).
         batch_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-        // Transport snapshots are optional (disabled if interval is 0)
-        // Clamp to minimum to prevent spamming telemetry server
-        let snapshot_interval_secs = if self.transport_snapshot_interval_secs == 0 {
-            // Use a long interval but we'll skip the actual snapshot logic
-            u64::MAX / 2 // Effectively disabled
-        } else if self.transport_snapshot_interval_secs < MIN_TRANSPORT_SNAPSHOT_INTERVAL_SECS {
-            tracing::warn!(
-                "Transport snapshot interval {}s is below minimum {}s, using minimum",
-                self.transport_snapshot_interval_secs,
-                MIN_TRANSPORT_SNAPSHOT_INTERVAL_SECS
-            );
-            MIN_TRANSPORT_SNAPSHOT_INTERVAL_SECS
-        } else {
-            self.transport_snapshot_interval_secs
-        };
+        // Transport snapshots are optional: `None` when disabled, and the
+        // timer arm below then never fires.
         let mut transport_snapshot_interval =
-            tokio::time::interval(Duration::from_secs(snapshot_interval_secs));
-        // Same reason as `batch_interval`.
-        transport_snapshot_interval
-            .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            transport_snapshot_interval(self.transport_snapshot_interval_secs);
 
+        let mut transfer_events_open = true;
         loop {
             crate::deterministic_select! {
                 cmd = async {
@@ -1630,10 +1672,37 @@ impl TelemetryWorker {
                         }
                     }
                 },
-                transfer_event = self.transfer_event_receiver.recv() => {
+                transfer_event = async {
+                    if transfer_events_open {
+                        self.transfer_event_receiver.recv().await
+                    } else {
+                        std::future::pending::<Option<super::TransferEvent>>().await
+                    }
+                } => {
                     // Handle per-transfer telemetry events from transport layer.
-                    if let Some(transfer_event) = transfer_event {
-                        self.handle_transfer_event(transfer_event).await;
+                    match transfer_event {
+                        Some(transfer_event) => {
+                            self.handle_transfer_event(transfer_event).await;
+                        }
+                        None => {
+                            // The only sender is the global
+                            // `TRANSFER_EVENT_SENDER`, which a later
+                            // `init_transfer_event_channel` replaces. A closed
+                            // receiver is ready with `None` on every poll, so
+                            // without this the loop would spin at 100% CPU
+                            // (#6792). Disable only this branch: commands,
+                            // flushes and snapshots keep running.
+                            // `info!`: logged at most once per worker, and
+                            // `debug!` is compiled out of release builds, where
+                            // this would otherwise leave no trace.
+                            tracing::info!(
+                                peer_id = %self.local_peer_id.get(),
+                                "transfer event channel closed (a newer telemetry \
+                                 reporter took the global sender); this worker \
+                                 ignores further transfer events"
+                            );
+                            transfer_events_open = false;
+                        }
                     }
                 },
                 _ = batch_interval.tick() => {
@@ -1655,13 +1724,11 @@ impl TelemetryWorker {
                     }
                     self.flush().await;
                 },
-                _ = transport_snapshot_interval.tick() => {
+                _ = next_transport_snapshot_tick(&mut transport_snapshot_interval) => {
                     // Emit transport layer metrics snapshot (only if enabled)
-                    if self.transport_snapshot_interval_secs > 0 {
-                        if let Some(snapshot) = TRANSPORT_METRICS.take_snapshot() {
-                            let event = self.snapshot_to_telemetry(&snapshot);
-                            self.handle_event(event).await;
-                        }
+                    if let Some(snapshot) = TRANSPORT_METRICS.take_snapshot() {
+                        let event = self.snapshot_to_telemetry(&snapshot);
+                        self.handle_event(event).await;
                     }
                 },
             }
@@ -10856,5 +10923,126 @@ mod tests {
                 .expect("truncated 200 OK body must not fail an already-acknowledged batch");
             server.await.expect("server join");
         }
+    }
+
+    /// Runs `worker` on a paused-clock runtime for two virtual minutes, then
+    /// sends `Shutdown` and requires `run` to return, all within 60 real
+    /// seconds. Tokio advances a paused clock only when no task is runnable,
+    /// so a worker that spins keeps the `sleep` from completing and the
+    /// watchdog fails the test; a worker that panics fails it through
+    /// `resume_unwind`. When the watchdog fires, the runner thread is left
+    /// spinning until the test process exits: a spinning task cannot be
+    /// stopped from outside its runtime.
+    fn run_worker_for_two_virtual_minutes_then_shut_down(
+        build: impl FnOnce(mpsc::Receiver<TelemetryCommand>) -> TelemetryWorker + Send + 'static,
+        on_hang: &str,
+    ) {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let runner = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("build runtime");
+            rt.block_on(async {
+                let (cmd_tx, cmd_rx) = mpsc::channel(8);
+                let handle = tokio::spawn(build(cmd_rx).run());
+                tokio::time::sleep(Duration::from_secs(120)).await;
+                // A send error means the worker already ended; the join below
+                // reports why (a panic) or the next assert catches a return.
+                let shutdown_sent = cmd_tx.send(TelemetryCommand::Shutdown).await.is_ok();
+                if let Err(join) = handle.await {
+                    std::panic::resume_unwind(join.into_panic());
+                }
+                assert!(
+                    shutdown_sent,
+                    "worker returned before it was told to shut down"
+                );
+            });
+            if done_tx.send(()).is_err() {
+                eprintln!("watchdog gone before the worker finished");
+            }
+        });
+        match done_rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(()) => runner.join().expect("runner thread"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("{on_hang}"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if let Err(panic) = runner.join() {
+                    std::panic::resume_unwind(panic);
+                }
+                unreachable!("runner exited without reporting");
+            }
+        }
+    }
+
+    /// #6792: the transfer-event channel's only sender is the global
+    /// `TRANSFER_EVENT_SENDER`, which `init_transfer_event_channel` replaces,
+    /// so a second reporter in one process closes the first one's receiver.
+    /// A closed receiver returns `Ready(None)` on every poll; the worker used
+    /// to ignore `None` and loop straight back into it, spinning at 100% CPU.
+    /// The worker must also keep serving its command channel afterwards.
+    #[test]
+    fn worker_does_not_spin_after_the_transfer_event_channel_closes() {
+        run_worker_for_two_virtual_minutes_then_shut_down(
+            |cmd_rx| {
+                let (transfer_tx, transfer_rx) = mpsc::channel(1);
+                drop(transfer_tx);
+                TelemetryWorker::new(
+                    // Nothing listens on port 1, so a flush fails fast.
+                    "http://127.0.0.1:1".to_string(),
+                    cmd_rx,
+                    // Snapshots off: the snapshot arm would read the
+                    // process-global `TRANSPORT_METRICS`, which other tests
+                    // in the same process (plain `cargo test`) also write.
+                    0,
+                    transfer_rx,
+                    TelemetryPeerId::fixed("closed-transfer-channel"),
+                    Arc::new(TelemetryLocalMetrics::default()),
+                )
+            },
+            "the runtime never went idle after the transfer-event channel closed: \
+             the telemetry worker is spinning on it (#6792), or it never returned \
+             after Shutdown",
+        );
+    }
+
+    /// `transport-snapshot-interval-secs = 0` is documented as "disable
+    /// transport snapshots". `run` used to implement that with an interval of
+    /// `u64::MAX / 2` seconds, and under `MissedTickBehavior::Delay` a late
+    /// tick computes `now + period`, which overflowed `Instant` and panicked
+    /// the worker. A huge configured interval did the same. Drives every
+    /// period through a late FIRST tick, the production trigger,
+    /// deterministically: the paused clock is advanced 1 s past the
+    /// interval's first deadline before the tick. Uses the same two helpers
+    /// `run` calls (`transport_snapshot_interval`,
+    /// `next_transport_snapshot_tick`).
+    #[tokio::test(start_paused = true)]
+    async fn transport_snapshot_period_survives_late_ticks() {
+        assert_eq!(transport_snapshot_period(0), None, "0 disables snapshots");
+        assert_eq!(
+            transport_snapshot_period(1),
+            Some(Duration::from_secs(MIN_TRANSPORT_SNAPSHOT_INTERVAL_SECS))
+        );
+        assert_eq!(
+            transport_snapshot_period(u64::MAX),
+            Some(Duration::from_secs(MAX_TRANSPORT_SNAPSHOT_INTERVAL_SECS))
+        );
+        for configured in [30, MAX_TRANSPORT_SNAPSHOT_INTERVAL_SECS, u64::MAX] {
+            let mut interval = transport_snapshot_interval(configured);
+            assert!(interval.is_some(), "{configured}s enables snapshots");
+            tokio::time::advance(Duration::from_secs(1)).await;
+            // Late tick: Delay computes `now + period` here.
+            next_transport_snapshot_tick(&mut interval).await;
+        }
+
+        // Disabled: the timer never fires, however long the worker runs.
+        let mut disabled = transport_snapshot_interval(0);
+        assert!(disabled.is_none(), "0 disables snapshots");
+        let tick = tokio::time::timeout(
+            Duration::from_secs(2 * MAX_TRANSPORT_SNAPSHOT_INTERVAL_SECS),
+            next_transport_snapshot_tick(&mut disabled),
+        )
+        .await;
+        assert!(tick.is_err(), "a disabled snapshot timer must never tick");
     }
 }

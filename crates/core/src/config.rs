@@ -5290,6 +5290,7 @@ pub struct TelemetryArgs {
 
     /// Interval in seconds for emitting transport layer metric snapshots.
     /// Set to 0 to disable transport snapshots. Default: 30 seconds.
+    /// Other values are clamped to 10 seconds .. 1 day (86400).
     #[arg(
         long = "transport-snapshot-interval-secs",
         env = "FREENET_TRANSPORT_SNAPSHOT_INTERVAL_SECS"
@@ -5362,7 +5363,8 @@ pub struct TelemetryConfig {
 
     /// Interval in seconds for emitting transport layer metric snapshots.
     /// Set to 0 to disable transport snapshots.
-    /// Default: 30 seconds.
+    /// Default: 30 seconds. Other values are clamped to 10 seconds .. 1 day
+    /// (86400).
     #[serde(
         default = "default_transport_snapshot_interval_secs",
         rename = "transport-snapshot-interval-secs"
