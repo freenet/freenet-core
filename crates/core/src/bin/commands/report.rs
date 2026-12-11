@@ -845,8 +845,17 @@ fn usable_home(home: &str) -> Option<&str> {
 /// Replaces `needle` with `replacement` where it is a whole path prefix: it
 /// starts a path ([`starts_path`]) and ends a segment ([`ends_segment`]), so
 /// `/home/al` matches neither inside `/home/alice` nor inside `/x/home/al`.
-/// ASCII case-insensitive when `ignore_case` (Windows paths).
-fn replace_at_boundary(text: &str, needle: &str, replacement: &str, ignore_case: bool) -> String {
+/// ASCII case-insensitive when `ignore_case` (Windows paths). With
+/// `profile_end` (a home directly under `Users`, whose names can contain
+/// spaces) the match ends only at [`ends_profile`], so home `C:\Users\John`
+/// does not match the start of another account's `C:\Users\John Smith`.
+fn replace_at_boundary(
+    text: &str,
+    needle: &str,
+    replacement: &str,
+    ignore_case: bool,
+    profile_end: bool,
+) -> String {
     let (haystack, needle_cmp) = if ignore_case {
         (text.to_ascii_lowercase(), needle.to_ascii_lowercase())
     } else {
@@ -858,7 +867,12 @@ fn replace_at_boundary(text: &str, needle: &str, replacement: &str, ignore_case:
     while let Some(found) = haystack[from..].find(&needle_cmp) {
         let at = from + found;
         let end = at + needle_cmp.len();
-        if starts_path(&text[..at]) && ends_segment(&text[end..]) {
+        let ends = if profile_end {
+            ends_profile(&text[end..], path_opener(&text[..at]))
+        } else {
+            ends_segment(&text[end..])
+        };
+        if starts_path(&text[..at]) && ends {
             out.push_str(&text[copied..at]);
             out.push_str(replacement);
             copied = end;
@@ -990,21 +1004,49 @@ fn profile_len(text: &str, opener: Option<char>) -> usize {
 /// a prefix of another spelling cannot split it; then any other user's
 /// name under [`USER_DIR_PREFIXES`] becomes `<user>`.
 fn scrub_paths(text: &str, homes: &[String]) -> String {
-    let mut spellings: Vec<(String, bool)> = Vec::new();
+    let mut spellings: Vec<(String, bool, bool)> = Vec::new();
     for home in homes.iter().filter_map(|home| usable_home(home)) {
         let windows = home.contains('\\') || home.as_bytes().get(1) == Some(&b':');
-        spellings.push((home.to_string(), windows));
+        let profile = is_profile_home(home);
+        spellings.push((home.to_string(), windows, profile));
         if home.contains('\\') {
-            spellings.push((home.replace('\\', "\\\\"), windows));
-            spellings.push((home.replace('\\', "/"), windows));
+            spellings.push((home.replace('\\', "\\\\"), windows, profile));
+            spellings.push((home.replace('\\', "/"), windows, profile));
         }
     }
-    spellings.sort_by_key(|(spelling, _)| std::cmp::Reverse(spelling.len()));
+    spellings.sort_by_key(|(spelling, _, _)| std::cmp::Reverse(spelling.len()));
     let mut out = text.to_string();
-    for (spelling, windows) in spellings {
-        out = replace_at_boundary(&out, &spelling, "~", windows);
+    for (spelling, windows, profile) in spellings {
+        out = replace_at_boundary(&out, &spelling, "~", windows, profile);
     }
     scrub_user_segments(&out)
+}
+
+/// Whether `home`'s last component sits directly under a `Users`
+/// directory (macOS `/Users/x`, Windows `C:\Users\x`), where profile names
+/// can contain spaces.
+fn is_profile_home(home: &str) -> bool {
+    let parent = home
+        .rfind(['/', '\\'])
+        .map_or("", |i| home[..i].trim_end_matches(['/', '\\']));
+    let lower = parent.to_ascii_lowercase();
+    lower.ends_with("users") && lower[..lower.len() - "users".len()].ends_with(['/', '\\'])
+}
+
+/// Whether a profile name ends where `rest` begins: at the end of the text
+/// or line, a path separator, a quote, or the bracket closing `opener`.
+/// Not at a space or punctuation, which can be part of the name.
+fn ends_profile(rest: &str, opener: Option<char>) -> bool {
+    let closer = match opener {
+        Some('(') => Some(')'),
+        Some('[') => Some(']'),
+        Some('{') => Some('}'),
+        Some('<') => Some('>'),
+        _ => None,
+    };
+    rest.chars().next().is_none_or(|c| {
+        matches!(c, '/' | '\\' | '"' | '\'' | '`' | '\n' | '\r') || Some(c) == closer
+    })
 }
 
 /// Context for a failed send, with the trust summary only when it explains the
@@ -3045,6 +3087,49 @@ stack backtrace:
                 &homes("/Users/Jane Doe")
             ),
             "a=~/Library '~'"
+        );
+    }
+
+    /// An own home directly under `Users` is not a prefix of another
+    /// account's longer profile name: that one is left to the generic
+    /// scrub, so neither name is sent.
+    #[test]
+    fn an_own_profile_home_does_not_match_a_longer_profile_name() {
+        let home = homes(r"C:\Users\John");
+        assert_eq!(
+            scrub_paths(r"a C:\Users\John Smith\x", &home),
+            r"a C:\Users\<user>\x"
+        );
+        assert_eq!(scrub_paths(r"a C:\Users\John\x", &home), r"a ~\x");
+        assert_eq!(scrub_paths(r#"a "C:\Users\John""#, &home), r#"a "~""#);
+        assert_eq!(
+            scrub_paths(r"(C:\Users\John) C:\Users\John", &home),
+            r"(~) ~"
+        );
+        assert_eq!(
+            scrub_paths(r#""C:\\Users\\John Smith\\x" "C:\\Users\\John\\y""#, &home),
+            r#""C:\\Users\\<user>\\x" "~\\y""#
+        );
+        let mac = homes("/Users/john");
+        assert_eq!(
+            scrub_paths("a /Users/john smith/x b /Users/john/y '/Users/john'", &mac),
+            "a /Users/<user>/x b ~/y '~'"
+        );
+        assert!(is_profile_home(r"C:\Users\John"));
+        assert!(is_profile_home("/Users/john"));
+        assert!(!is_profile_home("/home/al"));
+        assert!(!is_profile_home("/srv/users-x/al"));
+    }
+
+    /// A `/home` home still ends at sentence punctuation and spaces.
+    #[test]
+    fn a_home_under_home_still_ends_at_sentence_punctuation() {
+        assert_eq!(
+            scrub_paths(
+                "saved to /home/al. Then /home/al! and /home/al, done /home/al",
+                &homes("/home/al")
+            ),
+            "saved to ~. Then ~! and ~, done ~"
         );
     }
 
