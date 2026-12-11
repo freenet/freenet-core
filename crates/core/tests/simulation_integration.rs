@@ -31366,6 +31366,9 @@ fn run_local_hit_link_mesh(
         let mut sim = SimNetwork::new(network, 1, nodes, 7, 3, max_conn, min_conn, seed).await;
         sim.with_transport_quic("off");
         sim.with_controlled_op_interval(op_gap);
+        if let Ok(g) = std::env::var("FREENET_6579_GWMAX") {
+            sim.with_gateway_max_connections(g.parse().unwrap());
+        }
         sim
     });
 
