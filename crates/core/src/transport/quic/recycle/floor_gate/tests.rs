@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use super::{
     CEIL_PERMILLE, FLOOR_COUNTS, FLOOR_GATE_STATE_BYTES, FLOOR_LABELS, FloorEvent, FloorGate,
-    FloorSlots, FloorState, MAX_HELD_SAMPLES, MAX_ROUNDS_KEPT, MIN_PKTS, STALE, VETO_HOLD,
-    floor_slots_for, mann_whitney_z,
+    FloorSlots, FloorState, LONG_CHUNK, LONG_WINDOW, MAX_HELD_SAMPLES, MAX_ROUNDS_KEPT, MIN_PKTS,
+    STALE, VETO_HOLD, floor_slots_for, mann_whitney_z,
 };
 
 const MS: Duration = Duration::from_millis(1);
@@ -337,10 +337,10 @@ const PER_ROUND: u32 = 100;
 /// A drop-tail buffer that another flow fills and then keeps full: the path
 /// runs at its base RTT for 100 rounds, then every round sits 30 ms higher
 /// and the buffer's overflow drops 4% of what is sent, for long past the
-/// 10 s window. The windowed reference becomes the full queue, so without
-/// the never-forgotten reference those rounds read as empty and the
-/// overflow drops become a 4% floor. Depends on `LONG_SLACK` against the
-/// never-forgotten lowest round median.
+/// 10 s window (30 s, inside `LONG_WINDOW`). The windowed reference becomes
+/// the full queue, so without the long reference those rounds read as empty
+/// and the overflow drops become a 4% floor. Depends on `LONG_SLACK` against
+/// the lowest round median of the last `LONG_WINDOW`.
 #[test]
 fn a_queue_that_builds_and_stays_flat_is_not_read_as_empty() {
     let rtt = 50 * MS;
@@ -379,6 +379,59 @@ fn a_queue_that_builds_and_stays_flat_is_not_read_as_empty() {
             state.counts().read()
         );
     }
+}
+
+/// The base RTT rises by 40 ms for good (a route change) on a path with 2%
+/// random loss. Until the long reference forgets the old base, every round
+/// reads busy and `p0` is 0, which is what keeps a flat queue from reading
+/// as empty; once `LONG_WINDOW` (plus one chunk) has passed, the new base is
+/// the reference and `p0` measures the loss again, within
+/// `LONG_WINDOW + LONG_CHUNK + 30 s` of the rise. Depends on the long
+/// reference forgetting.
+#[test]
+fn a_lasting_rtt_rise_is_learned_after_the_long_window() {
+    let start = Instant::now();
+    let mut state = FloorState::new(start, MTU);
+    let per_round = 50;
+    let lossy = |_: u32, rng: &mut Rng| Fate {
+        extra: Duration::ZERO,
+        lost: rng.chance(0.02),
+    };
+    let before = drive(&mut state, start, 41, 50 * MS, 400, per_round, flat, lossy);
+    assert!(state.p0_at(before.end) > 0.01, "premise: a floor before");
+    // 60 s on the longer route: still read as a queue.
+    let rtt = 90 * MS;
+    let rise = before.end + 50 * MS;
+    let early = drive(&mut state, rise, 42, rtt, 667, per_round, flat, lossy);
+    assert_eq!(state.p0_at(early.end), 0.0, "the old base still holds");
+    let excused_early = count(&state, FloorEvent::Excused);
+    // On to LONG_WINDOW + LONG_CHUNK + 30 s after the rise.
+    let until = rise + LONG_WINDOW + LONG_CHUNK + Duration::from_secs(30);
+    let rounds = u32::try_from(
+        (until.saturating_duration_since(early.end).as_millis() / rtt.as_millis()) as u64,
+    )
+    .expect("rounds fit");
+    let late = drive(
+        &mut state,
+        early.end + rtt,
+        43,
+        rtt,
+        rounds,
+        per_round,
+        flat,
+        lossy,
+    );
+    let p0 = state.p0_at(late.end);
+    assert!(
+        (0.01..0.03).contains(&p0),
+        "p0 {p0}: {:?}",
+        state.counts().read()
+    );
+    assert!(
+        count(&state, FloorEvent::Excused) > excused_early,
+        "losses excused again: {:?}",
+        state.counts().read()
+    );
 }
 
 /// The same flat queue, standing before the connection starts: there is no
@@ -745,7 +798,13 @@ fn the_controller_shares_state_across_clones_and_filters_through_the_trait() {
 fn floor_selection_follows_the_percent() {
     use super::super::floor_selected;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    let own = crate::transport::TransportKeypair::new().public().clone();
+    // A fixed key, so the share over these addresses is one fixed number
+    // (an unseeded key made the 2-point tolerance a 4-sigma bound, a small
+    // chance of failing on any run).
+    let own = {
+        let _seed = crate::config::GlobalRng::seed_guard(0x0F10_0A5E);
+        crate::transport::TransportKeypair::new().public().clone()
+    };
     let addr = |i: u32| {
         SocketAddr::new(
             IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i)),
@@ -818,4 +877,44 @@ fn the_factory_falls_back_to_the_loss_gate_when_the_pool_is_empty() {
     drop(first);
     assert_eq!(pool.in_use(), 0);
     assert_eq!(build().controller_name(), "cubic_floor");
+}
+
+/// A receive-heavy spell: hundreds of ACK-only datagrams (quinn passes them
+/// to `on_sent`, never to `on_ack` or as lost bytes), then one lost
+/// full-size datagram. It counts as one lost packet and one veto sample,
+/// not as its bytes over the average datagram sent. Depends on counting
+/// loss and sent in full-size datagrams rather than an average of what
+/// `on_sent` saw.
+#[test]
+fn one_lost_datagram_after_ack_only_sends_counts_as_one_packet() {
+    let (mut state, end) = run(44, 50 * MS, 400, PER_ROUND, flat, |_, rng| Fate {
+        extra: Duration::ZERO,
+        lost: rng.chance(0.02),
+    });
+    assert!(state.p0_at(end) > 0.01, "premise: a floor");
+    let base = end + 10 * MS;
+    for i in 0..400u32 {
+        state.on_sent(
+            base + Duration::from_micros(u64::from(i) * 100),
+            50,
+            100_000,
+        );
+    }
+    let send_at = base + 45 * MS;
+    state.on_sent(send_at, u64::from(MTU), 100_000);
+    let now = send_at + 60 * MS;
+    // Judge first, as `on_loss` does, so the round's index stays put; and
+    // start the veto window empty, so what the loss adds is all there is.
+    state.judge_rounds(now);
+    state.samples.clear();
+    let round = state.round_index(send_at).expect("the round");
+    let lost_before = state.rounds[round].lost;
+    let passed = state.on_loss(now, send_at, false, u64::from(MTU));
+    let added = state.rounds[round].lost - lost_before;
+    assert!((added - 1.0).abs() < 1e-9, "one packet, counted {added}");
+    let lost: Vec<bool> = state.samples.iter().map(|x| x.lost).collect();
+    assert_eq!(lost, vec![true], "one veto sample");
+    // The round sent 400 x 50 B of ACK-only datagrams and one full one:
+    // about 17.7 full-size datagrams, so at p0 2% its budget excuses one.
+    assert_eq!(passed, None, "{:?}", state.counts().read());
 }
