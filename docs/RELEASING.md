@@ -1925,9 +1925,13 @@ download is still the one installed). The retries share one window,
 never reset; when it is used up the gate fails with "never converged". Any other
 wrong version (a constant, a truncated tag) still fails at once, as does any
 other installer exit, or exit 2 with the version changed or with the #6664
-"auto-update is disabled" text. This needs the observed-latest log line, so it
-applies only when the previous release is 0.2.125 or newer; before that, the
-same read shows as `did NOT decide to update` and is not retried.
+"auto-update is disabled" text. The node-boot retry needs the observed-latest
+log line, so it applies only when the previous release is 0.2.125 or newer;
+before that, a stale node read shows as `did NOT decide to update` and is not
+retried. The `freenet update` retries apply to any previous release. Once a
+stale read has happened, a run that ends without a verdict is never reported
+as environmental (exit 75): it is loud, because a previous release that always
+reads its own version looks the same.
 
 The residual, stated plainly: a previous release whose detection reads its own
 version only SOMETIMES (probability p per read) now passes when any of its k

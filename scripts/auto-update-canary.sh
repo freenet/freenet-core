@@ -2216,6 +2216,15 @@ cmd_selfupdate() {
       fail "UNVERIFIED: at least one attempt started the update check and never logged an outcome, so the canary could not determine whether v$prev_version reaches v$expected_version. This is NOT evidence that auto-update is broken, and NOT evidence that it works -- but it is also NOT environmental noise, whatever a later attempt ran into: the node did not report a failed GitHub fetch on the attempt that produced this. A hung updater looks exactly like it. Re-run the job."
       return 1
     fi
+    # A stale read earlier in this run latches too. v$prev_version read its own
+    # version as the latest release at least once, and the later attempts never
+    # showed that it reads anything else. That is the shape of the detection
+    # bug this gate exists to catch, so it is not environmental noise, whatever
+    # the later attempts ran into.
+    if [ "$stale_reads" -gt 0 ]; then
+      fail "UNVERIFIED: v$prev_version read its own version ($prev_version) as the latest release $stale_reads time(s) in this run (the STALE READ lines above), and no later attempt reached a verdict. That is NOT environmental noise, whatever the later attempts ran into: a v$prev_version that always sees its own version as latest looks exactly like this. Re-run the job."
+      return 1
+    fi
     if [ "$(gate_b_unverified_class "$env_cause")" = "environmental" ]; then
       # Distinct exit code so `cross-compile.yml` can word the Matrix message
       # accordingly: the alarm that says a node "may not be able to auto-update

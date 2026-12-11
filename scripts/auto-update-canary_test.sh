@@ -1505,11 +1505,13 @@ STALE_CASE_ANSWERS="0.2.176 0.2.176 0.2.176 FAIL" stale_case \
     "indeterminate, stale, then the runner goes offline in the re-check -> loud 1, never 75" 1 2 no \
     "GitHub never reported v0.2.176 as latest again: no probe of" \
     "0:B176_PENDING" "0:B176_STALE" "42:B176_UPDATES"
-# (d) The indeterminate classification is untouched. A stale boot is not folded
-# into it: two fetch failures after it are still two of two, and with the
-# runner offline still the quiet 75.
-stale_case "stale, then GitHub unreachable twice -> 75, counts unchanged" 75 3 no \
-    "could not reach GitHub on 2 of 2 attempt(s), and this runner cannot reach it either" \
+# (d) A stale read latches like an unexplained indeterminate: two fetch
+# failures after it, with the runner offline, must not take the quiet 75
+# path, because v0.2.175 reading its own version is the bug this gate exists
+# to catch.
+STALE_CASE_ABSENT="UNVERIFIED (ENVIRONMENTAL)" \
+stale_case "stale, then GitHub unreachable twice -> loud 1, never 75" 1 3 no \
+    "read its own version (0.2.175) as the latest release 1 time(s) in this run" \
     "0:B176_STALE" "0:B176_FETCH_FAIL" "0:B176_FETCH_FAIL"
 # ...and the latch still holds: an unexplained indeterminate after a stale read
 # stays loud whatever follows.
@@ -1546,6 +1548,22 @@ FAKE_UPDATE_STALE=99 stale_case "staged install stale for the whole window -> FA
 FAKE_UPDATE_STALE=1 stale_case "stale boot, then a stale install -> both retried, PASS" 0 2 yes \
     "::warning::Gate B passed after 2 stale read(s) of releases/latest by v0.2.175 (1 node boot(s), 1" \
     "0:B176_STALE" "42:B176_STAGED"
+# The window is shared across node and installer reads and never reset: a
+# node stale read that used most of it leaves the installer only the rest.
+STALE_CASE_BOOT_SECS=100 FAKE_UPDATE_STALE=99 stale_case \
+    "stale boot using 100s, then the installer stale throughout -> FAIL, never converged early" 1 2 yes \
+    "the installer's latest-release check never converged: v0.2.175 read its own version (0.2.175) as the latest release 6 time(s)" \
+    "0:B176_STALE" "42:B176_STAGED"
+# An installer-only stale read still leaves the ::warning:: on a pass.
+FAKE_UPDATE_STALE=1 stale_case "staged install stale once -> PASS with the warning" 0 1 yes \
+    "::warning::Gate B passed after 1 stale read(s) of releases/latest by v0.2.175 (0 node boot(s), 1" \
+    "42:B176_STAGED"
+# A wait failure after an installer stale read is loud, never the quiet 75.
+STALE_CASE_ABSENT="UNVERIFIED (ENVIRONMENTAL)|canary node was NOT started" \
+FAKE_UPDATE_STALE=1 STALE_CASE_ANSWERS="0.2.176 0.2.176 0.2.176 FAIL" stale_case \
+    "installer stale, then the runner goes offline in the re-check -> loud 1, never 75" 1 1 no \
+    "GitHub never reported v0.2.176 as latest again" \
+    "42:B176_STAGED"
 # Never let a broken installer pass. Each of these fails on the first run.
 FAKE_UPDATE_STALE=1 FAKE_UPDATE_EXIT=3 STALE_CASE_UPDATES=1 stale_case \
     "installer exits 3 -> immediate FAIL, not retried" 1 1 yes \
