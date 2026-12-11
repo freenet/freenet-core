@@ -2389,7 +2389,8 @@ where
         // tracker inside SecretsStore — so accounting is shared even though each
         // executor builds its own store.
         let secret_store = SecretsStore::new(config.secrets_dir(), config.secrets.clone(), db)?
-            .with_user_quota(config.per_user_secret_quota_bytes);
+            .with_user_quota(config.per_user_secret_quota_bytes)
+            .with_local_delegate_quota(config.local_delegate_secret_quota_bytes);
 
         Ok((contract_store, delegate_store, secret_store))
     }
@@ -2450,6 +2451,41 @@ pub(crate) mod test_fixtures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The operator's `local-delegate-secret-quota` (including `0`, which
+    /// disables it) reaches the secrets store the runtime builds. Fails if the
+    /// builder call is dropped from `get_runtime_stores`.
+    #[tokio::test]
+    async fn configured_local_delegate_secret_quota_reaches_the_runtime_store() {
+        use crate::config::{ConfigArgs, ConfigPathsArgs};
+        for configured in [Some(0u64), Some(12_345_678), None] {
+            let temp = tempfile::tempdir().unwrap();
+            let args = ConfigArgs {
+                mode: Some(crate::local_node::OperationMode::Local),
+                config_paths: ConfigPathsArgs {
+                    config_dir: Some(temp.path().to_path_buf()),
+                    data_dir: Some(temp.path().to_path_buf()),
+                    log_dir: Some(temp.path().to_path_buf()),
+                },
+                local_delegate_secret_quota_bytes: configured,
+                ..Default::default()
+            };
+            let config = args.build().await.unwrap();
+            let db_dir = temp.path().join("test-db");
+            std::fs::create_dir_all(&db_dir).unwrap();
+            let db = crate::contract::storages::Storage::new(&db_dir)
+                .await
+                .unwrap();
+            let (_, _, secrets) =
+                Executor::<Runtime>::get_runtime_stores(&config, db, None).unwrap();
+            assert_eq!(
+                secrets.local_delegate_quota_limit_bytes(),
+                configured
+                    .unwrap_or(crate::wasm_runtime::DEFAULT_LOCAL_DELEGATE_SECRET_QUOTA_BYTES),
+                "configured {configured:?}"
+            );
+        }
+    }
 
     /// The per-executor byte budgets stay within their documented clamps, and the
     /// aggregate of EVERY declared cache ceiling stays a safe fraction of the
@@ -3112,6 +3148,26 @@ mod tests {
             (
                 "DEFAULT_PER_USER_SECRET_QUOTA_BYTES",
                 "per-user on-DISK secret quota, not RAM",
+            ),
+            (
+                "DEFAULT_LOCAL_DELEGATE_SECRET_QUOTA_BYTES",
+                "per-delegate on-DISK secret quota, not RAM",
+            ),
+            (
+                "MAX_KEY_REGISTRY_FILE_BYTES",
+                "upper bound on the `.keys` file this code writes, not a resident budget",
+            ),
+            (
+                "MAX_LEGACY_KEY_REGISTRY_FILE_BYTES",
+                "per-read bound on one `.keys` file, held only while it is read",
+            ),
+            (
+                "MAX_SECRET_KEY_BYTES",
+                "per-call bound on a delegate secret key, not a resident budget",
+            ),
+            (
+                "MAX_SECRET_VALUE_BYTES",
+                "per-call bound on a delegate secret value, not a resident budget",
             ),
             (
                 "PUT_TERMINAL_CAUSE_MAX_BYTES",

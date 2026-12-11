@@ -153,11 +153,12 @@ pub(crate) use runtime::{
 };
 pub use runtime::{ContractExecError, Runtime};
 pub use secrets_store::{
-    BlobCensus, DEFAULT_LAST_SEEN_DEBOUNCE_SECS, DEFAULT_PER_USER_INACTIVE_TTL_SECS,
-    DEFAULT_PER_USER_SECRET_QUOTA_BYTES, ExportSecretEntry, KekCheckInspection, KekCheckState,
-    KekResetError, KekResetReport, MigrationReport, SecretScope, SecretStoreError, SecretsStore,
-    UserId, UserSecretContext, inspect_kek_check, kek_reset, should_spawn_inactive_user_sweep,
-    spawn_inactive_user_sweep, stamp_user_last_seen, wall_clock_unix_secs,
+    BlobCensus, DEFAULT_LAST_SEEN_DEBOUNCE_SECS, DEFAULT_LOCAL_DELEGATE_SECRET_QUOTA_BYTES,
+    DEFAULT_PER_USER_INACTIVE_TTL_SECS, DEFAULT_PER_USER_SECRET_QUOTA_BYTES, ExportSecretEntry,
+    KekCheckInspection, KekCheckState, KekResetError, KekResetReport, MigrationReport, SecretScope,
+    SecretStoreError, SecretsStore, UserId, UserSecretContext, inspect_kek_check, kek_reset,
+    should_spawn_inactive_user_sweep, spawn_inactive_user_sweep, stamp_user_last_seen,
+    wall_clock_unix_secs,
 };
 // NOTE: InMemoryContractStore and SimulationStores are available but currently unused
 // They provide infrastructure for more sophisticated simulation scenarios

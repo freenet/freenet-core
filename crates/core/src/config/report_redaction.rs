@@ -36,6 +36,7 @@ pub const SAFE_CONFIG_KEYS: &[&str] = &[
     "max-hosting-disk",
     "hosting-mem-share",
     "per-user-secret-quota",
+    "local-delegate-secret-quota",
     "per-user-inactive-ttl",
     "inactive-user-sweep-interval",
     "module-cache-budget-bytes",

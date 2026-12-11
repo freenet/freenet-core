@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use dashmap::DashMap;
+use freenet_stdlib::prelude::DelegateKey;
 
 use super::user::UserId;
 
@@ -114,42 +115,80 @@ pub const SWEEP_MAX_GAP_INTERVAL_MULTIPLE: u64 = 8;
 ///
 /// A user's entry is seeded LAZILY on first touch by summing their on-disk blob
 /// sizes (see [`super::store::SecretsStore::seeded_user_total`]); thereafter every op is O(1).
-pub(super) struct QuotaTracker {
-    /// `(secrets_dir, UserId)` -> total on-disk footprint bytes that user holds
-    /// under that store's tree (active blobs + `.keys`), across all delegates.
-    pub(super) per_user_bytes: DashMap<(PathBuf, UserId), std::sync::atomic::AtomicU64>,
+///
+/// The same structure, keyed by [`DelegateKey`] instead of [`UserId`], backs the
+/// per-delegate Local-scope quota ([`LOCAL_QUOTA_TRACKER`]).
+pub(super) struct QuotaTracker<K = UserId> {
+    /// `(secrets_dir, K)` -> total on-disk footprint bytes that `K` holds under
+    /// that store's tree. For a user: active blobs + `.keys`, across all
+    /// delegates. For a Local delegate: see [`LOCAL_QUOTA_TRACKER`].
+    pub(super) per_user_bytes: DashMap<(PathBuf, K), std::sync::atomic::AtomicU64>,
+    /// Bumped by every invalidation. A seeding walk captures it first and
+    /// inserts only if it is unchanged, so a total counted before an
+    /// invalidation (and so possibly including files it deleted) is never
+    /// inserted after it.
+    generation: std::sync::atomic::AtomicU64,
 }
 
-impl QuotaTracker {
+impl<K: Clone + Eq + std::hash::Hash> QuotaTracker<K> {
     pub(super) fn new() -> Self {
         Self {
             per_user_bytes: crate::util::compact_dashmap(),
+            generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
     /// Current tracked total for `(base_path, user)`, or `None` if not yet
     /// seeded.
-    pub(super) fn get(&self, base_path: &Path, user: &UserId) -> Option<u64> {
+    pub(super) fn get(&self, base_path: &Path, user: &K) -> Option<u64> {
         // DashMap's `Borrow`-based lookup can't form a `&(PathBuf, UserId)` from
         // borrowed halves, so build the owned key. Allocation is on the
         // once-per-op quota path, not a hot inner loop.
         self.per_user_bytes
-            .get(&(base_path.to_path_buf(), *user))
+            .get(&(base_path.to_path_buf(), user.clone()))
             .map(|e| e.value().load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Seed `(base_path, user)`'s tracked total to `bytes` only if absent.
     /// Idempotent: a concurrent/repeat seed leaves the existing value untouched,
     /// so a once-per-process disk walk can never clobber live accounting.
-    pub(super) fn seed_if_absent(&self, base_path: &Path, user: UserId, bytes: u64) {
+    pub(super) fn seed_if_absent(&self, base_path: &Path, user: K, bytes: u64) {
         self.per_user_bytes
             .entry((base_path.to_path_buf(), user))
             .or_insert_with(|| std::sync::atomic::AtomicU64::new(bytes));
     }
 
+    /// The current invalidation generation; see [`Self::seed_if_unchanged`].
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Seed like [`Self::seed_if_absent`], but only if no invalidation has
+    /// happened since `generation` was read. Returns whether it inserted (or
+    /// found) an entry.
+    pub(super) fn seed_if_unchanged(
+        &self,
+        base_path: &Path,
+        user: K,
+        bytes: u64,
+        generation: u64,
+    ) -> bool {
+        // Hold the map entry while checking, so an invalidation that bumps the
+        // generation and then removes cannot interleave with the insert.
+        let entry = self.per_user_bytes.entry((base_path.to_path_buf(), user));
+        if self.generation() != generation {
+            return false;
+        }
+        entry.or_insert_with(|| std::sync::atomic::AtomicU64::new(bytes));
+        true
+    }
+
     /// Add `delta` to the total (the entry MUST already be seeded).
-    pub(super) fn add(&self, base_path: &Path, user: &UserId, delta: u64) {
-        if let Some(e) = self.per_user_bytes.get(&(base_path.to_path_buf(), *user)) {
+    pub(super) fn add(&self, base_path: &Path, user: &K, delta: u64) {
+        if let Some(e) = self
+            .per_user_bytes
+            .get(&(base_path.to_path_buf(), user.clone()))
+        {
             e.value()
                 .fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
         }
@@ -157,8 +196,11 @@ impl QuotaTracker {
 
     /// Subtract `delta` from the total, saturating at 0 so a double-decrement or
     /// a removal of an untracked blob can never underflow.
-    pub(super) fn sub_saturating(&self, base_path: &Path, user: &UserId, delta: u64) {
-        if let Some(e) = self.per_user_bytes.get(&(base_path.to_path_buf(), *user)) {
+    pub(super) fn sub_saturating(&self, base_path: &Path, user: &K, delta: u64) {
+        if let Some(e) = self
+            .per_user_bytes
+            .get(&(base_path.to_path_buf(), user.clone()))
+        {
             // Serial execution (one store op at a time node-wide) means this
             // load/store pair is never racing another writer; saturating_sub
             // is belt-and-suspenders against an accounting drift.
@@ -172,11 +214,126 @@ impl QuotaTracker {
     }
 }
 
+impl<K: Clone + Eq + std::hash::Hash> QuotaTracker<K> {
+    /// Apply a signed byte delta: positive adds, negative subtracts
+    /// (saturating). A no-op for an unseeded entry.
+    pub(super) fn apply_signed(&self, base_path: &Path, key: &K, delta: i128) {
+        use std::cmp::Ordering;
+        match delta.cmp(&0) {
+            Ordering::Greater => self.add(base_path, key, delta as u64),
+            Ordering::Less => self.sub_saturating(base_path, key, (-delta) as u64),
+            Ordering::Equal => {}
+        }
+    }
+
+    /// Drop `key`'s entry so the next admission re-seeds it from disk. Used
+    /// after a write path that changes the footprint without maintaining the
+    /// counter (import, restore, migration).
+    pub(super) fn invalidate(&self, base_path: &Path, key: &K) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.per_user_bytes
+            .remove(&(base_path.to_path_buf(), key.clone()));
+    }
+
+    /// Drop every entry under `base_path` (after a sweep that deleted files
+    /// across many keys).
+    pub(super) fn invalidate_all(&self, base_path: &Path) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.per_user_bytes.retain(|(p, _), _| p != base_path);
+    }
+}
+
 /// The single process-wide quota tracker. Lazily initialized; shared by every
 /// [`super::store::SecretsStore`] in the process (production pool executors and tests alike),
 /// but namespaced per `secrets_dir` so stores over DIFFERENT trees don't collide.
 pub(super) static USER_QUOTA_TRACKER: std::sync::LazyLock<QuotaTracker> =
     std::sync::LazyLock::new(QuotaTracker::new);
+
+/// Default per-delegate quota for Local-scope ([`super::user::SecretScope::Local`])
+/// secret storage: 64 MiB per delegate. Covers everything under the delegate's
+/// Local directory except the hosted `users/` tree: value blobs, the `.keys`
+/// enumeration registry, and `.snapshots/` history. Writes that would grow the
+/// footprint past it are rejected; nothing is evicted. Operator-overridable via
+/// `--local-delegate-secret-quota=BYTES` / `local-delegate-secret-quota`; `0`
+/// disables enforcement.
+pub const DEFAULT_LOCAL_DELEGATE_SECRET_QUOTA_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Every file in a Local delegate's footprint is charged in whole units of this
+/// size (a 0-byte file costs one unit). A filesystem spends at least a block
+/// and an inode per file, so charging by length alone would let a delegate
+/// hold millions of tiny files inside the byte quota. At the default quota
+/// this allows at most 16,384 files per delegate.
+pub(super) const LOCAL_QUOTA_FILE_CHARGE_UNIT: u64 = 4096;
+
+/// Quota charge for one file of `len` bytes: `len` rounded up to
+/// [`LOCAL_QUOTA_FILE_CHARGE_UNIT`], minimum one unit.
+pub(super) fn local_file_charge(len: u64) -> u64 {
+    len.max(1)
+        .div_ceil(LOCAL_QUOTA_FILE_CHARGE_UNIT)
+        .saturating_mul(LOCAL_QUOTA_FILE_CHARGE_UNIT)
+}
+
+/// Process-wide per-delegate Local footprint counters, keyed by
+/// `(secrets_dir, delegate key bytes)`. Same sharing and serial-execution reasoning as
+/// [`USER_QUOTA_TRACKER`]. Seeded lazily from a disk walk of the delegate's
+/// Local directory (excluding `users/`), so a restart rebuilds it from what is
+/// actually on disk. `store_secret` and `remove_secret` keep it exact; every
+/// other path that changes a Local footprint invalidates the entry instead.
+pub(super) static LOCAL_QUOTA_TRACKER: std::sync::LazyLock<LocalQuotaTracker> =
+    std::sync::LazyLock::new(|| LocalQuotaTracker(QuotaTracker::new()));
+
+/// [`QuotaTracker`] for Local delegate footprints, addressed by the delegate's
+/// key bytes (what names its directory) and not by the full `DelegateKey`: two
+/// keys that differ only in code hash share one directory and so share one
+/// counter.
+pub(super) struct LocalQuotaTracker(QuotaTracker<[u8; 32]>);
+
+fn dir_key(delegate: &DelegateKey) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let b = delegate.bytes();
+    let n = b.len().min(32);
+    out[..n].copy_from_slice(&b[..n]);
+    out
+}
+
+impl LocalQuotaTracker {
+    pub(super) fn get(&self, base_path: &Path, d: &DelegateKey) -> Option<u64> {
+        self.0.get(base_path, &dir_key(d))
+    }
+    pub(super) fn generation(&self) -> u64 {
+        self.0.generation()
+    }
+    pub(super) fn seed_if_unchanged(
+        &self,
+        base_path: &Path,
+        d: DelegateKey,
+        bytes: u64,
+        generation: u64,
+    ) -> bool {
+        self.0
+            .seed_if_unchanged(base_path, dir_key(&d), bytes, generation)
+    }
+    pub(super) fn sub_saturating(&self, base_path: &Path, d: &DelegateKey, delta: u64) {
+        self.0.sub_saturating(base_path, &dir_key(d), delta);
+    }
+    pub(super) fn apply_signed(&self, base_path: &Path, d: &DelegateKey, delta: i128) {
+        self.0.apply_signed(base_path, &dir_key(d), delta);
+    }
+    pub(super) fn invalidate(&self, base_path: &Path, d: &DelegateKey) {
+        self.0.invalidate(base_path, &dir_key(d));
+    }
+    pub(super) fn invalidate_all(&self, base_path: &Path) {
+        self.0.invalidate_all(base_path);
+    }
+}
+
+/// Forget every Local delegate counter under `base_path`, so each re-seeds from
+/// disk on its next write. Called after the snapshot sweep deletes history.
+pub(crate) fn invalidate_local_quota_counters(base_path: &Path) {
+    LOCAL_QUOTA_TRACKER.invalidate_all(base_path);
+}
 
 /// Apply a signed byte delta to a `(base_path, user)` footprint total: positive
 /// → add, negative → saturating subtract. Used by `store_secret` to fold in the
@@ -184,12 +341,7 @@ pub(super) static USER_QUOTA_TRACKER: std::sync::LazyLock<QuotaTracker> =
 /// an overwrite/registry-shrink). `i128` cannot overflow for any realistic
 /// `u64` byte size pair.
 pub(super) fn apply_signed_delta(base_path: &Path, user: &UserId, delta: i128) {
-    use std::cmp::Ordering;
-    match delta.cmp(&0) {
-        Ordering::Greater => USER_QUOTA_TRACKER.add(base_path, user, delta as u64),
-        Ordering::Less => USER_QUOTA_TRACKER.sub_saturating(base_path, user, (-delta) as u64),
-        Ordering::Equal => {}
-    }
+    USER_QUOTA_TRACKER.apply_signed(base_path, user, delta);
 }
 
 /// Captured under the pre-write borrow in `store_secret` and consumed after the
@@ -221,4 +373,20 @@ pub(crate) fn quota_reset_user_for_test(base_path: &Path, user: &UserId) {
     USER_QUOTA_TRACKER
         .per_user_bytes
         .remove(&(base_path.to_path_buf(), *user));
+}
+
+/// Test-only view of a delegate's tracked Local footprint (`None` if unseeded).
+#[cfg(test)]
+pub(crate) fn local_quota_tracked_for_test(
+    base_path: &Path,
+    delegate: &DelegateKey,
+) -> Option<u64> {
+    LOCAL_QUOTA_TRACKER.get(base_path, delegate)
+}
+
+/// Test-only reset of a delegate's Local counter, standing in for a process
+/// restart (the counter is in-memory only).
+#[cfg(test)]
+pub(crate) fn local_quota_reset_for_test(base_path: &Path, delegate: &DelegateKey) {
+    LOCAL_QUOTA_TRACKER.invalidate(base_path, delegate);
 }

@@ -696,6 +696,34 @@ mod tests {
         );
     }
 
+    /// create_delegate_sync rejects parameters past `MAX_STORED_PARAMS_BYTES`
+    /// (the most the node reads back from the `.reg` record) before storing
+    /// anything.
+    #[tokio::test]
+    async fn test_create_delegate_rejects_oversized_params() {
+        use crate::contract::delegate_capabilities::MAX_STORED_PARAMS_BYTES;
+        let mut env_holder = TestEnv::new().await;
+
+        // SAFETY: env_holder is alive for the duration of this test
+        let env = unsafe { env_holder.make_env() };
+        let wasm = minimal_delegate_wasm();
+        let params = vec![0u8; MAX_STORED_PARAMS_BYTES + 1];
+        let result = env.create_delegate_sync(&wasm, &params, [0u8; 32], [0u8; 24]);
+        assert!(
+            matches!(result, Err(DelegateCreateError::InvalidParams(_))),
+            "should reject oversized params: {:?}",
+            result
+        );
+        assert_eq!(env.creations_this_call.get(), 0, "nothing was created");
+
+        let at_limit = vec![0u8; MAX_STORED_PARAMS_BYTES];
+        let result = env.create_delegate_sync(&wasm, &at_limit, [0u8; 32], [0u8; 24]);
+        assert!(
+            result.is_ok(),
+            "params at the limit are accepted: {result:?}"
+        );
+    }
+
     /// create_delegate_sync tracks per-call count correctly via Cell.
     #[tokio::test]
     async fn test_create_delegate_counter_tracks_correctly() {

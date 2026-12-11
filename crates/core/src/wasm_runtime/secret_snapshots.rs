@@ -749,6 +749,45 @@ pub fn list_snapshots(snap_dir: &Path) -> std::io::Result<Vec<SnapshotMetadata>>
     Ok(out)
 }
 
+/// Snapshot files of one Local delegate that may be deleted to make room:
+/// every snapshot under `<delegate_dir>/.snapshots/<secret>/` except the newest
+/// one of each secret, oldest first across all secrets. Files whose names are
+/// not snapshot names and non-regular entries are not listed. A missing
+/// `.snapshots` directory yields an empty list.
+///
+/// Read-only: the caller decides how many to delete and does the unlinking.
+pub(crate) fn reclaimable_snapshots(delegate_dir: &Path) -> std::io::Result<Vec<SnapshotMetadata>> {
+    let rd = match fs::read_dir(delegate_dir.join(SNAPSHOTS_DIR)) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut out: Vec<SnapshotMetadata> = Vec::new();
+    for entry in rd {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        // `list_snapshots` is sorted oldest first; the newest stays.
+        let mut snaps = list_snapshots(&entry.path())?;
+        snaps.pop();
+        out.extend(snaps);
+    }
+    out.sort_by(|a, b| {
+        (
+            a.timestamp_ms,
+            a.suffix.map_or((0u8, 0u32), |n| (1, n)),
+            &a.path,
+        )
+            .cmp(&(
+                b.timestamp_ms,
+                b.suffix.map_or((0u8, 0u32), |n| (1, n)),
+                &b.path,
+            ))
+    });
+    Ok(out)
+}
+
 /// Parse a snapshot file name back into its epoch-millis timestamp and
 /// optional numeric collision suffix.
 ///
@@ -1117,6 +1156,11 @@ pub fn sweep_secret_snapshots(
         }
     }
 
+    // Every exit from here on may follow deleted history, and the per-delegate
+    // quota counters do not see the sweep delete it; drop them on the way out
+    // so each re-seeds from disk on its next write.
+    let _quota_counters = InvalidateLocalQuotaCounters(base_path);
+
     // Phase 1: per-secret thinning + empty-directory cleanup.
     for (_, delegate_dir) in &delegate_dirs {
         let snapshots_dir = delegate_dir.join(SNAPSHOTS_DIR);
@@ -1297,6 +1341,17 @@ pub fn sweep_secret_snapshots(
     outcome
 }
 
+/// Drops the per-delegate Local quota counters under the path on `Drop`, so
+/// every return path of [`sweep_secret_snapshots`] after it deletes anything
+/// invalidates them.
+struct InvalidateLocalQuotaCounters<'a>(&'a Path);
+
+impl Drop for InvalidateLocalQuotaCounters<'_> {
+    fn drop(&mut self) {
+        super::secrets_store::invalidate_local_quota_counters(self.0);
+    }
+}
+
 /// Pure spawn predicate for [`spawn_secret_snapshot_sweep`], separated from
 /// process-global environment lookup so it can be unit-tested without env races.
 pub(crate) fn should_spawn_secret_snapshot_sweep(disable_env: Option<&std::ffi::OsStr>) -> bool {
@@ -1426,6 +1481,92 @@ pub fn spawn_secret_snapshot_sweep(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn touch(dir: &Path, name: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(name), b"x").unwrap();
+    }
+
+    fn names(v: &[SnapshotMetadata]) -> Vec<String> {
+        v.iter()
+            .map(|m| m.path.file_name().unwrap().to_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// `reclaimable_snapshots` of a delegate with no `.snapshots` directory is
+    /// empty, not an error.
+    #[test]
+    fn reclaimable_snapshots_without_a_snapshots_dir_is_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(reclaimable_snapshots(tmp.path()).unwrap().is_empty());
+    }
+
+    /// Names that are not snapshots, loose files and directories inside a
+    /// secret's directory are never listed; the newest real snapshot of each
+    /// secret is withheld.
+    #[test]
+    fn reclaimable_snapshots_ignores_non_snapshots_and_keeps_newest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let snaps = tmp.path().join(SNAPSHOTS_DIR);
+        let a = snaps.join("a");
+        touch(&a, "00000000000000000010");
+        touch(&a, "00000000000000000020");
+        touch(&a, "junk");
+        touch(&a, "00000000000000000030.tmp");
+        fs::create_dir_all(a.join("00000000000000000040")).unwrap();
+        // A loose file directly under `.snapshots`.
+        fs::write(snaps.join("loose"), b"x").unwrap();
+        // A secret with a single snapshot: nothing reclaimable.
+        touch(&snaps.join("b"), "00000000000000000005");
+        assert_eq!(
+            names(&reclaimable_snapshots(tmp.path()).unwrap()),
+            vec!["00000000000000000010"]
+        );
+    }
+
+    /// Order is by timestamp, then collision suffix (none first), across
+    /// secrets; the newest of each secret is withheld.
+    #[test]
+    fn reclaimable_snapshots_orders_by_stamp_then_suffix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let snaps = tmp.path().join(SNAPSHOTS_DIR);
+        for n in [
+            "00000000000000000010",
+            "00000000000000000010.0",
+            "00000000000000000010.1",
+            "00000000000000000011",
+        ] {
+            touch(&snaps.join("a"), n);
+        }
+        for n in ["00000000000000000010.0", "00000000000000000012"] {
+            touch(&snaps.join("b"), n);
+        }
+        let got = reclaimable_snapshots(tmp.path()).unwrap();
+        let order: Vec<(String, String)> = got
+            .iter()
+            .map(|m| {
+                (
+                    m.path
+                        .parent()
+                        .unwrap()
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_string(),
+                    m.path.file_name().unwrap().to_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        let want = [
+            ("a", "00000000000000000010"),
+            ("a", "00000000000000000010.0"),
+            ("b", "00000000000000000010.0"),
+            ("a", "00000000000000000010.1"),
+        ]
+        .map(|(x, y)| (x.to_string(), y.to_string()));
+        assert_eq!(order, want);
+    }
 
     fn t(now: SystemTime, secs_ago: u64) -> SystemTime {
         now - Duration::from_secs(secs_ago)
