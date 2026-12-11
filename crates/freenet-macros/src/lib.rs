@@ -28,6 +28,8 @@ use syn::{ItemFn, parse_macro_input};
 
 mod codegen;
 mod parser;
+#[cfg(test)]
+mod precompile_audit;
 
 use codegen::generate_test_code;
 use parser::FreenetTestArgs;
@@ -57,6 +59,11 @@ use parser::FreenetTestArgs;
 ///   - `"current_thread"` (default): Single-threaded runtime
 ///   - `"multi_thread"`: Multi-threaded runtime
 /// - `tokio_worker_threads` (optional): Number of worker threads for multi_thread flavor (no default)
+/// - `precompile_contracts` / `precompile_delegates` (optional): test contracts
+///   and delegates the body loads, built before the timeout starts. The body
+///   runs inside `timeout_secs`, and the first load of a name runs `cargo build`,
+///   which takes minutes on a cold or busy target dir. `test-contract-integration`
+///   is always pre-built and need not be listed.
 ///
 /// # Examples
 ///

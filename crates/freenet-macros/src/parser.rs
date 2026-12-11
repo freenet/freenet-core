@@ -31,6 +31,10 @@ pub struct FreenetTestArgs {
     pub tokio_flavor: TokioFlavor,
     /// Tokio worker threads
     pub tokio_worker_threads: Option<usize>,
+    /// Extra test contracts to build before the timeout starts
+    pub precompile_contracts: Vec<String>,
+    /// Test delegates to build before the timeout starts
+    pub precompile_delegates: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +64,8 @@ impl syn::parse::Parse for FreenetTestArgs {
         let mut log_level = "freenet=debug,info".to_string();
         let mut tokio_flavor = TokioFlavor::CurrentThread;
         let mut tokio_worker_threads = None;
+        let mut precompile_contracts = Vec::new();
+        let mut precompile_delegates = Vec::new();
         let mut node_configs = HashMap::new();
 
         // Parse key-value pairs
@@ -266,6 +272,12 @@ impl syn::parse::Parse for FreenetTestArgs {
                     let lit: syn::LitBool = input.parse()?;
                     auto_connect_peers = lit.value;
                 }
+                "precompile_contracts" => {
+                    precompile_contracts = parse_name_list(input, &key)?;
+                }
+                "precompile_delegates" => {
+                    precompile_delegates = parse_name_list(input, &key)?;
+                }
                 _ => {
                     return Err(syn::Error::new(
                         key.span(),
@@ -348,8 +360,31 @@ impl syn::parse::Parse for FreenetTestArgs {
             log_level,
             tokio_flavor,
             tokio_worker_threads,
+            precompile_contracts,
+            precompile_delegates,
         })
     }
+}
+
+/// Parse a non-empty array of string literals: `["a", "b"]`.
+fn parse_name_list(input: syn::parse::ParseStream, key: &syn::Ident) -> syn::Result<Vec<String>> {
+    let content;
+    syn::bracketed!(content in input);
+    let mut names = Vec::new();
+    while !content.is_empty() {
+        let lit: syn::LitStr = content.parse()?;
+        names.push(lit.value());
+        if content.peek(syn::Token![,]) {
+            content.parse::<syn::Token![,]>()?;
+        }
+    }
+    if names.is_empty() {
+        return Err(syn::Error::new(
+            key.span(),
+            format!("{key} array cannot be empty if specified"),
+        ));
+    }
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -386,6 +421,26 @@ mod tests {
         assert_eq!(args.startup_wait_secs, 20);
         assert_eq!(args.aggregate_events, AggregateEventsMode::Always);
         assert_eq!(args.log_level, "debug");
+    }
+
+    #[test]
+    fn test_parse_precompile_lists() {
+        let tokens = quote! {
+            nodes = ["gateway"],
+            precompile_contracts = ["c-1", "c-2",],
+            precompile_delegates = ["d-1"]
+        };
+        let args: FreenetTestArgs = syn::parse2(tokens).unwrap();
+        assert_eq!(args.precompile_contracts, vec!["c-1", "c-2"]);
+        assert_eq!(args.precompile_delegates, vec!["d-1"]);
+
+        let defaults: FreenetTestArgs = syn::parse2(quote! { nodes = ["gateway"] }).unwrap();
+        assert!(defaults.precompile_contracts.is_empty());
+        assert!(defaults.precompile_delegates.is_empty());
+
+        let empty: Result<FreenetTestArgs, _> =
+            syn::parse2(quote! { nodes = ["gateway"], precompile_delegates = [] });
+        assert!(empty.is_err());
     }
 
     #[test]
