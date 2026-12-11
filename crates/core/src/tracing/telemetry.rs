@@ -966,6 +966,27 @@ fn transport_snapshot_period(configured_secs: u64) -> Option<Duration> {
     Some(Duration::from_secs(secs))
 }
 
+/// The transport snapshot timer for a configured interval, or `None` when
+/// snapshots are disabled. Uses `MissedTickBehavior::Delay` for the same
+/// reason as the worker's batch interval: after a stall, `Burst` would fire
+/// every missed tick at once, and snapshots bypass the rate limit (#6001).
+fn transport_snapshot_interval(configured_secs: u64) -> Option<tokio::time::Interval> {
+    let mut interval = tokio::time::interval(transport_snapshot_period(configured_secs)?);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    Some(interval)
+}
+
+/// Waits for the next transport snapshot tick; never completes when
+/// snapshots are disabled. Cancel-safe: `Interval::tick` is.
+async fn next_transport_snapshot_tick(interval: &mut Option<tokio::time::Interval>) {
+    match interval {
+        Some(interval) => {
+            interval.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 /// Maximum backoff duration
 const MAX_BACKOFF_MS: u64 = 300_000; // 5 minutes
 
@@ -1607,18 +1628,10 @@ impl TelemetryWorker {
         // which bypass the rate limit (#6001).
         batch_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-        // Transport snapshots are optional: with none configured the timer
-        // arm below waits on `pending()` and the interval is never polled.
-        let transport_snapshot_period =
-            transport_snapshot_period(self.transport_snapshot_interval_secs);
-        let transport_snapshots_enabled = transport_snapshot_period.is_some();
-        let mut transport_snapshot_interval = tokio::time::interval(
-            transport_snapshot_period
-                .unwrap_or(Duration::from_secs(MIN_TRANSPORT_SNAPSHOT_INTERVAL_SECS)),
-        );
-        // Same reason as `batch_interval`.
-        transport_snapshot_interval
-            .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Transport snapshots are optional: `None` when disabled, and the
+        // timer arm below then never fires.
+        let mut transport_snapshot_interval =
+            transport_snapshot_interval(self.transport_snapshot_interval_secs);
 
         let mut transfer_events_open = true;
         loop {
@@ -1683,8 +1696,9 @@ impl TelemetryWorker {
                             // `debug!` is compiled out of release builds, where
                             // this would otherwise leave no trace.
                             tracing::info!(
-                                "transfer event channel closed; this telemetry \
-                                 worker ignores further transfer events"
+                                "transfer event channel closed (a newer telemetry \
+                                 reporter took the global sender); this worker \
+                                 ignores further transfer events"
                             );
                             transfer_events_open = false;
                         }
@@ -1709,13 +1723,7 @@ impl TelemetryWorker {
                     }
                     self.flush().await;
                 },
-                _ = async {
-                    if transport_snapshots_enabled {
-                        transport_snapshot_interval.tick().await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
+                _ = next_transport_snapshot_tick(&mut transport_snapshot_interval) => {
                     // Emit transport layer metrics snapshot (only if enabled)
                     if let Some(snapshot) = TRANSPORT_METRICS.take_snapshot() {
                         let event = self.snapshot_to_telemetry(&snapshot);
@@ -10965,7 +10973,10 @@ mod tests {
                     // Nothing listens on port 1, so a flush fails fast.
                     "http://127.0.0.1:1".to_string(),
                     cmd_rx,
-                    MIN_TRANSPORT_SNAPSHOT_INTERVAL_SECS,
+                    // Snapshots off: the snapshot arm would read the
+                    // process-global `TRANSPORT_METRICS`, which other tests
+                    // in the same process (plain `cargo test`) also write.
+                    0,
                     transfer_rx,
                     TelemetryPeerId::fixed("closed-transfer-channel"),
                     Arc::new(TelemetryLocalMetrics::default()),
@@ -10982,9 +10993,11 @@ mod tests {
     /// `u64::MAX / 2` seconds, and under `MissedTickBehavior::Delay` a late
     /// tick computes `now + period`, which overflowed `Instant` and panicked
     /// the worker. A huge configured interval did the same. Drives every
-    /// period `transport_snapshot_period` can return through a late FIRST
-    /// tick, the production trigger, deterministically: the paused clock is
-    /// advanced 1 s past the interval's first deadline before `tick()`.
+    /// period through a late FIRST tick, the production trigger,
+    /// deterministically: the paused clock is advanced 1 s past the
+    /// interval's first deadline before the tick. Uses the same two helpers
+    /// `run` calls (`transport_snapshot_interval`,
+    /// `next_transport_snapshot_tick`).
     #[tokio::test(start_paused = true)]
     async fn transport_snapshot_period_survives_late_ticks() {
         assert_eq!(transport_snapshot_period(0), None, "0 disables snapshots");
@@ -10996,13 +11009,22 @@ mod tests {
             transport_snapshot_period(u64::MAX),
             Some(Duration::from_secs(MAX_TRANSPORT_SNAPSHOT_INTERVAL_SECS))
         );
-        for configured in [1, 30, MAX_TRANSPORT_SNAPSHOT_INTERVAL_SECS, u64::MAX] {
-            let period = transport_snapshot_period(configured).expect("enabled");
-            let mut interval = tokio::time::interval(period);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        for configured in [30, MAX_TRANSPORT_SNAPSHOT_INTERVAL_SECS, u64::MAX] {
+            let mut interval = transport_snapshot_interval(configured);
+            assert!(interval.is_some(), "{configured}s enables snapshots");
             tokio::time::advance(Duration::from_secs(1)).await;
             // Late tick: Delay computes `now + period` here.
-            interval.tick().await;
+            next_transport_snapshot_tick(&mut interval).await;
         }
+
+        // Disabled: the timer never fires, however long the worker runs.
+        let mut disabled = transport_snapshot_interval(0);
+        assert!(disabled.is_none(), "0 disables snapshots");
+        let tick = tokio::time::timeout(
+            Duration::from_secs(2 * MAX_TRANSPORT_SNAPSHOT_INTERVAL_SECS),
+            next_transport_snapshot_tick(&mut disabled),
+        )
+        .await;
+        assert!(tick.is_err(), "a disabled snapshot timer must never tick");
     }
 }
