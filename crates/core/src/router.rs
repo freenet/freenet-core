@@ -1144,24 +1144,25 @@ pub(crate) struct RouterSnapshotInfo {
     /// /64) holds now, against its share of the budget.
     pub transient_largest_source: Option<u64>,
     pub connections_to_gateways: Option<u64>,
-    /// Join-failure telemetry (#6813). `join_failure_*_total` are monotonic
-    /// counts of this node's own failed join/connect attempts: the outbound
-    /// UDP hole-punch deadline, and an explicit CONNECT `Rejected` received as
-    /// joiner (the message carries no reason, so one bucket). Native setup
-    /// timeouts are `native_setup_outcome`; unpromoted accepted connections
-    /// are `bootstrap_transient_expired`.
+    /// Join-failure telemetry (#6813). `connect_rejected_received_total`
+    /// counts explicit CONNECT `Rejected` messages this node received for its
+    /// own CONNECT attempts, one per attempt, since process start (it resets
+    /// on restart). It includes maintenance CONNECTs made while the node is
+    /// healthy, not only joins; the message carries no reject reason.
+    /// `connect_rejected_while_isolated_total` is the subset received while
+    /// the node had zero ring connections, decided at the receive site.
     /// `transient_gateway_connections` is a gauge: transient connections to
-    /// configured gateways. `gateway_transient_only_secs` is how long (whole
-    /// seconds, 0 when not in the state) this node has continuously had
-    /// `ring_connections == 0` with at least one such connection.
+    /// configured gateways; with `ring_connections == 0` it identifies a peer
+    /// connected to gateways only through transients. Outbound hole-punch
+    /// failures are reported by `transport_snapshot` (`nat_fail_*`), native
+    /// setup timeouts by `native_setup_outcome`, and unpromoted accepted
+    /// connections by `bootstrap_transient_expired`.
     #[serde(default)]
-    pub join_failure_hole_punch_deadline_total: Option<u64>,
+    pub connect_rejected_received_total: Option<u64>,
     #[serde(default)]
-    pub join_failure_connect_rejected_total: Option<u64>,
+    pub connect_rejected_while_isolated_total: Option<u64>,
     #[serde(default)]
     pub transient_gateway_connections: Option<u64>,
-    #[serde(default)]
-    pub gateway_transient_only_secs: Option<u64>,
     pub relayed_gets_total: Option<u64>,
     pub relayed_puts_total: Option<u64>,
     pub relayed_subscribes_total: Option<u64>,
@@ -4447,10 +4448,9 @@ impl Router {
             transient_connections: None,
             transient_largest_source: None,
             connections_to_gateways: None,
-            join_failure_hole_punch_deadline_total: None,
-            join_failure_connect_rejected_total: None,
+            connect_rejected_received_total: None,
+            connect_rejected_while_isolated_total: None,
             transient_gateway_connections: None,
-            gateway_transient_only_secs: None,
             relayed_gets_total: None,
             relayed_puts_total: None,
             relayed_subscribes_total: None,

@@ -1,91 +1,88 @@
-//! Counters for this node's own failed attempts to join or connect, exported
+//! CONNECT-rejection counters for this node's own CONNECT attempts, exported
 //! on `router_snapshot` (#6813). Counts only: no address, peer id or key is
-//! recorded. Each counter is incremented by the code that makes the decision
-//! (see the call sites), never derived from other collections.
+//! recorded. Each counter is incremented at the receive site that makes the
+//! decision, never derived from other collections.
 //!
-//! Reasons not counted here because an existing counter already covers them:
-//! - native setup timed out as joiner: `native_setup_outcome` event
-//!   (`timed_out`, side `connect_joiner`);
+//! Counts are per attempt, since process start (they reset on restart), and
+//! include maintenance CONNECTs made while the node is healthy, not only
+//! joins. Other join-failure reasons are already reported elsewhere:
+//! - outbound hole-punch failures (deadline, send error): `transport_snapshot`
+//!   `nat_fail_*`, classified by `classify_nat_failure`;
+//! - native setup timed out as joiner: `native_setup_outcome` (`timed_out`);
 //! - accepted but never promoted: `bootstrap_transient_expired`.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-static HOLE_PUNCH_DEADLINE: AtomicU64 = AtomicU64::new(0);
 static CONNECT_REJECTED: AtomicU64 = AtomicU64::new(0);
-
-/// The outbound UDP hole-punch hit its deadline ("max connection attempts
-/// reached", `transport/connection_handler.rs`).
-pub(crate) fn record_hole_punch_deadline() {
-    HOLE_PUNCH_DEADLINE.fetch_add(1, Relaxed);
-}
+static CONNECT_REJECTED_ISOLATED: AtomicU64 = AtomicU64::new(0);
 
 /// This node, as joiner, received an explicit `ConnectMsg::Rejected`
 /// (`operations/connect/op_ctx_task.rs`). The message carries only the
 /// desired location, not the relay's reject reason, so this is one bucket.
-pub(crate) fn record_connect_rejected() {
+/// `isolated` is whether the node had zero ring connections at that moment.
+pub(crate) fn record_connect_rejected(isolated: bool) {
     CONNECT_REJECTED.fetch_add(1, Relaxed);
+    if isolated {
+        CONNECT_REJECTED_ISOLATED.fetch_add(1, Relaxed);
+    }
 }
 
 /// Totals since the process started.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct JoinFailureTotals {
-    pub hole_punch_deadline: u64,
     pub connect_rejected: u64,
+    pub connect_rejected_isolated: u64,
 }
 
 pub(crate) fn totals() -> JoinFailureTotals {
     JoinFailureTotals {
-        hole_punch_deadline: HOLE_PUNCH_DEADLINE.load(Relaxed),
         connect_rejected: CONNECT_REJECTED.load(Relaxed),
+        connect_rejected_isolated: CONNECT_REJECTED_ISOLATED.load(Relaxed),
     }
 }
 
 impl JoinFailureTotals {
-    /// Write these totals into the router snapshot's join-failure fields.
+    /// Write these totals into the router snapshot's fields.
     pub(crate) fn fill_router_snapshot(&self, snapshot: &mut crate::router::RouterSnapshotInfo) {
-        snapshot.join_failure_hole_punch_deadline_total = Some(self.hole_punch_deadline);
-        snapshot.join_failure_connect_rejected_total = Some(self.connect_rejected);
-    }
-}
-
-/// Tracks how long this node has continuously been connected to a gateway
-/// only through transient connections while holding no ring connection.
-#[derive(Debug, Default)]
-pub(crate) struct GatewayTransientOnlyTimer {
-    since: Option<std::time::Instant>,
-}
-
-impl GatewayTransientOnlyTimer {
-    /// Advance at `now`; returns whole seconds spent continuously in the
-    /// state, `0` when not in it.
-    pub(crate) fn observe(
-        &mut self,
-        now: std::time::Instant,
-        ring_connections: u64,
-        transient_gateway_connections: u64,
-    ) -> u64 {
-        if ring_connections == 0 && transient_gateway_connections > 0 {
-            now.duration_since(*self.since.get_or_insert(now)).as_secs()
-        } else {
-            self.since = None;
-            0
-        }
+        snapshot.connect_rejected_received_total = Some(self.connect_rejected);
+        snapshot.connect_rejected_while_isolated_total = Some(self.connect_rejected_isolated);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+
+    /// Source with `//` comment lines removed, so a commented-out call fails.
+    fn code(src: &str) -> String {
+        src.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn after<'a>(src: &'a str, marker: &str, len: usize) -> &'a str {
+        let at = src.find(marker).expect("marker moved");
+        &src[at..(at + len).min(src.len())]
+    }
 
     #[test]
-    fn counters_increment() {
+    fn record_counts_total_and_isolated_separately() {
         let before = totals();
-        record_hole_punch_deadline();
-        record_connect_rejected();
+        record_connect_rejected(false);
+        let mid = totals();
+        assert_eq!(mid.connect_rejected, before.connect_rejected + 1);
+        assert_eq!(
+            mid.connect_rejected_isolated,
+            before.connect_rejected_isolated
+        );
+        record_connect_rejected(true);
         let after = totals();
-        assert!(after.hole_punch_deadline > before.hole_punch_deadline);
-        assert!(after.connect_rejected > before.connect_rejected);
+        assert_eq!(after.connect_rejected, mid.connect_rejected + 1);
+        assert_eq!(
+            after.connect_rejected_isolated,
+            mid.connect_rejected_isolated + 1
+        );
     }
 
     #[test]
@@ -94,61 +91,51 @@ mod tests {
         let mut u = Unstructured::new(&[0u8; 4096]);
         let mut snap = crate::router::RouterSnapshotInfo::arbitrary(&mut u).unwrap();
         JoinFailureTotals {
-            hole_punch_deadline: 3,
             connect_rejected: 5,
+            connect_rejected_isolated: 2,
         }
         .fill_router_snapshot(&mut snap);
-        assert_eq!(snap.join_failure_hole_punch_deadline_total, Some(3));
-        assert_eq!(snap.join_failure_connect_rejected_total, Some(5));
+        assert_eq!(snap.connect_rejected_received_total, Some(5));
+        assert_eq!(snap.connect_rejected_while_isolated_total, Some(2));
     }
 
+    /// The `Rejected` arm records, and passes the isolation decision made
+    /// from the ring's connection count at that site.
     #[test]
-    fn timer_counts_continuous_time_and_resets() {
-        let t0 = Instant::now();
-        let mut t = GatewayTransientOnlyTimer::default();
-        assert_eq!(t.observe(t0, 0, 2), 0);
-        assert_eq!(t.observe(t0 + Duration::from_secs(90), 0, 3), 90);
-        // Leaving the state (a ring connection appears) resets it.
-        assert_eq!(t.observe(t0 + Duration::from_secs(100), 1, 3), 0);
-        assert_eq!(t.observe(t0 + Duration::from_secs(110), 0, 3), 0);
-        assert_eq!(t.observe(t0 + Duration::from_secs(140), 0, 0), 0);
-        assert_eq!(t.observe(t0 + Duration::from_secs(150), 0, 1), 0);
-        assert_eq!(t.observe(t0 + Duration::from_secs(160), 0, 1), 10);
-    }
-
-    /// Source pins: every recording site must stay wired.
-    #[test]
-    fn hole_punch_site_records() {
-        let hp = include_str!("../transport/connection_handler.rs");
-        let marker = "Outbound handshake failed: max connection attempts reached";
-        let at = hp.find(marker).expect("hole-punch deadline site moved");
-        let tail = &hp[at..at + 600];
+    fn connect_rejected_site_records_with_isolation_decision() {
+        let src = code(include_str!("../operations/connect/op_ctx_task.rs"));
+        let tail = after(&src, "ConnectMsg::Rejected {", 1200);
+        let squashed: String = tail.split_whitespace().collect();
         assert!(
-            tail.contains("crate::node::join_failure::record_hole_punch_deadline()"),
-            "hole-punch deadline no longer counted"
-        );
-    }
-
-    #[test]
-    fn connect_rejected_site_records() {
-        let cr = include_str!("../operations/connect/op_ctx_task.rs");
-        let marker = "connect driver: explicit rejection from relay";
-        let at = cr.find(marker).expect("CONNECT rejected site moved");
-        let tail = &cr[at..at + 400];
-        assert!(
-            tail.contains("crate::node::join_failure::record_connect_rejected()"),
-            "CONNECT rejection no longer counted"
+            squashed.contains(
+                "crate::node::join_failure::record_connect_rejected(op_manager.ring.connection_manager.connection_count()==0,);"
+            ),
+            "CONNECT rejection no longer counted with the isolation decision"
         );
     }
 
     #[test]
     fn totals_exported_on_router_snapshot() {
-        let ring = include_str!("../ring.rs");
+        let ring = code(include_str!("../ring.rs"));
         assert!(
             ring.contains(
-                "crate::node::join_failure::totals().fill_router_snapshot(&mut snapshot)"
+                "crate::node::join_failure::totals().fill_router_snapshot(&mut snapshot);"
             ),
             "join-failure totals not exported on router_snapshot"
+        );
+    }
+
+    /// The gateway-transient gauge is fed by `transient_gateway_count()`, not
+    /// by the all-transients count.
+    #[test]
+    fn gateway_gauge_uses_gateway_count() {
+        let ring = code(include_str!("../ring.rs"));
+        let squashed: String = ring.split_whitespace().collect();
+        assert!(
+            squashed.contains(
+                "snapshot.transient_gateway_connections=Some(cm.transient_gateway_count()asu64);"
+            ),
+            "transient_gateway_connections no longer fed by transient_gateway_count()"
         );
     }
 }

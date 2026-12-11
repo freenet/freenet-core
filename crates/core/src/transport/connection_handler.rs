@@ -5698,7 +5698,6 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                 direction = "outbound",
                 "Outbound handshake failed: max connection attempts reached"
             );
-            crate::node::join_failure::record_hole_punch_deadline();
             Err(TransportError::ConnectionEstablishmentFailure {
                 cause: "max connection attempts reached".into(),
             })
