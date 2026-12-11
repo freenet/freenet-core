@@ -172,7 +172,7 @@ impl AbsenceEvidence {
 
 /// Per-node negative cache of keys the network reported NotFound. Lives on
 /// `Ring` so it is per-node in simulations and parallel tests.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct NotFoundBackoff {
     entries: DashMap<ContractInstanceId, Entry>,
     /// Requests answered NotFound locally instead of being sent. Counted by
@@ -183,6 +183,17 @@ pub(crate) struct NotFoundBackoff {
     /// decides.
     inconclusive: AtomicU64,
     flights: SubscribeFlights,
+}
+
+impl Default for NotFoundBackoff {
+    fn default() -> Self {
+        Self {
+            entries: crate::util::compact_dashmap::compact_dashmap(),
+            suppressed: AtomicU64::new(0),
+            inconclusive: AtomicU64::new(0),
+            flights: SubscribeFlights::default(),
+        }
+    }
 }
 
 impl NotFoundBackoff {
@@ -464,9 +475,17 @@ fn record_network_not_found(op_manager: &OpManager, id: ContractInstanceId) {
 /// flight and can lead the next one. Each entry lives only while its leader
 /// runs, so the map is bounded by in-flight originator SUBSCRIBEs, which
 /// client-op admission already bounds.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct SubscribeFlights {
     inflight: DashMap<ContractInstanceId, tokio::sync::watch::Receiver<()>>,
+}
+
+impl Default for SubscribeFlights {
+    fn default() -> Self {
+        Self {
+            inflight: crate::util::compact_dashmap::compact_dashmap(),
+        }
+    }
 }
 
 /// What [`SubscribeFlights::join`] made the caller.
