@@ -465,9 +465,10 @@ impl ReportCommand {
         }
 
         // --no-message, or no terminal to type on (a `--yes` script, a
-        // `--local` run from cron): reading stdin would hang or swallow input
+        // `--local` run from cron) or to show the prompt on (`2>log`):
+        // reading stdin would hang on an unseen prompt or swallow input
         // never meant as a description.
-        if !self.prompts_for_description(io::stdin().is_terminal()) {
+        if !self.prompts_for_description(io::stdin().is_terminal(), io::stderr().is_terminal()) {
             return Ok(None);
         }
 
@@ -504,9 +505,10 @@ impl ReportCommand {
     }
 
     /// Whether to ask for a problem description: not when one was given or
-    /// declined on the command line, and not without a terminal.
-    fn prompts_for_description(&self, stdin_is_terminal: bool) -> bool {
-        self.message.is_none() && !self.no_message && stdin_is_terminal
+    /// declined on the command line, and only when stdin and stderr (where
+    /// the prompt is written) are both terminals.
+    fn prompts_for_description(&self, stdin_is_terminal: bool, stderr_is_terminal: bool) -> bool {
+        self.message.is_none() && !self.no_message && stdin_is_terminal && stderr_is_terminal
     }
 
     /// On stderr, beside the confirmation question, so both are seen even
@@ -941,7 +943,9 @@ fn scrub_user_segments(text: &str) -> String {
         };
         // Only a whole name is a shared profile: "Public Jones" is a user.
         let name = &lower[name_start..name_start + name_len];
-        let shared = SHARED_PROFILE_NAMES.contains(&name);
+        // Shared profiles exist only under `/Users` and `C:\Users`; under
+        // `/home/` every name is an account.
+        let shared = prefix != "/home/" && SHARED_PROFILE_NAMES.contains(&name);
         if shared || name_len == 0 {
             continue;
         }
@@ -3136,6 +3140,17 @@ stack backtrace:
         assert_eq!(scrub_paths(kept, &[]), kept);
     }
 
+    /// Under `/home/` a shared profile's name is an ordinary account name.
+    #[test]
+    fn shared_profile_names_are_scrubbed_under_home() {
+        assert_eq!(
+            scrub_paths("a /home/public/x b /home/shared/y c /home/default", &[]),
+            "a /home/<user>/x b /home/<user>/y c /home/<user>"
+        );
+        let kept = "a /Users/Public/x b C:\\Users\\Public\\y c C:\\\\Users\\\\Shared\\\\z";
+        assert_eq!(scrub_paths(kept, &[]), kept);
+    }
+
     /// A `/home` home still ends at sentence punctuation and spaces.
     #[test]
     fn a_home_under_home_still_ends_at_sentence_punctuation() {
@@ -3362,10 +3377,13 @@ stack backtrace:
             server: String::new(),
             yes: true,
         };
-        assert!(command(None, false).prompts_for_description(true));
-        assert!(!command(None, false).prompts_for_description(false));
-        assert!(!command(None, true).prompts_for_description(true));
-        assert!(!command(Some("x"), false).prompts_for_description(true));
+        assert!(command(None, false).prompts_for_description(true, true));
+        assert!(!command(None, false).prompts_for_description(false, true));
+        // `report --yes 2>log`: the prompt would be invisible.
+        assert!(!command(None, false).prompts_for_description(true, false));
+        assert!(!command(None, false).prompts_for_description(false, false));
+        assert!(!command(None, true).prompts_for_description(true, true));
+        assert!(!command(Some("x"), false).prompts_for_description(true, true));
     }
 
     #[test]
