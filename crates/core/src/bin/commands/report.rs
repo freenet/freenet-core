@@ -683,7 +683,7 @@ fn sanitize_report(report: &mut DiagnosticReport, home: Option<&Path>) {
     let Some(home) = home.and_then(Path::to_str) else {
         return;
     };
-    for field in [
+    for text in [
         &mut report.logs.main_log,
         &mut report.logs.error_log,
         &mut report.logs.wrapper_log,
@@ -691,10 +691,11 @@ fn sanitize_report(report: &mut DiagnosticReport, home: Option<&Path>) {
         &mut report.network_status_error,
         &mut report.auto_update_status,
         &mut report.config,
-    ] {
-        if let Some(text) = field {
-            *text = scrub_home(text, home);
-        }
+    ]
+    .into_iter()
+    .flatten()
+    {
+        *text = scrub_home(text, home);
     }
     report.logs.main_log_size_bytes = report.logs.main_log.as_ref().map_or(0, |l| l.len() as u64);
     report.logs.error_log_size_bytes = report.logs.error_log.as_ref().map_or(0, |l| l.len() as u64);
