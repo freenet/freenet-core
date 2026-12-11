@@ -31396,11 +31396,19 @@ fn run_local_hit_link_mesh(
             data: update.clone(),
         },
     ));
-    let addrs: std::collections::HashMap<String, Option<SocketAddr>> = std::iter::once(gateway.clone())
-        .chain(subscriber_ids.iter().map(|id| NodeLabel::node(network, *id)))
-        .map(|l| (l.to_string(), sim.node_address(&l)))
-        .collect();
-    eprintln!("[6579 seed={seed:x}] key_loc={:.3} addrs={addrs:?}", freenet::dev_tool::Location::from(&contract_key).as_f64());
+    let addrs: std::collections::HashMap<String, Option<SocketAddr>> =
+        std::iter::once(gateway.clone())
+            .chain(
+                subscriber_ids
+                    .iter()
+                    .map(|id| NodeLabel::node(network, *id)),
+            )
+            .map(|l| (l.to_string(), sim.node_address(&l)))
+            .collect();
+    eprintln!(
+        "[6579 seed={seed:x}] key_loc={:.3} addrs={addrs:?}",
+        freenet::dev_tool::Location::from(&contract_key).as_f64()
+    );
     let total = op_gap * (ops.len() as u32 + 2) + Duration::from_secs(180);
     let result = sim.run_controlled_simulation(seed, ops, total, Duration::from_secs(90));
     assert!(
@@ -31462,8 +31470,11 @@ fn test_6579_explore() {
     for item in spec.split(',') {
         let f: Vec<&str> = item.split(':').collect();
         let seed = u64::from_str_radix(f[0], 16).unwrap();
-        let (nodes, max_c, min_c): (usize, usize, usize) =
-            (f[1].parse().unwrap(), f[2].parse().unwrap(), f[3].parse().unwrap());
+        let (nodes, max_c, min_c): (usize, usize, usize) = (
+            f[1].parse().unwrap(),
+            f[2].parse().unwrap(),
+            f[3].parse().unwrap(),
+        );
         let subs: Vec<usize> = (1..=nodes).step_by(2).collect();
         let obs = run_local_hit_link_mesh(
             seed,
