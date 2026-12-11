@@ -43,6 +43,10 @@ pub(crate) struct PathFigures {
     pub(crate) acks: Option<AckCounts>,
     /// `None` if the controller is not a gate.
     pub(crate) gate: Option<[u64; recycle::loss_gate::GATE_VERDICTS]>,
+    /// FloorGate's decision counts and `p0` (parts per million) as of its
+    /// latest judged round or loss event; `None` if the controller is not
+    /// FloorGate.
+    pub(crate) floor: Option<([u64; recycle::floor_gate::FLOOR_COUNTS], u64)>,
     pub(crate) controller: &'static str,
 }
 
@@ -106,6 +110,10 @@ impl FiguresSource {
                 .as_ref()
                 .and_then(|capped| capped.gate_verdicts())
                 .map(|verdicts| verdicts.read()),
+            floor: capped
+                .as_ref()
+                .and_then(|capped| capped.floor_counts())
+                .map(|counts| (counts.read(), counts.p0_ppm())),
             controller: capped
                 .as_ref()
                 .map_or("other", |capped| capped.controller_name()),
@@ -322,7 +330,16 @@ impl TransferWatch {
                             ((*label).to_string(), end.saturating_sub(*start))
                         })
                         .collect(),
-                    _ => Vec::new(),
+                    _ => match (start.floor, end.floor) {
+                        (Some((start, _)), Some((end, _))) => recycle::floor_gate::FLOOR_LABELS
+                            .iter()
+                            .zip(start.iter().zip(end.iter()))
+                            .map(|(label, (start, end))| {
+                                (format!("floor_{label}"), end.saturating_sub(*start))
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    },
                 };
                 QuicTransferSide::Send(QuicSendDetail {
                     controller: end.controller.to_string(),
@@ -354,6 +371,7 @@ impl TransferWatch {
                         .saturating_sub(start.stream_data_blocked_sent),
                     source_wait_ms: source_wait.map(ms64),
                     gate_verdicts,
+                    floor_p0_ppm: end.floor.map(|(_, p0)| p0),
                 })
             }
             TransferDirection::Receive => {
@@ -513,6 +531,7 @@ mod tests {
                 window_sum: 10 * scale * 20_000,
             }),
             gate: Some([scale, 2 * scale, 0, 0, 0, 9 * scale]),
+            floor: None,
             controller: "cubic_gate",
         }
     }
@@ -575,6 +594,40 @@ mod tests {
             .zip([2, 4, 0, 0, 0, 18])
             .collect();
         assert_eq!(verdicts, expected);
+    }
+
+    /// A FloorGate connection reports its decisions as `floor_<label>`, each
+    /// the change over the transfer, and `p0` at the end, with no loss-gate
+    /// verdicts.
+    #[test]
+    fn a_floor_gate_transfer_reports_its_decisions_and_p0() {
+        use recycle::floor_gate::{FLOOR_COUNTS, FLOOR_LABELS};
+        let floor = |scale: u64, p0: u64| {
+            let mut f = figures(scale);
+            f.gate = None;
+            f.controller = "cubic_floor";
+            let counts: [u64; FLOOR_COUNTS] = std::array::from_fn(|i| scale * (i as u64 + 1));
+            f.floor = Some((counts, p0));
+            f
+        };
+        let detail = watch(floor(1, 5_000), TransferDirection::Send)
+            .finish(Some(floor(3, 21_000)), EndObservations::None)
+            .expect("end figures read");
+        let send = send_side(&detail);
+        assert_eq!(send.controller, "cubic_floor");
+        let verdicts: Vec<(String, u64)> = send.gate_verdicts.clone();
+        let expected: Vec<(String, u64)> = FLOOR_LABELS
+            .iter()
+            .enumerate()
+            .map(|(i, label)| (format!("floor_{label}"), 2 * (i as u64 + 1)))
+            .collect();
+        assert_eq!(verdicts, expected);
+        assert_eq!(send.floor_p0_ppm, Some(21_000));
+        // Without FloorGate figures there is no p0.
+        let detail = watch(figures(1), TransferDirection::Send)
+            .finish(Some(figures(3)), EndObservations::None)
+            .expect("read");
+        assert_eq!(send_side(&detail).floor_p0_ppm, None);
     }
 
     /// A receive reports only what describes the data coming in: our flow

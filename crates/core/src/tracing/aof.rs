@@ -1923,6 +1923,94 @@ mod tests {
         Ok(())
     }
 
+    /// Upgrade behaviour: a transfer event whose QUIC send detail was
+    /// written before `floor_p0_ppm` existed is one option tag shorter, in
+    /// the middle of the record. `read_all_events` must skip it (warn), not
+    /// read the following fields shifted by a byte, and still return the
+    /// records around it.
+    #[tokio::test]
+    async fn old_layout_quic_send_record_is_skipped_not_fatal() -> anyhow::Result<()> {
+        use crate::operations::get::GetMsg;
+        use crate::tracing::{
+            QuicSendDetail, QuicTransferDetail, QuicTransferSide, TransferDirection, TransferEvent,
+            TransferTransport,
+        };
+
+        ensure_records_ts();
+        let dir = tempfile::tempdir()?;
+        let log_path = dir.path().join("event_log");
+
+        let tx = Transaction::new::<GetMsg>();
+        let record = |floor_p0_ppm: Option<u64>| NetLogMessage {
+            tx,
+            datetime: chrono::Utc::now() + chrono::Duration::seconds(5),
+            peer_id: PeerId::random(),
+            kind: EventKind::Transfer(TransferEvent::Failed {
+                stream_id: 7,
+                peer_addr: "127.0.0.1:4000".parse().expect("an address"),
+                bytes_transferred: 1 << 20,
+                reason: "test".to_string(),
+                elapsed_ms: 10,
+                direction: TransferDirection::Send,
+                transport: TransferTransport::Quic,
+                lost_packets: Some(3),
+                sent_packets: Some(900),
+                fell_back_to_udp: false,
+                quic: Some(Box::new(QuicTransferDetail {
+                    side: QuicTransferSide::Send(QuicSendDetail {
+                        controller: "cubic_gate".to_string(),
+                        floor_p0_ppm,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+                timestamp: 1,
+            }),
+        };
+
+        let good = record(None);
+        let (good_header, good_bytes) = LogFile::encode_log(&good)?;
+        // The new field's option tag is the first byte where a `None` and a
+        // `Some` record differ; the old layout is the record without it.
+        let (_, some_bytes) = LogFile::encode_log(&NetLogMessage {
+            kind: record(Some(1)).kind,
+            ..good.clone()
+        })?;
+        let tag_at = good_bytes
+            .iter()
+            .zip(&some_bytes)
+            .position(|(a, b)| a != b)
+            .expect("the records differ at the tag");
+        assert_eq!(good_bytes[tag_at], 0, "premise: a None tag");
+        let mut old_bytes = good_bytes.clone();
+        old_bytes.remove(tag_at);
+        let mut old_header = good_header;
+        DefaultEndian::write_u32(&mut old_header, old_bytes.len() as u32);
+        assert!(
+            bincode::deserialize::<NetLogMessage>(&old_bytes).is_err(),
+            "premise: the old layout does not decode as the new one"
+        );
+
+        let mut payload = Vec::new();
+        for (h, b) in [
+            (good_header, good_bytes.clone()),
+            (old_header, old_bytes),
+            (good_header, good_bytes),
+        ] {
+            payload.extend_from_slice(&h);
+            payload.extend_from_slice(&b);
+        }
+        std::fs::write(&log_path, &payload)?;
+
+        let events = LogFile::read_all_events(&log_path).await?;
+        assert_eq!(
+            events.len(),
+            2,
+            "the old-layout record is skipped, its neighbours are read"
+        );
+        Ok(())
+    }
+
     /// Upgrade behaviour: a `RouterSnapshot` record written before the 22
     /// trailing hosting/ghost/GET-wait telemetry `Option` fields were appended
     /// has a shorter positional bincode layout (22 fewer trailing `None` option

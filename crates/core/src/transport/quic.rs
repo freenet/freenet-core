@@ -233,6 +233,9 @@ pub(crate) struct EndpointCore {
     /// The transport settings of a native client
     /// (`config::native_client_transport_config`).
     native_transport: Arc<quinn::TransportConfig>,
+    /// The same two with FloorGate in front of Cubic, and which connections
+    /// take them ([`recycle::floor_selected`]).
+    floor: Arc<FloorTransports>,
     /// The server settings every accepted connection starts from
     /// (`config::server_config`), with TLS that refuses every client: each
     /// accepted attempt replaces the TLS with one pinned to the client it
@@ -691,6 +694,28 @@ impl QuicEndpoint {
         let sources: Arc<dyn QuicSources> = socket.clone();
         let transport = Arc::new(config::transport_config(settings, &time));
         let native_transport = Arc::new(config::native_client_transport_config(settings, &time));
+        // At most this many connections run FloorGate at once; the pool's
+        // memory comes out of the buffer budget (`quic_window_budget_for`).
+        let slots = recycle::floor_gate::FloorSlots::new(config::quic_floor_slots(
+            settings.memory_limit,
+            settings.floor_gate_percent,
+        ));
+        let floor = Arc::new(FloorTransports {
+            transport: Arc::new(config::transport_config_with(
+                settings,
+                &time,
+                recycle::LossFilter::Floor(slots.clone()),
+            )),
+            native_transport: Arc::new(config::native_client_transport_config_with(
+                settings,
+                &time,
+                recycle::LossFilter::Floor(slots.clone()),
+            )),
+            percent: settings.floor_gate_percent,
+            own: keypair.public().clone(),
+            slots,
+        });
+        let floor_gate_slots = floor.slots.capacity();
         let clock = config::system_clock(time.clone());
         let server = Arc::new(config::server_config(
             Arc::new(refusing),
@@ -742,7 +767,8 @@ impl QuicEndpoint {
             }),
         }??;
         let buffer_budget = budget::QuicBudget::new(
-            config::quic_buffer_budget_for(settings.memory_limit) as u64,
+            config::quic_window_budget_for(settings.memory_limit, settings.floor_gate_percent)
+                as u64,
             settings.window_bytes(),
             &super::TRANSPORT_METRICS.quic_data,
         );
@@ -750,6 +776,7 @@ impl QuicEndpoint {
             %local_addr,
             floor_window_bytes = settings.window_bytes(),
             buffer_budget_bytes = buffer_budget.total(),
+            floor_gate_slots,
             "QUIC endpoint built; a data path's windows grow from the floor within the buffer budget"
         );
         Ok(Self {
@@ -763,6 +790,7 @@ impl QuicEndpoint {
                 sources,
                 transport,
                 native_transport,
+                floor,
                 server,
                 identity,
                 expected_clients: Arc::new(ExpectedClients::default()),
@@ -1059,7 +1087,19 @@ impl QuicEndpoint {
     }
 
     /// A client configuration with this endpoint's settings over `crypto`
-    /// (`config::client_config`).
+    /// for a connection to `remote` (`config::client_config`), with the loss
+    /// filter selected for it.
+    fn client_config_for(
+        &self,
+        crypto: Arc<dyn quinn::crypto::ClientConfig>,
+        remote: SocketAddr,
+    ) -> quinn::ClientConfig {
+        config::client_config(crypto, self.transport_for(remote, &self.transport, false))
+    }
+
+    /// [`Self::client_config_for`] with the loss gate whatever the remote.
+    /// Tests only.
+    #[cfg(test)]
     fn client_config(&self, crypto: Arc<dyn quinn::crypto::ClientConfig>) -> quinn::ClientConfig {
         config::client_config(crypto, self.transport.clone())
     }
@@ -1088,7 +1128,7 @@ impl QuicEndpoint {
     ) -> Result<QuicConnection, QuicConnectError> {
         let peer = PeerKey::of(expected)?;
         let tls = self.identity.client_tls(&peer)?;
-        let config = self.client_config(Arc::new(tls));
+        let config = self.client_config_for(Arc::new(tls), addr);
         self.connect_with(addr, config, peer).await
     }
 
@@ -1111,7 +1151,7 @@ impl QuicEndpoint {
         let (_, mut connection) = client
             .connect(
                 now,
-                self.client_config(Arc::new(tls)),
+                self.client_config_for(Arc::new(tls), to),
                 to,
                 config::SERVER_NAME,
             )
@@ -1232,6 +1272,7 @@ impl EndpointCore {
             };
             let mut config = (*self.server).clone();
             config.crypto = Arc::new(tls);
+            config.transport = self.transport_for(remote, &self.transport, false);
             return Some(EndpointAttempt::Allowed(QuicIncoming {
                 health: self.health.clone(),
                 incoming,
@@ -1308,7 +1349,11 @@ impl EndpointCore {
             permit,
             charge: JoinerCharge { cap: charge, mark },
             queued_at: None,
-            config: gate.config.clone(),
+            config: {
+                let mut config = (*gate.config).clone();
+                config.transport = self.transport_for(remote, &self.transport, false);
+                Arc::new(config)
+            },
             ticket,
             health: self.health.clone(),
             cap_holds: Arc::new(self.cap_holds.like()),
@@ -1322,6 +1367,39 @@ impl EndpointCore {
 struct GatewayAdmission {
     decisions: Arc<admission::Admission>,
     config: Arc<quinn::ServerConfig>,
+}
+
+/// The transport settings of connections that run FloorGate
+/// (`recycle::floor_gate`), the share of connections selected for it, and
+/// the pool of slots that bounds how many run it at once.
+struct FloorTransports {
+    transport: Arc<quinn::TransportConfig>,
+    native_transport: Arc<quinn::TransportConfig>,
+    percent: u8,
+    own: TransportPublicKey,
+    slots: Arc<recycle::floor_gate::FloorSlots>,
+}
+
+impl EndpointCore {
+    /// The transport settings for a connection with `remote`: FloorGate's when
+    /// the connection is selected for it, otherwise `gate` (the loss gate's).
+    fn transport_for(
+        &self,
+        remote: SocketAddr,
+        gate: &Arc<quinn::TransportConfig>,
+        native: bool,
+    ) -> Arc<quinn::TransportConfig> {
+        let floor = &self.floor;
+        if recycle::floor_selected(&floor.own, remote, floor.percent) {
+            if native {
+                floor.native_transport.clone()
+            } else {
+                floor.transport.clone()
+            }
+        } else {
+            gate.clone()
+        }
+    }
 }
 
 /// What [`EndpointCore::accept_attempt`] gives.

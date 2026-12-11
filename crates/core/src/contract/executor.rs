@@ -3565,12 +3565,35 @@ mod tests {
                  adds to these caches and the hosting budget",
             ),
             (
+                "FLOOR_GATE_STATE_BYTES",
+                "the bound on ONE FloorGate's estimator state (one QUIC connection's \
+                 congestion controller); the node holds at most quic_floor_slots of them, \
+                 paid for out of the QUIC buffer budget (quic_window_budget_for)",
+            ),
+            (
                 "quic_buffer_budget_for",
                 "the node-wide QUIC buffer budget (memory / 16): the data paths' \
                  window growth above their floor grants (quic::budget), which are \
                  not in it; summed in the QUIC transport share \
                  (quic::config::quic_memory_ceiling) with the fixed charge and floor \
                  grant per connection at the QUIC connection cap",
+            ),
+            (
+                "quic_floor_slots",
+                "a COUNT of FloorGate slots, not bytes; their bytes are \
+                 quic_floor_pool_bytes",
+            ),
+            (
+                "quic_floor_pool_bytes",
+                "the FloorGate slot pool's bytes, taken out of quic_buffer_budget_for \
+                 (quic_window_budget_for is the rest), so already inside the QUIC \
+                 transport share",
+            ),
+            (
+                "quic_window_budget_for",
+                "the part of quic_buffer_budget_for the data paths' windows grow into \
+                 (the budget less the FloorGate pool); a split of that budget, not \
+                 memory on top of it",
             ),
             (
                 "QUIC_ACK_WAIT_BYTES",

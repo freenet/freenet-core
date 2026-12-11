@@ -1889,6 +1889,81 @@ quic_gate_ended_queue_<bucket> (see the telemetry keys above). Do not raise
 the threshold, add a threshold cap or a windowed min RTT without lab cells
 for jitter, AQM and shallow queues: each was tried and broke one of them.
 
+QUIC FloorGate (quic/recycle/floor_gate.rs, #6641; on the share of
+connections `quic-floor-gate-percent` selects, default 10%, the rest run the
+loss gate): measures the path's random-loss floor p0 and does not pass that
+much loss to Cubic. Mechanism:
+- Rounds one smoothed RTT wide (at least 10 ms) are judged FINAL_LAG_RTTS (2)
+  after they close, once they hold at least 4 RTT samples. A round is empty
+  when its median RTT is within thr = clamp(5% of min RTT, 2 ms, 4 ms) of the
+  lowest round median in the last 10 s (round medians, not the minimum
+  sample, so jitter that moves every sample does not read as a queue) AND
+  within LONG_SLACK (10 ms) of the lowest round median ever judged on the
+  connection, so a queue that builds and stays flat, however long, does not
+  become the baseline. That minimum is never forgotten, as the loss gate
+  never forgets its minimum RTT, so after a lasting rise in the base RTT
+  FloorGate is no worse than the loss gate: every round reads busy and the
+  connection runs as Cubic. quinn connection migration is off in Freenet, so
+  an address change (Wi-Fi to cellular) ends the connection and the next one
+  starts fresh; a lasting rise on the same addresses (a route change) is the
+  known limit shared with the loss gate. A queue already standing at the
+  connection's first round is not detected; its drops read as random loss,
+  bounded by the 6% cap and the per-round budget.
+- Units: sent and lost are read as full-size datagrams (bytes / MTU; sent at
+  the MTU in force when it was sent, lost at the MTU in force when the loss is
+  reported, so across an MTU change they can differ for about a round trip). quinn calls on_sent for every datagram,
+  ACK-only ones included, while lost bytes and acknowledgements cover
+  ack-eliciting packets only; an average of on_sent sizes made one lost
+  1200 B datagram count as up to ~20 packets after a receive-heavy spell. A
+  small ACK-only datagram now adds only a fraction of a datagram to a round's
+  sent, a slight undercount of p0. With small packets the 3-sigma margin,
+  counted in datagram equivalents, is more generous than for full-size
+  packets, and ten small lost packets give fewer veto samples than ten full
+  ones.
+- p0 is a decayed (0.97 per empty round) loss share over empty rounds, used
+  once 100 packets are counted, capped at 6%. After 10 s with no empty round
+  p0 is 0 and the totals start again at the next empty round. A round
+  excuses at most p0 x sent + 3 sqrt(p0 x sent) lost packets; the rest pass
+  to Cubic. In a small round that is a large share (2 of 10 at p0 6%); a
+  2 p0 x sent + 1 cap was measured and rejected (it doubled completion time
+  at 2% random loss in the lab). What is not excused goes to Cubic as one
+  congestion event, and Cubic cuts its window once per recovery period
+  whatever the byte count: any excess at all is a full Cubic
+  decrease ("partial" counts budget use, not a proportional response).
+- Policer veto: losses sitting at the top of the window (Mann-Whitney z >= 3.5
+  over the last 384 samples, at least 8 lost and 16 delivered) hold p0 at 0
+  for 20 s; nothing is learned while it holds.
+- Queue-correlation cap: when losses sit in high-RTT rounds (z >= 3.0 over
+  ~1500 error-diffused samples, at least 8 rounds and 8 lost), p0 is capped
+  to the loss share of the lowest 25% of packets by round median, and is 0
+  when those hold fewer than 100 packets. This is what keeps an AQM's drops
+  (CoDel, PIE) from reading as a random floor.
+- Persistent congestion, ECN marks (lost_bytes 0) and a loss from a round no
+  longer kept always pass whole.
+Lab results and residuals (Reno-style competitor, no real-path validation;
+untested: FloorGate vs FloorGate, different RTTs, reordering, ACK
+compression): #6641 and the PR that added it. Selection is per connection
+and per direction (BLAKE3 of own key and remote address), so the two ends of
+a connection may run different filters. Telemetry: controller `cubic_floor`,
+`floor_<label>` in a transfer's gate_verdicts and `floor_p0_ppm`, node-wide
+`quic_floor_<label>` and `quic_floorgate_pool_full`. Each FloorGate's state is
+bounded by FLOOR_GATE_STATE_BYTES and held only by connections that run it.
+A node-wide pool of slots (`floor_gate::FloorSlots`,
+`quic::config::quic_floor_slots`: twice the selected share of the QUIC
+connection cap, at most the cap) bounds how many do; a selected connection
+that finds the pool full runs the loss gate. The pool is paid for out of the
+buffer budget (`quic_window_budget_for`: memory / 16 less the pool, at most a
+quarter of it), so QUIC_CONNECTION_CHARGE_BYTES and the connection cap are
+unchanged and percent 0 costs nothing. The budget exists only while the node
+may carry QUIC data (`may_carry_data`), so a shadow node, or one with a data
+share of 0, runs the loss gate everywhere. `quic-floor-gate-percent` unset
+means the default; a value that is not a whole number from 0 to 100 means
+0 (off), with one WARN per process. The regression lab rows are
+`scripts/lab_floor_regression.sh` on the `lab/floor-gate-regression-v2`
+branch, not on main: it drives the `quic_lab` bench and lab hooks in the
+transport (about 6,700 lines on that branch), so it cannot land on its own.
+Run it from that branch with this tree's `floor_gate.rs` copied in.
+
 QUIC memory: every connection starts with a 16 KiB receive window and 4 uni
 streams (`config::INITIAL_RECEIVE_WINDOW_BYTES`, `INITIAL_UNI_STREAMS`): quinn
 cannot take a grant back. A path that takes data raises

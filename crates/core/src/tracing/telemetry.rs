@@ -642,6 +642,7 @@ fn quic_transfer_detail_json(
         "stream_data_blocked_sent": send.map(|s| s.stream_data_blocked_sent),
         "source_wait_ms": send.and_then(|s| s.source_wait_ms),
         "gate_verdicts": gate_verdicts,
+        "floor_p0_ppm": send.and_then(|s| s.floor_p0_ppm),
         "data_blocked_received": receive.map(|r| r.data_blocked_received),
         "stream_data_blocked_received": receive.map(|r| r.stream_data_blocked_received),
         "longest_gap_ms": receive.and_then(|r| r.longest_gap_ms),
@@ -7684,7 +7685,7 @@ mod tests {
     /// Every detail key, as the collector sees it, for each direction. A key
     /// added to the detail without a JSON field (or the other way round)
     /// fails here.
-    const DETAIL_KEYS: [&str; 28] = [
+    const DETAIL_KEYS: [&str; 29] = [
         "tx_id",
         "peer_key",
         "srtt_start_ms",
@@ -7708,6 +7709,7 @@ mod tests {
         "stream_data_blocked_sent",
         "source_wait_ms",
         "gate_verdicts",
+        "floor_p0_ppm",
         "data_blocked_received",
         "stream_data_blocked_received",
         "longest_gap_ms",
@@ -7770,6 +7772,7 @@ mod tests {
                 stream_data_blocked_sent: 22,
                 source_wait_ms: Some(23),
                 gate_verdicts: vec![("queue".into(), 24), ("ignored".into(), 25)],
+                floor_p0_ppm: Some(26),
             }),
         );
         let large = worker.transfer_event_to_telemetry(completed_transfer(
@@ -7808,6 +7811,7 @@ mod tests {
             "stream_data_blocked_sent": 22,
             "source_wait_ms": 23,
             "gate_verdicts": {"queue": 24, "ignored": 25},
+            "floor_p0_ppm": 26,
             "data_blocked_received": null,
             "stream_data_blocked_received": null,
             "longest_gap_ms": null,
@@ -7864,6 +7868,7 @@ mod tests {
             "stream_data_blocked_sent",
             "source_wait_ms",
             "gate_verdicts",
+            "floor_p0_ppm",
         ] {
             assert_eq!(json[key], serde_json::Value::Null, "{key} on a receive");
         }
@@ -7979,6 +7984,7 @@ mod tests {
                         .iter()
                         .map(|label| ((*label).to_string(), wide))
                         .collect(),
+                    floor_p0_ppm: Some(wide),
                 }),
             )
         };
@@ -9818,6 +9824,8 @@ mod tests {
         data.path_tx_bps = (1131..1137).collect();
         data.late_end_judged = (1137..1140).collect();
         data.short_dropped = (1140..1152).collect();
+        data.floor_loss = (1152..1160).collect();
+        data.floor_pool_full = 1160;
         let want: std::collections::BTreeMap<String, u64> =
             snapshot.quic_data.keys().into_iter().collect();
         assert!(want.values().all(|value| *value != 0));

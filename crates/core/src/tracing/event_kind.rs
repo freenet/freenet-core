@@ -1948,8 +1948,8 @@ impl TransferTransport {
 /// - Loss and RTT: on a send event the event's `lost_packets` /
 ///   `sent_packets`, and on both `srtt_*_ms` / `min_rtt_*_ms` at the start
 ///   and end.
-/// - Which controller and how it judged (send): `controller` and
-///   `gate_verdicts`.
+/// - Which controller and how it judged (send): `controller`,
+///   `gate_verdicts` and, for FloorGate, `floor_p0_ppm`.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(test, derive(arbitrary::Arbitrary))]
 pub struct QuicTransferDetail {
@@ -1997,7 +1997,8 @@ impl Default for QuicTransferSide {
 #[cfg_attr(test, derive(arbitrary::Arbitrary))]
 pub struct QuicSendDetail {
     /// The congestion controller: `cubic_gate` (`CappedCubic` around the
-    /// loss gate), `cubic` (`CappedCubic` around plain Cubic) or `other`.
+    /// loss gate), `cubic_floor` (around FloorGate), `cubic` (`CappedCubic`
+    /// around plain Cubic) or `other`.
     pub controller: String,
     /// Congestion window (after our cap) at the start, the lowest seen at an
     /// acknowledgement batch while the transfer ran, the batch-weighted mean,
@@ -2033,9 +2034,23 @@ pub struct QuicSendDetail {
     /// A piped relay's time waiting for bytes from its inbound stream.
     /// `None` when not a pipe. Transfer.
     pub source_wait_ms: Option<u64>,
-    /// The loss gate's verdicts while the transfer ran, as
-    /// `(label, count)`. Empty when the controller is not a gate. Connection.
+    /// The loss filter's decisions while the transfer ran, as
+    /// `(label, count)`: the loss gate's verdicts (`queue`, `ignored`, ...),
+    /// or FloorGate's counts as `floor_<label>` (`floor_excused`,
+    /// `floor_passed`, ...). Empty for plain Cubic. Connection.
     pub gate_verdicts: Vec<(String, u64)>,
+    /// FloorGate's random-loss floor `p0` as of its latest judged round or
+    /// loss event (rounds are judged about once per RTT while
+    /// acknowledgements arrive), in parts per million, read when the
+    /// transfer ended. `None` unless the controller is FloorGate. Connection.
+    ///
+    /// Defaulted, so JSON from before it decodes. The local event log
+    /// (`tracing::aof`) is bincode, where the default does nothing: a
+    /// transfer event with QUIC detail written before this field existed
+    /// does not decode and is skipped with a warning, as for earlier added
+    /// fields (`aof::tests::old_layout_quic_send_record_is_skipped_not_fatal`).
+    #[serde(default)]
+    pub floor_p0_ppm: Option<u64>,
 }
 
 /// What the receiving end reports of a large QUIC transfer.

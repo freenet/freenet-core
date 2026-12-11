@@ -45,6 +45,7 @@ use quinn::{
 use ring_crypto::{hkdf, hmac};
 
 use super::cid::MacConnectionIdGenerator;
+use super::recycle::LossFilter;
 use crate::config::GlobalRng;
 use crate::simulation::TimeSource;
 use crate::transport::global_bandwidth::GlobalBandwidthManager;
@@ -385,6 +386,10 @@ pub(crate) const QUIC_ACK_WAIT_BYTES: usize = 384;
 /// | acknowledgement waits, (`path::ACK_WAITS_WITHOUT_PERMIT` + [`STREAMED_SEND_LIMIT`]) x [`QUIC_ACK_WAIT_BYTES`] | 43,008 |
 /// | **total** | **952,320 (930 KiB)** |
 ///
+/// FloorGate's state is not in this charge: it is held only by the
+/// connections that run FloorGate, at most the node's pool of slots, which is
+/// paid for out of the buffer budget ([`quic_window_budget_for`]).
+///
 /// A data path's receive side at its own window is in its buffer-budget
 /// charge (`budget`); this term covers every connection, a shadow path
 /// included, at the window it starts with.
@@ -487,6 +492,31 @@ const QUIC_BUFFER_BUDGET_DIVISOR: usize = 16;
 /// (`budget::QuicBudget`).
 pub(crate) fn quic_buffer_budget_for(memory_limit: usize) -> usize {
     memory_limit / QUIC_BUFFER_BUDGET_DIVISOR
+}
+
+/// The FloorGate slots of a node with `memory_limit` bytes that selects
+/// `floor_percent` of its connections (`recycle::floor_gate::floor_slots_for`
+/// at [`quic_connection_cap`]): how many connections may run FloorGate at
+/// once.
+pub(crate) fn quic_floor_slots(memory_limit: usize, floor_percent: u8) -> usize {
+    super::recycle::floor_gate::floor_slots_for(quic_connection_cap(memory_limit), floor_percent)
+}
+
+/// What the FloorGate slots of [`quic_floor_slots`] may hold:
+/// `recycle::floor_gate::FLOOR_GATE_STATE_BYTES` each.
+pub(crate) fn quic_floor_pool_bytes(memory_limit: usize, floor_percent: u8) -> usize {
+    quic_floor_slots(memory_limit, floor_percent)
+        .saturating_mul(super::recycle::floor_gate::FLOOR_GATE_STATE_BYTES)
+}
+
+/// The part of the buffer budget ([`quic_buffer_budget_for`]) the data
+/// paths' windows grow into: the budget less the FloorGate pool
+/// ([`quic_floor_pool_bytes`]), which is paid for out of it. The node's QUIC
+/// memory bound is unchanged by FloorGate, and at `quic-floor-gate-percent`
+/// 0 nothing is taken.
+pub(crate) fn quic_window_budget_for(memory_limit: usize, floor_percent: u8) -> usize {
+    quic_buffer_budget_for(memory_limit)
+        .saturating_sub(quic_floor_pool_bytes(memory_limit, floor_percent))
 }
 
 /// The share of the node's memory QUIC may hold at [`quic_connection_cap`]
@@ -670,6 +700,10 @@ pub(crate) struct QuicSettings {
     /// (`ring::link_quality`). Set by the transport when it binds, from
     /// `UdpTransportConfig::link_quality`; `None` records nothing.
     pub link_quality: Option<std::sync::Arc<crate::ring::link_quality::LinkQuality>>,
+    /// The share of connections, in percent, that run FloorGate in front of
+    /// Cubic in place of the loss gate (`recycle::floor_selected`), from
+    /// `quic-floor-gate-percent`. 0 runs the loss gate on every connection.
+    pub floor_gate_percent: u8,
 }
 
 impl QuicSettings {
@@ -765,7 +799,16 @@ pub(crate) fn native_client_transport_config<T: TimeSource>(
     settings: &QuicSettings,
     time: &T,
 ) -> TransportConfig {
-    let mut config = transport_config(settings, time);
+    native_client_transport_config_with(settings, time, LossFilter::Gate)
+}
+
+/// [`native_client_transport_config`] with `filter` in front of Cubic.
+pub(crate) fn native_client_transport_config_with<T: TimeSource>(
+    settings: &QuicSettings,
+    time: &T,
+    filter: LossFilter,
+) -> TransportConfig {
+    let mut config = transport_config_with(settings, time, filter);
     config.initial_rtt(NATIVE_INITIAL_RTT);
     config
 }
@@ -777,6 +820,17 @@ pub(crate) fn native_client_transport_config<T: TimeSource>(
 pub(crate) fn transport_config<T: TimeSource>(
     settings: &QuicSettings,
     time: &T,
+) -> TransportConfig {
+    transport_config_with(settings, time, LossFilter::Gate)
+}
+
+/// [`transport_config`] with `filter` between the window cap and Cubic: the
+/// loss gate, or FloorGate on the connections selected for it
+/// (`recycle::floor_selected`).
+pub(crate) fn transport_config_with<T: TimeSource>(
+    settings: &QuicSettings,
+    time: &T,
+    filter: LossFilter,
 ) -> TransportConfig {
     let window = settings.window_bytes();
     let mut config = TransportConfig::default();
@@ -809,8 +863,9 @@ pub(crate) fn transport_config<T: TimeSource>(
         // Cubic, wrapped to cap the window to the configured bandwidth and to
         // count the packets the peer acknowledges (the path's acknowledgement
         // watch), `recycle::CappedCubic`.
-        .congestion_controller_factory(Arc::new(super::recycle::CappedCubicFactory::new(
+        .congestion_controller_factory(Arc::new(super::recycle::CappedCubicFactory::with_filter(
             settings.rate_limit.clone(),
+            filter,
         )))
         .initial_rtt(Duration::from_millis(333))
         .packet_threshold(3)

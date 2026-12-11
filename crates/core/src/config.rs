@@ -377,6 +377,7 @@ impl Default for ConfigArgs {
                 transport_quic: None,      // Default: prefer on every platform
                 quic_max_paths: None,      // Default: the node's connection limit
                 quic_data_percent: None,   // Default: this release's share of pairs
+                quic_floor_gate_percent: None, // Default: floor_gate::DEFAULT_ROLLOUT_PERCENT
                 quic_ignore_crash_breaker: None,
             },
             ws_api: WebsocketApiArgs {
@@ -1281,6 +1282,11 @@ impl ConfigArgs {
             if let Some(percent) = cfg.network_api.quic_data_percent.clone() {
                 self.network_api.quic_data_percent.get_or_insert(percent);
             }
+            if let Some(percent) = cfg.network_api.quic_floor_gate_percent.clone() {
+                self.network_api
+                    .quic_floor_gate_percent
+                    .get_or_insert(percent);
+            }
             if cfg.network_api.quic_ignore_crash_breaker {
                 self.network_api
                     .quic_ignore_crash_breaker
@@ -1951,6 +1957,7 @@ impl ConfigArgs {
                 transport_quic: self.network_api.transport_quic.clone(),
                 quic_max_paths: self.network_api.quic_max_paths.clone(),
                 quic_data_percent: self.network_api.quic_data_percent.clone(),
+                quic_floor_gate_percent: self.network_api.quic_floor_gate_percent.clone(),
                 quic_ignore_crash_breaker: self
                     .network_api
                     .quic_ignore_crash_breaker
@@ -2561,6 +2568,29 @@ pub struct Config {
     /// Recorded for [`Config::log_config_file_notes`], like the field above.
     #[serde(skip)]
     pub persist_failed: Option<String>,
+}
+
+/// `quic-floor-gate-percent` as set: the value when it is a whole number
+/// from 0 to 100, otherwise 0 (off), with a warning the first time `warned`
+/// is unset.
+fn floor_gate_percent_from(raw: &str, warned: &AtomicBool) -> u8 {
+    match raw.trim().parse::<u8>() {
+        Ok(percent) if percent <= 100 => percent,
+        _ => {
+            if first_warning(warned) {
+                tracing::warn!(
+                    value = raw,
+                    "quic-floor-gate-percent is not a whole number from 0 to 100; FloorGate is off"
+                );
+            }
+            0
+        }
+    }
+}
+
+/// True the first time it is called with `warned`, false after.
+fn first_warning(warned: &AtomicBool) -> bool {
+    !warned.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Default graceful-shutdown drain window.
@@ -4106,6 +4136,28 @@ pub struct NetworkArgs {
     )]
     pub quic_data_percent: Option<String>,
 
+    /// The share of QUIC connections, from 0 to 100, whose congestion control
+    /// does not take the path's measured random-loss floor as congestion
+    /// (FloorGate, #6641). The rest use the loss gate. Chosen per connection
+    /// from this node's key and the peer's address. Applies only while the
+    /// node may carry data on QUIC (`transport-quic` prefer with a data share
+    /// above 0). Unset means the default (10). 0 turns FloorGate off, and so
+    /// does a value that cannot be read (`off`, `false`, `-1`, `100%`, or an
+    /// empty string), with a warning in the log.
+    #[arg(
+        long = "quic-floor-gate-percent",
+        env = "FREENET_QUIC_FLOOR_GATE_PERCENT",
+        value_name = "PERCENT"
+    )]
+    #[serde(
+        default,
+        rename = "quic-floor-gate-percent",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_count::deserialize",
+        serialize_with = "lenient_count::serialize"
+    )]
+    pub quic_floor_gate_percent: Option<String>,
+
     /// Run QUIC even when the crash-loop breaker would keep it off.
     ///
     /// After two short runs in a row that each panicked in QUIC code, a
@@ -4486,6 +4538,18 @@ pub struct NetworkApiConfig {
     )]
     pub quic_data_percent: Option<String>,
 
+    /// The share of QUIC connections that run FloorGate (#6641), stored as
+    /// text like `quic_max_paths`. Read through
+    /// `NetworkApiConfig::quic_floor_gate_percent`.
+    #[serde(
+        default,
+        rename = "quic-floor-gate-percent",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_count::deserialize",
+        serialize_with = "lenient_count::serialize"
+    )]
+    pub quic_floor_gate_percent: Option<String>,
+
     /// Run QUIC even when the crash-loop breaker would keep it off
     /// (`transport::quic::breaker`). Default false.
     #[serde(
@@ -4648,6 +4712,15 @@ impl NetworkApiConfig {
             rate_limit: Default::default(),
             hello_version: None,
             link_quality: None,
+            // FloorGate's slot pool is paid for out of the QUIC buffer
+            // budget (`quic::config::quic_window_budget_for`), which is in
+            // the data-carrying memory bound only; the shadow bound has no
+            // budget. So it runs only while the node may carry QUIC data.
+            floor_gate_percent: if crate::transport::quic::upgrade::policy::may_carry_data(self) {
+                self.quic_floor_gate_percent()
+            } else {
+                0
+            },
         })
     }
 
@@ -4717,6 +4790,23 @@ impl NetworkApiConfig {
             .as_deref()
             .and_then(|raw| raw.trim().parse::<u8>().ok())
             .filter(|percent| *percent <= 100)
+    }
+
+    /// The share of QUIC connections, in percent, that run FloorGate
+    /// (`quic::recycle::floor_gate`): `floor_gate::DEFAULT_ROLLOUT_PERCENT`
+    /// when `quic-floor-gate-percent` is unset, the value when it reads as a
+    /// whole number from 0 to 100, and 0 (off) when it is set to anything
+    /// else. Someone writing `off` or `false` is turning the feature off, so
+    /// an unreadable value fails toward the loss gate, never toward the
+    /// experiment. The warning for it is logged once per process: this is
+    /// read from several places at startup.
+    pub(crate) fn quic_floor_gate_percent(&self) -> u8 {
+        use crate::transport::quic::recycle::floor_gate::DEFAULT_ROLLOUT_PERCENT;
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        match self.quic_floor_gate_percent.as_deref() {
+            None => DEFAULT_ROLLOUT_PERCENT,
+            Some(raw) => floor_gate_percent_from(raw, &WARNED),
+        }
     }
 
     /// How `quic-max-paths` reads.
@@ -9413,6 +9503,7 @@ congestion-control = "bbr"
 bbr-startup-rate = 12345678
 quic-max-paths = 7
 quic-data-percent = 7
+quic-floor-gate-percent = 7
 skip_load_from_network = true
 ws-api-address = "127.0.0.1"
 ws-api-port = 7510
@@ -13540,6 +13631,95 @@ shutdown-drain-secs = 42
         }
     }
 
+    /// FloorGate runs only on a node that may carry QUIC data: its slot pool
+    /// is paid for out of the QUIC buffer budget, which only data paths
+    /// draw on.
+    #[tokio::test]
+    async fn quic_floor_gate_runs_only_while_the_node_may_carry_data() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut cfg = local_args(temp_dir.path())
+            .build()
+            .await
+            .unwrap()
+            .network_api;
+        cfg.transport_quic = Some("prefer".to_string());
+        cfg.quic_data_percent = Some("100".to_string());
+        cfg.quic_floor_gate_percent = Some("45".to_string());
+        let percent = |cfg: &NetworkApiConfig| {
+            cfg.quic_settings_with_memory(1 << 30)
+                .expect("an endpoint")
+                .floor_gate_percent
+        };
+        assert_eq!(percent(&cfg), 45);
+        cfg.quic_data_percent = Some("0".to_string());
+        assert_eq!(percent(&cfg), 0, "no data share");
+        cfg.quic_data_percent = Some("100".to_string());
+        cfg.transport_quic = Some("shadow".to_string());
+        assert_eq!(percent(&cfg), 0, "shadow carries no data");
+    }
+
+    /// `quic-floor-gate-percent` (#6641) survives a bare restart as written;
+    /// unset reads as the default share, 0 turns FloorGate off, and so does
+    /// anything but a whole number from 0 to 100 (someone writing `off` means
+    /// off).
+    #[tokio::test]
+    async fn quic_floor_gate_percent_survives_a_bare_build_and_bad_values_read_as_off() {
+        use crate::transport::quic::recycle::floor_gate::DEFAULT_ROLLOUT_PERCENT;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cfg = local_args(temp_dir.path()).build().await.unwrap();
+        assert_eq!(cfg.network_api.quic_floor_gate_percent, None);
+        assert_eq!(
+            cfg.network_api.quic_floor_gate_percent(),
+            DEFAULT_ROLLOUT_PERCENT
+        );
+        for (value, percent) in [
+            ("0", 0),
+            (" 25 ", 25),
+            ("100", 100),
+            ("101", 0),
+            ("off", 0),
+            ("false", 0),
+            ("-1", 0),
+            ("100%", 0),
+            ("", 0),
+        ] {
+            let mut first = local_args(temp_dir.path());
+            first.network_api.quic_floor_gate_percent = Some(value.to_string());
+            first.build().await.unwrap();
+            let cfg = local_args(temp_dir.path()).build().await.unwrap();
+            assert_eq!(
+                cfg.network_api
+                    .quic_floor_gate_percent
+                    .as_deref()
+                    .map(str::trim),
+                Some(value.trim()),
+                "bare build"
+            );
+            assert_eq!(
+                cfg.network_api.quic_floor_gate_percent(),
+                percent,
+                "{value:?}"
+            );
+        }
+    }
+
+    /// An unreadable `quic-floor-gate-percent` is warned about once, not on
+    /// every read (it is read from several places at startup), and reads as
+    /// 0 every time.
+    #[test]
+    fn an_unreadable_floor_gate_percent_warns_once_and_reads_as_off() {
+        let warned = AtomicBool::new(false);
+        assert!(!warned.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(super::floor_gate_percent_from("off", &warned), 0);
+        assert!(warned.load(std::sync::atomic::Ordering::Relaxed), "warned");
+        assert!(!super::first_warning(&warned), "only the first time");
+        assert_eq!(super::floor_gate_percent_from("off", &warned), 0);
+        // A readable value never warns.
+        let quiet = AtomicBool::new(false);
+        assert_eq!(super::floor_gate_percent_from(" 30 ", &quiet), 30);
+        assert!(super::first_warning(&quiet), "nothing warned before");
+    }
+
     /// The connection limit while the node may carry QUIC data: the default
     /// and any larger setting are lowered to the QUIC connection cap, a
     /// smaller setting is kept, and min-number-of-connections is a floor.
@@ -14547,6 +14727,7 @@ shutdown-drain-secs = 42
                 transport_quic: Some("prefer".to_string()),
                 quic_max_paths: Some("17".to_string()),
                 quic_data_percent: Some("35".to_string()),
+                quic_floor_gate_percent: Some("45".to_string()),
                 quic_ignore_crash_breaker: true,
                 skip_load_from_network: true,
                 // serde-skip: a per-boot migration record, never persisted.
@@ -14861,6 +15042,7 @@ shutdown-drain-secs = 42
             transport_quic,
             quic_max_paths,
             quic_data_percent,
+            quic_floor_gate_percent,
             quic_ignore_crash_breaker,
             skip_load_from_network,
             dropped_persisted_loopback: _, // serde-skip: per-boot migration record
@@ -14940,6 +15122,10 @@ shutdown-drain-secs = 42
         assert_eq!(
             quic_data_percent, seed.network_api.quic_data_percent,
             "quic_data_percent"
+        );
+        assert_eq!(
+            quic_floor_gate_percent, seed.network_api.quic_floor_gate_percent,
+            "quic_floor_gate_percent"
         );
         assert_eq!(
             skip_load_from_network, seed.network_api.skip_load_from_network,
