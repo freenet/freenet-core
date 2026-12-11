@@ -823,8 +823,8 @@ esac
 # fish reads \\ and \' as escapes inside single quotes, so its argument is
 # quoted differently; parse it with fish itself when fish is installed.
 if command -v fish >/dev/null 2>&1; then
-    # shellcheck disable=SC1003
-    for pp_dir in "/opt/My Apps/bin" "/opt/it's/bin" '/opt/a\b/bin' '/opt/end\' '/opt/x\'"'"'y'; do
+    # shellcheck disable=SC1003,SC2016
+    for pp_dir in "/opt/My Apps/bin" "/opt/it's/bin" '/opt/a\b/bin' '/opt/end\' '/opt/x\'"'"'y' '/opt/a$b' '/opt/a(b)' '/opt/~x' '/opt/{a,b}' '/opt/a*b'; do
         # shellcheck disable=SC2016
         pp_arg=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" HOME=/home/u SHELL=/usr/bin/fish sh -eu -c '
             . "$INSTALL"
