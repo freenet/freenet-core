@@ -943,11 +943,11 @@ closing_run_off=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" FC_TMP="$FC_TMP" S
 ' 2>&1)
 first_line=$(printf '%s\n' "$closing_run_off" | sed '/^[[:space:]]*$/d' | head -n 1)
 case "$first_line" in
-    *"Freenet is running. Open http://127.0.0.1:7509/"*) pass "print_closing_hints (running): first line says Freenet is running, with the dashboard URL" ;;
+    *"Freenet service started. Open http://127.0.0.1:7509/"*) pass "print_closing_hints (running): first line says Freenet is running, with the dashboard URL" ;;
     *) fail "print_closing_hints (running): first line says Freenet is running, with the dashboard URL" "first line: $first_line" ;;
 esac
 case "$closing_run_off" in
-    *"Freenet is running"*"is not in your PATH"*"To uninstall Freenet completely"*) pass "print_closing_hints (running): order is running, PATH fix, uninstall" ;;
+    *"Freenet service started"*"is not in your PATH"*"To uninstall Freenet completely"*) pass "print_closing_hints (running): order is running, PATH fix, uninstall" ;;
     *) fail "print_closing_hints (running): order is running, PATH fix, uninstall" "got: $closing_run_off" ;;
 esac
 case "$closing_run_off" in
@@ -958,6 +958,14 @@ case "$closing_off" in
     *"freenet network"*"Once running, open http://127.0.0.1:7509/"*"is not in your PATH"*"To uninstall Freenet completely"*) pass "print_closing_hints (not running): order is run hint, dashboard, PATH fix, uninstall" ;;
     *) fail "print_closing_hints (not running): order is run hint, dashboard, PATH fix, uninstall" "got: $closing_off" ;;
 esac
+case "$closing_off" in
+    *"Freenet service started"*) fail "print_closing_hints (not running): never claims the service started" "got: $closing_off" ;;
+    *) pass "print_closing_hints (not running): never claims the service started" ;;
+esac
+path_count=$(printf '%s\n' "$closing_run_off" | grep -c "is not in your PATH" || true)
+check_eq "print_closing_hints (running): PATH fix printed exactly once" "1" "$path_count"
+dash_count=$(printf '%s\n' "$closing_off" | grep -c "127.0.0.1:7509" || true)
+check_eq "print_closing_hints (not running): dashboard URL printed exactly once" "1" "$dash_count"
 case "$closing_on" in
     *"is not in your PATH"*) fail "print_closing_hints: no PATH fix when the install dir is on PATH" "got: $closing_on" ;;
     *) pass "print_closing_hints: no PATH fix when the install dir is on PATH" ;;
@@ -981,7 +989,16 @@ case "$main_body" in
     *'print_closing_hints "$install_dir" "$freenet_running"'*) pass "main: prints closing hints via print_closing_hints" ;;
     *) fail "main: prints closing hints via print_closing_hints" "main() does not call print_closing_hints with the running flag" ;;
 esac
-# The PATH fix belongs below "Freenet is running", so main() must not print it
+# main() starts from "not running"; only print_service_running may set it.
+case "$main_body" in
+    *"freenet_running=0"*) pass "main: starts with freenet_running=0" ;;
+    *) fail "main: starts with freenet_running=0" "main() does not initialise freenet_running to 0" ;;
+esac
+case "$main_body" in
+    *"freenet_running=1"*) fail "main: never sets freenet_running=1 itself" "found freenet_running=1 in main()" ;;
+    *) pass "main: never sets freenet_running=1 itself" ;;
+esac
+# The PATH fix belongs below "Freenet service started", so main() must not print it
 # before the service prompt.
 case "$main_body" in
     *print_path_instructions*) fail "main: PATH fix only in the closing block" "main() prints PATH instructions itself" ;;
@@ -1349,6 +1366,36 @@ case "$restart_fail_out" in
         fail "setup_service: system restart failure prints restart hint" "output was: $restart_fail_out"
         ;;
 esac
+
+# 9c. freenet_running after setup_service: 1 only when a start or restart
+# succeeded, so the closing block never claims a service started that did not.
+flag_after_setup() {
+    fail_start=$1
+    overrides=$2
+    sys_active=$3
+    usr_active=$4
+    : > "$SVC_LOG"
+    # shellcheck disable=SC2016
+    FAKE_START_FAIL=$fail_start FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" SVC_LOG="$SVC_LOG" FAKE_SVC_BIN="$FAKE_SVC_BIN" sh -eu -c '
+        . "$INSTALL"
+        os="linux"
+        selinux_active() { return 1; }
+        sudo() { if [ "${1:-}" = "--" ]; then shift; fi; "$@"; }
+        '"$overrides"'
+        freenet_running=0
+        setup_service "$FAKE_SVC_BIN" 0 '"$sys_active"' '"$usr_active"' >/dev/null 2>&1
+        printf "%s" "$freenet_running"
+    '
+}
+user_fresh='is_root() { return 1; }; sudo_noninteractive_ok() { return 1; }; has_system_unit() { return 1; }; has_user_unit() { return 1; }; has_cmd() { return 1; }'
+user_existing='is_root() { return 1; }; sudo_noninteractive_ok() { return 1; }; has_system_unit() { return 1; }; has_user_unit() { return 0; }; has_cmd() { return 1; }'
+# shellcheck disable=SC2016
+system_existing='is_root() { return 1; }; sudo_noninteractive_ok() { return 0; }; has_system_unit() { return 0; }; has_user_unit() { return 1; }; existing_system_unit_user() { echo "alice"; }; should_refresh_system_unit() { echo "refresh"; }; has_cmd() { case "$1" in sudo) return 0 ;; *) return 1 ;; esac; }'
+check_eq "freenet_running: user service started" "1" "$(flag_after_setup 0 "$user_fresh" 0 0)"
+check_eq "freenet_running: user service start failed" "0" "$(flag_after_setup 1 "$user_fresh" 0 0)"
+check_eq "freenet_running: stopped user service left stopped (action none)" "0" "$(flag_after_setup 0 "$user_existing" 0 0)"
+check_eq "freenet_running: system service restarted" "1" "$(flag_after_setup 0 "$system_existing" 1 0)"
+check_eq "freenet_running: system service restart failed" "0" "$(flag_after_setup 1 "$system_existing" 1 0)"
 
 # 10. Root install with SUDO_USER: full sequence (install, url-handler as SUDO_USER, start)
 # shellcheck disable=SC2016
