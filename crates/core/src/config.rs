@@ -3469,16 +3469,17 @@ fn render_config_toml(config: &Config, file_values: &toml::Table) -> std::io::Re
             written.insert(key.clone(), value.clone());
             continue;
         }
-        // A command line or environment value that overrides the stored
-        // `telemetry-enabled` applies to this run only: the stored choice is
-        // written back. Unlike other settings, where the override is saved
-        // (#4275), a one-off `--telemetry-enabled` must not erase a saved
-        // opt-out. With nothing stored, the override is saved like any other
-        // setting (only if it is not the default).
+        // A command line or environment value that overrides a stored
+        // `telemetry-enabled` is saved only toward off. An opt-out is saved
+        // as for any other setting (#4275), which the published docs promise
+        // for `FREENET_TELEMETRY_ENABLED=false`; a one-off `--telemetry-enabled`
+        // must never erase a saved opt-out. With nothing stored, the override
+        // is saved like any other setting (only if it is not the default).
         if key == TELEMETRY_ENABLED_KEY
-            && let Some(stored) = file_values.get(key)
+            && let Some(stored) = file_values.get(key).and_then(toml::Value::as_bool)
+            && let Some(running) = value.as_bool()
         {
-            written.insert(key.clone(), stored.clone());
+            written.insert(key.clone(), toml::Value::Boolean(stored && running));
             continue;
         }
         let default = serde_default(&full, key);
@@ -5316,9 +5317,10 @@ pub struct TelemetryArgs {
     ///
     /// `--telemetry-enabled` alone turns it on; `--telemetry-enabled=false`
     /// turns it off. Leaving it out keeps what `FREENET_TELEMETRY_ENABLED` or
-    /// the config file set. A value given here or in the environment does not
-    /// replace one saved in the config file, which applies again on the next
-    /// start without it.
+    /// the config file set. Turning it off here or in the environment is
+    /// saved to the config file. Turning it on here or in the environment
+    /// never replaces `telemetry-enabled = false` saved in the config file,
+    /// which applies again on the next start without it.
     ///
     /// Releases up to 0.2.176 reject `--telemetry-enabled=false`. To turn
     /// telemetry off in a way every release accepts, use
@@ -11268,9 +11270,10 @@ shutdown-drain-secs = 42
         "config::tests::telemetry_enabled_precedence_is_cli_then_env_then_file_then_default";
 
     /// `telemetry-enabled` resolves CLI, then `FREENET_TELEMETRY_ENABLED`, then
-    /// config.toml, then the default (true), in BOTH directions. A stored
-    /// value survives a CLI or environment override; with nothing stored, the
-    /// override is written only when it is not the default. While the default
+    /// config.toml, then the default (true), in BOTH directions. An override
+    /// toward off is saved over a stored `true`; one toward on never replaces
+    /// a stored `false`. With nothing stored, the override is written only
+    /// when it is not the default. While the default
     /// is true the file-`true` rows cannot tell the merge from the default;
     /// `telemetry_enabled_precedence_holds_under_either_default` covers that.
     ///
@@ -11380,13 +11383,14 @@ shutdown-drain-secs = 42
             // Nothing stored, so a command line value is saved (#4275) when
             // it is not the default.
             "legacy-true,unset,=false,false,false",
-            // The CLI beats the file, both ways, for this run only: the
-            // stored choice is written back.
+            // The CLI beats the file both ways. Toward on it is for this run
+            // only: a stored opt-out is written back. Toward off it is saved.
             "false,unset,bare,true,false",
             "false,unset,=true,true,false",
-            "true,unset,=false,false,true",
-            // The environment beats the file, both ways, for this run only.
-            "true,false,absent,false,true",
+            "true,unset,=false,false,false",
+            "true,unset,bare,true,true",
+            // The environment beats the file both ways, saved only toward off.
+            "true,false,absent,false,false",
             "false,true,absent,true,false",
             // The environment and the file agree.
             "true,true,absent,true,true",
