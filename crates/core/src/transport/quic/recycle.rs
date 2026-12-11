@@ -478,6 +478,9 @@ pub(crate) struct CappedCubicFactory {
 }
 
 impl CappedCubicFactory {
+    /// The loss gate on every connection. Production builds the factory with
+    /// [`Self::with_filter`] (`quic::config`), so this is for tests.
+    #[cfg(test)]
     pub(crate) fn new(rate: QuicRateLimit) -> Self {
         Self::with_filter(rate, LossFilter::Gate)
     }
@@ -493,6 +496,7 @@ impl CappedCubicFactory {
     }
 }
 
+#[cfg(test)]
 impl Default for CappedCubicFactory {
     fn default() -> Self {
         Self::new(QuicRateLimit::default())
