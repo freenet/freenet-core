@@ -760,6 +760,17 @@ async fn test_connection_drop_error_notification() -> anyhow::Result<()> {
         ..Default::default()
     };
 
+    // Build the contract before starting the nodes and the test deadline
+    // (#6602). `load_contract` runs a synchronous `cargo build` the first time
+    // a process asks for a contract, and on a cold or lock-contended target dir
+    // (a full parallel integration run) that takes minutes. Inside the timed
+    // section it used up the 90 s deadline, and on this `current_thread`
+    // runtime it also froze both nodes while it ran.
+    const TEST_CONTRACT: &str = "test-contract-integration";
+    let contract = load_contract(TEST_CONTRACT, vec![].into())?;
+    let state = freenet::test_utils::create_empty_todo_list();
+    let wrapped_state = WrappedState::from(state);
+
     // Free the sockets before starting nodes
     std::mem::drop(gateway_network_socket);
     std::mem::drop(gateway_ws_socket);
@@ -814,11 +825,6 @@ async fn test_connection_drop_error_notification() -> anyhow::Result<()> {
         info!("Client connected to gateway");
 
         // Try to PUT a contract (this should work initially)
-        const TEST_CONTRACT: &str = "test-contract-integration";
-        let contract = load_contract(TEST_CONTRACT, vec![].into())?;
-        let state = freenet::test_utils::create_empty_todo_list();
-        let wrapped_state = WrappedState::from(state);
-
         // Start a PUT operation
         let put_request = ClientRequest::ContractOp(ContractRequest::Put {
             contract: contract.clone(),
@@ -899,7 +905,11 @@ async fn test_connection_drop_error_notification() -> anyhow::Result<()> {
             Ok(())
         }
         _ = peer => {
-            // Peer is expected to exit when we drop it
+            // KNOWN GAP (#6788): the peer future completes right after the
+            // drop, so this arm wins and the test passes before the response
+            // and FORBIDDEN_MARKER assertions above ever run. Waiting for them
+            // instead takes ~250 s, because the gateway only notices a
+            // silently vanished peer after the 120 s connection idle timeout.
             Ok(())
         }
         result = test => {
