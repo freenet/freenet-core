@@ -2289,6 +2289,29 @@ pub struct Config {
 }
 
 /// Default graceful-shutdown drain window.
+/// `quic-floor-gate-percent` as set: the value when it is a whole number
+/// from 0 to 100, otherwise 0 (off), with a warning the first time `warned`
+/// is unset.
+fn floor_gate_percent_from(raw: &str, warned: &AtomicBool) -> u8 {
+    match raw.trim().parse::<u8>() {
+        Ok(percent) if percent <= 100 => percent,
+        _ => {
+            if first_warning(warned) {
+                tracing::warn!(
+                    value = raw,
+                    "quic-floor-gate-percent is not a whole number from 0 to 100; FloorGate is off"
+                );
+            }
+            0
+        }
+    }
+}
+
+/// True the first time it is called with `warned`, false after.
+fn first_warning(warned: &AtomicBool) -> bool {
+    !warned.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn default_shutdown_drain_secs() -> u64 {
     30
 }
@@ -3267,8 +3290,9 @@ pub struct NetworkArgs {
     /// (FloorGate, #6641). The rest use the loss gate. Chosen per connection
     /// from this node's key and the peer's address. Applies only while the
     /// node may carry data on QUIC (`transport-quic` prefer with a data share
-    /// above 0). 0 turns FloorGate off; a value that cannot be read is ignored
-    /// with a warning in the log and the default (10) applies.
+    /// above 0). Unset means the default (10). 0 turns FloorGate off, and so
+    /// does a value that cannot be read (`off`, `false`, `-1`, `100%`), with a
+    /// warning in the log.
     #[arg(
         long = "quic-floor-gate-percent",
         env = "FREENET_QUIC_FLOOR_GATE_PERCENT",
@@ -3918,25 +3942,19 @@ impl NetworkApiConfig {
     }
 
     /// The share of QUIC connections, in percent, that run FloorGate
-    /// (`quic::recycle::floor_gate`): `quic-floor-gate-percent` when it reads
-    /// as a whole number from 0 to 100, otherwise
-    /// `floor_gate::DEFAULT_ROLLOUT_PERCENT` (with a warning when a value is
-    /// set but unreadable).
+    /// (`quic::recycle::floor_gate`): `floor_gate::DEFAULT_ROLLOUT_PERCENT`
+    /// when `quic-floor-gate-percent` is unset, the value when it reads as a
+    /// whole number from 0 to 100, and 0 (off) when it is set to anything
+    /// else. Someone writing `off` or `false` is turning the feature off, so
+    /// an unreadable value fails toward the loss gate, never toward the
+    /// experiment. The warning for it is logged once per process: this is
+    /// read from several places at startup.
     pub(crate) fn quic_floor_gate_percent(&self) -> u8 {
         use crate::transport::quic::recycle::floor_gate::DEFAULT_ROLLOUT_PERCENT;
-        let Some(raw) = self.quic_floor_gate_percent.as_deref() else {
-            return DEFAULT_ROLLOUT_PERCENT;
-        };
-        match raw.trim().parse::<u8>() {
-            Ok(percent) if percent <= 100 => percent,
-            _ => {
-                tracing::warn!(
-                    value = raw,
-                    default = DEFAULT_ROLLOUT_PERCENT,
-                    "quic-floor-gate-percent is not a whole number from 0 to 100; using the default"
-                );
-                DEFAULT_ROLLOUT_PERCENT
-            }
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        match self.quic_floor_gate_percent.as_deref() {
+            None => DEFAULT_ROLLOUT_PERCENT,
+            Some(raw) => floor_gate_percent_from(raw, &WARNED),
         }
     }
 
@@ -11440,10 +11458,11 @@ shutdown-drain-secs = 42
     }
 
     /// `quic-floor-gate-percent` (#6641) survives a bare restart as written;
-    /// unset or anything but a whole number from 0 to 100 reads as the
-    /// default share, and 0 turns FloorGate off.
+    /// unset reads as the default share, 0 turns FloorGate off, and so does
+    /// anything but a whole number from 0 to 100 (someone writing `off` means
+    /// off).
     #[tokio::test]
-    async fn quic_floor_gate_percent_survives_a_bare_build_and_bad_values_read_as_the_default() {
+    async fn quic_floor_gate_percent_survives_a_bare_build_and_bad_values_read_as_off() {
         use crate::transport::quic::recycle::floor_gate::DEFAULT_ROLLOUT_PERCENT;
         let temp_dir = tempfile::tempdir().unwrap();
         let cfg = local_args(temp_dir.path()).build().await.unwrap();
@@ -11456,9 +11475,12 @@ shutdown-drain-secs = 42
             ("0", 0),
             (" 25 ", 25),
             ("100", 100),
-            ("101", DEFAULT_ROLLOUT_PERCENT),
-            ("off", DEFAULT_ROLLOUT_PERCENT),
-            ("", DEFAULT_ROLLOUT_PERCENT),
+            ("101", 0),
+            ("off", 0),
+            ("false", 0),
+            ("-1", 0),
+            ("100%", 0),
+            ("", 0),
         ] {
             let mut first = local_args(temp_dir.path());
             first.network_api.quic_floor_gate_percent = Some(value.to_string());
@@ -11478,6 +11500,23 @@ shutdown-drain-secs = 42
                 "{value:?}"
             );
         }
+    }
+
+    /// An unreadable `quic-floor-gate-percent` is warned about once, not on
+    /// every read (it is read from several places at startup), and reads as
+    /// 0 every time.
+    #[test]
+    fn an_unreadable_floor_gate_percent_warns_once_and_reads_as_off() {
+        let warned = AtomicBool::new(false);
+        assert!(!warned.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(super::floor_gate_percent_from("off", &warned), 0);
+        assert!(warned.load(std::sync::atomic::Ordering::Relaxed), "warned");
+        assert!(!super::first_warning(&warned), "only the first time");
+        assert_eq!(super::floor_gate_percent_from("off", &warned), 0);
+        // A readable value never warns.
+        let quiet = AtomicBool::new(false);
+        assert_eq!(super::floor_gate_percent_from(" 30 ", &quiet), 30);
+        assert!(super::first_warning(&quiet), "nothing warned before");
     }
 
     /// The connection limit while the node may carry QUIC data: the default
