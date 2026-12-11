@@ -32,7 +32,7 @@ gw() { echo "{\"window_secs\":3600,\"gateway_joins\":$1}"; }
     rec 2 "B@5.9.111.215:31338 (@ 0.2)" 0.2.176 join_versions "$(gw '{"legacy_intro":{"0.2.158":2,"0.2.176":10,"newer":7,"unknown":"<5"}}')"
     rec 3 "C@1.2.3.4:5 (@ 0.3)" 0.2.176 join_versions '{"window_secs":3600,"neighbours":{"0.2.150":9}}'
     rec 4 "A@5.9.111.215:31337 (@ 0.1)" 0.2.176 other_event "$(gw '{"legacy_intro":{"0.2.100":999}}')"
-    rec 100 "A@5.9.111.215:31337 (@ 0.1)" 0.2.176 join_versions "$(gw '{"legacy_intro":{"0.2.100":999}}')"
+    rec 100 "A@5.9.111.215:31337 (@ 0.1)" "?" join_versions "$(gw '{"legacy_intro":{"0.2.100":999}}')"
     rec 5 "A@5.9.111.215:31337 (@ 0.1)" 0.2.176 join_versions 'not json'
     echo 'truncated {"join_versions":"gateway_joins","resourceLogs":[{"scopeLogs'
 } > "$TMP/log.jsonl"
@@ -44,7 +44,7 @@ check "at or above: 0.2.160 small cell, 0.2.176, native, newer" \
     "$(summary at_or_above_handshakes)" $'min=64\tmax=67'
 check "older resolved against the reporter version leaves none unresolved" \
     "$(summary unresolved_older_handshakes)" $'min=0\tmax=0'
-check "below share is stated as a min and a max" "$(summary below_share_of_handshakes)" $'min=9.5%\tmax=16.9%'
+check "below share is stated as a min and a max" "$(summary below_share_of_handshakes)" $'min=9.459%\tmax=16.883%'
 check "unknown is reported separately" "$(summary unknown_handshakes)" $'min=1\tmax=4'
 check "old events, other event types and non-JSON bodies are ignored" "$(grep -c '0.2.100' <<<"$out")" 0
 check "the floor itself counts as at or above" "$(awk -F'\t' '$1=="0.2.160"{print $5}' <<<"$out")" at_or_above
@@ -90,7 +90,7 @@ check "negative, fractional, text and unparseable cells are rejected and counted
 check "valid cells still counted" "$(summary below_floor_handshakes)" $'min=8\tmax=11'
 
 # --- version ordering is numeric, not textual -----------------------------------
-rec 1 "A@g (@ 0)" 0.2.176 join_versions "$(gw '{"legacy_intro":{"0.2.99":5,"0.2.100":5,"0.2.101":5}}')" > "$TMP/order.jsonl"
+rec 1 "A@g (@ 0)" "?" join_versions "$(gw '{"legacy_intro":{"0.2.99":5,"0.2.100":5,"0.2.101":5}}')" > "$TMP/order.jsonl"
 out=$(bash "$SCRIPT" 0.2.100 "$TMP/order.jsonl" 2>/dev/null)
 check "0.2.99 is below floor 0.2.100" "$(summary below_floor_handshakes)" $'min=5\tmax=5'
 check "rows are sorted numerically" "$(awk -F'\t' '$5 ~ /below|at_or/ {printf "%s ", $1}' <<<"$out")" "0.2.99 0.2.100 0.2.101 "
@@ -128,7 +128,48 @@ jq -cn --arg ts "$((NOW - H))" --arg body "$(gw '{"legacy_intro":{"0.2.176":9}}'
 out=$(bash "$SCRIPT" 0.2.160 "$TMP/multi.jsonl" 2>/dev/null)
 check "multi-record line: join_versions counted, others ignored" "$(summary at_or_above_handshakes)" $'min=9\tmax=9'
 check "a record without a timestamp is skipped and counted" \
-    "$(grep -P '^SUMMARY\tfloor' <<<"$out" | cut -f6)" skipped_records_without_timestamp=1
+    "$(grep -P '^SUMMARY\tfloor' <<<"$out" | cut -f6)" skipped_records_bad_timestamp=1
+
+# --- records the emitter cannot produce ------------------------------------------------
+{
+    rec 1 "A@5.9.111.215:31337 (@ 0)" 0.2.176 join_versions "$(gw '{"legacy_intro":{"0.2.158":6,"0.2.100":50,"0.2.177":50},"bogus":{"0.2.158":500},"native":{"0.2.158":true},"x":true}')"
+} > "$TMP/forge.jsonl"
+out=$(bash "$SCRIPT" 0.2.170 "$TMP/forge.jsonl" 2>/dev/null); rc=$?
+check "unknown transports, non-object transports, labels outside the reporter window are rejected" \
+    "$(grep -P '^SUMMARY\tfloor' <<<"$out" | cut -f7)" skipped_invalid_cells=5
+check "only the real cell is counted" "$(summary below_floor_handshakes)" $'min=6\tmax=6'
+check "without --reporter anomalies are warnings only (exit 0)" "$rc" 0
+bash "$SCRIPT" --reporter 5.9.111.215:31337 0.2.170 "$TMP/forge.jsonl" >/dev/null 2>"$TMP/err"; rc=$?
+check "with --reporter the same input exits 4" "$rc" 4
+check "and says the counts must not be used" "$(grep -c 'must not be used' "$TMP/err")" 1
+bash "$SCRIPT" --reporter 5.9.111.215:31337 0.2.160 "$TMP/log.jsonl" --since-hours 50 >/dev/null 2>&1; rc=$?
+check "with --reporter a clean run exits 0" "$rc" 0
+bash "$SCRIPT" --reporter 5.9.111.215:31337 --reporter 9.9.9.9:1 --since-hours 50 0.2.160 "$TMP/log.jsonl" >/dev/null 2>"$TMP/err"
+check "a --reporter that matched nothing is warned about" "$(grep -c 'no gateway_joins record from --reporter 9.9.9.9:1' "$TMP/err")" 1
+{
+    rec -10 "A@5.9.111.215:31337 (@ 0)" 0.2.176 join_versions "$(gw '{"legacy_intro":{"0.2.158":40}}')"
+    jq -cn --arg b "$(gw '{"legacy_intro":{"0.2.158":9}}')" '{resourceLogs:[{scopeLogs:[{logRecords:[
+      {timeUnixNano:"-5",attributes:[{key:"event_type",value:{stringValue:"join_versions"}}],body:{stringValue:$b}},
+      {timeUnixNano:"nan",attributes:[{key:"event_type",value:{stringValue:"join_versions"}}],body:{stringValue:$b}},
+      {timeUnixNano:"99999999999999999999999",attributes:[{key:"event_type",value:{stringValue:"join_versions"}}],body:{stringValue:$b}}]}]}]}'
+    rec 1 "A@5.9.111.215:31337 (@ 0)" 0.2.176 join_versions "$(gw '{"legacy_intro":{"0.2.158":6}}')"
+} > "$TMP/ts.jsonl"
+out=$(bash "$SCRIPT" 0.2.170 "$TMP/ts.jsonl" 2>/dev/null); rc=$?
+check "future, negative, nan and absurd timestamps are skipped and counted, run survives" "$rc" 0
+check "four bad timestamps counted" "$(grep -P '^SUMMARY\tfloor' <<<"$out" | cut -f6)" skipped_records_bad_timestamp=4
+check "only the sane record is counted" "$(summary below_floor_handshakes)" $'min=6\tmax=6'
+# Records with no @ in the peer_id share the "?" address; they are not duplicate hours.
+{
+    rec 1 "nopeer-a" 0.2.176 join_versions "$(gw '{"legacy_intro":{"0.2.158":6}}')"
+    rec 1 "nopeer-b" 0.2.176 join_versions "$(gw '{"legacy_intro":{"0.2.158":6}}')"
+} > "$TMP/noat.jsonl"
+out=$(bash "$SCRIPT" 0.2.170 "$TMP/noat.jsonl" 2>/dev/null)
+check "records without an address are not duplicate hours" \
+    "$(grep -P '^SUMMARY\tfloor' <<<"$out" | cut -f8)" duplicate_reporter_hours=0
+# The share never prints as 0% when something is below the floor.
+rec 1 "A@g:1 (@ 0)" 0.2.176 join_versions "$(gw '{"legacy_intro":{"0.2.158":"<5","0.2.176":100000,"0.2.175":100000}}')" > "$TMP/tiny.jsonl"
+out=$(bash "$SCRIPT" 0.2.170 "$TMP/tiny.jsonl" 2>/dev/null)
+check "a tiny non-zero share is not printed as 0%" "$(summary below_share_of_handshakes | cut -f1)" "min=<0.001%"
 
 # --- arguments and read errors ----------------------------------------------------
 bash "$SCRIPT" 0.2 "$TMP/log.jsonl" >/dev/null 2>&1; check "bad floor is refused" "$?" 2
@@ -163,7 +204,13 @@ check "service version shown for the flat reporter" \
     "$(awk -F'\t' '/^X@5.9.111.215:31337/{print $2}' <<<"$out")" 0.2.176
 gzip -c "$TMP/flat.jsonl" > "$TMP/flat.jsonl.gz"
 out=$(bash "$SCRIPT" 0.2.170 "$TMP/flat.jsonl.gz" "$TMP/log.jsonl" 2>/dev/null)
-check "a .gz archive file and a raw log can be mixed" "$(grep -c '^span' <<<"$out")" 1
+check "a .gz archive file and a raw log can be mixed (records from both)" "$(grep '^span' <<<"$out" | cut -f4)" records=5
+cp "$TMP/flat.jsonl.gz" "$TMP/flat-no-extension"
+out=$(bash "$SCRIPT" 0.2.170 "$TMP/flat-no-extension" 2>/dev/null)
+check "gzip is detected by its magic bytes, not the file name" "$(summary below_floor_handshakes)" $'min=18\tmax=18'
+cp "$TMP/flat.jsonl" "$TMP/plain.jsonl.gz"
+out=$(bash "$SCRIPT" 0.2.170 "$TMP/plain.jsonl.gz" 2>/dev/null)
+check "a plain file named .gz is read as plain" "$(summary below_floor_handshakes)" $'min=18\tmax=18'
 
 # --- reporter filter is an exact address match -------------------------------------
 {
@@ -189,6 +236,8 @@ out=$(bash "$SCRIPT" 0.2.170 "$TMP/dup.jsonl" 2>"$TMP/err")
 check "two records from one reporter in one hour are counted as a duplicate hour" \
     "$(grep -P '^SUMMARY\tfloor' <<<"$out" | cut -f8)" duplicate_reporter_hours=1
 check "and warned about on stderr" "$(grep -c '^warning:' "$TMP/err")" 1
+out=$(bash "$SCRIPT" --reporter 5.9.111.215:31337 0.2.170 "$TMP/dup.jsonl" 2>/dev/null); rc=$?
+check "with --reporter a duplicate hour exits 4" "$rc" 4
 
 # --- malformed uploader records do not abort the run ----------------------------------
 {

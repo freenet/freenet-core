@@ -1964,6 +1964,19 @@ impl TelemetryWorker {
     }
 }
 
+/// The OTLP batch the reporter would upload for one standalone event. Lets
+/// other modules' tests run a consumer of the collector log (for example
+/// `scripts/gateway_joins_below_floor.sh`) on the real envelope instead of a
+/// hand-written copy that would keep passing after a rename here.
+#[cfg(test)]
+pub(crate) fn otlp_batch_for_standalone_event(
+    event_type: &str,
+    peer_id: &str,
+    event_data: serde_json::Value,
+) -> serde_json::Value {
+    to_otlp_logs(&[standalone_event(event_type, peer_id, event_data)])
+}
+
 fn to_otlp_logs(events: &[TelemetryEvent]) -> serde_json::Value {
     let log_records: Vec<serde_json::Value> = events
         .iter()

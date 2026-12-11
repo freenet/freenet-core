@@ -1547,13 +1547,16 @@ Before raising it:
       /mnt/media/freenet-telemetry/logs.jsonl /mnt/media/freenet-telemetry/logs-*.jsonl
   ```
 
-  The raw logs hold about 35 hours (20 rotated files of about 5 GB, about 70 GB
-  a day); reading them all takes on the order of an hour at this priority. For
-  longer history use the shadow archive, which has carried `join_versions` since
-  2026-12-10 (admin 7ef0482). Each `shadow-*.jsonl.gz` is about 20 MB, covers one
-  rotated raw file (an hour or two), and reads in about 1.5 seconds, so a week
-  is about a minute. Name the files with a date glob; the script decompresses
-  names ending in `.gz`:
+  The raw logs hold about 35 hours (21 rotated files of about 5 GB, about 70 GB
+  a day); reading them all takes on the order of an hour at this priority. Run
+  the commands from the repository root, in bash (in fish an unmatched glob is
+  an error). The shadow archive keeps `join_versions` longer, but it is young:
+  it holds `join_versions` only from the `shadow-2026-12-10T19-58-54.655` file
+  onward (admin 7ef0482), so at first it is shorter than the raw logs, and it
+  grows by about 12 files a day. Each `shadow-*.jsonl.gz` is about 20 MB, covers
+  one rotated raw file (an hour or two), and reads in about 2.4 seconds, so a
+  week is about 3.5 minutes. The script decompresses gzip input (detected by its
+  first two bytes). Replace the date glob below with the range you want:
 
   ```bash
   sudo nice -n 19 scripts/gateway_joins_below_floor.sh \
@@ -1561,11 +1564,14 @@ Before raising it:
       /mnt/media/freenet-telemetry-shadow/shadow-2026-12-1*.jsonl.gz
   ```
 
-  Archived records written before the extractor kept the OTLP `resource`
-  (before 2026-12-10, admin 614fdc8) carry no reporter version, so the script
-  cannot resolve their `older` and `newer`: they stay in the unresolved lines.
-  The two sources overlap in time; use one at a time, or the same handshakes
-  count twice.
+  Archived records carry the OTLP `resource` (and so the reporter's version)
+  only in files extracted after admin 614fdc8 (2026-12-10 23:05 UTC); as of
+  2026-12-10 no archived file does. A record without it cannot have its `older`
+  and `newer` resolved: they stay in the unresolved lines, and a floor inside a
+  gateway's window then reads as unresolved rather than as below. The flat
+  with-`resource` path is tested only on fixtures until such files exist. The
+  two sources overlap in time; use one at a time, or the same handshakes count
+  twice.
 
   Read the output in this order:
 
@@ -1588,9 +1594,20 @@ Before raising it:
     100000) or `"<5"` and counts them (`skipped_invalid_cells`, which also
     counts a transport value that is not an object); it warns on stderr, and
     shows `duplicate_reporter_hours`, when one address has more than one record
-    in the same clock hour (a gateway reports once an hour); and it counts
-    unparseable lines and records without a timestamp. Treat any of these, or a
-    reporter row you do not recognise, as a reason to look, not as data.
+    in the same clock hour (a gateway reports once an hour). It also rejects
+    what the emitter cannot produce and counts it: a transport other than
+    `legacy_intro` or `native`, an exact version label outside the reporter's
+    window (its own series back 31 patches, or an earlier series) when the
+    reporter's version is known, a timestamp that is not positive or is more
+    than 5 minutes ahead of the clock, and unparseable lines. With `--reporter`,
+    any of `skipped_invalid_cells`, `skipped_records_bad_timestamp` or
+    `duplicate_reporter_hours` above zero makes the script exit 4 after printing:
+    the counts are then not the gateways' alone and must not be used. A
+    `--reporter` that matched no record is warned about. These checks catch
+    records a real gateway could not have written; a forgery that copies a real
+    record's shape under a gateway's address still passes, because the `peer_id`
+    is self-declared. Treat a reporter row you do not recognise as a reason to
+    look, not as data.
   - **The counts.** `below_floor_handshakes` is what the new floor would cut;
     `at_or_above_handshakes` is what it keeps; `below_share_of_handshakes` is
     the share cut, as a minimum and a maximum. The share leaves out `unknown`

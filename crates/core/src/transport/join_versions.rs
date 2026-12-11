@@ -613,6 +613,14 @@ mod tests {
         out
     }
 
+    fn counts_for(r: VersionRef, pairs: &[((u8, u8, u16), u64)]) -> BucketCounts {
+        let mut out = [0; BUCKET_SLOTS];
+        for (version, count) in pairs {
+            out[version_bucket(r, Some(*version)).slot()] += count;
+        }
+        out
+    }
+
     #[test]
     fn gateway_counts_below_five_are_suppressed_and_zeros_omitted() {
         let mut joins = [[0; BUCKET_SLOTS]; JoinTransport::ALL.len()];
@@ -717,34 +725,41 @@ mod tests {
             return;
         }
 
+        // The reporter's own version is what the real envelope carries as
+        // `service.version`: this crate's version.
+        let own_version = env!("CARGO_PKG_VERSION");
+        let own: Vec<u16> = own_version
+            .split('.')
+            .map(|p| p.parse().expect("numeric version"))
+            .collect();
+        let me = VersionRef {
+            own: (own[0] as u8, own[1] as u8, own[2]),
+            floor: (own[0] as u8, own[1] as u8, own[2] - 20),
+        };
+        assert!(me.own.2 >= 60, "the fixture needs room below the own patch");
+        let patch = |back: u16| (me.own.0, me.own.1, me.own.2 - back);
         let mut joins = [[0; BUCKET_SLOTS]; JoinTransport::ALL.len()];
-        joins[JoinTransport::LegacyIntro.index()] = counts(&[
-            ((0, 2, 157), 1),
-            ((0, 2, 156), 9),
-            ((0, 2, 100), 12),
-            ((9, 9, 9), 6),
-        ]);
+        joins[JoinTransport::LegacyIntro.index()] = counts_for(
+            me,
+            &[
+                (patch(0), 1),
+                (patch(1), 9),
+                (patch(50), 12), // older: outside the 32-patch window
+                ((9, 9, 9), 6),  // newer
+            ],
+        );
         joins[JoinTransport::LegacyIntro.index()][UNKNOWN_SLOT] = 2;
-        joins[JoinTransport::Native.index()] = counts(&[((0, 2, 157), 7)]);
-        let body = join_versions_json(OWN, Some(&joins), &[0; BUCKET_SLOTS]).to_string();
+        joins[JoinTransport::Native.index()] = counts_for(me, &[(patch(0), 7)]);
+        let body = join_versions_json(me, Some(&joins), &[0; BUCKET_SLOTS]);
 
-        // The envelope `to_otlp_logs` writes: the resource carries
-        // `service.version`, the record carries `event_type` and `peer_id`.
-        let own_version = format!("{}.{}.{}", OWN.own.0, OWN.own.1, OWN.own.2);
-        let envelope = serde_json::json!({"resourceLogs": [{
-            "resource": {"attributes": [
-                {"key": "service.name", "value": {"stringValue": "freenet-peer"}},
-                {"key": "service.version", "value": {"stringValue": own_version}},
-            ]},
-            "scopeLogs": [{"scope": {"name": "freenet.telemetry"}, "logRecords": [{
-                "timeUnixNano": "1796930580837000000",
-                "attributes": [
-                    {"key": "event_type", "value": {"stringValue": JOIN_VERSIONS_EVENT_TYPE}},
-                    {"key": "peer_id", "value": {"stringValue": "gw@5.9.111.215:31337 (@ 0.5)"}},
-                ],
-                "body": {"stringValue": body},
-            }]}],
-        }]});
+        // The envelope the telemetry reporter really uploads, with numeric
+        // `timeUnixNano`, the `peer_id` and `event_type` attributes and the
+        // resource's `service.version`.
+        let envelope = crate::tracing::telemetry::otlp_batch_for_standalone_event(
+            JOIN_VERSIONS_EVENT_TYPE,
+            "gw@5.9.111.215:31337 (@ 0.5)",
+            body,
+        );
         let dir = tempfile::tempdir().expect("tempdir");
         let log = dir.path().join("logs.jsonl");
         std::fs::write(&log, format!("{envelope}\n")).expect("write log");
@@ -768,16 +783,16 @@ mod tests {
                 .unwrap_or_else(|| panic!("no SUMMARY line {key}"))
                 .to_string()
         };
-        let own_floor = own_version.as_str();
+        let own_floor = own_version;
         assert_eq!(
             summary(own_floor, "below_floor_handshakes"),
             "SUMMARY\tbelow_floor_handshakes\tmin=21\tmax=21",
-            "0.2.156 (9) plus older (12, below because the floor is in the window)"
+            "own-1 (9) plus older (12, below because the floor is in the window)"
         );
         assert_eq!(
             summary(own_floor, "at_or_above_handshakes"),
             "SUMMARY\tat_or_above_handshakes\tmin=14\tmax=17",
-            "0.2.157 small cell, newer, and the native join"
+            "own small cell, newer, and the native join"
         );
         assert_eq!(
             summary(own_floor, "unknown_handshakes"),
@@ -787,9 +802,9 @@ mod tests {
         // The older/newer boundary is the start of the exact window,
         // `own - (EXACT_WINDOW - 1)`: at that floor `older` is below it, one
         // patch lower it is unresolved.
-        let window_start = OWN.own.2 - (EXACT_WINDOW - 1);
-        let at_start = format!("{}.{}.{}", OWN.own.0, OWN.own.1, window_start);
-        let before_start = format!("{}.{}.{}", OWN.own.0, OWN.own.1, window_start - 1);
+        let window_start = me.own.2 - (EXACT_WINDOW - 1);
+        let at_start = format!("{}.{}.{}", me.own.0, me.own.1, window_start);
+        let before_start = format!("{}.{}.{}", me.own.0, me.own.1, window_start - 1);
         assert_eq!(
             summary(&at_start, "below_floor_handshakes"),
             "SUMMARY\tbelow_floor_handshakes\tmin=12\tmax=12"
