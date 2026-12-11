@@ -25,7 +25,7 @@ use std::{
 };
 use tokio::{select, time::timeout};
 use tokio_tungstenite::connect_async;
-use tracing::{error, info};
+use tracing::info;
 
 static RNG: LazyLock<Mutex<rand::rngs::StdRng>> = LazyLock::new(|| {
     use rand::SeedableRng;
@@ -808,8 +808,20 @@ async fn test_connection_drop_error_notification() -> anyhow::Result<()> {
     }
     .boxed_local();
 
-    // Main test logic
-    let test = tokio::time::timeout(Duration::from_secs(90), async move {
+    // Once the peer has shut down, its future must not end the test: the
+    // assertions below run only after the gateway notices the vanished peer
+    // (#6788). Before this, the `select!` arm for the peer won right after the
+    // drop and the test passed without ever checking the response.
+    let peer = async move {
+        let Err(e) = peer.await;
+        info!("Peer node stopped: {e}");
+        std::future::pending::<()>().await
+    }
+    .boxed_local();
+
+    // Main test logic. The deadline covers startup (15 s), the drop (2 s) and
+    // the response window below.
+    let test = tokio::time::timeout(Duration::from_secs(360), async move {
         // Wait for nodes to start and connect
         info!("Waiting for nodes to start up and connect...");
         tokio::time::sleep(Duration::from_secs(15)).await;
@@ -851,8 +863,19 @@ async fn test_connection_drop_error_notification() -> anyhow::Result<()> {
 
         // The PUT may or may not succeed depending on timing, but we should get SOME response
         // The key is that we don't hang indefinitely.
+        //
+        // What answers the client, measured (#6788): the PUT's hop to the
+        // vanished peer times out ~15 s after the drop, then the originator's
+        // attempt runs to its 240 s `stream_stall` timeout and, since the
+        // gateway stored the contract itself, reports success (#5458). The
+        // gateway prunes the peer at its 120 s transport idle timeout, but no
+        // waiter is left to orphan-wake by then, so the #4313 orphan-wake path
+        // is not what this test reaches on loopback; it is covered by the
+        // `connection_lifecycle` unit tests. ~258 s from drop to response; the
+        // window leaves margin for a loaded runner, and the test's nextest
+        // slow-timeout is raised to match in `.config/nextest.toml`.
         info!("Waiting for response after connection drop...");
-        let response_result = timeout(Duration::from_secs(30), client.recv()).await;
+        let response_result = timeout(Duration::from_secs(300), client.recv()).await;
 
         // Whatever response (or error) the client gets, it MUST NOT carry the
         // FORBIDDEN_MARKER: an orphan-wake closing the waiter channel must
@@ -900,18 +923,10 @@ async fn test_connection_drop_error_notification() -> anyhow::Result<()> {
 
     // Run gateway, peer, and test concurrently
     select! {
-        _ = gateway => {
-            error!("Gateway exited unexpectedly");
-            Ok(())
+        result = gateway => {
+            anyhow::bail!("Gateway exited before the test finished: {result:?}")
         }
-        _ = peer => {
-            // KNOWN GAP (#6788): the peer future completes right after the
-            // drop, so this arm wins and the test passes before the response
-            // and FORBIDDEN_MARKER assertions above ever run. Waiting for them
-            // instead takes ~250 s, because the gateway only notices a
-            // silently vanished peer after the 120 s connection idle timeout.
-            Ok(())
-        }
+        _ = peer => unreachable!("the peer future never completes"),
         result = test => {
             result??;
             tokio::time::sleep(Duration::from_secs(1)).await;
