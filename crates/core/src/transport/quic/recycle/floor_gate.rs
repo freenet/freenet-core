@@ -50,7 +50,10 @@
 //!    Freenet, so an address change (Wi-Fi to cellular) ends the connection
 //!    and the next one starts fresh; a lasting rise on the same addresses
 //!    (a route change) is the remaining case, a known limit shared with the
-//!    loss gate (see `a_lasting_rtt_rise_is_not_learned`). A queue that
+//!    loss gate (see `a_lasting_rtt_rise_is_not_learned`). For the same
+//!    reason one spuriously low round median moves the reference for good;
+//!    a round is judged on the median of its samples, which makes that
+//!    unlikely. A queue that
 //!    already stands when the connection starts has no lower median to
 //!    compare with and is not detected (see the
 //!    `a_queue_standing_from_the_start_is_not_detected` test): its overflow

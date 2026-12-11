@@ -4091,8 +4091,7 @@ pub struct NetworkArgs {
     /// node may carry data on QUIC (`transport-quic` prefer with a data share
     /// above 0). Unset means the default (10). 0 turns FloorGate off, and so
     /// does a value that cannot be read (`off`, `false`, `-1`, `100%`, or an
-    /// empty `FREENET_QUIC_FLOOR_GATE_PERCENT=`, which is read as set but
-    /// empty), with a warning in the log.
+    /// empty string), with a warning in the log.
     #[arg(
         long = "quic-floor-gate-percent",
         env = "FREENET_QUIC_FLOOR_GATE_PERCENT",

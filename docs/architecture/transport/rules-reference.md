@@ -1909,8 +1909,9 @@ much loss to Cubic. Mechanism:
   known limit shared with the loss gate. A queue already standing at the
   connection's first round is not detected; its drops read as random loss,
   bounded by the 6% cap and the per-round budget.
-- Units: sent and lost are read as full-size datagrams (bytes / MTU, sent at
-  the MTU in force when it was sent). quinn calls on_sent for every datagram,
+- Units: sent and lost are read as full-size datagrams (bytes / MTU; sent at
+  the MTU in force when it was sent, lost at the MTU in force when the loss is
+  reported, so across an MTU change they can differ for about a round trip). quinn calls on_sent for every datagram,
   ACK-only ones included, while lost bytes and acknowledgements cover
   ack-eliciting packets only; an average of on_sent sizes made one lost
   1200 B datagram count as up to ~20 packets after a receive-heavy spell. A
