@@ -406,9 +406,13 @@ impl ReportCommand {
     }
 
     fn collect_config(&self, config_dir: &Path) -> Option<String> {
+        // The node's file in the given config dir: the service's shared
+        // file, or `freenet local`'s own when there is no service (#6779).
+        if let Some(content) = super::open_link::node_config_content(config_dir) {
+            return Some(content);
+        }
         // Try standard config locations
         let config_paths = [
-            Some(config_dir.join("config.toml")),
             dirs::config_dir().map(|p| p.join("freenet").join("config.toml")),
             dirs::home_dir().map(|p| p.join(".config").join("freenet").join("config.toml")),
         ];
@@ -1648,6 +1652,40 @@ mod tests {
         command
             .upload_report_with(&sample_report(), reqwest::Client::builder().no_proxy())
             .await
+    }
+
+    /// #6779: on a machine that has only run `freenet local`, the report
+    /// collects the local node's own config, so its port is probed.
+    #[test]
+    fn collect_config_reads_the_local_file_without_a_shared_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join(freenet::config::LOCAL_CONFIG_SUBDIR);
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(
+            local.join("config.toml"),
+            "mode = \"local\"\nws-api-port = 7510\n",
+        )
+        .unwrap();
+        let command = ReportCommand {
+            local: None,
+            message: None,
+            no_message: true,
+            server: String::new(),
+            yes: false,
+        };
+        let content = command
+            .collect_config(dir.path())
+            .expect("the local file is collected");
+        assert!(content.contains("ws-api-port = 7510"), "{content}");
+
+        // With a service's shared file present, that one is collected.
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "mode = \"network\"\nws-api-port = 7509\n",
+        )
+        .unwrap();
+        let content = command.collect_config(dir.path()).unwrap();
+        assert!(content.contains("ws-api-port = 7509"), "{content}");
     }
 
     /// The upload reads its reply through the cap. Leading whitespace is valid

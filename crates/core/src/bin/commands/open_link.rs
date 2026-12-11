@@ -318,6 +318,14 @@ fn default_config_dir() -> Option<PathBuf> {
     }
 }
 
+/// Whether a `config.toml` body says `mode = "local"`.
+fn mode_is_local(content: &str) -> bool {
+    toml::from_str::<toml::Value>(content)
+        .ok()
+        .and_then(|v| v.get("mode").and_then(|m| m.as_str().map(|m| m == "local")))
+        .unwrap_or(false)
+}
+
 /// `ws-api-port` from a `config.toml` body, if present and valid.
 fn port_from_config_toml(content: &str) -> Option<u16> {
     let value: toml::Value = toml::from_str(content).ok()?;
@@ -326,15 +334,40 @@ fn port_from_config_toml(content: &str) -> Option<u16> {
 }
 
 /// The port the local node serves its HTTP API on: `ws-api-port` from the
-/// config in `config_dir` (or the default config directory), else
-/// [`DEFAULT_PORT`].
+/// config in `config_dir` (or the default config directory, see
+/// [`node_config_content`]), else [`DEFAULT_PORT`].
 pub fn configured_port(config_dir: Option<&Path>) -> u16 {
-    config_dir
+    let Some(dir) = config_dir
         .map(Path::to_path_buf)
         .or_else(default_config_dir)
-        .and_then(|dir| std::fs::read_to_string(dir.join("config.toml")).ok())
+    else {
+        return DEFAULT_PORT;
+    };
+    node_config_content(&dir)
         .and_then(|content| port_from_config_toml(&content))
         .unwrap_or(DEFAULT_PORT)
+}
+
+/// The `config.toml` of the node running on this machine, from config
+/// directory `dir`. The shared `config.toml` is the installed service's. The
+/// local node's own file (#6779) is read instead when there is no shared
+/// file, or when the shared one is a `mode = "local"` file an older
+/// `freenet local` left behind (no service has written it). `None` when
+/// neither can be read.
+pub fn node_config_content(dir: &Path) -> Option<String> {
+    let local_file = dir
+        .join(freenet::config::LOCAL_CONFIG_SUBDIR)
+        .join("config.toml");
+    match std::fs::read_to_string(dir.join("config.toml")) {
+        Ok(content) if mode_is_local(&content) => {
+            std::fs::read_to_string(&local_file).ok().or(Some(content))
+        }
+        Ok(content) => Some(content),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::read_to_string(&local_file).ok()
+        }
+        Err(_) => None,
+    }
 }
 
 /// Whether a Freenet node answers on `127.0.0.1:<port>`, polling until `wait`
@@ -1014,6 +1047,40 @@ mod tests {
         assert_eq!(configured_port(Some(dir.path())), 7777);
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(configured_port(Some(empty.path())), DEFAULT_PORT);
+    }
+
+    /// #6779: `freenet local` keeps its config in `local/`. With no shared
+    /// file (only `freenet local` has run) its port is used; with one, the
+    /// service's port wins even when the shared file names no port.
+    #[test]
+    fn configured_port_reads_the_local_file_only_without_a_shared_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join(freenet::config::LOCAL_CONFIG_SUBDIR);
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("config.toml"), "ws-api-port = 7510\n").unwrap();
+        assert_eq!(configured_port(Some(dir.path())), 7510);
+
+        std::fs::write(dir.path().join("config.toml"), "mode = \"network\"\n").unwrap();
+        assert_eq!(configured_port(Some(dir.path())), DEFAULT_PORT);
+
+        // A shared file an older `freenet local` left behind is not the
+        // service's: the local node's current port wins.
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "mode = \"local\"\nws-api-port = 7600\n",
+        )
+        .unwrap();
+        assert_eq!(configured_port(Some(dir.path())), 7510);
+
+        // That leftover file before any upgraded `freenet local` has run (no
+        // `local/` yet): its own port is the one in use.
+        let upgraded = tempfile::tempdir().unwrap();
+        std::fs::write(
+            upgraded.path().join("config.toml"),
+            "mode = \"local\"\nws-api-port = 7600\n",
+        )
+        .unwrap();
+        assert_eq!(configured_port(Some(upgraded.path())), 7600);
     }
 
     #[test]

@@ -57,7 +57,8 @@ refused. The node also refuses to serve web app and dashboard pages for a
 
 ## Keep the flag in the invocation
 
-A node persists its resolved configuration to `config.toml` on every boot. That
+A node persists its resolved configuration to `config.toml` (`local/config.toml`
+under the config directory for `freenet local`) on every boot. That
 means a wildcard or loopback `ws-api-address` sitting in that file is just as
 likely to be the node's own past output as your choice, and the two are
 indistinguishable by value. So those values are **re-derived on every boot**
@@ -106,7 +107,7 @@ Three messages, all after the logger is up:
 
 ## Rolling back
 
-The narrowed `ws-api-address` stays in `config.toml`. An older binary reads it
+The narrowed `ws-api-address` stays in the node's `config.toml`. An older binary reads it
 as an explicit choice, so a rolled-back node comes back loopback-only and has no
 message explaining why. Nothing fails to parse — no key changed — but the
 previous reachability is not restored automatically. Add `--ws-api-address ::`
