@@ -67,6 +67,22 @@ pub struct ContractSubscription {
     pub has_client_subscriptions: bool,
 }
 
+/// One peer's place in a contract's subscription tree (#6579).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubscriptionLink {
+    /// Downstream subscribers registered here.
+    pub downstream: usize,
+    /// Upstream peers recorded for the contract.
+    pub upstream: usize,
+    /// Whether the renewal loop's gate (`reconcile_wants_renewal`) would renew
+    /// this peer's lease toward the key.
+    pub renews_toward_key: bool,
+    /// Whether this peer is the contract's subscription root.
+    pub is_root: bool,
+    /// Whether this peer holds a live subscription lease.
+    pub subscribed: bool,
+}
+
 /// A snapshot of a peer's complete subscription topology.
 #[derive(Debug, Clone)]
 pub struct TopologySnapshot {
@@ -111,6 +127,10 @@ pub struct TopologySnapshot {
     /// when the `OpManager` was not attached at snapshot time. See
     /// `Ring::stale_advertisement_count`.
     pub stale_advertisements: Option<usize>,
+    /// This peer's place in each snapshotted contract's subscription tree,
+    /// read from its live `OpManager` (#6579). Empty when the `OpManager` was
+    /// not attached at snapshot time.
+    pub subscription_links: HashMap<ContractInstanceId, SubscriptionLink>,
 }
 
 impl TopologySnapshot {
@@ -126,6 +146,7 @@ impl TopologySnapshot {
             orphan_interest_contracts: None,
             reconcile_contracts_dropped: None,
             stale_advertisements: None,
+            subscription_links: HashMap::new(),
         }
     }
 

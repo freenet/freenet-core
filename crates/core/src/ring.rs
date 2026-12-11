@@ -4118,6 +4118,41 @@ impl Ring {
     ///
     /// This task only runs when `CURRENT_NETWORK_NAME` is set (i.e., during SimNetwork tests).
     /// It allows SimNetwork to validate subscription topology by querying the global registry.
+    /// Each snapshotted contract's place in its subscription tree, read from
+    /// the live `OpManager` (#6579). Empty when it is not attached.
+    #[cfg(any(test, feature = "testing"))]
+    fn subscription_links_for_snapshot(
+        &self,
+        snapshot: &topology_registry::TopologySnapshot,
+    ) -> HashMap<ContractInstanceId, topology_registry::SubscriptionLink> {
+        let Some(op_manager) = self.upgrade_op_manager() else {
+            return HashMap::new();
+        };
+        snapshot
+            .contracts
+            .iter()
+            .map(|(id, sub)| {
+                let key = &sub.contract_key;
+                let upstream = op_manager
+                    .interest_manager
+                    .get_interested_peers(key)
+                    .into_iter()
+                    .filter(|(_, interest)| interest.is_upstream)
+                    .count();
+                (
+                    *id,
+                    topology_registry::SubscriptionLink {
+                        downstream: self.downstream_subscriber_peers(key).len(),
+                        upstream,
+                        renews_toward_key: op_manager.reconcile_wants_renewal(key),
+                        is_root: self.is_subscription_root(key),
+                        subscribed: self.is_subscribed(key),
+                    },
+                )
+            })
+            .collect()
+    }
+
     #[cfg(any(test, feature = "testing"))]
     async fn register_topology_snapshots_periodically(
         ring: Arc<Self>,
@@ -4171,6 +4206,7 @@ impl Ring {
             snapshot.connection_count = ring.connection_manager.connection_count();
             snapshot.orphan_interest_contracts = ring.orphan_interest_contract_count();
             snapshot.stale_advertisements = ring.stale_advertisement_count();
+            snapshot.subscription_links = ring.subscription_links_for_snapshot(&snapshot);
             snapshot.reconcile_contracts_dropped = ring
                 .upgrade_op_manager()
                 .map(|op| op.interest_manager.reconcile_contracts_dropped_total());
@@ -7784,6 +7820,7 @@ impl Ring {
         snapshot.connection_count = self.connection_manager.connection_count();
         snapshot.orphan_interest_contracts = self.orphan_interest_contract_count();
         snapshot.stale_advertisements = self.stale_advertisement_count();
+        snapshot.subscription_links = self.subscription_links_for_snapshot(&snapshot);
         snapshot.reconcile_contracts_dropped = self
             .upgrade_op_manager()
             .map(|op| op.interest_manager.reconcile_contracts_dropped_total());
