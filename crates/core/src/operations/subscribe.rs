@@ -1118,9 +1118,9 @@ pub(crate) async fn register_downstream_subscriber_if_hosted(
 ///    match) register NOTHING and return, as in step 2.
 /// 4. On success: register the requester as our downstream subscriber, install
 ///    the local subscription lease (`ring.subscribe`) so we become a real host
-///    kept fresh in the update mesh (piece D: chain hops are real hosts; a
-///    local hit the renewal loop will renew only installs a lease when none is
-///    live, see `register_host`), clear
+///    kept fresh in the update mesh (piece D: chain hops are real hosts). A
+///    local hit does not extend a live lease that the renewal loop will renew
+///    toward the key (see `register_host`). Then clear
 ///    the pending-subscribe backoff, and announce hosting (idempotent backstop).
 ///
 /// Returns [`HostFormation::Registered`] when the requester was registered,
@@ -1311,18 +1311,22 @@ async fn register_host(
         pending.broadcast_removals(op_manager).await;
         return Err(UnadmittedCause::EvictedDuringRegistration);
     }
-    // A local hit (`upstream_peer` None) contacted no upstream. When the
-    // renewal loop is meant to renew this contract toward the key (its strict
-    // gate, `reconcile_wants_renewal`), the hit must not extend our lease:
-    // downstream renewals would keep it out of the renewal window, this host
-    // would never renew toward the key, and its part of the mesh would stay
-    // cut off from the holders nearer the key (#6579, #5892). A host the gate
-    // would not renew keeps extending here as before, because the renewal
-    // loop will not renew it and the lease would otherwise lapse while it
-    // serves this downstream. See `HostingManager::subscribe_without_upstream`.
-    if upstream_peer.is_none() && op_manager.reconcile_wants_renewal(&key) {
-        op_manager.ring.subscribe_without_upstream(key);
-    } else {
+    // A local hit (`upstream_peer` None) contacted no upstream, so when this
+    // host holds a live lease that the renewal loop will renew toward the key
+    // (its strict gate, `reconcile_wants_renewal`), the hit leaves the lease
+    // alone. Extending it on each downstream renewal (about every 6 minutes
+    // against an 8-minute lease) kept it out of the renewal window, so the
+    // host never renewed toward the key and its part of the update mesh
+    // stayed cut off from the holders nearer the key (#6579, #5892). With no
+    // live lease, a hit installs one as before. A host the gate would not
+    // renew (its downstreams are no farther from the key) also extends as
+    // before: the loop will not renew it, so its lease would otherwise lapse
+    // while it serves them. The gate is evaluated only when a live lease
+    // exists, so most hits skip its state-store read.
+    let leave_live_lease = upstream_peer.is_none()
+        && op_manager.ring.is_subscribed(&key)
+        && op_manager.reconcile_wants_renewal(&key);
+    if !leave_live_lease {
         op_manager.ring.subscribe(key);
     }
     // A ring upstream answered this forwarded subscribe and is still

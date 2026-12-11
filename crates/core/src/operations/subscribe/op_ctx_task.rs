@@ -6035,8 +6035,8 @@ mod bootstrap_subscription_tests {
 
     /// Codex's scenario: an unrepaired provisional lease kept alive by other
     /// `ring.subscribe` calls (a forwarded host-formation does this on every
-    /// downstream renewal) keeps its mark well past a lease duration, so the renewal loop
-    /// keeps attempting the upstream re-subscribe through the ring at the
+    /// downstream renewal) keeps its mark well past a lease duration, so the
+    /// renewal loop keeps attempting the upstream re-subscribe through the ring at the
     /// retry cadence. The first ring peer that answers `Subscribed` repairs it.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn kept_alive_provisional_lease_keeps_retrying_until_repaired() {
@@ -6091,8 +6091,8 @@ mod bootstrap_subscription_tests {
         assert!(op_manager.ring.is_subscription_provisional(&key));
         assert_eq!(add_ring_peer(&op_manager, 31001), ring_peer);
 
-        // Twelve minutes, well past one 8-minute lease, with host-formation
-        // refreshing the lease every minute and every ring attempt failing.
+        // Twelve minutes, well past one 8-minute lease, with a forwarded
+        // host-formation refreshing the lease every minute and every ring attempt failing.
         let started = tokio::time::Instant::now();
         let mut evaluations = Vec::new();
         for _ in 0..12 {
