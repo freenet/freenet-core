@@ -907,6 +907,10 @@ pub(crate) struct QuicPath {
     udp_fallback: bool,
     /// Send timeouts while nothing is acknowledged ([`route::StallCount`]).
     stall: parking_lot::Mutex<route::StallCount>,
+    /// When the path was built, on the path's clock: the stall close reports
+    /// the path's age, which tells a path that never worked from one that
+    /// stopped.
+    built_at: u64,
     /// Set while the acknowledgement watch sees a dark episode
     /// (`recycle::WatchShared::dark`), read by the stall close.
     dark: Arc<std::sync::atomic::AtomicBool>,
@@ -1248,6 +1252,7 @@ impl QuicPath {
                 ended_as_data_path,
                 udp_fallback: limits.effective_udp_fallback(),
                 stall: parking_lot::Mutex::new(stall),
+                built_at,
                 dark,
                 long_dark_at,
                 quiet: Arc::default(),

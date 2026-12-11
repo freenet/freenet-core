@@ -189,6 +189,10 @@ pub(crate) struct OpManager {
     /// and before `maybe_subscribe_child` on client PUTs) or by `put_contract`
     /// bounded by handler timeouts, and removed unconditionally on drop.
     inflight_puts: Arc<DashMap<ContractInstanceId, InflightPutEntry>>,
+    /// Per-client bound on concurrent streaming client PUTs (#6679). Per node,
+    /// so simulated nodes in one process do not share permits.
+    pub(crate) client_put_admission:
+        Arc<crate::client_events::client_put_admission::ClientPutAdmission>,
     /// Monotonic counter incremented on every `notify_contract_stored` call
     /// (#6513) so `wait_for_inflight_put_for_relay` detects a PUT that both
     /// started and finished storing during poll 1 at two atomic loads cost.
@@ -489,6 +493,7 @@ impl Clone for OpManager {
             is_gateway: self.is_gateway,
             contract_waiters: self.contract_waiters.clone(),
             inflight_puts: self.inflight_puts.clone(),
+            client_put_admission: self.client_put_admission.clone(),
             contract_store_seq: self.contract_store_seq.clone(),
             neighbor_hosting: self.neighbor_hosting.clone(),
             payload_mix: self.payload_mix.clone(),
@@ -578,6 +583,20 @@ struct InflightPutEntry {
 pub(crate) struct InflightPutGuard {
     inflight_puts: Arc<DashMap<ContractInstanceId, InflightPutEntry>>,
     instance_id: ContractInstanceId,
+    /// The client's streaming-PUT permit (#6679), when the PUT took one.
+    /// Riding on this guard releases it wherever the guard is dropped: before
+    /// the follow-up subscription, or when the driver ends.
+    client_put_permit: Option<crate::client_events::client_put_admission::ClientPutPermit>,
+}
+
+impl InflightPutGuard {
+    /// Hold `permit` until this guard is dropped.
+    pub(crate) fn hold_client_put_permit(
+        &mut self,
+        permit: crate::client_events::client_put_admission::ClientPutPermit,
+    ) {
+        self.client_put_permit = Some(permit);
+    }
 }
 
 impl Drop for InflightPutGuard {
@@ -1014,6 +1033,7 @@ impl OpManager {
             is_gateway,
             contract_waiters,
             inflight_puts: Arc::new(crate::util::compact_dashmap()),
+            client_put_admission: Arc::new(Default::default()),
             contract_store_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             neighbor_hosting,
             outbound_mix: Arc::new(
@@ -2388,6 +2408,7 @@ impl OpManager {
         InflightPutGuard {
             inflight_puts: self.inflight_puts.clone(),
             instance_id,
+            client_put_permit: None,
         }
     }
 
@@ -3209,8 +3230,19 @@ async fn garbage_cleanup_task(
     loop {
         crate::deterministic_select! {
             tx = new_transactions.recv() => {
-                if let Some(tx) = tx {
-                    ttl_set.insert(Reverse(tx));
+                match tx {
+                    Some(tx) => {
+                        ttl_set.insert(Reverse(tx));
+                    }
+                    // Every `OpManager` (each holds a sender) has been dropped,
+                    // so nothing is left to clean up for. `recv()` would return
+                    // `None` immediately on every later poll, so staying in the
+                    // loop would spin at 100% CPU (#6766). Stop the loop and
+                    // park below.
+                    None => {
+                        tracing::debug!("OpManager dropped; garbage cleanup loop ending (parking)");
+                        break;
+                    }
                 }
             },
             _ = tick.tick() => {
@@ -3427,6 +3459,11 @@ async fn garbage_cleanup_task(
             },
         }
     }
+    // Do NOT return: this task is registered with `BackgroundTaskMonitor`,
+    // whose `wait_for_any_exit` treats a clean return as a fatal "task exited
+    // unexpectedly". Per the #4292 convention a monitored task whose work has
+    // ended parks on a future that never completes and holds no CPU.
+    std::future::pending::<()>().await;
 }
 
 #[cfg(test)]
@@ -6571,6 +6608,50 @@ mod tests {
         );
     }
 
+    /// #6679: a client's streaming-PUT permit attached to a PUT driver's
+    /// in-flight guard is held exactly as long as the guard, so it is released
+    /// wherever the driver drops the guard (before a follow-up subscription,
+    /// or when the driver ends), and the client's next PUT can start.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn inflight_put_guard_holds_the_client_put_permit() {
+        use futures::FutureExt;
+
+        let (op_manager, _rx, _peers, _guards) =
+            crate::operations::route_attempt::driver_test_support::op_manager_with_peers(
+                "inflight-put-guard-permit",
+                1,
+            )
+            .await;
+        let admission = op_manager.client_put_admission.clone();
+        let client = crate::client_events::ClientId::next();
+        let cap = crate::client_events::client_put_admission::PER_CLIENT_STREAMING_PUTS;
+
+        let mut guards = Vec::new();
+        for i in 0..cap {
+            let mut guard = op_manager.track_inflight_put(ContractInstanceId::new([i as u8; 32]));
+            guard.hold_client_put_permit(
+                admission
+                    .acquire(client, ContractInstanceId::new([0xEE; 32]))
+                    .await
+                    .unwrap(),
+            );
+            guards.push(guard);
+        }
+        let mut next = Box::pin(admission.acquire(client, ContractInstanceId::new([0xEE; 32])));
+        assert!(
+            (&mut next).now_or_never().is_none(),
+            "the guards must keep their permits"
+        );
+
+        drop(guards.pop());
+        assert!(
+            next.now_or_never().is_some(),
+            "dropping a guard must release its permit"
+        );
+        drop(guards);
+        assert_eq!(admission.tracked_clients(), 0);
+    }
+
     /// `InflightPutGuard` refcounts concurrent PUTs for the same contract,
     /// isolates distinct contracts, removes the entry and closes its watch
     /// channel only when the last guard drops, and cleans up on panic (#6513).
@@ -7386,6 +7467,111 @@ mod tests {
         );
 
         op_manager.ring.trigger_shutdown();
+    }
+
+    /// #6766: once every `OpManager` (and so every `new_transactions`
+    /// sender) is dropped, `garbage_cleanup_task` must neither spin nor
+    /// return. Before the fix `recv()` returned `None` on every poll and the
+    /// loop never broke, so the task spun at 100% CPU. Returning instead
+    /// would trip `BackgroundTaskMonitor::wait_for_any_exit`, which treats a
+    /// clean return as a fatal exit (#4292), so the task must park.
+    ///
+    /// Spinning is detected with a paused clock: tokio advances it only when
+    /// no task is runnable, so the long `sleep` below completes only if the
+    /// cleanup task has stopped polling. A spinning task keeps the runtime
+    /// busy forever, so the runtime runs on its own thread and this thread
+    /// fails the test when it does not finish within the real-time limit.
+    #[test]
+    fn garbage_cleanup_task_parks_without_spinning_when_op_manager_is_dropped() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let runner = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("runtime");
+            let outcome = rt.block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let config_args = crate::config::ConfigArgs {
+                    id: Some("gc-parks-on-drop".to_string()),
+                    mode: Some(crate::contract::OperationMode::Local),
+                    config_paths: crate::config::ConfigPathsArgs {
+                        config_dir: Some(dir.path().to_path_buf()),
+                        data_dir: Some(dir.path().to_path_buf()),
+                        log_dir: Some(dir.path().to_path_buf()),
+                    },
+                    ..Default::default()
+                };
+                let node_config =
+                    crate::node::NodeConfig::new(config_args.build().await.expect("Config"))
+                        .await
+                        .expect("NodeConfig");
+
+                let (_notification_rx, notification_tx) =
+                    crate::node::event_loop_notification_channel();
+                let (ops_ch_channel, _ch_channel, _wait_for_event) =
+                    crate::contract::contract_handler_channel();
+                let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+                let (result_router_tx, _result_router_rx) = mpsc::channel(16);
+                let task_monitor =
+                    crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+                {
+                    let op_manager = OpManager::new(
+                        notification_tx,
+                        ops_ch_channel,
+                        &node_config,
+                        crate::tracing::DynamicRegister::new(vec![]),
+                        connection_manager,
+                        result_router_tx,
+                        &task_monitor,
+                    )
+                    .expect("OpManager::new");
+                    // Exercise the receive arm once before the channel closes.
+                    op_manager
+                        .new_transactions
+                        .try_send(Transaction::new::<crate::operations::get::GetMsg>())
+                        .expect("queue a transaction");
+                }
+
+                // Completes only once no task is runnable (see the doc comment).
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+
+                match tokio::time::timeout(
+                    Duration::from_secs(600),
+                    task_monitor.wait_for_any_exit(),
+                )
+                .await
+                {
+                    Err(_elapsed) => Ok(()),
+                    Ok(exit) => Err(format!(
+                        "a monitored task exited after the OpManager was dropped; \
+                         a monitored task must park, not return (#4292). If it is \
+                         garbage_cleanup, its loop returned instead of parking: {exit}"
+                    )),
+                }
+            });
+            // The receiver is gone only if the test thread already failed
+            // on its timeout, so there is no one left to report to.
+            if done_tx.send(outcome).is_err() {
+                eprintln!("test thread stopped waiting before the runtime finished");
+            }
+        });
+
+        match done_rx.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => panic!("{msg}"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
+                "the runtime never went idle after the OpManager was dropped: a task \
+                 is spinning (garbage_cleanup_task on its closed channel is the case \
+                 this test exists for, #6766), or a blocking task never finished"
+            ),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if let Err(panic) = runner.join() {
+                    std::panic::resume_unwind(panic);
+                }
+                panic!("runtime thread ended without reporting an outcome");
+            }
+        }
     }
 }
 

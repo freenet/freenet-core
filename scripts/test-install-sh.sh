@@ -752,6 +752,111 @@ case "$empty_shell_out" in
         ;;
 esac
 
+# The printed PATH fix must name the actual install dir (FREENET_INSTALL_DIR),
+# not always ~/.local/bin, and must work when followed: run the printed step
+# against a scratch HOME, source the rc file, and check PATH holds the dir.
+PP_TMP=$(mktemp -d)
+# Prints what PATH is after following the instructions for dir $1 and shell
+# $2 (bash: run the printed `echo ... >> ~/.bashrc` or add the printed line;
+# sh: add the printed line), with HOME=$PP_TMP/home.
+follow_path_fix() {
+    rm -rf "${PP_TMP:?}/home"
+    mkdir -p "$PP_TMP/home"
+    # shellcheck disable=SC2016
+    out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" HOME="$PP_TMP/home" SHELL="$2" sh -eu -c '
+        . "$INSTALL"
+        print_path_instructions "$1"
+    ' sh "$1" 2>&1)
+    step=$(printf '%s\n' "$out" | sed -n 's/^  //p' | grep -v '^source ' | head -n 1)
+    case "$step" in
+        "echo '"*) (cd "$PP_TMP/home" && HOME="$PP_TMP/home" sh -c "$step") ;;
+        *) printf '%s\n' "$step" > "$PP_TMP/home/.bashrc" ;;
+    esac
+    # shellcheck disable=SC2016
+    env -i HOME="$PP_TMP/home" PATH=/usr/bin:/bin sh -c '. "$HOME/.bashrc"; printf "%s" "$PATH"'
+}
+for pp_dir in "/opt/freenet/bin" "/opt/My Apps/bin" "/opt/it's here/bin" "/opt/a\$b/bin" '/opt/a\b/bin' '/opt/q"q/bin'; do
+    for pp_shell in /bin/bash /bin/sh; do
+        pp_path=$(follow_path_fix "$pp_dir" "$pp_shell")
+        # The dir is added AND the existing PATH is kept (a line that replaced
+        # PATH would break the user's shell).
+        pp_keeps=0
+        case ":$pp_path:" in *":/usr/bin:"*) pp_keeps=1 ;; esac
+        case ":$pp_path:$pp_keeps" in
+            *":$pp_dir:"*":1") pass "print_path_instructions ($pp_shell): following it puts $pp_dir on PATH and keeps PATH" ;;
+            *) fail "print_path_instructions ($pp_shell): following it puts $pp_dir on PATH and keeps PATH" "PATH after: $pp_path" ;;
+        esac
+    done
+done
+pp_path=$(follow_path_fix "$PP_TMP/home/.local/bin" /bin/bash)
+case ":$pp_path:" in
+    *":$PP_TMP/home/.local/bin:"*) pass "print_path_instructions: default dir still works" ;;
+    *) fail "print_path_instructions: default dir still works" "PATH after: $pp_path" ;;
+esac
+# shellcheck disable=SC2016
+pp_default=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" HOME=/home/u SHELL=/bin/bash sh -eu -c '
+    . "$INSTALL"
+    print_path_instructions /home/u/.local/bin
+' 2>&1)
+case "$pp_default" in
+    *"echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc"*) pass "print_path_instructions: default dir keeps the \$HOME form" ;;
+    *) fail "print_path_instructions: default dir keeps the \$HOME form" "got: $pp_default" ;;
+esac
+# shellcheck disable=SC2016
+pp_custom=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" HOME=/home/u SHELL=/bin/bash sh -eu -c '
+    . "$INSTALL"
+    print_path_instructions /opt/freenet/bin
+' 2>&1)
+case "$pp_custom" in
+    *".local/bin"*) fail "print_path_instructions: a custom dir is never told to add ~/.local/bin" "got: $pp_custom" ;;
+    *) pass "print_path_instructions: a custom dir is never told to add ~/.local/bin" ;;
+esac
+# shellcheck disable=SC2016
+pp_fish=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" HOME=/home/u SHELL=/usr/bin/fish sh -eu -c '
+    . "$INSTALL"
+    print_path_instructions "/opt/My Apps/bin"
+' 2>&1)
+case "$pp_fish" in
+    *"fish_add_path '/opt/My Apps/bin'"*) pass "print_path_instructions (fish): names the quoted install dir" ;;
+    *) fail "print_path_instructions (fish): names the quoted install dir" "got: $pp_fish" ;;
+esac
+# fish reads \\ and \' as escapes inside single quotes, so its argument is
+# quoted differently; parse it with fish itself when fish is installed.
+if command -v fish >/dev/null 2>&1; then
+    # shellcheck disable=SC1003,SC2016
+    for pp_dir in "/opt/My Apps/bin" "/opt/it's/bin" '/opt/a\b/bin' '/opt/end\' '/opt/x\'"'"'y' '/opt/a$b' '/opt/a(b)' '/opt/~x' '/opt/{a,b}' '/opt/a*b'; do
+        # shellcheck disable=SC2016
+        pp_arg=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" HOME=/home/u SHELL=/usr/bin/fish sh -eu -c '
+            . "$INSTALL"
+            print_path_instructions "$1"
+        ' sh "$pp_dir" 2>&1 | sed -n 's/^  fish_add_path //p')
+        pp_parsed=$(fish --no-config -c "printf '%s' $pp_arg" 2>&1)
+        check_eq "print_path_instructions (fish): argument parses back to $pp_dir" "$pp_dir" "$pp_parsed"
+    done
+else
+    printf 'SKIP  print_path_instructions (fish): fish not installed, quoting not checked\n'
+fi
+# zsh gets the same one-liner as bash, with ~/.zshrc.
+# shellcheck disable=SC2016
+pp_zsh=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" HOME=/home/u SHELL=/bin/zsh sh -eu -c '
+    . "$INSTALL"
+    print_path_instructions /opt/freenet/bin
+' 2>&1)
+case "$pp_zsh" in
+    *"echo 'export PATH=\"/opt/freenet/bin:\$PATH\"' >> ~/.zshrc"*"source ~/.zshrc"*) pass "print_path_instructions (zsh): one-liner for ~/.zshrc" ;;
+    *) fail "print_path_instructions (zsh): one-liner for ~/.zshrc" "got: $pp_zsh" ;;
+esac
+# shellcheck disable=SC2016
+pp_zsh_q=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" HOME=/home/u SHELL=/bin/zsh sh -eu -c '
+    . "$INSTALL"
+    print_path_instructions "/opt/My Apps/bin"
+' 2>&1)
+case "$pp_zsh_q" in
+    *"adding this line to ~/.zshrc:"*"  export PATH='/opt/My Apps/bin':"*"source ~/.zshrc"*) pass "print_path_instructions (zsh): quoted dir gets the line for ~/.zshrc" ;;
+    *) fail "print_path_instructions (zsh): quoted dir gets the line for ~/.zshrc" "got: $pp_zsh_q" ;;
+esac
+rm -rf "$PP_TMP"
+
 # Leading '-' (e.g. login-shell style `-bash`) and empty PATH must not abort
 # (using POSIX parameter expansion avoids calling external `basename`).
 # shellcheck disable=SC2016
@@ -932,13 +1037,77 @@ case "$closing_on" in
     *) fail "print_closing_hints: bare command when on PATH" "got: $closing_on" ;;
 esac
 
+# Closing output order: when a service started the node, the first line says
+# the service started and where the dashboard is; then the PATH fix (only when
+# the install dir is not on PATH); then the uninstall text.
+# shellcheck disable=SC2016
+closing_run_off=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" FC_TMP="$FC_TMP" SHELL=/bin/bash sh -eu -c '
+    . "$INSTALL"
+    PATH="/usr/bin:/bin"
+    print_closing_hints "$FC_TMP/bin" 1
+' 2>&1)
+first_line=$(printf '%s\n' "$closing_run_off" | sed '/^[[:space:]]*$/d' | head -n 1)
+case "$first_line" in
+    *"Freenet service started. Open http://127.0.0.1:7509/"*) pass "print_closing_hints (running): first line says the service started, with the dashboard URL" ;;
+    *) fail "print_closing_hints (running): first line says the service started, with the dashboard URL" "first line: $first_line" ;;
+esac
+case "$closing_run_off" in
+    *"Freenet service started"*"is not in your PATH"*"To uninstall Freenet completely"*) pass "print_closing_hints (running): order is running, PATH fix, uninstall" ;;
+    *) fail "print_closing_hints (running): order is running, PATH fix, uninstall" "got: $closing_run_off" ;;
+esac
+case "$closing_run_off" in
+    *"To run Freenet manually"*) fail "print_closing_hints (running): no manual-run hint" "got: $closing_run_off" ;;
+    *) pass "print_closing_hints (running): no manual-run hint" ;;
+esac
+case "$closing_off" in
+    *"freenet network"*"Once running, open http://127.0.0.1:7509/"*"is not in your PATH"*"To uninstall Freenet completely"*) pass "print_closing_hints (not running): order is run hint, dashboard, PATH fix, uninstall" ;;
+    *) fail "print_closing_hints (not running): order is run hint, dashboard, PATH fix, uninstall" "got: $closing_off" ;;
+esac
+case "$closing_off" in
+    *"Freenet service started"*) fail "print_closing_hints (not running): never claims the service started" "got: $closing_off" ;;
+    *) pass "print_closing_hints (not running): never claims the service started" ;;
+esac
+path_count=$(printf '%s\n' "$closing_run_off" | grep -c "is not in your PATH" || true)
+check_eq "print_closing_hints (running): PATH fix printed exactly once" "1" "$path_count"
+dash_count=$(printf '%s\n' "$closing_off" | grep -c "127.0.0.1:7509" || true)
+check_eq "print_closing_hints (not running): dashboard URL printed exactly once" "1" "$dash_count"
+case "$closing_on" in
+    *"is not in your PATH"*) fail "print_closing_hints: no PATH fix when the install dir is on PATH" "got: $closing_on" ;;
+    *) pass "print_closing_hints: no PATH fix when the install dir is on PATH" ;;
+esac
+
+# print_service_running is what tells the closing block the node is running.
+# shellcheck disable=SC2016
+running_flag=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    freenet_running=0
+    print_service_running user start >/dev/null
+    printf "%s" "$freenet_running"
+' 2>&1)
+check_eq "print_service_running: marks the node as running" "1" "$running_flag"
+
 # main() must print the closing hints through print_closing_hints, not inline
 # echoes that bypass freenet_cmd.
 main_body=$(sed -n '/^main() {/,/^}/p' "$INSTALL")
 # shellcheck disable=SC2016
 case "$main_body" in
-    *'print_closing_hints "$install_dir"'*) pass "main: prints closing hints via print_closing_hints" ;;
-    *) fail "main: prints closing hints via print_closing_hints" "main() does not call print_closing_hints" ;;
+    *'print_closing_hints "$install_dir" "$freenet_running"'*) pass "main: prints closing hints via print_closing_hints" ;;
+    *) fail "main: prints closing hints via print_closing_hints" "main() does not call print_closing_hints with the running flag" ;;
+esac
+# main() starts from "not running"; only print_service_running may set it.
+case "$main_body" in
+    *"freenet_running=0"*) pass "main: starts with freenet_running=0" ;;
+    *) fail "main: starts with freenet_running=0" "main() does not initialise freenet_running to 0" ;;
+esac
+case "$main_body" in
+    *"freenet_running=1"*) fail "main: never sets freenet_running=1 itself" "found freenet_running=1 in main()" ;;
+    *) pass "main: never sets freenet_running=1 itself" ;;
+esac
+# The PATH fix belongs below "Freenet service started", so main() must not print it
+# before the service prompt.
+case "$main_body" in
+    *print_path_instructions*) fail "main: PATH fix only in the closing block" "main() prints PATH instructions itself" ;;
+    *) pass "main: PATH fix only in the closing block" ;;
 esac
 case "$main_body" in
     *"freenet network"*|*"freenet uninstall"*|*"freenet service "*) fail "main: no bare 'freenet' command hints" "found an inline freenet command hint in main()" ;;
@@ -1302,6 +1471,36 @@ case "$restart_fail_out" in
         fail "setup_service: system restart failure prints restart hint" "output was: $restart_fail_out"
         ;;
 esac
+
+# 9c. freenet_running after setup_service: 1 only when a start or restart
+# succeeded, so the closing block never claims a service started that did not.
+flag_after_setup() {
+    fail_start=$1
+    overrides=$2
+    sys_active=$3
+    usr_active=$4
+    : > "$SVC_LOG"
+    # shellcheck disable=SC2016
+    FAKE_START_FAIL=$fail_start FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" SVC_LOG="$SVC_LOG" FAKE_SVC_BIN="$FAKE_SVC_BIN" sh -eu -c '
+        . "$INSTALL"
+        os="linux"
+        selinux_active() { return 1; }
+        sudo() { if [ "${1:-}" = "--" ]; then shift; fi; "$@"; }
+        '"$overrides"'
+        freenet_running=0
+        setup_service "$FAKE_SVC_BIN" 0 '"$sys_active"' '"$usr_active"' >/dev/null 2>&1
+        printf "%s" "$freenet_running"
+    '
+}
+user_fresh='is_root() { return 1; }; sudo_noninteractive_ok() { return 1; }; has_system_unit() { return 1; }; has_user_unit() { return 1; }; has_cmd() { return 1; }'
+user_existing='is_root() { return 1; }; sudo_noninteractive_ok() { return 1; }; has_system_unit() { return 1; }; has_user_unit() { return 0; }; has_cmd() { return 1; }'
+# shellcheck disable=SC2016
+system_existing='is_root() { return 1; }; sudo_noninteractive_ok() { return 0; }; has_system_unit() { return 0; }; has_user_unit() { return 1; }; existing_system_unit_user() { echo "alice"; }; should_refresh_system_unit() { echo "refresh"; }; has_cmd() { case "$1" in sudo) return 0 ;; *) return 1 ;; esac; }'
+check_eq "freenet_running: user service started" "1" "$(flag_after_setup 0 "$user_fresh" 0 0)"
+check_eq "freenet_running: user service start failed" "0" "$(flag_after_setup 1 "$user_fresh" 0 0)"
+check_eq "freenet_running: stopped user service left stopped (action none)" "0" "$(flag_after_setup 0 "$user_existing" 0 0)"
+check_eq "freenet_running: system service restarted" "1" "$(flag_after_setup 0 "$system_existing" 1 0)"
+check_eq "freenet_running: system service restart failed" "0" "$(flag_after_setup 1 "$system_existing" 1 0)"
 
 # 10. Root install with SUDO_USER: full sequence (install, url-handler as SUDO_USER, start)
 # shellcheck disable=SC2016

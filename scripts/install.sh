@@ -565,29 +565,69 @@ print_path_instructions() {
     shell=${shell%/}
     shell=${shell##*/}
 
+    # The line to add to a POSIX shell's config, and the argument for fish.
+    # The default dir keeps the portable $HOME form; any other dir is named
+    # as is, quoted when it holds characters a shell would split or expand.
+    # `append` is 1 when the dir needs no quoting, so the line can be shown
+    # inside a single-quoted `echo '...' >> ~/.bashrc` one-liner; a quoted
+    # dir would nest quotes there, so the line to add is shown instead.
+    append=1
+    if [ -n "${HOME:-}" ] && [ "$dir" = "$HOME/.local/bin" ]; then
+        # Literal text for the user to paste; must not expand here.
+        # shellcheck disable=SC2016
+        rc_line='export PATH="$HOME/.local/bin:$PATH"'
+        # shellcheck disable=SC2088
+        fish_dir='~/.local/bin'
+    else
+        word=$(shell_word "$dir")
+        case "$word" in
+            "'"*)
+                rc_line="export PATH=$word:\"\$PATH\""
+                append=0
+                ;;
+            *)
+                rc_line="export PATH=\"$word:\$PATH\""
+                ;;
+        esac
+        # fish reads \\ and \' as escapes inside single quotes, so it gets
+        # its own quoting rather than the POSIX '\'' form.
+        case "$dir" in
+            *[!A-Za-z0-9_./+-]*)
+                fish_dir="'$(printf '%s' "$dir" | sed -e 's/\\/\\\\/g' -e "s/'/\\\\'/g")'"
+                ;;
+            *)
+                fish_dir=$dir
+                ;;
+        esac
+    fi
+
     warn "$dir is not in your PATH"
-    echo ""
-    echo "Add it to your PATH by adding this line to your shell configuration:"
     echo ""
 
     case "$shell" in
-        bash)
-            echo "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc"
+        bash|zsh)
+            if [ "$append" = "1" ]; then
+                echo "Add it to your PATH by running:"
+                echo ""
+                printf "  echo '%s' >> ~/.%src\n" "$rc_line" "$shell"
+            else
+                printf 'Add it to your PATH by adding this line to ~/.%src:\n' "$shell"
+                echo ""
+                printf '  %s\n' "$rc_line"
+            fi
             echo ""
             echo "Then reload your shell:"
-            echo "  source ~/.bashrc"
-            ;;
-        zsh)
-            echo "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc"
-            echo ""
-            echo "Then reload your shell:"
-            echo "  source ~/.zshrc"
+            printf '  source ~/.%src\n' "$shell"
             ;;
         fish)
-            echo "  fish_add_path ~/.local/bin"
+            echo "Add it to your PATH by running:"
+            echo ""
+            printf '  fish_add_path %s\n' "$fish_dir"
             ;;
         *)
-            echo "  export PATH=\"\$HOME/.local/bin:\$PATH\""
+            echo "Add it to your PATH by adding this line to your shell configuration:"
+            echo ""
+            printf '  %s\n' "$rc_line"
             echo ""
             echo "Add this line to your shell's configuration file."
             ;;
@@ -895,18 +935,28 @@ register_linux_url_handler() {
 }
 
 # Closing instructions printed at the end of every install, for the install
-# dir $1. No command line carries a trailing `# ...` comment, so a pasted line
-# runs as is (zsh does not treat `#` as a comment in an interactive shell
-# unless `interactivecomments` is set).
+# dir $1; $2 is "1" when a service started the node. The first lines say
+# whether the service started Freenet and where the dashboard is, then the PATH fix
+# (if needed), then how to uninstall. No command line carries a trailing
+# `# ...` comment, so a pasted line runs as is (zsh does not treat `#` as a
+# comment in an interactive shell unless `interactivecomments` is set).
 print_closing_hints() {
     freenet_bin=$(freenet_cmd "$1/freenet")
     # printf, not echo: dash's echo would expand backslashes in the path.
     echo ""
-    echo "To run Freenet manually instead:"
-    printf '  %s network\n' "$freenet_bin"
+    if [ "${2:-0}" = "1" ]; then
+        success "Freenet service started. Open http://127.0.0.1:7509/ to see your dashboard."
+        echo "  (The dashboard can take a few seconds to come up.)"
+    else
+        echo "To run Freenet manually instead:"
+        printf '  %s network\n' "$freenet_bin"
+        echo ""
+        echo "Once running, open http://127.0.0.1:7509/ to view your Freenet dashboard."
+    fi
     echo ""
-    echo "Once running, open http://127.0.0.1:7509/ to view your Freenet dashboard."
-    echo ""
+    if ! check_path "$1"; then
+        print_path_instructions "$1"
+    fi
     echo "To uninstall Freenet completely, run:"
     printf '  %s uninstall\n' "$freenet_bin"
     echo "If that does not work, use:"
@@ -936,7 +986,6 @@ setup_service() {
         info "Setting up the Freenet service (launchd user agent)..."
         if "$bin" service install; then
             success "Service installed. Start it with: $(freenet_cmd "$bin") service start"
-            echo "  Once running, open http://127.0.0.1:7509/ to view your dashboard."
         else
             warn "Service installation failed."
             warn_unsupervised "$bin"
@@ -1144,7 +1193,6 @@ print_service_success() {
     else
         success "Service installed! $verb_cap it with: $(freenet_cmd "$bin") service $verb"
     fi
-    echo "  Once running, open http://127.0.0.1:7509/ to view your Freenet dashboard."
 }
 
 # Print the post-install success blurb when the service is running.
@@ -1167,7 +1215,8 @@ print_service_running() {
             success "Service installed and started!"
         fi
     fi
-    echo "  Open http://127.0.0.1:7509/ to view your Freenet dashboard."
+    # Read by print_closing_hints, which leads with "Freenet service started".
+    freenet_running=1
 }
 
 # Start or restart the Linux systemd service after `service install` succeeds,
@@ -1386,11 +1435,8 @@ main() {
 
     success "Freenet $version installed successfully!"
     echo ""
-
-    # Check PATH
-    if ! check_path "$install_dir"; then
-        print_path_instructions "$install_dir"
-    fi
+    # Set to 1 by print_service_running when a service started the node.
+    freenet_running=0
 
     # Set up a supervised service so the node auto-updates, UNLESS the user
     # opted out with FREENET_NO_SERVICE=1. Supervision is the default because
@@ -1473,7 +1519,7 @@ main() {
         fi
     fi
 
-    print_closing_hints "$install_dir"
+    print_closing_hints "$install_dir" "$freenet_running"
     echo ""
     echo "For more information, visit: https://freenet.org"
 }

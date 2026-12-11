@@ -460,8 +460,37 @@ pub fn load_contract(name: &str, params: Parameters<'static>) -> anyhow::Result<
     Ok(contract)
 }
 
+/// Cache for compiled delegate WASM bytes, keyed by delegate name. Same role as
+/// [`COMPILED_CONTRACT_CACHE`]: without it every `load_delegate` ran
+/// `cargo build`, so a delegate could not be built ahead of a test's deadline.
+static COMPILED_DELEGATE_CACHE: LazyLock<dashmap::DashMap<String, Vec<u8>>> =
+    LazyLock::new(crate::util::compact_dashmap);
+
+/// Pre-compile a test delegate WASM binary without loading it.
+/// Call this BEFORE any test timeout, as with [`ensure_contract_compiled`]
+/// (the `#[freenet_test]` macro does, for names in `precompile_delegates`).
+pub fn ensure_delegate_compiled(name: &str) -> anyhow::Result<()> {
+    if COMPILED_DELEGATE_CACHE.contains_key(name) {
+        return Ok(());
+    }
+    let bytes = compile_delegate(name)?;
+    COMPILED_DELEGATE_CACHE
+        .entry(name.to_string())
+        .or_insert(bytes);
+    Ok(())
+}
+
 pub fn load_delegate(name: &str, params: Parameters<'static>) -> anyhow::Result<DelegateContainer> {
-    let delegate_bytes = compile_delegate(name)?;
+    let delegate_bytes = match COMPILED_DELEGATE_CACHE.get(name) {
+        Some(entry) => entry.value().clone(),
+        None => {
+            let bytes = compile_delegate(name)?;
+            COMPILED_DELEGATE_CACHE
+                .entry(name.to_string())
+                .or_insert(bytes.clone());
+            bytes
+        }
+    };
     let delegate_code = DelegateCode::from(delegate_bytes);
     let delegate = Delegate::from((&delegate_code, &params));
     let delegate = DelegateContainer::Wasm(DelegateWasmAPIVersion::V1(delegate));

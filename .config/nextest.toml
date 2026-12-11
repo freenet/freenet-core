@@ -21,6 +21,16 @@ slow-timeout = { period = "120s", terminate-after = 2 }
 filter = "test(test_interest_renewal)"
 slow-timeout = { period = "300s", terminate-after = 2 }
 
+# #6788: real 2-node network on loopback; the peer vanishes mid-PUT and the
+# client's response comes from the PUT attempt's 240 s stream-stall timeout
+# (no test knob shortens it). Measured 275 s wall-clock in total, past the
+# default 240 s kill. The cap is 900 s: the test's own 460 s deadline plus the
+# contract build that runs before it, which takes minutes on a cold or
+# contended target dir (#6602).
+[[profile.ci.overrides]]
+filter = "test(test_connection_drop_error_notification)"
+slow-timeout = { period = "300s", terminate-after = 3 }
+
 # #5780 interest-record reconciliation: a 1-gateway / 3-node Turmoil simulation
 # of ~2400s virtual time (ten slow GETs 45s apart, then a 1500s quiet period so
 # leases lapse and the 120s reconcile wait plus a sweep elapse before

@@ -760,6 +760,17 @@ async fn test_connection_drop_error_notification() -> anyhow::Result<()> {
         ..Default::default()
     };
 
+    // Build the contract before starting the nodes and the test deadline
+    // (#6602). `load_contract` runs a synchronous `cargo build` the first time
+    // a process asks for a contract, and on a cold or lock-contended target dir
+    // (a full parallel integration run) that takes minutes. Inside the timed
+    // section it used up the 90 s deadline, and on this `current_thread`
+    // runtime it also froze both nodes while it ran.
+    const TEST_CONTRACT: &str = "test-contract-integration";
+    let contract = load_contract(TEST_CONTRACT, vec![].into())?;
+    let state = freenet::test_utils::create_empty_todo_list();
+    let wrapped_state = WrappedState::from(state);
+
     // Free the sockets before starting nodes
     std::mem::drop(gateway_network_socket);
     std::mem::drop(gateway_ws_socket);
@@ -797,8 +808,23 @@ async fn test_connection_drop_error_notification() -> anyhow::Result<()> {
     }
     .boxed_local();
 
-    // Main test logic
-    let test = tokio::time::timeout(Duration::from_secs(90), async move {
+    // Once the peer has shut down, its future must not end the test: the
+    // assertions below run only after the client gets its answer (#6788).
+    // Before this, the `select!` arm for the peer won right after the drop and
+    // the test passed without ever checking the response.
+    let peer = async move {
+        // `Node::run` returns `Result<Infallible>`, so the peer future only
+        // ever ends with an error: the requested shutdown, or a startup
+        // failure that otherwise shows up later as a closed shutdown channel.
+        let Err(e) = peer.await;
+        error!("Peer node stopped: {e}");
+        std::future::pending::<std::convert::Infallible>().await
+    }
+    .boxed_local();
+
+    // Main test logic. The deadline covers startup (15 s), the drop (2 s) and
+    // the response window below.
+    let test = tokio::time::timeout(Duration::from_secs(460), async move {
         // Wait for nodes to start and connect
         info!("Waiting for nodes to start up and connect...");
         tokio::time::sleep(Duration::from_secs(15)).await;
@@ -814,11 +840,6 @@ async fn test_connection_drop_error_notification() -> anyhow::Result<()> {
         info!("Client connected to gateway");
 
         // Try to PUT a contract (this should work initially)
-        const TEST_CONTRACT: &str = "test-contract-integration";
-        let contract = load_contract(TEST_CONTRACT, vec![].into())?;
-        let state = freenet::test_utils::create_empty_todo_list();
-        let wrapped_state = WrappedState::from(state);
-
         // Start a PUT operation
         let put_request = ClientRequest::ContractOp(ContractRequest::Put {
             contract: contract.clone(),
@@ -845,8 +866,21 @@ async fn test_connection_drop_error_notification() -> anyhow::Result<()> {
 
         // The PUT may or may not succeed depending on timing, but we should get SOME response
         // The key is that we don't hang indefinitely.
+        //
+        // What answers the client, measured (#6788): the PUT's hop to the
+        // vanished peer times out ~15 s after the drop, then the originator's
+        // attempt runs to its 240 s `stream_stall` timeout and, since the
+        // gateway stored the contract itself, reports success (#5458). The
+        // gateway prunes the peer at its 120 s transport idle timeout, but no
+        // waiter is left to orphan-wake by then, so the #4313 orphan-wake path
+        // is not what this test reaches on loopback; it is covered by the
+        // `connection_lifecycle` unit tests. ~258 s from drop to response in one
+        // measured run. The 240 s timeout restarts on each stream-progress
+        // tick, so later progress under load pushes the answer back; the
+        // window leaves 140 s of margin for that, and the test's nextest
+        // slow-timeout is raised to match in `.config/nextest.toml`.
         info!("Waiting for response after connection drop...");
-        let response_result = timeout(Duration::from_secs(30), client.recv()).await;
+        let response_result = timeout(Duration::from_secs(400), client.recv()).await;
 
         // Whatever response (or error) the client gets, it MUST NOT carry the
         // FORBIDDEN_MARKER: an orphan-wake closing the waiter channel must
@@ -862,7 +896,7 @@ async fn test_connection_drop_error_notification() -> anyhow::Result<()> {
                      ({FORBIDDEN_MARKER:?}). Response was: {rendered}"
                 );
                 info!("✓ Received response after connection drop: {:?}", response);
-                info!("✓ Client properly handled connection drop scenario");
+                info!("✓ Client got a response after the connection drop");
             }
             Ok(Err(e)) => {
                 let rendered = e.to_string();
@@ -894,14 +928,10 @@ async fn test_connection_drop_error_notification() -> anyhow::Result<()> {
 
     // Run gateway, peer, and test concurrently
     select! {
-        _ = gateway => {
-            error!("Gateway exited unexpectedly");
-            Ok(())
+        result = gateway => {
+            anyhow::bail!("Gateway exited before the test finished: {result:?}")
         }
-        _ = peer => {
-            // Peer is expected to exit when we drop it
-            Ok(())
-        }
+        never = peer => match never {},
         result = test => {
             result??;
             tokio::time::sleep(Duration::from_secs(1)).await;

@@ -588,6 +588,9 @@ handshake; `native` is a QUIC-native join, counted by a gateway when its
 native dial gives a connection (zero in production until native connects
 are on). It is not a `KnownShadowRollup`: its admission and drop
 counts are in the per-type `tel_t` row like any other event.
+`scripts/gateway_joins_below_floor.sh` reads `gateway_joins` for the
+minimum-compatible-version raise procedure in docs/RELEASING.md; a Rust test in
+`join_versions.rs` pins the names it depends on.
 
 ### Shadow demand / queue / OS-counter / class telemetry (Phase 1.6)
 
