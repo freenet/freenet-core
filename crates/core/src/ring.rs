@@ -2139,6 +2139,11 @@ impl Ring {
         // counter evidence while bounding collector/storage load. Start at five
         // so a newly started node reports after its first five-minute snapshot.
         let mut network_efficiency_tick = 5u8;
+        // Time continuously connected to gateways only through transients
+        // with no ring connection (#6813). Loop-local: this task is its sole
+        // reader.
+        let mut gateway_transient_only =
+            crate::node::join_failure::GatewayTransientOnlyTimer::default();
 
         loop {
             if sleep_or_shutdown(&shutdown, async {
@@ -2478,6 +2483,18 @@ impl Ring {
             snapshot.transient_largest_source = Some(cm.transient_largest_source() as u64);
             snapshot.connections_to_gateways =
                 crate::node::network_status::connections_to_gateways();
+            // Join-failure telemetry (#6813); pinned by
+            // `router_snapshot_json_includes_join_failure_fields`.
+            crate::node::join_failure::totals().fill_router_snapshot(&mut snapshot);
+            {
+                let transient_gw = cm.transient_gateway_count() as u64;
+                snapshot.transient_gateway_connections = Some(transient_gw);
+                snapshot.gateway_transient_only_secs = Some(gateway_transient_only.observe(
+                    std::time::Instant::now(),
+                    cm.connection_count() as u64,
+                    transient_gw,
+                ));
+            }
             if let Some((gets, puts, subscribes, updates)) =
                 crate::node::network_status::relayed_op_counts()
             {

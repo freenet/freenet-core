@@ -1144,6 +1144,24 @@ pub(crate) struct RouterSnapshotInfo {
     /// /64) holds now, against its share of the budget.
     pub transient_largest_source: Option<u64>,
     pub connections_to_gateways: Option<u64>,
+    /// Join-failure telemetry (#6813). `join_failure_*_total` are monotonic
+    /// counts of this node's own failed join/connect attempts: the outbound
+    /// UDP hole-punch deadline, and an explicit CONNECT `Rejected` received as
+    /// joiner (the message carries no reason, so one bucket). Native setup
+    /// timeouts are `native_setup_outcome`; unpromoted accepted connections
+    /// are `bootstrap_transient_expired`.
+    /// `transient_gateway_connections` is a gauge: transient connections to
+    /// configured gateways. `gateway_transient_only_secs` is how long (whole
+    /// seconds, 0 when not in the state) this node has continuously had
+    /// `ring_connections == 0` with at least one such connection.
+    #[serde(default)]
+    pub join_failure_hole_punch_deadline_total: Option<u64>,
+    #[serde(default)]
+    pub join_failure_connect_rejected_total: Option<u64>,
+    #[serde(default)]
+    pub transient_gateway_connections: Option<u64>,
+    #[serde(default)]
+    pub gateway_transient_only_secs: Option<u64>,
     pub relayed_gets_total: Option<u64>,
     pub relayed_puts_total: Option<u64>,
     pub relayed_subscribes_total: Option<u64>,
@@ -4429,6 +4447,10 @@ impl Router {
             transient_connections: None,
             transient_largest_source: None,
             connections_to_gateways: None,
+            join_failure_hole_punch_deadline_total: None,
+            join_failure_connect_rejected_total: None,
+            transient_gateway_connections: None,
+            gateway_transient_only_secs: None,
             relayed_gets_total: None,
             relayed_puts_total: None,
             relayed_subscribes_total: None,

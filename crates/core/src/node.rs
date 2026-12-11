@@ -136,6 +136,7 @@ pub(crate) use network_bridge::outbound_message_mix::OutboundStreamKind;
 // tests compile the lib without cfg(test).
 pub use network_bridge::in_memory::{FaultInjectorState, get_fault_injector, set_fault_injector};
 pub(crate) mod background_task_monitor;
+pub(crate) mod join_failure;
 pub(crate) mod neighbor_hosting;
 pub(crate) mod network_status;
 pub use network_status::set_auto_update_state;

@@ -3153,6 +3153,16 @@ impl ConnectionManager {
         self.transient_connections.contains_key(&addr)
     }
 
+    /// Number of tracked transient connections to configured remote gateways.
+    /// Counted by one pass over the transient map with one predicate, not by
+    /// subtracting collections (#6813).
+    pub fn transient_gateway_count(&self) -> usize {
+        self.transient_connections
+            .iter()
+            .filter(|e| self.remote_gateway_addrs.contains(e.key()))
+            .count()
+    }
+
     /// Current number of tracked transient connections.
     pub fn transient_count(&self) -> usize {
         self.transient_in_use.load(Ordering::Acquire)
