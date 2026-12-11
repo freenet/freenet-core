@@ -41,13 +41,17 @@
 //! Concurrent SUBSCRIBEs for one key from this node are coalesced: one walks
 //! the network, the others wait for it to end (at most [`FOLLOWER_WAIT_MAX`])
 //! and then re-check ([`SubscribeFlights`]). Without that, N requests issued
-//! together all walk before the first NotFound is recorded. A waiter that
-//! finds nothing recorded walks itself, in parallel with the other waiters;
-//! it does not queue behind them. So when the leader's search was
-//! inconclusive, there is no coalescing for that round, by design: the
-//! leader learned nothing that would let the waiters skip their own search,
-//! and the backoff, not the coalescing, is what bounds repeated requests. A
-//! contract held locally is never coalesced.
+//! together all walk before the first NotFound is recorded. A waiter re-checks
+//! in two steps: if the key is armed, the window answers it; if the leader
+//! recorded a conclusive NotFound after the waiter joined, the waiter shares
+//! that answer even though the key has not armed ([`answer_follower_from_leader`]:
+//! counted as suppressed, no strike), so N concurrent requests cost one walk
+//! on a fresh key too. A waiter that finds neither walks itself, in parallel
+//! with the other waiters; it does not queue behind them. So when the
+//! leader's search was inconclusive, there is no coalescing for that round,
+//! by design: the leader learned nothing that would let the waiters skip
+//! their own search, and the backoff, not the coalescing, is what bounds
+//! repeated requests. A contract held locally is never coalesced.
 //!
 //! # What it does not do
 //!
@@ -77,10 +81,24 @@
 //!   record from overload alone unlikely, but not impossible.
 //! - A NotFound caused by a PUT still in flight on another node counts as
 //!   absence. Three such misses inside two minutes arm the key, and its first
-//!   window is [`ARMED_BASE_WINDOW`] with jitter, 8 to 12 s, so an app that
-//!   asks for a contract a moment before another node finishes PUTting it
-//!   waits at most that long after the third miss (and not at all for the
-//!   first two). A PUT from this node clears the entry.
+//!   window is [`ARMED_BASE_WINDOW`] with jitter, 8 to 12 s (12 s at worst),
+//!   so an app that asks for a contract a moment before another node
+//!   finishes PUTting it waits at most that long after the third miss (and
+//!   not at all for the first two). A PUT from this node clears the entry.
+//! - Records count per key, not per caller, so an app's retry ladder can
+//!   meet a key that earlier requests (an invite preview, a previous run, a
+//!   different local app) already took to record 1 or 2. riverctl's re-key
+//!   probe, which repeats a GET at once to guard against an older
+//!   generation, can then find the key armed and have the repeat answered
+//!   from the cache. Arming narrows this exposure (it needed two earlier
+//!   records inside two minutes, where one record used to be enough) but does
+//!   not remove it; the caller-side remedy is to space the repeat beyond the
+//!   window.
+//! - A loop slower than about 60 s between records never arms: arming
+//!   compares record n with record n-2 inside [`ARMING_SPAN`]. That is
+//!   deliberate. Such a loop costs at most about 60 walks an hour per key,
+//!   the rate before #6807, and widening the span would arm on riverctl
+//!   reruns and page reloads, the retries this rule exists to let through.
 //! - The cache is per node, not per client: one local app's NotFound backs
 //!   off every local app asking for the same key.
 //! - A request answered locally emits no GET/SUBSCRIBE terminal telemetry
@@ -103,7 +121,9 @@
 //! whose windows end soonest, in a batch ([`EVICT_BATCH`]) so a full map
 //! does not cost a scan on every insert. Dropping a live entry is logged at
 //! INFO: it means the node is being asked for more missing keys than the
-//! map holds.
+//! map holds. Unarmed entries have no window, so they go before armed ones
+//! and their arming progress is lost: under that pressure a key needs its
+//! three records again.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -340,6 +360,11 @@ impl NotFoundBackoff {
         (now < entry.until).then(|| entry.until - now)
     }
 
+    /// When the latest conclusive NotFound for `id` was recorded, armed or not.
+    pub(crate) fn last_recorded(&self, id: &ContractInstanceId) -> Option<Instant> {
+        self.entries.get(id).map(|e| e.last_not_found)
+    }
+
     /// Forget `id`: the contract is known to exist.
     pub(crate) fn clear(&self, id: &ContractInstanceId) {
         self.entries.remove(id);
@@ -407,6 +432,11 @@ impl NotFoundBackoff {
 
 /// The local answer given in place of a network walk.
 pub(crate) fn suppressed_cause(id: &ContractInstanceId, remaining: Duration) -> String {
+    if remaining.is_zero() {
+        // A coalesced follower sharing the leader's answer for a key that has
+        // not armed: no window is running.
+        return format!("contract {id} not found: the network reported it missing a moment ago");
+    }
     format!(
         "contract {id} not found: the network reported it missing recently, \
          and this node will not search for it again for {}s",
@@ -455,6 +485,40 @@ pub(crate) async fn suppress_if_recently_not_found(
         "not-found backoff: answering NotFound locally instead of searching the network"
     );
     Some(remaining)
+}
+
+/// A follower's check after the flight it joined has ended. `joined` is when
+/// it joined. If a conclusive NotFound for `id` was recorded at or after that
+/// instant, the leader's search answered the question the follower asked at
+/// the same moment, so the follower shares the answer instead of walking:
+/// returns `Some(time left)` (zero for a key that has not armed), counts it as
+/// suppressed, and adds no strike. This is what keeps N concurrent requests
+/// for an unarmed key at one walk. A copy held locally overrides it, as in
+/// [`suppress_if_recently_not_found`]; a store that does not answer lets the
+/// follower walk.
+pub(crate) async fn answer_follower_from_leader(
+    op_manager: &OpManager,
+    id: ContractInstanceId,
+    joined: Instant,
+) -> Option<Duration> {
+    let backoff = op_manager.ring.not_found_backoff();
+    if backoff.last_recorded(&id)? < joined {
+        return None;
+    }
+    match local_presence(op_manager, id).await {
+        LocalPresence::Absent => {}
+        LocalPresence::Held => {
+            backoff.clear(&id);
+            return None;
+        }
+        LocalPresence::Unknown => return None,
+    }
+    backoff.suppressed.fetch_add(1, Ordering::Relaxed);
+    Some(
+        backoff
+            .remaining(&id, op_manager.ring.time_source.now())
+            .unwrap_or(Duration::ZERO),
+    )
 }
 
 /// What the local store said about a contract.

@@ -1276,8 +1276,8 @@ async fn originator_gate(
     instance_id: ContractInstanceId,
 ) -> Result<Option<crate::operations::not_found_backoff::FlightLease<'_>>, Duration> {
     use crate::operations::not_found_backoff::{
-        FOLLOWER_WAIT_MAX, Flight, LocalPresence, local_presence, suppress_if_recently_not_found,
-        wait_for_leader,
+        FOLLOWER_WAIT_MAX, Flight, LocalPresence, answer_follower_from_leader, local_presence,
+        suppress_if_recently_not_found, wait_for_leader,
     };
     if let Some(remaining) = suppress_if_recently_not_found(op_manager, instance_id).await {
         return Err(remaining);
@@ -1298,8 +1298,14 @@ async fn originator_gate(
             if local_presence(op_manager, instance_id).await == LocalPresence::Held {
                 return Ok(None);
             }
+            let joined = op_manager.ring.time_source.now();
             wait_for_leader(rx, FOLLOWER_WAIT_MAX).await;
-            match suppress_if_recently_not_found(op_manager, instance_id).await {
+            if let Some(remaining) = suppress_if_recently_not_found(op_manager, instance_id).await {
+                return Err(remaining);
+            }
+            // The leader may have recorded without arming the key: share its
+            // answer rather than walk (see `answer_follower_from_leader`).
+            match answer_follower_from_leader(op_manager, instance_id, joined).await {
                 Some(remaining) => Err(remaining),
                 None => Ok(None),
             }
@@ -9755,6 +9761,8 @@ mod not_found_backoff_driver_tests {
         use crate::operations::not_found_backoff::{
             AbsenceEvidence, record_if_conclusive, suppress_if_recently_not_found,
         };
+        // Seeded jitter: the walk counts below are reproducible.
+        let _seed = crate::config::GlobalRng::seed_guard(0x6817);
         let (op_manager, rx, _peers, _guards, _store) =
             op_manager_with_peers_and_store("nf-backoff-incident", 4).await;
         let instance_id = ContractInstanceId::new([0x7cu8; 32]);
@@ -9770,7 +9778,9 @@ mod not_found_backoff_driver_tests {
         while start.elapsed() < hour {
             let cycle_start = tokio::time::Instant::now();
             // The delegate GET: gated, then 4 conclusive NotFound attempts
-            // taking about 4.5 s.
+            // taking about 4.5 s. This applies the GET drivers' gate and
+            // recording call directly; that the real GET drivers make both
+            // calls is covered by the GET driver tests in the get module.
             if suppress_if_recently_not_found(&op_manager, instance_id)
                 .await
                 .is_none()
@@ -9838,6 +9848,11 @@ mod not_found_backoff_driver_tests {
              steady_walks_per_hour={steady_per_hour:.1} max_window_seen={max_window:?} cycles={cycle}"
         );
         assert!(first_cycle_walks <= 8, "{first_cycle_walks}");
+        assert!(
+            steady.len() >= 5,
+            "the loop still reaches the network about once per window, not never: {}",
+            steady.len()
+        );
         assert!(
             max_window >= MAX_WINDOW.mul_f64(0.8),
             "the window reached the cap: {max_window:?}"
@@ -10064,8 +10079,9 @@ mod not_found_backoff_driver_tests {
         assert_eq!(remaining(&op_manager, &instance_id), None);
     }
 
-    /// A successful SUBSCRIBE forgets the key: a later NotFound starts again
-    /// at the base window instead of continuing the old strike count.
+    /// A successful SUBSCRIBE forgets the key: later NotFounds count from
+    /// zero (nothing suppressed until it re-arms) and the first window is
+    /// the armed base window, not a doubled one.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_successful_subscribe_resets_arming_and_the_window() {
         let (op_manager, rx, _peers, _guards, _store) =
@@ -10099,7 +10115,7 @@ mod not_found_backoff_driver_tests {
         let left = remaining(&op_manager, &instance_id).expect("armed again");
         assert!(
             left <= ARMED_BASE_WINDOW.mul_f64(1.2),
-            "the success cleared the strikes, so this is the first window again: {left:?}"
+            "the success cleared the strikes: the first armed window, not a doubled one: {left:?}"
         );
     }
 
@@ -10116,11 +10132,8 @@ mod not_found_backoff_driver_tests {
         let (one_walk, _) = requests_of(&requests, client_subscribe(&op_manager, other)).await;
         assert!(one_walk >= 2);
 
-        // Coalescing matters once a key is armed: the leader's record then
-        // suppresses the followers' re-check. Arm it, let the window end.
-        arm_directly(&op_manager, instance_id);
-        tokio::time::advance(ARMED_BASE_WINDOW.mul_f64(1.2)).await;
-
+        // A fresh, unarmed key: the leader's record suppresses nothing, so
+        // the followers share its answer (`answer_follower_from_leader`).
         let before = requests.load(Ordering::SeqCst);
         let outcomes =
             futures::future::join_all((0..5).map(|_| client_subscribe(&op_manager, instance_id)))
