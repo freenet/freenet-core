@@ -1780,7 +1780,7 @@ impl P2pConnManager {
                     let control =
                         Arc::new(crate::transport::live_bandwidth::LiveBandwidthControl::new(
                             Arc::clone(manager),
-                            Some(config.config.config_dir().join("config.toml")),
+                            Some(config.config.config_file_dir().join("config.toml")),
                             max_connections,
                             min_per_connection,
                         ));

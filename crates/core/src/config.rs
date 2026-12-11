@@ -50,6 +50,11 @@ pub const DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT: usize = 1_000_000;
 pub const DEFAULT_GATEWAY_MAX_CONNECTIONS: usize =
     crate::ring::Ring::DEFAULT_GATEWAY_MAX_CONNECTIONS;
 
+/// Subdirectory of the config dir holding `freenet local`'s own `config.toml`
+/// and `gateways.toml`, so a local run never rewrites the files the network
+/// service reads (#6779).
+pub const LOCAL_CONFIG_SUBDIR: &str = "local";
+
 /// Prior non-gateway default persisted into `config.toml` by releases `<= 0.2.168`.
 /// Skipped when merging `config.toml` for non-gateway peers (unless overridden by
 /// CLI/env) so upgrading peers automatically adopt [`DEFAULT_MAX_CONNECTIONS`] (64).
@@ -752,6 +757,36 @@ impl ConfigArgs {
         Ok(located)
     }
 
+    /// Read the configuration a node in `mode` starts from (#6779).
+    ///
+    /// `freenet local` keeps its own `config.toml` under
+    /// [`LOCAL_CONFIG_SUBDIR`], because `build()` persists the effective
+    /// config and the installed service (`freenet network`, no flags) reads
+    /// the shared file, so a local run's flags (`--ws-api-port 7510`, say)
+    /// must not land there and move the service. Until the local file exists,
+    /// a local node reads the shared file so choices made there still apply;
+    /// it then writes only its own file. Seeding happens once: a later change
+    /// to the shared file does not reach a local node that already has its
+    /// own file, except `telemetry-enabled = false`, which `build()` applies
+    /// on every local boot.
+    ///
+    /// With no mode on the command line (bare `freenet`), the mode is the
+    /// shared file's, or local when there is no shared file but a local one
+    /// that does not name network mode, so a node that resolves to local mode
+    /// reads the same file it writes.
+    fn read_mode_config(
+        dir: &Path,
+        mode: Option<OperationMode>,
+        cli: CliRoles,
+    ) -> std::io::Result<Option<(Config, ConfigFileMeta)>> {
+        if let Some(local_dir) = local_config_dir_with_file(dir, mode) {
+            if let Some(found) = Self::read_config_with_meta(&local_dir, cli)? {
+                return Ok(Some(found));
+            }
+        }
+        Self::read_config_with_meta(dir, cli)
+    }
+
     /// Reads the configuration file from `dir`, also reporting whether
     /// `max-number-of-connections` was explicitly present in the file (as
     /// opposed to populated by serde's field default).
@@ -1000,7 +1035,7 @@ impl ConfigArgs {
                 )));
             }
 
-            Self::read_config_with_meta(path, cli_roles)?
+            Self::read_mode_config(path, self.mode, cli_roles)?
         } else {
             // find default application dir to see if there is a config file
             let (config, data, is_temp_dir) = {
@@ -1022,7 +1057,7 @@ impl ConfigArgs {
             if is_temp_dir {
                 None
             } else {
-                Self::read_config_with_meta(&config, cli_roles)?.inspect(|_| {
+                Self::read_mode_config(&config, self.mode, cli_roles)?.inspect(|_| {
                     tracing::debug!("Found configuration file in default directory");
                 })
             }
@@ -1056,6 +1091,14 @@ impl ConfigArgs {
         // the node still runs with as choices (#6675).
         let mut file_values = toml::Table::new();
         let mut config_read_fallback = None;
+        // Whether this boot started from a config file. If it did, failing to
+        // write this node's file is a failed rewrite, not a failed first
+        // write: a local node that seeded from the shared file (#6779) starts
+        // from that file again next time.
+        let read_a_config_file = cfg.is_some();
+        // The command line's or environment's `telemetry-enabled`, `None` when
+        // neither chose one (#6785).
+        let cli_telemetry_enabled = self.telemetry.enabled;
 
         // merge the configuration from the file with the command line arguments
         if let Some((cfg, file_meta)) = cfg {
@@ -1502,7 +1545,7 @@ impl ConfigArgs {
                     (addr, port).into(),
                 )
             });
-        let gateways_file = config_paths.config_dir.join("gateways.toml");
+        let gateways_file = config_paths.config_file_dir(mode).join("gateways.toml");
 
         // #5552: an explicitly empty list reads like a request for isolation,
         // but without --skip-load-from-network the network's gateway list
@@ -2128,20 +2171,32 @@ impl ConfigArgs {
             },
         };
 
-        fs::create_dir_all(this.config_dir())?;
+        // A local node's own config dir may not exist yet (#6779), and the
+        // config dir may be read-only.
+        let config_dir_ready = match fs::create_dir_all(this.config_file_dir()) {
+            Ok(()) => Ok(()),
+            Err(e) if read_a_config_file => Err(format!(
+                "could not create {}: {e}",
+                this.config_file_dir().display()
+            )),
+            Err(e) => return Err(e.into()),
+        };
         // Only persist gateways when they were fetched from the remote index.
         // When skip_load_from_network is set (local test networks), the gateways.toml
         // is managed externally and should not be overwritten.
         //
         // Never write an empty list (#5552). The node would otherwise create
         // one itself on `freenet local`, or on a first-boot gateway or public
-        // peer with the index unreachable, and (in Local mode) overwrite a
-        // network node's list sharing the config dir when no `--gateway` is
-        // given. (Local mode with `--gateway X` still writes `[X]`.) An empty
+        // peer with the index unreachable, and, before local mode had its own
+        // directory (#6779), overwrite a network node's list when no
+        // `--gateway` was given. (Local mode with `--gateway X` still writes `[X]`.) An empty
         // file on disk is therefore normally operator-made, though an older
         // `freenet local` may have written one. Nothing reads the file
         // expecting it to exist: a missing file already loads as an empty list.
-        if !self.network_api.skip_load_from_network && !gateways.gateways.is_empty() {
+        if config_dir_ready.is_ok()
+            && !self.network_api.skip_load_from_network
+            && !gateways.gateways.is_empty()
+        {
             gateways.save_to_file(&gateways_file)?;
         }
 
@@ -2152,10 +2207,32 @@ impl ConfigArgs {
         // restart a no-op, so operator hand-edits survive. Only chosen
         // settings are written (#6675, `PRESENCE_CONFIG_FORMAT`), so a later
         // release can change the defaults of the rest.
-        let config_path = this.config_dir().join("config.toml");
-        let new_config_toml = render_config_toml(&this, &file_values)?;
+        // A local-mode node writes its own file, never the one the network
+        // service reads (#6779, see `read_mode_config`).
+        let config_path = this.config_file_dir().join("config.toml");
+        // Seeding a local file from the shared one: the shared file's
+        // `telemetry-enabled` is not copied, so lifting an opt-out there lifts
+        // it here too (applied below on every boot). One given on this
+        // command line or in the environment is the local node's own and is
+        // saved as for any other setting.
+        let seeding_local_file = this.mode == OperationMode::Local
+            && read_a_config_file
+            && local_config_dir_with_file(&this.config_dir(), Some(OperationMode::Local)).is_none();
+        let new_config_toml = if seeding_local_file {
+            let mut seed = this.clone();
+            seed.telemetry.enabled =
+                cli_telemetry_enabled.unwrap_or_else(default_telemetry_enabled);
+            let mut seed_values = file_values.clone();
+            seed_values.remove(TELEMETRY_ENABLED_KEY);
+            render_config_toml(&seed, &seed_values)?
+        } else {
+            render_config_toml(&this, &file_values)?
+        };
         let current = std::fs::read_to_string(&config_path).ok();
-        if current.as_deref() != Some(new_config_toml.as_str()) {
+        if let Err(e) = config_dir_ready {
+            // Recorded, not logged: no subscriber exists yet.
+            this.persist_failed = Some(e);
+        } else if current.as_deref() != Some(new_config_toml.as_str()) {
             tracing::info!(path = ?config_path, "Persisting configuration");
             // Write to a per-process temp file and rename into place rather
             // than truncating config.toml directly. `File::create` +
@@ -2190,9 +2267,9 @@ impl ConfigArgs {
             };
             match write() {
                 Ok(()) => {}
-                // A first write still fails the build: with no config.toml the
+                // A first write still fails the build: with no config file the
                 // node would start from nothing on every boot.
-                Err(e) if current.is_none() => return Err(e.into()),
+                Err(e) if current.is_none() && !read_a_config_file => return Err(e.into()),
                 // Rewriting an existing file is not worth refusing to start
                 // over (a read-only config dir or file): the node runs with the
                 // config resolved above, and the file is rewritten on a later
@@ -2203,6 +2280,20 @@ impl ConfigArgs {
                     this.persist_failed = Some(e.to_string());
                 }
             }
+        }
+
+        // A telemetry opt-out in the shared file applies to a local node on
+        // every boot (#6779), as it did when local mode read that file. It is
+        // never copied into the local file (see the seeding render above, and
+        // this runs after the write), so lifting the opt-out in the shared
+        // file turns telemetry back on here too. As for the node's own file
+        // (#6785), a `telemetry-enabled` given on this command line or in the
+        // environment decides this run instead.
+        if this.mode == OperationMode::Local
+            && cli_telemetry_enabled.is_none()
+            && peek_telemetry_opt_out(&this.config_dir())
+        {
+            this.telemetry.enabled = false;
         }
 
         Ok(this)
@@ -2742,6 +2833,86 @@ struct PersistedRuntimeHints {
     max_blocking_threads: Option<usize>,
 }
 
+/// `dir`'s [`LOCAL_CONFIG_SUBDIR`] when the node runs in local mode and a
+/// config file exists there (#6779), else `None`: the node then reads `dir`
+/// itself. With no `mode` (bare `freenet`), the mode is the shared file's,
+/// or local when only a local file exists and it does not name network mode.
+/// Read-only, so the pre-runtime peek can use it too.
+fn local_config_dir_with_file(dir: &Path, mode: Option<OperationMode>) -> Option<PathBuf> {
+    // A machine that has only run `freenet local` has no shared file, and
+    // only local mode writes under `local/`, so a config file there keeps a
+    // bare `freenet` in local mode; `build()` then reads it and reports it if
+    // it does not parse. A shared file that exists but names no readable mode
+    // is not overridden: the node reads it (and reports a parse failure).
+    let mode_from_files = mode.is_none();
+    let local_dir = dir.join(LOCAL_CONFIG_SUBDIR);
+    let has_local_file = local_dir.is_dir()
+        && matches!(
+            ConfigArgs::locate_config_file(&local_dir, false),
+            Ok(Some(_))
+        );
+    let mode = mode.or_else(|| match ConfigArgs::locate_config_file(dir, false) {
+        Ok(Some(_)) => peek_persisted_mode(dir),
+        Ok(None) => has_local_file.then_some(OperationMode::Local),
+        Err(_) => None,
+    });
+    if mode != Some(OperationMode::Local) || !has_local_file {
+        return None;
+    }
+    // With no mode on the command line, `build()` takes the mode from the
+    // file it reads. A local file hand-edited to `mode = "network"` would
+    // then run network mode and write its settings into the shared file
+    // (#6779), so it is not read, whatever the shared file says.
+    if mode_from_files && peek_persisted_mode(&local_dir) == Some(OperationMode::Network) {
+        return None;
+    }
+    Some(local_dir)
+}
+
+/// Whether `a` was modified after `b`. False when either is missing.
+fn newer_than(a: &Path, b: &Path) -> bool {
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    matches!((modified(a), modified(b)), (Some(a), Some(b)) if a > b)
+}
+
+/// Whether the config file in `dir` sets `telemetry-enabled = false`.
+fn peek_telemetry_opt_out(dir: &Path) -> bool {
+    let Ok(Some((path, ext))) = ConfigArgs::locate_config_file(dir, false) else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    // The only spelling the parser accepts (`TelemetryConfig::enabled`).
+    let key = "telemetry-enabled";
+    match ext {
+        "toml" => toml::from_str::<toml::Table>(&text)
+            .is_ok_and(|t| t.get(key).and_then(|v| v.as_bool()) == Some(false)),
+        "json" => serde_json::from_str::<serde_json::Value>(&text)
+            .is_ok_and(|v| v.get(key).and_then(|v| v.as_bool()) == Some(false)),
+        _ => false,
+    }
+}
+
+/// Read-only peek of the `mode` a config file in `dir` records.
+fn peek_persisted_mode(dir: &Path) -> Option<OperationMode> {
+    let (path, ext) = ConfigArgs::locate_config_file(dir, false).ok()??;
+    let text = std::fs::read_to_string(path).ok()?;
+    match ext {
+        "toml" => toml::from_str::<toml::Table>(&text)
+            .ok()?
+            .get("mode")?
+            .clone()
+            .try_into()
+            .ok(),
+        "json" => serde_json::from_str::<serde_json::Value>(&text)
+            .ok()?
+            .get("mode")
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
+        _ => None,
+    }
+}
+
 /// Read-only peek of persisted runtime hints (`is_gateway`, `hosted-mode`, and
 /// `max_blocking_threads`) from the config file selected by
 /// [`ConfigArgs::locate_config_file`], using small stack space so it can run on
@@ -2847,6 +3018,8 @@ impl ConfigArgs {
                 None
             };
             if let Some(dir) = peek_dir {
+                // The file `build()` will read for this mode (#6779).
+                let dir = local_config_dir_with_file(&dir, self.mode).unwrap_or(dir);
                 let hints = peek_persisted_runtime_hints(&dir);
                 if hints.is_gateway == Some(true) {
                     is_gateway = true;
@@ -3569,7 +3742,7 @@ impl Config {
             tracing::warn!(
                 %ignored,
                 network_address = %self.network_api.address,
-                config_file = %self.config_dir().join("config.toml").display(),
+                config_file = %self.config_file_dir().join("config.toml").display(),
                 "Ignoring network-address {ignored} from config.toml: a network listener \
                  bound to loopback cannot reach the public gateways (#5798). The value may \
                  have been written by an older `freenet local` run, a hand edit or an \
@@ -3618,7 +3791,21 @@ impl Config {
     /// first written wrote it whether or not the operator chose it, so it fires
     /// on nearly every upgraded node and is not a sign of a problem.
     pub fn log_config_file_notes(&self) {
-        let config_file = self.config_dir().join("config.toml");
+        let config_file = self.config_file_dir().join("config.toml");
+        let shared_file = self.config_dir().join("config.toml");
+        if self.mode == OperationMode::Local && newer_than(&shared_file, &config_file) {
+            // #6779: the shared file (the installed service's) changed after
+            // this node's own file was written, and that change does not
+            // reach local mode.
+            tracing::info!(
+                config_file = %config_file.display(),
+                shared_config_file = %shared_file.display(),
+                "the shared config file changed after freenet local's own file was \
+                 written; freenet local reads only its own file (seeded once from the \
+                 shared one), so that change does not apply here except \
+                 telemetry-enabled = false"
+            );
+        }
         if self.compile_isolation_legacy_off {
             let now = if cfg!(target_os = "linux") {
                 "This node now follows the default (enforce), which bounds contract \
@@ -6809,6 +6996,18 @@ impl ConfigPaths {
         self.config_dir.clone()
     }
 
+    /// Directory holding `config.toml` and `gateways.toml` for `mode`.
+    ///
+    /// `local` mode uses [`LOCAL_CONFIG_SUBDIR`] under the config dir, like
+    /// the per-mode data, secrets and event-log paths, so a `freenet local`
+    /// run never rewrites the file the network service reads (#6779).
+    pub fn config_file_dir(&self, mode: OperationMode) -> PathBuf {
+        match mode {
+            OperationMode::Local => self.config_dir.join(LOCAL_CONFIG_SUBDIR),
+            OperationMode::Network => self.config_dir.clone(),
+        }
+    }
+
     pub fn data_dir(&self) -> PathBuf {
         self.data_dir.clone()
     }
@@ -6947,6 +7146,12 @@ impl Config {
 
     pub fn config_dir(&self) -> PathBuf {
         self.config_paths.config_dir()
+    }
+
+    /// Directory holding this node's `config.toml` and `gateways.toml`:
+    /// [`ConfigPaths::config_file_dir`] for the node's mode (#6779).
+    pub fn config_file_dir(&self) -> PathBuf {
+        self.config_paths.config_file_dir(self.mode)
     }
 
     pub fn data_dir(&self) -> PathBuf {
@@ -9956,12 +10161,12 @@ shutdown-drain-secs = 42
             .map(|line| line.replace("/tmp/freenet-5124", &dir.display().to_string()))
             .collect::<Vec<_>>()
             .join("\n");
-        std::fs::write(dir.join("config.toml"), kebab).unwrap();
+        std::fs::write(local_config_toml(dir), kebab).unwrap();
 
         clap_bare_args(dir).build().await.unwrap();
 
         let rewritten: toml::Table =
-            toml::from_str(&std::fs::read_to_string(dir.join("config.toml")).unwrap()).unwrap();
+            toml::from_str(&std::fs::read_to_string(local_config_toml(dir)).unwrap()).unwrap();
         for group in CONFIG_KEY_SPELLINGS {
             let emitted = group[0];
             // Every alias, not just the first: `public_port` has two, and the
@@ -11162,7 +11367,7 @@ shutdown-drain-secs = 42
         // every OTHER field (all of them are `#[serde(flatten)]`d scalars, so
         // this baseline has no `[table]` headers at all).
         clap_bare_args(temp_dir.path()).build().await.unwrap();
-        let base = tokio::fs::read_to_string(temp_dir.path().join("config.toml"))
+        let base = tokio::fs::read_to_string(local_config_toml(temp_dir.path()))
             .await
             .unwrap();
 
@@ -11184,7 +11389,7 @@ shutdown-drain-secs = 42
         let literal = format!(
             "{base}otel-telemetry-enabled = true\notel-endpoint = \"http://collector.example:4318\"\n"
         );
-        std::fs::write(temp_dir.path().join("config.toml"), literal).unwrap();
+        std::fs::write(local_config_toml(temp_dir.path()), literal).unwrap();
 
         let rebuilt = clap_bare_args(temp_dir.path()).build().await.unwrap();
         assert!(
@@ -11206,7 +11411,7 @@ shutdown-drain-secs = 42
         // the file; `None` (flag absent) lets the file's `true` through.
         let temp_dir = tempfile::tempdir().unwrap();
         clap_bare_args(temp_dir.path()).build().await.unwrap();
-        let path = temp_dir.path().join("config.toml");
+        let path = local_config_toml(temp_dir.path());
         let base = tokio::fs::read_to_string(&path).await.unwrap();
         let base: String = base
             .lines()
@@ -11401,7 +11606,8 @@ shutdown-drain-secs = 42
                 <ConfigArgs as clap::Parser>::try_parse_from(argv)
                     .unwrap_or_else(|e| panic!("{case}: parse failed: {e}"))
             };
-            let config_path = temp_dir.path().join("config.toml");
+            // `freenet local` reads and writes its own file (#6779).
+            let config_path = local_config_toml(temp_dir.path());
             if file != "none" {
                 // A real file for every other setting, written by this build
                 // with the CLI and environment ignored, then edited.
@@ -11659,7 +11865,7 @@ shutdown-drain-secs = 42
             .unwrap();
         assert!(first.event_log_enabled(), "precondition: first build is ON");
 
-        let persisted = tokio::fs::read_to_string(temp_dir.path().join("config.toml"))
+        let persisted = tokio::fs::read_to_string(local_config_toml(temp_dir.path()))
             .await
             .expect("first build must persist a config.toml");
         assert!(
@@ -11841,7 +12047,7 @@ shutdown-drain-secs = 42
             assert_eq!(built.compile_isolation_mode(), mode.unwrap_or_default());
             assert_eq!(built.config_format, CONFIG_FORMAT);
             let file: toml::Table = toml::from_str(
-                &std::fs::read_to_string(temp_dir.path().join("config.toml")).unwrap(),
+                &std::fs::read_to_string(local_config_toml(temp_dir.path())).unwrap(),
             )
             .unwrap();
             assert_eq!(
@@ -11877,7 +12083,7 @@ shutdown-drain-secs = 42
             args.compile_isolation = parsed.compile_isolation;
             let built = args.build().await.unwrap();
             assert_eq!(built.compile_isolation, want);
-            let file = std::fs::read_to_string(temp_dir.path().join("config.toml")).unwrap();
+            let file = std::fs::read_to_string(local_config_toml(temp_dir.path())).unwrap();
             let file: toml::Table = toml::from_str(&file).unwrap();
             assert_eq!(
                 file.get("compile-isolation").and_then(|v| v.as_str()),
@@ -11955,7 +12161,7 @@ shutdown-drain-secs = 42
     #[tokio::test(flavor = "current_thread")]
     async fn a_legacy_off_read_as_the_default_is_logged_once_with_how_to_keep_off() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let path = temp_dir.path().join("config.toml");
+        let path = local_config_toml(temp_dir.path());
         clap_bare_args(temp_dir.path()).build().await.unwrap();
         let write_legacy_off = || {
             let mut file: toml::Table =
@@ -12081,7 +12287,7 @@ shutdown-drain-secs = 42
     async fn local_mode_tolerates_a_config_toml_rewrite_failure_in_a_read_only_dir() {
         use std::os::unix::fs::PermissionsExt;
         let temp_dir = tempfile::tempdir().unwrap();
-        let path = temp_dir.path().join("config.toml");
+        let path = local_config_toml(temp_dir.path());
         clap_bare_args(temp_dir.path()).build().await.unwrap();
         let mut file: toml::Table =
             toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -12092,13 +12298,15 @@ shutdown-drain-secs = 42
         let set_mode = |p: &std::path::Path, mode: u32| {
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
         };
+        // The directory the local-mode node writes its config to (#6779).
+        let config_dir = path.parent().unwrap().to_path_buf();
         set_mode(&path, 0o444);
-        set_mode(temp_dir.path(), 0o555);
+        set_mode(&config_dir, 0o555);
         // Root ignores the modes, and then there is nothing to test.
-        let writable = std::fs::File::create(temp_dir.path().join("probe")).is_ok();
+        let writable = std::fs::File::create(config_dir.join("probe")).is_ok();
         let built = clap_bare_args(temp_dir.path()).build().await;
         let after = std::fs::read_to_string(&path).unwrap();
-        set_mode(temp_dir.path(), 0o755);
+        set_mode(&config_dir, 0o755);
         set_mode(&path, 0o644);
         if writable {
             return;
@@ -12124,7 +12332,7 @@ shutdown-drain-secs = 42
     #[tokio::test]
     async fn a_legacy_saved_off_is_the_old_default_and_a_new_off_sticks() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let path = temp_dir.path().join("config.toml");
+        let path = local_config_toml(temp_dir.path());
         let read =
             || -> toml::Table { toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
         // Write the file as an older release left it: the key set, no format.
@@ -12394,7 +12602,7 @@ shutdown-drain-secs = 42
 
         // (1) The auto-derived value must be OMITTED from the config.toml the
         // node writes, so nothing is pinned for the next boot to inherit.
-        let serialized = std::fs::read_to_string(temp_dir.path().join("config.toml")).unwrap();
+        let serialized = std::fs::read_to_string(local_config_toml(temp_dir.path())).unwrap();
         assert!(
             !serialized.contains("max-hosting-storage"),
             "the auto-derived budget must not be pinned into config.toml, got:\n{serialized}"
@@ -12509,7 +12717,7 @@ shutdown-drain-secs = 42
         // (a) upgrade boot with the legacy endpoint persisted.
         let legacy_dir = tempfile::tempdir().unwrap();
         let built = clap_bare_args(legacy_dir.path()).build().await.unwrap();
-        let cfg_path = legacy_dir.path().join("config.toml");
+        let cfg_path = local_config_toml(legacy_dir.path());
         // A released node's file, which held the endpoint (#6675).
         let existing = toml::to_string(&released_file(&built)).unwrap();
         let legacy = existing.replace(DEFAULT_TELEMETRY_ENDPOINT, LEGACY_TELEMETRY_ENDPOINT);
@@ -12533,7 +12741,7 @@ shutdown-drain-secs = 42
         // (b) an operator's own endpoint must not be clobbered by the sentinel.
         let custom_dir = tempfile::tempdir().unwrap();
         let built = clap_bare_args(custom_dir.path()).build().await.unwrap();
-        let custom_path = custom_dir.path().join("config.toml");
+        let custom_path = local_config_toml(custom_dir.path());
         let base = toml::to_string(&released_file(&built)).unwrap();
         let chosen = "http://otel.example.invalid:4318";
         std::fs::write(
@@ -12568,7 +12776,7 @@ shutdown-drain-secs = 42
         // "upgrade boot".
         let legacy_dir = tempfile::tempdir().unwrap();
         clap_bare_args(legacy_dir.path()).build().await.unwrap();
-        let cfg_path = legacy_dir.path().join("config.toml");
+        let cfg_path = local_config_toml(legacy_dir.path());
         let existing = std::fs::read_to_string(&cfg_path).unwrap();
         assert!(
             !existing.contains("max-hosting-storage"),
@@ -12594,7 +12802,7 @@ shutdown-drain-secs = 42
         // default sentinel), not a blanket re-derivation — meaningful on any RAM.
         let explicit_dir = tempfile::tempdir().unwrap();
         clap_bare_args(explicit_dir.path()).build().await.unwrap();
-        let cfg_path = explicit_dir.path().join("config.toml");
+        let cfg_path = local_config_toml(explicit_dir.path());
         let existing = std::fs::read_to_string(&cfg_path).unwrap();
         std::fs::write(
             &cfg_path,
@@ -12672,7 +12880,7 @@ shutdown-drain-secs = 42
             // 32 GiB default. A later file holds what the node wrote: only
             // choices and required settings.
             let mut table = if matches!(r.format, Some(f) if f >= PRESENCE_CONFIG_FORMAT) {
-                let written = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+                let written = std::fs::read_to_string(local_config_toml(dir.path())).unwrap();
                 toml::from_str::<toml::Table>(&written).unwrap()
             } else {
                 let mut full = toml::Table::try_from(&base).unwrap();
@@ -12705,7 +12913,7 @@ shutdown-drain-secs = 42
                 }
             }
             std::fs::write(
-                dir.path().join("config.toml"),
+                local_config_toml(dir.path()),
                 toml::to_string(&table).unwrap(),
             )
             .unwrap();
@@ -12716,7 +12924,7 @@ shutdown-drain-secs = 42
             second.ws_api.hosted_mode = r.now_hosted;
             second.max_hosting_disk = r.cli;
             let cfg = second.build().await.unwrap();
-            let written = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+            let written = std::fs::read_to_string(local_config_toml(dir.path())).unwrap();
             // The note is logged by the replay after the logger exists, as
             // the binary does, never by build() itself.
             let (logs, guard) = crate::util::test_log_capture::install();
@@ -12744,7 +12952,7 @@ shutdown-drain-secs = 42
                 "a third boot must keep the caps the second resolved"
             );
             assert_eq!(
-                std::fs::read_to_string(dir.path().join("config.toml")).unwrap(),
+                std::fs::read_to_string(local_config_toml(dir.path())).unwrap(),
                 written,
                 "a third boot must write the same file"
             );
@@ -13058,7 +13266,7 @@ shutdown-drain-secs = 42
                 (64 * GIB, 32 * GIB),
                 "{role:?}"
             );
-            let written = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+            let written = std::fs::read_to_string(local_config_toml(dir.path())).unwrap();
             assert!(
                 written.contains("max-hosting-storage"),
                 "{role:?}: a chosen state cap must be written:\n{written}"
@@ -13091,7 +13299,7 @@ shutdown-drain-secs = 42
         // Format 3, the file sets only the state cap, the disk cap is a flag.
         let dir = tempfile::tempdir().unwrap();
         gateway(dir.path()).build().await.unwrap();
-        let path = dir.path().join("config.toml");
+        let path = local_config_toml(dir.path());
         let mut table: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
         assert!(!table.contains_key("max-hosting-disk"));
         table.insert(
@@ -13111,7 +13319,7 @@ shutdown-drain-secs = 42
         // Legacy: no config-format, storage 32 GiB under a 64 GiB disk cap.
         let dir = tempfile::tempdir().unwrap();
         gateway(dir.path()).build().await.unwrap();
-        let path = dir.path().join("config.toml");
+        let path = local_config_toml(dir.path());
         let mut table: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
         table.remove(CONFIG_FORMAT_KEY);
         table.insert(
@@ -13330,7 +13538,7 @@ shutdown-drain-secs = 42
         let mut base_cfg = base_args.build().await.unwrap();
         base_cfg.ws_api = ws_api_patch.clone();
         let toml_str = toml::to_string(&base_cfg).unwrap();
-        std::fs::write(dir.join("config.toml"), toml_str).unwrap();
+        std::fs::write(base_cfg.config_file_dir().join("config.toml"), toml_str).unwrap();
     }
 
     #[tokio::test]
@@ -13417,7 +13625,7 @@ shutdown-drain-secs = 42
         first.network_api.max_connections = Some(2000);
         first.build().await.unwrap();
         assert!(
-            temp_dir.path().join("config.toml").exists(),
+            local_config_toml(temp_dir.path()).exists(),
             "first build with flags must persist config.toml"
         );
 
@@ -13460,7 +13668,7 @@ shutdown-drain-secs = 42
         seeded.network_api.public_address = None;
         seeded.network_api.public_port = None;
         std::fs::write(
-            temp_dir.path().join("config.toml"),
+            local_config_toml(temp_dir.path()),
             toml::to_string(&seeded).unwrap(),
         )
         .unwrap();
@@ -13721,7 +13929,7 @@ shutdown-drain-secs = 42
         );
         // A released node wrote 200 as its default, in a file without
         // `config-format` (#6675): that 200 migrates.
-        let cfg_path = peer_dir.path().join("config.toml");
+        let cfg_path = local_config_toml(peer_dir.path());
         let current = std::fs::read_to_string(&cfg_path).unwrap();
         let released: String = current
             .lines()
@@ -13765,7 +13973,7 @@ shutdown-drain-secs = 42
         // 5. Gateway config.toml omitting `max-number-of-connections` gets 200
         //    (even though serde's field default is 64).
         let min_gw_dir = tempfile::tempdir().unwrap();
-        let saved_gw_toml = std::fs::read_to_string(gw_dir.path().join("config.toml")).unwrap();
+        let saved_gw_toml = std::fs::read_to_string(local_config_toml(gw_dir.path())).unwrap();
         let stripped_toml: String = saved_gw_toml
             .lines()
             .filter(|line| !line.trim_start().starts_with("max-number-of-connections"))
@@ -13775,7 +13983,7 @@ shutdown-drain-secs = 42
             stripped_toml, saved_gw_toml,
             "a gateway does not write its default max-number-of-connections (#6675)"
         );
-        std::fs::write(min_gw_dir.path().join("config.toml"), stripped_toml).unwrap();
+        std::fs::write(local_config_toml(min_gw_dir.path()), stripped_toml).unwrap();
         let min_gw = local_args(min_gw_dir.path()).build().await.unwrap();
         assert!(min_gw.is_gateway);
         assert_eq!(
@@ -13829,14 +14037,14 @@ shutdown-drain-secs = 42
         //    with `min-number-of-connections = 80` must clamp up to 80 (never 64).
         let omitted_high_min_dir = tempfile::tempdir().unwrap();
         let saved_high_min =
-            std::fs::read_to_string(fresh_high_min_dir.path().join("config.toml")).unwrap();
+            std::fs::read_to_string(local_config_toml(fresh_high_min_dir.path())).unwrap();
         let stripped_high_min: String = saved_high_min
             .lines()
             .filter(|line| !line.trim_start().starts_with("max-number-of-connections"))
             .map(|line| format!("{line}\n"))
             .collect();
         std::fs::write(
-            omitted_high_min_dir.path().join("config.toml"),
+            local_config_toml(omitted_high_min_dir.path()),
             stripped_high_min,
         )
         .unwrap();
@@ -13973,7 +14181,8 @@ shutdown-drain-secs = 42
             None
         );
         // Verify `third.build()` persisted `total_bandwidth_limit = 0` to disk.
-        let disk_zero = std::fs::read_to_string(cfg_zero.config_dir().join("config.toml")).unwrap();
+        let disk_zero =
+            std::fs::read_to_string(cfg_zero.config_file_dir().join("config.toml")).unwrap();
         let table_zero: toml::Table = toml::from_str(&disk_zero).unwrap();
         assert_eq!(
             table_zero["total_bandwidth_limit"].as_integer(),
@@ -14026,7 +14235,7 @@ shutdown-drain-secs = 42
         let temp_dir = tempfile::tempdir().unwrap();
         clap_bare_args(temp_dir.path()).build().await.unwrap();
 
-        let path = temp_dir.path().join("config.toml");
+        let path = local_config_toml(temp_dir.path());
         let before = std::fs::read_to_string(&path).unwrap();
         clap_bare_args(temp_dir.path()).build().await.unwrap();
         let after = std::fs::read_to_string(&path).unwrap();
@@ -14042,7 +14251,7 @@ shutdown-drain-secs = 42
     #[tokio::test]
     async fn a_failed_first_write_of_config_toml_fails_the_build() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let config_path = temp_dir.path().join("config.toml");
+        let config_path = local_config_toml(temp_dir.path());
         std::fs::create_dir(config_path.with_extension(format!("{}.toml.tmp", std::process::id())))
             .unwrap();
         assert!(clap_bare_args(temp_dir.path()).build().await.is_err());
@@ -14061,7 +14270,7 @@ shutdown-drain-secs = 42
 
         // First run creates a real config.toml.
         clap_bare_args(temp_dir.path()).build().await.unwrap();
-        let config_path = temp_dir.path().join("config.toml");
+        let config_path = local_config_toml(temp_dir.path());
         let original = std::fs::read_to_string(&config_path).unwrap();
         assert!(!original.is_empty());
 
@@ -14727,7 +14936,7 @@ shutdown-drain-secs = 42
         let seed = config_with_every_field_seeded(&base);
 
         std::fs::write(
-            temp_dir.path().join("config.toml"),
+            local_config_toml(temp_dir.path()),
             toml::to_string(&seed).unwrap(),
         )
         .unwrap();
@@ -15085,7 +15294,7 @@ shutdown-drain-secs = 42
                     .collect::<Vec<_>>()
                     .join("\n"),
             };
-            std::fs::write(temp_dir.path().join("config.toml"), toml_str).unwrap();
+            std::fs::write(local_config_toml(temp_dir.path()), toml_str).unwrap();
             let mut rebuild_args = clap_bare_args(temp_dir.path());
             rebuild_args.network_api.is_gateway = is_gateway;
             rebuild_args.module_cache_budget_bytes = cli_override;
@@ -15146,7 +15355,7 @@ shutdown-drain-secs = 42
             base.config_format = LEGACY_CONFIG_FORMAT;
             base.module_cache_budget_bytes = 1_610_612_736;
             std::fs::write(
-                temp_dir.path().join("config.toml"),
+                local_config_toml(temp_dir.path()),
                 toml::to_string(&base).unwrap(),
             )
             .unwrap();
@@ -17902,6 +18111,14 @@ shutdown-drain-secs = 42
     // it no longer governs who may drive the client API.
     // ------------------------------------------------------------------
 
+    /// Path of the `config.toml` a local-mode node in `dir` reads and writes
+    /// (#6779), creating its directory so a test can write the file first.
+    fn local_config_toml(dir: &std::path::Path) -> std::path::PathBuf {
+        let local = dir.join(LOCAL_CONFIG_SUBDIR);
+        std::fs::create_dir_all(&local).unwrap();
+        local.join("config.toml")
+    }
+
     /// Build a `ConfigArgs` in `mode` with everything unrelated to the client
     /// API pinned to something inert, so a test can vary only the ws-api knobs.
     fn ws_api_test_args(mode: OperationMode, config_dir: &std::path::Path) -> ConfigArgs {
@@ -17922,6 +18139,607 @@ shutdown-drain-secs = 42
             },
             ..Default::default()
         }
+    }
+
+    /// #6779: `freenet local --ws-api-port 7510` must not move the network
+    /// service (`freenet network`, no flags) off 7509. Both read the same
+    /// config dir, and `build()` persists the effective config.
+    #[tokio::test]
+    async fn local_mode_port_does_not_persist_into_network_config() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+
+        let mut local = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        local.ws_api.ws_api_port = Some(7510);
+        let local_cfg = local.build().await.expect("local build");
+        assert_eq!(local_cfg.ws_api.port, 7510);
+
+        let shared = temp_dir.path().join("config.toml");
+        if let Ok(text) = std::fs::read_to_string(&shared) {
+            assert!(
+                !text.contains("7510"),
+                "a local run rewrote the shared config.toml:\n{text}"
+            );
+        }
+
+        // Flagless, like the installed service: `ConfigArgs::default()` seeds
+        // the port, which a parsed command line without the flag does not.
+        let mut network = ws_api_test_args(OperationMode::Network, temp_dir.path());
+        network.ws_api.ws_api_port = None;
+        let network_cfg = network
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("network build");
+        assert_eq!(
+            network_cfg.ws_api.port,
+            default_ws_api_port(),
+            "the network service must keep its own port after a local run chose another"
+        );
+    }
+
+    /// #6779: a local node keeps its own choices across restarts in
+    /// `local/config.toml`, and a network node's later rewrite of the shared
+    /// file does not reach it.
+    #[tokio::test]
+    async fn local_mode_remembers_its_own_port_in_its_own_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+
+        let mut local = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        local.ws_api.ws_api_port = Some(7510);
+        local.build().await.expect("first local build");
+
+        let local_file = temp_dir
+            .path()
+            .join(LOCAL_CONFIG_SUBDIR)
+            .join("config.toml");
+        let text = std::fs::read_to_string(&local_file).expect("local config.toml written");
+        assert!(
+            text.contains("7510"),
+            "local file must hold the choice:\n{text}"
+        );
+
+        let mut network = ws_api_test_args(OperationMode::Network, temp_dir.path());
+        network.ws_api.ws_api_port = Some(7600);
+        network
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("network build");
+
+        let mut flagless = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        flagless.ws_api.ws_api_port = None;
+        let again = flagless.build().await.expect("second local build");
+        assert_eq!(
+            again.ws_api.port, 7510,
+            "a flagless local restart must read its own file, not the network one"
+        );
+    }
+
+    /// #6779: until it has its own file, a local node starts from the shared
+    /// one, so an operator's choices there (here a port) still apply. Seeding
+    /// writes the local file and leaves the shared one byte-for-byte alone.
+    #[tokio::test]
+    async fn local_mode_seeds_from_shared_config_without_rewriting_it() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+
+        let mut network = ws_api_test_args(OperationMode::Network, temp_dir.path());
+        network.ws_api.ws_api_port = Some(7600);
+        network
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("network build");
+        let shared = temp_dir.path().join("config.toml");
+        let before = std::fs::read(&shared).expect("shared config.toml written");
+
+        let mut flagless = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        flagless.ws_api.ws_api_port = None;
+        let local = flagless.build().await.expect("local build");
+        assert_eq!(
+            local.ws_api.port, 7600,
+            "local must seed from the shared file"
+        );
+        assert_eq!(
+            std::fs::read(&shared).unwrap(),
+            before,
+            "a local run must not rewrite the shared config.toml"
+        );
+        assert!(
+            temp_dir
+                .path()
+                .join(LOCAL_CONFIG_SUBDIR)
+                .join("config.toml")
+                .is_file(),
+            "the local run must write its own file"
+        );
+    }
+
+    /// #6779: a telemetry opt-out written to the shared file after a local
+    /// node already has its own file still turns telemetry off for it.
+    #[tokio::test]
+    async fn shared_telemetry_opt_out_reaches_a_local_node_with_its_own_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let local = ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("first local build");
+        assert!(local.telemetry.enabled, "premise: telemetry on by default");
+
+        let mut network = ws_api_test_args(OperationMode::Network, temp_dir.path());
+        network.telemetry.enabled = Some(false);
+        network
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("network build with opt-out");
+
+        let again = ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("second local build");
+        assert!(
+            !again.telemetry.enabled,
+            "the shared opt-out must reach a local node that has its own file"
+        );
+        let local_text = std::fs::read_to_string(local_config_toml(temp_dir.path())).unwrap();
+        assert!(
+            !local_text.contains("telemetry-enabled"),
+            "the opt-out must not be copied into the local file"
+        );
+
+        // Lifting the opt-out in the shared file lifts it for local mode too.
+        let shared = temp_dir.path().join("config.toml");
+        let lifted: String = std::fs::read_to_string(&shared)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("telemetry-enabled"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        std::fs::write(&shared, lifted).unwrap();
+        let lifted = ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("third local build");
+        assert!(lifted.telemetry.enabled, "a lifted opt-out must not stick");
+    }
+
+    /// #6779: a local node notes, after the logger starts, that the shared
+    /// file changed after its own was written, and stays quiet otherwise.
+    #[tokio::test]
+    async fn local_mode_notes_a_shared_file_edited_after_its_own() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let note = |cfg: &Config| {
+            let (logs, guard) = crate::util::test_log_capture::install();
+            cfg.log_config_file_notes();
+            drop(guard);
+            let logs = logs.lock().unwrap().clone();
+            logs.iter()
+                .any(|l| l.contains("freenet local reads only its own file"))
+        };
+        let first = ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("local build");
+        assert!(!note(&first), "no shared file: nothing to say");
+
+        // A real seeding run: the local file is written after the shared one.
+        let seeded_dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        ws_api_test_args(OperationMode::Network, seeded_dir.path())
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("network build");
+        let seeded = ws_api_test_args(OperationMode::Local, seeded_dir.path())
+            .build()
+            .await
+            .expect("seeding local build");
+        assert!(
+            !note(&seeded),
+            "right after seeding there is nothing to say"
+        );
+
+        let shared = temp_dir.path().join("config.toml");
+        std::fs::copy(local_config_toml(temp_dir.path()), &shared).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&shared)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let after_edit = ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("local build after shared edit");
+        assert!(note(&after_edit), "a newer shared file must be noted");
+
+        // A shared file older than the local one (the state right after
+        // seeding) is not noted.
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&shared)
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+        let steady = ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("local build with an older shared file");
+        assert!(!note(&steady), "an older shared file must not be noted");
+    }
+
+    /// #6779: a telemetry opt-out already in the shared file when a local
+    /// node first runs turns telemetry off from that first boot, is not
+    /// copied into the local file, and is lifted with the shared file.
+    #[tokio::test]
+    async fn shared_telemetry_opt_out_applies_from_the_seeding_boot() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let mut network = ws_api_test_args(OperationMode::Network, temp_dir.path());
+        network.telemetry.enabled = Some(false);
+        network
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("network build with opt-out");
+        let seeded = ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("seeding local build");
+        assert!(!seeded.telemetry.enabled);
+        let local_text = std::fs::read_to_string(local_config_toml(temp_dir.path())).unwrap();
+        assert!(
+            !local_text.contains("telemetry-enabled"),
+            "a seeded opt-out must not be copied: {local_text}"
+        );
+
+        let shared = temp_dir.path().join("config.toml");
+        let lifted: String = std::fs::read_to_string(&shared)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("telemetry-enabled"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        std::fs::write(&shared, lifted).unwrap();
+        let lifted = ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("local build after lifting");
+        assert!(lifted.telemetry.enabled);
+    }
+
+    /// #6779 with #6785: an explicit `--telemetry-enabled` on a local node
+    /// decides that run over a shared opt-out, as it does over the node's own
+    /// file, and is not saved over it.
+    #[tokio::test]
+    async fn an_explicit_local_telemetry_flag_beats_a_shared_opt_out_for_that_run() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let mut network = ws_api_test_args(OperationMode::Network, temp_dir.path());
+        network.telemetry.enabled = Some(false);
+        network
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("network build with opt-out");
+
+        let mut flagged = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        flagged.telemetry.enabled = Some(true);
+        let flagged = flagged.build().await.expect("flagged local build");
+        assert!(
+            flagged.telemetry.enabled,
+            "the explicit flag decides this run"
+        );
+        let local_text = std::fs::read_to_string(local_config_toml(temp_dir.path())).unwrap();
+        assert!(
+            !local_text.contains("telemetry-enabled"),
+            "the shared opt-out must not be copied on a flagged seeding run: {local_text}"
+        );
+
+        let again = ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("flagless local build");
+        assert!(!again.telemetry.enabled, "the shared opt-out applies again");
+
+        let shared = temp_dir.path().join("config.toml");
+        let lifted: String = std::fs::read_to_string(&shared)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("telemetry-enabled"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        std::fs::write(&shared, lifted).unwrap();
+        let lifted = ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("local build after lifting");
+        assert!(
+            lifted.telemetry.enabled,
+            "lifting the shared opt-out lifts it here"
+        );
+    }
+
+    /// #6779: `freenet local --telemetry-enabled false` is the local node's
+    /// own opt-out, kept in its file even while seeding.
+    #[tokio::test]
+    async fn a_local_command_line_opt_out_is_kept_in_the_local_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        ws_api_test_args(OperationMode::Network, temp_dir.path())
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("network build");
+        let mut local = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        local.telemetry.enabled = Some(false);
+        local
+            .build()
+            .await
+            .expect("seeding local build with opt-out");
+        let again = ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("flagless local build");
+        assert!(!again.telemetry.enabled, "the local opt-out must persist");
+    }
+
+    /// #6779: a shared file that exists but does not parse is reported to a
+    /// bare `freenet`; the local file's mode does not quietly take over.
+    #[tokio::test]
+    async fn modeless_boot_reports_a_broken_shared_file_instead_of_going_local() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("local build");
+        std::fs::write(temp_dir.path().join("config.toml"), "not toml [\n").unwrap();
+
+        let mut bare = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        bare.mode = None;
+        bare.ws_api.ws_api_port = None;
+        let built = bare.build().await;
+        let err = match built {
+            Ok(cfg) => panic!(
+                "expected the broken shared file to be reported, got {:?}",
+                cfg.mode
+            ),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("TOML parse error"), "unexpected error: {err}");
+    }
+
+    /// #6779: with no shared file, a local file that does not parse is
+    /// reported to a bare `freenet`, which does not start a network node.
+    #[tokio::test]
+    async fn modeless_boot_reports_a_broken_local_only_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::write(local_config_toml(temp_dir.path()), "not toml [\n").unwrap();
+        let mut bare = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        bare.mode = None;
+        bare.ws_api.ws_api_port = None;
+        let err = match bare.build().await {
+            Ok(cfg) => panic!(
+                "expected the broken local file to be reported, got {:?}",
+                cfg.mode
+            ),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("TOML parse error"), "unexpected error: {err}");
+        assert!(!temp_dir.path().join("config.toml").exists());
+    }
+
+    /// #6779: with no shared file, a local file hand-edited to say
+    /// `mode = "network"` is not read by a bare `freenet`, so its settings
+    /// are not written into the shared file.
+    #[tokio::test]
+    async fn modeless_boot_does_not_copy_a_network_mode_local_file_into_the_shared_one() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("local build");
+        let local = local_config_toml(temp_dir.path());
+        let edited: String = std::fs::read_to_string(&local)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("ws-api-port"))
+            .map(|l| format!("{l}\n"))
+            .collect::<String>()
+            .replace("mode = \"local\"", "mode = \"network\"")
+            + "ws-api-port = 7510\n";
+        assert!(edited.contains("mode = \"network\""), "{edited}");
+        std::fs::write(&local, edited).unwrap();
+
+        let (_server, index_url) = empty_gateways_index_server();
+        let mut bare = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        bare.mode = None;
+        bare.ws_api.ws_api_port = None;
+        let built = bare
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("modeless build");
+        assert_eq!(built.mode, OperationMode::Network);
+        let shared = std::fs::read_to_string(temp_dir.path().join("config.toml")).unwrap();
+        assert!(
+            !shared.contains("ws-api-port = 7510"),
+            "the local file's port leaked into the shared file: {shared}"
+        );
+
+        // Same edit while the shared file is a `mode = "local"` leftover from
+        // an older `freenet local`.
+        let shared_path = temp_dir.path().join("config.toml");
+        let leftover = shared.replace("mode = \"network\"", "mode = \"local\"");
+        assert!(leftover.contains("mode = \"local\""), "{leftover}");
+        std::fs::write(&shared_path, &leftover).unwrap();
+        let edited = std::fs::read_to_string(&local).unwrap();
+        assert!(edited.contains("mode = \"network\""), "{edited}");
+        let mut bare = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        bare.mode = None;
+        bare.ws_api.ws_api_port = None;
+        bare.build_with_gateways_index(&index_url)
+            .await
+            .expect("modeless build with a leftover shared file");
+        let shared = std::fs::read_to_string(&shared_path).unwrap();
+        assert!(
+            !shared.contains("ws-api-port = 7510"),
+            "with a leftover shared file, the local port leaked into it: {shared}"
+        );
+    }
+
+    /// #6779: bare `freenet` on a machine that has only run `freenet local`
+    /// (no shared file) stays in local mode and reads the local file.
+    #[tokio::test]
+    async fn modeless_boot_with_only_a_local_file_stays_local() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut local = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        local.ws_api.ws_api_port = Some(7510);
+        local.build().await.expect("local build");
+        assert!(
+            !temp_dir.path().join("config.toml").exists(),
+            "premise: no shared file"
+        );
+
+        let mut bare = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        bare.mode = None;
+        bare.ws_api.ws_api_port = None;
+        let cfg = bare.build().await.expect("modeless build");
+        assert_eq!(cfg.mode, OperationMode::Local);
+        assert_eq!(cfg.ws_api.port, 7510);
+        assert!(!temp_dir.path().join("config.toml").exists());
+    }
+
+    /// #6779: with both files present, a flagless network build reads the
+    /// shared file and never the local one.
+    #[tokio::test]
+    async fn network_mode_ignores_the_local_config_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let mut network = ws_api_test_args(OperationMode::Network, temp_dir.path());
+        network.ws_api.ws_api_port = Some(7600);
+        network
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("network build");
+        let mut local = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        local.ws_api.ws_api_port = Some(7510);
+        local.build().await.expect("local build");
+        let local_text = std::fs::read_to_string(local_config_toml(temp_dir.path())).unwrap();
+        assert!(
+            local_text.contains("7510"),
+            "premise: the local file holds 7510"
+        );
+
+        let mut flagless = ws_api_test_args(OperationMode::Network, temp_dir.path());
+        flagless.ws_api.ws_api_port = None;
+        let cfg = flagless
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("flagless network build");
+        assert_eq!(cfg.ws_api.port, 7600);
+    }
+
+    /// #6779: bare `freenet` (no mode on the command line) whose shared file
+    /// says `mode = "local"` resolves to local mode, writes `local/`, and
+    /// must read that same file on its next boot.
+    #[tokio::test]
+    async fn modeless_boot_resolving_to_local_reads_the_file_it_wrote() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        // The shared file an older `freenet local` left behind.
+        let mut old_local = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        old_local.ws_api.ws_api_port = None;
+        old_local.build().await.expect("seed build");
+        std::fs::copy(
+            local_config_toml(temp_dir.path()),
+            temp_dir.path().join("config.toml"),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(temp_dir.path().join(LOCAL_CONFIG_SUBDIR)).unwrap();
+
+        let mut first = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        first.mode = None;
+        first.ws_api.ws_api_port = Some(7510);
+        let cfg = first.build().await.expect("first modeless build");
+        assert_eq!(
+            cfg.mode,
+            OperationMode::Local,
+            "premise: the file chose local"
+        );
+
+        let mut second = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        second.mode = None;
+        second.ws_api.ws_api_port = None;
+        let cfg = second.build().await.expect("second modeless build");
+        assert_eq!(
+            cfg.ws_api.port, 7510,
+            "a modeless boot that writes local/ must read it back"
+        );
+    }
+
+    /// #6779 upgrade case: a local node on a read-only config dir that has
+    /// only the shared file must still start. It cannot create `local/`, so
+    /// it runs from the shared file and records the failed write.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_mode_starts_from_a_read_only_shared_config_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let mut network = ws_api_test_args(OperationMode::Network, temp_dir.path());
+        network.ws_api.ws_api_port = Some(7600);
+        network
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("network build");
+        let shared = temp_dir.path().join("config.toml");
+        let before = std::fs::read(&shared).unwrap();
+
+        // Separate data dir so only the config dir is read-only.
+        let data_dir = tempfile::tempdir().unwrap();
+        let set_mode = |p: &std::path::Path, mode: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set_mode(temp_dir.path(), 0o555);
+        // Root ignores the modes, and then there is nothing to test.
+        let writable = std::fs::File::create(temp_dir.path().join("probe")).is_ok();
+        let mut local = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        local.config_paths.data_dir = Some(data_dir.path().to_path_buf());
+        local.config_paths.log_dir = Some(data_dir.path().to_path_buf());
+        local.ws_api.ws_api_port = None;
+        let built = local.build().await;
+        set_mode(temp_dir.path(), 0o755);
+        if writable {
+            return;
+        }
+        let built = built.expect("a read-only config dir must not stop a local node");
+        assert_eq!(built.ws_api.port, 7600, "runs from the shared file");
+        assert!(
+            built.persist_failed.is_some(),
+            "the failed write is recorded"
+        );
+        assert_eq!(std::fs::read(&shared).unwrap(), before);
+    }
+
+    /// #6779 sibling: `freenet local --gateway X` writes `[X]` as its
+    /// gateways.toml, which must not replace the network node's list.
+    #[tokio::test]
+    async fn local_mode_gateway_list_does_not_replace_network_gateways_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let shared = temp_dir.path().join("gateways.toml");
+        let mut local = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        let key_hex = hex::encode(TransportKeypair::new().public().as_bytes());
+        local.network_api.gateway = Some(vec![format!("192.168.1.1:31337,{key_hex}")]);
+        local.build().await.expect("local build");
+        assert!(
+            !shared.exists(),
+            "a local run wrote the network node's gateways.toml"
+        );
+        assert!(
+            temp_dir
+                .path()
+                .join(LOCAL_CONFIG_SUBDIR)
+                .join("gateways.toml")
+                .is_file(),
+            "the local run's gateway list belongs in its own dir"
+        );
     }
 
     #[tokio::test]
@@ -18807,9 +19625,11 @@ shutdown-drain-secs = 42
     #[tokio::test]
     async fn network_boot_migrates_a_file_written_by_old_local_mode() {
         let dir = tempfile::tempdir().unwrap();
+        // Local mode now writes its own file (#6779); the old writer wrote
+        // this one to the shared path the network node reads.
         boot_network_address(dir.path(), OperationMode::Local, None, false).await;
         let path = dir.path().join("config.toml");
-        let written = std::fs::read_to_string(&path).unwrap();
+        let written = std::fs::read_to_string(local_config_toml(dir.path())).unwrap();
         assert!(written.contains(r#"mode = "local""#), "premise:\n{written}");
         // The old Local-mode writer persisted every setting (#6675), including
         // the loopback address.
@@ -19230,6 +20050,77 @@ shutdown-drain-secs = 42
                 usize::MAX - maxed.worker_threads
             );
         }
+    }
+
+    /// #6779: the pre-runtime peek reads the file `build()` will read, so a
+    /// local node's own `max_blocking_threads` sizes its runtime and the
+    /// network service's does not.
+    #[test]
+    fn runtime_sizing_peek_reads_the_mode_specific_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "max_blocking_threads = 48\n",
+        )
+        .unwrap();
+        let mut args = ConfigArgs::default();
+        args.config_paths.config_dir = Some(dir.path().to_path_buf());
+        args.mode = Some(OperationMode::Local);
+
+        // No local file yet: the local node starts from the shared one.
+        let seeded = args.tokio_runtime_sizing_for_cores(Some(20));
+        assert_eq!(seeded.max_blocking_threads, 48);
+
+        std::fs::write(local_config_toml(dir.path()), "max_blocking_threads = 40\n").unwrap();
+        let local = args.tokio_runtime_sizing_for_cores(Some(20));
+        assert_eq!(
+            local.max_blocking_threads, 40,
+            "local mode must peek its own file"
+        );
+
+        args.mode = Some(OperationMode::Network);
+        let network = args.tokio_runtime_sizing_for_cores(Some(20));
+        assert_eq!(
+            network.max_blocking_threads, 48,
+            "network mode must peek the shared file"
+        );
+
+        // Bare `freenet`: the mode comes from the shared file, as in `build()`.
+        args.mode = None;
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "mode = \"local\"\nmax_blocking_threads = 48\n",
+        )
+        .unwrap();
+        let modeless = args.tokio_runtime_sizing_for_cores(Some(20));
+        assert_eq!(
+            modeless.max_blocking_threads, 40,
+            "a modeless boot whose shared file says local must peek the local file"
+        );
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "mode = \"network\"\nmax_blocking_threads = 48\n",
+        )
+        .unwrap();
+        let modeless_network = args.tokio_runtime_sizing_for_cores(Some(20));
+        assert_eq!(
+            modeless_network.max_blocking_threads, 48,
+            "a modeless boot whose shared file says network must not peek local/"
+        );
+
+        // Only `freenet local` has run: no shared file, so a local file that
+        // does not name network mode keeps a bare `freenet` local.
+        std::fs::remove_file(dir.path().join("config.toml")).unwrap();
+        std::fs::write(
+            local_config_toml(dir.path()),
+            "mode = \"local\"\nmax_blocking_threads = 40\n",
+        )
+        .unwrap();
+        let only_local = args.tokio_runtime_sizing_for_cores(Some(20));
+        assert_eq!(
+            only_local.max_blocking_threads, 40,
+            "with no shared file a modeless boot must use the local file's mode"
+        );
     }
 
     #[test]
