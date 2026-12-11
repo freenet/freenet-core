@@ -841,13 +841,20 @@ impl ConfigArgs {
                                             // Report the error from the text,
                                             // which carries its line and
                                             // column; the table-level parse
-                                            // loses them.
+                                            // loses them. Not when the text
+                                            // spells a key twice: parsing it
+                                            // would report that duplicate,
+                                            // which the table already
+                                            // resolved, instead of the error.
                                             Err(error) => {
-                                                return Err(invalid_data(
+                                                let error = if redundant.is_empty() {
                                                     toml::from_str::<Config>(&content)
                                                         .err()
-                                                        .unwrap_or(error),
-                                                ));
+                                                        .unwrap_or(error)
+                                                } else {
+                                                    error
+                                                };
+                                                return Err(invalid_data(error));
                                             }
                                         },
                                     }
@@ -10781,6 +10788,70 @@ shutdown-drain-secs = 42
         assert!(
             err.contains("line") && err.contains("column"),
             "an unambiguous file must take the span-preserving parse; got: {err}"
+        );
+    }
+
+    /// A broken file written by a release before `PRESENCE_CONFIG_FORMAT`
+    /// holds keys that read as unset (its `telemetry-enabled = true` among
+    /// them), so it is not read by the plain text parse that keeps error
+    /// positions. When nothing parses, `build()` must still report where the
+    /// error is: the line and column of the bad value.
+    #[tokio::test]
+    async fn a_broken_released_config_reports_the_line_and_column_from_build() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let doc = released_config_toml_without_secret_paths().replace(
+            "max_blocking_threads = 17",
+            "max_blocking_threads = \"not a number\"",
+        );
+        assert!(
+            doc.lines().any(|l| l == "telemetry-enabled = true"),
+            "the fixture must hold a key that reads as unset, or this does not \
+             reach the fallback parse"
+        );
+        let line = doc
+            .lines()
+            .position(|l| l.starts_with("max_blocking_threads = "))
+            .unwrap()
+            + 1;
+        let column = "max_blocking_threads = ".len() + 1;
+        std::fs::write(temp_dir.path().join("config.toml"), &doc).unwrap();
+        let err = clap_bare_args(temp_dir.path())
+            .build()
+            .await
+            .expect_err("a type error must fail the build");
+        let err = format!("{err:#}");
+        assert!(
+            err.contains(&format!("line {line}, column {column}")),
+            "the error must point at line {line}, column {column}; got: {err}"
+        );
+        assert!(err.contains("max_blocking_threads"), "{err}");
+    }
+
+    /// The same broken file, also spelling a key two ways. Parsing the text
+    /// would report the duplicate spelling, which the reader resolves on its
+    /// own (`redundant_key_spellings`), instead of the real error, so the
+    /// reader reports the table-level error and its field.
+    #[tokio::test]
+    async fn a_broken_config_with_a_duplicate_spelling_reports_the_real_error() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let doc = released_config_toml_without_secret_paths()
+            .replace(
+                "max_blocking_threads = 17",
+                "max_blocking_threads = \"not a number\"",
+            )
+            .replace(
+                "bandwidth_limit = 3000001",
+                "bandwidth_limit = 3000001\nbandwidth-limit = 5000000",
+            );
+        std::fs::write(temp_dir.path().join("config.toml"), &doc).unwrap();
+        let err = clap_bare_args(temp_dir.path())
+            .build()
+            .await
+            .expect_err("a type error must fail the build");
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("max_blocking_threads") && !err.contains("duplicate"),
+            "the error must name the bad value, not the duplicate spelling; got: {err}"
         );
     }
 
