@@ -10840,4 +10840,66 @@ mod tests {
             server.await.expect("server join");
         }
     }
+
+    /// #6792: the transfer-event channel's only sender is the global
+    /// `TRANSFER_EVENT_SENDER`, which `init_transfer_event_channel` replaces,
+    /// so a second reporter in one process closes the first one's receiver.
+    /// A closed receiver returns `Ready(None)` on every poll; the worker used
+    /// to ignore `None` and loop straight back into it, spinning at 100% CPU.
+    ///
+    /// Runs the worker on a paused-clock runtime. Tokio advances a paused
+    /// clock only when no task is runnable, so a spinning worker keeps the
+    /// test's `sleep` from ever completing; the watchdog on this thread turns
+    /// that hang into a failure. The worker must also keep serving its
+    /// command channel afterwards: the test then sends `Shutdown` and
+    /// requires `run` to return.
+    #[test]
+    fn worker_does_not_spin_after_the_transfer_event_channel_closes() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let runner = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("build runtime");
+            rt.block_on(async {
+                let (cmd_tx, cmd_rx) = mpsc::channel(8);
+                let (transfer_tx, transfer_rx) = mpsc::channel(1);
+                drop(transfer_tx);
+                let worker = TelemetryWorker::new(
+                    // Nothing listens on port 1, so a flush fails fast.
+                    "http://127.0.0.1:1".to_string(),
+                    cmd_rx,
+                    0,
+                    transfer_rx,
+                    TelemetryPeerId::fixed("closed-transfer-channel"),
+                    Arc::new(TelemetryLocalMetrics::default()),
+                );
+                let handle = tokio::spawn(worker.run());
+                tokio::time::sleep(Duration::from_secs(120)).await;
+                cmd_tx
+                    .send(TelemetryCommand::Shutdown)
+                    .await
+                    .expect("worker still owns its command receiver");
+                handle.await.expect("worker task panicked");
+            });
+            if done_tx.send(()).is_err() {
+                eprintln!("watchdog gone before the worker finished");
+            }
+        });
+        match done_rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(()) => runner.join().expect("runner thread"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
+                "the runtime never went idle after the transfer-event channel \
+                 closed: the telemetry worker is spinning on it (#6792), or it \
+                 never returned after Shutdown"
+            ),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if let Err(panic) = runner.join() {
+                    std::panic::resume_unwind(panic);
+                }
+                unreachable!("runner exited without reporting");
+            }
+        }
+    }
 }
