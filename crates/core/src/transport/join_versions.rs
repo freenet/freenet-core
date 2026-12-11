@@ -819,4 +819,77 @@ mod tests {
             "SUMMARY\tunresolved_older_handshakes\tmin=12\tmax=12"
         );
     }
+    /// A cross-series reporter with every one of the `BUCKET_SLOTS` slots
+    /// non-zero is the widest record the emitter can write. The script's
+    /// per-transport label cap must accept it (exit 0, no anomalies), so a
+    /// change to `BUCKET_SLOTS` that the script's cap does not follow fails here.
+    #[test]
+    #[cfg(unix)]
+    fn the_floor_count_script_accepts_a_full_window_record() {
+        use std::process::Command;
+
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/gateway_joins_below_floor.sh");
+        let have_jq = Command::new("jq")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !script.exists() || !have_jq {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "the script or jq is missing in CI, so the drift guard cannot run"
+            );
+            eprintln!("skipping: script or jq not available");
+            return;
+        }
+
+        let me = VersionRef {
+            own: (0, 3, 50),
+            floor: (0, 2, 156),
+        };
+        assert!(me.cross_series());
+        let mut joins = [[0; BUCKET_SLOTS]; JoinTransport::ALL.len()];
+        for transport in JoinTransport::ALL {
+            joins[transport.index()] = [5; BUCKET_SLOTS];
+        }
+        let body = join_versions_json(me, Some(&joins), &[0; BUCKET_SLOTS]);
+        let labels = body["gateway_joins"]["legacy_intro"]
+            .as_object()
+            .expect("legacy_intro")
+            .len();
+        assert_eq!(labels, BUCKET_SLOTS, "every slot is a real label here");
+
+        let mut envelope = crate::tracing::telemetry::otlp_batch_for_standalone_event(
+            JOIN_VERSIONS_EVENT_TYPE,
+            "gw@5.9.111.215:31337 (@ 0.5)",
+            body,
+        );
+        let version_attr = envelope["resourceLogs"][0]["resource"]["attributes"]
+            .as_array_mut()
+            .expect("resource attributes")
+            .iter_mut()
+            .find(|a| a["key"] == "service.version")
+            .expect("the real envelope carries service.version");
+        version_attr["value"]["stringValue"] = "0.3.50".into();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("logs.jsonl");
+        std::fs::write(&log, format!("{envelope}\n")).expect("write log");
+
+        let out = Command::new("bash")
+            .arg(&script)
+            .args(["--reporter", "5.9.111.215:31337", "0.3.40"])
+            .arg(&log)
+            .output()
+            .expect("run the script");
+        assert!(
+            out.status.success(),
+            "a full-window record was rejected: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).expect("utf8");
+        assert!(
+            stdout.contains("skipped_invalid_cells=0"),
+            "no cell may be rejected: {stdout}"
+        );
+    }
 }

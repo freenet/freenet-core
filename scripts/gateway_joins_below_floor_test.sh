@@ -266,6 +266,39 @@ rec 1 "A@g:1 (@ 0)" 0.2.176 join_versions "$(gw '{"legacy_intro":{"0.2.158":5000
 out=$(bash "$SCRIPT" --max-cell 10000000 --max-hour-total 100000000 0.2.170 "$TMP/near.jsonl" 2>/dev/null)
 check "a share just under 100% is not printed as 100%" "$(summary below_share_of_handshakes | cut -f2)" "max=>99.999%"
 
+# --- round 5 ---------------------------------------------------------------------------
+# An out-of-window malformed record must not make a clean window an anomaly.
+{
+    rec 100 "A@$GWADDR (@ 0.1)" "?" join_versions "$(gw '{"legacy_intro":{"0.2.176":9}}')"
+    rec -10 "A@$GWADDR (@ 0.1)" 0.2.176 join_versions "$(gw '{"legacy_intro":{"0.2.176":9}}')"
+    jq -cn --arg b "$(gw '{"legacy_intro":{"0.2.176":9}}')" '{resourceLogs:[{scopeLogs:[{logRecords:[
+      {attributes:[{key:"event_type",value:{stringValue:"join_versions"}},{key:"peer_id",value:{stringValue:"A@5.9.111.215:31337 (@ 0.1)"}}],body:{stringValue:$b}}]}]}]}'
+    rec 1 "A@$GWADDR (@ 0.1)" 0.2.176 join_versions "$(gw '{"legacy_intro":{"0.2.160":6}}')"
+} > "$TMP/oow.jsonl"
+out=$(bash "$SCRIPT" --reporter "$GWADDR" --since-hours 5 0.2.170 "$TMP/oow.jsonl" 2>/dev/null); rc=$?
+check "future-dated and timestamp-less records are anomalies whatever the window (4)" "$rc" 4
+rec 100 "A@$GWADDR (@ 0.1)" "?" join_versions "$(gw '{"legacy_intro":{"0.2.176":9}}')" > "$TMP/oow2.jsonl"
+rec 1 "A@$GWADDR (@ 0.1)" 0.2.176 join_versions "$(gw '{"legacy_intro":{"0.2.160":6}}')" >> "$TMP/oow2.jsonl"
+out=$(bash "$SCRIPT" --reporter "$GWADDR" --since-hours 5 0.2.170 "$TMP/oow2.jsonl" 2>/dev/null); rc=$?
+check "an old malformed record outside the window: exit 0" "$rc" 0
+check "and it is not counted as bad shape" "$(sfield skipped_records_bad_shape)" skipped_records_bad_shape=0
+bash "$SCRIPT" --reporter "$GWADDR" 0.2.170 "$TMP/oow2.jsonl" >/dev/null 2>&1; rc=$?
+check "the same file with no window cutoff is an anomaly (4)" "$rc" 4
+
+# Records that differ only in peer_id or service.version are not merged by the dedupe.
+{
+    rec 1 "A@$GWADDR (@ 0.1)" 0.2.176 join_versions "$(gw '{"legacy_intro":{"0.2.176":40}}')"
+    rec 1 "A@$GWADDR (@ 0.2)" 0.2.176 join_versions "$(gw '{"legacy_intro":{"0.2.176":40}}')"
+} > "$TMP/dpeer.jsonl"
+gate "$TMP/dpeer.jsonl" 0.2.160
+check "records differing only in peer_id are a duplicate hour (4), not silently merged" "$rc" 4
+{
+    rec 1 "A@$GWADDR (@ 0.1)" 0.2.176 join_versions "$(gw '{"legacy_intro":{"0.2.176":40}}')"
+    rec 1 "A@$GWADDR (@ 0.1)" 0.2.175 join_versions "$(gw '{"legacy_intro":{"0.2.176":40}}')"
+} > "$TMP/dver.jsonl"
+gate "$TMP/dver.jsonl" 0.2.160
+check "records differing only in service.version are a duplicate hour (4)" "$rc" 4
+
 # --- arguments and read errors ----------------------------------------------------
 bash "$SCRIPT" 0.2 "$TMP/log.jsonl" >/dev/null 2>&1; check "bad floor is refused" "$?" 2
 bash "$SCRIPT" --bogus 0.2.160 >/dev/null 2>&1; check "unknown option is refused" "$?" 2

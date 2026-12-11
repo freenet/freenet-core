@@ -1604,7 +1604,10 @@ Before raising it:
     whose `service.version` is missing or not X.Y.Z (only a flat archive record
     may lack it), a reporter's total for one clock hour above `--max-hour-total`
     (default 50000: the largest real gateway hour in the archive since 2026-12-10
-    is 1253, so this is about 40 times that), a timestamp before `join_versions`
+    is 1253, so this is about 40 times that; the cap bounds label multiplication
+    but does not make a forged record small next to a short window, since a
+    forgery just under it can still move the share of a two-hour window from
+    about 1% to about 90%), a timestamp before `join_versions`
     shipped (2026-11-12, #6199) or more than 5 minutes ahead of the clock, and
     unparseable lines. Records identical in address, time and body (a retried
     upload batch) count once; two different records from one address in one hour
@@ -1615,9 +1618,13 @@ Before raising it:
     is exit 4, not 3): the counts are then not the gateways' alone and must not
     be used. A
     `--reporter` that matched no record is warned about. These checks catch
-    records a real gateway could not have written; a forgery that copies a real
-    record's shape under a gateway's address still passes, because the `peer_id`
-    is self-declared. Treat a reporter row you do not recognise as a reason to
+    records a real gateway could not have written. Accepted limits, which the
+    checks do not close because the `peer_id` is self-declared: a forgery that
+    copies a real record's shape under a gateway's address; numeric cells of 1
+    to 4, which the emitter writes as `"<5"` (the hour total still bounds them);
+    and a raw record with no `service.version`, which the extractor stores as a
+    flat record the script accepts, so it is rejected from the raw logs but passes
+    from the archive. Treat a reporter row you do not recognise as a reason to
     look, not as data.
   - **The counts.** `below_floor_handshakes` is what the new floor would cut;
     `at_or_above_handshakes` is what it keeps; `below_share_of_handshakes` is

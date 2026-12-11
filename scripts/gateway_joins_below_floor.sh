@@ -53,9 +53,12 @@ usage() { echo "usage: $0 [--since-hours N] [--reporter ADDR] [--max-cell N] [--
 since_hours=""
 max_cell=100000
 # One reporter's total for one hour. The largest real figure seen (every gateway
-# record in the archive from 2026-12-10, 64 records) is 1253, so this default is
-# about 40 times that: far above any real gateway (about 14 handshakes a second,
-# sustained), and low enough that a forged record cannot move the share much.
+# record in the archive from 2026-12-10, 64 records) is 1253; the default is about
+# 40 times that, far above any real gateway (about 14 handshakes a second,
+# sustained). It bounds label multiplication (many labels, each under the per-cell
+# cap). It does NOT make a forged record small next to a short window: a forgery
+# just under the cap, in an hour no real record covers, can still move the share
+# of a window of a few hours a long way (0.9% to 89.6% over two hours in a test).
 max_hour_total=50000
 reporters=()
 positional=()
@@ -169,12 +172,13 @@ out=$(read_inputs \
          body: ([.body | objects | .stringValue | strings | try fromjson catch null | objects][0])}
       | select(.body != null and ((.body.gateway_joins? // null) | type) == "object") ] as $recs
   | ($recs | map(select((($reporters | length) == 0) or (.addr as $a | any($reporters[]; . == $a))))) as $sel
-  | ($sel | map(select(.t != null and .t >= $tmin and .t <= $now + 300000000000))) as $ok_ts
-  | (($sel | length) - ($ok_ts | length)) as $no_ts
+  | ($sel | map(select($cutoff == 0 or .t == null or .t >= $cutoff))) as $win
+  | ($win | map(select(.t != null and .t >= $tmin and .t <= $now + 300000000000))) as $ok_ts
+  | (($win | length) - ($ok_ts | length)) as $no_ts
   | ($ok_ts | map(select(if .fmt == "raw" then (.own | isver) else (.own == "?" or (.own | isver)) end))) as $shaped
   | (($ok_ts | length) - ($shaped | length)) as $bad_version
-  | ($shaped | unique_by([rkey, .t, .body])) as $dedup
-  | ($dedup | map(select(.t >= $cutoff)) | group_by([rkey, hour])) as $groups
+  | ($shaped | unique_by([rkey, .peer, .own, .t, .body])) as $dedup
+  | ($dedup | group_by([rkey, hour])) as $groups
   | ($groups | map(select(length > 1)) | length) as $dup_hours
   | ($groups | map(select((map(rec_total) | add) > $maxhour))) as $over
   | ((($over | map(length) | add) // 0) + $bad_version) as $bad_shape
