@@ -615,12 +615,16 @@ impl QuicPath {
             if self.udp_fallback {
                 tracing::warn!(
                     in_a_row = STALLED_SENDS_LIMIT,
+                    remote = %self.connection.inner().remote_address(),
+                    age_secs = now_nanos.saturating_sub(self.built_at) / 1_000_000_000,
                     "QUIC path: sends keep timing out and nothing is acknowledged; closing \
                      the path, and the connection stays on UDP"
                 );
             } else {
                 tracing::warn!(
                     in_a_row = STALLED_SENDS_LIMIT,
+                    remote = %self.connection.inner().remote_address(),
+                    age_secs = now_nanos.saturating_sub(self.built_at) / 1_000_000_000,
                     "QUIC path: sends keep timing out and nothing is acknowledged; closing \
                      the native connection"
                 );
