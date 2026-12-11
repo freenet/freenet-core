@@ -70,6 +70,10 @@ pub(crate) const JOIN_VERSIONS_INTERVAL: Duration = Duration::from_secs(3600);
 /// compatible, and keeps the label set small.
 pub(crate) const EXACT_WINDOW: u16 = 32;
 
+/// The telemetry event type this module emits. `scripts/gateway_joins_below_floor.sh`
+/// selects on it (pinned by a test below).
+pub(crate) const JOIN_VERSIONS_EVENT_TYPE: &str = "join_versions";
+
 /// Gateway-join counts below this are reported as `"<5"`.
 const SMALL_COUNT_FLOOR: u64 = 5;
 
@@ -426,7 +430,7 @@ fn spawn_join_versions_reporter(
                 connection_manager.live_neighbour_versions(),
             );
             crate::tracing::telemetry::send_standalone_event_with_peer_id(
-                "join_versions",
+                JOIN_VERSIONS_EVENT_TYPE,
                 &local_peer_id.get(),
                 event,
             );
@@ -609,6 +613,15 @@ mod tests {
         out
     }
 
+    #[cfg(unix)]
+    fn counts_for(r: VersionRef, pairs: &[((u8, u8, u16), u64)]) -> BucketCounts {
+        let mut out = [0; BUCKET_SLOTS];
+        for (version, count) in pairs {
+            out[version_bucket(r, Some(*version)).slot()] += count;
+        }
+        out
+    }
+
     #[test]
     fn gateway_counts_below_five_are_suppressed_and_zeros_omitted() {
         let mut joins = [[0; BUCKET_SLOTS]; JoinTransport::ALL.len()];
@@ -683,6 +696,201 @@ mod tests {
                 .iter()
                 .sum::<u64>(),
             1
+        );
+    }
+
+    /// `scripts/gateway_joins_below_floor.sh` reads this event out of the
+    /// collector log. Run the real script on what the real emitter builds,
+    /// wrapped in the OTLP envelope `telemetry.rs` writes, and check the
+    /// counts it reports. A rename of the event type, the `gateway_joins`
+    /// key, the `"<5"` marker or a label, or a change of `EXACT_WINDOW` that
+    /// the script's older/newer boundary does not follow, changes these
+    /// numbers. (Matching names in the script text would pass on a comment.)
+    #[cfg(unix)]
+    #[test]
+    fn the_floor_count_script_reads_what_the_emitter_writes() {
+        use std::process::Command;
+
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/gateway_joins_below_floor.sh");
+        let have_jq = Command::new("jq")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !script.exists() || !have_jq {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "the script or jq is missing in CI, so the drift guard cannot run"
+            );
+            eprintln!("skipping: script or jq not available");
+            return;
+        }
+
+        // A fixed fixture version, so the test does not depend on (and cannot
+        // underflow at) this crate's own version.
+        let own_version = "0.2.176";
+        let me = VersionRef {
+            own: (0, 2, 176),
+            floor: (0, 2, 156),
+        };
+        let patch = |back: u16| (me.own.0, me.own.1, me.own.2 - back);
+        let mut joins = [[0; BUCKET_SLOTS]; JoinTransport::ALL.len()];
+        joins[JoinTransport::LegacyIntro.index()] = counts_for(
+            me,
+            &[
+                (patch(0), 1),
+                (patch(1), 9),
+                (patch(50), 12), // older: outside the 32-patch window
+                ((9, 9, 9), 6),  // newer
+            ],
+        );
+        joins[JoinTransport::LegacyIntro.index()][UNKNOWN_SLOT] = 2;
+        joins[JoinTransport::Native.index()] = counts_for(me, &[(patch(0), 7)]);
+        let body = join_versions_json(me, Some(&joins), &[0; BUCKET_SLOTS]);
+
+        // The envelope the telemetry reporter really uploads, with numeric
+        // `timeUnixNano`, the `peer_id` and `event_type` attributes and the
+        // resource's `service.version`.
+        let mut envelope = crate::tracing::telemetry::otlp_batch_for_standalone_event(
+            JOIN_VERSIONS_EVENT_TYPE,
+            "gw@5.9.111.215:31337 (@ 0.5)",
+            body,
+        );
+        // The real resource names the reporter's version `service.version`
+        // (a rename fails here); pin its value to the fixture version.
+        let resource_attrs = envelope["resourceLogs"][0]["resource"]["attributes"]
+            .as_array_mut()
+            .expect("resource attributes");
+        let version_attr = resource_attrs
+            .iter_mut()
+            .find(|a| a["key"] == "service.version")
+            .expect("the real envelope carries service.version");
+        version_attr["value"]["stringValue"] = own_version.into();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("logs.jsonl");
+        std::fs::write(&log, format!("{envelope}\n")).expect("write log");
+
+        let summary = |floor: &str, key: &str| -> String {
+            let out = Command::new("bash")
+                .arg(&script)
+                .arg(floor)
+                .arg(&log)
+                .output()
+                .expect("run the script");
+            assert!(
+                out.status.success(),
+                "script failed for floor {floor}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout)
+                .expect("utf8")
+                .lines()
+                .find(|l| l.starts_with(&format!("SUMMARY\t{key}\t")))
+                .unwrap_or_else(|| panic!("no SUMMARY line {key}"))
+                .to_string()
+        };
+        let own_floor = own_version;
+        assert_eq!(
+            summary(own_floor, "below_floor_handshakes"),
+            "SUMMARY\tbelow_floor_handshakes\tmin=21\tmax=21",
+            "own-1 (9) plus older (12, below because the floor is in the window)"
+        );
+        assert_eq!(
+            summary(own_floor, "at_or_above_handshakes"),
+            "SUMMARY\tat_or_above_handshakes\tmin=14\tmax=17",
+            "own small cell, newer, and the native join"
+        );
+        assert_eq!(
+            summary(own_floor, "unknown_handshakes"),
+            "SUMMARY\tunknown_handshakes\tmin=1\tmax=4"
+        );
+
+        // The older/newer boundary is the start of the exact window,
+        // `own - (EXACT_WINDOW - 1)`: at that floor `older` is below it, one
+        // patch lower it is unresolved.
+        let window_start = me.own.2 - (EXACT_WINDOW - 1);
+        let at_start = format!("{}.{}.{}", me.own.0, me.own.1, window_start);
+        let before_start = format!("{}.{}.{}", me.own.0, me.own.1, window_start - 1);
+        assert_eq!(
+            summary(&at_start, "below_floor_handshakes"),
+            "SUMMARY\tbelow_floor_handshakes\tmin=12\tmax=12"
+        );
+        assert_eq!(
+            summary(&before_start, "unresolved_older_handshakes"),
+            "SUMMARY\tunresolved_older_handshakes\tmin=12\tmax=12"
+        );
+    }
+    /// A cross-series reporter with every one of the `BUCKET_SLOTS` slots
+    /// non-zero is the widest record the emitter can write. The script's
+    /// per-transport label cap must accept it (exit 0, no anomalies), so a
+    /// change to `BUCKET_SLOTS` that the script's cap does not follow fails here.
+    #[test]
+    #[cfg(unix)]
+    fn the_floor_count_script_accepts_a_full_window_record() {
+        use std::process::Command;
+
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/gateway_joins_below_floor.sh");
+        let have_jq = Command::new("jq")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !script.exists() || !have_jq {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "the script or jq is missing in CI, so the drift guard cannot run"
+            );
+            eprintln!("skipping: script or jq not available");
+            return;
+        }
+
+        let me = VersionRef {
+            own: (0, 3, 50),
+            floor: (0, 2, 156),
+        };
+        assert!(me.cross_series());
+        let mut joins = [[0; BUCKET_SLOTS]; JoinTransport::ALL.len()];
+        for transport in JoinTransport::ALL {
+            joins[transport.index()] = [5; BUCKET_SLOTS];
+        }
+        let body = join_versions_json(me, Some(&joins), &[0; BUCKET_SLOTS]);
+        let labels = body["gateway_joins"]["legacy_intro"]
+            .as_object()
+            .expect("legacy_intro")
+            .len();
+        assert_eq!(labels, BUCKET_SLOTS, "every slot is a real label here");
+
+        let mut envelope = crate::tracing::telemetry::otlp_batch_for_standalone_event(
+            JOIN_VERSIONS_EVENT_TYPE,
+            "gw@5.9.111.215:31337 (@ 0.5)",
+            body,
+        );
+        let version_attr = envelope["resourceLogs"][0]["resource"]["attributes"]
+            .as_array_mut()
+            .expect("resource attributes")
+            .iter_mut()
+            .find(|a| a["key"] == "service.version")
+            .expect("the real envelope carries service.version");
+        version_attr["value"]["stringValue"] = "0.3.50".into();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("logs.jsonl");
+        std::fs::write(&log, format!("{envelope}\n")).expect("write log");
+
+        let out = Command::new("bash")
+            .arg(&script)
+            .args(["--reporter", "5.9.111.215:31337", "0.3.40"])
+            .arg(&log)
+            .output()
+            .expect("run the script");
+        assert!(
+            out.status.success(),
+            "a full-window record was rejected: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).expect("utf8");
+        assert!(
+            stdout.contains("skipped_invalid_cells=0"),
+            "no cell may be rejected: {stdout}"
         );
     }
 }
