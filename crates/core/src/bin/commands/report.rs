@@ -892,7 +892,7 @@ fn replace_at_boundary(
 const USER_DIR_PREFIXES: &[&str] = &["/home/", "/users/", "\\users\\"];
 
 /// Profile directories under `/Users` and `C:\Users` that belong to no one.
-const SHARED_PROFILE_NAMES: &[&str] = &["shared", "public", "default", "all users"];
+const SHARED_PROFILE_NAMES: &[&str] = &["shared", "public", "default", "default user", "all users"];
 
 /// Replaces the user-name segment after any [`USER_DIR_PREFIXES`] entry with
 /// `<user>`, whoever's it is (the node may run as another account than the
