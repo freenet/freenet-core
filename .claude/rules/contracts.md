@@ -391,6 +391,13 @@ MUST:
   - Log state changes for debugging
 ```
 
+Contract parameters are bounded by `MAX_PARAMETERS_SIZE` (256 KiB,
+`wasm_runtime/state_store.rs`) for contracts NEW to the node only; parameters
+already stored are always accepted, so legacy contracts keep working. Raising
+or lowering it is a network-wide acceptance change: older nodes do not enforce
+it, so treat a change like the compile limits above (a rolling-upgrade event).
+Parameters are charged to the hosting disk tracker with the state.
+
 ### WHEN updating contract state
 
 ```
