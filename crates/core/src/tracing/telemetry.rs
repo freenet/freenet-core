@@ -1571,11 +1571,16 @@ impl TelemetryWorker {
         // which bypass the rate limit (#6001).
         batch_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-        // Transport snapshots are optional (disabled if interval is 0)
+        // Transport snapshots are optional (disabled if interval is 0).
+        // Disabled means the timer arm below never fires. Do NOT stand in a
+        // huge period for "never": with `MissedTickBehavior::Delay` a late
+        // tick computes `now + period`, and `u64::MAX / 2` seconds overflows
+        // `Instant` and panics the worker.
         // Clamp to minimum to prevent spamming telemetry server
-        let snapshot_interval_secs = if self.transport_snapshot_interval_secs == 0 {
-            // Use a long interval but we'll skip the actual snapshot logic
-            u64::MAX / 2 // Effectively disabled
+        let transport_snapshots_enabled = self.transport_snapshot_interval_secs > 0;
+        let snapshot_interval_secs = if !transport_snapshots_enabled {
+            // Unused: the timer arm is disabled. Any valid period will do.
+            MIN_TRANSPORT_SNAPSHOT_INTERVAL_SECS
         } else if self.transport_snapshot_interval_secs < MIN_TRANSPORT_SNAPSHOT_INTERVAL_SECS {
             tracing::warn!(
                 "Transport snapshot interval {}s is below minimum {}s, using minimum",
@@ -1592,6 +1597,7 @@ impl TelemetryWorker {
         transport_snapshot_interval
             .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+        let mut transfer_events_open = true;
         loop {
             crate::deterministic_select! {
                 cmd = async {
@@ -1630,10 +1636,31 @@ impl TelemetryWorker {
                         }
                     }
                 },
-                transfer_event = self.transfer_event_receiver.recv() => {
+                transfer_event = async {
+                    if transfer_events_open {
+                        self.transfer_event_receiver.recv().await
+                    } else {
+                        std::future::pending::<Option<super::TransferEvent>>().await
+                    }
+                } => {
                     // Handle per-transfer telemetry events from transport layer.
-                    if let Some(transfer_event) = transfer_event {
-                        self.handle_transfer_event(transfer_event).await;
+                    match transfer_event {
+                        Some(transfer_event) => {
+                            self.handle_transfer_event(transfer_event).await;
+                        }
+                        None => {
+                            // The only sender is the global
+                            // `TRANSFER_EVENT_SENDER`, which a later
+                            // `init_transfer_event_channel` replaces. A closed
+                            // receiver is ready with `None` on every poll, so
+                            // without this the loop would spin at 100% CPU
+                            // (#6792). Disable only this branch: commands,
+                            // flushes and snapshots keep running.
+                            tracing::debug!(
+                                "transfer event channel closed; ignoring further transfer events"
+                            );
+                            transfer_events_open = false;
+                        }
                     }
                 },
                 _ = batch_interval.tick() => {
@@ -1655,13 +1682,17 @@ impl TelemetryWorker {
                     }
                     self.flush().await;
                 },
-                _ = transport_snapshot_interval.tick() => {
+                _ = async {
+                    if transport_snapshots_enabled {
+                        transport_snapshot_interval.tick().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
                     // Emit transport layer metrics snapshot (only if enabled)
-                    if self.transport_snapshot_interval_secs > 0 {
-                        if let Some(snapshot) = TRANSPORT_METRICS.take_snapshot() {
-                            let event = self.snapshot_to_telemetry(&snapshot);
-                            self.handle_event(event).await;
-                        }
+                    if let Some(snapshot) = TRANSPORT_METRICS.take_snapshot() {
+                        let event = self.snapshot_to_telemetry(&snapshot);
+                        self.handle_event(event).await;
                     }
                 },
             }
@@ -10868,7 +10899,10 @@ mod tests {
                 if let Err(join) = handle.await {
                     std::panic::resume_unwind(join.into_panic());
                 }
-                assert!(shutdown_sent, "worker returned before it was told to shut down");
+                assert!(
+                    shutdown_sent,
+                    "worker returned before it was told to shut down"
+                );
             });
             if done_tx.send(()).is_err() {
                 eprintln!("watchdog gone before the worker finished");
