@@ -32,12 +32,21 @@ impl Executor<Runtime> {
             // through `state_store.update`, which writes state only, so without this
             // a re-PUT could not repair a params row that `verified_stored_params`
             // refuses.
-            if let Err(e) = self.state_store.ensure_params(key, params.clone()).await {
-                tracing::warn!(
-                    contract = %key,
-                    error = %e,
-                    "Failed to persist contract parameters to state_store"
-                );
+            match self.state_store.ensure_params(key, params.clone()).await {
+                // Charge the parameters just written (a held contract with a
+                // missing params row) to the disk accounting. Idempotent.
+                Ok(()) => {
+                    if let Some(op_manager) = &self.op_manager {
+                        op_manager.ring.record_params_write(&key, params.size());
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        contract = %key,
+                        error = %e,
+                        "Failed to persist contract parameters to state_store"
+                    );
+                }
             }
 
             // Contract already exists — merge states locally and broadcast async.
@@ -450,10 +459,31 @@ impl Executor<Runtime> {
         let is_new_contract = match self.state_store.get(&key).await {
             Ok(_) => false,
             Err(StateStoreError::MissingContract(_)) => true,
-            Err(err @ (StateStoreError::Any(_) | StateStoreError::StateTooLarge { .. })) => {
+            Err(
+                err @ (StateStoreError::Any(_)
+                | StateStoreError::StateTooLarge { .. }
+                | StateStoreError::ParametersTooLarge { .. }),
+            ) => {
                 return Err(ExecutorError::other(err));
             }
         };
+        // Parameter size bound for a contract new to this node (see
+        // `bridged_upsert_contract_state_inner`). Rejected before any code,
+        // state or parameters are stored.
+        if is_new_contract {
+            if let Err(too_large) = crate::wasm_runtime::check_new_contract_parameters(&params) {
+                tracing::warn!(
+                    contract = %key,
+                    size_bytes = too_large.size,
+                    limit_bytes = too_large.limit,
+                    "Rejecting new contract: parameters too large"
+                );
+                return Err(ExecutorError::request(StdContractError::Put {
+                    key,
+                    cause: too_large.to_string().into(),
+                }));
+            }
+        }
         let instance_already_indexed = self
             .runtime
             .contract_store
@@ -532,6 +562,7 @@ impl Executor<Runtime> {
         };
 
         let written_bytes = state.as_ref().len();
+        let params_size = params.size();
         let store_result: Result<(), ExecutorError> = async {
             // Validate with depth=1 related contract resolution.
             //
@@ -577,7 +608,11 @@ impl Executor<Runtime> {
             // wasm charge below for new contracts so a rejected PUT leaves no
             // partial state on disk.
             if let Some(op_manager) = &self.op_manager {
-                if let Err(over) = op_manager.ring.admit_state_write(&key, written_bytes) {
+                if let Err(over) =
+                    op_manager
+                        .ring
+                        .admit_state_write(&key, written_bytes, params_size)
+                {
                     tracing::warn!(
                         contract = %key,
                         %over,
@@ -635,6 +670,10 @@ impl Executor<Runtime> {
         // its rustdoc and `RuntimePool::remove_contract` for the
         // EvictContract re-host race this closes.
         if let Some(op_manager) = &self.op_manager {
+            // Parameters first, so the hosting-cache refresh in
+            // `commit_state_write` charges them. A re-store records the same
+            // size again, which moves nothing.
+            op_manager.ring.record_params_write(&key, params_size);
             op_manager.ring.commit_state_write(&key, written_bytes);
         }
 

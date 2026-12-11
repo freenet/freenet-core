@@ -494,7 +494,11 @@ where
         let is_new_contract = match self.state_store.get(&key).await {
             Ok(_) => false,
             Err(StateStoreError::MissingContract(_)) => true,
-            Err(err @ (StateStoreError::Any(_) | StateStoreError::StateTooLarge { .. })) => {
+            Err(
+                err @ (StateStoreError::Any(_)
+                | StateStoreError::StateTooLarge { .. }
+                | StateStoreError::ParametersTooLarge { .. }),
+            ) => {
                 return Err(ExecutorError::other(err));
             }
         };
@@ -512,6 +516,26 @@ where
             return Err(ExecutorError::request(StdContractError::MissingContract {
                 key: key.into(),
             }));
+        }
+
+        // Parameter size bound for a contract new to this node, checked before
+        // its code, state or parameters are stored. This is the chokepoint every
+        // network path reaches (PUT store, GET-reply caching, auto-fetch); an
+        // already-stored contract is never checked, so parameters stored before
+        // the bound existed keep working.
+        if is_new_contract {
+            if let Err(too_large) = crate::wasm_runtime::check_new_contract_parameters(&params) {
+                tracing::warn!(
+                    contract = %key,
+                    size_bytes = too_large.size,
+                    limit_bytes = too_large.limit,
+                    "Rejecting new contract: parameters too large"
+                );
+                return Err(ExecutorError::request(StdContractError::Put {
+                    key,
+                    cause: too_large.to_string().into(),
+                }));
+            }
         }
 
         let instance_already_indexed = self.bridged_lookup_key(key.id()).is_some();
@@ -644,12 +668,22 @@ where
             // `state_store.update()` (which writes state only). New contracts
             // persist params atomically via `state_store.store()` once validated.
             if !is_new_contract && code.is_some() {
-                if let Err(e) = self.state_store.ensure_params(key, params.clone()).await {
-                    tracing::warn!(
-                        contract = %key,
-                        error = %e,
-                        "Failed to persist contract parameters to state_store"
-                    );
+                match self.state_store.ensure_params(key, params.clone()).await {
+                    // Charge the parameters just written (a held contract with
+                    // a missing params row), so the disk accounting and the
+                    // hosting cache's next refresh count them. Idempotent.
+                    Ok(()) => {
+                        if let Some(op_manager) = &self.op_manager {
+                            op_manager.ring.record_params_write(&key, params.size());
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            contract = %key,
+                            error = %e,
+                            "Failed to persist contract parameters to state_store"
+                        );
+                    }
                 }
             }
 
@@ -799,7 +833,11 @@ where
                                 // network via the non-fatal `StdContractError::Put`.
                                 if let Some(op_manager) = &self.op_manager {
                                     if let Err(over) =
-                                        op_manager.ring.admit_state_write(&key, written_bytes)
+                                        op_manager.ring.admit_state_write(
+                                            &key,
+                                            written_bytes,
+                                            params.size(),
+                                        )
                                     {
                                         tracing::warn!(
                                             contract = %key,
@@ -848,6 +886,9 @@ where
                                 // See its rustdoc and `RuntimePool::remove_contract`
                                 // for the EvictContract re-host race this closes.
                                 if let Some(op_manager) = &self.op_manager {
+                                    // Parameters first, so the hosting-cache
+                                    // refresh in `commit_state_write` charges them.
+                                    op_manager.ring.record_params_write(&key, params.size());
                                     op_manager.ring.commit_state_write(&key, written_bytes);
                                 }
 
@@ -1005,7 +1046,10 @@ where
                     }));
                 }
                 Err(StateStoreError::Any(err)) => return Err(ExecutorError::other(err)),
-                Err(err @ StateStoreError::StateTooLarge { .. }) => {
+                Err(
+                    err @ (StateStoreError::StateTooLarge { .. }
+                    | StateStoreError::ParametersTooLarge { .. }),
+                ) => {
                     return Err(ExecutorError::other(err));
                 }
             };

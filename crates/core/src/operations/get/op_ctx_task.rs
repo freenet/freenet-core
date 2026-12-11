@@ -3186,7 +3186,14 @@ async fn cache_contract_locally(
         && !state_matches
         && contract.is_some()
         && !op_manager.ring.is_hosting_contract(&key)
-        && !op_manager.ring.would_admit_offer(&key, reply_state_size)
+        && !op_manager.ring.would_admit_offer(
+            &key,
+            reply_state_size.saturating_add(
+                contract
+                    .as_ref()
+                    .map_or(0, crate::operations::put::container_params_size),
+            ),
+        )
     {
         op_manager.ring.record_offer_declined();
         tracing::debug!(
@@ -25996,6 +26003,46 @@ mod code_hash_first_get_tests {
         assert_eq!(total_unhosted_send_fail, 1);
     }
 
+    /// A transit GET offer is priced at its state plus its parameters: a
+    /// budget that fits the state alone declines it, and one that fits both
+    /// does not.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn transit_get_offer_is_priced_with_its_params() {
+        for (budget, expect_declined) in [(32u64, 1u64), (33, 0)] {
+            let node = format!("get-offer-priced-with-params-{budget}");
+            let (op_manager, _rx, _peers, _guards, _store) =
+                op_manager_with_peers_and_store(&node, 1).await;
+            op_manager.ring.set_hosting_budget_for_test(budget);
+            // One-byte parameters: the offer costs 32 + 1 bytes.
+            let (container, key, _) = clean_contract(107);
+
+            let outcome = cache_contract_locally(
+                &op_manager,
+                key.id(),
+                key,
+                WrappedState::new(vec![1u8; 32]),
+                Some(container),
+                false,
+                crate::ring::HostingCause::TransitGet,
+                false,
+                crate::ring::DemandOrigin::TransitGet,
+            )
+            .await;
+            assert_eq!(
+                op_manager
+                    .ring
+                    .hosting_manager_for_test()
+                    .offer_declined_total(),
+                expect_declined,
+                "budget {budget}"
+            );
+            if expect_declined == 1 {
+                assert!(!outcome.local_copy);
+                assert!(!op_manager.ring.is_hosting_contract(&key));
+            }
+        }
+    }
+
     /// #6636: concurrent post-write offer decline in `cache_contract_locally`
     /// reclaims `pre_write_gen + 1` ONLY when `PutResponse.state_changed` is
     /// `true`, and queues no `EvictContract` when `state_changed` is `false`.
@@ -26010,7 +26057,10 @@ mod code_hash_first_get_tests {
         let node_changed = "get-concurrent-decline-changed";
         let (op_changed, _rx1, _peers1, _guards1, _store1) =
             op_manager_with_peers_and_store(node_changed, 1).await;
-        op_changed.ring.set_hosting_budget_for_test(32);
+        // The offer is priced at its 32-byte state plus its 1-byte parameters,
+        // so a 33-byte budget admits it alone and declines it once the
+        // subscribed incumbent arrives.
+        op_changed.ring.set_hosting_budget_for_test(33);
         slow_stores(node_changed, Duration::from_secs(1));
         set_put_state_changed(node_changed, true);
 
@@ -26065,7 +26115,7 @@ mod code_hash_first_get_tests {
         let node_unchanged = "get-concurrent-decline-unchanged";
         let (op_unchanged, _rx2, _peers2, _guards2, _store2) =
             op_manager_with_peers_and_store(node_unchanged, 1).await;
-        op_unchanged.ring.set_hosting_budget_for_test(32);
+        op_unchanged.ring.set_hosting_budget_for_test(33);
         slow_stores(node_unchanged, Duration::from_secs(1));
         set_put_state_changed(node_unchanged, false);
 

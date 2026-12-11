@@ -166,7 +166,10 @@ pub(crate) use simulation_runtime::{InMemoryContractStore, SimulationStores};
 pub use state_store::StateStore;
 // `MAX_STATE_SIZE` is `pub` (not `pub(crate)`) so it can be re-exported from the
 // crate root as `dev_tool::MAX_CONTRACT_STATE_SIZE` for fdev's client-side check.
+#[cfg(test)]
+pub(crate) use state_store::MAX_PARAMETERS_SIZE;
 pub use state_store::MAX_STATE_SIZE;
+pub use state_store::{ParametersTooLarge, check_new_contract_parameters};
 pub(crate) use state_store::{StateStorage, StateStoreError, state_hash};
 
 /// Rename a code-hash-named WASM file from the legacy all-lowercase Base58

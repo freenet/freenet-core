@@ -1934,6 +1934,25 @@ impl ReDb {
         })
     }
 
+    /// Stored parameter size per contract instance id, read in one pass over
+    /// the parameters table (for charging parameters to the hosting cache and
+    /// disk tracker on restore). Rows whose key is not 32 bytes are skipped.
+    pub fn load_all_params_sizes(
+        &self,
+    ) -> Result<std::collections::HashMap<[u8; 32], u64>, redb::Error> {
+        self.read_guarded(|txn| {
+            let tbl = txn.open_table(CONTRACT_PARAMS_TABLE)?;
+            let mut result = std::collections::HashMap::new();
+            for entry in tbl.iter()? {
+                let (key, value) = entry?;
+                if let Ok(id) = <[u8; 32]>::try_from(key.value()) {
+                    result.insert(id, value.value().len() as u64);
+                }
+            }
+            Ok(result)
+        })
+    }
+
     /// Get the size of a contract's state (for populating hosting cache).
     pub fn get_state_size(&self, key: &ContractKey) -> Result<Option<u64>, redb::Error> {
         self.read_guarded(|txn| {

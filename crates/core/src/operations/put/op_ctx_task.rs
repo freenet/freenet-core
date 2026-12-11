@@ -2349,6 +2349,39 @@ where
         crate::node::network_status::record_relayed_put();
     }
 
+    // Parameter size bound for a contract this node does not host (the same
+    // check as every other ingress). Checked before the driver is spawned, so
+    // an oversized new contract is neither stored nor forwarded from here: a
+    // declined transit offer would otherwise still forward it. The node's own
+    // client PUT was already checked at the client API.
+    if !originator_loopback
+        && let Some(too_large) =
+            crate::operations::put::reject_new_contract_container(&op_manager, &contract)
+    {
+        op_manager.active_relay_put_txs.remove(&incoming_tx);
+        if let Err(err) = relay_put_send_error(
+            &op_manager,
+            incoming_tx,
+            bound_cause(too_large.to_string()),
+            upstream_addr,
+            false,
+        )
+        .await
+        {
+            tracing::debug!(
+                tx = %incoming_tx,
+                %upstream_addr,
+                error = %err,
+                "PUT relay: could not report the parameter-size refusal upstream"
+            );
+        }
+        // Release the reply's `pending_op_results` slot, as the overload
+        // refusal below does.
+        tokio::task::yield_now().await;
+        op_manager.release_pending_op_slot(incoming_tx).await;
+        return Ok(());
+    }
+
     // Bound the relay drivers one source may have in flight, and the node's
     // total (ANT-2026-K0YQ8CG4). Held for the driver's lifetime. The node's
     // own client PUT (originator loopback) is not counted. Taken after the
@@ -2494,12 +2527,18 @@ where
         }
     };
 
+    // Parameter size bound, checked before the key hash and any disk read
+    // (the same check as every other ingress).
+    let params_rejected =
+        crate::operations::put::reject_new_contract_params(&op_manager, &key, &params);
+
     RELAY_PUT_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     RELAY_PUT_SPAWNED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Only mark the contract as having an in-flight PUT if `(key, params)`
     // passes the cheap synchronous hash check so forged code-hash requests
     // never insert into `inflight_puts` (#6513).
-    let key_matches_params = crate::operations::put::verify_key_matches_params(&key, &params);
+    let key_matches_params = params_rejected.is_none()
+        && crate::operations::put::verify_key_matches_params(&key, &params);
     let inflight_put_guard = key_matches_params.then(|| op_manager.track_inflight_put(*key.id()));
     let mut guard = RelayPutInflightGuard {
         op_manager: op_manager.clone(),
@@ -2508,6 +2547,27 @@ where
     };
 
     GlobalExecutor::spawn(async move {
+        if let Some(too_large) = params_rejected {
+            if let Err(err) = relay_put_send_error(
+                &op_manager,
+                incoming_tx,
+                bound_cause(too_large.to_string()),
+                upstream_addr,
+                false,
+            )
+            .await
+            {
+                tracing::debug!(
+                    tx = %incoming_tx,
+                    %key,
+                    error = %err,
+                    "PUT code-hash relay: failed to send parameter-size error"
+                );
+            }
+            drop(driver_permit);
+            drop(guard);
+            return;
+        }
         // Cheap cryptographic pre-check BEFORE touching disk/cache: verify
         // `key.id() == BLAKE3(code_hash || params)` so forged `(key, params)`
         // requests cannot trigger disk reads or wasted `NeedCode` fallbacks.
@@ -3542,7 +3602,11 @@ where
     // `if offer_declined` unconditional store fallback in Step 2.
     let admission_policy = if originator_loopback || op_manager.ring.contract_in_use(&key) {
         crate::ring::AdmissionPolicy::Unconditional
-    } else if op_manager.ring.would_admit_offer(&key, value.size() as u64) {
+    } else if op_manager.ring.would_admit_offer(
+        &key,
+        (value.size() as u64)
+            .saturating_add(crate::operations::put::container_params_size(&contract)),
+    ) {
         crate::ring::AdmissionPolicy::Offer
     } else if probe_put_will_finalize_locally(
         op_manager,
@@ -5479,7 +5543,11 @@ async fn relay_put_store_locally(
     // locally without a stored copy.
     if admission_policy == crate::ring::AdmissionPolicy::Offer
         && !op_manager.ring.is_hosting_contract(&key)
-        && !op_manager.ring.would_admit_offer(&key, value.size() as u64)
+        && !op_manager.ring.would_admit_offer(
+            &key,
+            (value.size() as u64)
+                .saturating_add(crate::operations::put::container_params_size(contract)),
+        )
     {
         op_manager.ring.record_offer_declined();
         tracing::debug!(
@@ -6942,6 +7010,18 @@ where
         return Err(RelayStreamingFailure::BeforeReply(
             OpError::invalid_transition(incoming_tx),
         ));
+    }
+    // Parameter size bound (the same check as every other ingress). The body
+    // has already been piped onward when a downstream exists, so this refusal
+    // only stops THIS node from storing it: each later hop applies the same
+    // check at its own ingress (a hop that already hosts the contract is
+    // exempt), and the forwarded copy is not recalled.
+    if let Some(too_large) =
+        crate::operations::put::reject_new_contract_container(op_manager, &contract)
+    {
+        return Err(RelayStreamingFailure::BeforeReply(OpError::ContractError(
+            crate::contract::ContractError::ParametersTooLarge(too_large),
+        )));
     }
 
     // ── Step 6: Store contract locally (shared helper with slice A) ──────
@@ -20082,5 +20162,417 @@ mod relay_probe_admission_tests {
             !crate::operations::relay_admission::is_retryable_put_cause(&non_retryable),
             "non-transient errors must not be classified as retryable"
         );
+    }
+}
+
+/// The parameter size bound at PUT ingress from a peer: a contract this node
+/// does not host, carrying parameters over `MAX_PARAMETERS_SIZE`, is refused
+/// with a `PutMsg::Error` to the upstream before it is stored or forwarded.
+#[cfg(test)]
+mod params_bound_ingress_tests {
+    use super::*;
+    use crate::message::NetMessageV1;
+    use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
+    use crate::operations::test_utils::{MockNetworkBridge, make_test_contract_with_params};
+    use crate::wasm_runtime::MAX_PARAMETERS_SIZE;
+    use std::time::Duration;
+
+    const RELAY_HTL: usize = 6;
+
+    /// Drain every PUT message the relay sends within `window` (virtual
+    /// time). The harness's own connection maintenance sends CONNECT
+    /// requests on the same channel; those are not this relay's output.
+    async fn drain(
+        rx: &mut tokio::sync::mpsc::Receiver<crate::node::OpExecutionPayload>,
+        window: Duration,
+    ) -> Vec<(NetMessage, Option<std::net::SocketAddr>)> {
+        let mut out = Vec::new();
+        while let Ok(Some((_cb, msg, target))) = tokio::time::timeout(window, rx.recv()).await {
+            if matches!(msg, NetMessage::V1(NetMessageV1::Put(_))) {
+                out.push((msg, target));
+            }
+        }
+        out
+    }
+
+    fn is_params_error(msg: &NetMessage, tx: Transaction) -> bool {
+        matches!(
+            msg,
+            NetMessage::V1(NetMessageV1::Put(PutMsg::Error { id, cause }))
+                if *id == tx && cause.contains("parameters are") && cause.contains("limit")
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_put_with_oversized_params_is_refused_and_not_forwarded() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("params-bound-relay-over", 2).await;
+        let upstream = peers[0].socket_addr().unwrap();
+        let contract = make_test_contract_with_params(
+            b"params-bound-relay-over",
+            vec![3u8; MAX_PARAMETERS_SIZE + 1],
+        );
+        let key = contract.key();
+        let tx = Transaction::new::<PutMsg>();
+
+        start_relay_put(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx,
+            contract,
+            RelatedContracts::default(),
+            WrappedState::new(vec![1u8; 32]),
+            RELAY_HTL,
+            HashSet::new(),
+            upstream,
+            false,
+        )
+        .await
+        .expect("a refused relay PUT returns Ok");
+
+        let sent = drain(&mut rx, Duration::from_secs(5)).await;
+        assert_eq!(
+            sent.len(),
+            1,
+            "exactly one message (the refusal) must be sent, got {sent:?}"
+        );
+        assert!(is_params_error(&sent[0].0, tx), "got {:?}", sent[0].0);
+        assert_eq!(sent[0].1, Some(upstream), "the refusal goes upstream");
+        assert!(!op_manager.ring.is_hosting_contract(&key));
+        assert!(
+            !op_manager.active_relay_put_txs.contains(&tx),
+            "the dedup entry must be released"
+        );
+    }
+
+    /// Positive control: parameters of exactly `MAX_PARAMETERS_SIZE` bytes are
+    /// not refused by the bound (whatever the relay then does with the PUT).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_put_with_params_at_the_limit_is_not_refused_by_the_bound() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("params-bound-relay-at", 2).await;
+        let upstream = peers[0].socket_addr().unwrap();
+        let contract = make_test_contract_with_params(
+            b"params-bound-relay-at",
+            vec![3u8; MAX_PARAMETERS_SIZE],
+        );
+        let tx = Transaction::new::<PutMsg>();
+
+        start_relay_put(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx,
+            contract,
+            RelatedContracts::default(),
+            WrappedState::new(vec![1u8; 32]),
+            RELAY_HTL,
+            HashSet::new(),
+            upstream,
+            false,
+        )
+        .await
+        .expect("relay PUT returns Ok");
+
+        let sent = drain(&mut rx, Duration::from_secs(5)).await;
+        assert!(
+            !sent.iter().any(|(m, _)| is_params_error(m, tx)),
+            "a PUT at the limit must not be refused by the bound: {sent:?}"
+        );
+    }
+
+    fn host(op_manager: &OpManager, key: ContractKey) {
+        let _ = op_manager.ring.host_contract(
+            key,
+            1,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        assert!(op_manager.ring.is_hosting_contract(&key));
+    }
+
+    /// Contracts with oversized parameters held on disk but out of the hosting
+    /// cache (evicted, state not yet reclaimed) are exempt like hosted ones;
+    /// once fully removed they are refused. Drives the relay ingress.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_put_exempts_a_stored_contract_that_left_the_hosting_cache() {
+        for (fully_removed, node) in [
+            (false, "params-bound-stored-evicted"),
+            (true, "params-bound-stored-removed"),
+        ] {
+            let (op_manager, mut rx, peers, _guards, _store) =
+                op_manager_with_peers_and_store(node, 2).await;
+            let upstream = peers[0].socket_addr().unwrap();
+            op_manager.ring.seed_disk_tracker_for_test([]);
+            let contract =
+                make_test_contract_with_params(node.as_bytes(), vec![3u8; MAX_PARAMETERS_SIZE + 1]);
+            let key = contract.key();
+            host(&op_manager, key);
+            op_manager
+                .ring
+                .record_params_write(&key, MAX_PARAMETERS_SIZE + 1);
+            op_manager
+                .ring
+                .hosting_manager_for_test()
+                .remove_from_cache_for_test(&key);
+            assert!(!op_manager.ring.is_hosting_contract(&key));
+            assert!(op_manager.ring.has_persisted_params(&key));
+            if fully_removed {
+                op_manager.ring.record_state_removed(&key);
+                assert!(!op_manager.ring.has_persisted_params(&key));
+            }
+            let tx = Transaction::new::<PutMsg>();
+
+            start_relay_put(
+                op_manager.clone(),
+                MockNetworkBridge::new(),
+                tx,
+                contract,
+                RelatedContracts::default(),
+                WrappedState::new(vec![1u8; 32]),
+                RELAY_HTL,
+                HashSet::new(),
+                upstream,
+                false,
+            )
+            .await
+            .expect("relay PUT returns Ok");
+
+            let sent = drain(&mut rx, Duration::from_secs(5)).await;
+            let refused = sent.iter().any(|(m, _)| is_params_error(m, tx));
+            assert_eq!(
+                refused, fully_removed,
+                "fully_removed={fully_removed}: {sent:?}"
+            );
+        }
+    }
+
+    /// A transit PUT offer is priced at its state plus its parameters
+    /// (`relay_put_store_locally`): a budget that fits the state alone
+    /// declines it, and one that fits both does not.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn transit_put_offer_is_priced_with_its_params() {
+        for (budget, expect_declined) in [(32u64, 1u64), (1_032, 0)] {
+            let node = format!("params-bound-offer-priced-{budget}");
+            let (op_manager, _rx, _peers, _guards, _store) =
+                op_manager_with_peers_and_store(&node, 1).await;
+            op_manager.ring.set_hosting_budget_for_test(budget);
+            let contract = make_test_contract_with_params(node.as_bytes(), vec![3u8; 1_000]);
+            let key = contract.key();
+
+            let result = relay_put_store_locally(
+                &op_manager,
+                Transaction::new::<PutMsg>(),
+                key,
+                WrappedState::new(vec![1u8; 32]),
+                &contract,
+                RelatedContracts::default(),
+                RELAY_HTL,
+                crate::contract::Priority::NetworkRelay,
+                crate::ring::HostingCause::TransitPut,
+                put_store_origin(false),
+                crate::ring::AdmissionPolicy::Offer,
+            )
+            .await;
+            assert_eq!(
+                op_manager
+                    .ring
+                    .hosting_manager_for_test()
+                    .offer_declined_total(),
+                expect_declined,
+                "budget {budget}"
+            );
+            if expect_declined == 1 {
+                let (_, stored_here, _) = result.expect("a declined offer is not an error");
+                assert!(!stored_here);
+                assert!(!op_manager.ring.is_hosting_contract(&key));
+            }
+        }
+    }
+
+    /// A contract this node already hosts keeps accepting PUTs even when its
+    /// stored parameters are over the bound (they predate it).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_put_for_hosted_contract_with_oversized_params_is_not_refused() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("params-bound-relay-hosted", 2).await;
+        let upstream = peers[0].socket_addr().unwrap();
+        let contract = make_test_contract_with_params(
+            b"params-bound-relay-hosted",
+            vec![3u8; MAX_PARAMETERS_SIZE + 1],
+        );
+        host(&op_manager, contract.key());
+        let tx = Transaction::new::<PutMsg>();
+
+        start_relay_put(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx,
+            contract,
+            RelatedContracts::default(),
+            WrappedState::new(vec![1u8; 32]),
+            RELAY_HTL,
+            HashSet::new(),
+            upstream,
+            false,
+        )
+        .await
+        .expect("relay PUT returns Ok");
+
+        let sent = drain(&mut rx, Duration::from_secs(5)).await;
+        assert!(
+            !sent.iter().any(|(m, _)| is_params_error(m, tx)),
+            "a hosted contract is exempt from the bound: {sent:?}"
+        );
+    }
+
+    /// The same exemption on the code-hash relay.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn code_hash_relay_put_for_hosted_contract_with_oversized_params_is_not_refused() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("params-bound-code-hash-hosted", 2).await;
+        let upstream = peers[0].socket_addr().unwrap();
+        let params = vec![4u8; MAX_PARAMETERS_SIZE + 1];
+        let contract =
+            make_test_contract_with_params(b"params-bound-code-hash-hosted", params.clone());
+        let key = contract.key();
+        host(&op_manager, key);
+        let tx = Transaction::new::<PutMsg>();
+
+        start_relay_put_code_hash(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx,
+            key,
+            Parameters::from(params),
+            RelatedContracts::new(),
+            WrappedState::new(vec![1u8; 32]),
+            RELAY_HTL,
+            HashSet::new(),
+            upstream,
+        )
+        .await
+        .expect("code-hash relay PUT returns Ok");
+
+        let sent = drain(&mut rx, Duration::from_secs(5)).await;
+        assert!(
+            !sent.iter().any(|(m, _)| is_params_error(m, tx)),
+            "a hosted contract is exempt from the bound: {sent:?}"
+        );
+    }
+
+    /// A container whose wire key names a hosted contract, but whose own code
+    /// and parameters do not derive that key, does not get the hosted
+    /// exemption: it is refused and not forwarded.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_put_with_forged_hosted_key_and_oversized_params_is_refused() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("params-bound-relay-forged", 2).await;
+        let upstream = peers[0].socket_addr().unwrap();
+        // A small contract this node hosts, whose key the container claims.
+        let hosted = make_test_contract_with_params(b"params-bound-relay-forged", vec![1u8; 4]);
+        host(&op_manager, hosted.key());
+        // `ContractContainer` is `#[non_exhaustive]`; the test contract is V1.
+        #[allow(clippy::wildcard_enum_match_arm)]
+        let forged = match make_test_contract_with_params(
+            b"params-bound-relay-forged-other",
+            vec![3u8; MAX_PARAMETERS_SIZE + 1],
+        ) {
+            ContractContainer::Wasm(ContractWasmAPIVersion::V1(mut w)) => {
+                w.key = hosted.key();
+                ContractContainer::Wasm(ContractWasmAPIVersion::V1(w))
+            }
+            _ => unreachable!("test contract is V1"),
+        };
+        assert_eq!(
+            forged.key(),
+            hosted.key(),
+            "the wire key claims the hosted one"
+        );
+        let tx = Transaction::new::<PutMsg>();
+
+        start_relay_put(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx,
+            forged,
+            RelatedContracts::default(),
+            WrappedState::new(vec![1u8; 32]),
+            RELAY_HTL,
+            HashSet::new(),
+            upstream,
+            false,
+        )
+        .await
+        .expect("a refused relay PUT returns Ok");
+
+        let sent = drain(&mut rx, Duration::from_secs(5)).await;
+        assert_eq!(sent.len(), 1, "only the refusal is sent, got {sent:?}");
+        assert!(is_params_error(&sent[0].0, tx), "got {:?}", sent[0].0);
+        assert_eq!(sent[0].1, Some(upstream));
+    }
+
+    /// Positive control for the code-hash relay: parameters of exactly
+    /// `MAX_PARAMETERS_SIZE` bytes are not refused by the bound.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn code_hash_relay_put_with_params_at_the_limit_is_not_refused_by_the_bound() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("params-bound-code-hash-at", 2).await;
+        let upstream = peers[0].socket_addr().unwrap();
+        let params = vec![4u8; MAX_PARAMETERS_SIZE];
+        let contract = make_test_contract_with_params(b"params-bound-code-hash-at", params.clone());
+        let tx = Transaction::new::<PutMsg>();
+
+        start_relay_put_code_hash(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx,
+            contract.key(),
+            Parameters::from(params),
+            RelatedContracts::new(),
+            WrappedState::new(vec![1u8; 32]),
+            RELAY_HTL,
+            HashSet::new(),
+            upstream,
+        )
+        .await
+        .expect("code-hash relay PUT returns Ok");
+
+        let sent = drain(&mut rx, Duration::from_secs(5)).await;
+        assert!(
+            !sent.iter().any(|(m, _)| is_params_error(m, tx)),
+            "a PUT at the limit must not be refused by the bound: {sent:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn code_hash_relay_put_with_oversized_params_is_refused() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("params-bound-code-hash", 2).await;
+        let upstream = peers[0].socket_addr().unwrap();
+        let params = vec![4u8; MAX_PARAMETERS_SIZE + 1];
+        let contract = make_test_contract_with_params(b"params-bound-code-hash", params.clone());
+        let key = contract.key();
+        let tx = Transaction::new::<PutMsg>();
+
+        start_relay_put_code_hash(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx,
+            key,
+            Parameters::from(params),
+            RelatedContracts::new(),
+            WrappedState::new(vec![1u8; 32]),
+            RELAY_HTL,
+            HashSet::new(),
+            upstream,
+        )
+        .await
+        .expect("a refused code-hash relay PUT returns Ok");
+
+        let sent = drain(&mut rx, Duration::from_secs(5)).await;
+        assert_eq!(sent.len(), 1, "only the refusal is sent, got {sent:?}");
+        assert!(is_params_error(&sent[0].0, tx), "got {:?}", sent[0].0);
+        assert_eq!(sent[0].1, Some(upstream));
+        assert!(!op_manager.ring.is_hosting_contract(&key));
     }
 }

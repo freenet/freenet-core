@@ -1006,15 +1006,20 @@ async fn process_open_request(
                         // Debug-compiled contracts are rejected below (#2257),
                         // so they never get a subscription.
                         let rejected_debug_wasm = contains_debug_sections(contract.data());
+                        // Oversized parameters for a contract this node does
+                        // not host are rejected below too, before routing.
+                        let rejected_params =
+                            put::reject_new_contract_container(&op_manager, &contract);
 
                         // Bound this client's concurrent streaming PUTs
                         // (#6679). Waits here, off the client event loop
                         // (this future runs in its `FuturesUnordered`), and
                         // before any registration, so a refused or abandoned
                         // PUT leaves nothing behind. A debug build is rejected
-                        // below without touching the network, so it does not
-                        // wait for a permit.
-                        let client_put_permit = if rejected_debug_wasm {
+                        // below without touching the network, and so is a PUT
+                        // with oversized parameters: neither waits for a permit.
+                        let client_put_permit = if rejected_debug_wasm || rejected_params.is_some()
+                        {
                             None
                         } else {
                             acquire_streaming_put_permit(&op_manager, client_id, &state, &contract)
@@ -1027,7 +1032,7 @@ async fn process_open_request(
                         // is never published a result, so the session actor
                         // would keep it forever (ANT-2026-DN7GTB1F).
                         let mut subscribe = subscribe;
-                        if subscribe && !rejected_debug_wasm {
+                        if subscribe && !rejected_debug_wasm && rejected_params.is_none() {
                             if let Some(sl) = subscription_listener {
                                 // A client that is already gone gets the PUT
                                 // but no subscription.
@@ -1078,6 +1083,23 @@ async fn process_open_request(
                                 crate::contract::ContractError::DebugWasmRejected {
                                     sections: detected.join(", "),
                                 },
+                            );
+                            report_op_init_error(
+                                &op_manager,
+                                client_tx,
+                                &contract_key,
+                                "PUT",
+                                &err,
+                                client_id,
+                                request_id,
+                            )
+                            .await;
+                            return Ok(None);
+                        }
+
+                        if let Some(too_large) = rejected_params {
+                            let err = OpError::ContractError(
+                                crate::contract::ContractError::ParametersTooLarge(too_large),
                             );
                             report_op_init_error(
                                 &op_manager,
@@ -3336,6 +3358,11 @@ mod disconnect_and_refusal_tests {
         got_rx: mpsc::UnboundedReceiver<()>,
         /// A gated handler holds its reply until a permit is added.
         go: Arc<tokio::sync::Semaphore>,
+        /// Results published to clients through the result router.
+        result_rx: mpsc::Receiver<(
+            crate::message::Transaction,
+            crate::client_events::HostResult,
+        )>,
         _guards: Box<dyn std::any::Any>,
     }
 
@@ -3451,7 +3478,8 @@ mod disconnect_and_refusal_tests {
             wait_for_event,
             got_rx,
             go,
-            _guards: Box::new((notification_rx, result_router_rx, task_monitor)),
+            result_rx: result_router_rx,
+            _guards: Box::new((notification_rx, task_monitor)),
         }
     }
 
@@ -3721,6 +3749,19 @@ mod disconnect_and_refusal_tests {
             state: WrappedState::new(vec![1u8; state_len]),
             related_contracts: RelatedContracts::default(),
             subscribe: false,
+            blocking_subscribe: false,
+        })
+    }
+
+    fn put_with_params(params_len: usize, state_len: usize, code: &[u8]) -> ClientRequest<'static> {
+        ClientRequest::ContractOp(ContractRequest::Put {
+            contract: ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+                Arc::new(ContractCode::from(code.to_vec())),
+                Parameters::from(vec![6u8; params_len]),
+            ))),
+            state: WrappedState::new(vec![1u8; state_len]),
+            related_contracts: RelatedContracts::default(),
+            subscribe: true,
             blocking_subscribe: false,
         })
     }
@@ -4135,6 +4176,214 @@ mod disconnect_and_refusal_tests {
                 &code[..code.len().min(120)]
             );
         }
+    }
+
+    fn params_errors(
+        rx: &mut mpsc::Receiver<(
+            crate::message::Transaction,
+            crate::client_events::HostResult,
+        )>,
+    ) -> usize {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|(_, res)| {
+                res.as_ref()
+                    .err()
+                    .is_some_and(|e| e.to_string().contains("parameters are"))
+            })
+            .count()
+    }
+
+    /// The client API refuses a PUT whose parameters exceed
+    /// `MAX_PARAMETERS_SIZE` before the operation starts, reports it to the
+    /// client, and registers no subscription for it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn client_put_with_oversized_params_is_refused_before_starting() {
+        let mut h = harness("params-bound-client-over", false, false, false).await;
+        let client = ClientId::next();
+        let (listener, _listener_rx) = mpsc::channel(1);
+        let mut request = OpenRequest::new(
+            client,
+            Box::new(put_with_params(
+                crate::wasm_runtime::MAX_PARAMETERS_SIZE + 1,
+                1,
+                b"params-bound-client-over",
+            )),
+        );
+        request.notification_channel = Some(listener);
+        let result = process_open_request(request, h.op_manager.clone(), None)
+            .await
+            .await;
+        assert!(matches!(result, Ok(None)), "got {result:?}");
+        assert!(
+            started_with_subscribe(client).is_empty(),
+            "the PUT must not be started"
+        );
+        assert_eq!(params_errors(&mut h.result_rx), 1, "the client is told why");
+        assert!(
+            h.got_rx.try_recv().is_err(),
+            "no subscription listener is registered for a refused PUT"
+        );
+    }
+
+    /// Positive control: parameters of exactly `MAX_PARAMETERS_SIZE` bytes
+    /// start the PUT.
+    #[tokio::test(flavor = "current_thread")]
+    async fn client_put_with_params_at_the_limit_starts() {
+        let mut h = harness("params-bound-client-at", false, false, false).await;
+        let client = ClientId::next();
+        let (listener, _listener_rx) = mpsc::channel(1);
+        let mut request = OpenRequest::new(
+            client,
+            Box::new(put_with_params(
+                crate::wasm_runtime::MAX_PARAMETERS_SIZE,
+                1,
+                b"params-bound-client-at",
+            )),
+        );
+        request.notification_channel = Some(listener);
+        let _outcome = process_open_request(request, h.op_manager.clone(), None)
+            .await
+            .await;
+        assert_eq!(started_with_subscribe(client), vec![true]);
+        assert_eq!(params_errors(&mut h.result_rx), 0);
+    }
+
+    /// A contract this node already hosts is exempt from the bound, so the
+    /// client's PUT for it starts even with oversized (pre-existing) params.
+    #[tokio::test(flavor = "current_thread")]
+    async fn client_put_for_hosted_contract_with_oversized_params_starts() {
+        let mut h = harness("params-bound-client-hosted", false, false, false).await;
+        let client = ClientId::next();
+        let ClientRequest::ContractOp(ContractRequest::Put { contract, .. }) = put_with_params(
+            crate::wasm_runtime::MAX_PARAMETERS_SIZE + 1,
+            1,
+            b"params-bound-client-hosted",
+        ) else {
+            unreachable!("put_with_params builds a PUT");
+        };
+        let _ = h.op_manager.ring.host_contract(
+            contract.key(),
+            1,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        assert!(h.op_manager.ring.is_hosting_contract(&contract.key()));
+        let (listener, _listener_rx) = mpsc::channel(1);
+        let mut request = OpenRequest::new(
+            client,
+            Box::new(put_with_params(
+                crate::wasm_runtime::MAX_PARAMETERS_SIZE + 1,
+                1,
+                b"params-bound-client-hosted",
+            )),
+        );
+        request.notification_channel = Some(listener);
+        let _outcome = process_open_request(request, h.op_manager.clone(), None)
+            .await
+            .await;
+        assert_eq!(started_with_subscribe(client), vec![true]);
+        assert_eq!(params_errors(&mut h.result_rx), 0);
+    }
+
+    /// The client API exempts a contract whose oversized parameters are still
+    /// stored but which has left the hosting cache, and refuses one that was
+    /// fully removed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn client_put_exempts_a_stored_contract_that_left_the_hosting_cache() {
+        for (fully_removed, code) in [
+            (false, b"params-bound-client-stored".as_slice()),
+            (true, b"params-bound-client-removed".as_slice()),
+        ] {
+            let mut h = harness(
+                if fully_removed {
+                    "params-bound-client-removed"
+                } else {
+                    "params-bound-client-stored"
+                },
+                false,
+                false,
+                false,
+            )
+            .await;
+            let len = crate::wasm_runtime::MAX_PARAMETERS_SIZE + 1;
+            let ClientRequest::ContractOp(ContractRequest::Put { contract, .. }) =
+                put_with_params(len, 1, code)
+            else {
+                unreachable!("put_with_params builds a PUT");
+            };
+            let key = contract.key();
+            h.op_manager.ring.seed_disk_tracker_for_test([]);
+            let _ = h.op_manager.ring.host_contract(
+                key,
+                1,
+                crate::ring::AccessType::Get,
+                crate::ring::HostingCause::ClientGet,
+            );
+            h.op_manager.ring.record_params_write(&key, len);
+            h.op_manager
+                .ring
+                .hosting_manager_for_test()
+                .remove_from_cache_for_test(&key);
+            if fully_removed {
+                h.op_manager.ring.record_state_removed(&key);
+            }
+            let client = ClientId::next();
+            let (listener, _listener_rx) = mpsc::channel(1);
+            let mut request = OpenRequest::new(client, Box::new(put_with_params(len, 1, code)));
+            request.notification_channel = Some(listener);
+            let _outcome = process_open_request(request, h.op_manager.clone(), None)
+                .await
+                .await;
+            let expected_errors = usize::from(fully_removed);
+            assert_eq!(
+                params_errors(&mut h.result_rx),
+                expected_errors,
+                "fully_removed={fully_removed}"
+            );
+            assert_eq!(started_with_subscribe(client).len(), 1 - expected_errors);
+        }
+    }
+
+    /// A refused PUT does not wait for, or fail on, the client's streaming
+    /// permit: a client already at its cap gets the parameter-size error at
+    /// once, and leaves nothing queued.
+    #[tokio::test(flavor = "current_thread")]
+    async fn refused_params_put_does_not_wait_for_a_streaming_permit() {
+        let mut h = harness("params-bound-client-cap", false, false, false).await;
+        let busy = ClientId::next();
+        let streaming = h.op_manager.streaming_threshold + 1;
+        let mut held = Vec::new();
+        for _ in 0..super::client_put_admission::PER_CLIENT_STREAMING_PUTS {
+            held.push(
+                h.op_manager
+                    .client_put_admission
+                    .acquire(busy, *contract_key().id())
+                    .await
+                    .expect("under the cap"),
+            );
+        }
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            process_open_request(
+                OpenRequest::new(
+                    busy,
+                    Box::new(put_with_params(
+                        crate::wasm_runtime::MAX_PARAMETERS_SIZE + 1,
+                        streaming,
+                        b"params-bound-client-cap",
+                    )),
+                ),
+                h.op_manager.clone(),
+                None,
+            )
+            .then(|fut| fut),
+        )
+        .await
+        .expect("a refused PUT must not wait for a streaming permit");
+        assert!(matches!(result, Ok(None)), "got {result:?}");
+        assert_eq!(params_errors(&mut h.result_rx), 1, "the client is told why");
+        assert_eq!(h.op_manager.client_put_admission.waiting(busy), 0);
     }
 
     fn started_with_subscribe(client: ClientId) -> Vec<bool> {

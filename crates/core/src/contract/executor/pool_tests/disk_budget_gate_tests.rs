@@ -50,7 +50,7 @@ use super::super::mock_runtime::test::create_test_contract as test_contract;
 /// them mid-run would tear down the OpManager's channels). The guard's concrete
 /// types are erased behind `Box<dyn Any>` so this helper needs no fragile type
 /// annotations for the channel halves.
-async fn build_op_manager(id: &str) -> (Arc<OpManager>, Box<dyn std::any::Any>) {
+pub(super) async fn build_op_manager(id: &str) -> (Arc<OpManager>, Box<dyn std::any::Any>) {
     let config_args = ConfigArgs {
         id: Some(id.to_string()),
         mode: Some(OperationMode::Local),
@@ -102,7 +102,7 @@ async fn build_op_manager(id: &str) -> (Arc<OpManager>, Box<dyn std::any::Any>) 
 /// silently raised to MIN and the gate would never fire. We therefore run at
 /// realistic scale — `state_seed` is a large integer, but it is only a counter
 /// (no real disk is written).
-fn install_tight_budget(
+pub(super) fn install_tight_budget(
     op_manager: &OpManager,
     seed_key: ContractKey,
     state_seed: u64,
@@ -342,10 +342,14 @@ async fn v1_put_second_instance_same_code_not_double_charged() {
 
     let seed_key = test_contract(b"disk_budget_dedup_seed_key").key();
 
-    // Budget sized so ONE blob + both states fit exactly; a SECOND blob charge
-    // (the double-count bug) would overshoot and reject the second PUT.
+    // Each instance's parameters are charged too (3 bytes each).
+    let params_len = 3 + 3;
+
+    // Budget sized so ONE blob + both states + both parameter sets fit
+    // exactly; a SECOND blob charge (the double-count bug) would overshoot
+    // and reject the second PUT.
     let budget = MIN_DEFAULT_HOSTING_BUDGET_BYTES;
-    let state_seed = budget - blob_len - state1_len - state2_len;
+    let state_seed = budget - blob_len - state1_len - state2_len - params_len;
     assert!(
         state_seed + 2 * blob_len + state1_len + state2_len > budget,
         "test math: a second wasm charge must overshoot the budget"
@@ -1346,7 +1350,7 @@ async fn v1_put_partial_store_params_and_delete_failure_preserves_code_and_clear
 // Direct `Executor<Runtime>::verify_and_store_contract` rollback tests
 // ============================================================================
 
-async fn build_real_runtime_executor(
+pub(super) async fn build_real_runtime_executor(
     op_manager: Arc<OpManager>,
 ) -> (
     Executor<crate::wasm_runtime::Runtime>,
@@ -1386,7 +1390,7 @@ async fn build_real_runtime_executor(
     (executor, contracts_dir, temp_dir)
 }
 
-async fn load_valid_test_contract(params: Parameters<'static>) -> ContractContainer {
+pub(super) async fn load_valid_test_contract(params: Parameters<'static>) -> ContractContainer {
     tokio::task::spawn_blocking(move || {
         crate::test_utils::load_contract("test-contract-mock-aligned", params)
     })

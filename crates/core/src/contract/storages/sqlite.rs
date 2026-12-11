@@ -225,6 +225,29 @@ impl Pool {
         }
     }
 
+    /// Stored parameter size per contract instance id, read in one query
+    /// (for charging parameters to the hosting cache and disk tracker on
+    /// restore). Rows without parameters, or whose key is not 32 bytes, are
+    /// skipped.
+    pub async fn load_all_params_sizes(
+        &self,
+    ) -> Result<std::collections::HashMap<[u8; 32], u64>, SqlDbError> {
+        let rows = sqlx::query(
+            "SELECT contract, LENGTH(params) AS size FROM states WHERE params IS NOT NULL",
+        )
+        .map(|row: SqliteRow| (row.get::<Vec<u8>, _>("contract"), row.get::<i64, _>("size")))
+        .fetch_all(&self.0)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(contract, size)| {
+                <[u8; 32]>::try_from(contract.as_slice())
+                    .ok()
+                    .map(|id| (id, size.max(0) as u64))
+            })
+            .collect())
+    }
+
     /// Iterate all contract keys that have stored state.
     pub async fn iter_all_state_keys(&self) -> Result<Vec<Vec<u8>>, SqlDbError> {
         let rows = sqlx::query("SELECT contract FROM states")
@@ -304,7 +327,11 @@ impl StateStorage for Pool {
     ) -> Result<Option<Parameters<'static>>, Self::Error> {
         match sqlx::query("SELECT params FROM states WHERE contract = ?")
             .bind(key.as_bytes())
-            .map(|row: SqliteRow| Some(Parameters::from(row.get::<Vec<u8>, _>("params"))))
+            // `params` is NULL for a row stored with state only.
+            .map(|row: SqliteRow| {
+                row.get::<Option<Vec<u8>>, _>("params")
+                    .map(Parameters::from)
+            })
             .fetch_one(&self.0)
             .await
         {
@@ -365,6 +392,43 @@ mod tests {
         pool.remove(&key).await.unwrap();
         assert_eq!(pool.get(&key).await.unwrap(), None);
         assert_eq!(pool.get_params(&key).await.unwrap(), None);
+    }
+
+    /// A row stored with state only has a NULL `params` column: `get_params`
+    /// reports it as absent instead of failing to decode it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_params_of_a_state_only_row_is_none() {
+        let pool = Pool::new(None).await.expect("create in-memory sqlite pool");
+        let key = make_test_key();
+        pool.store(key, WrappedState::new(vec![1, 2, 3]))
+            .await
+            .unwrap();
+        assert_eq!(pool.get_params(&key).await.unwrap(), None);
+    }
+
+    /// `load_all_params_sizes` returns the stored parameter size per instance
+    /// id and leaves out rows without parameters.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_load_all_params_sizes_reports_stored_params_only() {
+        let pool = Pool::new(None).await.expect("create in-memory sqlite pool");
+        let with_params = make_test_key();
+        let code = ContractCode::from(vec![9, 9, 9]);
+        let state_only = ContractKey::from_params_and_code(Parameters::from(vec![1]), &code);
+
+        pool.store(with_params, WrappedState::new(vec![1]))
+            .await
+            .unwrap();
+        pool.store_params(with_params, Parameters::from(vec![7u8; 300]))
+            .await
+            .unwrap();
+        pool.store(state_only, WrappedState::new(vec![2]))
+            .await
+            .unwrap();
+
+        let sizes = pool.load_all_params_sizes().await.unwrap();
+        assert_eq!(sizes.len(), 1, "got {sizes:?}");
+        let id: [u8; 32] = with_params.as_bytes().try_into().expect("32-byte id");
+        assert_eq!(sizes.get(&id), Some(&300));
     }
 
     /// `remove` on a contract that was never stored is a no-op (idempotent):

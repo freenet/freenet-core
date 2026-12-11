@@ -39,6 +39,48 @@ use moka::sync::Cache as MokaCache;
 /// this constant.
 pub const MAX_STATE_SIZE: usize = 50 * 1024 * 1024; // 50 MiB
 
+/// Maximum size of a contract's parameters (256 KiB) for a contract this node
+/// does not already hold.
+///
+/// A network-level protocol constant like [`MAX_STATE_SIZE`]. Parameters are
+/// stored once per contract instance and never change, so this bounds what a
+/// single new contract can add to the parameters table. Measured on three
+/// production nodes in 2026-12 the largest parameters were 15,132 bytes and
+/// every known app stays under about 600 bytes, so this is about 17 times the
+/// largest value seen.
+///
+/// Enforced only when a contract is NEW to this node (see
+/// [`check_new_contract_parameters`]): parameters stored before this limit
+/// existed keep loading, serving and accepting UPDATEs.
+pub const MAX_PARAMETERS_SIZE: usize = 256 * 1024; // 256 KiB
+
+/// A new contract's parameters exceed [`MAX_PARAMETERS_SIZE`].
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[error("contract parameters are {size} bytes, over the {limit}-byte limit")]
+pub struct ParametersTooLarge {
+    pub size: usize,
+    pub limit: usize,
+}
+
+/// Check a NEW contract's parameters against [`MAX_PARAMETERS_SIZE`]
+/// (inclusive: exactly the limit is accepted).
+///
+/// The one size check every ingress calls (client API, PUT ingress from
+/// peers, GET-reply caching through the executor, and `StateStore::store`).
+/// Callers apply it only to a contract this node does not already hold, so
+/// parameters stored before the limit existed are never rejected.
+pub fn check_new_contract_parameters(params: &Parameters<'_>) -> Result<(), ParametersTooLarge> {
+    let size = params.size();
+    if size > MAX_PARAMETERS_SIZE {
+        Err(ParametersTooLarge {
+            size,
+            limit: MAX_PARAMETERS_SIZE,
+        })
+    } else {
+        Ok(())
+    }
+}
+
 /// Maximum number of per-contract state-hash entries retained for the cheap
 /// summarize/delta change-detector (see [`StateStore::cached_state_hash`]).
 ///
@@ -118,6 +160,11 @@ pub enum StateStoreError {
         size: usize,
         limit: usize,
     },
+    #[error("contract {key}: {source}")]
+    ParametersTooLarge {
+        key: ContractKey,
+        source: ParametersTooLarge,
+    },
 }
 
 impl From<StateStoreError> for crate::wasm_runtime::ContractError {
@@ -130,6 +177,9 @@ impl From<StateStoreError> for crate::wasm_runtime::ContractError {
                 crate::wasm_runtime::ContractError::from(anyhow::format_err!(err))
             }
             err @ StateStoreError::StateTooLarge { .. } => {
+                crate::wasm_runtime::ContractError::from(anyhow::format_err!(err))
+            }
+            err @ StateStoreError::ParametersTooLarge { .. } => {
                 crate::wasm_runtime::ContractError::from(anyhow::format_err!(err))
             }
         }
@@ -383,6 +433,29 @@ where
                 size: state.size(),
                 limit: MAX_STATE_SIZE,
             });
+        }
+
+        // Parameters are bounded only for a contract new to this node: a
+        // params row stored before `MAX_PARAMETERS_SIZE` existed keeps being
+        // rewritten (it is keyed by instance id, so the bytes are identical).
+        // The existence read runs only for oversized parameters, so the common
+        // path pays nothing for it.
+        if let Err(source) = check_new_contract_parameters(&params) {
+            let already_stored = self
+                .store
+                .get_params(&key)
+                .await
+                .map_err(Into::into)?
+                .is_some();
+            if !already_stored {
+                tracing::warn!(
+                    contract = %key,
+                    size_bytes = source.size,
+                    limit_bytes = source.limit,
+                    "Rejecting oversized parameters for a new contract at storage layer"
+                );
+                return Err(StateStoreError::ParametersTooLarge { key, source });
+            }
         }
 
         // Persist first, then cache. If persist fails, the cache must not
@@ -1373,5 +1446,99 @@ mod tests {
         assert_eq!(store.cached_state_hash(&key), None);
         store.cache_state_hash(key, 42);
         assert_eq!(store.cached_state_hash(&key), Some(42));
+    }
+
+    // ============ Parameter size bound ============
+
+    /// A new contract whose parameters exceed `MAX_PARAMETERS_SIZE` is
+    /// refused before anything is written: neither state nor params land.
+    #[tokio::test]
+    async fn store_rejects_oversized_params_for_a_new_contract() {
+        let mock_storage = MockStateStorage::new();
+        let mut store = StateStore::new(mock_storage, 10_000).unwrap();
+        let key = make_test_key();
+        let params = Parameters::from(vec![0u8; MAX_PARAMETERS_SIZE + 1]);
+
+        let result = store.store(key, make_test_state(&[1]), params).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(StateStoreError::ParametersTooLarge {
+                    source: ParametersTooLarge { size, limit },
+                    ..
+                }) if size == MAX_PARAMETERS_SIZE + 1 && limit == MAX_PARAMETERS_SIZE
+            ),
+            "got {result:?}"
+        );
+        assert!(matches!(
+            store.get(&key).await,
+            Err(StateStoreError::MissingContract(_))
+        ));
+        assert_eq!(store.get_params(&key).await.unwrap(), None);
+    }
+
+    /// The bound is inclusive: exactly `MAX_PARAMETERS_SIZE` bytes is stored.
+    #[tokio::test]
+    async fn store_accepts_params_at_exactly_the_limit() {
+        let mock_storage = MockStateStorage::new();
+        let mut store = StateStore::new(mock_storage, 10_000).unwrap();
+        let key = make_test_key();
+        let params = Parameters::from(vec![7u8; MAX_PARAMETERS_SIZE]);
+
+        store
+            .store(key, make_test_state(&[1]), params.clone())
+            .await
+            .expect("params at exactly the limit must be accepted");
+        assert_eq!(store.get_params(&key).await.unwrap(), Some(params));
+    }
+
+    /// Empty parameters are within the bound: the contract is stored.
+    #[tokio::test]
+    async fn store_accepts_empty_params() {
+        let mock_storage = MockStateStorage::new();
+        let mut store = StateStore::new(mock_storage, 10_000).unwrap();
+        let key = make_test_key();
+
+        store
+            .store(key, make_test_state(&[1]), Parameters::from(Vec::new()))
+            .await
+            .expect("empty params must be accepted");
+        assert_eq!(store.get(&key).await.unwrap(), make_test_state(&[1]));
+        assert_eq!(
+            store.get_params(&key).await.unwrap().map(|p| p.size()),
+            Some(0)
+        );
+    }
+
+    /// Rolling upgrade: a contract whose oversized params were stored before
+    /// the bound existed (written straight to the backend here) still loads,
+    /// accepts UPDATEs, and can be re-stored (re-PUT, corrupted-state recovery).
+    #[tokio::test]
+    async fn store_keeps_accepting_oversized_params_already_stored() {
+        let mock_storage = MockStateStorage::new();
+        let key = make_test_key();
+        let params = Parameters::from(vec![9u8; MAX_PARAMETERS_SIZE * 2]);
+        mock_storage
+            .store(key, make_test_state(&[1]))
+            .await
+            .unwrap();
+        mock_storage
+            .store_params(key, params.clone())
+            .await
+            .unwrap();
+        let mut store = StateStore::new(mock_storage, 10_000).unwrap();
+
+        assert_eq!(store.get_params(&key).await.unwrap(), Some(params.clone()));
+        store
+            .update(&key, make_test_state(&[2]))
+            .await
+            .expect("UPDATE of an already-stored contract must not be bounded");
+        store
+            .store(key, make_test_state(&[3]), params.clone())
+            .await
+            .expect("re-store of already-stored params must not be bounded");
+        assert_eq!(store.get(&key).await.unwrap(), make_test_state(&[3]));
+        assert_eq!(store.get_params(&key).await.unwrap(), Some(params));
     }
 }
