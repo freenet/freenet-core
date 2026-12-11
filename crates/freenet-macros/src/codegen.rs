@@ -93,6 +93,9 @@ fn is_gateway(args: &FreenetTestArgs, node_label: &str, node_idx: usize) -> bool
 }
 
 /// Generate the expanded test code from the macro attributes and test function
+/// The contract every `#[freenet_test]` pre-builds, listed or not.
+pub(crate) const ALWAYS_PRECOMPILED_CONTRACT: &str = "test-contract-integration";
+
 pub fn generate_test_code(args: FreenetTestArgs, input_fn: ItemFn) -> Result<TokenStream> {
     let test_fn_name = &input_fn.sig.ident;
     let inner_fn_name = format_ident!("{}_inner", test_fn_name);
@@ -127,6 +130,7 @@ pub fn generate_test_code(args: FreenetTestArgs, input_fn: ItemFn) -> Result<Tok
     let log_level = &args.log_level;
     let precompile_contracts = &args.precompile_contracts;
     let precompile_delegates = &args.precompile_delegates;
+    let always_precompiled = ALWAYS_PRECOMPILED_CONTRACT;
 
     // Generate tokio::test attribute with configuration
     let tokio_attr = generate_tokio_attr(&args);
@@ -147,17 +151,20 @@ pub fn generate_test_code(args: FreenetTestArgs, input_fn: ItemFn) -> Result<Tok
             // #[freenet_test] tests. A test that loads any other contract or a
             // delegate names it in `precompile_contracts` / `precompile_delegates`,
             // since the test body runs inside the timeout (#6784).
-            if let Err(e) = freenet::test_utils::ensure_contract_compiled("test-contract-integration") {
-                tracing::warn!("Failed to pre-compile test contract (will retry inside test): {}", e);
+            // `eprintln!`, not `tracing`: no subscriber exists yet, so a warning
+            // here would vanish and a failed pre-build would surface only as a
+            // timeout later.
+            if let Err(e) = freenet::test_utils::ensure_contract_compiled(#always_precompiled) {
+                eprintln!("Failed to pre-compile test contract (will retry inside test): {}", e);
             }
             #(
                 if let Err(e) = freenet::test_utils::ensure_contract_compiled(#precompile_contracts) {
-                    tracing::warn!("Failed to pre-compile contract {} (will retry inside test): {}", #precompile_contracts, e);
+                    eprintln!("Failed to pre-compile contract {} (will retry inside test): {}", #precompile_contracts, e);
                 }
             )*
             #(
                 if let Err(e) = freenet::test_utils::ensure_delegate_compiled(#precompile_delegates) {
-                    tracing::warn!("Failed to pre-compile delegate {} (will retry inside test): {}", #precompile_delegates, e);
+                    eprintln!("Failed to pre-compile delegate {} (will retry inside test): {}", #precompile_delegates, e);
                 }
             )*
 
@@ -859,6 +866,45 @@ mod tests {
     /// which is not currently enabled). Better still, remove the duplication so
     /// both arms build their `ConfigArgs` through one shared helper and there
     /// is only one place to forget.
+    /// The pre-builds named in `precompile_contracts` / `precompile_delegates`
+    /// must be emitted, and before the test timeout starts (#6784). A failed
+    /// pre-build only warns and the body then builds on the clock, so the
+    /// tests using these lists pass whether or not this works; only this
+    /// checks it.
+    #[test]
+    fn precompile_lists_build_before_the_timeout() {
+        let args: FreenetTestArgs = syn::parse2(quote! {
+            nodes = ["gateway"],
+            precompile_contracts = ["c-1"],
+            precompile_delegates = ["d-1", "d-2"]
+        })
+        .unwrap();
+        let input: ItemFn = syn::parse2(quote! {
+            async fn t(ctx: &mut TestContext) -> TestResult { Ok(()) }
+        })
+        .unwrap();
+        let generated = generate_test_code(args, input).unwrap().to_string();
+        let code: String = generated.chars().filter(|c| !c.is_whitespace()).collect();
+
+        let timeout_at = code
+            .find("tokio::time::timeout(")
+            .expect("generated code no longer has the test timeout");
+        for call in [
+            "ensure_contract_compiled(\"test-contract-integration\")",
+            "ensure_contract_compiled(\"c-1\")",
+            "ensure_delegate_compiled(\"d-1\")",
+            "ensure_delegate_compiled(\"d-2\")",
+        ] {
+            let at = code
+                .find(call)
+                .unwrap_or_else(|| panic!("{call} not emitted:\n{generated}"));
+            assert!(
+                at < timeout_at,
+                "{call} is emitted after the timeout starts"
+            );
+        }
+    }
+
     #[test]
     fn every_harness_node_enables_the_event_log() {
         let args: FreenetTestArgs = syn::parse2(quote! { nodes = ["gateway", "peer-1"] }).unwrap();
