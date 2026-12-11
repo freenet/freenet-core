@@ -3153,6 +3153,20 @@ impl ConnectionManager {
         self.transient_connections.contains_key(&addr)
     }
 
+    /// Number of tracked transient connections to configured remote gateways
+    /// (addresses compared in IPv4-mapped-normalised form).
+    /// Counted by one pass over the transient map with one predicate, not by
+    /// subtracting collections (#6813).
+    pub fn transient_gateway_count(&self) -> usize {
+        self.transient_connections
+            .iter()
+            .filter(|e| {
+                self.remote_gateway_addrs
+                    .contains(&crate::transport::normalize_mapped_addr(*e.key()))
+            })
+            .count()
+    }
+
     /// Current number of tracked transient connections.
     pub fn transient_count(&self) -> usize {
         self.transient_in_use.load(Ordering::Acquire)
@@ -5650,6 +5664,31 @@ mod tests {
             Duration::from_secs(60),
             0,
         )
+    }
+
+    /// `transient_gateway_count` counts only transients at configured remote
+    /// gateway addresses, including a gateway registered in its IPv4-mapped
+    /// IPv6 form (#6813).
+    #[test]
+    fn transient_gateway_count_counts_only_gateway_addrs() {
+        let mut cm = make_connection_manager_with_transient_budget(64);
+        let gw1 = SocketAddr::from(([203, 0, 113, 1], 31337));
+        let gw2 = SocketAddr::from(([203, 0, 113, 2], 31337));
+        let gw2_mapped = SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv4Addr::new(203, 0, 113, 2).to_ipv6_mapped()),
+            31337,
+        );
+        let other = SocketAddr::from(([198, 51, 100, 7], 4000));
+        let own = SocketAddr::from(([192, 0, 2, 99], 4001));
+        cm.remote_gateway_addrs = Arc::new([gw1, gw2].into_iter().collect());
+        assert_eq!(cm.transient_gateway_count(), 0);
+        for a in [gw1, gw2_mapped, other, own] {
+            assert!(cm.try_register_transient(a, None));
+        }
+        assert_eq!(cm.transient_count(), 4);
+        assert_eq!(cm.transient_gateway_count(), 2);
+        let _dropped = cm.drop_transient(gw1);
+        assert_eq!(cm.transient_gateway_count(), 1);
     }
 
     /// Concurrent registrations, many of them of the same addresses, take

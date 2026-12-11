@@ -4836,6 +4836,18 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         snapshot.transient_largest_source,
                     ),
                     ("connections_to_gateways", snapshot.connections_to_gateways),
+                    (
+                        "connect_rejected_received_total",
+                        snapshot.connect_rejected_received_total,
+                    ),
+                    (
+                        "connect_rejected_while_isolated_total",
+                        snapshot.connect_rejected_while_isolated_total,
+                    ),
+                    (
+                        "transient_gateway_connections",
+                        snapshot.transient_gateway_connections,
+                    ),
                     ("relayed_gets_total", snapshot.relayed_gets_total),
                     ("relayed_puts_total", snapshot.relayed_puts_total),
                     (
@@ -6556,6 +6568,31 @@ mod tests {
         let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
         assert_eq!(json["connect_accepts_emitted"], 41);
         assert_eq!(json["connect_rejects_emitted"], 42);
+    }
+
+    /// Pin (#6813): the join-failure fields reach the hand-mirrored OTLP body,
+    /// and an old-format body without them still deserializes.
+    #[test]
+    fn router_snapshot_json_includes_join_failure_fields() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.connect_rejected_received_total = Some(6);
+        info.connect_rejected_while_isolated_total = Some(4);
+        info.transient_gateway_connections = Some(3);
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info.clone())));
+        assert_eq!(json["connect_rejected_received_total"], 6);
+        assert_eq!(json["connect_rejected_while_isolated_total"], 4);
+        assert_eq!(json["transient_gateway_connections"], 3);
+        // Old readers/writers: serde defaults make the fields optional.
+        let mut v = serde_json::to_value(&info).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("connect_rejected_received_total");
+        o.remove("connect_rejected_while_isolated_total");
+        o.remove("transient_gateway_connections");
+        let back: crate::router::RouterSnapshotInfo = serde_json::from_value(v).unwrap();
+        assert_eq!(back.connect_rejected_received_total, None);
     }
 
     /// Pin: the bootstrap-acceptance-churn counters (#4787 instrumentation)

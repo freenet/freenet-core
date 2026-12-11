@@ -1186,6 +1186,9 @@ async fn drive_client_connect(
                     desired_location = %dl,
                     "connect driver: explicit rejection from relay"
                 );
+                crate::node::join_failure::record_connect_rejected(
+                    op_manager.ring.connection_manager.connection_count() == 0,
+                );
                 // Under min_connections a Rejected reflects the *acceptor's*
                 // capacity (a saturated gateway neighborhood), NOT a property
                 // of our desired location `dl`. Stamping the full escalating
