@@ -207,7 +207,7 @@ impl ClientPutAdmission {
         Self {
             per_client,
             max_waiting,
-            clients: DashMap::new(),
+            clients: crate::util::compact_dashmap::compact_dashmap(),
         }
     }
 
