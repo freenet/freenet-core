@@ -1696,6 +1696,7 @@ impl TelemetryWorker {
                             // `debug!` is compiled out of release builds, where
                             // this would otherwise leave no trace.
                             tracing::info!(
+                                peer_id = %self.local_peer_id.get(),
                                 "transfer event channel closed (a newer telemetry \
                                  reporter took the global sender); this worker \
                                  ignores further transfer events"
