@@ -190,7 +190,7 @@ gate() { # gate <file> [floor]: run with --reporter on the project gateway, keep
     out=$(bash "$SCRIPT" --reporter "$GWADDR" "${2:-0.2.170}" "$1" 2>"$TMP/err"); rc=$?
 }
 # A raw record with no usable service.version (forge_noversion / forge_badver).
-jq -cn --arg ts "$((NOW - H))" --arg body "$(gw "{\"legacy_intro\":$(many 3 150 100000)}")" '{resourceLogs:[{
+jq -cn --arg ts "$((NOW - H))" --arg body "$(gw "{\"legacy_intro\":$(many 3 150 10)}")" '{resourceLogs:[{
   resource:{attributes:[{key:"service.name",value:{stringValue:"freenet-peer"}}]},
   scopeLogs:[{logRecords:[{timeUnixNano:$ts,attributes:[{key:"event_type",value:{stringValue:"join_versions"}},
     {key:"peer_id",value:{stringValue:"zz@5.9.111.215:31337 (@ 0.9)"}}],body:{stringValue:$body}}]}]}]}' > "$TMP/noversion.jsonl"
@@ -226,6 +226,8 @@ rec 1 "zz@$GWADDR (@ 0.9)" 0.2.176 join_versions "$(gw "{\"legacy_intro\":$(many
 gate "$TMP/total.jsonl"
 check "a record whose cells total over the hour cap is rejected" "$(sfield skipped_records_bad_shape)" skipped_records_bad_shape=1
 check "and the gate exits 4" "$rc" 4
+bash "$SCRIPT" 0.2.170 "$TMP/total.jsonl" >/dev/null 2>&1
+check "and none of its cells are counted (no data, exit 3)" "$?" 3
 out=$(bash "$SCRIPT" --reporter "$GWADDR" --max-hour-total 1000000 0.2.170 "$TMP/total.jsonl" 2>/dev/null); rc=$?
 check "--max-hour-total raises the cap" "$rc" 0
 rec 1 "zz@$GWADDR (@ 0.9)" 0.2.176 join_versions "$(gw '{"legacy_intro":{"0.2.176":1300,"0.2.175":1253}}')" > "$TMP/real.jsonl"
