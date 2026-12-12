@@ -3966,3 +3966,168 @@ async fn a_reply_call_runs_under_the_runs_hosted_user() {
         "resumed leg"
     );
 }
+
+/// One local registration of `key`'s output, attested as `app` (or tokenless).
+fn listen(
+    key: &DelegateKey,
+    app: Option<ContractInstanceId>,
+) -> (
+    crate::client_events::ClientId,
+    tokio::sync::mpsc::Receiver<crate::client_events::HostResult>,
+) {
+    let client = crate::client_events::ClientId::next();
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    assert!(
+        super::delegate_app_registry::register_app_for_user(
+            key,
+            client,
+            super::delegate_app_registry::AppIdentity::Local,
+            None,
+            app,
+            tx
+        ),
+        "the registration must be accepted, or this measures nothing"
+    );
+    (client, rx)
+}
+
+fn payloads(
+    rx: &mut tokio::sync::mpsc::Receiver<crate::client_events::HostResult>,
+) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Ok(Ok(freenet_stdlib::client_api::HostResponse::DelegateResponse {
+        values, ..
+    })) = rx.try_recv()
+    {
+        for v in values {
+            if let OutboundDelegateMsg::ApplicationMessage(m) = v {
+                out.push(m.payload);
+            }
+        }
+    }
+    out
+}
+
+/// A wake-up's output reaches the apps bound to the delegate that hold the
+/// Background grant, and tokenless local clients. An app bound without the
+/// grant receives nothing.
+///
+/// FALSIFY by dropping the `is_granted` filter in `background_apps` (the
+/// ungranted app receives), or by making the `Background` arm of
+/// `served_apps` return no apps (the granted app receives nothing).
+#[tokio::test(start_paused = true)]
+async fn a_wakeups_output_reaches_only_the_apps_holding_the_grant() {
+    let caps = paused_caps(BudgetLimits::default());
+    let key = granted_with_wakeups(&caps, &[("hb", 60)], b"p", 50);
+    // A second app binds to the same delegate and is never answered.
+    let manifest =
+        DelegateManifest::new(vec![], vec![Capability::Background]).with_wakeup("hb", 60);
+    drop(caps.on_registered(
+        &key,
+        &manifest_module(&manifest),
+        b"p",
+        Some(AppIdentity::WebApp(app(51))),
+    ));
+    let (c_granted, mut granted_rx) = listen(&key, Some(app(50)));
+    let (c_bound, mut bound_rx) = listen(&key, Some(app(51)));
+    let (c_tokenless, mut tokenless_rx) = listen(&key, None);
+
+    let lp = start(
+        "wake_scope",
+        caps.clone(),
+        vec![ScriptedRun::from(vec![app_out(b"tick")])],
+        CapabilityPrompter::answering(None),
+    )
+    .await;
+    advance_until("the wake-up", || !lp.wakeup_runs().is_empty()).await;
+    advance_until("the output", || {
+        caps.stats.wakeups_delivered.load(Ordering::Relaxed) >= 1
+    })
+    .await;
+    lp.sync().await;
+
+    assert_eq!(payloads(&mut granted_rx), vec![b"tick".to_vec()]);
+    assert_eq!(payloads(&mut tokenless_rx), vec![b"tick".to_vec()]);
+    assert!(
+        payloads(&mut bound_rx).is_empty(),
+        "an app bound without the grant must not receive the output"
+    );
+    for c in [c_granted, c_bound, c_tokenless] {
+        super::delegate_app_registry::remove_client(c);
+    }
+}
+
+/// The same rule for a lifecycle event (`Installed`).
+///
+/// FALSIFY as for the wake-up test.
+#[tokio::test(start_paused = true)]
+async fn a_lifecycle_runs_output_reaches_only_the_apps_holding_the_grant() {
+    let caps = paused_caps(BudgetLimits::default());
+    let manifest = background(vec![LifecycleKind::Installed]);
+    let delegate = container(&manifest, b"p");
+    let key = delegate.key().clone();
+    let (c_granted, mut granted_rx) = listen(&key, Some(app(52)));
+    let (c_bound, mut bound_rx) = listen(&key, Some(app(53)));
+    let lp = start(
+        "lifecycle_scope",
+        caps.clone(),
+        vec![ScriptedRun::from(vec![app_out(b"hello")])],
+        CapabilityPrompter::answering(Some(0)),
+    )
+    .await;
+    // Bind a second app first and leave it unanswered, then register the
+    // app that is allowed.
+    drop(caps.on_registered(
+        &key,
+        &manifest_module(&manifest),
+        b"p",
+        Some(AppIdentity::WebApp(app(53))),
+    ));
+    let p = caps
+        .on_registered(
+            &key,
+            &manifest_module(&manifest),
+            b"p",
+            Some(AppIdentity::WebApp(app(52))),
+        )
+        .expect("the second app is asked");
+    caps.record_answer(&p, true);
+    wait_until("Installed delivered", || !lp.lifecycle_runs().is_empty()).await;
+    wait_until("the output", || {
+        caps.stats.lifecycle_delivered.load(Ordering::Relaxed) >= 1
+    })
+    .await;
+    lp.sync().await;
+
+    assert_eq!(payloads(&mut granted_rx), vec![b"hello".to_vec()]);
+    assert!(
+        payloads(&mut bound_rx).is_empty(),
+        "an app bound without the grant must not receive the output"
+    );
+    for c in [c_granted, c_bound] {
+        super::delegate_app_registry::remove_client(c);
+    }
+}
+
+/// A delegate with no capability record serves no app in the background
+/// scope, so only tokenless clients could receive its output.
+///
+/// FALSIFY by making `background_apps` return the registered apps when there
+/// is no record.
+#[tokio::test]
+async fn a_delegate_with_no_capability_record_serves_no_app_in_the_background() {
+    let caps = paused_caps(BudgetLimits::default());
+    let key = DelegateKey::new([0x5A; 32], CodeHash::new([0x5A; 32]));
+    let (send, rcv, _) = handler::contract_handler_channel();
+    drop(send);
+    let mut handler = MockWasmContractHandler::new_test(rcv, None, "bg_no_record").await;
+    handler.runtime_mut().capabilities = Some(caps.clone());
+    assert!(
+        super::served_apps(
+            super::handler::ContractHandler::executor(&mut handler),
+            &key,
+            super::delegate_park::PushScope::Background,
+        )
+        .is_empty()
+    );
+}

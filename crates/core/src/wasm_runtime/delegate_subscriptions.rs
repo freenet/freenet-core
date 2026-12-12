@@ -223,9 +223,12 @@ pub(crate) const MAX_ORIGINS_PER_SUBSCRIPTION: usize = 1;
 /// pushes.
 ///
 /// Known limits:
-/// - a subscription created inside a node-started run has no app to record,
-///   and an app whose attested contract id changes (a re-keyed web container)
-///   is not recorded for subscriptions made under its old id;
+/// - a subscription created inside a node-started run of a top-level
+///   delegate has no app to record. A child delegate's node-started run
+///   carries its parent app as origin, so a subscription it creates records
+///   the parent;
+/// - an app whose attested contract id changes (a re-keyed web container) is
+///   not recorded for subscriptions made under its old id;
 /// - subscriptions persisted before origins were recorded have no owner, so
 ///   only tokenless clients get their pushes;
 /// - the sqlite build's `row_exists` stub returns false, so the protection

@@ -1674,6 +1674,59 @@ mod tests {
         }
     }
 
+    /// On a hosted node both filters apply to a registration: it must belong
+    /// to the run's user AND, if it names an app, that app must be served.
+    ///
+    /// FALSIFY by ignoring `served` for `Recipients::User` (the same user's
+    /// unserved app receives), or by ignoring the user when `served` matches
+    /// (another user's served app receives).
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn a_user_route_applies_the_user_and_the_served_app_filters_together() {
+        let ns = Namespace::new();
+        let dk = ns.key(0);
+        let u = UserSecretContext::from_token(b"registry-both-user-u");
+        let v = UserSecretContext::from_token(b"registry-both-user-v");
+        let app_a = ContractInstanceId::new([0xA2; 32]);
+        let app_b = ContractInstanceId::new([0xB2; 32]);
+        let (ua_tx, mut ua_rx) = mpsc::channel::<HostResult>(4);
+        let (ub_tx, mut ub_rx) = mpsc::channel::<HostResult>(4);
+        let (ut_tx, mut ut_rx) = mpsc::channel::<HostResult>(4);
+        let (va_tx, mut va_rx) = mpsc::channel::<HostResult>(4);
+        for (n, user, app, tx) in [
+            (0, &u, Some(app_a), ua_tx),
+            (1, &u, Some(app_b), ub_tx),
+            (2, &u, None, ut_tx),
+            (3, &v, Some(app_a), va_tx),
+        ] {
+            assert!(register_app_for_user(
+                &dk,
+                ns.client(n),
+                AppIdentity::Local,
+                Some(*user.user_id()),
+                app,
+                tx
+            ));
+        }
+
+        let delivered = route_to_apps_for(
+            &dk,
+            Recipients::User {
+                user: u.user_id(),
+                served: &[app_a],
+            },
+            msg_with(b"x"),
+        );
+        assert_eq!(delivered, 2, "the user's served app and tokenless channel");
+        assert!(ua_rx.try_recv().is_ok());
+        assert!(ut_rx.try_recv().is_ok());
+        assert!(ub_rx.try_recv().is_err(), "an app that is not served");
+        assert!(va_rx.try_recv().is_err(), "another user, though served");
+        for n in 0..4 {
+            remove_client(ns.client(n));
+        }
+    }
+
     /// `remove_app_registrations` removes exactly that app's registrations and
     /// frees their per-client counts; other apps' and tokenless ones stay.
     #[tokio::test(start_paused = true)]
