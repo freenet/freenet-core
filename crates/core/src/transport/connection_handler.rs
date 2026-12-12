@@ -148,6 +148,31 @@ pub(crate) mod native_version {
             }
         }
 
+        /// A version read in a handshake reaches the function the auto-update
+        /// check reads (`get_highest_seen_version`, in `bin/freenet.rs`),
+        /// through the one process-wide tracker (#6598). Uses the highest
+        /// encodable version: no concurrent handshake in another test can
+        /// report a higher one, so the read is the same whatever else runs.
+        /// It leaves that version trusted in the tracker for the rest of the
+        /// process; no other lib test reads it.
+        #[test]
+        fn a_version_seen_in_a_handshake_reaches_the_update_check() {
+            const HIGHEST: [u8; 8] = [0xFF, 255, 255, 0xFF, 0xFF, 0, 0, 1];
+            // Two handshakes, as the tracker trusts a version only after two
+            // reports. `check_then` is the handshake's own check; the no-op
+            // stands in for the urgent-update signal so no process-wide
+            // flag is latched.
+            for _ in 0..2 {
+                // No build of this crate is compatible with version 255.255,
+                // so this takes the rejecting arm, which reports it too.
+                assert!(check_then(&HIGHEST, || {}).is_err());
+            }
+            assert_eq!(
+                crate::transport::get_highest_seen_version(),
+                Some((255, 255, 65535))
+            );
+        }
+
         /// A peer whose floor is above this build is incompatible and asks
         /// for an urgent update; a peer this build is compatible with does
         /// not.
