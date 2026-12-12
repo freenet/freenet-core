@@ -1359,6 +1359,16 @@ impl ContractExecutor for RuntimePool {
         self.delegate_capabilities.clone()
     }
 
+    fn inherited_origins_of(&self, key: &DelegateKey) -> Vec<ContractInstanceId> {
+        // Shared by every executor in the pool.
+        self.delegate_runner
+            .factory
+            .shared_inherited_origins
+            .get(key)
+            .map(|entry| entry.origins.clone())
+            .unwrap_or_default()
+    }
+
     fn delegate_code(&self, key: &DelegateKey) -> Option<Vec<u8>> {
         // The delegate index and code cache are shared by every executor in
         // the pool, so any one that is not checked out can answer.

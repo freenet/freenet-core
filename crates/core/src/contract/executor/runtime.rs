@@ -387,6 +387,14 @@ impl ContractExecutor for Executor<Runtime> {
         self.hosted_mode
     }
 
+    fn inherited_origins_of(&self, key: &DelegateKey) -> Vec<ContractInstanceId> {
+        self.runtime
+            .inherited_origins
+            .get(key)
+            .map(|entry| entry.origins.clone())
+            .unwrap_or_default()
+    }
+
     fn take_delegate_context(
         &mut self,
         delegate: &DelegateKey,

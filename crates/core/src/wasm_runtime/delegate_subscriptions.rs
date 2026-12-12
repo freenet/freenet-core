@@ -198,6 +198,99 @@ static BY_DELEGATE: LazyLock<
     DashMap<DelegateKey, HashMap<ContractInstanceId, tokio::time::Instant>>,
 > = LazyLock::new(crate::util::compact_dashmap);
 
+/// Apps recorded for one `(contract, delegate)` subscription: one owner. A
+/// second app is refused (see [`subscribe_for_app`]).
+pub(crate) const MAX_ORIGINS_PER_SUBSCRIPTION: usize = 1;
+
+/// `(contract, delegate) -> the web app whose run CREATED the subscription`
+/// (a list of at most [`MAX_ORIGINS_PER_SUBSCRIPTION`]).
+///
+/// This decides which apps receive the output of a notification-driven run
+/// (`contract::route_notification_outbound`): a delegate's output for contract
+/// `C` goes to the app whose run created the delegate's subscription to `C`,
+/// plus tokenless local clients, which are deliberately exempt and receive
+/// everything. An origin is recorded only by the run that creates the
+/// subscription, never by a later run that repeats it: a repeat is what any
+/// delegate does when any app asks, so honouring it would let any app become a
+/// recipient.
+///
+/// Origins are persisted with the persisted subscription
+/// ([`Durability::Persist`]) and restored with it at boot, so the app keeps
+/// receiving pushes across a restart. A subscription with no recorded origin
+/// (one persisted before origins were, or created by a tokenless run) stays
+/// origin-less: no app can be added to it by repeating it, and only tokenless
+/// local clients receive its pushes. No shipped app depends on app-bound
+/// pushes.
+///
+/// Known limits:
+/// - a subscription created inside a node-started run has no app to record,
+///   and an app whose attested contract id changes (a re-keyed web container)
+///   is not recorded for subscriptions made under its old id;
+/// - subscriptions persisted before origins were recorded have no owner, so
+///   only tokenless clients get their pushes;
+/// - the sqlite build's `row_exists` stub returns false, so the protection
+///   of a persisted owner across an in-memory removal is redb-only.
+///
+/// Child-delegate pushes are a separate path, served through the inherited
+/// origin of the delegate that created the child, and are lost when that
+/// in-memory record is (restart, TTL).
+///
+/// An entry exists only while its pair holds a unit of the delegate's cap
+/// ([`counts_toward_cap`]): it is written under the reverse-index guard and
+/// removed wherever the pair is (`forget_one`, [`remove_delegate`],
+/// [`remove_contract`]), so it is bounded by the subscription caps. Lock order: always after `BY_DELEGATE`.
+static SUBSCRIPTION_ORIGINS: LazyLock<
+    DashMap<(ContractInstanceId, DelegateKey), Vec<ContractInstanceId>>,
+> = LazyLock::new(crate::util::compact_dashmap);
+
+/// In-memory half of recording an origin. `false` when the pair is not
+/// subscribed or already has a different owner; a repeat of the owner is
+/// `true`.
+fn note_origin_in_memory(
+    contract: ContractInstanceId,
+    delegate: &DelegateKey,
+    origin: ContractInstanceId,
+) -> bool {
+    // Held across the write so a concurrent removal of the pair cannot slip in
+    // between the check and the insert and leave an orphan record.
+    let Some(owned) = BY_DELEGATE.get(delegate) else {
+        return false;
+    };
+    if !owned.contains_key(&contract) {
+        return false;
+    }
+    let mut origins = SUBSCRIPTION_ORIGINS
+        .entry((contract, delegate.clone()))
+        .or_default();
+    let accepted = if origins.contains(&origin) {
+        true
+    } else if origins.len() >= MAX_ORIGINS_PER_SUBSCRIPTION {
+        false
+    } else {
+        origins.push(origin);
+        true
+    };
+    drop(origins);
+    drop(owned);
+    accepted
+}
+
+/// The apps recorded for `delegate`'s subscription to `contract`
+/// (see [`SUBSCRIPTION_ORIGINS`]).
+pub(crate) fn subscription_origins(
+    contract: &ContractInstanceId,
+    delegate: &DelegateKey,
+) -> Vec<ContractInstanceId> {
+    SUBSCRIPTION_ORIGINS
+        .get(&(*contract, delegate.clone()))
+        .map(|o| o.clone())
+        .unwrap_or_default()
+}
+
+fn forget_origins(contract: &ContractInstanceId, delegate: &DelegateKey) {
+    SUBSCRIPTION_ORIGINS.remove(&(*contract, delegate.clone()));
+}
+
 /// Total cap evictions since process start.
 ///
 /// An operator needs the aggregate, not one log line per event: a node shedding
@@ -416,25 +509,69 @@ pub(crate) mod race_hook {
 ///
 /// With [`Durability::Persist`], a NEW pair is written to the durable table and
 /// a cap-evicted pair is removed from it, in one transaction. A repeat
-/// subscribe ([`SubscribeOutcome::AlreadySubscribed`]) writes nothing: this
-/// runs synchronously on the contract-handling loop, and a delegate
-/// re-subscribing in a loop must not cost a write transaction per repeat.
+/// subscribe ([`SubscribeOutcome::AlreadySubscribed`]) is answered from memory
+/// and touches the database not at all: this runs synchronously on the
+/// contract-handling loop, and a delegate re-subscribing in a loop must not
+/// cost a read or write transaction per repeat.
+#[cfg(test)]
 pub(crate) fn subscribe(
     contract: ContractInstanceId,
     delegate: &DelegateKey,
     durability: Durability<'_>,
 ) -> SubscribeOutcome {
+    subscribe_for_app(contract, delegate, None, durability)
+}
+
+/// [`subscribe`] for a run an app started: when this call CREATES the
+/// subscription, `app` is recorded as its origin ([`SUBSCRIPTION_ORIGINS`]),
+/// persisted in the same transaction as the subscription row. Nothing is
+/// recorded when the subscription already exists in memory, nor when its row
+/// already exists on disk: housekeeping can drop the in-memory half and leave
+/// the row, and a later subscribe then re-creates the memory half for the app
+/// that owns the row, whose origins are reloaded from disk, not for the
+/// caller.
+pub(crate) fn subscribe_for_app(
+    contract: ContractInstanceId,
+    delegate: &DelegateKey,
+    app: Option<ContractInstanceId>,
+    durability: Durability<'_>,
+) -> SubscribeOutcome {
     let Durability::Persist(db) = durability else {
-        return subscribe_in_memory(contract, delegate);
+        let outcome = subscribe_in_memory(contract, delegate);
+        if !matches!(outcome, SubscribeOutcome::AlreadySubscribed)
+            && let Some(app) = app
+        {
+            note_origin_in_memory(contract, delegate, app);
+        }
+        return outcome;
     };
     let _guard = durable_write_guard();
+    // A repeat is answered from memory, before any database read.
+    if is_subscribed(&contract, delegate) {
+        return SubscribeOutcome::AlreadySubscribed;
+    }
+    // An unreadable table counts as "exists": record no owner rather than
+    // hand the subscription to the caller.
+    let existed = durable::row_exists(db, &contract, delegate);
     let outcome = subscribe_in_memory(contract, delegate);
     let evicted = match &outcome {
         SubscribeOutcome::AlreadySubscribed => return outcome,
         SubscribeOutcome::Registered => None,
         SubscribeOutcome::RegisteredEvicting(id) => Some(*id),
     };
-    durable::record(db, &contract, delegate, evicted.as_ref());
+    if existed {
+        durable::reload_origins(db, &contract, delegate);
+        durable::record(db, &contract, delegate, evicted.as_ref(), None);
+    } else {
+        let recorded = match app {
+            Some(app) if note_origin_in_memory(contract, delegate, app) => Some(app),
+            // The pair was dropped concurrently: persist nothing rather than
+            // a row with no owner.
+            Some(_) => return outcome,
+            None => None,
+        };
+        durable::record(db, &contract, delegate, evicted.as_ref(), recorded.as_ref());
+    }
     outcome
 }
 
@@ -637,6 +774,7 @@ fn remove_delegate_in_memory(delegate: &DelegateKey) {
     owned.clear();
     for contract in &contracts {
         drop_from_contract_map(contract, delegate);
+        forget_origins(contract, delegate);
     }
     drop(owned);
     // Re-checked under the removal guard: a `subscribe` that was waiting on the
@@ -671,9 +809,13 @@ fn remove_contract_in_memory(contract: &ContractInstanceId) {
         let now_empty = match BY_DELEGATE.get_mut(delegate) {
             Some(mut owned) => {
                 owned.remove(contract);
+                forget_origins(contract, delegate);
                 owned.is_empty()
             }
-            None => false,
+            None => {
+                forget_origins(contract, delegate);
+                false
+            }
         };
         // Only the delegates this contract actually touched, and each re-checked
         // under the removal guard. A blanket `BY_DELEGATE.retain(..)` here would
@@ -718,6 +860,7 @@ fn forget_one(
     delegate: &DelegateKey,
 ) -> bool {
     let removed = owned.is_some_and(|o| o.remove(contract).is_some());
+    forget_origins(contract, delegate);
     // Checked independently of the reverse half: the two can disagree, and a
     // drop that honoured only one would leave the other behind.
     let listed = is_subscribed(contract, delegate);
@@ -929,11 +1072,13 @@ mod durable {
         contract: &ContractInstanceId,
         delegate: &DelegateKey,
         evicted: Option<&ContractInstanceId>,
+        origin: Option<&ContractInstanceId>,
     ) {
-        match db.record_delegate_subscription(
+        match db.record_delegate_subscription_with_origin(
             contract,
             delegate,
             evicted,
+            origin,
             MAX_DURABLE_DELEGATE_SUBSCRIPTIONS,
             MAX_CONTRACT_SUBSCRIPTIONS_PER_DELEGATE,
             // Liveness from the REVERSE index, the one the in-memory cap
@@ -976,6 +1121,64 @@ mod durable {
                 "Failed to persist a delegate subscription; it works now but will \
                  not survive a restart"
             ),
+        }
+    }
+
+    /// Whether the pair has a persisted row. `true` when the table cannot be
+    /// read, so an unreadable table never hands a subscription to a caller.
+    pub(super) fn row_exists(
+        db: &Storage,
+        contract: &ContractInstanceId,
+        delegate: &DelegateKey,
+    ) -> bool {
+        db.delegate_subscription_row_exists(contract, delegate)
+            .unwrap_or_else(|e| {
+                tracing::warn!(%delegate, %contract, error = %e,
+                    "Could not check for a persisted delegate subscription; recording no origin");
+                true
+            })
+    }
+
+    /// Put the persisted origins of one subscription back in memory.
+    pub(super) fn reload_origins(
+        db: &Storage,
+        contract: &ContractInstanceId,
+        delegate: &DelegateKey,
+    ) {
+        match db.load_origins_of_delegate_subscription(contract, delegate) {
+            Ok(apps) => {
+                for app in apps {
+                    note_origin_in_memory(*contract, delegate, app);
+                }
+            }
+            Err(e) => tracing::warn!(%delegate, %contract, error = %e,
+                "Could not reload a delegate subscription's origins; it has none until restart"),
+        }
+    }
+
+    /// Re-apply the persisted origins to the restored pairs. A restored pair
+    /// with none stays origin-less.
+    fn restore_origins(db: &Storage) {
+        match db.remove_orphan_delegate_subscription_origins() {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(
+                dropped = n,
+                "Dropped persisted delegate subscription origins that had no subscription"
+            ),
+            Err(e) => tracing::warn!(error = %e,
+                "Failed to drop orphan delegate subscription origins; re-examined next boot"),
+        }
+        let origins = match db.load_delegate_subscription_origins() {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::error!(error = %e,
+                    "Could not read persisted delegate subscription origins; restoring none \
+                     this boot (the persisted set is left untouched)");
+                return;
+            }
+        };
+        for (contract, delegate, app) in origins {
+            note_origin_in_memory(contract, &delegate, app);
         }
     }
 
@@ -1072,6 +1275,7 @@ mod durable {
                 "Restored persisted delegate subscriptions"
             );
         }
+        restore_origins(db);
         restored
     }
 
@@ -1096,8 +1300,13 @@ mod durable {
         _: &ContractInstanceId,
         _: &DelegateKey,
         _: Option<&ContractInstanceId>,
+        _: Option<&ContractInstanceId>,
     ) {
     }
+    pub(super) fn row_exists(_: &Storage, _: &ContractInstanceId, _: &DelegateKey) -> bool {
+        false
+    }
+    pub(super) fn reload_origins(_: &Storage, _: &ContractInstanceId, _: &DelegateKey) {}
     #[cfg(test)]
     pub(super) fn remove_one(_: &Storage, _: &ContractInstanceId, _: &DelegateKey) {}
     pub(super) fn remove_delegate(_: &Storage, _: &DelegateKey) {}
@@ -2037,6 +2246,207 @@ mod tests {
                 "the short key goes; the unknown-version row stays"
             );
             cleanup(&d);
+        }
+
+        /// The app whose run created a subscription is still its origin after
+        /// a restart.
+        ///
+        /// FALSIFY by dropping the origin from the `record_delegate_subscription_with_origin`
+        /// call in `subscribe_for_app`, or the `restore_origins` call in
+        /// `durable::restore`: the origins are empty after the restart.
+        #[tokio::test]
+        async fn a_subscriptions_origin_survives_a_restart() {
+            let (db, _dir) = open_db().await;
+            let d = dkey(130);
+            let c = cid(52000);
+            let owner = cid(52001);
+            register(&db, &d);
+
+            subscribe_for_app(c, &d, Some(owner), Durability::Persist(&db));
+            assert_eq!(subscription_origins(&c, &d), vec![owner]);
+
+            lose_memory(&d);
+            assert!(subscription_origins(&c, &d).is_empty());
+            restore_from_storage(&db);
+
+            assert_eq!(subscription_origins(&c, &d), vec![owner]);
+            cleanup(&d);
+        }
+
+        /// A subscription persisted with no origin (one from before origins
+        /// were persisted, or created by a tokenless run) is restored
+        /// origin-less. The repeat-subscribe half is pinned by
+        /// `contract::hol_4391_tests::a_repeat_subscribe_does_not_adopt_an_origin_less_subscription`.
+        #[tokio::test]
+        async fn a_subscription_persisted_without_an_origin_restores_origin_less() {
+            let (db, _dir) = open_db().await;
+            let d = dkey(131);
+            let c = cid(52010);
+            register(&db, &d);
+            subscribe(c, &d, Durability::Persist(&db));
+            lose_memory(&d);
+            restore_from_storage(&db);
+            assert!(is_subscribed(&c, &d));
+            assert!(subscription_origins(&c, &d).is_empty());
+            cleanup(&d);
+        }
+
+        /// Housekeeping that drops only the in-memory half of a subscription
+        /// (`remove_contract` with `InMemoryOnly`, from hosting eviction, a PUT
+        /// rollback or a disk-budget reject) leaves its row and origin rows. A
+        /// later subscribe by ANOTHER app re-creates the memory half but does
+        /// not own it: the first app is served again, the second is not, and
+        /// the disk still holds only the first.
+        ///
+        /// FALSIFY by making `subscribe_for_app` treat a pre-existing row as
+        /// new (`existed = false`): the second app is recorded, in memory and
+        /// on disk.
+        #[tokio::test]
+        async fn a_resubscribe_after_an_in_memory_removal_does_not_hand_over_the_origin() {
+            let (db, _dir) = open_db().await;
+            let d = dkey(135);
+            let c = cid(52050);
+            let a = cid(52051);
+            let b = cid(52052);
+            register(&db, &d);
+            subscribe_for_app(c, &d, Some(a), Durability::Persist(&db));
+
+            remove_contract(&c, Durability::InMemoryOnly);
+            assert!(!is_subscribed(&c, &d));
+            assert!(subscription_origins(&c, &d).is_empty());
+
+            subscribe_for_app(c, &d, Some(b), Durability::Persist(&db));
+            assert!(is_subscribed(&c, &d));
+            assert_eq!(
+                subscription_origins(&c, &d),
+                vec![a],
+                "A is served again, B is not"
+            );
+            assert_eq!(
+                db.load_delegate_subscription_origins().unwrap(),
+                vec![(c, d.clone(), a)],
+                "the disk holds only A"
+            );
+            cleanup(&d);
+        }
+
+        /// The subscription row and its origin are written together, and
+        /// stale origin rows for a row that is being inserted are cleared
+        /// (what a downgrade can leave behind).
+        ///
+        /// FALSIFY by dropping `clear_subscription_origins` before the insert
+        /// in `record_delegate_subscription_with_origin`: the stale app stays.
+        #[tokio::test]
+        async fn a_new_subscription_row_clears_stale_origin_rows() {
+            let (db, _dir) = open_db().await;
+            let d = dkey(136);
+            let c = cid(52060);
+            let stale = cid(52061);
+            let owner = cid(52062);
+            register(&db, &d);
+            // A stale origin row with no subscription row.
+            let mut key = Vec::new();
+            key.extend_from_slice(c.as_ref());
+            key.extend_from_slice(d.as_ref());
+            key.extend_from_slice(d.code_hash().as_ref());
+            key.extend_from_slice(stale.as_ref());
+            db.insert_raw_delegate_subscription_origin_row(&key)
+                .unwrap();
+
+            subscribe_for_app(c, &d, Some(owner), Durability::Persist(&db));
+            assert_eq!(
+                db.load_delegate_subscription_origins().unwrap(),
+                vec![(c, d.clone(), owner)]
+            );
+            cleanup(&d);
+        }
+
+        /// Origin rows with no subscription row are deleted at restore.
+        ///
+        /// FALSIFY by removing `remove_orphan_delegate_subscription_origins`
+        /// from `restore_origins`: the orphan row remains.
+        #[tokio::test]
+        async fn restore_deletes_orphan_origin_rows() {
+            let (db, _dir) = open_db().await;
+            let d = dkey(137);
+            let c = cid(52070);
+            let mut key = Vec::new();
+            key.extend_from_slice(c.as_ref());
+            key.extend_from_slice(d.as_ref());
+            key.extend_from_slice(d.code_hash().as_ref());
+            key.extend_from_slice(cid(52071).as_ref());
+            db.insert_raw_delegate_subscription_origin_row(&key)
+                .unwrap();
+            assert_eq!(db.load_delegate_subscription_origins().unwrap().len(), 1);
+
+            restore_from_storage(&db);
+            assert!(db.load_delegate_subscription_origins().unwrap().is_empty());
+        }
+
+        /// A subscription has one owner: a second app is refused and the
+        /// owner is kept.
+        ///
+        /// FALSIFY by making a second app replace the owner
+        /// (the `MAX_ORIGINS_PER_SUBSCRIPTION` branch): it is accepted and the owner is gone.
+        #[tokio::test]
+        async fn a_second_app_is_refused_as_owner() {
+            let d = dkey(132);
+            let c = cid(52020);
+            subscribe(c, &d, Durability::InMemoryOnly);
+            let apps: Vec<_> = (0..MAX_ORIGINS_PER_SUBSCRIPTION as u16)
+                .map(|i| cid(52100 + i))
+                .collect();
+            for app in &apps {
+                assert!(note_origin_in_memory(c, &d, *app));
+            }
+            assert!(!note_origin_in_memory(c, &d, cid(52200)));
+            assert_eq!(subscription_origins(&c, &d), apps);
+            cleanup(&d);
+        }
+
+        /// An origin is persisted in the same transaction as its subscription
+        /// row, so a subscription the durable table refused has no origin
+        /// row either.
+        ///
+        /// FALSIFY by inserting the origin outside the `tbl.len()? < max_rows`
+        /// branch of `record_delegate_subscription_with_origin`: an orphan row
+        /// appears.
+        #[tokio::test]
+        async fn a_refused_subscription_row_stores_no_origin() {
+            let (db, _dir) = open_db().await;
+            let d = dkey(138);
+            let c = cid(52080);
+            // max_rows 0: the table refuses every new row.
+            let r = db
+                .record_delegate_subscription_with_origin(
+                    &c,
+                    &d,
+                    None,
+                    Some(&cid(52081)),
+                    0,
+                    256,
+                    &|_| true,
+                )
+                .unwrap();
+            assert_eq!(r, DurableRecord::Refused);
+            assert!(db.load_delegate_subscription_origins().unwrap().is_empty());
+        }
+
+        /// Removing a delegate's subscriptions removes their origins from disk.
+        ///
+        /// FALSIFY by dropping `clear_subscription_origins` from
+        /// `remove_delegate_subscription_rows`: origin rows remain.
+        #[tokio::test]
+        async fn removing_a_delegate_clears_its_persisted_origins() {
+            let (db, _dir) = open_db().await;
+            let d = dkey(133);
+            let c = cid(52030);
+            register(&db, &d);
+            subscribe_for_app(c, &d, Some(cid(52031)), Durability::Persist(&db));
+            assert_eq!(db.load_delegate_subscription_origins().unwrap().len(), 1);
+
+            remove_delegate(&d, Durability::Persist(&db));
+            assert!(db.load_delegate_subscription_origins().unwrap().is_empty());
         }
 
         #[tokio::test]

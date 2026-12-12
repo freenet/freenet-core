@@ -101,7 +101,7 @@
 use std::sync::LazyLock;
 
 use dashmap::DashMap;
-use freenet_stdlib::prelude::DelegateKey;
+use freenet_stdlib::prelude::{ContractInstanceId, DelegateKey};
 use tokio::sync::mpsc;
 
 use crate::client_events::{ClientId, HostResult};
@@ -191,6 +191,13 @@ struct AppRegistration {
     /// Only the user's id, never the user's secret: routing needs to know whose
     /// registration this is, and nothing here runs a delegate.
     user: Option<UserId>,
+    /// The web app the registering connection was attested as, recorded only
+    /// for a LOCAL connection (`None` for a tokenless local client, the node
+    /// owner's own tools, and for every `Remote` one). A registration with an
+    /// app receives a delegate's output only when that app is one the output
+    /// serves ([`Recipients`]); a tokenless local registration receives it as
+    /// before.
+    app: Option<ContractInstanceId>,
     sender: mpsc::Sender<HostResult>,
 }
 
@@ -252,17 +259,22 @@ pub(crate) fn register_app(
     identity: AppIdentity,
     sender: mpsc::Sender<HostResult>,
 ) -> bool {
-    register_app_for_user(delegate_key, client_id, identity, None, sender)
+    register_app_for_user(delegate_key, client_id, identity, None, None, sender)
 }
 
-/// [`register_app`], recording the hosted user whose connection registered.
+/// [`register_app`], recording the hosted user whose connection registered
+/// and the app it was attested as (`app`, only for a local connection; it is
+/// dropped for a `Remote` one).
 pub(crate) fn register_app_for_user(
     delegate_key: &DelegateKey,
     client_id: ClientId,
     identity: AppIdentity,
     user: Option<UserId>,
+    app: Option<ContractInstanceId>,
     sender: mpsc::Sender<HostResult>,
 ) -> bool {
+    // An app claim is only meaningful on a connection the node proved local.
+    let app = if identity.may_receive() { app } else { None };
     let mut apps = DELEGATE_APPS.entry(delegate_key.clone()).or_default();
 
     // Refresh path: already registered → update sender, no cap change.
@@ -270,6 +282,7 @@ pub(crate) fn register_app_for_user(
         existing.sender = sender;
         existing.identity = identity;
         existing.user = user;
+        existing.app = app;
         // `full_logged` is left alone: the fresh channel has room (it holds at
         // most the request's own reply), so the next delivery succeeds and
         // clears it, and the next stall on the new channel is reported.
@@ -357,6 +370,7 @@ pub(crate) fn register_app_for_user(
         withhold_logged: false,
         full_logged: false,
         user,
+        app,
         sender,
     });
     *count += 1;
@@ -365,44 +379,37 @@ pub(crate) fn register_app_for_user(
 
 /// Route a notification-driven `ApplicationMessage` (already wrapped in a
 /// [`HostResult`]) to the LOCAL registrations for `delegate_key` that
-/// `recipients` names: every local one on a node that is not hosted
-/// ([`Recipients::EveryLocal`]), only the run's own user's on a hosted node
+/// `recipients` names: local ones on a node that is not hosted
+/// ([`Recipients::Local`]), only the run's own user's on a hosted node
 /// ([`Recipients::User`]), since there every delegate run belongs to a user.
-/// A registration that is not a recipient is skipped after the same
-/// closed-channel prune every registration gets, so a user filter never
-/// leaves a dead registration holding a slot.
+/// Within those, a registration made by an attested app receives the message
+/// only if that app is one the output serves; a tokenless local registration
+/// receives it regardless. A registration that is not a recipient is skipped
+/// after the same closed-channel prune every registration gets, so a filter
+/// never leaves a dead registration holding a slot.
 ///
 /// A registration from a connection the node could not prove is local is
 /// skipped: before GHSA-824h-7x5x-wfmf, sending a delegate one
 /// `ApplicationMessages` request subscribed you to its output, so any off-host
 /// caller could harvest a local app's delegate traffic.
 ///
-/// # Why this does NOT match on the app's attested identity
+/// # Which app identity the app filter matches against
 ///
-/// The obvious-looking rule — deliver only to the app whose identity equals the
-/// delegate's own — was implemented and REVERTED, because the only durable
-/// notion of "the delegate's own identity" is its first-registration origin
-/// record, which is first-writer-wins and IMMUTABLE (`redb.rs`). Matching on it
-/// would have created two failures strictly worse than the bug being fixed:
+/// NOT the delegate's first-registration origin record. That record is
+/// first-writer-wins and IMMUTABLE (`redb.rs`), so matching on it would let
+/// anyone who registers a delegate first (its WASM and params are public, so
+/// the key is derivable) cut the legitimate app off for good, and would break
+/// an app that re-keys its UI container, whose contract id can never match the
+/// frozen record. That rule was implemented once and reverted for exactly
+/// those reasons.
 ///
-///  * **Permanent, remotely-triggerable denial of service.** Anyone who can
-///    register a delegate first fixes that record forever. Delegate WASM and
-///    params are public, so the key is derivable; a poisoned record would make
-///    every later notification to the legitimate app be dropped, with no way to
-///    correct it short of wiping the node's database.
-///  * **Breakage on re-key.** An app that re-keys (River does so routinely) gets
-///    a new contract id, which can never match the frozen record.
-///
-/// Locality is the boundary this fix can actually enforce, so it is the only one
-/// used here. The consequence is stated plainly rather than papered over:
-/// **unattested local clients are not separated from each other.** A local
-/// process that talks to a delegate still receives that delegate's output, as it
-/// always has. "Local" means this HOST, not this USER — closing that needs a
-/// real per-client authorization model, not a routing filter.
-///
-/// That is the rule on a node that is not hosted. On a hosted node each
-/// connection carries a user, every delegate run belongs to one, and the
-/// run's output is routed to that user alone ([`Recipients::User`]).
+/// The served set comes from records an app cannot write for itself (see
+/// `contract::served_apps`): the apps whose runs made the delegate subscribe
+/// to the notifying contract (the delegate's own code chose to act for them),
+/// the apps the user granted background runs, and the app whose delegate
+/// created this one. A local client with no app identity is not separated
+/// from anything: it receives the output as it always has, because it is the
+/// node owner's own tooling. "Local" means this HOST, not this USER.
 ///
 /// Uses `try_send` (never `.await`) so it is safe to call from the
 /// single-threaded contract-handling loop: a message to a full channel is
@@ -461,9 +468,10 @@ pub(crate) fn route_to_apps_for(
             }
             return true;
         }
-        if !recipients.includes(app.user.as_ref()) {
+        if !recipients.includes(app.user.as_ref(), app.app.as_ref()) {
             // Another user's registration (or a user-less one when routing to a
-            // user). Same prune as above, then skip without delivering.
+            // user), or another app's. Same prune as above, then skip without
+            // delivering.
             if app.sender.is_closed() {
                 closed_clients.push(app.client_id);
                 return false;
@@ -515,34 +523,51 @@ pub(crate) fn route_to_apps_for(
 }
 
 /// Which registrations a delegate's output may go to.
+///
+/// Both variants also carry `served`: the apps this output is for (the apps
+/// the delegate subscribed to the notifying contract for, the apps granted
+/// its background runs, the app whose delegate created it; see
+/// `contract::served_apps`). A registration made by an attested app receives
+/// the output only if that app is in `served`, so one local app does not
+/// receive the output a delegate produces for another. A registration with no
+/// app (a tokenless local client, the node owner's own tools) receives it as
+/// it always has.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Recipients<'a> {
-    /// Every local registration. The rule on a node that is not hosted, where
-    /// no registration carries a user.
-    EveryLocal,
-    /// Only the local registrations of this hosted user. The rule for a run on
-    /// a hosted node: a run belongs to one user, and its output reaches only
-    /// that user.
-    User(&'a UserId),
+    /// Local registrations of the apps in `served`, plus tokenless local
+    /// ones. The rule on a node that is not hosted, where no registration
+    /// carries a user.
+    Local { served: &'a [ContractInstanceId] },
+    /// Only the local registrations of this hosted user, under the same app
+    /// rule. The rule for a run on a hosted node: a run belongs to one user,
+    /// and its output reaches only that user.
+    User {
+        user: &'a UserId,
+        served: &'a [ContractInstanceId],
+    },
 }
 
 impl Recipients<'_> {
-    /// Whether a registration made by `user` is one of these recipients.
-    /// Locality is checked separately, before this.
-    fn includes(self, user: Option<&UserId>) -> bool {
-        match self {
-            Self::EveryLocal => true,
-            Self::User(wanted) => user == Some(wanted),
-        }
+    /// Whether a registration made by `user`, attested as `app`, is one of
+    /// these recipients. Locality is checked separately, before this.
+    fn includes(self, user: Option<&UserId>, app: Option<&ContractInstanceId>) -> bool {
+        let (user_ok, served) = match self {
+            Self::Local { served } => (true, served),
+            Self::User {
+                user: wanted,
+                served,
+            } => (user == Some(wanted), served),
+        };
+        user_ok && app.is_none_or(|app| served.contains(app))
     }
 }
 
-/// [`route_to_apps_for`] with [`Recipients::EveryLocal`], the rule on a node
-/// that is not hosted. Test-only: production routing always names its
-/// recipients, so a hosted run cannot reach every local app by omission.
+/// [`route_to_apps_for`] with [`Recipients::Local`] serving no app: reaches
+/// only tokenless local registrations. Test-only: production routing always
+/// names its recipients.
 #[cfg(test)]
 pub(crate) fn route_to_apps(delegate_key: &DelegateKey, message: HostResult) -> usize {
-    route_to_apps_for(delegate_key, Recipients::EveryLocal, message)
+    route_to_apps_for(delegate_key, Recipients::Local { served: &[] }, message)
 }
 
 /// Remove every registration for `client_id` (clean disconnect).
@@ -577,6 +602,31 @@ pub(crate) fn remove_user_registrations(delegate_key: &DelegateKey, user: &UserI
     let mut removed: Vec<ClientId> = Vec::new();
     apps.retain(|a| {
         let keep = a.user.as_ref() != Some(user);
+        if !keep {
+            removed.push(a.client_id);
+        }
+        keep
+    });
+    let now_empty = apps.is_empty();
+    drop(apps);
+    if now_empty {
+        DELEGATE_APPS.remove_if(delegate_key, |_, v| v.is_empty());
+    }
+    for client in removed {
+        decrement_client_count(client);
+    }
+}
+
+/// Remove `app`'s registrations for `delegate_key`, leaving every other
+/// app's (an app unregistered a delegate it does not own; see the
+/// `UnregisterDelegate` arm in `executor/runtime/delegates.rs`).
+pub(crate) fn remove_app_registrations(delegate_key: &DelegateKey, app: &ContractInstanceId) {
+    let Some(mut apps) = DELEGATE_APPS.get_mut(delegate_key) else {
+        return;
+    };
+    let mut removed: Vec<ClientId> = Vec::new();
+    apps.retain(|a| {
+        let keep = a.app.as_ref() != Some(app);
         if !keep {
             removed.push(a.client_id);
         }
@@ -714,6 +764,7 @@ mod tests {
             ns.client(0),
             AppIdentity::Local,
             Some(*ctx_a.user_id()),
+            None,
             tx_a
         ));
         assert!(register_app_for_user(
@@ -721,6 +772,7 @@ mod tests {
             ns.client(1),
             AppIdentity::Local,
             Some(*ctx_b.user_id()),
+            None,
             tx_b
         ));
         assert!(register_app(&dk, ns.client(2), AppIdentity::Local, tx_none));
@@ -777,6 +829,7 @@ mod tests {
             ns.client(0),
             AppIdentity::Local,
             Some(*ctx.user_id()),
+            None,
             tx0
         ));
         assert!(register_app_for_user(
@@ -784,6 +837,7 @@ mod tests {
             ns.client(1),
             AppIdentity::Local,
             Some(*ctx.user_id()),
+            None,
             tx1
         ));
         assert!(register_app_for_user(
@@ -791,6 +845,7 @@ mod tests {
             ns.client(2),
             AppIdentity::Local,
             Some(*ctx.user_id()),
+            None,
             tx2
         ));
 
@@ -811,6 +866,7 @@ mod tests {
                 ns.client(0),
                 AppIdentity::Local,
                 Some(*ctx.user_id()),
+                None,
                 tx3
             ),
             "the user can register again"
@@ -1443,10 +1499,24 @@ mod tests {
             (3, AppIdentity::Local, Some(*b.user_id()), b_tx),
             (4, AppIdentity::Local, None, none_tx),
         ] {
-            assert!(register_app_for_user(&dk, ns.client(n), identity, user, tx));
+            assert!(register_app_for_user(
+                &dk,
+                ns.client(n),
+                identity,
+                user,
+                None,
+                tx
+            ));
         }
 
-        let delivered = route_to_apps_for(&dk, Recipients::User(a.user_id()), msg_with(b"for-a"));
+        let delivered = route_to_apps_for(
+            &dk,
+            Recipients::User {
+                user: a.user_id(),
+                served: &[],
+            },
+            msg_with(b"for-a"),
+        );
         assert_eq!(delivered, 2, "both of A's local connections, nothing else");
         assert_eq!(
             payload_of(a1_rx.try_recv().expect("A's first tab")),
@@ -1498,6 +1568,7 @@ mod tests {
             ns.client(0),
             AppIdentity::Local,
             Some(*a.user_id()),
+            None,
             a_tx
         ));
         assert!(register_app_for_user(
@@ -1505,12 +1576,20 @@ mod tests {
             ns.client(1),
             AppIdentity::Local,
             Some(*b.user_id()),
+            None,
             b_tx
         ));
         drop(b_rx);
 
         assert_eq!(
-            route_to_apps_for(&dk, Recipients::User(a.user_id()), msg_with(b"x")),
+            route_to_apps_for(
+                &dk,
+                Recipients::User {
+                    user: a.user_id(),
+                    served: &[]
+                },
+                msg_with(b"x")
+            ),
             1
         );
         assert!(a_rx.try_recv().is_ok());
@@ -1524,5 +1603,120 @@ mod tests {
             "and its per-client count freed"
         );
         remove_client(ns.client(0));
+    }
+
+    /// A registration made by an attested app receives routed output only
+    /// when the app is one the output serves; a tokenless local registration
+    /// always does. Remote registrations never do. The app is dropped for a
+    /// remote registration, so a remote caller's token cannot name an app.
+    ///
+    /// FALSIFY by ignoring `served` in `Recipients::includes`: app B receives.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn output_reaches_only_the_apps_it_serves_and_tokenless_clients() {
+        let ns = Namespace::new();
+        let dk = ns.key(0);
+        let app_a = ContractInstanceId::new([0xA0; 32]);
+        let app_b = ContractInstanceId::new([0xB0; 32]);
+        let (a_tx, mut a_rx) = mpsc::channel(4);
+        let (b_tx, mut b_rx) = mpsc::channel(4);
+        let (t_tx, mut t_rx) = mpsc::channel(4);
+        let (r_tx, mut r_rx) = mpsc::channel(4);
+        assert!(register_app_for_user(
+            &dk,
+            ns.client(0),
+            AppIdentity::Local,
+            None,
+            Some(app_a),
+            a_tx
+        ));
+        assert!(register_app_for_user(
+            &dk,
+            ns.client(1),
+            AppIdentity::Local,
+            None,
+            Some(app_b),
+            b_tx
+        ));
+        assert!(register_app_for_user(
+            &dk,
+            ns.client(2),
+            AppIdentity::Local,
+            None,
+            None,
+            t_tx
+        ));
+        assert!(register_app_for_user(
+            &dk,
+            ns.client(3),
+            AppIdentity::Remote,
+            None,
+            Some(app_a),
+            r_tx
+        ));
+
+        let delivered = route_to_apps_for(&dk, Recipients::Local { served: &[app_a] }, host_msg());
+        assert_eq!(delivered, 2, "app A and the tokenless client");
+        assert!(a_rx.try_recv().is_ok());
+        assert!(t_rx.try_recv().is_ok());
+        assert!(b_rx.try_recv().is_err(), "app B is not served");
+        assert!(r_rx.try_recv().is_err(), "a remote registration never is");
+
+        // Nothing served: only the tokenless client.
+        assert_eq!(
+            route_to_apps_for(&dk, Recipients::Local { served: &[] }, host_msg()),
+            1
+        );
+        assert!(t_rx.try_recv().is_ok());
+        assert!(a_rx.try_recv().is_err());
+        for n in 0..4 {
+            remove_client(ns.client(n));
+        }
+    }
+
+    /// `remove_app_registrations` removes exactly that app's registrations and
+    /// frees their per-client counts; other apps' and tokenless ones stay.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn removing_one_apps_registrations_leaves_the_others() {
+        let ns = Namespace::new();
+        let dk = ns.key(0);
+        let app_a = ContractInstanceId::new([0xA1; 32]);
+        let app_b = ContractInstanceId::new([0xB1; 32]);
+        let (a_tx, _a_rx) = mpsc::channel(4);
+        let (b_tx, _b_rx) = mpsc::channel(4);
+        let (t_tx, _t_rx) = mpsc::channel(4);
+        assert!(register_app_for_user(
+            &dk,
+            ns.client(0),
+            AppIdentity::Local,
+            None,
+            Some(app_a),
+            a_tx
+        ));
+        assert!(register_app_for_user(
+            &dk,
+            ns.client(1),
+            AppIdentity::Local,
+            None,
+            Some(app_b),
+            b_tx
+        ));
+        assert!(register_app_for_user(
+            &dk,
+            ns.client(2),
+            AppIdentity::Local,
+            None,
+            None,
+            t_tx
+        ));
+
+        remove_app_registrations(&dk, &app_a);
+        assert_eq!(registration_count(&dk), 2);
+        assert!(CLIENT_REGISTRATION_COUNTS.get(&ns.client(0)).is_none());
+        assert!(CLIENT_REGISTRATION_COUNTS.get(&ns.client(1)).is_some());
+        for n in 0..3 {
+            remove_client(ns.client(n));
+        }
     }
 }

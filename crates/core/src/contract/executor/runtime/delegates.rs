@@ -388,6 +388,25 @@ impl Executor<Runtime> {
                     return Err(ExecutorError::unregister_hosted(key));
                 }
 
+                // A delegate key is shared by every app that uses it, and any
+                // app can register any delegate (its WASM and params are
+                // public). So an attested app's unregister never removes the
+                // delegate: it answers `Ok`, and `process_open_request` and the
+                // capability hook then remove only that app's own push
+                // registrations and capability binding. The answer is the same
+                // `Ok` as for a removal: the response type has no variant that
+                // tells the two apart. Only a tokenless local client, the node
+                // owner's own tools, removes the delegate, and its removal
+                // clears every app's registrations.
+                if origin_contract.is_some() {
+                    tracing::debug!(
+                        delegate_key = %key,
+                        "UnregisterDelegate from an attested app: only that app's own \
+                         registrations are removed"
+                    );
+                    return Ok(HostResponse::Ok);
+                }
+
                 // Remove the stored delegate FIRST. If that fails the delegate
                 // may still be registered and runnable, so nothing else about
                 // it is removed and the client is told it failed. An unknown
@@ -484,13 +503,8 @@ impl Executor<Runtime> {
                     }
                     return Err(ExecutorError::hosted_run_without_user(key));
                 }
-                let origin = resolve_message_origin(
-                    &self.runtime.inherited_origins,
-                    caller_delegate,
-                    origin_contract,
-                    &key,
-                    connection_scope,
-                );
+                let origin =
+                    resolve_message_origin(caller_delegate, origin_contract, connection_scope);
                 // AUDIT (info!, not debug! — the crate builds with
                 // `release_max_level_info`, so a `debug!` here would compile out
                 // of every shipped binary and the audit trail would exist only
@@ -597,34 +611,31 @@ fn log_delegate_application_messages_error(key_display: &str, exec_err: &Executo
 ///    via `OutboundDelegateMsg::SendDelegateMessage` (issue #3860). The
 ///    runtime attests the caller's identity, so the receiver can authorize
 ///    on it. This wins unconditionally — an inter-delegate message
-///    deliberately replaces (not composes with) any inherited WebApp origin.
+///    deliberately replaces (not composes with) any WebApp origin.
 /// 2. `origin_contract` — set when a contract-backed web app dispatched
-///    this request via the WebSocket API.
-/// 3. `inherited_origins[delegate_key]` — set when a parent delegate created
-///    this delegate via `create_delegate`, inheriting its WebApp attestation.
+///    this request via the WebSocket API, or, for a run the NODE started
+///    (contract notification, lifecycle event, wake-up), the app whose
+///    delegate created this one (its inherited origin). The node supplies
+///    the latter itself in `contract::handle_delegate_with_contract_requests`.
+///
+/// There is no third branch reading the node's inherited-origin map here. One
+/// existed and gave EVERY tokenless local client `WebApp(parent app)` for any
+/// child delegate with an inherited origin, so a client with no app identity
+/// spoke to the child as the parent app. A client request with no token now
+/// resolves to `None`, as it does for any other delegate.
 ///
 /// Extracted as a free function so the precedence rules can be unit-tested
-/// directly without standing up a full `Executor`. `inherited_origins` is the
-/// node's attestation map, passed in rather than reached for globally so a
-/// test's map is its own (#4813).
+/// directly without standing up a full `Executor`.
 pub(in crate::contract::executor) fn resolve_message_origin(
-    inherited_origins: &crate::wasm_runtime::SharedInheritedOrigins,
     caller_delegate: Option<&DelegateKey>,
     origin_contract: Option<&ContractInstanceId>,
-    delegate_key: &DelegateKey,
     connection_scope: crate::client_events::ConnectionScope,
 ) -> Option<MessageOrigin> {
     // GATE THE RESOLVED ORIGIN, NOT ONE OF ITS INPUTS (GHSA-824h-7x5x-wfmf).
     //
-    // The obvious-looking fix — refuse to look up `origin_contract` for an
-    // off-host caller — closes only branch 2. Branch 3 is keyed on the TARGET
-    // delegate, not on anything the caller supplied, so it would keep handing a
-    // tokenless off-host caller a fully-attested WebApp origin for any delegate
-    // that happens to carry an inherited attestation. Branch 1 is likewise
-    // caller-independent once a delegate has been induced to emit
-    // `SendDelegateMessage`. Returning early HERE is the only placement that
-    // covers all three by construction, and it stays correct if a fourth branch
-    // is ever added below.
+    // Returning early HERE covers every branch by construction, and stays
+    // correct if a branch is ever added below. Branch 1 is caller-independent
+    // once a delegate has been induced to emit `SendDelegateMessage`.
     //
     // Withholding attestation is not an error: the caller sees exactly what a
     // tokenless local caller has always seen (`None`), so nothing on the wire
@@ -634,16 +645,8 @@ pub(in crate::contract::executor) fn resolve_message_origin(
     }
     if let Some(caller) = caller_delegate {
         Some(MessageOrigin::Delegate(caller.clone()))
-    } else if let Some(contract_id) = origin_contract {
-        Some(MessageOrigin::WebApp(*contract_id))
     } else {
-        // Plain read, no timestamp update. The "last used" time is refreshed in
-        // inbound_app_message instead, so a child that only ever gets messages
-        // from other delegates (those don't reach this branch) still counts as
-        // active and isn't dropped.
-        inherited_origins
-            .get(delegate_key)
-            .and_then(|entry| entry.origins.first().copied().map(MessageOrigin::WebApp))
+        origin_contract.map(|contract_id| MessageOrigin::WebApp(*contract_id))
     }
 }
 
@@ -651,21 +654,11 @@ pub(in crate::contract::executor) fn resolve_message_origin(
 mod resolve_message_origin_tests {
     use super::*;
     use crate::client_events::ConnectionScope;
+    use crate::wasm_runtime::InheritedOriginsEntry;
     use freenet_stdlib::prelude::CodeHash;
 
     fn dkey(seed: u8) -> DelegateKey {
         DelegateKey::new([seed; 32], CodeHash::new([seed; 32]))
-    }
-
-    /// A fresh attestation map, standing in for one node's.
-    ///
-    /// Each test gets its own, so no test can see another's entries. These
-    /// tests used to share one process-global map, which forced them to pick
-    /// collision-avoiding keys and to hand back their entries before asserting
-    /// (so a panic wouldn't leak into a sibling). Neither dance is needed now,
-    /// and both are gone. See #4813.
-    fn origins() -> crate::wasm_runtime::SharedInheritedOrigins {
-        crate::wasm_runtime::new_inherited_origins()
     }
 
     /// Caller delegate identity wins over a concurrently-supplied WebApp
@@ -673,16 +666,10 @@ mod resolve_message_origin_tests {
     #[test]
     fn caller_delegate_takes_precedence_over_origin_contract() {
         let caller = dkey(0xA1);
-        let recipient = dkey(0xB2);
         let app_contract = ContractInstanceId::new([0xC3; 32]);
 
-        let origin = resolve_message_origin(
-            &origins(),
-            Some(&caller),
-            Some(&app_contract),
-            &recipient,
-            ConnectionScope::Local,
-        );
+        let origin =
+            resolve_message_origin(Some(&caller), Some(&app_contract), ConnectionScope::Local);
 
         match origin {
             Some(MessageOrigin::Delegate(k)) => assert_eq!(k, caller),
@@ -691,19 +678,14 @@ mod resolve_message_origin_tests {
     }
 
     /// With only `origin_contract` set, the receiver sees `WebApp(..)` — the
-    /// historical behavior for web-app-driven dispatch must be preserved.
+    /// historical behavior for web-app-driven dispatch must be preserved. This
+    /// is also how a node-started run of a child delegate gets its parent
+    /// app's origin: the node passes it as `origin_contract`.
     #[test]
     fn origin_contract_alone_yields_webapp() {
-        let recipient = dkey(0xB2);
         let app_contract = ContractInstanceId::new([0xC3; 32]);
 
-        let origin = resolve_message_origin(
-            &origins(),
-            None,
-            Some(&app_contract),
-            &recipient,
-            ConnectionScope::Local,
-        );
+        let origin = resolve_message_origin(None, Some(&app_contract), ConnectionScope::Local);
 
         match origin {
             Some(MessageOrigin::WebApp(id)) => assert_eq!(id, app_contract),
@@ -711,200 +693,69 @@ mod resolve_message_origin_tests {
         }
     }
 
-    /// With neither argument set and no inherited origin in the node's map, the
-    /// receiver sees `None` (matches pre-#3860 behavior for orphaned dispatches
-    /// and the fall-through case for unrelated recipients).
+    /// With neither argument set the receiver sees `None`: a local client with
+    /// no app token.
     #[test]
-    fn no_arguments_and_no_inherited_yields_none() {
-        let recipient = dkey(0xEE);
-
-        let origin =
-            resolve_message_origin(&origins(), None, None, &recipient, ConnectionScope::Local);
+    fn no_arguments_yields_none() {
+        let origin = resolve_message_origin(None, None, ConnectionScope::Local);
         assert!(origin.is_none(), "Expected None, got {origin:?}");
     }
 
-    /// Caller delegate identity also wins over an inherited WebApp origin. This
-    /// documents the deliberate "inter-delegate calls revoke inherited contract
-    /// access" semantics from the `MessageOrigin::Delegate` rustdoc.
-    #[test]
-    fn caller_delegate_overrides_inherited_origin() {
-        let caller = dkey(0xA1);
-        let recipient = dkey(0xB3);
-        let inherited_contract = ContractInstanceId::new([0xDD; 32]);
-        let origins = origins();
-
-        // Plant an inherited WebApp origin for the recipient so the fallback
-        // branch would have something to return.
-        origins.insert(
-            recipient.clone(),
-            crate::wasm_runtime::InheritedOriginsEntry::new(vec![inherited_contract]),
-        );
-
-        let origin = resolve_message_origin(
-            &origins,
-            Some(&caller),
-            None,
-            &recipient,
-            ConnectionScope::Local,
-        );
-
-        match origin {
-            Some(MessageOrigin::Delegate(k)) => assert_eq!(k, caller),
-            other => panic!("Expected Delegate(caller), got {other:?}"),
-        }
-    }
-
-    /// Fallback branch (no live caller/origin) yields the child's inherited
-    /// WebApp origin via a pure read — it does not refresh `last_access`
-    /// (liveness lives in `inbound_app_message`). Pairs with
-    /// `no_arguments_and_no_inherited_yields_none`.
-    #[test]
-    fn inherited_origin_fallback_yields_webapp() {
-        use crate::wasm_runtime::InheritedOriginsEntry;
-
-        let recipient = dkey(0xC5);
-        let contract = ContractInstanceId::new([0xC6; 32]);
-        let origins = origins();
-        origins.insert(
-            recipient.clone(),
-            InheritedOriginsEntry::new(vec![contract]),
-        );
-
-        let origin =
-            resolve_message_origin(&origins, None, None, &recipient, ConnectionScope::Local);
-
-        assert!(
-            matches!(origin, Some(MessageOrigin::WebApp(c)) if c == contract),
-            "fallback must yield the inherited WebApp origin, got {origin:?}"
-        );
-    }
-
-    /// Two nodes' attestation maps are independent (#4813).
+    /// A child delegate whose parent app is recorded in the node's
+    /// inherited-origin map, messaged by a local client with NO token: the
+    /// client must not be told it is the parent app. Before this change the
+    /// resolver had a third branch that read the map for every caller without
+    /// an origin, so this resolved `WebApp(parent)`.
     ///
-    /// A `DelegateKey` is derived from the delegate's code and params, so two
-    /// nodes running the same delegate collide on the key by construction.
-    /// While this map was a `static`, that collision meant one node's inherited
-    /// origin resolved as another's — and this map decides which contract a
-    /// delegate message is attributed to, hence what it may access.
+    /// Resolution no longer reads the map at all (it is not a parameter), so
+    /// the map below being populated cannot change the answer; the test keeps
+    /// it to document the case. The node-started side, where the parent's
+    /// origin IS given, is pinned in
+    /// `contract::hol_4391_tests::a_notification_of_a_child_delegate_reaches_its_parent_app_only`.
     #[test]
-    fn inherited_origin_does_not_leak_across_nodes() {
-        use crate::wasm_runtime::InheritedOriginsEntry;
+    fn tokenless_client_gets_no_inherited_origin() {
+        let child = dkey(0xC5);
+        let parent_app = ContractInstanceId::new([0xC6; 32]);
+        let map = crate::wasm_runtime::new_inherited_origins();
+        map.insert(child.clone(), InheritedOriginsEntry::new(vec![parent_app]));
 
-        // The same delegate key on both nodes, as identical code+params gives.
-        let recipient = dkey(0xC5);
-        let contract = ContractInstanceId::new([0xC6; 32]);
-
-        let node_a = origins();
-        let node_b = origins();
-        node_a.insert(
-            recipient.clone(),
-            InheritedOriginsEntry::new(vec![contract]),
-        );
-
+        let origin = resolve_message_origin(None, None, ConnectionScope::Local);
         assert!(
-            matches!(
-                resolve_message_origin(&node_a, None, None, &recipient, ConnectionScope::Local),
-                Some(MessageOrigin::WebApp(c)) if c == contract
-            ),
-            "node A resolves its own inherited origin"
-        );
-        assert!(
-            resolve_message_origin(&node_b, None, None, &recipient, ConnectionScope::Local)
-                .is_none(),
-            "node B must NOT resolve node A's inherited origin for the same key"
+            origin.is_none(),
+            "a tokenless client request must not resolve to the parent app's \
+             origin, got {origin:?}"
         );
     }
 
     // ---------------------------------------------------------------------
     // GHSA-824h-7x5x-wfmf: a connection the node cannot prove is local gets NO
-    // attested origin — through EVERY branch of `resolve_message_origin`.
-    //
-    // These three are the load-bearing ones. The advisory's near-miss is a fix
-    // that gates only branch 2 (`origin_contract`, the input the caller's token
-    // produced) and leaves branches 1 and 3 open: branch 3 is keyed on the
-    // TARGET delegate, so it would keep attesting a WebApp origin for a caller
-    // that supplied nothing at all. Revert the `!connection_scope.is_local()`
-    // early return and `remote_connection_gets_no_inherited_origin` fails while
-    // a branch-2-only fix would leave it passing.
+    // attested origin, through EVERY branch of `resolve_message_origin`.
     // ---------------------------------------------------------------------
 
     /// Branch 2: a remote caller holding a valid auth token still gets nothing.
     #[test]
     fn remote_connection_gets_no_webapp_origin_from_token() {
-        let recipient = dkey(0xB2);
         let app_contract = ContractInstanceId::new([0xC3; 32]);
 
-        let origin = resolve_message_origin(
-            &origins(),
-            None,
-            Some(&app_contract),
-            &recipient,
-            ConnectionScope::Remote,
-        );
+        let origin = resolve_message_origin(None, Some(&app_contract), ConnectionScope::Remote);
         assert!(
             origin.is_none(),
             "a non-loopback connection must receive NO attested origin, got {origin:?}"
         );
     }
 
-    /// Branch 3: the branch a token-input-only gate misses. The caller supplies
-    /// NOTHING — the origin comes from the node's own attestation map, keyed on
-    /// the delegate being messaged — so gating the caller's input cannot help.
-    #[test]
-    fn remote_connection_gets_no_inherited_origin() {
-        use crate::wasm_runtime::InheritedOriginsEntry;
-
-        let recipient = dkey(0xC5);
-        let contract = ContractInstanceId::new([0xC6; 32]);
-        let origins = origins();
-        origins.insert(
-            recipient.clone(),
-            InheritedOriginsEntry::new(vec![contract]),
-        );
-
-        // Sanity: the same call from a local connection DOES attest, so this
-        // test is asserting on the scope gate and not on an empty map.
-        assert!(
-            resolve_message_origin(&origins, None, None, &recipient, ConnectionScope::Local)
-                .is_some(),
-            "fixture must attest for a local connection, or the assertion below is vacuous"
-        );
-
-        let origin =
-            resolve_message_origin(&origins, None, None, &recipient, ConnectionScope::Remote);
-        assert!(
-            origin.is_none(),
-            "a non-loopback connection must not inherit the target delegate's \
-             WebApp attestation, got {origin:?}"
-        );
-    }
-
     /// Branch 1: the highest-precedence branch, which wins unconditionally over
-    /// the other two, is gated as well.
+    /// the other, is gated as well.
     #[test]
     fn remote_connection_gets_no_caller_delegate_origin() {
         let caller = dkey(0xA1);
-        let recipient = dkey(0xB3);
 
         assert!(
-            resolve_message_origin(
-                &origins(),
-                Some(&caller),
-                None,
-                &recipient,
-                ConnectionScope::Local
-            )
-            .is_some(),
+            resolve_message_origin(Some(&caller), None, ConnectionScope::Local).is_some(),
             "fixture must attest for a local connection, or the assertion below is vacuous"
         );
 
-        let origin = resolve_message_origin(
-            &origins(),
-            Some(&caller),
-            None,
-            &recipient,
-            ConnectionScope::Remote,
-        );
+        let origin = resolve_message_origin(Some(&caller), None, ConnectionScope::Remote);
         assert!(
             origin.is_none(),
             "a non-loopback connection must not receive an attested caller \

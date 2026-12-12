@@ -2173,6 +2173,12 @@ async fn process_open_request(
                                 client_id,
                                 app_identity,
                                 request.user_context.as_ref().map(|u| *u.user_id()),
+                                // The app this connection was attested as. The
+                                // registry keeps it only for a local
+                                // registration, and delivers a delegate's
+                                // output to it only for the apps that output
+                                // serves.
+                                request.origin_contract,
                                 sender.clone(),
                             ) {
                                 tracing::warn!(
@@ -2292,6 +2298,11 @@ async fn process_open_request(
                 // it on a channel the delegate/client cannot reach.
                 let user_context = request.user_context;
                 let user_unregistering = user_context.as_ref().map(|u| *u.user_id());
+                let app_unregistering = if connection_scope.is_local() {
+                    origin_contract
+                } else {
+                    None
+                };
 
                 let handler_res = op_manager
                     .notify_contract_handler_prioritized(
@@ -2316,14 +2327,29 @@ async fn process_open_request(
                 // executor removed nothing), so only their own registrations
                 // go. `user_unregistering` is read from the same
                 // `user_context` the executor's branch is keyed on.
+                //
+                // An attested app's unregister clears only that app's own
+                // registrations: the executor never removes the delegate for
+                // it, and other apps may still use the delegate. Only a
+                // tokenless local client (the node owner's tools) removes the
+                // delegate, and clears every registration.
+                // `app_unregistering` is the same gated value the executor's
+                // decision reads.
                 if let Some(key) = &unregistered {
-                    match &user_unregistering {
-                        Some(user) => {
+                    match (&user_unregistering, &app_unregistering) {
+                        (Some(user), _) => {
                             crate::contract::delegate_app_registry::remove_user_registrations(
                                 key, user,
                             )
                         }
-                        None => crate::contract::delegate_app_registry::remove_delegate(key),
+                        (None, Some(app)) => {
+                            crate::contract::delegate_app_registry::remove_app_registrations(
+                                key, app,
+                            )
+                        }
+                        (None, None) => {
+                            crate::contract::delegate_app_registry::remove_delegate(key)
+                        }
                     }
                 }
 

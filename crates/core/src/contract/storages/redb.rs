@@ -451,6 +451,17 @@ pub(crate) const NATIVE_APP_GRANTS_TABLE: TableDefinition<&[u8], &[u8]> =
 pub(crate) const DELEGATE_SUBSCRIPTIONS_TABLE: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("delegate_contract_subscriptions");
 
+/// The apps whose runs created a delegate subscription, persisted so the
+/// owning app still receives the delegate's pushes after a restart. One row per
+/// `(contract, delegate, app)`, in a table of its own so that a binary which
+/// does not know it reads [`DELEGATE_SUBSCRIPTIONS_TABLE`] unchanged.
+/// Cleared with the subscription row it belongs to.
+///
+/// Key: the 96-byte [`DELEGATE_SUBSCRIPTIONS_TABLE`] key || app ContractInstanceId (32) = 128 bytes
+/// Value: single format-version byte ([`DELEGATE_SUBSCRIPTION_ROW_V1`])
+pub(crate) const DELEGATE_SUBSCRIPTION_ORIGINS_TABLE: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("delegate_contract_subscription_origins");
+
 /// Format version stored as the value of every [`DELEGATE_SUBSCRIPTIONS_TABLE`]
 /// row. A row with any other value is treated as corrupt and dropped at load.
 pub(crate) const DELEGATE_SUBSCRIPTION_ROW_V1: u8 = 1;
@@ -1806,6 +1817,16 @@ impl ReDb {
                 );
                 e
             })?;
+            txn.open_table(DELEGATE_SUBSCRIPTION_ORIGINS_TABLE)
+                .map_err(|e| {
+                    tracing::error!(
+                        error = %e,
+                        table = "DELEGATE_SUBSCRIPTION_ORIGINS_TABLE",
+                        phase = "table_init_failed",
+                        "Failed to open DELEGATE_SUBSCRIPTION_ORIGINS_TABLE"
+                    );
+                    e
+                })?;
         }
         txn.commit()?;
         Ok(db)
@@ -3164,12 +3185,41 @@ impl ReDb {
     /// longer live in memory (`is_live` false) is dropped first. The scan runs
     /// only when the whole table already holds at least `per_delegate_cap`
     /// rows, so a node with few subscriptions never pays it.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_delegate_subscription(
         &self,
         contract: &ContractInstanceId,
         delegate: &DelegateKey,
         evicted: Option<&ContractInstanceId>,
+        max_rows: u64,
+        per_delegate_cap: usize,
+        is_live: &dyn Fn(&ContractInstanceId) -> bool,
+    ) -> Result<DurableRecord, redb::Error> {
+        self.record_delegate_subscription_with_origin(
+            contract,
+            delegate,
+            evicted,
+            None,
+            max_rows,
+            per_delegate_cap,
+            is_live,
+        )
+    }
+
+    /// [`Self::record_delegate_subscription`], also persisting `origin` (the
+    /// app whose run created the subscription) in the SAME transaction as the
+    /// new row, so a crash cannot leave a subscription without its owner. Any
+    /// origin rows already on disk for a row this call inserts are stale (left
+    /// by a downgrade) and are cleared in that transaction first. A row that
+    /// was already present is left as it is, origin rows included.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_delegate_subscription_with_origin(
+        &self,
+        contract: &ContractInstanceId,
+        delegate: &DelegateKey,
+        evicted: Option<&ContractInstanceId>,
+        origin: Option<&ContractInstanceId>,
         max_rows: u64,
         per_delegate_cap: usize,
         is_live: &dyn Fn(&ContractInstanceId) -> bool,
@@ -3183,8 +3233,12 @@ impl ReDb {
             if let Some(evicted) = evicted {
                 let evicted_row = Self::delegate_subscription_row_key(evicted, delegate);
                 freed_own_row = tbl.remove(evicted_row.as_slice())?.is_some();
+                Self::clear_subscription_origins(&txn, &evicted_row)?;
             }
             let present = tbl.get(row.as_slice())?.is_some();
+            if !present {
+                Self::clear_subscription_origins(&txn, &row)?;
+            }
             // The scan is skipped when this call already freed one of the
             // delegate's own rows (a cap eviction): its count is then unchanged
             // by the insert. That keeps the scan out of the path a delegate at
@@ -3219,6 +3273,7 @@ impl ReDb {
                     // ever stops holding.
                     if let Some(victim) = stale.or(own_rows.first()) {
                         tbl.remove(victim.as_slice())?;
+                        Self::clear_subscription_origins(&txn, victim)?;
                     }
                 }
             }
@@ -3230,6 +3285,7 @@ impl ReDb {
                 outcome = DurableRecord::Recorded;
             } else if tbl.len()? < max_rows {
                 tbl.insert(row.as_slice(), [DELEGATE_SUBSCRIPTION_ROW_V1].as_slice())?;
+                Self::insert_subscription_origin(&txn, &row, origin)?;
                 outcome = DurableRecord::Recorded;
             } else {
                 // Fair share at the ceiling. Count rows per delegate and find
@@ -3277,7 +3333,9 @@ impl ReDb {
                 match victim {
                     Some((holder, victim)) => {
                         tbl.remove(victim.as_slice())?;
+                        Self::clear_subscription_origins(&txn, &victim)?;
                         tbl.insert(row.as_slice(), [DELEGATE_SUBSCRIPTION_ROW_V1].as_slice())?;
+                        Self::insert_subscription_origin(&txn, &row, origin)?;
                         let mut dk = [0u8; 32];
                         dk.copy_from_slice(&holder[..32]);
                         let mut ch = [0u8; 32];
@@ -3315,6 +3373,7 @@ impl ReDb {
         {
             let mut tbl = txn.open_table(DELEGATE_SUBSCRIPTIONS_TABLE)?;
             tbl.remove(row.as_slice())?;
+            Self::clear_subscription_origins(&txn, row.as_slice())?;
         }
         Self::commit_guarded(txn)
     }
@@ -3385,9 +3444,146 @@ impl ReDb {
             let mut tbl = txn.open_table(DELEGATE_SUBSCRIPTIONS_TABLE)?;
             for row in rows {
                 tbl.remove(row.as_slice())?;
+                Self::clear_subscription_origins(&txn, row)?;
             }
         }
         Self::commit_guarded(txn)
+    }
+
+    /// Remove every origin row belonging to the subscription row `row` (the
+    /// 96-byte key), inside the caller's transaction.
+    fn clear_subscription_origins(
+        txn: &redb::WriteTransaction,
+        row: &[u8],
+    ) -> Result<(), redb::Error> {
+        if row.len() != 96 {
+            return Ok(());
+        }
+        let mut lo = row.to_vec();
+        lo.extend_from_slice(&[0u8; 32]);
+        let mut hi = row.to_vec();
+        hi.extend_from_slice(&[0xffu8; 32]);
+        let mut tbl = txn.open_table(DELEGATE_SUBSCRIPTION_ORIGINS_TABLE)?;
+        let keys: Vec<Vec<u8>> = tbl
+            .range(lo.as_slice()..=hi.as_slice())?
+            .map(|e| e.map(|(k, _)| k.value().to_vec()))
+            .collect::<Result<_, _>>()?;
+        for k in keys {
+            tbl.remove(k.as_slice())?;
+        }
+        Ok(())
+    }
+
+    fn insert_subscription_origin(
+        txn: &redb::WriteTransaction,
+        row: &[u8],
+        origin: Option<&ContractInstanceId>,
+    ) -> Result<(), redb::Error> {
+        if let Some(app) = origin {
+            let mut key = row.to_vec();
+            key.extend_from_slice(app.as_ref());
+            txn.open_table(DELEGATE_SUBSCRIPTION_ORIGINS_TABLE)?
+                .insert(key.as_slice(), [DELEGATE_SUBSCRIPTION_ROW_V1].as_slice())?;
+        }
+        Ok(())
+    }
+
+    /// Whether a persisted subscription row exists for the pair.
+    pub(crate) fn delegate_subscription_row_exists(
+        &self,
+        contract: &ContractInstanceId,
+        delegate: &DelegateKey,
+    ) -> Result<bool, redb::Error> {
+        let row = Self::delegate_subscription_row_key(contract, delegate);
+        self.read_guarded(|txn| {
+            let tbl = txn.open_table(DELEGATE_SUBSCRIPTIONS_TABLE)?;
+            Ok(tbl.get(row.as_slice())?.is_some())
+        })
+    }
+
+    /// The apps persisted as origins of one subscription.
+    pub(crate) fn load_origins_of_delegate_subscription(
+        &self,
+        contract: &ContractInstanceId,
+        delegate: &DelegateKey,
+    ) -> Result<Vec<ContractInstanceId>, redb::Error> {
+        let row = Self::delegate_subscription_row_key(contract, delegate);
+        let mut lo = row.to_vec();
+        lo.extend_from_slice(&[0u8; 32]);
+        let mut hi = row.to_vec();
+        hi.extend_from_slice(&[0xffu8; 32]);
+        self.read_guarded(|txn| {
+            let tbl = txn.open_table(DELEGATE_SUBSCRIPTION_ORIGINS_TABLE)?;
+            let mut out = Vec::new();
+            for entry in tbl.range(lo.as_slice()..=hi.as_slice())? {
+                let (k, v) = entry?;
+                let key = k.value();
+                if key.len() == 128 && v.value() == [DELEGATE_SUBSCRIPTION_ROW_V1] {
+                    let mut app = [0u8; 32];
+                    app.copy_from_slice(&key[96..]);
+                    out.push(ContractInstanceId::new(app));
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Delete origin rows whose subscription row is gone (left by a
+    /// downgrade, or by a crash between two writes of an older build). Returns
+    /// how many were dropped. Reads first and writes only when there is
+    /// something to drop.
+    pub(crate) fn remove_orphan_delegate_subscription_origins(&self) -> Result<usize, redb::Error> {
+        let orphans: Vec<Vec<u8>> = self.read_guarded(|txn| {
+            let rows = txn.open_table(DELEGATE_SUBSCRIPTIONS_TABLE)?;
+            let tbl = txn.open_table(DELEGATE_SUBSCRIPTION_ORIGINS_TABLE)?;
+            let mut out = Vec::new();
+            for entry in tbl.iter()? {
+                let (k, _) = entry?;
+                let key = k.value();
+                if key.len() != 128 || rows.get(&key[..96])?.is_none() {
+                    out.push(key.to_vec());
+                }
+            }
+            Ok(out)
+        })?;
+        if orphans.is_empty() {
+            return Ok(0);
+        }
+        let txn = self.begin_write()?;
+        {
+            let mut tbl = txn.open_table(DELEGATE_SUBSCRIPTION_ORIGINS_TABLE)?;
+            for key in &orphans {
+                tbl.remove(key.as_slice())?;
+            }
+        }
+        Self::commit_guarded(txn)?;
+        Ok(orphans.len())
+    }
+
+    /// Every persisted `(contract, delegate, app)` origin. Malformed or
+    /// unknown-version rows are skipped.
+    pub(crate) fn load_delegate_subscription_origins(
+        &self,
+    ) -> Result<Vec<(ContractInstanceId, DelegateKey, ContractInstanceId)>, redb::Error> {
+        self.read_guarded(|txn| {
+            let tbl = txn.open_table(DELEGATE_SUBSCRIPTION_ORIGINS_TABLE)?;
+            let mut out = Vec::new();
+            for entry in tbl.iter()? {
+                let (k, v) = entry?;
+                let key = k.value();
+                if key.len() != 128 || v.value() != [DELEGATE_SUBSCRIPTION_ROW_V1] {
+                    continue;
+                }
+                if let Some((contract, delegate)) =
+                    Self::decode_delegate_subscription_key(&key[..96])
+                {
+                    let mut app = [0u8; 32];
+                    app.copy_from_slice(&key[96..]);
+                    out.push((contract, delegate, ContractInstanceId::new(app)));
+                }
+            }
+            Ok(out)
+        })
     }
 
     /// Read the persisted subscriptions, at most `max_rows` valid ones.
@@ -3433,6 +3629,21 @@ impl ReDb {
         {
             let mut tbl = txn.open_table(DELEGATE_SUBSCRIPTIONS_TABLE)?;
             tbl.insert(key, value)?;
+        }
+        Self::commit_guarded(txn)
+    }
+
+    /// Insert a raw origin row (`key` is the 128-byte key), bypassing every
+    /// check. Test-only: plants stale or orphan origin rows.
+    #[cfg(test)]
+    pub(crate) fn insert_raw_delegate_subscription_origin_row(
+        &self,
+        key: &[u8],
+    ) -> Result<(), redb::Error> {
+        let txn = self.begin_write()?;
+        {
+            let mut tbl = txn.open_table(DELEGATE_SUBSCRIPTION_ORIGINS_TABLE)?;
+            tbl.insert(key, [DELEGATE_SUBSCRIPTION_ROW_V1].as_slice())?;
         }
         Self::commit_guarded(txn)
     }

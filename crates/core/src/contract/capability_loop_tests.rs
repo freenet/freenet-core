@@ -2213,7 +2213,7 @@ async fn run_direct_from(
     let delivery = if trigger == super::RunTrigger::Client {
         super::delegate_park::Delivery::Client
     } else {
-        super::delegate_park::Delivery::Apps
+        super::delegate_park::Delivery::Apps(super::delegate_park::PushScope::Background)
     };
     let outcome = super::handle_delegate_with_contract_requests(
         handler,
