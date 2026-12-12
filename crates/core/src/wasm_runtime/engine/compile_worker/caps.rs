@@ -532,7 +532,7 @@ mod tests {
             let target_free = p.data_floor + (p.data_ceiling - p.data_floor) / 2;
             let node_rss = usable(2 * GIB) - target_free;
             let cap = worker_cap(&p, 2 * GIB, node_rss, 0).expect("above the floor");
-            assert!(cap >= p.data_floor && cap < p.data_ceiling, "{cap}");
+            assert!(cap > p.data_floor && cap < p.data_ceiling, "{cap}");
             assert_eq!(cap, usable(2 * GIB) - node_rss);
             // Exact-floor boundary: granted at the floor.
             assert_eq!(
@@ -639,9 +639,10 @@ mod tests {
                 assert_eq!(
                     libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set),
                     0,
-                    "sched_getaffinity failed"
+                    "sched_getaffinity failed: {}",
+                    std::io::Error::last_os_error()
                 );
-                let cpu = (0..libc::CPU_SETSIZE as usize)
+                let cpu = (0..(std::mem::size_of::<libc::cpu_set_t>() * 8))
                     .find(|&c| libc::CPU_ISSET(c, &set))
                     .expect("current affinity mask must include at least one CPU");
                 let mut single: libc::cpu_set_t = std::mem::zeroed();
@@ -649,7 +650,8 @@ mod tests {
                 assert_eq!(
                     libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &single),
                     0,
-                    "sched_setaffinity failed"
+                    "sched_setaffinity failed: {}",
+                    std::io::Error::last_os_error()
                 );
             }
             assert_eq!(compile_threads(), 1);

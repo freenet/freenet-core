@@ -886,6 +886,13 @@ mod process {
     #[test]
     fn the_probe_respects_thread_scaled_data_floor() {
         let _status = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        struct ResetDegradedOnDrop;
+        impl Drop for ResetDegradedOnDrop {
+            fn drop(&mut self) {
+                crate::node::network_status::set_compile_isolation_degraded(false, false);
+            }
+        }
+        let _reset = ResetDegradedOnDrop;
         let at_threads = |threads: usize| {
             let (i, m) = iso_on(
                 CompileIsolationMode::Enforce,

@@ -361,9 +361,11 @@ mod tests {
 
     #[test]
     fn memory_budget_enforces_thread_scaled_floor() {
+        use crate::wasm_runtime::engine::wasmtime_engine::MAX_COMPILE_THREADS;
+
         let limit = 2 * GIB;
-        let node_rss = caps::usable(limit) - 800 * MIB;
-        let make = |threads| {
+        let usable = caps::usable(limit);
+        let make = |threads, node_rss| {
             MemoryBudget::new(
                 Policy::for_threads(threads),
                 2,
@@ -375,16 +377,24 @@ mod tests {
                 }),
             )
         };
-        // 800 MiB headroom fits a 2-thread worker (756 MiB floor) but not a
-        // 4-thread worker (1020 MiB floor).
-        let grant_2t = make(2)
-            .acquire_worker(SHORT)
-            .expect("800 MiB headroom must fit 2T floor");
-        assert_eq!(grant_2t.bytes(), 800 * MIB);
-        drop(grant_2t);
-        assert!(matches!(
-            make(4).acquire_worker(SHORT),
-            Err(Denied::TooSmall { .. })
-        ));
+        for threads in 1..=MAX_COMPILE_THREADS {
+            let floor = caps::data_floor_for_threads(threads);
+            let at_floor = make(threads, usable - floor);
+            assert_eq!(at_floor.peek_worker_cap(), Some(floor));
+            let grant = at_floor
+                .acquire_worker(SHORT)
+                .expect("exact floor headroom must grant a worker");
+            assert_eq!(grant.bytes(), floor);
+            drop(grant);
+
+            let below_floor = make(threads, usable - floor + 1);
+            assert_eq!(below_floor.peek_worker_cap(), None);
+            assert_eq!(
+                below_floor.acquire_worker(SHORT).err(),
+                Some(Denied::TooSmall {
+                    available: floor - 1,
+                })
+            );
+        }
     }
 }
