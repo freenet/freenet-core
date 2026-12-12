@@ -407,6 +407,11 @@ pub(crate) struct InstanceInfo {
     pub start_ptr: i64,
     pub mem_size: usize,
     key: Key,
+    /// Guest-triggered log lines (log calls and host-function diagnostics)
+    /// attempted through this instance, counted whether or not the line was
+    /// emitted. The record lives for one invocation, so this is the
+    /// per-invocation log budget's counter.
+    log_calls: std::sync::atomic::AtomicU32,
 }
 
 impl InstanceInfo {
@@ -415,7 +420,32 @@ impl InstanceInfo {
             start_ptr,
             mem_size,
             key,
+            log_calls: std::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn log_calls_for_test(&self) -> u32 {
+        self.log_calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_log_calls_for_test(&self, n: u32) {
+        self.log_calls
+            .store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Record one guest-triggered log call and return how many this instance
+    /// has now made. Saturates at `u32::MAX` rather than wrapping.
+    pub(super) fn count_log_call(&self) -> u32 {
+        use std::sync::atomic::Ordering;
+        let previous = self
+            .log_calls
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_add(1))
+            })
+            .unwrap_or(u32::MAX);
+        previous.saturating_add(1)
     }
 
     pub fn key(&self) -> String {
