@@ -54,6 +54,21 @@ use super::sweep::{
 use super::user::UserSecretContext;
 use super::user::{SecretScope, UserId};
 
+/// `tracing::warn!` for a diagnostic a guest's writes and reads can trigger
+/// repeatedly (a full key registry, a disk or registry fault). Each call site
+/// logs on its 1st, 2nd, 4th, 8th, ... occurrence since process start, with the
+/// running count in the `occurrences` field, so a guest looping on the
+/// condition cannot flood the log.
+macro_rules! warn_throttled {
+    ($($arg:tt)+) => {{
+        static OCCURRENCES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let total = OCCURRENCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if total.is_power_of_two() {
+            tracing::warn!(occurrences = total, $($arg)+);
+        }
+    }};
+}
+
 /// Environment variable that disables snapshot-on-write for delegate secrets.
 /// Snapshots are on by default; this is only for ops who explicitly want the
 /// previous behavior (e.g. extreme disk-pressure scenarios).
@@ -995,13 +1010,7 @@ impl SecretsStore {
                 let attempted = new_blob_size
                     .saturating_sub(old_blob_size)
                     .saturating_add(projected_keys_size.saturating_sub(old_keys_size));
-                tracing::warn!(
-                    user_id = %id.encode(),
-                    used = current_total,
-                    limit,
-                    attempted,
-                    "rejecting per-user secret write: would exceed quota (total footprint)"
-                );
+                note_refused_over_user_quota(&id.encode(), current_total, limit, attempted);
                 return Err(SecretStoreError::QuotaExceeded {
                     used: current_total,
                     limit,
@@ -1077,7 +1086,7 @@ impl SecretsStore {
         // `<delegate>` on a delegate's first write) under the umask. For Local
         // the leaf IS `<delegate>`, so this is the same single chmod as before.
         if let Err(e) = ensure_owner_only_tree(&self.base_path, &scope_path) {
-            tracing::warn!(path = %scope_path.display(), error = %e, "chmod scope dir tree failed");
+            warn_throttled!(path = %scope_path.display(), error = %e, "chmod scope dir tree failed");
         }
 
         // CRITICAL ORDER: hard-link prior value into snapshot history, write
@@ -1096,7 +1105,7 @@ impl SecretsStore {
             // Snapshotting is best-effort. A failure here must not block the
             // primary write — the user's data still gets through. Log so
             // disk problems surface in monitoring.
-            tracing::warn!(
+            warn_throttled!(
                 "failed to snapshot prior secret value for delegate {}: {e}",
                 delegate.encode()
             );
@@ -1130,7 +1139,7 @@ impl SecretsStore {
             && key.key().starts_with(MIGRATE_RESERVED_NAMESPACE_PREFIX)
             && let Err(e) = self.db.add_reserved_marker_hash(delegate, key.hash())
         {
-            tracing::warn!(
+            warn_throttled!(
                 delegate = %delegate.encode(),
                 error = %e,
                 "failed to durably record reserved-marker hash; copy-forward exclusion falls back to the .keys registry"
@@ -1693,7 +1702,7 @@ impl SecretsStore {
         // the user no longer wants any version of that value retained.
         if snap_dir.exists() {
             if let Err(e) = fs::remove_dir_all(&snap_dir) {
-                tracing::warn!(
+                warn_throttled!(
                     "failed to remove snapshots for {} / {key}: {e}",
                     delegate.encode()
                 );
@@ -1952,7 +1961,7 @@ impl SecretsStore {
         let blob = match read_bounded(&path, MAX_LEGACY_KEY_REGISTRY_FILE_BYTES) {
             Ok(Some(b)) => b,
             Ok(None) => {
-                tracing::warn!(
+                warn_throttled!(
                     path = %path.display(),
                     max = MAX_LEGACY_KEY_REGISTRY_FILE_BYTES,
                     "key registry larger than any registry a release has written; not loading \
@@ -1966,7 +1975,7 @@ impl SecretsStore {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => {
-                tracing::warn!(
+                warn_throttled!(
                     path = %path.display(),
                     error = %e,
                     "key registry UNREADABLE (transient IO error); preserving on-disk registry \
@@ -1976,7 +1985,7 @@ impl SecretsStore {
             }
         };
         if blob.len() < HEADER_LEN || blob.first().copied() != Some(VERSION_V1) {
-            tracing::warn!(
+            warn_throttled!(
                 path = %path.display(),
                 "key registry blob MALFORMED; preserving it on disk and refusing to overwrite \
                  from empty so a recoverable/legacy blob is not destroyed (enumeration returns \
@@ -2009,7 +2018,7 @@ impl SecretsStore {
                 Ok(keys)
             }
             Err(_) => {
-                tracing::warn!(
+                warn_throttled!(
                     path = %path.display(),
                     "key registry decrypt FAILED; preserving the blob on disk and refusing to \
                      overwrite from empty (enumeration returns empty for this scope until the \
@@ -2058,7 +2067,7 @@ impl SecretsStore {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
-                    tracing::warn!(path = %path.display(), error = %e, "failed to clear key registry")
+                    warn_throttled!(path = %path.display(), error = %e, "failed to clear key registry")
                 }
             }
             return Ok(());
@@ -2069,7 +2078,7 @@ impl SecretsStore {
         let aead = match encryption.cipher.encrypt(&nonce, plaintext.as_slice()) {
             Ok(a) => a,
             Err(e) => {
-                tracing::warn!(error = %e, "failed to encrypt key registry");
+                warn_throttled!(error = %e, "failed to encrypt key registry");
                 return Err(std::io::Error::other(format!("encrypt key registry: {e}")));
             }
         };
@@ -2079,11 +2088,11 @@ impl SecretsStore {
         blob.extend_from_slice(&aead);
 
         if let Err(e) = fs::create_dir_all(&scope_path) {
-            tracing::warn!(path = %scope_path.display(), error = %e, "failed to create scope dir for key registry");
+            warn_throttled!(path = %scope_path.display(), error = %e, "failed to create scope dir for key registry");
             return Err(e);
         }
         if let Err(e) = ensure_owner_only_tree(&self.base_path, &scope_path) {
-            tracing::warn!(path = %scope_path.display(), error = %e, "chmod scope dir tree failed (key registry)");
+            warn_throttled!(path = %scope_path.display(), error = %e, "chmod scope dir tree failed (key registry)");
         }
         // `.with_extension(...)` is wrong for the `.keys` dotfile: a
         // leading-dot filename is all stem with no extension, so
@@ -2106,7 +2115,7 @@ impl SecretsStore {
             fs::rename(&tmp_path, &path)
         })();
         if let Err(e) = write_res {
-            tracing::warn!(path = %path.display(), error = %e, "failed to persist key registry");
+            warn_throttled!(path = %path.display(), error = %e, "failed to persist key registry");
             // Best-effort cleanup of the orphaned tmp file; a leftover tmp is
             // harmless (the next write unlinks it via `create_owner_only`) so
             // a failure to remove it here is intentionally ignored.
@@ -2148,7 +2157,7 @@ impl SecretsStore {
             Err(e) => {
                 // Fail-safe: the existing registry's contents are unknown, so
                 // do NOT clobber it. The value write already committed.
-                tracing::warn!(
+                warn_throttled!(
                     delegate = %delegate.encode(),
                     error = %e,
                     "skipping key-registry update on unreadable registry; on-disk registry left \
@@ -2164,7 +2173,7 @@ impl SecretsStore {
         // import or the CLI. It is stored but not registered, like a key past
         // the cap, so the registry stays under `MAX_KEY_REGISTRY_FILE_BYTES`.
         if key.key().len() > MAX_SECRET_KEY_BYTES {
-            tracing::warn!(
+            warn_throttled!(
                 delegate = %delegate.encode(),
                 key_len = key.key().len(),
                 max = MAX_SECRET_KEY_BYTES,
@@ -2173,7 +2182,7 @@ impl SecretsStore {
             return;
         }
         if keys.len() >= self.max_registered_keys_per_scope {
-            tracing::warn!(
+            warn_throttled!(
                 delegate = %delegate.encode(),
                 cap = self.max_registered_keys_per_scope,
                 "key enumeration registry at capacity; new key not enumerable (value still stored)"
@@ -2201,7 +2210,7 @@ impl SecretsStore {
         let mut keys = match self.read_key_registry(delegate, scope) {
             Ok(keys) => keys,
             Err(e) => {
-                tracing::warn!(
+                warn_throttled!(
                     delegate = %delegate.encode(),
                     error = %e,
                     "skipping key-registry deregister on unreadable registry; on-disk registry \
@@ -4559,6 +4568,27 @@ fn note_refused_over_delegate_quota(delegate: &DelegateKey, used: u64, limit: u6
     );
 }
 
+/// Per-user writes refused by the user quota since process start.
+static REFUSED_OVER_USER_QUOTA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Count a refused over-quota per-user write and log it at `warn!` on the 1st,
+/// 2nd, 4th, 8th, ... refusal, so a guest retrying in a loop cannot flood the
+/// log.
+fn note_refused_over_user_quota(user_id: &str, used: u64, limit: u64, attempted: u64) {
+    let total = REFUSED_OVER_USER_QUOTA.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if !total.is_power_of_two() {
+        return;
+    }
+    tracing::warn!(
+        user_id,
+        used,
+        limit,
+        attempted,
+        refused_total = total,
+        "rejecting per-user secret write: would exceed quota (total footprint)"
+    );
+}
+
 /// Local writes that failed on an I/O error while the per-delegate quota was
 /// being measured, since process start.
 static LOCAL_QUOTA_IO_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -5432,6 +5462,41 @@ mod test {
                 .expect("enumerate keys"),
             vec![b"user-only".to_vec()]
         );
+        Ok(())
+    }
+
+    /// Overwriting a key while the registry is full is guest-triggerable on
+    /// every call, so its warning is throttled (powers of two), not per call.
+    #[tokio::test]
+    async fn registry_full_warning_is_throttled() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        std::fs::create_dir_all(&secrets_dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir, Default::default(), db)?;
+        store.set_max_registered_keys_per_scope(1);
+        let delegate = Delegate::from((&vec![11].into(), &vec![].into()));
+        let mut put = |name: &[u8]| {
+            store.store_secret(
+                delegate.key(),
+                &SecretsId::new(name.to_vec()),
+                SecretScope::Local,
+                Zeroizing::new(b"v".to_vec()),
+            )
+        };
+        put(b"first")?;
+        let (logs, guard) = crate::util::test_log_capture::install();
+        for _ in 0..100 {
+            put(b"overflow")?;
+        }
+        drop(guard);
+        let n = logs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("key enumeration registry at capacity"))
+            .count();
+        assert!(n <= 7, "{n} warnings for 100 overwrites");
         Ok(())
     }
 

@@ -11031,6 +11031,81 @@ mod tests {
         engine.drop_instance(&victim);
     }
 
+    /// A guest that calls the log host function in a loop. Each invocation is
+    /// a fresh instance with its own `MEM_ADDR` record, so each draws on its
+    /// own per-invocation budget.
+    const LOG_LOOP_WAT: &str = r#"
+    (module
+      (import "freenet_log" "__frnt__logger__info"
+        (func $log (param i64 i64 i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 256) "wat-log-loop-probe")
+      (global $instance_id (mut i64) (i64.const -1))
+      (func (export "__frnt_set_id") (param i64)
+        local.get 0
+        global.set $instance_id)
+      (func (export "spam") (param i64 i64) (result i64)
+        (local $i i32)
+        (loop $again
+          global.get $instance_id
+          i64.const 256
+          i32.const 18
+          call $log
+          local.get $i
+          i32.const 1
+          i32.add
+          local.tee $i
+          i32.const 1000
+          i32.lt_u
+          br_if $again)
+        i64.const 0))
+    "#;
+
+    /// A real guest looping 1000 times on the log host function produces at
+    /// most the per-invocation budget of lines, on each of two invocations.
+    #[test]
+    fn a_guest_looping_on_the_log_host_function_is_bounded_per_invocation() {
+        use crate::wasm_runtime::runtime::{InstanceInfo, Key};
+        use freenet_stdlib::prelude::ContractInstanceId;
+        let config = RuntimeConfig::default();
+        let mut engine = WasmtimeEngine::new(&config, false).unwrap();
+        let module = engine
+            .compile(&wat::parse_str(LOG_LOOP_WAT).unwrap())
+            .unwrap();
+        for key_byte in [0x77u8, 0x78] {
+            let handle = engine.create_instance(&module, 1024).unwrap();
+            let (ptr, size) = engine.memory_info(&handle).unwrap();
+            MEM_ADDR.insert(
+                handle.id,
+                InstanceInfo::new(
+                    ptr as i64,
+                    size,
+                    Key::Contract(ContractInstanceId::new([key_byte; 32])),
+                ),
+            );
+            // The guest runs on a blocking-pool thread, where the
+            // thread-local log capture cannot see it, so read the limiter's
+            // own accounting: every call was counted, and the lines the key
+            // emitted are within the invocation budget plus its one notice.
+            let r = engine.call_2i64_blocking(&handle, "spam", 0, 0);
+            assert!(r.is_ok(), "{r:?}");
+            assert_eq!(
+                MEM_ADDR.get(&handle.id).unwrap().log_calls_for_test(),
+                1000,
+                "the guest must reach the host function on every iteration"
+            );
+            let key = ContractInstanceId::new([key_byte; 32]).encode();
+            let emitted = crate::wasm_runtime::native_api::log::window_emitted_for_test(&key)
+                .expect("the key has a window");
+            assert!(
+                emitted <= crate::wasm_runtime::native_api::log::MAX_LOG_LINES_PER_INVOCATION + 1,
+                "1000 guest log calls in one invocation emitted {emitted} lines"
+            );
+            assert!(emitted > 0);
+            engine.drop_instance(&handle);
+        }
+    }
+
     /// Two live instances; the victim has pending streamed input. The caller
     /// asks for a refill naming the victim's id and the same buffer offset.
     /// Nothing may be delivered and the victim's input must stay where it

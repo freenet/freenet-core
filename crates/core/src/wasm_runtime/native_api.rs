@@ -1471,12 +1471,16 @@ impl DelegateCallEnv {
         if !matches!(e, SecretStoreError::IO(_)) {
             return error_codes::ERR_SECRET_NOT_FOUND;
         }
-        tracing::error!(
-            delegate = %self.delegate_key,
-            secret_id = %secret_id,
-            error = %e,
-            "secret read I/O failure (not an absent secret); poisoning this delegate call"
-        );
+        // Log on the transition into the poisoned state only: later calls in
+        // a poisoned call are refused without touching the disk again.
+        if !self.secret_reads_poisoned() {
+            tracing::error!(
+                delegate = %self.delegate_key,
+                secret_id = %secret_id,
+                error = %e,
+                "secret read I/O failure (not an absent secret); poisoning this delegate call"
+            );
+        }
         self.secret_read_failure
             .borrow_mut()
             .get_or_insert_with(|| e.to_string());
@@ -1487,11 +1491,13 @@ impl DelegateCallEnv {
     /// registry) as a read failure of this call (#5857) and return the host
     /// error code for the guest.
     fn record_secret_enumeration_failure(&self, e: &std::io::Error) -> i32 {
-        tracing::error!(
-            delegate = %self.delegate_key,
-            error = %e,
-            "secret enumeration I/O failure (not an empty set); poisoning this delegate call"
-        );
+        if !self.secret_reads_poisoned() {
+            tracing::error!(
+                delegate = %self.delegate_key,
+                error = %e,
+                "secret enumeration I/O failure (not an empty set); poisoning this delegate call"
+            );
+        }
         self.secret_read_failure
             .borrow_mut()
             .get_or_insert_with(|| format!("key registry read failed: {e}"));
@@ -1805,7 +1811,7 @@ fn validate_and_compute_ptr(
 ) -> Option<*mut u8> {
     // Reject negative offsets and offsets that do not fit in `usize` (e.g. 32-bit targets).
     let Ok(ptr_usize) = usize::try_from(ptr) else {
-        tracing::warn!("Memory bounds violation: invalid offset {ptr}");
+        tracing::trace!("Memory bounds violation: invalid offset {ptr}");
         return None;
     };
 
@@ -1814,11 +1820,11 @@ fn validate_and_compute_ptr(
     // `&mut *slice_from_raw_parts_mut`, and `copy_nonoverlapping` require non-null even
     // for zero-length accesses).
     let Ok(base) = usize::try_from(start_ptr as u64) else {
-        tracing::warn!("Memory bounds violation: invalid base pointer {start_ptr}");
+        tracing::trace!("Memory bounds violation: invalid base pointer {start_ptr}");
         return None;
     };
     if base == 0 {
-        tracing::warn!("Memory bounds violation: null base pointer");
+        tracing::trace!("Memory bounds violation: null base pointer");
         return None;
     }
 
@@ -1827,7 +1833,7 @@ fn validate_and_compute_ptr(
     // and pointer-offset invariants).
     let end_offset = ptr_usize.checked_add(size)?;
     if end_offset > mem_size || end_offset > isize::MAX as usize {
-        tracing::warn!(
+        tracing::trace!(
             "Memory bounds violation: access range [{ptr_usize}, {end_offset}) exceeds current memory size {mem_size}"
         );
         return None;
@@ -1840,29 +1846,498 @@ fn validate_and_compute_ptr(
     Some((base + ptr_usize) as *mut u8)
 }
 
+/// Emit a `tracing::warn!` that a guest can trigger, only when the budget in
+/// [`log`] allows it. `$id` is the instance id the host function was called
+/// with (`-1` when there is none). Every warn/error a guest can reach from a
+/// host function goes through `guest_warn!` / `guest_error!`;
+/// `host_diagnostics_go_through_the_budget` pins that.
+macro_rules! guest_warn {
+    ($id:expr, $($arg:tt)+) => {{
+        if $crate::wasm_runtime::native_api::log::allowed($id) {
+            tracing::warn!($($arg)+);
+        }
+    }};
+}
+
+/// Like [`guest_warn!`], at error level.
+macro_rules! guest_error {
+    ($id:expr, $($arg:tt)+) => {{
+        if $crate::wasm_runtime::native_api::log::allowed($id) {
+            tracing::error!($($arg)+);
+        }
+    }};
+}
+
 pub(super) mod log {
     use super::*;
 
-    /// Render at most `MAX_GUEST_ERROR_TEXT_BYTES` of a guest log line. `bytes`
-    /// is the prefix already cut to that bound; `full_len` is the length the
-    /// guest asked to log.
+    /// True for characters that are written in escaped form: control
+    /// characters (newlines, terminal escapes), the backslash itself so the
+    /// escaped form is unambiguous, and the Unicode line separators and bidi
+    /// overrides that reorder or split displayed text.
+    fn needs_escape(c: char) -> bool {
+        c.is_control()
+            || c == '\\'
+            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    }
+
+    /// Render a guest log line of at most `MAX_GUEST_ERROR_TEXT_BYTES` bytes
+    /// (after escaping) plus a truncation marker. `bytes` is the raw prefix
+    /// already cut to that bound; `full_len` is the length the guest asked to
+    /// log.
     pub(super) fn guest_log_message(bytes: &[u8], full_len: usize) -> String {
         let mut msg = String::from_utf8_lossy(bytes).into_owned();
-        if full_len > bytes.len() {
+        let mut truncated = full_len > bytes.len();
+        if truncated {
             // The cut may split a multi-byte char, which lossy decoding turns
             // into U+FFFD; drop that trailing artefact.
             while msg.ends_with('\u{FFFD}') {
                 msg.pop();
             }
+        }
+        if msg.chars().any(needs_escape) {
+            let mut escaped = String::with_capacity(msg.len() + 16);
+            for c in msg.chars() {
+                if needs_escape(c) {
+                    escaped.extend(c.escape_default());
+                } else {
+                    escaped.push(c);
+                }
+            }
+            msg = escaped;
+        }
+        // Escaping can expand a line, so the bound is applied last.
+        let max = super::super::error::MAX_GUEST_ERROR_TEXT_BYTES;
+        if msg.len() > max {
+            let mut cut = max;
+            while !msg.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            msg.truncate(cut);
+            truncated = true;
+        }
+        if truncated {
             msg.push_str(&format!("... [truncated, {full_len} bytes total]"));
         }
         msg
+    }
+
+    /// Log lines one invocation may emit (all guest-triggered output counts,
+    /// diagnostics included). Honest contracts log a handful of lines per
+    /// call; 100 leaves two orders of magnitude of headroom. A line is at
+    /// most about 1 KiB plus a short marker, so one invocation writes at most
+    /// roughly 100 KiB.
+    pub(crate) const MAX_LOG_LINES_PER_INVOCATION: u32 = 100;
+    /// Log lines one contract or delegate may emit per window, across all
+    /// invocations and executors. 200 per second is above any steady honest
+    /// rate and bounds sustained output to about 200 KiB/s per contract.
+    pub(super) const MAX_LOG_LINES_PER_WINDOW: u32 = 200;
+    /// Log lines all contracts and delegates together may emit per window:
+    /// about 2 MB/s at the line bound. The per-contract table is bounded, so
+    /// a caller cycling through more contracts than it holds restarts their
+    /// windows; this budget does not depend on the table.
+    pub(super) const MAX_LOG_LINES_PER_WINDOW_TOTAL: u32 = 2000;
+    /// A key that has emitted no more than this many lines in a window is
+    /// never refused by the total budget, so noisy keys cannot silence quiet
+    /// ones.
+    pub(super) const FAIR_SHARE_LINES_PER_WINDOW: u32 = 20;
+    /// Lines per window that fair-share lines may add on top of the total
+    /// budget, once the total is spent. Together with the total this is the
+    /// hard node ceiling: `MAX_LOG_LINES_PER_WINDOW_TOTAL +
+    /// FAIR_SHARE_RESERVE_LINES_PER_WINDOW` lines per window however many
+    /// keys are used (an evicted key restarts with a fresh fair share).
+    pub(super) const FAIR_SHARE_RESERVE_LINES_PER_WINDOW: u32 = 500;
+    /// Summary lines per window. Evictions and window sweeps can each
+    /// produce one, so they are bounded too; counts that do not fit are added
+    /// into one overflow line (itself bounded by `SUMMARY_OVERFLOW_SLACK`
+    /// more lines per window).
+    pub(super) const MAX_SUMMARY_LINES_PER_WINDOW: u32 = 100;
+    pub(super) const SUMMARY_OVERFLOW_SLACK: u32 = 10;
+    pub(super) const LOG_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+    /// Contracts tracked by the window limiter. The map is keyed by ids a
+    /// peer chooses, so it is a fixed-size LRU. An evicted contract restarts
+    /// with a fresh window (its pending summary is reported first).
+    pub(super) const LOG_WINDOW_CAPACITY: usize = 1024;
+
+    /// Rate state for one contract or delegate (or the total).
+    #[derive(Debug)]
+    pub(super) struct LogWindow {
+        start: std::time::Instant,
+        emitted: u32,
+        suppressed: u64,
+    }
+
+    impl LogWindow {
+        pub(super) fn new(now: std::time::Instant) -> Self {
+            Self {
+                start: now,
+                emitted: 0,
+                suppressed: 0,
+            }
+        }
+
+        pub(super) fn emitted(&self) -> u32 {
+            self.emitted
+        }
+
+        pub(super) fn suppressed(&self) -> u64 {
+            self.suppressed
+        }
+
+        /// Take one line from this window's budget of `limit`, if any is
+        /// left. Does not count a refusal.
+        pub(super) fn take(&mut self, now: std::time::Instant, limit: u32) -> bool {
+            self.roll(now);
+            if self.emitted < limit {
+                self.emitted += 1;
+                true
+            } else {
+                false
+            }
+        }
+
+        pub(super) fn note_suppressed(&mut self) {
+            self.suppressed += 1;
+        }
+
+        /// If the window has ended, start a new one. Returns `None` when it
+        /// had not ended, else the lines dropped in the ended window (if any).
+        pub(super) fn roll(&mut self, now: std::time::Instant) -> Option<Option<u64>> {
+            if now.saturating_duration_since(self.start) < LOG_WINDOW {
+                return None;
+            }
+            let dropped = (self.suppressed > 0).then_some(self.suppressed);
+            *self = Self::new(now);
+            Some(dropped)
+        }
+
+        /// Decide one line. At most `limit` lines are emitted per window,
+        /// except that a `protected` line is always emitted. Returns whether to
+        /// emit, and the lines dropped in a window that just ended.
+        pub(super) fn decide(
+            &mut self,
+            now: std::time::Instant,
+            limit: u32,
+            protected: bool,
+        ) -> (bool, Option<u64>) {
+            let summary = self.roll(now).flatten();
+            let emit = protected || self.emitted < limit;
+            if emit {
+                self.emitted += 1;
+            } else {
+                self.suppressed += 1;
+            }
+            (emit, summary)
+        }
+    }
+
+    /// Lock-free front door for a shared bucket (`*unset`, `*unrecorded`).
+    /// Callers with no instance record can make millions of calls, so once the
+    /// bucket's lines for the current window are used, a call returns after
+    /// two atomic loads, without allocating or taking a lock.
+    #[derive(Default)]
+    pub(super) struct FixedBucket {
+        window: std::sync::atomic::AtomicU64,
+        emitted: std::sync::atomic::AtomicU32,
+        suppressed: std::sync::atomic::AtomicU64,
+    }
+
+    const FIXED_UNSET: usize = 0;
+    const FIXED_UNRECORDED: usize = 1;
+    const FIXED_NAMES: [&str; 2] = ["*unset", "*unrecorded"];
+
+    /// The limiter's state: per-key windows plus the total window.
+    pub(super) struct LogState {
+        epoch: std::time::Instant,
+        fixed: [FixedBucket; 2],
+        windows: std::sync::Mutex<lru::LruCache<String, LogWindow>>,
+        total: std::sync::Mutex<LogWindow>,
+        reserve: std::sync::Mutex<LogWindow>,
+        summary_budget: std::sync::Mutex<LogWindow>,
+    }
+
+    impl LogState {
+        pub(super) fn with_capacity(capacity: usize, now: std::time::Instant) -> Self {
+            Self {
+                epoch: now,
+                fixed: Default::default(),
+                windows: std::sync::Mutex::new(lru::LruCache::sparse(
+                    std::num::NonZeroUsize::new(capacity).expect("non-zero"),
+                )),
+                total: std::sync::Mutex::new(LogWindow::new(now)),
+                reserve: std::sync::Mutex::new(LogWindow::new(now)),
+                summary_budget: std::sync::Mutex::new(LogWindow::new(now)),
+            }
+        }
+
+        fn window_id(&self, now: std::time::Instant) -> u64 {
+            now.saturating_duration_since(self.epoch).as_secs() / LOG_WINDOW.as_secs()
+        }
+
+        /// False when the shared bucket has used this window's lines: the
+        /// call is dropped (and counted) without any lock or allocation.
+        fn fixed_open(&self, which: usize, now: std::time::Instant) -> bool {
+            use std::sync::atomic::Ordering::Relaxed;
+            let b = &self.fixed[which];
+            if b.window.load(Relaxed) == self.window_id(now)
+                && b.emitted.load(Relaxed) >= MAX_LOG_LINES_PER_WINDOW
+            {
+                b.suppressed.fetch_add(1, Relaxed);
+                return false;
+            }
+            true
+        }
+
+        /// Record a decided call against the bucket; returns the lines the
+        /// front door dropped since the last call, to be reported.
+        fn fixed_record(&self, which: usize, now: std::time::Instant, emitted: bool) -> u64 {
+            use std::sync::atomic::Ordering::Relaxed;
+            let b = &self.fixed[which];
+            if b.window.swap(self.window_id(now), Relaxed) != self.window_id(now) {
+                b.emitted.store(0, Relaxed);
+            }
+            if emitted {
+                b.emitted.fetch_add(1, Relaxed);
+            }
+            b.suppressed.swap(0, Relaxed)
+        }
+
+        #[cfg(test)]
+        pub(super) fn windows_lock_for_test(
+            &self,
+        ) -> std::sync::MutexGuard<'_, lru::LruCache<String, LogWindow>> {
+            self.windows.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        #[cfg(test)]
+        pub(super) fn tracked_keys(&self) -> usize {
+            self.windows.lock().unwrap_or_else(|e| e.into_inner()).len()
+        }
+
+        #[cfg(test)]
+        pub(super) fn capacity(&self) -> usize {
+            self.windows
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cap()
+                .get()
+        }
+    }
+
+    /// Lines emitted in `key`'s current window of the process-wide state.
+    /// For tests whose guest runs on another thread, where the thread-local
+    /// log capture cannot see it.
+    #[cfg(test)]
+    pub(crate) fn window_emitted_for_test(key: &str) -> Option<u32> {
+        LOG_STATE
+            .windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peek(key)
+            .map(LogWindow::emitted)
+    }
+
+    static LOG_STATE: LazyLock<LogState> =
+        LazyLock::new(|| LogState::with_capacity(LOG_WINDOW_CAPACITY, log_now()));
+
+    /// The outcome of one decision: whether to emit the line, and the dropped
+    /// line counts to report (`(key, lines)`; the key `*` is the total).
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) struct Outcome {
+        pub emit: bool,
+        pub summaries: Vec<(String, u64)>,
+    }
+
+    /// Per-contract decision, then the all-contracts budget. A line is
+    /// emitted only when both allow it, except that a key within its fair
+    /// share may use a separate reserve once the total is spent (so the node
+    /// ceiling is the total plus the reserve). Any call that starts a new total
+    /// window also reports every ended window's dropped count, so a key that
+    /// went quiet is still reported.
+    pub(super) fn decide_in(state: &LogState, now: std::time::Instant, key: &str) -> Outcome {
+        let mut summaries = Vec::new();
+        let mut windows = state.windows.lock().unwrap_or_else(|e| e.into_inner());
+        let mut total = state.total.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reserve = state.reserve.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dropped) = total.roll(now) {
+            if let Some(n) = dropped {
+                summaries.push(("*".to_owned(), n));
+            }
+            for (k, w) in windows.iter_mut() {
+                if let Some(Some(n)) = w.roll(now) {
+                    summaries.push((k.clone(), n));
+                }
+            }
+        }
+        if !windows.contains(key) {
+            if let Some((evicted, w)) = windows.push(key.to_owned(), LogWindow::new(now)) {
+                if w.suppressed() > 0 {
+                    summaries.push((evicted, w.suppressed()));
+                }
+            }
+        }
+        let w = windows.get_mut(key).expect("inserted above");
+        let (mut emit, summary) = w.decide(now, MAX_LOG_LINES_PER_WINDOW, false);
+        if let Some(n) = summary {
+            summaries.push((key.to_owned(), n));
+        }
+        if emit {
+            let protected = w.emitted() <= FAIR_SHARE_LINES_PER_WINDOW;
+            emit = total.take(now, MAX_LOG_LINES_PER_WINDOW_TOTAL)
+                || (protected && reserve.take(now, FAIR_SHARE_RESERVE_LINES_PER_WINDOW));
+            if !emit {
+                total.note_suppressed();
+            }
+        }
+        drop((windows, total, reserve));
+        let summaries = if summaries.is_empty() {
+            summaries
+        } else {
+            let mut budget = state
+                .summary_budget
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut kept = Vec::new();
+            let mut overflow = 0u64;
+            for (k, n) in summaries {
+                if budget.take(now, MAX_SUMMARY_LINES_PER_WINDOW) {
+                    kept.push((k, n));
+                } else {
+                    overflow += n;
+                }
+            }
+            if overflow > 0
+                && budget.take(now, MAX_SUMMARY_LINES_PER_WINDOW + SUMMARY_OVERFLOW_SLACK)
+            {
+                kept.push(("*overflow".to_owned(), overflow));
+            }
+            kept
+        };
+        Outcome { emit, summaries }
+    }
+
+    fn report_summaries(summaries: &[(String, u64)]) {
+        for (key, n) in summaries {
+            tracing::info!(
+                target: "contract",
+                contract = %key,
+                "contract log lines suppressed in the previous {}s window: {n}",
+                LOG_WINDOW.as_secs()
+            );
+        }
+    }
+
+    /// May the guest-triggered line for instance `id` be emitted now? Charges
+    /// the instance's per-invocation counter (one atomic; calls past the
+    /// budget return without taking a lock), then the per-contract and total
+    /// windows. `id == -1` (no instance) and ids with no record share fixed
+    /// buckets.
+    pub(super) fn allowed_at(state: &LogState, now: std::time::Instant, id: i64) -> bool {
+        let mut exhausted_notice = false;
+        let mut fixed = None;
+        let key = if id == -1 {
+            if !state.fixed_open(FIXED_UNSET, now) {
+                return false;
+            }
+            fixed = Some(FIXED_UNSET);
+            FIXED_NAMES[FIXED_UNSET].to_owned()
+        } else {
+            // A blocking `get`, not `try_get`: a caller may already hold a read
+            // guard on this entry, and the map's shared lock lets a thread
+            // that holds one take another even with a writer waiting
+            // (pinned by `allowed_does_not_deadlock_behind_a_waiting_writer`).
+            // A refused `try_get` would leave the call uncounted.
+            match MEM_ADDR.get(&id) {
+                Some(info) => {
+                    let calls = info.value().count_log_call();
+                    if calls > MAX_LOG_LINES_PER_INVOCATION + 1 {
+                        return false;
+                    }
+                    exhausted_notice = calls == MAX_LOG_LINES_PER_INVOCATION + 1;
+                    info.value().key()
+                }
+                None => {
+                    if !state.fixed_open(FIXED_UNRECORDED, now) {
+                        return false;
+                    }
+                    fixed = Some(FIXED_UNRECORDED);
+                    FIXED_NAMES[FIXED_UNRECORDED].to_owned()
+                }
+            }
+        };
+        let outcome = decide_in(state, now, &key);
+        report_summaries(&outcome.summaries);
+        if let Some(which) = fixed {
+            let dropped = state.fixed_record(which, now, outcome.emit);
+            if dropped > 0 {
+                report_summaries(&[(FIXED_NAMES[which].to_owned(), dropped)]);
+            }
+        }
+        if exhausted_notice {
+            if outcome.emit {
+                tracing::info!(
+                    target: "contract",
+                    contract = %key,
+                    "invocation log budget of {MAX_LOG_LINES_PER_INVOCATION} lines used; further lines in this invocation are dropped"
+                );
+            }
+            return false;
+        }
+        outcome.emit
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static TEST_STATE: std::cell::RefCell<Option<std::rc::Rc<LogState>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Run `f` with this thread's host-function diagnostics drawing on a
+    /// private, fresh `LogState`, so the test's counts do not depend on what
+    /// other tests have drawn from the process-wide budget.
+    #[cfg(test)]
+    pub(crate) fn with_private_state<R>(f: impl FnOnce() -> R) -> R {
+        let state = std::rc::Rc::new(LogState::with_capacity(
+            LOG_WINDOW_CAPACITY,
+            std::time::Instant::now(),
+        ));
+        TEST_STATE.with(|c| *c.borrow_mut() = Some(state));
+        let r = f();
+        TEST_STATE.with(|c| *c.borrow_mut() = None);
+        r
+    }
+
+    /// The current time for the log budget, from the crate's time source.
+    fn log_now() -> std::time::Instant {
+        use crate::util::time_source::TimeSource;
+        crate::util::time_source::InstantTimeSrc::new()
+            .now()
+            .into_std()
+    }
+
+    /// [`allowed_at`] against the process-wide state, at the current time.
+    pub(crate) fn allowed(id: i64) -> bool {
+        #[cfg(test)]
+        if let Some(state) = TEST_STATE.with(|c| c.borrow().clone()) {
+            return allowed_at(&state, log_now(), id);
+        }
+        allowed_at(&LOG_STATE, log_now(), id)
     }
 
     // TODO: this API right now is just a patch, ideally we want to impl a tracing subscriber
     // that can be used in wasm and that under the hood will just pass data to the host via
     // functions like this in a structured way
     pub(crate) fn info(id: i64, ptr: i64, len: i32) {
+        info_at(&LOG_STATE, log_now(), id, ptr, len);
+    }
+
+    pub(super) fn info_at(state: &LogState, now: std::time::Instant, id: i64, ptr: i64, len: i32) {
+        // Every guest-triggered line below, the diagnostics for invalid
+        // arguments included, is gated by this one decision (see the
+        // constants above). It is made before the message is read or built.
+        if !allowed_at(state, now, id) {
+            return;
+        }
         if id == -1 {
             tracing::error!("freenet_log::info called with unset module id");
             return;
@@ -1877,6 +2352,7 @@ pub(super) mod log {
             );
             return;
         };
+        let key = info.value().key();
         let Ok(full_len) = usize::try_from(len) else {
             tracing::warn!("Invalid negative length in freenet_log::info: {len}");
             return;
@@ -1889,14 +2365,12 @@ pub(super) mod log {
         // Only a bounded prefix is read: the guest picks `len`, and logging all
         // of it lets one call write up to the whole linear memory to the logs.
         let take = full_len.min(super::super::error::MAX_GUEST_ERROR_TEXT_BYTES);
-        // SAFETY: `ptr` was validated by `validate_and_compute_ptr` to cover
-        // `len` bytes of WASM linear memory, and `take <= len`. The bytes come
-        // from an untrusted WASM contract and may not be valid UTF-8, so
-        // `guest_log_message` uses from_utf8_lossy, which replaces invalid byte
-        // sequences with U+FFFD rather than invoking undefined behavior.
+        // SAFETY: `ptr` was validated by `validate_and_compute_ptr` for
+        // `full_len >= take` bytes inside the instance's linear memory. The
+        // slice is read as plain bytes; invalid UTF-8 is replaced lossily.
         let bytes = unsafe { std::slice::from_raw_parts(ptr, take) };
         let msg = guest_log_message(bytes, full_len);
-        tracing::info!(target: "contract", contract = %info.value().key(), "{msg}");
+        tracing::info!(target: "contract", contract = %key, "{msg}");
     }
 }
 
@@ -1907,7 +2381,8 @@ pub(super) mod rand {
 
     pub(crate) fn rand_bytes(id: i64, ptr: i64, len: u32) {
         if id == -1 {
-            tracing::error!(
+            guest_error!(
+                id,
                 "freenet_rand::rand_bytes called with unset module id; \
                  output buffer NOT written — caller will read uninitialized memory"
             );
@@ -1925,7 +2400,7 @@ pub(super) mod rand {
         };
         let Some(ptr) = validate_and_compute_ptr(ptr, info.start_ptr, len as usize, info.mem_size)
         else {
-            tracing::error!("Memory bounds violation in freenet_rand::rand_bytes");
+            guest_error!(id, "Memory bounds violation in freenet_rand::rand_bytes");
             return;
         };
         // SAFETY: `ptr` was validated by `validate_and_compute_ptr` to point to `len`
@@ -2057,7 +2532,8 @@ pub(super) mod time {
 
     pub(crate) fn utc_now(id: i64, ptr: i64) {
         if id == -1 {
-            tracing::error!(
+            guest_error!(
+                id,
                 "freenet_time::utc_now called with unset module id; \
                  output buffer NOT written — caller will read uninitialized memory"
             );
@@ -2080,7 +2556,7 @@ pub(super) mod time {
             std::mem::size_of::<DateTime<UtcOriginal>>(),
             info.mem_size,
         ) else {
-            tracing::error!("Memory bounds violation in freenet_time::utc_now");
+            guest_error!(id, "Memory bounds violation in freenet_time::utc_now");
             return;
         };
         // SAFETY: `ptr` was validated by `validate_and_compute_ptr` to point to
@@ -2298,11 +2774,11 @@ pub(super) mod delegate_context {
     pub(crate) fn context_len() -> i32 {
         let id = current_instance_id();
         if id == -1 {
-            tracing::warn!("delegate context_len called outside process()");
+            guest_warn!(id, "delegate context_len called outside process()");
             return error_codes::ERR_NOT_IN_PROCESS;
         }
         let Some(env) = DELEGATE_ENV.get(&id) else {
-            tracing::warn!("delegate call env not set for instance {id}");
+            guest_warn!(id, "delegate call env not set for instance {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
         let len = env.context.borrow().len();
@@ -2321,19 +2797,22 @@ pub(super) mod delegate_context {
     pub(crate) fn context_read(ptr: i64, len: i32) -> i32 {
         let id = current_instance_id();
         if id == -1 {
-            tracing::warn!("delegate context_read called outside process()");
+            guest_warn!(id, "delegate context_read called outside process()");
             return error_codes::ERR_NOT_IN_PROCESS;
         }
         if len < 0 {
-            tracing::warn!("delegate context_read called with negative length: {len}");
+            guest_warn!(
+                id,
+                "delegate context_read called with negative length: {len}"
+            );
             return error_codes::ERR_INVALID_PARAM;
         }
         let Some(info) = MEM_ADDR.get(&id) else {
-            tracing::warn!("instance mem space not recorded for {id}");
+            guest_warn!(id, "instance mem space not recorded for {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
         let Some(env) = DELEGATE_ENV.get(&id) else {
-            tracing::warn!("delegate call env not set for instance {id}");
+            guest_warn!(id, "delegate call env not set for instance {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
         let context = env.context.borrow();
@@ -2343,7 +2822,7 @@ pub(super) mod delegate_context {
         }
         let Some(dst) = validate_and_compute_ptr(ptr, info.start_ptr, to_copy, info.mem_size)
         else {
-            tracing::error!("Memory bounds violation in delegate context_read");
+            guest_error!(id, "Memory bounds violation in delegate context_read");
             return error_codes::ERR_MEMORY_BOUNDS;
         };
         // SAFETY: `dst` was validated by `validate_and_compute_ptr` to be within WASM
@@ -2366,15 +2845,19 @@ pub(super) mod delegate_context {
     pub(crate) fn context_write(ptr: i64, len: i32) -> i32 {
         let id = current_instance_id();
         if id == -1 {
-            tracing::warn!("delegate context_write called outside process()");
+            guest_warn!(id, "delegate context_write called outside process()");
             return error_codes::ERR_NOT_IN_PROCESS;
         }
         if len < 0 {
-            tracing::warn!("delegate context_write called with negative length: {len}");
+            guest_warn!(
+                id,
+                "delegate context_write called with negative length: {len}"
+            );
             return error_codes::ERR_INVALID_PARAM;
         }
         if (len as usize) >= freenet_stdlib::prelude::DelegateContext::MAX_SIZE {
-            tracing::warn!(
+            guest_warn!(
+                id,
                 len,
                 max = freenet_stdlib::prelude::DelegateContext::MAX_SIZE,
                 "delegate context_write rejected: length meets or exceeds DelegateContext::MAX_SIZE"
@@ -2382,14 +2865,14 @@ pub(super) mod delegate_context {
             return error_codes::ERR_CONTEXT_TOO_LARGE;
         }
         let Some(info) = MEM_ADDR.get(&id) else {
-            tracing::warn!("instance mem space not recorded for {id}");
+            guest_warn!(id, "instance mem space not recorded for {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
         // `get`, NOT `get_mut`: see the `context` field's rustdoc. A `&mut`
         // here would put every other field — including the identity fields the
         // secret memo's soundness rests on — back within reach of rebinding.
         let Some(env) = DELEGATE_ENV.get(&id) else {
-            tracing::warn!("delegate call env not set for instance {id}");
+            guest_warn!(id, "delegate call env not set for instance {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
         if len == 0 {
@@ -2398,7 +2881,7 @@ pub(super) mod delegate_context {
         }
         let Some(src) = validate_and_compute_ptr(ptr, info.start_ptr, len as usize, info.mem_size)
         else {
-            tracing::error!("Memory bounds violation in delegate context_write");
+            guest_error!(id, "Memory bounds violation in delegate context_write");
             return error_codes::ERR_MEMORY_BOUNDS;
         };
         // SAFETY: `src` was validated by `validate_and_compute_ptr` to point to `len`
@@ -2442,19 +2925,22 @@ pub(super) mod delegate_secrets {
     pub(crate) fn get_secret_len(key_ptr: i64, key_len: i32) -> i32 {
         let id = current_instance_id();
         if id == -1 {
-            tracing::warn!("delegate get_secret_len called outside process()");
+            guest_warn!(id, "delegate get_secret_len called outside process()");
             return error_codes::ERR_NOT_IN_PROCESS;
         }
         if key_len < 0 {
-            tracing::warn!("delegate get_secret_len called with negative key_len: {key_len}");
+            guest_warn!(
+                id,
+                "delegate get_secret_len called with negative key_len: {key_len}"
+            );
             return error_codes::ERR_INVALID_PARAM;
         }
         let Some(info) = MEM_ADDR.get(&id) else {
-            tracing::warn!("instance mem space not recorded for {id}");
+            guest_warn!(id, "instance mem space not recorded for {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
         let Some(env) = DELEGATE_ENV.get(&id) else {
-            tracing::warn!("delegate call env not set for instance {id}");
+            guest_warn!(id, "delegate call env not set for instance {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
 
@@ -2462,7 +2948,7 @@ pub(super) mod delegate_secrets {
         let Some(key_src) =
             validate_and_compute_ptr(key_ptr, info.start_ptr, key_len as usize, info.mem_size)
         else {
-            tracing::error!("Memory bounds violation in delegate get_secret_len");
+            guest_error!(id, "Memory bounds violation in delegate get_secret_len");
             return error_codes::ERR_MEMORY_BOUNDS;
         };
         // SAFETY: `key_src` was validated by `validate_and_compute_ptr` to point to
@@ -2512,21 +2998,22 @@ pub(super) mod delegate_secrets {
     pub(crate) fn get_secret(key_ptr: i64, key_len: i32, out_ptr: i64, out_len: i32) -> i32 {
         let id = current_instance_id();
         if id == -1 {
-            tracing::warn!("delegate get_secret called outside process()");
+            guest_warn!(id, "delegate get_secret called outside process()");
             return error_codes::ERR_NOT_IN_PROCESS;
         }
         if key_len < 0 || out_len < 0 {
-            tracing::warn!(
+            guest_warn!(
+                id,
                 "delegate get_secret called with negative lengths: key_len={key_len}, out_len={out_len}"
             );
             return error_codes::ERR_INVALID_PARAM;
         }
         let Some(info) = MEM_ADDR.get(&id) else {
-            tracing::warn!("instance mem space not recorded for {id}");
+            guest_warn!(id, "instance mem space not recorded for {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
         let Some(env) = DELEGATE_ENV.get(&id) else {
-            tracing::warn!("delegate call env not set for instance {id}");
+            guest_warn!(id, "delegate call env not set for instance {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
 
@@ -2534,7 +3021,7 @@ pub(super) mod delegate_secrets {
         let Some(key_src) =
             validate_and_compute_ptr(key_ptr, info.start_ptr, key_len as usize, info.mem_size)
         else {
-            tracing::error!("Memory bounds violation in delegate get_secret (key)");
+            guest_error!(id, "Memory bounds violation in delegate get_secret (key)");
             return error_codes::ERR_MEMORY_BOUNDS;
         };
         // SAFETY: `key_src` was validated by `validate_and_compute_ptr` to point to
@@ -2564,7 +3051,10 @@ pub(super) mod delegate_secrets {
             let Some(dst) =
                 validate_and_compute_ptr(out_ptr, info.start_ptr, secret_len, info.mem_size)
             else {
-                tracing::error!("Memory bounds violation in delegate get_secret (output)");
+                guest_error!(
+                    id,
+                    "Memory bounds violation in delegate get_secret (output)"
+                );
                 return error_codes::ERR_MEMORY_BOUNDS;
             };
             // SAFETY: `dst` was validated by `validate_and_compute_ptr` to point to
@@ -2614,11 +3104,12 @@ pub(super) mod delegate_secrets {
         use crate::wasm_runtime::secrets_store::{MAX_SECRET_KEY_BYTES, MAX_SECRET_VALUE_BYTES};
         let id = current_instance_id();
         if id == -1 {
-            tracing::warn!("delegate set_secret called outside process()");
+            guest_warn!(id, "delegate set_secret called outside process()");
             return error_codes::ERR_NOT_IN_PROCESS;
         }
         if key_len < 0 || val_len < 0 {
-            tracing::warn!(
+            guest_warn!(
+                id,
                 "delegate set_secret called with negative lengths: key_len={key_len}, val_len={val_len}"
             );
             return error_codes::ERR_INVALID_PARAM;
@@ -2626,7 +3117,8 @@ pub(super) mod delegate_secrets {
         if key_len as usize > MAX_SECRET_KEY_BYTES {
             static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             if let Some(total) = count_for_rate_limited_warn(&REFUSED) {
-                tracing::warn!(
+                guest_warn!(
+                    id,
                     key_len,
                     max_key = MAX_SECRET_KEY_BYTES,
                     refused_total = total,
@@ -2636,11 +3128,11 @@ pub(super) mod delegate_secrets {
             return error_codes::ERR_INVALID_PARAM;
         }
         let Some(info) = MEM_ADDR.get(&id) else {
-            tracing::warn!("instance mem space not recorded for {id}");
+            guest_warn!(id, "instance mem space not recorded for {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
         let Some(env) = DELEGATE_ENV.get(&id) else {
-            tracing::warn!("delegate call env not set for instance {id}");
+            guest_warn!(id, "delegate call env not set for instance {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
 
@@ -2648,7 +3140,7 @@ pub(super) mod delegate_secrets {
         let Some(key_src) =
             validate_and_compute_ptr(key_ptr, info.start_ptr, key_len as usize, info.mem_size)
         else {
-            tracing::error!("Memory bounds violation in delegate set_secret (key)");
+            guest_error!(id, "Memory bounds violation in delegate set_secret (key)");
             return error_codes::ERR_MEMORY_BOUNDS;
         };
         // SAFETY: `key_src` was validated by `validate_and_compute_ptr` to point to
@@ -2668,7 +3160,8 @@ pub(super) mod delegate_secrets {
             if stored.is_none_or(|stored| val_len as u64 > stored) {
                 static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if let Some(total) = count_for_rate_limited_warn(&REFUSED) {
-                    tracing::warn!(
+                    guest_warn!(
+                        id,
                         val_len,
                         max_value = MAX_SECRET_VALUE_BYTES,
                         refused_total = total,
@@ -2682,7 +3175,7 @@ pub(super) mod delegate_secrets {
         let Some(val_src) =
             validate_and_compute_ptr(val_ptr, info.start_ptr, val_len as usize, info.mem_size)
         else {
-            tracing::error!("Memory bounds violation in delegate set_secret (value)");
+            guest_error!(id, "Memory bounds violation in delegate set_secret (value)");
             return error_codes::ERR_MEMORY_BOUNDS;
         };
         // SAFETY: `val_src` was validated by `validate_and_compute_ptr` to point to
@@ -2694,7 +3187,10 @@ pub(super) mod delegate_secrets {
         if env.secret_reads_poisoned() {
             // A read failed earlier in this call and the delegate may have
             // taken it for absence; do not let it write on that belief (#5857).
-            tracing::error!("delegate set_secret refused: an earlier secret read failed");
+            guest_error!(
+                id,
+                "delegate set_secret refused: an earlier secret read failed"
+            );
             return error_codes::ERR_STORAGE_FAILED;
         }
         // A write changes what a read returns, so the read memo must go before
@@ -2729,7 +3225,7 @@ pub(super) mod delegate_secrets {
                             | SecretStoreError::DelegateQuotaExceeded { .. }
                     )
                 ) {
-                    tracing::error!("delegate set_secret failed: {e}");
+                    guest_error!(id, "delegate set_secret failed: {e}");
                 }
                 error_codes::ERR_STORAGE_FAILED
             }
@@ -2748,26 +3244,29 @@ pub(super) mod delegate_secrets {
     pub(crate) fn has_secret(key_ptr: i64, key_len: i32) -> i32 {
         let id = current_instance_id();
         if id == -1 {
-            tracing::warn!("delegate has_secret called outside process()");
+            guest_warn!(id, "delegate has_secret called outside process()");
             return error_codes::ERR_NOT_IN_PROCESS;
         }
         if key_len < 0 {
-            tracing::warn!("delegate has_secret called with negative key_len: {key_len}");
+            guest_warn!(
+                id,
+                "delegate has_secret called with negative key_len: {key_len}"
+            );
             return error_codes::ERR_INVALID_PARAM;
         }
         let Some(info) = MEM_ADDR.get(&id) else {
-            tracing::warn!("instance mem space not recorded for {id}");
+            guest_warn!(id, "instance mem space not recorded for {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
         let Some(env) = DELEGATE_ENV.get(&id) else {
-            tracing::warn!("delegate call env not set for instance {id}");
+            guest_warn!(id, "delegate call env not set for instance {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
 
         let Some(key_src) =
             validate_and_compute_ptr(key_ptr, info.start_ptr, key_len as usize, info.mem_size)
         else {
-            tracing::error!("Memory bounds violation in delegate has_secret");
+            guest_error!(id, "Memory bounds violation in delegate has_secret");
             return error_codes::ERR_MEMORY_BOUNDS;
         };
         // SAFETY: `key_src` was validated by `validate_and_compute_ptr` to point to
@@ -2806,26 +3305,29 @@ pub(super) mod delegate_secrets {
     pub(crate) fn remove_secret(key_ptr: i64, key_len: i32) -> i32 {
         let id = current_instance_id();
         if id == -1 {
-            tracing::warn!("delegate remove_secret called outside process()");
+            guest_warn!(id, "delegate remove_secret called outside process()");
             return error_codes::ERR_NOT_IN_PROCESS;
         }
         if key_len < 0 {
-            tracing::warn!("delegate remove_secret called with negative key_len: {key_len}");
+            guest_warn!(
+                id,
+                "delegate remove_secret called with negative key_len: {key_len}"
+            );
             return error_codes::ERR_INVALID_PARAM;
         }
         let Some(info) = MEM_ADDR.get(&id) else {
-            tracing::warn!("instance mem space not recorded for {id}");
+            guest_warn!(id, "instance mem space not recorded for {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
         let Some(env) = DELEGATE_ENV.get(&id) else {
-            tracing::warn!("delegate call env not set for instance {id}");
+            guest_warn!(id, "delegate call env not set for instance {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
 
         let Some(key_src) =
             validate_and_compute_ptr(key_ptr, info.start_ptr, key_len as usize, info.mem_size)
         else {
-            tracing::error!("Memory bounds violation in delegate remove_secret");
+            guest_error!(id, "Memory bounds violation in delegate remove_secret");
             return error_codes::ERR_MEMORY_BOUNDS;
         };
         // SAFETY: `key_src` was validated by `validate_and_compute_ptr` to point to
@@ -2834,7 +3336,10 @@ pub(super) mod delegate_secrets {
         let secret_id = SecretsId::new(key_bytes.to_vec());
 
         if env.secret_reads_poisoned() {
-            tracing::error!("delegate remove_secret refused: an earlier secret read failed");
+            guest_error!(
+                id,
+                "delegate remove_secret refused: an earlier secret read failed"
+            );
             return error_codes::ERR_STORAGE_FAILED;
         }
         let scope = env.secret_scope();
@@ -2850,7 +3355,7 @@ pub(super) mod delegate_secrets {
             Err(e) => {
                 // `SecretsStore::remove_secret` is Ok for an absent blob, so
                 // any error here is a real storage failure, not absence.
-                tracing::error!(
+                guest_error!(id,
                     delegate = %env.delegate_key,
                     secret_id = %secret_id,
                     error = %e,
@@ -2871,19 +3376,22 @@ pub(super) mod delegate_secrets {
     fn collect_list_secrets(prefix_ptr: i64, prefix_len: i32) -> Result<Vec<u8>, i32> {
         let id = current_instance_id();
         if id == -1 {
-            tracing::warn!("delegate list_secrets called outside process()");
+            guest_warn!(id, "delegate list_secrets called outside process()");
             return Err(error_codes::ERR_NOT_IN_PROCESS);
         }
         if prefix_len < 0 {
-            tracing::warn!("delegate list_secrets called with negative prefix_len: {prefix_len}");
+            guest_warn!(
+                id,
+                "delegate list_secrets called with negative prefix_len: {prefix_len}"
+            );
             return Err(error_codes::ERR_INVALID_PARAM);
         }
         let Some(info) = MEM_ADDR.get(&id) else {
-            tracing::warn!("instance mem space not recorded for {id}");
+            guest_warn!(id, "instance mem space not recorded for {id}");
             return Err(error_codes::ERR_NOT_IN_PROCESS);
         };
         let Some(env) = DELEGATE_ENV.get(&id) else {
-            tracing::warn!("delegate call env not set for instance {id}");
+            guest_warn!(id, "delegate call env not set for instance {id}");
             return Err(error_codes::ERR_NOT_IN_PROCESS);
         };
 
@@ -2897,7 +3405,10 @@ pub(super) mod delegate_secrets {
                 prefix_len as usize,
                 info.mem_size,
             ) else {
-                tracing::error!("Memory bounds violation in delegate list_secrets (prefix)");
+                guest_error!(
+                    id,
+                    "Memory bounds violation in delegate list_secrets (prefix)"
+                );
                 return Err(error_codes::ERR_MEMORY_BOUNDS);
             };
             // SAFETY: `prefix_src` was validated by `validate_and_compute_ptr`
@@ -2954,7 +3465,10 @@ pub(super) mod delegate_secrets {
         out_len: i32,
     ) -> i32 {
         if out_len < 0 {
-            tracing::warn!("delegate list_secrets called with negative out_len: {out_len}");
+            guest_warn!(
+                current_instance_id(),
+                "delegate list_secrets called with negative out_len: {out_len}"
+            );
             return error_codes::ERR_INVALID_PARAM;
         }
         let bytes = match collect_list_secrets(prefix_ptr, prefix_len) {
@@ -2975,13 +3489,16 @@ pub(super) mod delegate_secrets {
 
         let id = current_instance_id();
         let Some(info) = MEM_ADDR.get(&id) else {
-            tracing::warn!("instance mem space not recorded for {id}");
+            guest_warn!(id, "instance mem space not recorded for {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
         let Some(dst) =
             validate_and_compute_ptr(out_ptr, info.start_ptr, bytes.len(), info.mem_size)
         else {
-            tracing::error!("Memory bounds violation in delegate list_secrets (output)");
+            guest_error!(
+                id,
+                "Memory bounds violation in delegate list_secrets (output)"
+            );
             return error_codes::ERR_MEMORY_BOUNDS;
         };
         // SAFETY: `dst` was validated by `validate_and_compute_ptr` to point to
@@ -3022,28 +3539,35 @@ pub(super) mod delegate_contracts {
     pub(crate) fn local_contract_state_len_impl(id_ptr: i64, id_len: i32) -> i64 {
         let id = current_instance_id();
         if id == -1 {
-            tracing::warn!("delegate local_contract_state_len called outside process()");
+            guest_warn!(
+                id,
+                "delegate local_contract_state_len called outside process()"
+            );
             return contract_error_codes::ERR_NOT_IN_PROCESS as i64;
         }
         if id_len != 32 {
-            tracing::warn!(
+            guest_warn!(
+                id,
                 "delegate local_contract_state_len: expected 32-byte instance ID, got {id_len}"
             );
             return contract_error_codes::ERR_INVALID_PARAM as i64;
         }
         let Some(info) = MEM_ADDR.get(&id) else {
-            tracing::warn!("instance mem space not recorded for {id}");
+            guest_warn!(id, "instance mem space not recorded for {id}");
             return contract_error_codes::ERR_NOT_IN_PROCESS as i64;
         };
         let Some(env) = DELEGATE_ENV.get(&id) else {
-            tracing::warn!("delegate call env not set for instance {id}");
+            guest_warn!(id, "delegate call env not set for instance {id}");
             return contract_error_codes::ERR_NOT_IN_PROCESS as i64;
         };
 
         // Read the contract instance ID from WASM memory
         let Some(id_src) = validate_and_compute_ptr(id_ptr, info.start_ptr, 32, info.mem_size)
         else {
-            tracing::error!("Memory bounds violation in delegate local_contract_state_len");
+            guest_error!(
+                id,
+                "Memory bounds violation in delegate local_contract_state_len"
+            );
             return contract_error_codes::ERR_MEMORY_BOUNDS as i64;
         };
         // SAFETY: `id_src` was validated by `validate_and_compute_ptr` to point to
@@ -3070,7 +3594,7 @@ pub(super) mod delegate_contracts {
                 contract_error_codes::ERR_CONTRACT_NOT_FOUND as i64
             }
             Err(e) => {
-                tracing::error!(
+                guest_error!(id,
                     contract = %contract_id,
                     error = ?e,
                     "delegate local_contract_state: state store error"
@@ -3097,32 +3621,39 @@ pub(super) mod delegate_contracts {
     ) -> i64 {
         let id = current_instance_id();
         if id == -1 {
-            tracing::warn!("delegate local_contract_state called outside process()");
+            guest_warn!(id, "delegate local_contract_state called outside process()");
             return contract_error_codes::ERR_NOT_IN_PROCESS as i64;
         }
         if id_len != 32 {
-            tracing::warn!(
+            guest_warn!(
+                id,
                 "delegate local_contract_state: expected 32-byte instance ID, got {id_len}"
             );
             return contract_error_codes::ERR_INVALID_PARAM as i64;
         }
         if out_len < 0 {
-            tracing::warn!("delegate local_contract_state: negative out_len={out_len}");
+            guest_warn!(
+                id,
+                "delegate local_contract_state: negative out_len={out_len}"
+            );
             return contract_error_codes::ERR_INVALID_PARAM as i64;
         }
         let Some(info) = MEM_ADDR.get(&id) else {
-            tracing::warn!("instance mem space not recorded for {id}");
+            guest_warn!(id, "instance mem space not recorded for {id}");
             return contract_error_codes::ERR_NOT_IN_PROCESS as i64;
         };
         let Some(env) = DELEGATE_ENV.get(&id) else {
-            tracing::warn!("delegate call env not set for instance {id}");
+            guest_warn!(id, "delegate call env not set for instance {id}");
             return contract_error_codes::ERR_NOT_IN_PROCESS as i64;
         };
 
         // Read the contract instance ID from WASM memory
         let Some(id_src) = validate_and_compute_ptr(id_ptr, info.start_ptr, 32, info.mem_size)
         else {
-            tracing::error!("Memory bounds violation in delegate local_contract_state (id)");
+            guest_error!(
+                id,
+                "Memory bounds violation in delegate local_contract_state (id)"
+            );
             return contract_error_codes::ERR_MEMORY_BOUNDS as i64;
         };
         // SAFETY: `id_src` was validated by `validate_and_compute_ptr` to point to
@@ -3151,7 +3682,8 @@ pub(super) mod delegate_contracts {
                 let Some(dst) =
                     validate_and_compute_ptr(out_ptr, info.start_ptr, state_len, info.mem_size)
                 else {
-                    tracing::error!(
+                    guest_error!(
+                        id,
                         "Memory bounds violation in delegate local_contract_state (output)"
                     );
                     return contract_error_codes::ERR_MEMORY_BOUNDS as i64;
@@ -3178,7 +3710,7 @@ pub(super) mod delegate_contracts {
                 contract_error_codes::ERR_CONTRACT_NOT_FOUND as i64
             }
             Err(e) => {
-                tracing::error!(
+                guest_error!(id,
                     contract = %contract_id,
                     error = ?e,
                     "delegate local_contract_state: state store error"
@@ -3226,20 +3758,20 @@ pub(super) mod delegate_management {
     ) -> i32 {
         let id = current_instance_id();
         if id == -1 {
-            tracing::warn!("delegate create_delegate called outside process()");
+            guest_warn!(id, "delegate create_delegate called outside process()");
             return delegate_mgmt_error_codes::ERR_NOT_IN_PROCESS;
         }
 
         // Validate lengths
         if wasm_len < 0 || params_len < 0 {
-            tracing::warn!("delegate create_delegate: negative length");
+            guest_warn!(id, "delegate create_delegate: negative length");
             return delegate_mgmt_error_codes::ERR_INVALID_PARAM;
         }
         let wasm_len_usize = wasm_len as usize;
         let params_len_usize = params_len as usize;
 
         let Some(info) = MEM_ADDR.get(&id) else {
-            tracing::warn!("instance mem space not recorded for {id}");
+            guest_warn!(id, "instance mem space not recorded for {id}");
             return delegate_mgmt_error_codes::ERR_NOT_IN_PROCESS;
         };
         let start_ptr = info.start_ptr;
@@ -3250,7 +3782,10 @@ pub(super) mod delegate_management {
         let Some(wasm_src) =
             validate_and_compute_ptr(wasm_ptr, start_ptr, wasm_len_usize, mem_size)
         else {
-            tracing::error!("Memory bounds violation reading WASM bytes in create_delegate");
+            guest_error!(
+                id,
+                "Memory bounds violation reading WASM bytes in create_delegate"
+            );
             return delegate_mgmt_error_codes::ERR_MEMORY_BOUNDS;
         };
         // SAFETY: validated by validate_and_compute_ptr
@@ -3261,7 +3796,10 @@ pub(super) mod delegate_management {
             let Some(params_src) =
                 validate_and_compute_ptr(params_ptr, start_ptr, params_len_usize, mem_size)
             else {
-                tracing::error!("Memory bounds violation reading params in create_delegate");
+                guest_error!(
+                    id,
+                    "Memory bounds violation reading params in create_delegate"
+                );
                 return delegate_mgmt_error_codes::ERR_MEMORY_BOUNDS;
             };
             // SAFETY: validated by validate_and_compute_ptr
@@ -3272,7 +3810,10 @@ pub(super) mod delegate_management {
 
         // Read 32-byte cipher key
         let Some(cipher_src) = validate_and_compute_ptr(cipher_ptr, start_ptr, 32, mem_size) else {
-            tracing::error!("Memory bounds violation reading cipher in create_delegate");
+            guest_error!(
+                id,
+                "Memory bounds violation reading cipher in create_delegate"
+            );
             return delegate_mgmt_error_codes::ERR_MEMORY_BOUNDS;
         };
         let mut cipher_bytes = [0u8; 32];
@@ -3282,7 +3823,10 @@ pub(super) mod delegate_management {
 
         // Read 24-byte nonce
         let Some(nonce_src) = validate_and_compute_ptr(nonce_ptr, start_ptr, 24, mem_size) else {
-            tracing::error!("Memory bounds violation reading nonce in create_delegate");
+            guest_error!(
+                id,
+                "Memory bounds violation reading nonce in create_delegate"
+            );
             return delegate_mgmt_error_codes::ERR_MEMORY_BOUNDS;
         };
         let mut nonce_bytes = [0u8; 24];
@@ -3293,18 +3837,24 @@ pub(super) mod delegate_management {
         // Validate output buffers
         let Some(out_key_dst) = validate_and_compute_ptr(out_key_ptr, start_ptr, 32, mem_size)
         else {
-            tracing::error!("Memory bounds violation for out_key_ptr in create_delegate");
+            guest_error!(
+                id,
+                "Memory bounds violation for out_key_ptr in create_delegate"
+            );
             return delegate_mgmt_error_codes::ERR_MEMORY_BOUNDS;
         };
         let Some(out_hash_dst) = validate_and_compute_ptr(out_hash_ptr, start_ptr, 32, mem_size)
         else {
-            tracing::error!("Memory bounds violation for out_hash_ptr in create_delegate");
+            guest_error!(
+                id,
+                "Memory bounds violation for out_hash_ptr in create_delegate"
+            );
             return delegate_mgmt_error_codes::ERR_MEMORY_BOUNDS;
         };
 
         // Get the delegate env and perform creation
         let Some(env) = DELEGATE_ENV.get(&id) else {
-            tracing::warn!("delegate call env not set for instance {id}");
+            guest_warn!(id, "delegate call env not set for instance {id}");
             return delegate_mgmt_error_codes::ERR_NOT_IN_PROCESS;
         };
 
@@ -3325,30 +3875,36 @@ pub(super) mod delegate_management {
                 delegate_mgmt_error_codes::SUCCESS
             }
             Err(DelegateCreateError::DepthExceeded) => {
-                tracing::warn!("delegate create_delegate: depth limit exceeded");
+                guest_warn!(id, "delegate create_delegate: depth limit exceeded");
                 delegate_mgmt_error_codes::ERR_DEPTH_EXCEEDED
             }
             Err(DelegateCreateError::CreationsExceeded) => {
-                tracing::warn!("delegate create_delegate: per-call creation limit exceeded");
+                guest_warn!(
+                    id,
+                    "delegate create_delegate: per-call creation limit exceeded"
+                );
                 delegate_mgmt_error_codes::ERR_CREATIONS_EXCEEDED
             }
             Err(DelegateCreateError::NodeLimitExceeded) => {
-                tracing::warn!("delegate create_delegate: per-node creation limit exceeded");
+                guest_warn!(
+                    id,
+                    "delegate create_delegate: per-node creation limit exceeded"
+                );
                 delegate_mgmt_error_codes::ERR_NODE_LIMIT_EXCEEDED
             }
             Err(DelegateCreateError::InvalidWasm(msg)) => {
-                tracing::error!("delegate create_delegate: invalid WASM: {msg}");
+                guest_error!(id, "delegate create_delegate: invalid WASM: {msg}");
                 delegate_mgmt_error_codes::ERR_INVALID_WASM
             }
             Err(DelegateCreateError::InvalidParams(msg)) => {
                 static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if count_for_rate_limited_warn(&REFUSED).is_some() {
-                    tracing::warn!("delegate create_delegate: invalid parameters: {msg}");
+                    guest_warn!(id, "delegate create_delegate: invalid parameters: {msg}");
                 }
                 delegate_mgmt_error_codes::ERR_INVALID_PARAM
             }
             Err(DelegateCreateError::StoreFailed(msg)) => {
-                tracing::error!("delegate create_delegate: store failed: {msg}");
+                guest_error!(id, "delegate create_delegate: store failed: {msg}");
                 delegate_mgmt_error_codes::ERR_STORE_FAILED
             }
         }
@@ -3872,6 +4428,57 @@ mod secret_read_memo_tests {
         assert_eq!(len_res, error_codes::ERR_STORAGE_FAILED);
         assert_eq!(list_res, error_codes::ERR_STORAGE_FAILED);
         assert!(poisoned, "the failed enumeration must poison the call");
+    }
+
+    /// A guest looping on host calls after a disk fault produces one error
+    /// line (the transition into the poisoned state), not one per call.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_io_fault_is_logged_once_per_call_not_per_host_call() {
+        use crate::wasm_runtime::runtime::{InstanceInfo, Key};
+        const ID: i64 = 0x5857_0010;
+
+        let mut f = fixture().await;
+        let dk = delegate_key();
+        f.secret_store
+            .store_secret(
+                &dk,
+                &SecretsId::new(b"room:a".to_vec()),
+                SecretScope::Local,
+                Zeroizing::new(b"v".to_vec()),
+            )
+            .unwrap();
+        let reg_path = f.secret_store.key_registry_path(&dk, &SecretScope::Local);
+        let good = std::fs::read(&reg_path).unwrap();
+        std::fs::remove_file(&reg_path).unwrap();
+        std::fs::create_dir(&reg_path).unwrap();
+
+        // SAFETY: the env is moved into `DELEGATE_ENV` and removed again before
+        // `f` is dropped at the end of this test.
+        let env = unsafe { env_of(&mut f) };
+        MEM_ADDR.insert(ID, InstanceInfo::new(0, 0, Key::Delegate(dk.clone())));
+        DELEGATE_ENV.insert(ID, DelegateEnvSlot::new(env));
+        CURRENT_DELEGATE_INSTANCE.with(|c| c.set(ID));
+
+        let (logs, guard) = crate::util::test_log_capture::install();
+        for _ in 0..20 {
+            delegate_secrets::list_secrets_len(0, 0);
+        }
+        drop(guard);
+        let n = logs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("secret enumeration I/O failure"))
+            .count();
+
+        CURRENT_DELEGATE_INSTANCE.with(|c| c.set(-1));
+        DELEGATE_ENV.remove(&ID);
+        MEM_ADDR.remove(&ID);
+        std::fs::remove_dir(&reg_path).unwrap();
+        std::fs::write(&reg_path, good).unwrap();
+
+        assert_eq!(n, 1);
     }
 
     /// `remove_secret` host fn: a store failure is `ERR_STORAGE_FAILED`, not
@@ -4743,5 +5350,710 @@ mod validate_ptr_tests {
 
         log::info(test_id, 0, -1);
         log::info(test_id, 0, i32::MIN);
+    }
+    // ---- log budget -----------------------------------------------------
+
+    use std::time::Instant;
+
+    use freenet_stdlib::prelude::{CodeHash, ContractInstanceId, DelegateKey};
+    use log::{
+        FAIR_SHARE_LINES_PER_WINDOW, FAIR_SHARE_RESERVE_LINES_PER_WINDOW, LOG_WINDOW,
+        LOG_WINDOW_CAPACITY, LogState, LogWindow, MAX_LOG_LINES_PER_INVOCATION,
+        MAX_LOG_LINES_PER_WINDOW, MAX_LOG_LINES_PER_WINDOW_TOTAL, decide_in, info_at,
+    };
+
+    use crate::wasm_runtime::runtime::{InstanceInfo, Key};
+
+    fn delegate_key(b: u8) -> Key {
+        Key::Delegate(DelegateKey::new([b; 32], CodeHash::new([b; 32])))
+    }
+
+    fn contract_key(b: u8) -> Key {
+        Key::Contract(ContractInstanceId::new([b; 32]))
+    }
+
+    /// Records an instance in `MEM_ADDR` over `buf` and removes it on drop.
+    struct Recorded(InstanceId);
+    impl Recorded {
+        fn new(buf: &[u8], key: Key) -> Self {
+            let id = next_instance_id();
+            MEM_ADDR.insert(id, InstanceInfo::new(buf.as_ptr() as i64, buf.len(), key));
+            Self(id)
+        }
+    }
+    impl Drop for Recorded {
+        fn drop(&mut self) {
+            MEM_ADDR.remove(&self.0);
+        }
+    }
+
+    fn captured(f: impl FnOnce()) -> Vec<String> {
+        let (logs, guard) = crate::util::test_log_capture::install();
+        f();
+        drop(guard);
+        logs.lock().unwrap().clone()
+    }
+
+    fn count(lines: &[String], needle: &str) -> usize {
+        lines.iter().filter(|l| l.contains(needle)).count()
+    }
+
+    fn fresh_state(capacity: usize, t0: Instant) -> LogState {
+        LogState::with_capacity(capacity, t0)
+    }
+
+    #[test]
+    fn log_window_emits_at_most_budget_per_window_then_one_summary() {
+        let t0 = Instant::now();
+        let mut w = LogWindow::new(t0);
+        let extra = 50u32;
+        let emitted = (0..MAX_LOG_LINES_PER_WINDOW + extra)
+            .filter(|_| w.decide(t0, MAX_LOG_LINES_PER_WINDOW, false).0)
+            .count();
+        assert_eq!(emitted as u32, MAX_LOG_LINES_PER_WINDOW);
+        let (emit, summary) = w.decide(t0 + LOG_WINDOW, MAX_LOG_LINES_PER_WINDOW, false);
+        assert!(emit);
+        assert_eq!(summary, Some(u64::from(extra)));
+        assert_eq!(
+            w.decide(t0 + LOG_WINDOW, MAX_LOG_LINES_PER_WINDOW, false).1,
+            None
+        );
+    }
+
+    #[test]
+    fn guest_log_message_escapes_control_and_ambiguous_characters() {
+        let m = log::guest_log_message(
+            "a\nWARN forged\x1b[31m\tb\\c\u{2028}\u{202e}\u{2066}d".as_bytes(),
+            100,
+        );
+        assert!(
+            !m.chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{202e}' | '\u{2066}')),
+            "{m:?}"
+        );
+        assert!(m.contains("\\n") && m.contains("\\\\c"), "{m:?}");
+    }
+
+    #[test]
+    fn escaped_line_is_capped_at_the_byte_budget() {
+        let max = crate::wasm_runtime::error::MAX_GUEST_ERROR_TEXT_BYTES;
+        // 1 KiB of newlines escapes to 2 KiB; the cap applies after escaping.
+        let raw = vec![b'\n'; max];
+        let m = log::guest_log_message(&raw, max);
+        let marker = format!("... [truncated, {max} bytes total]");
+        assert!(m.ends_with(&marker), "{m:?}");
+        assert!(m.len() <= max + marker.len(), "{}", m.len());
+    }
+
+    #[test]
+    fn truncation_leaves_no_stray_replacement_character() {
+        let max = crate::wasm_runtime::error::MAX_GUEST_ERROR_TEXT_BYTES;
+        // Three-byte chars cut mid-sequence by the raw prefix bound.
+        let text = "\u{20AC}".repeat(max);
+        let raw = &text.as_bytes()[..max];
+        let m = log::guest_log_message(raw, text.len());
+        assert!(!m.contains('\u{FFFD}'), "{m:?}");
+        assert!(m.contains("[truncated"));
+    }
+
+    /// Calls `info_at` `calls` times on one recorded instance.
+    fn spam_info(state: &LogState, now: Instant, id: InstanceId, calls: u32, len: i32) {
+        for _ in 0..calls {
+            info_at(state, now, id, 0, len);
+        }
+    }
+
+    #[test]
+    fn one_invocation_is_capped_for_delegates_and_contracts() {
+        for (b, key) in [(0x11u8, delegate_key(0x11)), (0x12, contract_key(0x12))] {
+            let probe = format!("guest-log-invocation-probe-{b}");
+            let buf = probe.clone().into_bytes();
+            let t0 = Instant::now();
+            let state = fresh_state(LOG_WINDOW_CAPACITY, t0);
+            let rec = Recorded::new(&buf, key);
+            let lines = captured(|| {
+                spam_info(
+                    &state,
+                    t0,
+                    rec.0,
+                    MAX_LOG_LINES_PER_INVOCATION + 50,
+                    buf.len() as i32,
+                )
+            });
+            assert_eq!(
+                count(&lines, &probe) as u32,
+                MAX_LOG_LINES_PER_INVOCATION,
+                "key byte {b}"
+            );
+            assert_eq!(count(&lines, "invocation log budget"), 1);
+        }
+    }
+
+    #[test]
+    fn calls_past_the_invocation_budget_cost_one_counter_bump() {
+        let buf = b"x".to_vec();
+        let t0 = Instant::now();
+        let state = fresh_state(LOG_WINDOW_CAPACITY, t0);
+        let rec = Recorded::new(&buf, delegate_key(0x13));
+        MEM_ADDR
+            .get(&rec.0)
+            .unwrap()
+            .set_log_calls_for_test(MAX_LOG_LINES_PER_INVOCATION + 5);
+        let lines = captured(|| spam_info(&state, t0, rec.0, 1000, 1));
+        assert!(lines.is_empty(), "{lines:?}");
+        // The windows were never consulted: no key is tracked.
+        assert_eq!(state.tracked_keys(), 0);
+    }
+
+    #[test]
+    fn invalid_argument_diagnostics_share_the_budget() {
+        let buf = vec![0u8; 16];
+        let t0 = Instant::now();
+        let state = fresh_state(LOG_WINDOW_CAPACITY, t0);
+        let rec = Recorded::new(&buf, delegate_key(0x22));
+        let lines = captured(|| spam_info(&state, t0, rec.0, 1000, -1));
+        let n = count(&lines, "Invalid negative length in freenet_log::info");
+        assert_eq!(n as u32, MAX_LOG_LINES_PER_INVOCATION);
+    }
+
+    #[test]
+    fn total_budget_bounds_output_across_many_contracts() {
+        let t0 = Instant::now();
+        let state = fresh_state(4, t0);
+        // Each key stays within its fair share, so use more lines per key
+        // than the fair share to reach the total.
+        let per_key = FAIR_SHARE_LINES_PER_WINDOW + 5;
+        let keys = MAX_LOG_LINES_PER_WINDOW_TOTAL / per_key + 20;
+        let n = (0..keys)
+            .flat_map(|k| (0..per_key).map(move |_| format!("c{k}")))
+            .filter(|k| decide_in(&state, t0, k).emit)
+            .count() as u32;
+        assert!(n >= MAX_LOG_LINES_PER_WINDOW_TOTAL, "{n}");
+        // Over the total only by fair-share lines, bounded by the reserve.
+        assert!(
+            n <= MAX_LOG_LINES_PER_WINDOW_TOTAL + FAIR_SHARE_RESERVE_LINES_PER_WINDOW,
+            "{n}"
+        );
+    }
+
+    #[test]
+    fn a_quiet_key_still_logs_while_the_total_is_exhausted() {
+        let t0 = Instant::now();
+        let state = fresh_state(LOG_WINDOW_CAPACITY, t0);
+        // Ten noisy keys at their per-key limit exhaust the total.
+        for k in 0..11 {
+            for _ in 0..MAX_LOG_LINES_PER_WINDOW {
+                decide_in(&state, t0, &format!("noisy{k}"));
+            }
+        }
+        // Total is spent: a key past its fair share is refused...
+        let mut noisy = 0;
+        for _ in 0..FAIR_SHARE_LINES_PER_WINDOW + 5 {
+            noisy += u32::from(decide_in(&state, t0, "noisy-late").emit);
+        }
+        assert_eq!(noisy, FAIR_SHARE_LINES_PER_WINDOW);
+        // ...but a quiet key is never refused within its share.
+        for i in 0..FAIR_SHARE_LINES_PER_WINDOW {
+            assert!(decide_in(&state, t0, "quiet").emit, "line {i}");
+        }
+    }
+
+    #[test]
+    fn window_table_holds_the_production_capacity_and_evicts_the_coldest() {
+        let t0 = Instant::now();
+        let state = LogState::with_capacity(LOG_WINDOW_CAPACITY, t0);
+        assert_eq!(state.capacity(), 1024);
+        decide_in(&state, t0, "hot");
+        for i in 0..LOG_WINDOW_CAPACITY - 1 {
+            decide_in(&state, t0, &format!("c{i}"));
+            // keep "hot" recently used
+            decide_in(&state, t0, "hot");
+        }
+        // One more distinct key evicts the coldest, never the hot one.
+        decide_in(&state, t0, "newcomer");
+        assert_eq!(state.tracked_keys(), LOG_WINDOW_CAPACITY);
+        // "hot" kept its window: its emitted count continued (not reset).
+        let before = (0..MAX_LOG_LINES_PER_WINDOW)
+            .filter(|_| decide_in(&state, t0, "hot").emit)
+            .count() as u32;
+        assert!(before < MAX_LOG_LINES_PER_WINDOW, "hot key lost its window");
+        // "c0" was the coldest: evicted, so it restarts with a fresh window.
+        let fresh = (0..MAX_LOG_LINES_PER_WINDOW)
+            .filter(|_| decide_in(&state, t0, "c0").emit)
+            .count() as u32;
+        assert_eq!(fresh, MAX_LOG_LINES_PER_WINDOW);
+    }
+
+    #[test]
+    fn eviction_reports_the_evicted_keys_pending_summary() {
+        let t0 = Instant::now();
+        let state = fresh_state(2, t0);
+        for _ in 0..MAX_LOG_LINES_PER_WINDOW + 7 {
+            decide_in(&state, t0, "a");
+        }
+        decide_in(&state, t0, "b");
+        let out = decide_in(&state, t0, "c");
+        assert_eq!(out.summaries, vec![("a".to_owned(), 7)]);
+    }
+
+    #[test]
+    fn a_new_window_for_any_key_reports_every_ended_window() {
+        let t0 = Instant::now();
+        let state = fresh_state(LOG_WINDOW_CAPACITY, t0);
+        for _ in 0..MAX_LOG_LINES_PER_WINDOW + 3 {
+            decide_in(&state, t0, "idle-after-burst");
+        }
+        // The burst key never logs again; another key's later call reports it.
+        let out = decide_in(&state, t0 + LOG_WINDOW, "other");
+        assert!(
+            out.summaries.contains(&("idle-after-burst".to_owned(), 3)),
+            "{:?}",
+            out.summaries
+        );
+        // Reported once.
+        assert!(
+            decide_in(&state, t0 + LOG_WINDOW * 3, "other")
+                .summaries
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_total_summary_is_reported_without_an_emitting_call() {
+        let t0 = Instant::now();
+        let state = fresh_state(LOG_WINDOW_CAPACITY, t0);
+        for k in 0..MAX_LOG_LINES_PER_WINDOW_TOTAL / MAX_LOG_LINES_PER_WINDOW + 3 {
+            for _ in 0..MAX_LOG_LINES_PER_WINDOW + 30 {
+                decide_in(&state, t0, &format!("k{k}"));
+            }
+        }
+        let out = decide_in(&state, t0 + LOG_WINDOW, "later");
+        assert!(out.summaries.iter().any(|(k, n)| k == "*" && *n > 0));
+    }
+
+    /// Summary emission through the real `info_at` path.
+    #[test]
+    fn info_reports_the_summary_when_the_next_window_starts() {
+        let buf = b"summary-probe".to_vec();
+        let t0 = Instant::now();
+        let state = fresh_state(LOG_WINDOW_CAPACITY, t0);
+        // Several short invocations so the invocation cap does not bind.
+        let lines = captured(|| {
+            let mut sent = 0;
+            while sent < MAX_LOG_LINES_PER_WINDOW + 40 {
+                let rec = Recorded::new(&buf, delegate_key(0x33));
+                let n = (MAX_LOG_LINES_PER_WINDOW + 40 - sent).min(MAX_LOG_LINES_PER_INVOCATION);
+                spam_info(&state, t0, rec.0, n, buf.len() as i32);
+                sent += n;
+            }
+            let rec = Recorded::new(&buf, delegate_key(0x33));
+            spam_info(&state, t0 + LOG_WINDOW, rec.0, 1, buf.len() as i32);
+        });
+        assert_eq!(
+            count(&lines, "summary-probe") as u32,
+            MAX_LOG_LINES_PER_WINDOW + 1
+        );
+        assert_eq!(count(&lines, "suppressed in the previous 1s window: 40"), 1);
+    }
+
+    #[test]
+    fn count_log_call_saturates() {
+        let info = InstanceInfo::new(1, 1, delegate_key(0x44));
+        info.set_log_calls_for_test(u32::MAX - 1);
+        assert_eq!(info.count_log_call(), u32::MAX);
+        assert_eq!(info.count_log_call(), u32::MAX);
+        assert_eq!(info.count_log_call(), u32::MAX);
+    }
+
+    // ---- every guest-triggerable host diagnostic is budgeted ------------
+
+    #[test]
+    fn looping_bad_rand_and_time_calls_are_bounded() {
+        let buf = vec![0u8; 16];
+        let rec = Recorded::new(&buf, delegate_key(0x51));
+        let lines = captured(|| {
+            log::with_private_state(|| {
+                for _ in 0..1000 {
+                    // Out of bounds of the 16-byte memory.
+                    rand::rand_bytes(rec.0, 1 << 20, 8);
+                    time::utc_now(rec.0, 1 << 20);
+                }
+            })
+        });
+        let n = count(
+            &lines,
+            "Memory bounds violation in freenet_rand::rand_bytes",
+        ) + count(&lines, "Memory bounds violation in freenet_time::utc_now");
+        assert!(n > 0);
+        assert_eq!(n as u32, MAX_LOG_LINES_PER_INVOCATION);
+    }
+
+    /// Calls with no instance share one bucket.
+    #[test]
+    fn looping_unset_id_calls_are_bounded() {
+        let lines = captured(|| {
+            log::with_private_state(|| {
+                for _ in 0..1000 {
+                    rand::rand_bytes(-1, 0, 8);
+                }
+            })
+        });
+        let n = count(
+            &lines,
+            "freenet_rand::rand_bytes called with unset module id",
+        );
+        assert_eq!(n as u32, MAX_LOG_LINES_PER_WINDOW);
+    }
+
+    #[test]
+    fn looping_pointer_validation_failures_in_delegate_functions_are_bounded() {
+        let buf = vec![0u8; 16];
+        let rec = Recorded::new(&buf, delegate_key(0x52));
+        // A delegate env is needed to get past the env check to the pointer
+        // validation; without one the call reports "env not set", which is
+        // also a guest-triggerable diagnostic and must be bounded.
+        let lines = captured(|| {
+            log::with_private_state(|| {
+                CURRENT_DELEGATE_INSTANCE.with(|c| c.set(rec.0));
+                for _ in 0..1000 {
+                    delegate_secrets::get_secret_len(0, -1);
+                }
+                CURRENT_DELEGATE_INSTANCE.with(|c| c.set(-1));
+            })
+        });
+        let n = count(&lines, "negative key_len");
+        assert!(n > 0);
+        assert_eq!(n as u32, MAX_LOG_LINES_PER_INVOCATION);
+    }
+
+    #[test]
+    fn looping_create_delegate_refusals_are_bounded() {
+        let buf = vec![0u8; 16];
+        let rec = Recorded::new(&buf, delegate_key(0x53));
+        let lines = captured(|| {
+            log::with_private_state(|| {
+                CURRENT_DELEGATE_INSTANCE.with(|c| c.set(rec.0));
+                for _ in 0..1000 {
+                    delegate_management::create_delegate_impl(0, -1, 0, 0, 0, 0, 0, 0);
+                }
+                CURRENT_DELEGATE_INSTANCE.with(|c| c.set(-1));
+            })
+        });
+        let n = count(&lines, "create_delegate: negative length");
+        assert_eq!(n as u32, MAX_LOG_LINES_PER_INVOCATION);
+    }
+
+    #[test]
+    fn looping_calls_outside_process_are_bounded() {
+        let lines = captured(|| {
+            log::with_private_state(|| {
+                for _ in 0..1000 {
+                    delegate_context::context_len();
+                }
+            })
+        });
+        let n = count(&lines, "context_len called outside process()");
+        assert_eq!(n as u32, MAX_LOG_LINES_PER_WINDOW);
+    }
+
+    /// The node ceiling holds however many keys are used: fair-share lines
+    /// draw on a bounded reserve, not on the key count.
+    #[test]
+    fn many_distinct_keys_cannot_exceed_the_node_ceiling() {
+        let t0 = Instant::now();
+        let state = fresh_state(LOG_WINDOW_CAPACITY, t0);
+        let ceiling = MAX_LOG_LINES_PER_WINDOW_TOTAL + FAIR_SHARE_RESERVE_LINES_PER_WINDOW;
+        let emitted = (0..5000)
+            .flat_map(|k| (0..FAIR_SHARE_LINES_PER_WINDOW + 1).map(move |_| format!("key{k}")))
+            .filter(|k| decide_in(&state, t0, k).emit)
+            .count() as u32;
+        assert_eq!(emitted, ceiling);
+    }
+
+    /// Callers with no instance record are dropped before any lock or
+    /// allocation once the shared bucket's window is used.
+    #[test]
+    fn shared_buckets_drop_past_the_bound_without_locking() {
+        for id in [-1i64, 987_654_321] {
+            let t0 = Instant::now();
+            let state = std::sync::Arc::new(fresh_state(LOG_WINDOW_CAPACITY, t0));
+            let allowed = (0..MAX_LOG_LINES_PER_WINDOW + 50)
+                .filter(|_| log::allowed_at(&state, t0, id))
+                .count() as u32;
+            assert_eq!(allowed, MAX_LOG_LINES_PER_WINDOW, "id {id}");
+            // With the key table locked, further calls must still return:
+            // they may not take any lock.
+            let held = state.windows_lock_for_test();
+            let (done, done_rx) = std::sync::mpsc::channel();
+            let worker_state = state.clone();
+            let worker = std::thread::spawn(move || {
+                let n = (0..10_000)
+                    .filter(|_| log::allowed_at(&worker_state, t0, id))
+                    .count();
+                done.send(n).unwrap();
+            });
+            let got = done_rx.recv_timeout(std::time::Duration::from_secs(10));
+            if got.is_err() {
+                // The worker is stuck on the lock we hold.
+                std::mem::forget(held);
+                panic!("calls past the bound took a lock (id {id})");
+            }
+            assert_eq!(got.unwrap(), 0);
+            drop(held);
+            worker.join().unwrap();
+            // The dropped lines are reported when the next window starts.
+            let lines = captured(|| {
+                log::allowed_at(&state, t0 + LOG_WINDOW, id);
+            });
+            assert_eq!(
+                count(&lines, "suppressed in the previous 1s window: 10050"),
+                1,
+                "id {id}: {lines:?}"
+            );
+        }
+    }
+
+    /// Summaries from key churn are bounded too.
+    #[test]
+    fn summary_lines_are_bounded_under_key_churn() {
+        use log::{MAX_SUMMARY_LINES_PER_WINDOW, SUMMARY_OVERFLOW_SLACK};
+        let t0 = Instant::now();
+        let state = fresh_state(4, t0);
+        let mut summaries = 0u32;
+        for k in 0..300 {
+            for _ in 0..MAX_LOG_LINES_PER_WINDOW + 1 {
+                summaries += decide_in(&state, t0, &format!("churn{k}")).summaries.len() as u32;
+            }
+        }
+        assert!(
+            summaries > 0 && summaries <= MAX_SUMMARY_LINES_PER_WINDOW + SUMMARY_OVERFLOW_SLACK,
+            "{summaries}"
+        );
+    }
+
+    /// A reader holding a guard on an entry can still take another while a
+    /// writer waits on the same shard: `allowed` must return, not deadlock.
+    #[test]
+    fn allowed_does_not_deadlock_behind_a_waiting_writer() {
+        use std::sync::mpsc;
+        let buf = vec![0u8; 8];
+        let rec = Recorded::new(&buf, delegate_key(0x61));
+        let id = rec.0;
+        let held = MEM_ADDR.get(&id).expect("recorded");
+        let (writer_started, started_rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            writer_started.send(()).unwrap();
+            // Blocks until the read guard above is dropped.
+            drop(MEM_ADDR.get_mut(&id));
+        });
+        started_rx.recv().unwrap();
+        // Give the writer time to reach its wait.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let (done, done_rx) = mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            // Same-thread reentrancy is what the host functions do; this
+            // thread takes its own read guard first.
+            let _g = MEM_ADDR.get(&id);
+            log::with_private_state(|| log::allowed(id));
+            done.send(()).unwrap();
+        });
+        let finished = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .is_ok();
+        // Fail without joining: a blocked caller never releases its guard, so
+        // the writer would never finish either.
+        if !finished {
+            // `rec`'s drop would block on the guard the stuck caller holds.
+            std::mem::forget(rec);
+            panic!("`allowed` blocked behind a waiting writer");
+        }
+        drop(held);
+        writer.join().unwrap();
+        caller.join().unwrap();
+    }
+
+    /// Source pin: inside the host-function code (from the `DelegateCallEnv`
+    /// methods to the first test module) every `warn!`, `error!`, `info!` or
+    /// `event!` invocation, however it is spelled, must be listed here with
+    /// its reason, or be the budgeted `guest_warn!` / `guest_error!`. The scan
+    /// matches an allowlist fragment only inside that macro's own argument
+    /// list. It cannot see callees in other files (store, engine, ...): their
+    /// guest-triggerable diagnostics need their own bound, e.g. the
+    /// power-of-two counters in `secrets_store`.
+    #[test]
+    fn host_diagnostics_go_through_the_budget() {
+        /// (fragment of the macro's arguments, reason it may bypass the budget)
+        const ALLOWED: &[(&str, &str)] = &[
+            (
+                "freenet_log::info called with unset module id",
+                "inside `info_at`, after the `allowed_at` decision for this call",
+            ),
+            (
+                "Invalid negative length in freenet_log::info",
+                "inside `info_at`, after the `allowed_at` decision for this call",
+            ),
+            (
+                "Memory bounds violation in freenet_log::info",
+                "inside `info_at`, after the `allowed_at` decision for this call",
+            ),
+            (
+                "\"{msg}\"",
+                "the guest log line itself, inside `info_at` after the decision",
+            ),
+            (
+                "contract log lines suppressed in the previous",
+                "the budget's own summary line, at most one per key per window",
+            ),
+            (
+                "invocation log budget of",
+                "the budget's own notice, one per invocation, itself budgeted",
+            ),
+            (
+                "$($arg)+",
+                "the bodies of `guest_warn!` / `guest_error!`, after the budget check",
+            ),
+            (
+                "secret read I/O failure",
+                "logged once, on the transition into the poisoned state",
+            ),
+            (
+                "secret enumeration I/O failure",
+                "logged once, on the transition into the poisoned state",
+            ),
+            (
+                "Delegate created child delegate",
+                "bounded by the per-call, depth and per-node creation limits",
+            ),
+            (
+                "ContractClockGuard dropped",
+                "node-internal misuse of a host-side guard, not guest-reachable",
+            ),
+        ];
+        const LEVELS: &[&str] = &["warn", "error", "info", "event"];
+
+        /// The text inside the delimiters that follow `at` (just past the `!`),
+        /// skipping string literals. `None` if there is no delimiter.
+        fn macro_args(src: &str, at: usize) -> Option<&str> {
+            let rest = &src[at..];
+            let open = rest.trim_start();
+            let skipped = rest.len() - open.len();
+            let first = open.chars().next()?;
+            if !matches!(first, '(' | '[' | '{') {
+                return None;
+            }
+            let (mut depth, mut in_str, mut escaped) = (0i32, false, false);
+            for (i, c) in open.char_indices() {
+                if in_str {
+                    match (escaped, c) {
+                        (true, _) => escaped = false,
+                        (false, '\\') => escaped = true,
+                        (false, '"') => in_str = false,
+                        _ => {}
+                    }
+                    continue;
+                }
+                match c {
+                    '"' => in_str = true,
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(&src[at + skipped + 1..at + skipped + i]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        fn offenders(region: &str, allowed: &[(&str, &str)]) -> Vec<String> {
+            let mut bad = Vec::new();
+            for level in LEVELS {
+                let needle = format!("{level}!");
+                for (at, _) in region.match_indices(&needle) {
+                    let line_start = region[..at].rfind('\n').map_or(0, |i| i + 1);
+                    if region[line_start..at].contains("//") {
+                        continue;
+                    }
+                    // Part of a longer identifier (`guest_warn!`): not this macro.
+                    if region[..at]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+                    {
+                        continue;
+                    }
+                    let args = macro_args(region, at + needle.len()).unwrap_or("");
+                    if !allowed.iter().any(|(frag, _)| args.contains(frag)) {
+                        bad.push(format!("{level}!({args:.80})"));
+                    }
+                }
+            }
+            // An import that could rename a logging macro hides later uses.
+            for line in region.lines() {
+                let t = line.trim_start();
+                if t.starts_with("use ")
+                    && (t.contains("tracing") || t.contains("log::"))
+                    && LEVELS.iter().any(|l| t.contains(l))
+                {
+                    bad.push(t.to_owned());
+                }
+            }
+            bad
+        }
+
+        // Self-check: every bypass form is flagged; a listed message is
+        // accepted only inside the macro's own arguments.
+        let forms = [
+            "fn f() { tracing::warn!(\"x\"); }",
+            "fn f() { tracing::error!(\"x\"); }",
+            "fn f() { tracing::info!(\"x\"); }",
+            "fn f() { tracing::event!(tracing::Level::WARN, \"x\"); }",
+            "fn f() { log::warn!(\"x\"); }",
+            "fn f() { warn!(\"x\"); }",
+            "fn f() { warn!{\"x\"}; }",
+            "fn f() { warn![\"x\"]; }",
+            "use tracing::warn as w;\nfn f() {}",
+            "use tracing::{error, info};\nfn f() {}",
+            // Allowlisted text outside the arguments does not excuse it.
+            "fn f() { tracing::warn!(\"x\"); let _ = \"ContractClockGuard dropped\"; }",
+            "fn f() { tracing::warn!(\"x\", y = ((\"a\"))); // ContractClockGuard dropped\n}",
+        ];
+        for form in forms {
+            assert!(
+                !offenders(form, ALLOWED).is_empty(),
+                "the scan missed: {form}"
+            );
+        }
+        for ok in [
+            "fn f() { tracing::error!(\"ContractClockGuard dropped on a thread\"); }",
+            "fn f() { guest_warn!(id, \"x\"); guest_error!(id, \"y\"); }",
+            "fn f() { // tracing::warn!(\"commented\")\n tracing::debug!(\"d\"); }",
+        ] {
+            assert!(offenders(ok, ALLOWED).is_empty(), "false positive: {ok}");
+        }
+
+        let src = include_str!("native_api.rs");
+        let start = src
+            .find("impl DelegateCallEnv {")
+            .expect("host-function region start");
+        let end = src
+            .find("mod delegate_context_store_tests")
+            .expect("host-function region end");
+        assert!(start < end);
+        let region = &src[start..end];
+        assert!(
+            region.contains("fn validate_and_compute_ptr("),
+            "the region must cover the pointer validation helper"
+        );
+        let bad = offenders(region, ALLOWED);
+        assert!(
+            bad.is_empty(),
+            "guest-triggerable diagnostics must use guest_warn!/guest_error!: {bad:#?}"
+        );
+        // The budgeted macros are actually used in the region.
+        assert!(region.matches("guest_warn!(").count() > 20);
+        assert!(region.matches("guest_error!(").count() > 10);
     }
 }
