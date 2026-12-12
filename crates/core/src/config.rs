@@ -5633,7 +5633,7 @@ pub const LEGACY_TELEMETRY_ENDPOINT: &str = "http://nova.locut.us:4318";
 
 #[derive(clap::Parser, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TelemetryArgs {
-    /// Send telemetry to help improve Freenet. On by default during alpha.
+    /// Send telemetry to help improve Freenet. On by default.
     /// It covers operation timing and network topology. Contract content is
     /// never included.
     ///
