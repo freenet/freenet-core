@@ -2138,7 +2138,7 @@ pub(super) mod log {
     }
 
     static LOG_STATE: LazyLock<LogState> =
-        LazyLock::new(|| LogState::with_capacity(LOG_WINDOW_CAPACITY, std::time::Instant::now()));
+        LazyLock::new(|| LogState::with_capacity(LOG_WINDOW_CAPACITY, log_now()));
 
     /// The outcome of one decision: whether to emit the line, and the dropped
     /// line counts to report (`(key, lines)`; the key `*` is the total).
@@ -2307,20 +2307,28 @@ pub(super) mod log {
         r
     }
 
+    /// The current time for the log budget, from the crate's time source.
+    fn log_now() -> std::time::Instant {
+        use crate::util::time_source::TimeSource;
+        crate::util::time_source::InstantTimeSrc::new()
+            .now()
+            .into_std()
+    }
+
     /// [`allowed_at`] against the process-wide state, at the current time.
     pub(crate) fn allowed(id: i64) -> bool {
         #[cfg(test)]
         if let Some(state) = TEST_STATE.with(|c| c.borrow().clone()) {
-            return allowed_at(&state, std::time::Instant::now(), id);
+            return allowed_at(&state, log_now(), id);
         }
-        allowed_at(&LOG_STATE, std::time::Instant::now(), id)
+        allowed_at(&LOG_STATE, log_now(), id)
     }
 
     // TODO: this API right now is just a patch, ideally we want to impl a tracing subscriber
     // that can be used in wasm and that under the hood will just pass data to the host via
     // functions like this in a structured way
     pub(crate) fn info(id: i64, ptr: i64, len: i32) {
-        info_at(&LOG_STATE, std::time::Instant::now(), id, ptr, len);
+        info_at(&LOG_STATE, log_now(), id, ptr, len);
     }
 
     pub(super) fn info_at(state: &LogState, now: std::time::Instant, id: i64, ptr: i64, len: i32) {
