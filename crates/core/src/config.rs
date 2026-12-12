@@ -267,7 +267,7 @@ pub struct ConfigArgs {
     /// short); no outcome changes. `enforce` refuses what the check refuses.
     /// Delegate code is covered in `enforce` only on a node run with
     /// `--hosted-mode`. `enforce` needs a service memory limit of at least about
-    /// 2.34 to 2.78 GiB, depending on active compile threads (~2.49 GiB on
+    /// 2.35 to 2.78 GiB, depending on active compile threads (~2.49 GiB on
     /// standard 2-core service units), or none: on a smaller limit the node
     /// cannot spare a worker beside its own memory, the startup check marks
     /// isolation degraded, and compiles are not checked. Linux only; other
@@ -5435,7 +5435,7 @@ pub enum OtelAuthMode {
 /// decided, without changing any outcome. `off` compiles without the check.
 /// Linux only; other platforms behave as `off`.
 ///
-/// `enforce` needs a service memory limit of at least about 2.34 to 2.78 GiB,
+/// `enforce` needs a service memory limit of at least about 2.35 to 2.78 GiB,
 /// depending on active compile threads (~2.49 GiB on standard 2-core service
 /// units), or none.
 /// Under a smaller limit the startup probe marks isolation degraded and the

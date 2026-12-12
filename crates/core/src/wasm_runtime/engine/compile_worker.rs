@@ -49,7 +49,7 @@
 //! a chosen mode is degraded.
 //!
 //! The probe judges the node at the larger of its current memory and 1.5 GiB,
-//! so `enforce` needs a service memory limit of at least about 2.34 to 2.78 GiB,
+//! so `enforce` needs a service memory limit of at least about 2.35 to 2.78 GiB,
 //! depending on active compile threads (1.5 GiB plus the 624 to 1020 MiB
 //! thread-scaled worker floor within 90% of the limit; ~2.49 GiB on standard
 //! `CPUQuota=200%` service units), or none. At runtime,

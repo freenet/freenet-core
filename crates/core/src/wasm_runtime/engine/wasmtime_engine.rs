@@ -328,6 +328,9 @@ pub(crate) const MAX_COMPILE_THREADS: usize = 4;
 /// the worker's `RLIMIT_DATA` floor was sized for. [`compile_threads`] never
 /// exceeds it, so a CPU quota or affinity that rises after the node started
 /// cannot give a worker more threads than its memory cap covers.
+/// Internal: the launcher writes it after clearing the worker's environment.
+/// Set on the node itself, it only lowers the node's own compile pool and the
+/// floor sized from it, so it cannot make a worker outgrow its cap.
 pub(crate) const COMPILE_THREADS_CAP_ENV: &str = "FNCW_COMPILE_THREADS";
 
 /// Threads of the pool every compile runs on: the cores, at most 4 (and at
