@@ -70,8 +70,12 @@
 //!   optimizer folds) to 5-25% more on the rest (one noisy 4-thread run of the
 //!   if/else module read 40% more). Peak VmData on the four measured was within
 //!   1%. The costliest took 11 s CPU at `Speed` against the worker's 30 s cap,
-//!   and the largest VmData peak was 366 MiB at `Speed` (370 MiB at `None`)
-//!   against its 624 MiB floor (`compile_worker::caps`).
+//!   and the largest VmData peak was 366 MiB at `Speed` (370 MiB at `None`).
+//!   That figure was recorded in #6691 without the build or allocator, and it
+//!   is not the floor's basis: the shipped `x86_64-unknown-linux-musl` build
+//!   with mimalloc peaks at 645 MiB `RLIMIT_DATA` with 4 compile threads on the
+//!   heaviest deployed artifact (#6660), and the worker data floor
+//!   (`compile_worker::caps`) is sized from that.
 //!
 //! Security: `Speed` is the configuration wasmtime ships by default and fuzzes
 //! most. Contracts keep explicit bounds checks under a 256 MiB reservation,
@@ -317,14 +321,34 @@ fn compile_coalesced(
     })
 }
 
-/// Threads of the pool every compile runs on: the cores, at most 4. wasmtime
-/// compiles a module's functions in parallel and each thread holds one
-/// function's compiler state, so the pool size, not the machine's core count,
-/// bounds the compiler's working memory.
+/// Maximum number of threads in the compile pool.
+pub(crate) const MAX_COMPILE_THREADS: usize = 4;
+
+/// Environment variable the compile-worker launcher sets to the thread count
+/// the worker's `RLIMIT_DATA` floor was sized for. [`compile_threads`] never
+/// exceeds it, so a CPU quota or affinity that rises after the node started
+/// cannot give a worker more threads than its memory cap covers.
+/// Internal: the launcher writes it after clearing the worker's environment.
+/// Set on the node itself, it only lowers the node's own compile pool and the
+/// floor sized from it, so it cannot make a worker outgrow its cap.
+pub(crate) const COMPILE_THREADS_CAP_ENV: &str = "FNCW_COMPILE_THREADS";
+
+/// Threads of the pool every compile runs on: the cores, at most 4 (and at
+/// most [`COMPILE_THREADS_CAP_ENV`] when that is set, as it is in compile
+/// workers). wasmtime compiles a module's functions in parallel and each
+/// thread holds one function's compiler state, so the pool size, not the
+/// machine's core count, bounds the compiler's working memory.
 pub(crate) fn compile_threads() -> usize {
-    std::thread::available_parallelism()
+    let cores = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
-        .clamp(1, 4)
+        .clamp(1, MAX_COMPILE_THREADS);
+    match std::env::var(COMPILE_THREADS_CAP_ENV)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        Some(cap) => cores.min(cap.max(1)),
+        None => cores,
+    }
 }
 
 /// The pool all compiles share, or why it could not be started.

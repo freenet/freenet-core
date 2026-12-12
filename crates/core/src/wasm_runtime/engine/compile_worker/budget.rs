@@ -330,9 +330,13 @@ mod tests {
 
     #[test]
     fn a_waiter_gets_the_memory_when_a_worker_ends() {
-        let rss = Arc::new(AtomicU64::new(GIB));
+        // Headroom midway between the floor and the ceiling: enough for one
+        // worker, which takes all of it, and too little for a second, which
+        // must wait until it ends. Derived, so a floor change cannot break it.
+        let p = Policy::default();
+        let headroom = (p.data_floor + p.data_ceiling) / 2;
+        let rss = Arc::new(AtomicU64::new(caps::usable(2 * GIB) - headroom));
         let b = budget(2 * GIB, &rss, 2);
-        // Headroom 0.8 GiB: one worker fits at the headroom.
         let first = b.acquire_worker(SHORT).expect("granted");
         let b2 = b.clone();
         let waiter = std::thread::spawn(move || b2.acquire_worker(Duration::from_secs(10)));
@@ -342,7 +346,7 @@ mod tests {
             .join()
             .unwrap()
             .expect("granted after the first ended");
-        assert!(got.bytes() >= Policy::default().data_floor);
+        assert!(got.bytes() >= p.data_floor);
     }
 
     #[test]
@@ -355,5 +359,44 @@ mod tests {
         // In-process reservations are not counted as workers.
         assert!(b.acquire_in_process(GIB, SHORT).is_ok());
         drop((a, c));
+    }
+
+    #[test]
+    fn memory_budget_enforces_thread_scaled_floor() {
+        use crate::wasm_runtime::engine::wasmtime_engine::MAX_COMPILE_THREADS;
+
+        let limit = 2 * GIB;
+        let usable = caps::usable(limit);
+        let make = |threads, node_rss| {
+            MemoryBudget::new(
+                Policy::for_threads(threads),
+                2,
+                Arc::new(move || HostLimits {
+                    memory_limit: limit,
+                    node_rss,
+                    cores: None,
+                    limit_unreadable: false,
+                }),
+            )
+        };
+        for threads in 1..=MAX_COMPILE_THREADS {
+            let floor = caps::data_floor_for_threads(threads);
+            let at_floor = make(threads, usable - floor);
+            assert_eq!(at_floor.peek_worker_cap(), Some(floor));
+            let grant = at_floor
+                .acquire_worker(SHORT)
+                .expect("exact floor headroom must grant a worker");
+            assert_eq!(grant.bytes(), floor);
+            drop(grant);
+
+            let below_floor = make(threads, usable - floor + 1);
+            assert_eq!(below_floor.peek_worker_cap(), None);
+            assert_eq!(
+                below_floor.acquire_worker(SHORT).err(),
+                Some(Denied::TooSmall {
+                    available: floor - 1,
+                })
+            );
+        }
     }
 }

@@ -3061,12 +3061,12 @@ mod tests {
                  used to read it; not memory held",
             ),
             (
-                "DEFAULT_DATA_FLOOR_BYTES",
+                "MAX_THREADS_DATA_FLOOR_BYTES",
                 "memory limit given to a separate compile-check process, not node memory; the node-side figure is reserved from the service memory limit, less the node's current resident memory and the other reservations, by compile_worker::budget, which keeps the whole service under 90% of it",
             ),
             (
                 "DEFAULT_DATA_CEILING_BYTES",
-                "the most memory one compile-check process is given; see DEFAULT_DATA_FLOOR_BYTES",
+                "the most memory one compile-check process is given; see MAX_THREADS_DATA_FLOOR_BYTES",
             ),
             (
                 "usable",

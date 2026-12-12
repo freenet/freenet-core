@@ -25,6 +25,7 @@ use crate::wasm_runtime::engine::WasmError;
 use crate::wasm_runtime::engine::compile_limits::{self, CompileRefusal};
 use crate::wasm_runtime::engine::compile_verdicts::CompileVerdictCache;
 use crate::wasm_runtime::engine::wasmtime_engine::compile_concurrency;
+use crate::wasm_runtime::engine::wasmtime_engine::compile_threads;
 
 /// What the node was asked to do.
 #[derive(Debug, Clone)]
@@ -371,12 +372,18 @@ impl Isolation {
         } else {
             Arc::new(host_limits_now)
         };
+        // One reading sizes both the floor and the worker's thread cap, so a
+        // CPU quota that changes later cannot give a worker more threads than
+        // its floor covers.
+        let threads = compile_threads();
         let (launcher, policy) = match (config.mode, test_seam) {
-            (CompileIsolationMode::Off, _) => (None, Policy::default()),
+            (CompileIsolationMode::Off, _) => (None, Policy::for_threads(threads)),
             (_, Some((launcher, policy))) => (Some(launcher), policy),
             // No launcher: the probe fails without starting anything.
-            (_, None) if plan == WithoutEntryPoint::Degraded => (None, Policy::default()),
-            (_, None) => (Launcher::production(), Policy::default()),
+            (_, None) if plan == WithoutEntryPoint::Degraded => {
+                (None, Policy::for_threads(threads))
+            }
+            (_, None) => (Launcher::production(threads), Policy::for_threads(threads)),
         };
         let this = Self::build(config, engine_id, launcher, policy, limits, metrics);
         this.probe();

@@ -879,6 +879,42 @@ mod process {
         assert_eq!(at(4 * GIB), (false, 0));
     }
 
+    /// The startup probe enforces each thread-scaled floor against the node's
+    /// expected size (1.5 GiB): at 2600 MiB (`usable - 1536 = 804 MiB`), 1T
+    /// (624 MiB) and 2T (756 MiB) pass while 3T (888 MiB) and 4T (1020 MiB)
+    /// mark isolation degraded.
+    #[test]
+    fn the_probe_respects_thread_scaled_data_floor() {
+        let _status = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        struct ResetDegradedOnDrop;
+        impl Drop for ResetDegradedOnDrop {
+            fn drop(&mut self) {
+                crate::node::network_status::set_compile_isolation_degraded(false, false);
+            }
+        }
+        let _reset = ResetDegradedOnDrop;
+        let at_threads = |threads: usize| {
+            let (i, m) = iso_on(
+                CompileIsolationMode::Enforce,
+                false,
+                Launcher::for_tests(None),
+                Policy::for_threads(threads),
+                Arc::new(|| HostLimits {
+                    memory_limit: 2600 * MIB,
+                    node_rss: 300 * MIB,
+                    cores: None,
+                    limit_unreadable: false,
+                }),
+            );
+            i.probe();
+            (i.is_degraded(), count(&m, Outcome::ProbeFailed))
+        };
+        assert_eq!(at_threads(1), (false, 0));
+        assert_eq!(at_threads(2), (false, 0));
+        assert_eq!(at_threads(3), (true, 1));
+        assert_eq!(at_threads(4), (true, 1));
+    }
+
     /// Too little headroom at runtime is reported, not only counted: the gauge and
     /// banner go up, the refusal is transient and not remembered, and the next
     /// grant clears the report.
@@ -1519,9 +1555,36 @@ mod process {
         assert_parent_healthy();
     }
 
+    /// The worker's compile pool never exceeds the thread count its data floor
+    /// was sized for, even when the host offers more CPUs than that.
+    #[test]
+    fn the_worker_caps_its_compile_threads_at_the_launchers_value() {
+        use crate::wasm_runtime::engine::wasmtime_engine::compile_threads;
+        let threads = |l: Launcher| -> String {
+            let c = caps(20_000, GIB, 60_000);
+            let r = run_worker_once(&l, &identity(), &c, &valid()).expect("the worker starts");
+            r.response.expect("replied").reason
+        };
+        // Uncapped: the worker sees what the host offers.
+        assert_eq!(
+            threads(Launcher::for_tests(Some("report-threads"))),
+            format!("threads={}", compile_threads())
+        );
+        // Capped at 1: one thread, however many CPUs the host has.
+        assert_eq!(
+            threads(Launcher::for_tests(Some("report-threads")).with_compile_threads(1)),
+            "threads=1"
+        );
+        // A cap above the host's CPUs does not raise the count.
+        assert_eq!(
+            threads(Launcher::for_tests(Some("report-threads")).with_compile_threads(64)),
+            format!("threads={}", compile_threads())
+        );
+    }
+
     #[test]
     fn production_launcher_sets_allocator_env_for_rlimit_and_harden() {
-        let launcher = Launcher::production_at(std::path::PathBuf::from("/bin/true"));
+        let launcher = Launcher::production_at(std::path::PathBuf::from("/bin/true"), 3);
         let cmd = launcher.command();
         let envs: Vec<_> = cmd
             .get_envs()
@@ -1530,13 +1593,19 @@ mod process {
         #[cfg(target_env = "musl")]
         assert_eq!(
             envs,
-            vec![("MIMALLOC_ARENA_EAGER_COMMIT", "0")],
+            vec![
+                ("FNCW_COMPILE_THREADS", "3"),
+                ("MIMALLOC_ARENA_EAGER_COMMIT", "0")
+            ],
             "musl compile worker must disable mimalloc eager arena commit for RLIMIT_DATA"
         );
         #[cfg(target_env = "gnu")]
         assert_eq!(
             envs,
-            vec![("MALLOC_CONF", "background_thread:false")],
+            vec![
+                ("FNCW_COMPILE_THREADS", "3"),
+                ("MALLOC_CONF", "background_thread:false")
+            ],
             "gnu compile worker must disable jemalloc background_thread before sys::harden"
         );
     }
