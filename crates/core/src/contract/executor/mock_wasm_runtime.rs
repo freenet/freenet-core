@@ -499,6 +499,7 @@ mod versioned_merge_tests {
                 delegate_observations: DelegateObservations::default(),
                 capabilities: None,
                 delegate_codes: HashMap::new(),
+                inherited_origins: HashMap::new(),
                 registered_params: RegisteredParams::default(),
                 unregistered_delegates: UnregisteredDelegates::default(),
                 delegate_wrong_variant: std::sync::Arc::default(),
@@ -592,6 +593,9 @@ pub(crate) struct MockWasmRuntime {
     /// Delegate code this "node" stores, for the start-up manifest refresh
     /// (`ContractExecutor::delegate_code`). Empty by default: no code.
     pub(crate) delegate_codes: HashMap<DelegateKey, Vec<u8>>,
+    /// The node's inherited-origin map, as `ContractExecutor::inherited_origins_of`
+    /// answers it. Empty unless a test plants a child delegate's parent app.
+    pub(crate) inherited_origins: HashMap<DelegateKey, Vec<ContractInstanceId>>,
     /// What `ContractExecutor::registered_delegate_params` answers per key:
     /// `Some(params)` for a delegate registered with those parameters, `None`
     /// for one whose parameters this "node" cannot establish (`NoRecord`). A key with no
@@ -776,7 +780,7 @@ pub(crate) struct DelegateObservation {
     pub secret_user: Option<crate::wasm_runtime::UserId>,
     /// The `MessageOrigin` the real runtime would hand this run, resolved by
     /// the production `resolve_message_origin` from what the executor was
-    /// given (with an empty inherited-origin map). Lets a test see, for
+    /// given. Lets a test see, for
     /// instance, that an inter-delegate hop's target observes
     /// `MessageOrigin::Delegate(caller)`.
     pub origin: Option<MessageOrigin>,
@@ -1348,10 +1352,8 @@ fn scripted_delegate_request(
     };
 
     let origin = super::runtime::resolve_message_origin(
-        &crate::wasm_runtime::new_inherited_origins(),
         attestation.caller_delegate,
         attestation.origin_contract,
-        &key,
         attestation.connection_scope,
     );
     let script = state.script.lock().unwrap().pop_front();
@@ -1427,6 +1429,14 @@ impl ContractExecutor for Executor<MockWasmRuntime, MockStateStorage> {
 
     fn delegate_code(&self, key: &DelegateKey) -> Option<Vec<u8>> {
         self.runtime.delegate_codes.get(key).cloned()
+    }
+
+    fn inherited_origins_of(&self, key: &DelegateKey) -> Vec<ContractInstanceId> {
+        self.runtime
+            .inherited_origins
+            .get(key)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn registered_delegate_params(
@@ -1645,6 +1655,7 @@ impl Executor<MockWasmRuntime, MockStateStorage> {
             delegate_observations: DelegateObservations::default(),
             capabilities: None,
             delegate_codes: HashMap::new(),
+            inherited_origins: HashMap::new(),
             registered_params: RegisteredParams::default(),
             unregistered_delegates: UnregisteredDelegates::default(),
             delegate_wrong_variant: std::sync::Arc::default(),
@@ -1689,6 +1700,7 @@ impl Executor<MockWasmRuntime, MockStateStorage> {
             delegate_observations: DelegateObservations::default(),
             capabilities: None,
             delegate_codes: HashMap::new(),
+            inherited_origins: HashMap::new(),
             registered_params: RegisteredParams::default(),
             unregistered_delegates: UnregisteredDelegates::default(),
             delegate_wrong_variant: std::sync::Arc::default(),
@@ -1725,6 +1737,7 @@ impl Executor<MockWasmRuntime, MockStateStorage> {
             delegate_observations: DelegateObservations::default(),
             capabilities: None,
             delegate_codes: HashMap::new(),
+            inherited_origins: HashMap::new(),
             registered_params: RegisteredParams::default(),
             unregistered_delegates: UnregisteredDelegates::default(),
             delegate_wrong_variant: std::sync::Arc::default(),

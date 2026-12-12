@@ -1604,6 +1604,23 @@ impl DelegateCapabilities {
         }
     }
 
+    /// The apps bound to `key` that hold the Background grant: the apps the
+    /// user approved this delegate's background runs for. Background runs
+    /// (lifecycle events, wake-ups) happen only for them, so their output is
+    /// for them. Empty when the delegate has no record.
+    pub(crate) fn background_apps(&self, key: &DelegateKey) -> Vec<ContractInstanceId> {
+        let Some(rec) = self.load_record(key) else {
+            return Vec::new();
+        };
+        rec.apps
+            .iter()
+            .filter(|app| self.is_granted(app, Capability::Background))
+            .map(|app| match app {
+                AppIdentity::WebApp(id) => *id,
+            })
+            .collect()
+    }
+
     /// A local app unregistered the delegate. Only that app's binding goes;
     /// the record goes once no app is bound, which also clears its Installed
     /// flag (a later registration is a reinstall). An unregister from a

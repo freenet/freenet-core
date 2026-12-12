@@ -1446,6 +1446,18 @@ pub(crate) trait ContractExecutor: Send + 'static {
         None
     }
 
+    /// The apps whose delegate created `key` (its inherited origins, written
+    /// by the node at `create_delegate` from the parent run's attested
+    /// origin), first one first. Empty for a delegate no delegate created,
+    /// and for executors without the map. A plain read: no last-used refresh.
+    ///
+    /// Read by the contract loop for two decisions: the origin a run the
+    /// NODE starts presents to such a delegate, and which apps that
+    /// delegate's pushed output may reach.
+    fn inherited_origins_of(&self, _key: &DelegateKey) -> Vec<ContractInstanceId> {
+        Vec::new()
+    }
+
     /// The parameters `key` was registered with on this node, for a run the
     /// NODE starts and so has no caller to supply them (a contract
     /// notification, an inter-delegate hop). An error means this node cannot

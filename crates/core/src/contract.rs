@@ -1271,6 +1271,7 @@ fn apply_resolved_contract_op<CH>(
     contract_handler: &mut CH,
     resolved: delegate_park::ResolvedContractOp,
     delegate_key: &DelegateKey,
+    origin_contract: Option<&ContractInstanceId>,
 ) -> InboundDelegateMsg<'static>
 where
     CH: ContractHandler + Send + 'static,
@@ -1291,12 +1292,17 @@ where
         // itself (see `SubscribeOutcome::RegisteredEvicting`), because a caller
         // that ignores the outcome compiles fine and two of the three do.
         let durable_store = contract_handler.executor().delegate_subscription_store();
-        crate::wasm_runtime::delegate_subscriptions::subscribe(
+        let durability = crate::wasm_runtime::delegate_subscriptions::Durability::from_store(
+            durable_store.as_ref(),
+        );
+        // The app this run acted for is recorded as an origin of the
+        // subscription only if this call creates it, so the contract's
+        // notifications reach it (`served_apps`).
+        crate::wasm_runtime::delegate_subscriptions::subscribe_for_app(
             pending.contract_id,
             delegate_key,
-            crate::wasm_runtime::delegate_subscriptions::Durability::from_store(
-                durable_store.as_ref(),
-            ),
+            origin_contract.copied(),
+            durability,
         );
         // RECORD THE OBLIGATION THIS SUBSCRIBE JUST INCURRED (#5542).
         //
@@ -1939,6 +1945,21 @@ where
     } else {
         None
     };
+    // A run the NODE started (notification, lifecycle event, wake-up) has no
+    // connection to attest an app. For a delegate another app's delegate
+    // created, the node supplies that app (its first inherited origin), so
+    // the child runs under its parent app here and nowhere else: a client
+    // request without a token gets no origin (`resolve_message_origin`).
+    let inherited_origin = if origin_contract.is_none() && is_unprompted_run(trigger) {
+        contract_handler
+            .executor()
+            .inherited_origins_of(delegate_key)
+            .into_iter()
+            .next()
+    } else {
+        None
+    };
+    let origin_contract = origin_contract.or(inherited_origin.as_ref());
 
     let initial_params = match &initial_req {
         DelegateRequest::ApplicationMessages { params, .. } => params.clone(),
@@ -2819,6 +2840,7 @@ where
                         // logical subscriber: demand that is never released,
                         // growing without bound, on the exact path #5467 exists to
                         // make trustworthy.
+                        // A repeat records no app (see `subscribe_for_app`).
                         Ok(())
                     } else if banned {
                         // Every subscribe path refuses a banned contract, local or
@@ -2890,12 +2912,18 @@ where
                         );
                         let durable_store =
                             contract_handler.executor().delegate_subscription_store();
-                        crate::wasm_runtime::delegate_subscriptions::subscribe(
-                            contract_id,
-                            delegate_key,
+                        let durability =
                             crate::wasm_runtime::delegate_subscriptions::Durability::from_store(
                                 durable_store.as_ref(),
-                            ),
+                            );
+                        // The app this run acted for is recorded as an origin
+                        // only if this call creates the subscription
+                        // (`served_apps`).
+                        crate::wasm_runtime::delegate_subscriptions::subscribe_for_app(
+                            contract_id,
+                            delegate_key,
+                            origin_contract.copied(),
+                            durability,
                         );
                         Ok(())
                     } else if parking.is_some()
@@ -5842,8 +5870,10 @@ async fn handle_delegate_notification<CH, P>(
         park.map(|park| ParkingCtx {
             park,
             // No client behind a notification-driven run; residual messages fan
-            // out to registered apps instead.
-            delivery: delegate_park::Delivery::Apps,
+            // out to the registered apps it serves instead.
+            delivery: delegate_park::Delivery::Apps(delegate_park::PushScope::Contract(
+                contract_id,
+            )),
             node_wide_duty: false,
             carried_responder: &mut no_responder,
         }),
@@ -5868,7 +5898,12 @@ async fn handle_delegate_notification<CH, P>(
         // logged inside `handle_delegate_with_contract_requests` (#5263).
         DelegateRunOutcome::Failed(_) => {}
         DelegateRunOutcome::Completed(outbound) => {
-            route_notification_outbound(&delegate_key, hosted, None, outbound);
+            let served = served_apps(
+                contract_handler.executor(),
+                &delegate_key,
+                delegate_park::PushScope::Contract(contract_id),
+            );
+            route_notification_outbound(&delegate_key, hosted, None, &served, outbound);
         }
     }
 }
@@ -5914,12 +5949,15 @@ fn report_hosted_notification_skipped(
 ///
 /// On a hosted node every delegate run belongs to a user, and its output
 /// reaches only that user's registrations. A hosted run with no user delivers
-/// nothing. On a node that is not hosted the output reaches every local
-/// registration, as it always has. See [`notification_recipients`].
+/// nothing. On a node that is not hosted the output reaches the local
+/// registrations. Either way a registration made by an attested app receives
+/// it only when that app is in `served` ([`served_apps`]); a tokenless local
+/// registration receives it regardless. See [`notification_recipients`].
 fn route_notification_outbound(
     delegate_key: &DelegateKey,
     hosted: bool,
     user: Option<&UserSecretContext>,
+    served: &[ContractInstanceId],
     outbound: Vec<OutboundDelegateMsg>,
 ) {
     // Route outbound ApplicationMessages to the apps registered with this
@@ -5956,7 +5994,7 @@ fn route_notification_outbound(
         return;
     }
 
-    let Some(recipients) = notification_recipients(hosted, user) else {
+    let Some(recipients) = notification_recipients(hosted, user, served) else {
         tracing::debug!(
             delegate = %delegate_key,
             "Delegate output not delivered: on a hosted node a run's output goes \
@@ -5999,16 +6037,72 @@ fn route_notification_outbound(
 
 /// Who a delegate run's output may reach: on a hosted node only the run's own
 /// user, and nobody when the run has no user; on a node that is not hosted
-/// every local registration.
-fn notification_recipients(
+/// the local registrations. In both, an app's registration only if the app is
+/// in `served`.
+fn notification_recipients<'a>(
     hosted: bool,
-    user: Option<&UserSecretContext>,
-) -> Option<delegate_app_registry::Recipients<'_>> {
+    user: Option<&'a UserSecretContext>,
+    served: &'a [ContractInstanceId],
+) -> Option<delegate_app_registry::Recipients<'a>> {
     match (hosted, user) {
-        (true, Some(user)) => Some(delegate_app_registry::Recipients::User(user.user_id())),
+        (true, Some(user)) => Some(delegate_app_registry::Recipients::User {
+            user: user.user_id(),
+            served,
+        }),
         (true, None) => None,
-        (false, _) => Some(delegate_app_registry::Recipients::EveryLocal),
+        (false, _) => Some(delegate_app_registry::Recipients::Local { served }),
     }
+}
+
+/// The apps a node-started run's output is for, from records an app cannot
+/// write for itself:
+///
+/// - for a contract notification, the apps whose runs CREATED the delegate's
+///   subscription to that contract (`delegate_subscriptions::subscription_origins`).
+///   A run that repeats an existing subscription records no app, the records
+///   are persisted with the subscription and survive a restart, and tokenless
+///   local clients are deliberately exempt (they receive everything);
+/// - for a background run (lifecycle event, wake-up), the apps bound to the
+///   delegate that hold the user's Background grant, the only apps such a run
+///   happens for;
+/// - in both cases, the app whose delegate created this one (its inherited
+///   origins, recorded by the node from the parent run's attested origin).
+///   That record is in memory, so a child delegate's pushes reach the parent
+///   app only while it is live (not after a restart or its expiry).
+///
+/// Limits: an origin is not transferred if the creating app's contract id
+/// changes; subscriptions persisted before origins were recorded have no
+/// owner, so only tokenless clients get their pushes; the sqlite build's
+/// `row_exists` stub returns false, so reloading a persisted owner after an
+/// in-memory removal is redb-only.
+///
+/// Deliberately NOT used: the delegate's first-registration origin record
+/// (first-writer-wins, so whoever registers first would decide) and the push
+/// registry itself (any app can register any delegate, which is the reason
+/// this filter exists).
+fn served_apps<E: ContractExecutor + ?Sized>(
+    executor: &E,
+    delegate_key: &DelegateKey,
+    scope: delegate_park::PushScope,
+) -> Vec<ContractInstanceId> {
+    let mut served = match scope {
+        delegate_park::PushScope::Contract(contract) => {
+            crate::wasm_runtime::delegate_subscriptions::subscription_origins(
+                &contract,
+                delegate_key,
+            )
+        }
+        delegate_park::PushScope::Background => executor
+            .delegate_capabilities()
+            .map(|caps| caps.background_apps(delegate_key))
+            .unwrap_or_default(),
+    };
+    for app in executor.inherited_origins_of(delegate_key) {
+        if !served.contains(&app) {
+            served.push(app);
+        }
+    }
+    served
 }
 
 /// Whether a delegate run was started by the node rather than by a client.
@@ -6523,7 +6617,7 @@ where
         prompter,
         Some(ParkingCtx {
             park,
-            delivery: delegate_park::Delivery::Apps,
+            delivery: delegate_park::Delivery::Apps(delegate_park::PushScope::Background),
             node_wide_duty: true,
             carried_responder: &mut no_responder,
         }),
@@ -6578,7 +6672,12 @@ where
             // (it has no capabilities), and if it ever did the output would
             // reach nobody rather than every local app.
             let hosted = contract_handler.executor().hosted_mode();
-            route_notification_outbound(&key, hosted, None, outbound);
+            let served = served_apps(
+                contract_handler.executor(),
+                &key,
+                delegate_park::PushScope::Background,
+            );
+            route_notification_outbound(&key, hosted, None, &served, outbound);
         }
     }
     LifecycleOutcome::Ran
@@ -7341,6 +7440,7 @@ where
             contract_handler,
             resolved,
             &delegate_key,
+            origin_contract.as_ref(),
         ));
     }
     // Network operations the off-loop task never resolved (panic, cancellation,
@@ -7442,9 +7542,16 @@ where
             // A resumed run that fans out to apps delivers to the user it
             // belongs to, carried in its continuation: on a hosted node only
             // that user's registrations, and nobody when it has no user.
-            delegate_park::Delivery::Apps => {
+            delegate_park::Delivery::Apps(scope) => {
                 let hosted = contract_handler.executor().hosted_mode();
-                route_notification_outbound(&delegate_key, hosted, user_context.as_ref(), messages)
+                let served = served_apps(contract_handler.executor(), &delegate_key, scope);
+                route_notification_outbound(
+                    &delegate_key,
+                    hosted,
+                    user_context.as_ref(),
+                    &served,
+                    messages,
+                )
             }
         },
         // #5263 propagation from a RESUMED run: the client behind the park
@@ -7463,7 +7570,7 @@ where
                     );
                 }
             }
-            delegate_park::Delivery::Apps => {}
+            delegate_park::Delivery::Apps(_) => {}
         },
     }
 
@@ -7572,7 +7679,9 @@ async fn run_queued_notification<CH, P>(
         prompter,
         park.map(|park| ParkingCtx {
             park,
-            delivery: delegate_park::Delivery::Apps,
+            delivery: delegate_park::Delivery::Apps(delegate_park::PushScope::Contract(
+                contract_id,
+            )),
             node_wide_duty: false,
             carried_responder: &mut no_responder,
         }),
@@ -7595,7 +7704,12 @@ async fn run_queued_notification<CH, P>(
         DelegateRunOutcome::Completed(outbound) => {
             // Notifications are queued only on a node that is not hosted.
             let hosted = contract_handler.executor().hosted_mode();
-            route_notification_outbound(delegate_key, hosted, None, outbound);
+            let served = served_apps(
+                contract_handler.executor(),
+                delegate_key,
+                delegate_park::PushScope::Contract(contract_id),
+            );
+            route_notification_outbound(delegate_key, hosted, None, &served, outbound);
         }
     }
 }
@@ -15560,6 +15674,7 @@ mod hol_4391_tests {
                 outcome: ContractOpOutcome::Subscribed,
             },
             &dkey,
+            None,
         );
         let _ = apply_resolved_contract_op(
             &mut handler,
@@ -15573,6 +15688,7 @@ mod hol_4391_tests {
                 outcome: ContractOpOutcome::Failed("network exhausted".to_string()),
             },
             &dkey,
+            None,
         );
 
         assert!(
@@ -15798,6 +15914,162 @@ mod hol_4391_tests {
              single release discharges it. Interest still standing means the \
              repeat took a second refcount that nothing can ever give back — \
              `already_subscribed` is being tested AFTER the local branch"
+        );
+
+        handle.abort();
+        crate::wasm_runtime::delegate_subscriptions::remove_contract(
+            key.id(),
+            crate::wasm_runtime::delegate_subscriptions::Durability::InMemoryOnly,
+        );
+    }
+
+    /// A subscription with no recorded origin (restored from before origins
+    /// were persisted, or created by a tokenless run), repeated by an attested
+    /// app's run, records nothing: the app does not become a recipient.
+    ///
+    /// FALSIFY by making `subscribe_for_app` record the app for an
+    /// `AlreadySubscribed` outcome: the app is recorded.
+    #[tokio::test]
+    async fn a_repeat_subscribe_does_not_adopt_an_origin_less_subscription() {
+        use crate::wasm_runtime::delegate_subscriptions as subs;
+        let dkey = DelegateKey::new(
+            [0x7E; 32],
+            freenet_stdlib::prelude::CodeHash::new([0x7E; 32]),
+        );
+        let contract = ContractInstanceId::new([0x7F; 32]);
+        let app = ContractInstanceId::new([0x80; 32]);
+        subs::subscribe(contract, &dkey, subs::Durability::InMemoryOnly);
+        assert!(subs::subscription_origins(&contract, &dkey).is_empty());
+
+        subs::subscribe_for_app(contract, &dkey, Some(app), subs::Durability::InMemoryOnly);
+        assert!(
+            subs::subscription_origins(&contract, &dkey).is_empty(),
+            "a repeat must not record the app"
+        );
+        // Control: the run that creates a subscription does record its app.
+        subs::remove_delegate(&dkey, subs::Durability::InMemoryOnly);
+        subs::subscribe_for_app(contract, &dkey, Some(app), subs::Durability::InMemoryOnly);
+        assert_eq!(subs::subscription_origins(&contract, &dkey), vec![app]);
+        subs::remove_delegate(&dkey, subs::Durability::InMemoryOnly);
+    }
+
+    /// A delegate run an app started that subscribes the delegate to a
+    /// contract records that app as the subscription's origin, so the
+    /// contract's notifications reach the app (`served_apps`). Drives the real
+    /// SUBSCRIBE arm for a contract this node holds.
+    ///
+    /// FALSIFY by passing `None` instead of the run's app in the local-held
+    /// subscribe arm: no origin is recorded. FALSIFY by making
+    /// `subscribe_for_app` record for a repeat too: the second app is recorded.
+    #[tokio::test]
+    async fn a_delegate_subscription_records_the_app_the_run_acted_for() {
+        use freenet_stdlib::prelude::{ContractCode, Parameters, WrappedContract};
+
+        let _guard = TEST_GUARD.lock().await;
+        let (op_manager, _guards) = build_op_manager("sub-origin").await;
+        let (send, rcv_halve, _wait) = handler::contract_handler_channel();
+        let mut handler =
+            MockWasmContractHandler::new_test(rcv_halve, Some(op_manager.clone()), "sub_origin")
+                .await;
+
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            Arc::new(ContractCode::from(vec![0x5Bu8; 32])),
+            Parameters::from(vec![]),
+        )));
+        let key = contract.key();
+        let script = handler.runtime_mut().delegate_script.clone();
+        script.lock().unwrap().push_back(
+            vec![OutboundDelegateMsg::SubscribeContractRequest(
+                freenet_stdlib::prelude::SubscribeContractRequest::new(*key.id()),
+            )]
+            .into(),
+        );
+        crate::wasm_runtime::delegate_subscriptions::remove_contract(
+            key.id(),
+            crate::wasm_runtime::delegate_subscriptions::Durability::InMemoryOnly,
+        );
+
+        let handle = GlobalExecutor::spawn(contract_handling(
+            handler,
+            GatedPrompter {
+                gate: Arc::new(tokio::sync::Semaphore::new(0)),
+            },
+        ));
+        let resp = tokio::time::timeout(
+            Duration::from_secs(10),
+            put_local(&send, contract, WrappedState::new(vec![7u8; 8])),
+        )
+        .await
+        .expect("PUT must not hang");
+        assert!(
+            matches!(resp, ContractHandlerEvent::PutResponse { .. }),
+            "expected a PutResponse, got {resp}"
+        );
+
+        let dkey = test_delegate_key();
+        let app = ContractInstanceId::new([0x5C; 32]);
+        let event = match delegate_event(&dkey) {
+            ContractHandlerEvent::DelegateRequest {
+                req,
+                connection_scope,
+                user_context,
+                lane_ticket,
+                ..
+            } => ContractHandlerEvent::DelegateRequest {
+                req,
+                origin_contract: Some(app),
+                connection_scope,
+                user_context,
+                lane_ticket,
+            },
+            other => panic!("delegate_event built {other}"),
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(10), send.send_to_handler(event))
+            .await
+            .expect("the round trip must terminate");
+
+        assert!(
+            crate::wasm_runtime::delegate_subscriptions::is_subscribed(key.id(), &dkey),
+            "the subscribe must have reached the registry, or this measures nothing"
+        );
+        assert_eq!(
+            crate::wasm_runtime::delegate_subscriptions::subscription_origins(key.id(), &dkey),
+            vec![app],
+            "the app the run acted for is the subscription's origin"
+        );
+
+        // A second app asking the delegate to subscribe again (the
+        // subscription is already established) is not recorded.
+        let app2 = ContractInstanceId::new([0x5D; 32]);
+        script.lock().unwrap().push_back(
+            vec![OutboundDelegateMsg::SubscribeContractRequest(
+                freenet_stdlib::prelude::SubscribeContractRequest::new(*key.id()),
+            )]
+            .into(),
+        );
+        let event2 = match delegate_event(&dkey) {
+            ContractHandlerEvent::DelegateRequest {
+                req,
+                connection_scope,
+                user_context,
+                lane_ticket,
+                ..
+            } => ContractHandlerEvent::DelegateRequest {
+                req,
+                origin_contract: Some(app2),
+                connection_scope,
+                user_context,
+                lane_ticket,
+            },
+            other => panic!("delegate_event built {other}"),
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(10), send.send_to_handler(event2))
+            .await
+            .expect("the round trip must terminate");
+        assert_eq!(
+            crate::wasm_runtime::delegate_subscriptions::subscription_origins(key.id(), &dkey),
+            vec![app],
+            "a repeat subscribe from another app does not make it a recipient"
         );
 
         handle.abort();
@@ -16668,6 +16940,7 @@ mod hol_4391_tests {
                 outcome: ContractOpOutcome::Subscribed,
             },
             &dkey,
+            None,
         );
 
         // An ORDINARY removal path: unregistering the delegate.
@@ -19617,11 +19890,152 @@ mod hol_4391_tests {
                 client,
                 identity,
                 user.map(|u| *u.user_id()),
+                None,
                 tx,
             ),
             "the registration must be accepted, or this measures nothing"
         );
         (client, rx)
+    }
+
+    /// One local registration made by a connection attested as `app`.
+    fn register_as_app(
+        key: &DelegateKey,
+        app: ContractInstanceId,
+    ) -> (
+        crate::client_events::ClientId,
+        tokio::sync::mpsc::Receiver<crate::client_events::HostResult>,
+    ) {
+        let client = crate::client_events::ClientId::next();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        assert!(
+            delegate_app_registry::register_app_for_user(
+                key,
+                client,
+                delegate_app_registry::AppIdentity::Local,
+                None,
+                Some(app),
+                tx,
+            ),
+            "the registration must be accepted, or this measures nothing"
+        );
+        (client, rx)
+    }
+
+    /// A contract notification's output reaches the app the delegate
+    /// subscribed for, and a tokenless local client, and NOT another app that
+    /// merely registered the same delegate. Before the served-app filter every
+    /// local registration received it, so any local app could read another
+    /// app's delegate output by registering its (public) delegate key.
+    ///
+    /// FALSIFY by making `Recipients::includes` ignore `served` (or by
+    /// recording no subscription origin in `apply_resolved_contract_op` /
+    /// the local-held subscribe arm): the other app receives the output, or
+    /// the owner does not.
+    #[tokio::test]
+    async fn a_notification_reaches_only_the_app_the_delegate_subscribed_for() {
+        use crate::wasm_runtime::delegate_subscriptions as subs;
+        let _guard = TEST_GUARD.lock().await;
+        let (mut handler, _send) = build_handler(vec![]).await;
+        let script = handler.runtime_mut().delegate_script.clone();
+        script.lock().unwrap().push_back(emits(b"owner-output"));
+
+        let key = DelegateKey::new(
+            [0x6B; 32],
+            freenet_stdlib::prelude::CodeHash::new([0x6B; 32]),
+        );
+        let contract = ContractInstanceId::new([0x6B; 32]);
+        let owner = ContractInstanceId::new([0xA1; 32]);
+        let other = ContractInstanceId::new([0xB2; 32]);
+        subs::subscribe_for_app(contract, &key, Some(owner), subs::Durability::InMemoryOnly);
+
+        let (c_owner, mut owner_rx) = register_as_app(&key, owner);
+        let (c_other, mut other_rx) = register_as_app(&key, other);
+        let (c_admin, mut admin_rx) =
+            register(&key, delegate_app_registry::AppIdentity::Local, None);
+
+        let prompter = Arc::new(crate::contract::user_input::AutoApprovePrompter);
+        handle_delegate_notification(
+            &mut handler,
+            hosted_notification(&key, 0x6B),
+            &prompter,
+            None,
+        )
+        .await;
+
+        assert_eq!(
+            drain_payloads(&mut owner_rx),
+            vec![b"owner-output".to_vec()]
+        );
+        assert_eq!(
+            drain_payloads(&mut admin_rx),
+            vec![b"owner-output".to_vec()]
+        );
+        assert!(
+            drain_payloads(&mut other_rx).is_empty(),
+            "an app the delegate did not subscribe for must not receive its output"
+        );
+        for c in [c_owner, c_other, c_admin] {
+            delegate_app_registry::remove_client(c);
+        }
+        subs::remove_delegate(&key, subs::Durability::InMemoryOnly);
+    }
+
+    /// A child delegate (created by a delegate of app `parent`) serves
+    /// `parent` for every node-started run, and runs with `parent`'s origin,
+    /// even with no subscription origin recorded.
+    ///
+    /// FALSIFY by dropping `inherited_origins_of` from `served_apps`: the
+    /// parent app receives nothing.
+    #[tokio::test]
+    async fn a_notification_of_a_child_delegate_reaches_its_parent_app_only() {
+        let _guard = TEST_GUARD.lock().await;
+        let (mut handler, _send) = build_handler(vec![]).await;
+        let script = handler.runtime_mut().delegate_script.clone();
+        let observations = handler.runtime_mut().delegate_observations.clone();
+        script.lock().unwrap().push_back(emits(b"child-output"));
+
+        let key = DelegateKey::new(
+            [0x6C; 32],
+            freenet_stdlib::prelude::CodeHash::new([0x6C; 32]),
+        );
+        let parent = ContractInstanceId::new([0xC1; 32]);
+        let other = ContractInstanceId::new([0xC2; 32]);
+        handler
+            .runtime_mut()
+            .inherited_origins
+            .insert(key.clone(), vec![parent]);
+
+        let (c_parent, mut parent_rx) = register_as_app(&key, parent);
+        let (c_other, mut other_rx) = register_as_app(&key, other);
+
+        let prompter = Arc::new(crate::contract::user_input::AutoApprovePrompter);
+        handle_delegate_notification(
+            &mut handler,
+            hosted_notification(&key, 0x6C),
+            &prompter,
+            None,
+        )
+        .await;
+
+        assert_eq!(
+            drain_payloads(&mut parent_rx),
+            vec![b"child-output".to_vec()]
+        );
+        assert!(drain_payloads(&mut other_rx).is_empty());
+        let origins: Vec<_> = observations
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|o| o.origin.clone())
+            .collect();
+        assert_eq!(
+            origins,
+            vec![Some(freenet_stdlib::prelude::MessageOrigin::WebApp(parent))],
+            "a node-started run of a child delegate runs under its parent app"
+        );
+        delegate_app_registry::remove_client(c_parent);
+        delegate_app_registry::remove_client(c_other);
     }
 
     /// On a node that is not hosted a notification runs once, with no user,
@@ -19705,7 +20119,7 @@ mod hol_4391_tests {
             )]
         };
 
-        route_notification_outbound(&key, true, None, outbound());
+        route_notification_outbound(&key, true, None, &[], outbound());
         assert!(
             drain_payloads(&mut a_rx).is_empty(),
             "a hosted user must not receive it"
@@ -19716,7 +20130,7 @@ mod hol_4391_tests {
         );
 
         // Control: the same output with the user's context reaches that user.
-        route_notification_outbound(&key, true, Some(&a), outbound());
+        route_notification_outbound(&key, true, Some(&a), &[], outbound());
         assert_eq!(drain_payloads(&mut a_rx), vec![b"no-user".to_vec()]);
         assert!(drain_payloads(&mut none_rx).is_empty());
 

@@ -834,3 +834,143 @@ async fn register_delegate_deduplicates_delegate_origin_ids() {
         "failed RegisterDelegate must not record an entry in delegate_origin_ids"
     );
 }
+
+fn unregister_from_app(
+    f: &mut Fixture,
+    key: &DelegateKey,
+    app: &ContractInstanceId,
+) -> Result<HostResponse, crate::contract::ExecutorError> {
+    f.executor.delegate_request(
+        DelegateRequest::UnregisterDelegate(key.clone()),
+        Some(app),
+        None,
+        ConnectionScope::Local,
+        None,
+    )
+}
+
+/// An attested local app cannot remove a delegate, whoever it is: its
+/// unregister answers `Ok` (its own push registrations and capability binding
+/// are removed one layer up) and leaves the delegate, its context,
+/// subscriptions and records in place. That holds for the app whose delegate
+/// created this one (its inherited origin) too, since that record is
+/// first-writer-wins and in memory. Only a tokenless client removes it.
+///
+/// Before this rule any local app could unregister any delegate, so one app
+/// could delete the delegate (and its subscriptions and context) another app
+/// relies on, since the key is derivable from public code and params.
+///
+/// FALSIFY by making the executor's `UnregisterDelegate` arm run the removal
+/// for an attested app: the first assertion fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attested_app_cannot_unregister_a_delegate() {
+    let mut f = fixture().await;
+    let s = seed(&mut f, &delegate(b"unregister-other-app-1"), 0xD7);
+    let other_app = ContractInstanceId::new([0xE7; 32]);
+
+    let ok = unregister_from_app(&mut f, &s.key, &other_app).expect("answered Ok");
+    assert!(matches!(ok, HostResponse::Ok), "got {ok:?}");
+    assert_intact(&f, &s, "after another app's unregister");
+
+    // The inherited origin does not own it either.
+    let ok = unregister_from_app(&mut f, &s.key, &s.contract).expect("owner unregister");
+    assert!(matches!(ok, HostResponse::Ok), "got {ok:?}");
+    assert_intact(&f, &s, "after the inherited origin app's unregister");
+
+    // Control: a tokenless client removes it.
+    let ok = f
+        .executor
+        .delegate_request(
+            DelegateRequest::UnregisterDelegate(s.key.clone()),
+            None,
+            None,
+            ConnectionScope::Local,
+            None,
+        )
+        .expect("tokenless unregister");
+    assert!(matches!(ok, HostResponse::Ok), "got {ok:?}");
+    assert_cleaned(&f, &s, "after the tokenless unregister");
+}
+
+/// A local client with no app token, messaging a child delegate that a
+/// delegate of app `parent` created, is not told it is `parent`: the delegate
+/// sees no origin. Before this change the executor's origin resolution fell
+/// back to the child's inherited origin for any caller without one, so the
+/// tokenless client spoke to the child as the parent app. The same request
+/// from a connection attested as `parent` still carries `parent`.
+///
+/// Runs the real `test-delegate-attested` delegate, which echoes the
+/// `MessageOrigin` it was given.
+///
+/// FALSIFY by restoring the inherited-origin fallback in
+/// `resolve_message_origin`: the tokenless request sees `WebApp(parent)`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tokenless_client_does_not_inherit_a_child_delegates_parent_origin() {
+    use freenet_stdlib::prelude::{MessageOrigin, OutboundDelegateMsg, Parameters};
+
+    #[derive(serde::Serialize)]
+    enum Inbound {
+        CheckAttested,
+    }
+    #[derive(serde::Deserialize)]
+    enum Outbound {
+        Attested(Option<Vec<u8>>),
+    }
+
+    let mut f = fixture().await;
+    let code = tokio::task::spawn_blocking(|| {
+        crate::wasm_runtime::tests::get_test_module("test_delegate_attested")
+            .expect("build the attested delegate")
+    })
+    .await
+    .expect("join fixture build");
+    let params: Vec<u8> = b"tokenless-inherited-origin".to_vec();
+    let d = Delegate::from((&code.into(), &params.clone().into()));
+    register(&mut f, &d);
+    let key = d.key().clone();
+    let parent = ContractInstanceId::new([0xF1; 32]);
+    f.executor
+        .runtime
+        .inherited_origins
+        .insert(key.clone(), InheritedOriginsEntry::new(vec![parent]));
+
+    let mut ask = |origin: Option<&ContractInstanceId>| -> Option<MessageOrigin> {
+        let resp = f
+            .executor
+            .delegate_request(
+                DelegateRequest::ApplicationMessages {
+                    key: key.clone(),
+                    params: Parameters::from(params.clone()),
+                    inbound: vec![InboundDelegateMsg::ApplicationMessage(
+                        ApplicationMessage::new(
+                            bincode::serialize(&Inbound::CheckAttested).unwrap(),
+                        ),
+                    )],
+                },
+                origin,
+                None,
+                ConnectionScope::Local,
+                None,
+            )
+            .expect("the delegate answers");
+        let HostResponse::DelegateResponse { values, .. } = resp else {
+            panic!("got {resp:?}");
+        };
+        let Some(OutboundDelegateMsg::ApplicationMessage(msg)) = values.into_iter().next() else {
+            panic!("the delegate must reply with an application message");
+        };
+        let Outbound::Attested(bytes) = bincode::deserialize(&msg.payload).unwrap();
+        bytes.map(|b| bincode::deserialize(&b).unwrap())
+    };
+
+    assert_eq!(
+        ask(None),
+        None,
+        "a tokenless client must not be given the parent app's origin"
+    );
+    assert_eq!(
+        ask(Some(&parent)),
+        Some(MessageOrigin::WebApp(parent)),
+        "control: the parent app's own connection carries its origin"
+    );
+}

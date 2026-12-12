@@ -1077,10 +1077,22 @@ pub(super) enum PendingRun {
 /// notification-driven run has no client and fans out to the apps registered
 /// with the delegate — the same route `handle_delegate_notification` already
 /// uses.
+///
+/// `Apps` carries what the node started the run for, because which apps the
+/// output may reach depends on it (`contract::served_apps`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Delivery {
     Client,
-    Apps,
+    Apps(PushScope),
+}
+
+/// What a node-started run was started for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PushScope {
+    /// A change of this contract, which the delegate subscribed to.
+    Contract(ContractInstanceId),
+    /// A lifecycle event or a wake-up: a background run.
+    Background,
 }
 
 /// A hop target's reply waiting for its caller's next iteration
