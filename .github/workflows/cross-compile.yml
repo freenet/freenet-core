@@ -918,6 +918,32 @@ jobs:
             exit 1
           fi
 
+      # The same Ed25519 release key as the `.sig` above, as an OpenSSH SSHSIG
+      # signature (namespace "freenet-release"). scripts/install.sh verifies it
+      # with `ssh-keygen -Y verify` where OpenSSL >= 3.0 is unavailable (stock
+      # macOS, Linux distributions still on OpenSSL 1.1.1). The `.sig` and its step
+      # are unchanged.
+      # ssh-keygen cannot load the PKCS#8 PEM secret, so the script converts it
+      # to an OpenSSH key in a 0700 temp dir, signs, deletes it, and verifies the
+      # result against the release public key pinned in install.sh.
+      # What the key signs here is the SSHSIG structure ("SSHSIG" magic,
+      # namespace, and the SHA-512 of SHA256SUMS.txt), never attacker-chosen text.
+      - name: Sign SHA256SUMS.txt (OpenSSH signature for install.sh)
+        env:
+          FREENET_RELEASE_SIGNING_KEY: ${{ secrets.FREENET_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${FREENET_RELEASE_SIGNING_KEY:-}" ]; then
+            echo "::error::FREENET_RELEASE_SIGNING_KEY is not set."
+            exit 1
+          fi
+          PUBKEY_HEX="$(sed -n 's/^RELEASE_PUBKEY_HEX="\([0-9a-f]\{64\}\)"$/\1/p' _src/scripts/install.sh)"
+          KEY_FILE="$(mktemp)"
+          chmod 600 "$KEY_FILE"
+          trap 'shred -u "$KEY_FILE" 2>/dev/null || rm -f "$KEY_FILE"' EXIT
+          printf '%s\n' "$FREENET_RELEASE_SIGNING_KEY" > "$KEY_FILE"
+          bash _src/scripts/release-sshsig-sign.sh "$KEY_FILE" SHA256SUMS.txt SHA256SUMS.txt.sshsig "$PUBKEY_HEX"
+
       # #6564. The hybrid signature set the updater requires: Ed25519 (the same
       # release key as above, over the framed message) and ML-DSA-87 (from
       # FREENET_RELEASE_PQ_SIGNING_SEED). The PEM never
@@ -979,6 +1005,7 @@ jobs:
             *.dmg
             SHA256SUMS.txt
             SHA256SUMS.txt.sig
+            SHA256SUMS.txt.sshsig
           if-no-files-found: ignore
           retention-days: 14
           # A "Re-run failed jobs" attempt fails here again; replace the
@@ -1021,6 +1048,12 @@ jobs:
             exit 1
           fi
           ASSETS="$ASSETS SHA256SUMS.txt.sigset"
+          # install.sh needs it where OpenSSL >= 3.0 is unavailable.
+          if [ ! -s SHA256SUMS.txt.sshsig ]; then
+            echo "::error::SHA256SUMS.txt.sshsig is missing or empty; refusing to upload."
+            exit 1
+          fi
+          ASSETS="$ASSETS SHA256SUMS.txt.sshsig"
 
           # Upload all available archives and checksums to the release
           gh release upload "$TAG_NAME" $ASSETS \
@@ -1050,6 +1083,13 @@ jobs:
           # here. The 0.2.172 cut failed at this step with exit 126.
           chmod +x "$BIN_DIR/freenet"
           "$BIN_DIR/freenet" verify-release "$DRAFT_DIR" --expect release
+          # The OpenSSH signature install.sh uses where OpenSSL 3 is missing,
+          # checked through install.sh's own verifier on the ssh-keygen path,
+          # as served by the draft.
+          [ -s "$DRAFT_DIR/SHA256SUMS.txt.sshsig" ] \
+            || { echo "::error::the draft serves no SHA256SUMS.txt.sshsig"; exit 1; }
+          FREENET_INSTALL_SH_LIB=1 sh -c '. _src/scripts/install.sh; find_openssl_v3() { return 1; }; verify_manifest_signature "$1" /dev/null "$2"' \
+            _ "$DRAFT_DIR/SHA256SUMS.txt" "$DRAFT_DIR/SHA256SUMS.txt.sshsig"
 
       # #6564. The fleet updates FROM the previous release, so ITS verifier
       # decides whether nodes can install this one. This is the gate against a
@@ -1483,13 +1523,13 @@ jobs:
           set -euo pipefail
           TAG_NAME="${GITHUB_REF#refs/tags/}"
           NAMES="$(gh release view "$TAG_NAME" --repo ${{ github.repository }} --json assets --jq '.assets[].name')"
-          for want in SHA256SUMS.txt SHA256SUMS.txt.sigset SHA256SUMS.txt.sig; do
+          for want in SHA256SUMS.txt SHA256SUMS.txt.sigset SHA256SUMS.txt.sig SHA256SUMS.txt.sshsig; do
             if [[ $'\n'"$NAMES"$'\n' != *$'\n'"$want"$'\n'* ]]; then
               echo "::error::published release $TAG_NAME does not list $want; nodes since #6564 cannot install it."
               exit 1
             fi
           done
-          echo "OK: $TAG_NAME lists SHA256SUMS.txt, .sigset and .sig."
+          echo "OK: $TAG_NAME lists SHA256SUMS.txt, .sigset, .sig and .sshsig."
 
       # Exit 75 (EX_TEMPFAIL, EXIT_UNVERIFIED_ENVIRONMENTAL in the canary) means
       # the run was environmental -- the previous release's binary could not
@@ -1726,6 +1766,22 @@ jobs:
           sign "$OUT/sample/SHA256SUMS.txt" "$OUT/sample/SHA256SUMS.txt.sigset"
           "$SIGN" show --keyset "$KEYS/release-keyset.bin" > "$OUT/release-keyset.txt"
           echo "✅ Hybrid signing secrets match the committed release key set."
+
+      - name: OpenSSH signature round-trip with the release signing key
+        env:
+          FREENET_RELEASE_SIGNING_KEY: ${{ secrets.FREENET_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          PUBKEY_HEX="$(sed -n 's/^RELEASE_PUBKEY_HEX="\([0-9a-f]\{64\}\)"$/\1/p' scripts/install.sh)"
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+          (umask 077; printf '%s\n' "$FREENET_RELEASE_SIGNING_KEY" > "$WORK/key.pem")
+          M=release-signing-dry-run/sample/SHA256SUMS.txt
+          bash scripts/release-sigset-gate.sh fixture-manifest "$M"
+          bash scripts/release-sshsig-sign.sh "$WORK/key.pem" "$M" "$M.sshsig" "$PUBKEY_HEX"
+          # And with install.sh's own verifier, on the ssh-keygen path.
+          FREENET_INSTALL_SH_LIB=1 sh -c '. scripts/install.sh; find_openssl_v3() { return 1; }; verify_manifest_signature "$1" /dev/null "$2"' \
+            _ "$M" "$M.sshsig"
 
       - name: Upload the release-signed fixture and dry-run artifacts
         uses: actions/upload-artifact@v7

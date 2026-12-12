@@ -106,7 +106,7 @@ published.
 | `MATRIX_ACCESS_TOKEN` | release-announce.yml | Matrix job warns + skips. |
 | `RELEASE_AGENT_HMAC_NOVA` | gateway-update.yml, release-announce.yml | nova update + River announce fail (HTTP 401). |
 | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | cross-compile.yml `build-x86_64-windows` (Authenticode signing) | **Does NOT degrade gracefully — this one fails the release.** See "Windows code signing" below. |
-| `FREENET_RELEASE_SIGNING_KEY` | cross-compile.yml (`Sign SHA256SUMS.txt`) | **Fails the release** in `attach-to-release`, while it is still a draft. Clients (`REQUIRE_RELEASE_SIGNATURE = true`), Docker image builds, and gateway rollouts require a verified manifest signature and refuse an unsigned or mis-signed release. `scripts/install.sh` requires a 64-byte `SHA256SUMS.txt.sig` and verifies it with OpenSSL >= 3.0 (warning when OpenSSL >= 3.0 is unavailable, such as stock macOS LibreSSL); `scripts/install.ps1` requires a 64-byte `SHA256SUMS.txt.sig`, verifies it when OpenSSL >= 3.0 is on `PATH`, and verifies Windows Authenticode signatures. PEM-encoded ed25519 private key. Its public half has eight in-repo copies that must all change on rotation: `update.rs` `FREENET_RELEASE_PUBKEY` (the node's updater), the Ed25519 entry of `crates/core/src/bin/commands/update/release-keys/release-keyset.bin` (re-derive it and re-sign `release-keys/fixture/release` through the `verify-signing-key` job; see "Hybrid release signing" below), `docker/freenet-node/release-signing-key.der` (image builds and `.github/workflows/install-e2e.yml`) and `docker/freenet-gateway/release-signing-key.der` (image builds), `RELEASE_PUBKEY_HEX` in `scripts/gateway-auto-update.sh` (gateway rollouts), `RELEASE_PUBKEY_HEX` in `scripts/install.sh` (Unix installer), `$releasePubkeyHex` in `scripts/install.ps1` (Windows installer), and `EXPECTED_PUBKEY_HEX` in `.github/workflows/cross-compile.yml` (dry-run verification); also sync the mirrored copies of `install.sh` and `install.ps1` in `freenet/web` (`hugo-site/static/`). Tests fail if the in-repo copies drift. |
+| `FREENET_RELEASE_SIGNING_KEY` | cross-compile.yml (`Sign SHA256SUMS.txt`) | **Fails the release** in `attach-to-release`, while it is still a draft. Clients (`REQUIRE_RELEASE_SIGNATURE = true`), Docker image builds, and gateway rollouts require a verified manifest signature and refuse an unsigned or mis-signed release. `scripts/install.sh` verifies the 64-byte `SHA256SUMS.txt.sig` with OpenSSL >= 3.0; where OpenSSL >= 3.0 is unavailable (stock macOS LibreSSL, OpenSSL 1.1.1 distributions) it verifies `SHA256SUMS.txt.sshsig`, the same key's OpenSSH signature made by `scripts/release-sshsig-sign.sh`, with `ssh-keygen -Y verify` (OpenSSH >= 8.1); with neither verifier it warns and continues with the SHA256 checks; `scripts/install.ps1` requires a 64-byte `SHA256SUMS.txt.sig`, verifies it when OpenSSL >= 3.0 is on `PATH`, and verifies Windows Authenticode signatures. PEM-encoded ed25519 private key. Its public half has eight in-repo copies that must all change on rotation: `update.rs` `FREENET_RELEASE_PUBKEY` (the node's updater), the Ed25519 entry of `crates/core/src/bin/commands/update/release-keys/release-keyset.bin` (re-derive it and re-sign `release-keys/fixture/release` through the `verify-signing-key` job; see "Hybrid release signing" below), `docker/freenet-node/release-signing-key.der` (image builds and `.github/workflows/install-e2e.yml`) and `docker/freenet-gateway/release-signing-key.der` (image builds), `RELEASE_PUBKEY_HEX` in `scripts/gateway-auto-update.sh` (gateway rollouts), `RELEASE_PUBKEY_HEX` and its OpenSSH form `RELEASE_PUBKEY_SSH_ED25519` in `scripts/install.sh` (Unix installer), `$releasePubkeyHex` in `scripts/install.ps1` (Windows installer), and `EXPECTED_PUBKEY_HEX` in `.github/workflows/cross-compile.yml` (dry-run verification); also sync the mirrored copies of `install.sh` and `install.ps1` in `freenet/web` (`hugo-site/static/`). Tests fail if the in-repo copies drift. |
 
 To validate `FREENET_RELEASE_SIGNING_KEY` without cutting a release, run the
 `Build and Cross-Compile` workflow via `workflow_dispatch`: its
@@ -221,8 +221,10 @@ check cannot fetch its verifier and every later release fails at "Verify the
 draft's signature set with the previous release's binary". Fix it by
 re-uploading that tarball (the exact bytes its `SHA256SUMS.txt` names), or by
 turning the release back into a draft, which removes it from the check.
-All of that runs before the crates.io publish. Gate B asserts the published
-release lists `SHA256SUMS.txt`, `.sigset` and `.sig`.
+All of that runs before the crates.io publish, including a check of the
+served `SHA256SUMS.txt.sshsig` with `ssh-keygen -Y verify` through install.sh's
+own verifier. The Gate B step "Published release lists the hybrid signature set" asserts the
+published release lists `SHA256SUMS.txt`, `.sigset`, `.sig` and `.sshsig`.
 
 A release without `.sigset` is refused by nodes as a transient error (a WARN
 and a retry), never a strike against the version, so a slow upload does not gate
@@ -255,7 +257,8 @@ publish or Gate B run for it.
    (ed25519)" (Ed25519 key unusable) or "Sign SHA256SUMS.txt (hybrid signature
    set)" (seed unusable). Nothing has been uploaded or published. The
    `unsigned-release-assets` artifact of that run holds the exact assets,
-   `SHA256SUMS.txt` and, if the Ed25519 step succeeded, `SHA256SUMS.txt.sig`.
+   `SHA256SUMS.txt` and, if the Ed25519 steps succeeded, `SHA256SUMS.txt.sig`
+   and `SHA256SUMS.txt.sshsig`.
 2. **Check the manifest before signing.** `gh run download <run id> -n unsigned-release-assets`,
    then compare `sha256sum SHA256SUMS.txt` with the value under "sha256 of
    SHA256SUMS.txt" in that run's "Generate SHA256 checksums" log, and check the
@@ -265,10 +268,16 @@ publish or Gate B run for it.
    If the artifact has a `SHA256SUMS.txt.sig`, verify it against the committed
    public key before using it, and drop it if this fails:
    `openssl pkeyutl -verify -pubin -keyform DER -inkey docker/freenet-node/release-signing-key.der -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig`.
-   A `.sig` made by a retired key must also be dropped.
+   A `.sig` made by a retired key must also be dropped. Check a
+   `SHA256SUMS.txt.sshsig` the same way, with install.sh's verifier forced onto
+   the ssh-keygen path (it exits non-zero and prints an error if the signature
+   is bad; drop the file then):
+   `FREENET_INSTALL_SH_LIB=1 sh -c '. scripts/install.sh; find_openssl_v3() { return 1; }; verify_manifest_signature "$1" /dev/null "$2"' _ SHA256SUMS.txt SHA256SUMS.txt.sshsig`.
+   A `.sshsig` made by a retired key must also be dropped; it cannot be
+   re-made without the Ed25519 release key.
 3. **Upload** the assets, `SHA256SUMS.txt`, `SHA256SUMS.txt.sigset` and the
-   verified `SHA256SUMS.txt.sig` (if any) to the draft with
-   `gh release upload vX.Y.Z ...`.
+   verified `SHA256SUMS.txt.sig` and `SHA256SUMS.txt.sshsig` (if any) to the
+   draft with `gh release upload vX.Y.Z ...`.
 4. **Verify the draft as nodes will.** Download the draft's `SHA256SUMS.txt*`
    into an empty directory and run `freenet verify-release <dir> --expect recovery`
    with this release's x86_64 Linux binary, the previous release's and the

@@ -566,6 +566,20 @@ make_fake_openssl "$TEST_TMP/ossl40" "OpenSSL 4.0.0 1 Jan 2026"
 make_fake_openssl "$TEST_TMP/ossl11" "OpenSSL 1.1.1w  11 Sep 2023"
 make_fake_openssl "$TEST_TMP/libressl" "LibreSSL 3.3.6"
 
+# EL8 / Amazon Linux 2: OpenSSL 1.1.1 as `openssl`, OpenSSL 3 as `openssl3`.
+mkdir -p "$TEST_TMP/el8"
+make_fake_openssl "$TEST_TMP/el8/openssl" "OpenSSL 1.1.1k  FIPS 25 Mar 2021"
+make_fake_openssl "$TEST_TMP/el8/openssl3" "OpenSSL 3.0.7 1 Nov 2022"
+# An `openssl3` that reports 1.1.1 is not OpenSSL 3, and nothing else on the
+# path provides one (the Homebrew locations do not exist on this host).
+mkdir -p "$TEST_TMP/no3"
+make_fake_openssl "$TEST_TMP/no3/openssl" "OpenSSL 1.1.1k  FIPS 25 Mar 2021"
+make_fake_openssl "$TEST_TMP/no3/openssl3" "OpenSSL 1.1.1k  FIPS 25 Mar 2021"
+check_eq "find_openssl_v3: an openssl3 that reports 1.1.1 is not accepted" "1" \
+    "$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" NO3="$TEST_TMP/no3" sh -c '. "$INSTALL"; PATH="$NO3"; if find_openssl_v3 >/dev/null; then echo 0; else echo 1; fi')"
+check_eq "find_openssl_v3: finds the openssl3 binary beside a 1.1.1 openssl" "openssl3" \
+    "$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" EL8="$TEST_TMP/el8" sh -c 'PATH="$EL8:$PATH"; . "$INSTALL"; find_openssl_v3 || true')"
+
 check_eq "is_openssl_v3: accepts OpenSSL 3.0" "0" "$(run_lib_status "is_openssl_v3 '$TEST_TMP/ossl30'")"
 check_eq "is_openssl_v3: accepts OpenSSL 4.0" "0" "$(run_lib_status "is_openssl_v3 '$TEST_TMP/ossl40'")"
 check_eq "is_openssl_v3: rejects OpenSSL 1.1" "1" "$(run_lib_status "is_openssl_v3 '$TEST_TMP/ossl11'")"
@@ -618,6 +632,9 @@ if [ -n "$OSSL" ] \
     "$OSSL" pkeyutl -sign -inkey "$TEST_TMP/key1.pem" -rawin -in "$MANIFEST" -out "$SIG_GOOD"
     dd if="$SIG_GOOD" of="$SIG_SHORT" bs=1 count=63 2>/dev/null
     { cat "$SIG_GOOD"; printf 'x'; } > "$SIG_LONG"
+    # A well-formed 64-byte signature made by a DIFFERENT key.
+    SIG_KEY2="$TEST_TMP/SHA256SUMS-key2.sig"
+    "$OSSL" pkeyutl -sign -inkey "$TEST_TMP/key2.pem" -rawin -in "$MANIFEST" -out "$SIG_KEY2"
 
     check_eq "verify_manifest_signature: valid signature passes" "0" \
         "$(run_lib_status "RELEASE_PUBKEY_HEX='$KEY1_HEX'; verify_manifest_signature '$MANIFEST' '$SIG_GOOD'")"
@@ -650,25 +667,176 @@ if [ -n "$OSSL" ] \
         || env_spoof_rc=$?
     check_eq "verify_manifest_signature: exported RELEASE_PUBKEY_HEX env var is ignored" "1" "$env_spoof_rc"
 
-    # When OpenSSL >= 3.0 is unavailable (e.g. stock macOS LibreSSL), a 64-byte
-    # signature warns clearly and proceeds, while missing/wrong-length sigs still fail.
-    no_ossl_out=$(run_lib_output "find_openssl_v3() { return 1; }; RELEASE_PUBKEY_HEX='$KEY1_HEX'; verify_manifest_signature '$MANIFEST' '$SIG_GOOD'")
-    check_eq "verify_manifest_signature: no OpenSSL 3 warns and succeeds for 64-byte sig" "0" \
-        "$(run_lib_status "find_openssl_v3() { return 1; }; RELEASE_PUBKEY_HEX='$KEY1_HEX'; verify_manifest_signature '$MANIFEST' '$SIG_GOOD'")"
-    case "$no_ossl_out" in
-        *"OpenSSL >= 3.0 not found"*)
-            pass "verify_manifest_signature: no OpenSSL 3 prints clear warning"
+    # ── OpenSSL >= 3.0 unavailable: ssh-keygen -Y verify on SHA256SUMS.txt.sshsig ──
+    # Before this fallback existed, a missing OpenSSL 3 only WARNED and the
+    # install continued unverified. It must now verify with ssh-keygen or refuse.
+    SSHSIGN="${SCRIPT_DIR}/release-sshsig-sign.sh"
+    if FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; ssh_keygen_supports_verify' \
+        && command -v python3 >/dev/null 2>&1; then
+        ssh_pub_b64() {
+            # $1 = 64 hex chars -> base64 of the ssh-ed25519 wire blob
+            printf '%s' "$1" | python3 -I -c '
+import base64, struct, sys
+k = bytes.fromhex(sys.stdin.read().strip())
+s = lambda b: struct.pack(">I", len(b)) + b
+print(base64.b64encode(s(b"ssh-ed25519") + s(k)).decode())'
+        }
+        KEY1_SSH=$(ssh_pub_b64 "$KEY1_HEX")
+        SSHSIG_GOOD="$TEST_TMP/SHA256SUMS.txt.sshsig"
+        SSHSIG_KEY2="$TEST_TMP/SHA256SUMS-key2.sshsig"
+        SSHSIG_EMPTY="$TEST_TMP/SHA256SUMS-empty.sshsig"
+        : > "$SSHSIG_EMPTY"
+
+        # The release signing script: converts the PKCS#8 PEM, signs, and
+        # must NOT touch the raw .sig sitting next to the manifest.
+        cp "$SIG_GOOD" "$TEST_TMP/raw-sig-before"
+        sign_rc=0
+        "$SSHSIGN" "$TEST_TMP/key1.pem" "$MANIFEST" "$SSHSIG_GOOD" "$KEY1_HEX" >/dev/null 2>&1 || sign_rc=$?
+        check_eq "release-sshsig-sign.sh: signs with the release key" "0" "$sign_rc"
+        if cmp -s "$SIG_GOOD" "$TEST_TMP/raw-sig-before"; then
+            pass "release-sshsig-sign.sh: leaves SHA256SUMS.txt.sig untouched"
+        else
+            fail "release-sshsig-sign.sh: leaves SHA256SUMS.txt.sig untouched" "raw .sig changed"
+        fi
+        wrongkey_rc=0
+        "$SSHSIGN" "$TEST_TMP/key2.pem" "$MANIFEST" "$TEST_TMP/should-not-exist.sshsig" "$KEY1_HEX" >/dev/null 2>&1 || wrongkey_rc=$?
+        check_eq "release-sshsig-sign.sh: refuses a key that is not the expected release key" "1" "$wrongkey_rc"
+        if [ -e "$TEST_TMP/should-not-exist.sshsig" ]; then
+            fail "release-sshsig-sign.sh: writes nothing for the wrong key" "output file exists"
+        else
+            pass "release-sshsig-sign.sh: writes nothing for the wrong key"
+        fi
+        KEY2_HEX_FOR_SIGN="$KEY2_HEX"
+        "$SSHSIGN" "$TEST_TMP/key2.pem" "$MANIFEST" "$SSHSIG_KEY2" "$KEY2_HEX_FOR_SIGN" >/dev/null 2>&1
+
+        # A signature in another namespace, from a native OpenSSH key.
+        ssh-keygen -q -t ed25519 -N '' -f "$TEST_TMP/nskey" >/dev/null 2>&1
+        NSKEY_SSH=$(awk '{print $2}' "$TEST_TMP/nskey.pub")
+        ssh-keygen -q -Y sign -f "$TEST_TMP/nskey" -n other-namespace < "$MANIFEST" > "$TEST_TMP/ns-other.sshsig" 2>/dev/null
+        ssh-keygen -q -Y sign -f "$TEST_TMP/nskey" -n freenet-release < "$MANIFEST" > "$TEST_TMP/ns-right.sshsig" 2>/dev/null
+
+        NO_OSSL="find_openssl_v3() { return 1; }; RELEASE_PUBKEY_HEX='$KEY1_HEX'; RELEASE_PUBKEY_SSH_ED25519='$KEY1_SSH'"
+
+        ssh_good_out=$(run_lib_output "$NO_OSSL; verify_manifest_signature '$MANIFEST' '$SIG_GOOD' '$SSHSIG_GOOD'; echo RC=\$?")
+        case "$ssh_good_out" in
+            *"Release manifest signature verified."*"RC=0"*)
+                pass "verify_manifest_signature: no OpenSSL 3, valid .sshsig verifies with ssh-keygen"
+                ;;
+            *)
+                fail "verify_manifest_signature: no OpenSSL 3, valid .sshsig verifies with ssh-keygen" "output was: $ssh_good_out"
+                ;;
+        esac
+        check_eq "verify_manifest_signature: no OpenSSL 3, .sshsig over tampered manifest fails closed" "1" \
+            "$(run_lib_status "$NO_OSSL; verify_manifest_signature '$MANIFEST_TAMPERED' '$SIG_GOOD' '$SSHSIG_GOOD'")"
+        check_eq "verify_manifest_signature: no OpenSSL 3, .sshsig from another key fails closed" "1" \
+            "$(run_lib_status "$NO_OSSL; verify_manifest_signature '$MANIFEST' '$SIG_GOOD' '$SSHSIG_KEY2'")"
+        check_eq "verify_manifest_signature: no OpenSSL 3, empty .sshsig is rejected" "1" \
+            "$(run_lib_status "$NO_OSSL; verify_manifest_signature '$MANIFEST' '$SIG_GOOD' '$SSHSIG_EMPTY'")"
+        check_eq "verify_manifest_signature: no OpenSSL 3, .sshsig in another namespace fails closed" "1" \
+            "$(run_lib_status "find_openssl_v3() { return 1; }; RELEASE_PUBKEY_SSH_ED25519='$NSKEY_SSH'; verify_manifest_signature '$MANIFEST' '$SIG_GOOD' '$TEST_TMP/ns-other.sshsig'")"
+        check_eq "verify_manifest_signature: control: the same key in the release namespace verifies" "0" \
+            "$(run_lib_status "find_openssl_v3() { return 1; }; RELEASE_PUBKEY_SSH_ED25519='$NSKEY_SSH'; verify_manifest_signature '$MANIFEST' '$SIG_GOOD' '$TEST_TMP/ns-right.sshsig'")"
+
+        # Not fail-closed yet: a release that publishes no .sshsig (or a call
+        # without one) warns and continues, as before; the installer then
+        # relies on the SHA256 checks alone.
+        missing_out=$(run_lib_output "$NO_OSSL; verify_manifest_signature '$MANIFEST' '$SIG_GOOD' '$TEST_TMP/no-such.sshsig'; echo RC=\$?")
+        case "$missing_out" in
+            *"SHA256SUMS.txt.sshsig is not published"*"RC=0"*)
+                pass "verify_manifest_signature: no OpenSSL 3, missing .sshsig warns and continues"
+                ;;
+            *)
+                fail "verify_manifest_signature: no OpenSSL 3, missing .sshsig warns and continues" "output was: $missing_out"
+                ;;
+        esac
+        check_eq "verify_manifest_signature: no OpenSSL 3, no .sshsig argument warns and continues" "0" \
+            "$(run_lib_status "$NO_OSSL; verify_manifest_signature '$MANIFEST' '$SIG_GOOD'")"
+
+        # OpenSSL 3 present: its verdict is final. A bad raw .sig must NOT fall
+        # back to a good .sshsig.
+        check_eq "verify_manifest_signature: OpenSSL 3 rejects bad .sig even with a good .sshsig" "1" \
+            "$(run_lib_status "RELEASE_PUBKEY_HEX='$KEY1_HEX'; RELEASE_PUBKEY_SSH_ED25519='$KEY1_SSH'; verify_manifest_signature '$MANIFEST' '$SIG_KEY2' '$SSHSIG_GOOD'")"
+
+        # Exporting the OpenSSH key in the environment must not override the pinned one.
+        ssh_env_rc=0
+        RELEASE_PUBKEY_SSH_ED25519="$KEY1_SSH" FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" \
+            sh -c '. "$INSTALL"; find_openssl_v3() { return 1; }; verify_manifest_signature "$1" "$2" "$3"' \
+            _ "$MANIFEST" "$SIG_GOOD" "$SSHSIG_GOOD" >/dev/null 2>&1 || ssh_env_rc=$?
+        check_eq "verify_manifest_signature: exported RELEASE_PUBKEY_SSH_ED25519 env var is ignored" "1" "$ssh_env_rc"
+
+        # An ssh-keygen without -Y verify (OpenSSH 8.0) counts as no verifier.
+        mkdir -p "$TEST_TMP/oldssh"
+        cat > "$TEST_TMP/oldssh/ssh-keygen" <<'OLDSSH'
+#!/bin/sh
+echo 'Unsupported operation for -Y: verify' >&2
+exit 1
+OLDSSH
+        chmod +x "$TEST_TMP/oldssh/ssh-keygen"
+        check_eq "ssh_keygen_supports_verify: rejects OpenSSH 8.0 (no -Y verify)" "1" \
+            "$(run_lib_status "PATH='$TEST_TMP/oldssh':\$PATH; ssh_keygen_supports_verify")"
+        for old_msg in 'ssh-keygen: illegal option -- Y' 'ssh-keygen: unknown option -- Y' 'unknown option -- Y'; do
+            printf '#!/bin/sh\necho "%s" >&2\nexit 1\n' "$old_msg" > "$TEST_TMP/oldssh/ssh-keygen"
+            chmod +x "$TEST_TMP/oldssh/ssh-keygen"
+            check_eq "ssh_keygen_supports_verify: rejects the real old message: $old_msg" "1" \
+                "$(run_lib_status "PATH='$TEST_TMP/oldssh':\$PATH; ssh_keygen_supports_verify")"
+        done
+        check_eq "ssh_keygen_supports_verify: accepts this host's ssh-keygen" "0" \
+            "$(run_lib_status "ssh_keygen_supports_verify")"
+    else
+        fail "ssh-keygen test setup" "ssh-keygen with -Y verify, or python3, is not available to run SSHSIG tests"
+    fi
+
+    # ── no verifier at all (PATH without openssl or ssh-keygen) ──
+    mkdir -p "$TEST_TMP/minpath"
+    for tool in awk mktemp rm wc tr cat od dd sed head grep id printf; do
+        tool_path=$(command -v "$tool" 2>/dev/null || true)
+        case "$tool_path" in
+            /*) ln -sf "$tool_path" "$TEST_TMP/minpath/$tool" ;;
+        esac
+    done
+    NO_VERIFIER="PATH='$TEST_TMP/minpath'; find_openssl_v3() { return 1; }"
+    none_out=$(run_lib_output "$NO_VERIFIER; verify_manifest_signature '$MANIFEST' '$SIG_GOOD' '$TEST_TMP/no-such.sshsig'; echo RC=\$?")
+    case "$none_out" in
+        *"Neither OpenSSL >= 3.0 nor ssh-keygen"*"RC=0"*)
+            pass "verify_manifest_signature: no verifier available warns clearly and continues"
             ;;
         *)
-            fail "verify_manifest_signature: no OpenSSL 3 prints clear warning" "output was: $no_ossl_out"
+            fail "verify_manifest_signature: no verifier available warns clearly and continues" "output was: $none_out"
             ;;
     esac
-    check_eq "verify_manifest_signature: no OpenSSL 3 still rejects wrong-length sig" "1" \
-        "$(run_lib_status "find_openssl_v3() { return 1; }; RELEASE_PUBKEY_HEX='$KEY1_HEX'; verify_manifest_signature '$MANIFEST' '$SIG_SHORT'")"
-    check_eq "verify_manifest_signature: no OpenSSL 3 still rejects missing sig" "1" \
-        "$(run_lib_status "find_openssl_v3() { return 1; }; RELEASE_PUBKEY_HEX='$KEY1_HEX'; verify_manifest_signature '$MANIFEST' '$TEST_TMP/no-such.sig'")"
+    check_eq "verify_manifest_signature: no verifier, ssh-keygen without -Y verify, warns and continues" "0" \
+        "$(run_lib_status "$NO_VERIFIER; PATH='$TEST_TMP/oldssh':\$PATH; verify_manifest_signature '$MANIFEST' '$SIG_GOOD' '$TEST_TMP/no-such.sshsig'")"
 else
     fail "openssl ed25519 test setup" "OpenSSL >= 3.0 not available to run ed25519 signature tests"
+fi
+
+# ── main(): the .sshsig is downloaded and handed to the verifier ──
+# main() downloads, so this is a source check: without both lines the ssh-keygen
+# path would never see a signature in a real install.
+# shellcheck disable=SC2016
+main_body=$(awk '/^main\(\) \{/ { f = 1 } f' "$INSTALL")
+# shellcheck disable=SC2016
+case "$main_body" in
+    *'try_download "$sshsig_url" "$tmp_dir/SHA256SUMS.txt.sshsig"'*) pass "main: downloads SHA256SUMS.txt.sshsig" ;;
+    *) fail "main: downloads SHA256SUMS.txt.sshsig" "download line not found" ;;
+esac
+# shellcheck disable=SC2016
+case "$main_body" in
+    *'verify_manifest_signature "$tmp_dir/SHA256SUMS.txt" "$tmp_dir/SHA256SUMS.txt.sig" "$tmp_dir/SHA256SUMS.txt.sshsig"'*)
+        pass "main: passes the .sshsig to verify_manifest_signature" ;;
+    *) fail "main: passes the .sshsig to verify_manifest_signature" "call not found" ;;
+esac
+
+# ── release-sshsig-sign.sh must never trace ──
+# `set -x` would echo the key material into the CI log. `set +x` has to come
+# before anything touches the key.
+SSHSIGN_SCRIPT="$(dirname "$INSTALL")/release-sshsig-sign.sh"
+setx_line=$(grep -n '^set +x$' "$SSHSIGN_SCRIPT" | head -1 | cut -d: -f1)
+key_line=$(grep -n '^[^#]*openssl pkey' "$SSHSIGN_SCRIPT" | head -1 | cut -d: -f1)
+if [ -n "$setx_line" ] && [ -n "$key_line" ] && [ "$setx_line" -lt "$key_line" ]; then
+    pass "release-sshsig-sign.sh: set +x comes before the key is used"
+else
+    fail "release-sshsig-sign.sh: set +x comes before the key is used" "set +x line=${setx_line:-none}, first key use line=${key_line:-none}"
 fi
 
 # ── release public key parity across all copies ────────────────────────────
@@ -702,6 +870,14 @@ fi
 PS1_KEY_HEX=$(sed -n 's/^\$releasePubkeyHex = "\([0-9a-f]\{64\}\)"$/\1/p' "$INSTALL_PS1")
 check_eq "key parity: install.ps1 matches install.sh" "$INSTALL_KEY_HEX" "$PS1_KEY_HEX"
 
+INSTALL_SSH_B64=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; printf "%s" "$RELEASE_PUBKEY_SSH_ED25519"')
+ssh_key_lines=$(grep -cE '^RELEASE_PUBKEY_SSH_ED25519="[A-Za-z0-9+/=]+"$' "$INSTALL")
+check_eq "install.sh OpenSSH key: one literal assignment" "1" "$ssh_key_lines"
+# Wire blob: uint32 11, "ssh-ed25519", uint32 32, then the 32 key bytes.
+SSH_BLOB_HEX=$(printf '%s' "$INSTALL_SSH_B64" | base64 -d 2>/dev/null | od -An -v -tx1 | tr -d ' \n')
+check_eq "key parity: install.sh OpenSSH key encodes RELEASE_PUBKEY_HEX" \
+    "0000000b7373682d65643235353139""00000020${INSTALL_KEY_HEX}" "$SSH_BLOB_HEX"
+
 WF_KEY_HEX=$(sed -n 's/^[[:space:]]*EXPECTED_PUBKEY_HEX="\([0-9a-f]\{64\}\)"$/\1/p' "$CROSS_COMPILE_YML")
 check_eq "key parity: cross-compile.yml matches install.sh" "$INSTALL_KEY_HEX" "$WF_KEY_HEX"
 
@@ -713,6 +889,40 @@ else
 fi
 GW_KEY_HEX=$(sed -n 's/^RELEASE_PUBKEY_HEX="\([0-9a-f]\{64\}\)"$/\1/p' "$GATEWAY_UPDATE_SH")
 check_eq "key parity: gateway-auto-update.sh matches install.sh" "$INSTALL_KEY_HEX" "$GW_KEY_HEX"
+
+# ── release workflow publishes the .sshsig that install.sh falls back to ──
+# shellcheck disable=SC2016
+if grep -qE '^[[:space:]]+bash _src/scripts/release-sshsig-sign\.sh "\$KEY_FILE" SHA256SUMS\.txt SHA256SUMS\.txt\.sshsig ' "$CROSS_COMPILE_YML"; then
+    pass "cross-compile.yml: signs SHA256SUMS.txt.sshsig with release-sshsig-sign.sh"
+else
+    fail "cross-compile.yml: signs SHA256SUMS.txt.sshsig with release-sshsig-sign.sh" "signing step not found"
+fi
+if grep -qE '^[[:space:]]+SHA256SUMS\.txt\.sshsig$' "$CROSS_COMPILE_YML"; then
+    pass "cross-compile.yml: unsigned-release-assets artifact keeps SHA256SUMS.txt.sshsig"
+else
+    fail "cross-compile.yml: unsigned-release-assets artifact keeps SHA256SUMS.txt.sshsig" "path line not found"
+fi
+# shellcheck disable=SC2016
+draft_step=$(awk '/name: Verify the draft.s signature set with this release.s binary/ { f = 1; next } f && /^      - name:/ { exit } f' "$CROSS_COMPILE_YML")
+# shellcheck disable=SC2016
+case "$draft_step" in
+    *'verify_manifest_signature "$1" /dev/null "$2"'*'DRAFT_DIR/SHA256SUMS.txt.sshsig'*)
+        pass "cross-compile.yml: the draft's served .sshsig is verified" ;;
+    *) fail "cross-compile.yml: the draft's served .sshsig is verified" "verify step not found in the draft-verification step" ;;
+esac
+# shellcheck disable=SC2016
+if grep -qE '^[[:space:]]+ASSETS="\$ASSETS SHA256SUMS\.txt\.sshsig"$' "$CROSS_COMPILE_YML"; then
+    pass "cross-compile.yml: uploads SHA256SUMS.txt.sshsig"
+else
+    fail "cross-compile.yml: uploads SHA256SUMS.txt.sshsig" "upload line not found"
+fi
+SIGNER_NS=$(sed -n 's/^NAMESPACE="\(.*\)"$/\1/p' "${SCRIPT_DIR}/release-sshsig-sign.sh")
+SIGNER_PRINCIPAL=$(sed -n 's/^PRINCIPAL="\(.*\)"$/\1/p' "${SCRIPT_DIR}/release-sshsig-sign.sh")
+INSTALL_NS=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; printf "%s" "$RELEASE_SSHSIG_NAMESPACE"')
+INSTALL_PRINCIPAL=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; printf "%s" "$RELEASE_SSHSIG_PRINCIPAL"')
+check_eq "sshsig namespace: release-sshsig-sign.sh matches install.sh" "freenet-release" "$SIGNER_NS"
+check_eq "sshsig namespace: install.sh matches release-sshsig-sign.sh" "$SIGNER_NS" "$INSTALL_NS"
+check_eq "sshsig principal: install.sh matches release-sshsig-sign.sh" "$SIGNER_PRINCIPAL" "$INSTALL_PRINCIPAL"
 
 # ── print_path_instructions / check_path with unset SHELL or PATH ─────────
 # Minimal containers, cron, and non-login shells may leave SHELL unset.

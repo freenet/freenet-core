@@ -41,6 +41,17 @@ set -eu
 # Assigned unconditionally, never from the environment.
 RELEASE_PUBKEY_HEX="eb2986604e34a3f985279a7e70852f3764d3347fe82074d92b1e4bc6336f8664"
 
+# The same Ed25519 public key in OpenSSH form (the base64 of the
+# "ssh-ed25519" wire blob), used to check SHA256SUMS.txt.sshsig with
+# `ssh-keygen -Y verify` when OpenSSL >= 3.0 is unavailable. It MUST encode the
+# same 32 bytes as RELEASE_PUBKEY_HEX; scripts/test-install-sh.sh decodes it
+# and fails if they drift. The namespace and principal must match
+# scripts/release-sshsig-sign.sh. Assigned unconditionally, never from the
+# environment.
+RELEASE_PUBKEY_SSH_ED25519="AAAAC3NzaC1lZDI1NTE5AAAAIOsphmBONKP5hSeafnCFLzdk0zR/6CB02SseS8Yzb4Zk"
+RELEASE_SSHSIG_NAMESPACE="freenet-release"
+RELEASE_SSHSIG_PRINCIPAL="freenet-release"
+
 # Colors for output (if terminal supports it)
 if [ -t 1 ]; then
     RED='\033[0;31m'
@@ -337,6 +348,12 @@ find_openssl_v3() {
         printf '%s\n' "openssl"
         return 0
     fi
+    # RHEL/Rocky/Alma 8 provide OpenSSL 3 as the `openssl3` package (EPEL),
+    # whose binary is `openssl3`, beside a 1.1.1 `openssl`.
+    if has_cmd openssl3 && is_openssl_v3 openssl3; then
+        printf '%s\n' "openssl3"
+        return 0
+    fi
     for candidate in \
         /opt/homebrew/opt/openssl@3/bin/openssl \
         /usr/local/opt/openssl@3/bin/openssl
@@ -388,22 +405,31 @@ write_release_pubkey_der() {
     fi
 }
 
-# Verify detached ed25519 signature over SHA256SUMS.txt.
-# Fails closed if the manifest is missing/empty, if the signature is missing
-# or not exactly 64 bytes, or if OpenSSL >= 3.0 rejects the signature.
-# Only when OpenSSL >= 3.0 is unavailable (e.g. stock macOS with LibreSSL)
-# does this warn clearly and continue with SHA256 checksum verification.
-verify_manifest_signature() {
-    manifest_file=$1
-    sig_file=$2
+# Return 0 if `ssh-keygen` exists and supports `-Y verify` (OpenSSH >= 8.1).
+# OpenSSH 8.0 answers `-Y verify` with "Unsupported operation", and older
+# versions reject `-Y` as an unknown option. If this guesses wrong, the
+# verification below fails with an error (it does not skip), so a wrong guess
+# refuses the install rather than weakening it.
+ssh_keygen_supports_verify() {
+    has_cmd ssh-keygen || return 1
+    probe=$(ssh-keygen -Y verify 2>&1 </dev/null || true)
+    case "$probe" in
+        *[Uu]nsupported*|*"illegal option"*|*"unknown option"*|*"invalid option"*)
+            return 1
+            ;;
+    esac
+    return 0
+}
 
-    if [ ! -s "$manifest_file" ]; then
-        error "SHA256SUMS.txt is missing or empty; refusing to install."
-    fi
+# Verify the raw 64-byte Ed25519 signature SHA256SUMS.txt.sig with OpenSSL >= 3.0.
+verify_manifest_signature_openssl() {
+    ossl=$1
+    manifest_file=$2
+    sig_file=$3
+
     if [ ! -f "$sig_file" ]; then
         error "SHA256SUMS.txt.sig is missing; refusing to install an unverified release."
     fi
-
     sig_size=$(wc -c < "$sig_file" | tr -d '[:space:]')
     case "$sig_size" in
         ''|*[!0-9]*)
@@ -412,13 +438,6 @@ verify_manifest_signature() {
     esac
     if [ "$sig_size" -ne 64 ]; then
         error "SHA256SUMS.txt.sig has invalid length (${sig_size} bytes, expected 64); refusing to install."
-    fi
-
-    ossl=$(find_openssl_v3 || true)
-    if [ -z "$ossl" ]; then
-        warn "OpenSSL >= 3.0 not found; skipping ed25519 signature verification of SHA256SUMS.txt."
-        warn "Install OpenSSL 3 (e.g. 'brew install openssl@3' on macOS) to verify release signatures."
-        return 0
     fi
 
     key_dir=$(mktemp -d)
@@ -436,6 +455,70 @@ verify_manifest_signature() {
         rm -rf "$key_dir"
         error "Release signature verification failed for SHA256SUMS.txt. The release may be corrupted or tampered with; refusing to install."
     fi
+}
+
+# Verify the OpenSSH signature SHA256SUMS.txt.sshsig with `ssh-keygen -Y verify`
+# against the pinned release key, namespace and principal.
+verify_manifest_signature_sshsig() {
+    manifest_file=$1
+    sshsig_file=$2
+
+    if [ -z "$sshsig_file" ] || [ ! -e "$sshsig_file" ]; then
+        warn "OpenSSL >= 3.0 not found, and SHA256SUMS.txt.sshsig is not published for this release; skipping signature verification of SHA256SUMS.txt."
+        warn "Install OpenSSL 3 (e.g. 'brew install openssl@3' on macOS) to verify release signatures."
+        return 0
+    fi
+
+    key_dir=$(mktemp -d)
+    allowed="$key_dir/allowed_signers"
+    printf '%s namespaces="%s" ssh-ed25519 %s\n' \
+        "$RELEASE_SSHSIG_PRINCIPAL" "$RELEASE_SSHSIG_NAMESPACE" "$RELEASE_PUBKEY_SSH_ED25519" > "$allowed"
+
+    if ssh-keygen -Y verify -f "$allowed" -I "$RELEASE_SSHSIG_PRINCIPAL" \
+        -n "$RELEASE_SSHSIG_NAMESPACE" -s "$sshsig_file" < "$manifest_file" >/dev/null 2>&1; then
+        rm -rf "$key_dir"
+        info "Verified SHA256SUMS.txt.sshsig with ssh-keygen (OpenSSL >= 3.0 not found)."
+        info "Release manifest signature verified."
+    else
+        rm -rf "$key_dir"
+        error "Release signature verification failed for SHA256SUMS.txt (checked SHA256SUMS.txt.sshsig with ssh-keygen). The release may be corrupted or tampered with; refusing to install."
+    fi
+}
+
+# Verify the release signature over SHA256SUMS.txt.
+#   1. OpenSSL >= 3.0 present: verify the raw Ed25519 SHA256SUMS.txt.sig. A
+#      missing, malformed or wrong signature is fatal.
+#   2. Otherwise, `ssh-keygen -Y verify` available (OpenSSH >= 8.1, e.g. stock
+#      macOS, or Linux distributions still on OpenSSL 1.1.1): verify
+#      SHA256SUMS.txt.sshsig, the same key's OpenSSH signature. A signature
+#      that is published but does not verify is fatal.
+#   3. Otherwise (no verifier, or a release that does not publish a .sshsig):
+#      warn and continue with SHA256 checksum verification.
+#   $1 = SHA256SUMS.txt, $2 = SHA256SUMS.txt.sig, $3 = SHA256SUMS.txt.sshsig
+#   ($3 may be empty or a missing file when the release does not publish one).
+verify_manifest_signature() {
+    manifest_file=$1
+    sig_file=$2
+    sshsig_file=${3:-}
+
+    if [ ! -s "$manifest_file" ]; then
+        error "SHA256SUMS.txt is missing or empty; refusing to install."
+    fi
+
+    ossl=$(find_openssl_v3 || true)
+    if [ -n "$ossl" ]; then
+        verify_manifest_signature_openssl "$ossl" "$manifest_file" "$sig_file"
+        return 0
+    fi
+
+    if ssh_keygen_supports_verify; then
+        verify_manifest_signature_sshsig "$manifest_file" "$sshsig_file"
+        return 0
+    fi
+
+    warn "Neither OpenSSL >= 3.0 nor ssh-keygen with '-Y verify' (OpenSSH >= 8.1) was found; skipping signature verification of SHA256SUMS.txt."
+    warn "Install OpenSSL 3 (e.g. 'brew install openssl@3' on macOS) to verify release signatures."
+    return 0
 }
 
 # Extract a strict-semver version string from a GitHub release tag URL
@@ -1319,7 +1402,14 @@ main() {
     if ! download "$sig_url" "$tmp_dir/SHA256SUMS.txt.sig"; then
         error "Failed to download SHA256SUMS.txt.sig for version $version; refusing to install an unverified release."
     fi
-    verify_manifest_signature "$tmp_dir/SHA256SUMS.txt" "$tmp_dir/SHA256SUMS.txt.sig"
+    # The OpenSSH signature is used only when OpenSSL >= 3.0 is unavailable.
+    # Releases before it was introduced do not publish it; a missing file is
+    # handled by verify_manifest_signature.
+    sshsig_url="https://github.com/freenet/freenet-core/releases/download/v${version}/SHA256SUMS.txt.sshsig"
+    if ! try_download "$sshsig_url" "$tmp_dir/SHA256SUMS.txt.sshsig"; then
+        rm -f "$tmp_dir/SHA256SUMS.txt.sshsig"
+    fi
+    verify_manifest_signature "$tmp_dir/SHA256SUMS.txt" "$tmp_dir/SHA256SUMS.txt.sig" "$tmp_dir/SHA256SUMS.txt.sshsig"
 
     # Download freenet (try musl first, fall back to gnu for older releases)
     info "Downloading freenet..."

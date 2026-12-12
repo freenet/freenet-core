@@ -286,7 +286,7 @@ cascade to fire automatically.
 
 ## Release artifact signing (`FREENET_RELEASE_SIGNING_KEY`, `FREENET_RELEASE_PQ_SIGNING_SEED`)
 
-`cross-compile.yml` publishes two signatures over the release `SHA256SUMS.txt`:
+`cross-compile.yml` publishes three signatures over the release `SHA256SUMS.txt`:
 
 - `SHA256SUMS.txt.sigset` (#6564): a signature set that must verify under ONE
   key set baked into the binary for BOTH Ed25519 and ML-DSA-87
@@ -299,6 +299,10 @@ cascade to fire automatically.
   (`recovery-keyset.bin`) comes from a separate offline seed Ian holds and is
   used only if the release key material is lost (`docs/RELEASING.md`,
   "Recovery signing" and "Rotation after a loss").
+- `SHA256SUMS.txt.sshsig`: the same Ed25519 key's OpenSSH SSHSIG signature
+  (namespace `freenet-release`, `scripts/release-sshsig-sign.sh`), which
+  `scripts/install.sh` verifies with `ssh-keygen -Y verify` when OpenSSL >= 3.0
+  is unavailable.
 - `SHA256SUMS.txt.sig`: the raw Ed25519 signature, for nodes older than #6564,
   `scripts/install.sh`, `scripts/install.ps1`, `scripts/gateway-auto-update.sh`,
   the Docker builds, and `.github/workflows/install-e2e.yml`. Keep it published
@@ -324,7 +328,7 @@ key: the baked-in `FREENET_RELEASE_PUBKEY`, the Ed25519 entry of
 `release-keyset.bin` (re-derive it, then re-sign `release-keys/fixture/release`
 through the `verify-signing-key` job), `docker/freenet-node/release-signing-key.der` (also read by `.github/workflows/install-e2e.yml`),
 `docker/freenet-gateway/release-signing-key.der`, `RELEASE_PUBKEY_HEX` in
-`scripts/gateway-auto-update.sh`, `RELEASE_PUBKEY_HEX` in `scripts/install.sh`,
+`scripts/gateway-auto-update.sh`, `RELEASE_PUBKEY_HEX` and `RELEASE_PUBKEY_SSH_ED25519` in `scripts/install.sh`,
 `$releasePubkeyHex` in `scripts/install.ps1`, and `EXPECTED_PUBKEY_HEX` in
 `.github/workflows/cross-compile.yml` (plus syncing the mirrored copies of
 `install.sh` and `install.ps1` in `freenet/web` under `hugo-site/static/`).
