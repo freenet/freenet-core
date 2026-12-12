@@ -651,8 +651,18 @@ if [ -n "$OSSL" ] \
     check_eq "verify_manifest_signature: 65-byte signature fails closed" "1" \
         "$(run_lib_status "RELEASE_PUBKEY_HEX='$KEY1_HEX'; verify_manifest_signature '$MANIFEST' '$SIG_LONG'")"
 
-    check_eq "verify_manifest_signature: missing signature fails closed" "1" \
-        "$(run_lib_status "RELEASE_PUBKEY_HEX='$KEY1_HEX'; verify_manifest_signature '$MANIFEST' '$TEST_TMP/no-such.sig'")"
+    # A MISSING raw signature is not a bad one: with OpenSSL 3 and no
+    # ssh-keygen verifier it warns that nothing was verified and continues.
+    missing_sig_out=$(run_lib_output "RELEASE_PUBKEY_HEX='$KEY1_HEX'; ssh_keygen_supports_verify() { return 1; }; verify_manifest_signature '$MANIFEST' '$TEST_TMP/no-such.sig'; echo RC=\$?")
+    case "$missing_sig_out" in
+        *"was NOT verified"*"SHA256SUMS.txt.sig is not available"*"RC=0"*)
+            pass "verify_manifest_signature: OpenSSL 3 but no .sig and no ssh verifier warns loudly and continues" ;;
+        *) fail "verify_manifest_signature: OpenSSL 3 but no .sig and no ssh verifier warns loudly and continues" "output was: $missing_sig_out" ;;
+    esac
+    # A signature that is there but empty is still a bad one.
+    : > "$TEST_TMP/empty.sig"
+    check_eq "verify_manifest_signature: an empty .sig is fatal" "1" \
+        "$(run_lib_status "RELEASE_PUBKEY_HEX='$KEY1_HEX'; verify_manifest_signature '$MANIFEST' '$TEST_TMP/empty.sig'")"
 
     check_eq "verify_manifest_signature: missing manifest fails closed" "1" \
         "$(run_lib_status "RELEASE_PUBKEY_HEX='$KEY1_HEX'; verify_manifest_signature '$TEST_TMP/no-such.txt' '$SIG_GOOD'")"
@@ -737,12 +747,12 @@ print(base64.b64encode(s(b"ssh-ed25519") + s(k)).decode())'
         check_eq "verify_manifest_signature: control: the same key in the release namespace verifies" "0" \
             "$(run_lib_status "find_openssl_v3() { return 1; }; RELEASE_PUBKEY_SSH_ED25519='$NSKEY_SSH'; verify_manifest_signature '$MANIFEST' '$SIG_GOOD' '$TEST_TMP/ns-right.sshsig'")"
 
-        # Not fail-closed yet: a release that publishes no .sshsig (or a call
-        # without one) warns and continues, as before; the installer then
-        # relies on the SHA256 checks alone.
+        # Warn-only: a release that publishes no .sshsig (or a call without
+        # one) warns loudly and continues; the installer then relies on the
+        # SHA256 checks alone. It never refuses for lack of a verifier.
         missing_out=$(run_lib_output "$NO_OSSL; verify_manifest_signature '$MANIFEST' '$SIG_GOOD' '$TEST_TMP/no-such.sshsig'; echo RC=\$?")
         case "$missing_out" in
-            *"SHA256SUMS.txt.sshsig is not published"*"RC=0"*)
+            *"was NOT verified"*"SHA256SUMS.txt.sshsig is not published"*"RC=0"*)
                 pass "verify_manifest_signature: no OpenSSL 3, missing .sshsig warns and continues"
                 ;;
             *)
@@ -751,6 +761,17 @@ print(base64.b64encode(s(b"ssh-ed25519") + s(k)).decode())'
         esac
         check_eq "verify_manifest_signature: no OpenSSL 3, no .sshsig argument warns and continues" "0" \
             "$(run_lib_status "$NO_OSSL; verify_manifest_signature '$MANIFEST' '$SIG_GOOD'")"
+
+        # OpenSSL 3 present but the raw .sig missing: the .sshsig is tried
+        # through ssh-keygen. A good one verifies; a bad one stays fatal.
+        HAS_OSSL="RELEASE_PUBKEY_HEX='$KEY1_HEX'; RELEASE_PUBKEY_SSH_ED25519='$KEY1_SSH'"
+        sshsig_fallback_out=$(run_lib_output "$HAS_OSSL; verify_manifest_signature '$MANIFEST' '$TEST_TMP/no-such.sig' '$SSHSIG_GOOD'; echo RC=\$?")
+        case "$sshsig_fallback_out" in
+            *"Verified SHA256SUMS.txt.sshsig"*"RC=0"*) pass "verify_manifest_signature: OpenSSL 3, no .sig, good .sshsig verifies through ssh-keygen" ;;
+            *) fail "verify_manifest_signature: OpenSSL 3, no .sig, good .sshsig verifies through ssh-keygen" "output was: $sshsig_fallback_out" ;;
+        esac
+        check_eq "verify_manifest_signature: OpenSSL 3, no .sig, bad .sshsig is fatal" "1" \
+            "$(run_lib_status "$HAS_OSSL; verify_manifest_signature '$MANIFEST' '$TEST_TMP/no-such.sig' '$TEST_TMP/ns-other.sshsig'")"
 
         # OpenSSL 3 present: its verdict is final. A bad raw .sig must NOT fall
         # back to a good .sshsig.
@@ -797,17 +818,75 @@ OLDSSH
     NO_VERIFIER="PATH='$TEST_TMP/minpath'; find_openssl_v3() { return 1; }"
     none_out=$(run_lib_output "$NO_VERIFIER; verify_manifest_signature '$MANIFEST' '$SIG_GOOD' '$TEST_TMP/no-such.sshsig'; echo RC=\$?")
     case "$none_out" in
-        *"Neither OpenSSL >= 3.0 nor ssh-keygen"*"RC=0"*)
-            pass "verify_manifest_signature: no verifier available warns clearly and continues"
+        *"was NOT verified"*"Neither OpenSSL >= 3.0 nor ssh-keygen"*"brew install openssl@3"*"openssl3"*"EPEL"*"Amazon Linux 2023"*"OpenSSH >= 8.1"*"Debian 10"*"RC=0"*)
+            pass "verify_manifest_signature: no verifier available warns clearly, names how to get one, and continues"
             ;;
         *)
-            fail "verify_manifest_signature: no verifier available warns clearly and continues" "output was: $none_out"
+            fail "verify_manifest_signature: no verifier available warns clearly, names how to get one, and continues" "output was: $none_out"
             ;;
     esac
     check_eq "verify_manifest_signature: no verifier, ssh-keygen without -Y verify, warns and continues" "0" \
         "$(run_lib_status "$NO_VERIFIER; PATH='$TEST_TMP/oldssh':\$PATH; verify_manifest_signature '$MANIFEST' '$SIG_GOOD' '$TEST_TMP/no-such.sshsig'")"
 else
     fail "openssl ed25519 test setup" "OpenSSL >= 3.0 not available to run ed25519 signature tests"
+fi
+
+# ── install.sh never refuses for lack of a verifier, and has no opt-out for it ──
+if grep -q 'FREENET_INSTALL_SKIP_VERIFY' "$INSTALL"; then
+    fail "install.sh has no signature-verification opt-out variable" "FREENET_INSTALL_SKIP_VERIFY is referenced"
+else
+    pass "install.sh has no signature-verification opt-out variable"
+fi
+# An empty .sshsig is a bad signature, not a missing one: still fatal.
+: > "$TEST_TMP/empty.sshsig"
+check_eq "verify_manifest_signature: an empty .sshsig is fatal when ssh-keygen can verify" "1" \
+    "$(run_lib_status "find_openssl_v3() { return 1; }; ssh_keygen_supports_verify() { return 0; }; verify_manifest_signature '$MANIFEST' '$SIG_GOOD' '$TEST_TMP/empty.sshsig'")"
+
+# ── main(): a signature that cannot be downloaded does not stop the install ──
+# Drives the real main() with the network stubbed: the manifest downloads, no
+# signature file does, and everything after the verification step fails. The
+# run must get PAST the signature step (the later "Failed to download freenet
+# binary" error) after warning loudly, and must never say it refused for a
+# missing signature.
+run_main_stubbed() {
+    mkdir -p "$TEST_TMP/mainhome" "$TEST_TMP/maininst"
+    FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" HOME="$TEST_TMP/mainhome" \
+        FREENET_INSTALL_DIR="$TEST_TMP/maininst" FREENET_VERSION=0.2.177 sh -c '
+        . "$INSTALL"
+        download() { printf "abc  freenet-x.tar.gz\n" > "$2"; }
+        try_download() { return 1; }
+        eval "$1"
+        main
+    ' _ "$1" 2>&1 || true
+}
+main_nosig_out=$(run_main_stubbed 'find_openssl_v3() { return 1; }; ssh_keygen_supports_verify() { return 1; }')
+case "$main_nosig_out" in
+    *"Could not download SHA256SUMS.txt.sig"*"was NOT verified"*"Failed to download freenet binary"*)
+        case "$main_nosig_out" in
+            *"refusing to install an unverified"*) fail "main: no verifier and no .sig downloaded continues past verification" "output refused: $main_nosig_out" ;;
+            *) pass "main: no verifier and no .sig downloaded continues past verification" ;;
+        esac ;;
+    *) fail "main: no verifier and no .sig downloaded continues past verification" "output was: $main_nosig_out" ;;
+esac
+if [ -n "$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; find_openssl_v3 || true')" ]; then
+    main_ossl_out=$(run_main_stubbed 'ssh_keygen_supports_verify() { return 1; }')
+    case "$main_ossl_out" in
+        *"Could not download SHA256SUMS.txt.sig"*"was NOT verified"*"Failed to download freenet binary"*)
+            pass "main: OpenSSL 3, no .sig downloaded and no ssh verifier continues past verification" ;;
+        *) fail "main: OpenSSL 3, no .sig downloaded and no ssh verifier continues past verification" "output was: $main_ossl_out" ;;
+    esac
+    # A .sig that downloads but is wrong still stops the install, before any
+    # binary is fetched.
+    # shellcheck disable=SC2016  # the stub body is evaluated later, in the sourced shell
+    main_badsig_out=$(run_main_stubbed 'try_download() { case "$1" in *.sig) head -c 64 /dev/zero > "$2" ;; *) return 1 ;; esac; }')
+    case "$main_badsig_out" in
+        *"verification failed"*) pass "main: a downloaded .sig that does not verify stops the install" ;;
+        *) fail "main: a downloaded .sig that does not verify stops the install" "output was: $main_badsig_out" ;;
+    esac
+    case "$main_badsig_out" in
+        *"Failed to download freenet binary"*) fail "main: a bad .sig stops before any binary is fetched" "got past verification" ;;
+        *) pass "main: a bad .sig stops before any binary is fetched" ;;
+    esac
 fi
 
 # ── main(): the .sshsig is downloaded and handed to the verifier ──

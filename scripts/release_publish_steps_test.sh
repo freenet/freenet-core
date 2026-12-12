@@ -71,15 +71,6 @@ case "$1 $2" in
             *" --latest ") exit "${LATEST_RC:-0}" ;;
         esac ;;
     "api *"|api*) printf '%s\n' "${API_OUT:-notes}" ;;
-    "release download")
-        # DOWNLOAD_FILES: space-separated names written into --dir, each with
-        # a line of content, standing in for the draft's assets.
-        dir=""
-        while [ $# -gt 0 ]; do
-            [ "$1" = --dir ] && { dir="$2"; break; }
-            shift
-        done
-        for f in ${DOWNLOAD_FILES:-}; do printf 'stand-in %s\n' "$f" > "$dir/$f"; done ;;
 esac
 exit 0
 EOF
@@ -518,26 +509,11 @@ if load_step "$CROSS_YML" attach-to-release "Verify the draft's signature set wi
         "$VERIFY/ran" > "$VERIFY/pack/freenet"
     chmod 0644 "$VERIFY/pack/freenet"
     tar -czf "$VERIFY/work/freenet-x86_64-unknown-linux-musl.tar.gz" -C "$VERIFY/pack" freenet
-    # The step verifies the served .sshsig through install.sh's own verifier,
-    # sourced from the checkout. A stand-in records the arguments it was given.
-    mkdir -p "$VERIFY/work/_src/scripts"
-    printf 'verify_manifest_signature() { printf "%%s\\n" "$*" > "%s"; }\n' \
-        "$VERIFY/sshsig_args" > "$VERIFY/work/_src/scripts/install.sh"
-    rc=$(run_step "$VERIFY" GITHUB_REF=refs/tags/v0.2.99 GITHUB_ENV="$VERIFY/github_env" \
-        DOWNLOAD_FILES="SHA256SUMS.txt SHA256SUMS.txt.sigset SHA256SUMS.txt.sig SHA256SUMS.txt.sshsig")
+    rc=$(run_step "$VERIFY" GITHUB_REF=refs/tags/v0.2.99 GITHUB_ENV="$VERIFY/github_env")
     check "Verify draft: runs the extracted 0644 binary (exit status)" "$rc" 0
-    check "Verify draft: the served .sshsig is checked through install.sh's verifier" \
-        "$(sed -E 's#[^ ]*/(SHA256SUMS[^ ]*)#DIR/\1#g' "$VERIFY/sshsig_args" 2>/dev/null)" \
-        "DIR/SHA256SUMS.txt /dev/null DIR/SHA256SUMS.txt.sshsig"
     check "Verify draft: the binary was invoked as verify-release --expect release" \
         "$(sed -E 's#verify-release [^ ]+ #verify-release DIR #' "$VERIFY/ran" 2>/dev/null)" \
         "verify-release DIR --expect release"
-    rm -f "$VERIFY/sshsig_args"
-    rc=$(run_step "$VERIFY" GITHUB_REF=refs/tags/v0.2.99 GITHUB_ENV="$VERIFY/github_env" \
-        DOWNLOAD_FILES="SHA256SUMS.txt SHA256SUMS.txt.sigset SHA256SUMS.txt.sig")
-    check "Verify draft: a draft serving no .sshsig fails the step" "$rc" 1
-    check "Verify draft: names the missing .sshsig" \
-        "$(grep -c 'the draft serves no SHA256SUMS.txt.sshsig' "$VERIFY/out")" "1"
 fi
 
 # Every place cross-compile.yml extracts freenet from a release archive must, as

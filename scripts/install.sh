@@ -407,9 +407,9 @@ write_release_pubkey_der() {
 
 # Return 0 if `ssh-keygen` exists and supports `-Y verify` (OpenSSH >= 8.1).
 # OpenSSH 8.0 answers `-Y verify` with "Unsupported operation", and older
-# versions reject `-Y` as an unknown option. If this guesses wrong, the
-# verification below fails with an error (it does not skip), so a wrong guess
-# refuses the install rather than weakening it.
+# versions reject `-Y` as an unknown option. If this guesses wrong (reports
+# support that is not there), a working .sshsig fails verification, and that is
+# fatal by design: it cannot be told apart from a bad signature.
 ssh_keygen_supports_verify() {
     has_cmd ssh-keygen || return 1
     probe=$(ssh-keygen -Y verify 2>&1 </dev/null || true)
@@ -464,8 +464,7 @@ verify_manifest_signature_sshsig() {
     sshsig_file=$2
 
     if [ -z "$sshsig_file" ] || [ ! -e "$sshsig_file" ]; then
-        warn "OpenSSL >= 3.0 not found, and SHA256SUMS.txt.sshsig is not published for this release; skipping signature verification of SHA256SUMS.txt."
-        warn "Install OpenSSL 3 (e.g. 'brew install openssl@3' on macOS) to verify release signatures."
+        warn_unverified "OpenSSL >= 3.0 was not found, and SHA256SUMS.txt.sshsig is not published for this release, so ssh-keygen cannot verify it either."
         return 0
     fi
 
@@ -485,15 +484,32 @@ verify_manifest_signature_sshsig() {
     fi
 }
 
+# Where to get a verifier, by platform. Debian 10 and Ubuntu 18.04 ship
+# neither OpenSSL 3 nor OpenSSH 8.1; they need a newer OS or a newer container.
+VERIFIER_INSTALL_HINT="Install a verifier: OpenSSL 3 (macOS: 'brew install openssl@3'; RHEL/Rocky/Alma 8: 'dnf install openssl3' from EPEL, which provides the 'openssl3' binary; Amazon Linux 2 has no openssl3 package, so use OpenSSH >= 8.1 or Amazon Linux 2023; Debian 12+ and Ubuntu 22.04+: the 'openssl' package) or OpenSSH >= 8.1 for 'ssh-keygen -Y verify' (Debian 11+ and Ubuntu 20.04+: the 'openssh-client' package), then re-run. Debian 10 and Ubuntu 18.04 have neither; use a newer OS."
+
+# The install continues, but the release signature was NOT checked. Say so
+# plainly, and say how to get a verifier. $1 = why nothing could verify.
+warn_unverified() {
+    warn "!!! The release signature was NOT verified !!!"
+    warn "$1"
+    warn "The downloaded files are checked only against a checksum list that is itself"
+    warn "unauthenticated, so anyone able to alter the download can make this install"
+    warn "run their code. Continuing without verification."
+    warn "$VERIFIER_INSTALL_HINT"
+}
+
 # Verify the release signature over SHA256SUMS.txt.
-#   1. OpenSSL >= 3.0 present: verify the raw Ed25519 SHA256SUMS.txt.sig. A
-#      missing, malformed or wrong signature is fatal.
+#   1. OpenSSL >= 3.0 present and a SHA256SUMS.txt.sig present: verify the raw
+#      Ed25519 signature. A malformed, empty or wrong one is fatal. A missing
+#      one continues with step 2 (then 3), as if OpenSSL were absent.
 #   2. Otherwise, `ssh-keygen -Y verify` available (OpenSSH >= 8.1, e.g. stock
 #      macOS, or Linux distributions still on OpenSSL 1.1.1): verify
 #      SHA256SUMS.txt.sshsig, the same key's OpenSSH signature. A signature
 #      that is published but does not verify is fatal.
 #   3. Otherwise (no verifier, or a release that does not publish a .sshsig):
-#      warn and continue with SHA256 checksum verification.
+#      warn loudly (warn_unverified) and continue with SHA256 checksum
+#      verification. This never refuses an install for lack of a verifier.
 #   $1 = SHA256SUMS.txt, $2 = SHA256SUMS.txt.sig, $3 = SHA256SUMS.txt.sshsig
 #   ($3 may be empty or a missing file when the release does not publish one).
 verify_manifest_signature() {
@@ -506,7 +522,10 @@ verify_manifest_signature() {
     fi
 
     ossl=$(find_openssl_v3 || true)
-    if [ -n "$ossl" ]; then
+    # A raw .sig that is there is checked, and a bad one is fatal. One that is
+    # missing (the release does not publish it, or it could not be downloaded)
+    # is not a bad signature: fall through to the other verifier.
+    if [ -n "$ossl" ] && [ -f "$sig_file" ]; then
         verify_manifest_signature_openssl "$ossl" "$manifest_file" "$sig_file"
         return 0
     fi
@@ -516,8 +535,11 @@ verify_manifest_signature() {
         return 0
     fi
 
-    warn "Neither OpenSSL >= 3.0 nor ssh-keygen with '-Y verify' (OpenSSH >= 8.1) was found; skipping signature verification of SHA256SUMS.txt."
-    warn "Install OpenSSL 3 (e.g. 'brew install openssl@3' on macOS) to verify release signatures."
+    if [ -n "$ossl" ]; then
+        warn_unverified "SHA256SUMS.txt.sig is not available, and ssh-keygen with '-Y verify' (OpenSSH >= 8.1) was not found."
+    else
+        warn_unverified "Neither OpenSSL >= 3.0 nor ssh-keygen with '-Y verify' (OpenSSH >= 8.1) was found."
+    fi
     return 0
 }
 
@@ -1399,8 +1421,12 @@ main() {
 
     info "Downloading release signature..."
     sig_url="https://github.com/freenet/freenet-core/releases/download/v${version}/SHA256SUMS.txt.sig"
-    if ! download "$sig_url" "$tmp_dir/SHA256SUMS.txt.sig"; then
-        error "Failed to download SHA256SUMS.txt.sig for version $version; refusing to install an unverified release."
+    # A signature that cannot be downloaded is not a bad signature: the
+    # verifier below warns and carries on. Only one that is present and does
+    # not verify stops the install.
+    if ! try_download "$sig_url" "$tmp_dir/SHA256SUMS.txt.sig"; then
+        rm -f "$tmp_dir/SHA256SUMS.txt.sig"
+        warn "Could not download SHA256SUMS.txt.sig for version $version."
     fi
     # The OpenSSH signature is used only when OpenSSL >= 3.0 is unavailable.
     # Releases before it was introduced do not publish it; a missing file is
