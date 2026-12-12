@@ -778,8 +778,8 @@ pub(crate) struct SubscriptionLease {
     /// The mark persists until a genuine repair: a `Subscribed` from an
     /// upstream reached over the ring, or a root-satisfied renewal (a root has
     /// no upstream). It is deliberately NOT aged out: other paths keep the
-    /// lease alive (`ring.subscribe` from host-formation, on every downstream
-    /// renewal), so an aged-out mark would leave a lease that never gets an
+    /// lease alive (`ring.subscribe` from a forwarded host-formation, on every
+    /// downstream renewal), so an aged-out mark would leave a lease that never gets an
     /// UPDATE and never re-subscribes upstream. Its cost is bounded by cadence
     /// instead: see `provisional_attempted_at`.
     pub provisional: bool,
@@ -6642,8 +6642,8 @@ mod tests {
     /// #2524: an unrepaired provisional lease is due early at most once per
     /// PROVISIONAL_RETRY_INTERVAL after the renewal loop considers it, and the
     /// mark never ages out: a lease kept alive by other `subscribe()` calls
-    /// (host-formation refreshes it on every downstream renewal) keeps being
-    /// retried at the cadence for as long as it stays unrepaired. Re-marking
+    /// (a forwarded host-formation refreshes it on every downstream renewal)
+    /// keeps being retried at the cadence for as long as it stays unrepaired. Re-marking
     /// does not reset the cadence; a repair (clear) does.
     #[test]
     fn provisional_lease_retries_at_the_cadence_until_repaired() {
