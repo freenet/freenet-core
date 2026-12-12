@@ -3,7 +3,7 @@
 //!
 //! It is the node binary run with a hidden argument, so its wasmtime and its
 //! engine configuration are the node's by construction. It runs the same scan and
-//! the same `Module::new` (on the same 4-thread pool) as the node, then drops the
+//! the same `Module::new` (on a pool of the same thread count the data floor was sized for) as the node, then drops the
 //! module and reports. Nothing it compiles is returned.
 
 use std::io::{Read, Write};
@@ -484,6 +484,10 @@ pub(crate) mod fault {
                     }
                 }
                 std::process::exit(0)
+            }
+            "report-threads" => {
+                let n = crate::wasm_runtime::engine::wasmtime_engine::compile_threads();
+                write_reply(super::Status::InternalError, &format!("threads={n}"))
             }
             "report-env" => {
                 let n = std::env::vars().filter(|(k, _)| k != ENV).count();

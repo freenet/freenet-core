@@ -49,7 +49,7 @@
 //! a chosen mode is degraded.
 //!
 //! The probe judges the node at the larger of its current memory and 1.5 GiB,
-//! so `enforce` needs a service memory limit of about 2.35 to 2.78 GiB or more
+//! so `enforce` needs a service memory limit of at least about 2.34 to 2.78 GiB,
 //! depending on active compile threads (1.5 GiB plus the 624 to 1020 MiB
 //! thread-scaled worker floor within 90% of the limit; ~2.49 GiB on standard
 //! `CPUQuota=200%` service units), or none. At runtime,
@@ -164,13 +164,14 @@ fn production_worker_accepts_with_reservation_for_tests(
         build_id: worker::build_id(),
         flags,
     };
-    let policy = caps::Policy::default();
+    let threads = crate::wasm_runtime::engine::wasmtime_engine::compile_threads();
+    let policy = caps::Policy::for_threads(threads);
     let caps = protocol::Caps {
         cpu_ms: policy.cpu_ms,
         data_bytes: policy.data_ceiling,
         wall_ms: policy.wall_ms,
     };
-    let launcher = Launcher::production_at(exe.to_path_buf());
+    let launcher = Launcher::production_at(exe.to_path_buf(), threads);
     let report = run_worker_once(&launcher, &identity, &caps, code).map_err(|e| e.0)?;
     match classify(&report, &caps) {
         Verdict::Accepted { .. } => Ok(()),

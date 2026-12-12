@@ -330,11 +330,13 @@ mod tests {
 
     #[test]
     fn a_waiter_gets_the_memory_when_a_worker_ends() {
-        let rss = Arc::new(AtomicU64::new(821 * MIB));
+        // Headroom midway between the floor and the ceiling: enough for one
+        // worker, which takes all of it, and too little for a second, which
+        // must wait until it ends. Derived, so a floor change cannot break it.
+        let p = Policy::default();
+        let headroom = (p.data_floor + p.data_ceiling) / 2;
+        let rss = Arc::new(AtomicU64::new(caps::usable(2 * GIB) - headroom));
         let b = budget(2 * GIB, &rss, 2);
-        // Headroom ~1022 MiB: above every thread-scaled floor (<= 1020 MiB)
-        // and below the 1 GiB ceiling, so one worker takes the whole headroom
-        // and a second must wait until it ends.
         let first = b.acquire_worker(SHORT).expect("granted");
         let b2 = b.clone();
         let waiter = std::thread::spawn(move || b2.acquire_worker(Duration::from_secs(10)));
@@ -344,7 +346,7 @@ mod tests {
             .join()
             .unwrap()
             .expect("granted after the first ended");
-        assert!(got.bytes() >= Policy::default().data_floor);
+        assert!(got.bytes() >= p.data_floor);
     }
 
     #[test]

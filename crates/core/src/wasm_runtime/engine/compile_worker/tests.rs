@@ -1555,9 +1555,36 @@ mod process {
         assert_parent_healthy();
     }
 
+    /// The worker's compile pool never exceeds the thread count its data floor
+    /// was sized for, even when the host offers more CPUs than that.
+    #[test]
+    fn the_worker_caps_its_compile_threads_at_the_launchers_value() {
+        use crate::wasm_runtime::engine::wasmtime_engine::compile_threads;
+        let threads = |l: Launcher| -> String {
+            let c = caps(20_000, GIB, 60_000);
+            let r = run_worker_once(&l, &identity(), &c, &valid()).expect("the worker starts");
+            r.response.expect("replied").reason
+        };
+        // Uncapped: the worker sees what the host offers.
+        assert_eq!(
+            threads(Launcher::for_tests(Some("report-threads"))),
+            format!("threads={}", compile_threads())
+        );
+        // Capped at 1: one thread, however many CPUs the host has.
+        assert_eq!(
+            threads(Launcher::for_tests(Some("report-threads")).with_compile_threads(1)),
+            "threads=1"
+        );
+        // A cap above the host's CPUs does not raise the count.
+        assert_eq!(
+            threads(Launcher::for_tests(Some("report-threads")).with_compile_threads(64)),
+            format!("threads={}", compile_threads())
+        );
+    }
+
     #[test]
     fn production_launcher_sets_allocator_env_for_rlimit_and_harden() {
-        let launcher = Launcher::production_at(std::path::PathBuf::from("/bin/true"));
+        let launcher = Launcher::production_at(std::path::PathBuf::from("/bin/true"), 3);
         let cmd = launcher.command();
         let envs: Vec<_> = cmd
             .get_envs()
@@ -1566,13 +1593,19 @@ mod process {
         #[cfg(target_env = "musl")]
         assert_eq!(
             envs,
-            vec![("MIMALLOC_ARENA_EAGER_COMMIT", "0")],
+            vec![
+                ("FNCW_COMPILE_THREADS", "3"),
+                ("MIMALLOC_ARENA_EAGER_COMMIT", "0")
+            ],
             "musl compile worker must disable mimalloc eager arena commit for RLIMIT_DATA"
         );
         #[cfg(target_env = "gnu")]
         assert_eq!(
             envs,
-            vec![("MALLOC_CONF", "background_thread:false")],
+            vec![
+                ("FNCW_COMPILE_THREADS", "3"),
+                ("MALLOC_CONF", "background_thread:false")
+            ],
             "gnu compile worker must disable jemalloc background_thread before sys::harden"
         );
     }

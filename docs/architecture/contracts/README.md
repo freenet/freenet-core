@@ -146,7 +146,7 @@ refuse a real artifact. A single compile still runs on the contract-handling
 path. With `compile-isolation` at its default, `enforce` (Linux), a
 hard-capped worker process (CPU time, memory and wall time limits) judges each
 module first, and that is what bounds the cost of a module the walk lets
-through. It needs a service memory limit of about 2.35 to 2.78 GiB or more
+through. It needs a service memory limit of at least about 2.34 to 2.78 GiB,
 depending on active compile threads (~2.49 GiB on standard 2-core service
 units), or none;
 under a smaller limit the node compiles without the bound and reports itself

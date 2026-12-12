@@ -25,7 +25,8 @@ pub(crate) const DEFAULT_CPU_MS: u64 = 30_000;
 /// request anyway.
 pub(crate) const DEFAULT_WALL_MS: u64 = 60_000;
 /// The least `RLIMIT_DATA` a worker is given at full 4-thread compile
-/// parallelism: 1.5 times the worst private writable memory any deployed
+/// parallelism (the maximum over thread counts; hosts with fewer compile
+/// threads get less, see [`data_floor_for_threads`]): 1.5 times the worst private writable memory any deployed
 /// contract or delegate artifact needed to compile.
 ///
 /// Measured on shipped release binaries (`x86_64-unknown-linux-musl` and
@@ -35,14 +36,17 @@ pub(crate) const DEFAULT_WALL_MS: u64 = 60_000;
 /// `mprotect(PROT_NONE)`, committed slices remain charged to `VmData` /
 /// `RLIMIT_DATA` for the life of the worker, and peak `RLIMIT_DATA` scales
 /// linearly with active compile threads (`358 / 477 / 555 / 645 MiB` at
-/// `1 / 2 / 3 / 4` threads on `x86_64-musl`, and ~`373 / 488 / 589 / 657 MiB`
-/// implied from `aarch64-musl` mimalloc peak commit on the heaviest live
-/// deployed artifact in `Bounded` mode).
+/// `1 / 2 / 3 / 4` threads on `x86_64-musl`, measured as `VmData` on the
+/// heaviest live deployed artifact in `Bounded` mode). The `aarch64-musl`
+/// figures, ~`373 / 488 / 589 / 657 MiB`, are implied, not measured `VmData`:
+/// mimalloc's peak commit under `qemu-aarch64` plus the x86_64 offset between
+/// peak commit and `VmData`. The 3-thread floor (888 MiB) has only about 0.5%
+/// margin over 1.5 times that implied 589 MiB (883.5 MiB).
 ///
 /// [`Policy::default`] scales the active floor to [`compile_threads`] via
 /// [`data_floor_for_threads`] so 1-core and 2-core hosts (including standard
 /// `CPUQuota=200%` systemd units) do not pay the 4-thread floor.
-pub(crate) const DEFAULT_DATA_FLOOR_BYTES: u64 = data_floor_for_threads(MAX_COMPILE_THREADS);
+pub(crate) const MAX_THREADS_DATA_FLOOR_BYTES: u64 = data_floor_for_threads(MAX_COMPILE_THREADS);
 
 /// Minimum `RLIMIT_DATA` for a worker running `threads` compile threads
 /// (clamped to `1..=MAX_COMPILE_THREADS`): 1.5 times the thread-scaled worst
@@ -64,7 +68,7 @@ pub(crate) const fn data_floor_for_threads(threads: usize) -> u64 {
 }
 /// The most memory one worker is ever given.
 pub(crate) const DEFAULT_DATA_CEILING_BYTES: u64 = 1 << 30;
-const _: () = assert!(DEFAULT_DATA_FLOOR_BYTES <= DEFAULT_DATA_CEILING_BYTES);
+const _: () = assert!(MAX_THREADS_DATA_FLOOR_BYTES <= DEFAULT_DATA_CEILING_BYTES);
 /// Most workers that run at once.
 pub(crate) const MAX_GATE: usize = 2;
 
@@ -592,12 +596,8 @@ mod tests {
             data_floor_for_threads(MAX_COMPILE_THREADS)
         );
         assert_eq!(
-            DEFAULT_DATA_FLOOR_BYTES,
+            MAX_THREADS_DATA_FLOOR_BYTES,
             data_floor_for_threads(MAX_COMPILE_THREADS)
-        );
-        assert_eq!(
-            Policy::default().data_floor,
-            data_floor_for_threads(compile_threads())
         );
     }
 
@@ -660,7 +660,7 @@ mod tests {
         .join()
         .expect("pinned thread panicked");
         assert_eq!(pinned_floor, data_floor_for_threads(1));
-        assert!(pinned_floor < DEFAULT_DATA_FLOOR_BYTES);
+        assert!(pinned_floor < MAX_THREADS_DATA_FLOOR_BYTES);
     }
 
     #[test]

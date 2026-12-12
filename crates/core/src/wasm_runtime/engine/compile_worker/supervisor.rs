@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 use super::protocol::{self, Caps, Identity, Response, Status};
 use crate::wasm_runtime::engine::compile_limits::CompileRefusal;
+#[cfg(target_os = "linux")]
+use crate::wasm_runtime::engine::wasmtime_engine::COMPILE_THREADS_CAP_ENV;
 
 /// Most of the worker's stderr kept for classification and logs.
 const STDERR_TAIL_BYTES: usize = 4096;
@@ -42,19 +44,25 @@ impl Launcher {
     /// which names the binary this process is running even after an update has
     /// replaced the file on disk, so the worker is always the same build.
     #[cfg(target_os = "linux")]
-    pub(crate) fn production() -> Option<Self> {
+    pub(crate) fn production(compile_threads: usize) -> Option<Self> {
         let exe = if std::path::Path::new("/proc/self/exe").exists() {
             PathBuf::from("/proc/self/exe")
         } else {
             std::env::current_exe().ok()?
         };
-        Some(Self::production_at(exe))
+        Some(Self::production_at(exe, compile_threads))
     }
 
     /// The production argument vector for the node binary at `exe`.
+    /// `compile_threads` is the thread count the worker's data floor was sized
+    /// for; the worker's compile pool never exceeds it.
     #[cfg(target_os = "linux")]
-    pub(crate) fn production_at(exe: PathBuf) -> Self {
+    pub(crate) fn production_at(exe: PathBuf, compile_threads: usize) -> Self {
         let env: Vec<(OsString, OsString)> = vec![
+            (
+                OsString::from(COMPILE_THREADS_CAP_ENV),
+                OsString::from(compile_threads.to_string()),
+            ),
             // mimalloc v3 eagerly commits its 1 GiB arena with
             // PROT_READ|PROT_WRITE on Linux overcommit systems, which counts
             // against `VmData` / `RLIMIT_DATA` before `sys::apply_caps`
@@ -90,7 +98,7 @@ impl Launcher {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(crate) fn production() -> Option<Self> {
+    pub(crate) fn production(_compile_threads: usize) -> Option<Self> {
         None
     }
 
@@ -155,6 +163,17 @@ impl Launcher {
             tolerate_stdout_prefix: true,
             inherit_cpu_hard_secs: None,
         }
+    }
+
+    /// Same launcher with the worker's compile-thread cap set to `threads`
+    /// (tests of the cap).
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn with_compile_threads(mut self, threads: usize) -> Self {
+        self.env.push((
+            OsString::from(COMPILE_THREADS_CAP_ENV),
+            OsString::from(threads.to_string()),
+        ));
+        self
     }
 
     /// Workers that inherit an `RLIMIT_CPU` hard limit of `secs` seconds.

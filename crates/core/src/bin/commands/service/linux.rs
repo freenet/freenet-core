@@ -1745,7 +1745,7 @@ SyslogIdentifier=freenet
 LimitNOFILE=65536
 # Memory limit (hard): 3/4 of this host's RAM, at least 2G and at most 4G
 # (unit_memory_max). `compile-isolation` runs a bounded worker beside the node
-# and needs headroom under it: below about 2.49 GiB (2.35 to 2.78 GiB by CPU
+# and needs headroom under it: below about 2.49 GiB (2.34 to 2.78 GiB by CPU
 # quota) its startup check fails and compiles are not bounded; above that,
 # while headroom is short, `enforce` refuses new contract code for the moment.
 MemoryMax={memory_max}
@@ -1972,7 +1972,7 @@ SyslogIdentifier=freenet
 LimitNOFILE=65536
 # Memory limit (hard): 3/4 of this host's RAM, at least 2G and at most 4G
 # (unit_memory_max). `compile-isolation` runs a bounded worker beside the node
-# and needs headroom under it: below about 2.49 GiB (2.35 to 2.78 GiB by CPU
+# and needs headroom under it: below about 2.49 GiB (2.34 to 2.78 GiB by CPU
 # quota) its startup check fails and compiles are not bounded; above that,
 # while headroom is short, `enforce` refuses new contract code for the moment.
 MemoryMax={memory_max}
