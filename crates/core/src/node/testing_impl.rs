@@ -11313,7 +11313,6 @@ mod tests {
         const STATE_BYTES: usize = 3 << 20;
         const CAP_BYTES_PER_SEC: usize = 48 * 1024;
         let network = "large-get-relay-pipe-6606";
-        crate::config::set_logger(None, None, None);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
