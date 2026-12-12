@@ -592,6 +592,10 @@ impl UpdateCommand {
     }
 
     async fn run_async(&self, current_version: &str) -> Result<()> {
+        // Before anything resolves or creates the state directory: a root
+        // process must not write where another user can redirect it.
+        refuse_root_in_foreign_state_dir()?;
+
         // #4073 crash-loop auto-rollback. When a supervisor runs `freenet
         // update` immediately after the node stopped, it forwards the node's
         // stop status (exit code or signal name) via POST_STOP_EXIT_CODE_ENV_VAR.
@@ -1066,9 +1070,11 @@ impl UpdateCommand {
         // signature and checksum checks as a download, and returns `None`
         // (falling back to downloading) for anything missing or wrong.
         let temp_dir = tempfile::tempdir().context("Failed to create temp directory")?;
-        let (checksums, freenet_archive_path, staged_fdev) =
+        let mut staged_in_use = false;
+        let (mut checksums, mut freenet_archive_path, mut staged_fdev) =
             match staged::load(release, self.quiet).await {
                 Some(staged) => {
+                    staged_in_use = true;
                     // Not gated on --quiet: one line per update, and the
                     // release canary's evidence that the cache is used. Not
                     // `eprintln!`, which panics if stderr is closed.
@@ -1113,12 +1119,41 @@ impl UpdateCommand {
         if !self.quiet {
             println!("Verifying freenet checksum...");
         }
-        verify_checksum(&freenet_archive_path, expected_hash)?;
+        // Hash and extract one private copy, so the bytes extracted are the
+        // bytes that were checked.
+        let freenet_archive =
+            match verified_archive_copy(&freenet_archive_path, expected_hash, temp_dir.path()) {
+                Ok(archive) => archive,
+                // The staged cache could not be copied (a full disk): drop it and
+                // install from a fresh download instead of failing every run on
+                // the same cached file. A checksum mismatch is not retried here.
+                Err(e) if staged_in_use && !is_release_verification_failure(&e) => {
+                    tracing::warn!(
+                        error = %format!("{e:#}"),
+                        "Could not copy the staged download; discarding it and downloading again"
+                    );
+                    staged::discard();
+                    checksums = self.download_and_verify_checksums(release).await?;
+                    staged_fdev = None;
+                    freenet_archive_path = temp_dir.path().join(&freenet_asset_name);
+                    download_file(
+                        &freenet_asset.browser_download_url,
+                        &freenet_archive_path,
+                        self.quiet,
+                        meter,
+                    )
+                    .await?;
+                    let expected_hash = required_checksum(checksums.as_ref(), &freenet_asset_name)?;
+                    verified_archive_copy(&freenet_archive_path, expected_hash, temp_dir.path())?
+                }
+                Err(e) => return Err(e),
+            };
 
         // Use a subdirectory per archive to avoid filename collisions
         let freenet_extract_dir = temp_dir.path().join("freenet");
         fs::create_dir_all(&freenet_extract_dir)?;
-        let extracted_freenet = extract_binary(
+        let extracted_freenet = extract_binary_from(
+            freenet_archive,
             &freenet_archive_path,
             &freenet_extract_dir,
             "freenet",
@@ -1433,19 +1468,22 @@ impl UpdateCommand {
         // block the service-file update or restart that follows the freenet
         // install), a missing/failed checksum here SKIPS the fdev update
         // rather than aborting the whole run.
-        match required_checksum(checksums.as_ref(), asset_name) {
+        let fdev_archive = match required_checksum(checksums.as_ref(), asset_name) {
             Ok(expected_hash) => {
                 if !self.quiet {
                     println!("Verifying fdev checksum...");
                 }
-                if let Err(e) = verify_checksum(&archive_path, expected_hash) {
-                    if !self.quiet {
-                        stderr_line!(
-                            "Warning: fdev checksum verification failed: {}. Skipping fdev update.",
-                            e
-                        );
+                match verified_archive_copy(&archive_path, expected_hash, temp_dir) {
+                    Ok(archive) => archive,
+                    Err(e) => {
+                        if !self.quiet {
+                            stderr_line!(
+                                "Warning: fdev checksum verification failed: {}. Skipping fdev update.",
+                                e
+                            );
+                        }
+                        return;
                     }
-                    return;
                 }
             }
             Err(e) => {
@@ -1454,7 +1492,7 @@ impl UpdateCommand {
                 }
                 return;
             }
-        }
+        };
 
         let extract_dir = temp_dir.join("fdev");
         if let Err(e) = fs::create_dir_all(&extract_dir) {
@@ -1469,18 +1507,19 @@ impl UpdateCommand {
 
         // fdev carries its own crate version independent of freenet's release
         // tag, so skip the release-tag version equality check here.
-        let extracted_fdev = match extract_binary(&archive_path, &extract_dir, "fdev", None) {
-            Ok(path) => path,
-            Err(e) => {
-                if !self.quiet {
-                    stderr_line!(
-                        "Warning: Failed to extract fdev: {}. Skipping fdev update.",
-                        e
-                    );
+        let extracted_fdev =
+            match extract_binary_from(fdev_archive, &archive_path, &extract_dir, "fdev", None) {
+                Ok(path) => path,
+                Err(e) => {
+                    if !self.quiet {
+                        stderr_line!(
+                            "Warning: Failed to extract fdev: {}. Skipping fdev update.",
+                            e
+                        );
+                    }
+                    return;
                 }
-                return;
-            }
-        };
+            };
 
         // Install fdev next to the freenet binary
         let Some(install_dir) = freenet_exe.parent() else {
@@ -2284,29 +2323,250 @@ pub(super) fn required_checksum<'a>(
     })
 }
 
-pub(super) fn verify_checksum(file_path: &Path, expected_hash: &str) -> Result<()> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
+/// The directories `freenet update` may use for its state: the same list
+/// `auto_update::state_dir` tries, built by the same function, computed
+/// without creating anything.
+#[cfg(unix)]
+fn candidate_state_dirs() -> Vec<PathBuf> {
+    super::auto_update::state_dir_candidates(
+        dirs::home_dir(),
+        std::env::var_os("STATE_DIRECTORY").as_deref(),
+    )
+}
 
+/// Why root must not use `dir` as its state directory, or `None` if it may.
+///
+/// Root run through `sudo` often keeps the invoking user's `$HOME`, so the
+/// state directory resolves inside that user's home, where the user can
+/// rename, replace or link elsewhere whatever root writes. One rule decides:
+///
+/// - the path must be absolute;
+/// - the deepest existing component is canonicalized (an unresolvable one, such
+///   as a dangling symlink, is refused);
+/// - every existing ancestor of that canonical path, up to `top`, must be owned
+///   by a `trusted` uid and not writable by group or others, and so must every
+///   existing ancestor of the path as written (a symlink there only needs a
+///   trusted owner), since a link someone else can replace could be re-pointed
+///   after the check;
+/// - except that a sticky directory (`/tmp`) is allowed as a STRICT ancestor
+///   of a child that is itself trusted and not writable. The deepest existing
+///   component (the state directory, or the nearest parent of one not yet
+///   created) is never exempt: others may be able to create files in it.
+///
+/// Production passes `trusted = [0]` and `top = /`; tests use their own.
+#[cfg(unix)]
+fn state_dir_refusal(trusted: &[u32], top: &Path, dir: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let refuse = |component: &Path, why: &str| {
+        Some(format!(
+            "refusing to run `freenet update` as root: {} (part of the update state \
+             directory {}) {why}, so another user could redirect what root writes \
+             there. Run `freenet update` as the user that owns the node, without sudo; \
+             to update a root-owned install, run it from a root login (`sudo -i`) whose \
+             home directory belongs to root.",
+            component.display(),
+            dir.display(),
+        ))
+    };
+    if !dir.is_absolute() {
+        return refuse(dir, "is not an absolute path");
+    }
+    // `..` after a component that does not exist would be resolved by whoever
+    // creates the directory, somewhere the walk below never looked.
+    if dir.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return refuse(dir, "contains a `.` or `..` component");
+    }
+    // The deepest component that exists, resolved.
+    let mut probe = dir;
+    let canonical = loop {
+        match fs::symlink_metadata(probe) {
+            Ok(_) => match fs::canonicalize(probe) {
+                Ok(c) => break c,
+                Err(_) => return refuse(probe, "is a symlink that does not resolve"),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match probe.parent() {
+                Some(parent) => probe = parent,
+                None => return refuse(dir, "has no existing parent"),
+            },
+            Err(_) => return refuse(probe, "cannot be inspected"),
+        }
+    };
+    // Walk `start` and its ancestors. The resolved path is walked, and so is
+    // the path as written: a link in a directory someone else can write could
+    // be re-pointed after this check, and its target's ancestors say nothing
+    // about that. A symlink on the written path is judged by its owner only;
+    // the directory holding it is judged on its own turn.
+    let walk = |start: &Path, as_written: bool| -> Option<String> {
+        // Whether the child of the component being judged is trusted and closed.
+        let mut child_closed = false;
+        for component in start.ancestors() {
+            if !component.starts_with(top) {
+                break;
+            }
+            let Ok(meta) = fs::symlink_metadata(component) else {
+                return refuse(component, "cannot be inspected");
+            };
+            let (uid, mode) = (meta.uid(), meta.mode());
+            if !trusted.contains(&uid) {
+                return refuse(component, &format!("is owned by uid {uid}, not root"));
+            }
+            if as_written && meta.file_type().is_symlink() {
+                child_closed = true;
+                continue;
+            }
+            let writable = mode & 0o022 != 0;
+            let sticky_ok = mode & 0o1000 != 0 && child_closed;
+            if writable && !sticky_ok {
+                return refuse(
+                    component,
+                    &format!("is writable by group or others (mode {:o})", mode & 0o7777),
+                );
+            }
+            child_closed = !writable;
+        }
+        None
+    };
+    walk(&canonical, false).or_else(|| walk(probe, true))
+}
+
+/// [`state_dir_refusal`] for root's real filesystem: a non-root `euid` is
+/// never refused.
+#[cfg(unix)]
+fn root_state_dir_refusal(euid: u32, candidates: &[PathBuf]) -> Option<String> {
+    if euid != 0 {
+        return None;
+    }
+    candidates
+        .iter()
+        .find_map(|dir| state_dir_refusal(&[0], Path::new("/"), dir))
+}
+
+#[cfg(unix)]
+fn refuse_root_in_foreign_state_dir() -> Result<()> {
+    // SAFETY: `geteuid(2)` is always safe and touches no memory.
+    let euid = unsafe { libc::geteuid() };
+    match root_state_dir_refusal(euid, &candidate_state_dirs()) {
+        Some(reason) => anyhow::bail!(reason),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+fn refuse_root_in_foreign_state_dir() -> Result<()> {
+    Ok(())
+}
+
+pub(super) fn verify_checksum(file_path: &Path, expected_hash: &str) -> Result<()> {
     let mut file = File::open(file_path).context("Failed to open file for checksum")?;
+    let actual_hash = hash_reader_into(&mut file, &mut io::sink())?;
+    check_hash(&actual_hash, expected_hash)
+}
+
+/// Copy the archive at `path` into a private, already-unlinked temporary file
+/// while hashing it, check the hash, and return the copy rewound to its start.
+///
+/// Extraction then reads the exact bytes that were hashed. Hashing `path` and
+/// then reopening it to extract would read whatever is at `path` by then, and
+/// the archive's location can be reachable by another account while a
+/// privileged `freenet update` installs it.
+pub(super) fn verified_archive_copy(
+    path: &Path,
+    expected_hash: &str,
+    private_dir: &Path,
+) -> Result<File> {
+    verified_archive_copy_with(path, expected_hash, private_dir, |dir| match dir {
+        // In the directory the caller owns (the download's tempdir): the
+        // archive's own directory when it is in there, otherwise `private_dir`
+        // itself, so a staged archive is not copied into a full state
+        // directory.
+        Some(dir) => tempfile::tempfile_in(dir),
+        None => tempfile::tempfile(),
+    })
+}
+
+/// [`verified_archive_copy`] with the copy's creation injected.
+///
+/// If the private copy cannot be made or filled (typically a full disk: it
+/// needs one more archive's worth of space beside the download), an archive
+/// inside `private_dir` is hashed and then reopened instead, as the updater
+/// did before the copy existed. That is only done for a directory this
+/// process created for itself (`tempfile::tempdir()`, mode 0700): nobody else
+/// can swap the file there. An archive anywhere else (the staged cache in the
+/// state directory) keeps the error, since the copy is what protects it.
+fn verified_archive_copy_with(
+    path: &Path,
+    expected_hash: &str,
+    private_dir: &Path,
+    make_copy: impl FnOnce(Option<&Path>) -> io::Result<File>,
+) -> Result<File> {
+    use std::io::Seek;
+    let mut source = File::open(path).context("Failed to open file for checksum")?;
+    let copy_dir = if path.starts_with(private_dir) {
+        path.parent().filter(|p| !p.as_os_str().is_empty())
+    } else {
+        Some(private_dir)
+    };
+    let attempt = make_copy(copy_dir)
+        .context("Failed to create a private archive copy")
+        .and_then(|mut copy| {
+            let hash = hash_reader_into(&mut source, &mut copy)?;
+            Ok((hash, copy))
+        });
+    match attempt {
+        Ok((actual_hash, mut copy)) => {
+            check_hash(&actual_hash, expected_hash)?;
+            copy.rewind().context("Failed to rewind the archive copy")?;
+            Ok(copy)
+        }
+        Err(e) if path.starts_with(private_dir) => {
+            tracing::warn!(
+                error = %format!("{e:#}"),
+                "Could not make a private copy of the downloaded archive; checking it in \
+                 place instead (it is in this run's own temporary directory)"
+            );
+            let mut again = File::open(path).context("Failed to open file for checksum")?;
+            let actual_hash = hash_reader_into(&mut again, &mut io::sink())?;
+            check_hash(&actual_hash, expected_hash)?;
+            // Hand back the handle that was hashed, not a third open of the path.
+            again
+                .rewind()
+                .context("Failed to rewind the verified archive")?;
+            Ok(again)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// SHA-256 of everything read from `reader`, writing each chunk to `sink`.
+fn hash_reader_into(reader: &mut impl io::Read, sink: &mut impl io::Write) -> Result<String> {
+    use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 8192];
     loop {
-        let n = file
+        let n = reader
             .read(&mut buf)
             .context("Failed to read file for checksum")?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
+        sink.write_all(&buf[..n])
+            .context("Failed to copy file for checksum")?;
     }
     let result = hasher.finalize();
-    let actual_hash = result.iter().fold(String::with_capacity(64), |mut s, b| {
+    Ok(result.iter().fold(String::with_capacity(64), |mut s, b| {
         use std::fmt::Write;
         write!(s, "{:02x}", b).expect("writing to String is infallible");
         s
-    });
+    }))
+}
 
+fn check_hash(actual_hash: &str, expected_hash: &str) -> Result<()> {
     if actual_hash != expected_hash {
         // Deterministic "bad release" signal: the downloaded artifact does not
         // match the (signature-authenticated) manifest. Typed so the caller
@@ -2463,7 +2723,25 @@ async fn download_file_counted(
     Ok(())
 }
 
+/// [`extract_binary_from`] on the archive at `archive_path`, opened here.
+/// Production code extracts from the [`verified_archive_copy`] instead. Its
+/// tests are all non-Windows.
+#[cfg(all(test, not(target_os = "windows")))]
 fn extract_binary(
+    archive_path: &Path,
+    dest_dir: &Path,
+    name: &str,
+    expected_version: Option<&Version>,
+) -> Result<PathBuf> {
+    let archive = File::open(archive_path).context("Failed to open archive")?;
+    extract_binary_from(archive, archive_path, dest_dir, name, expected_version)
+}
+
+/// Extract `name` from `archive` (an open handle, normally the
+/// [`verified_archive_copy`] whose bytes were hashed). `archive_path` is used
+/// only for its extension, which selects zip or tar.gz.
+fn extract_binary_from(
+    archive: File,
     archive_path: &Path,
     dest_dir: &Path,
     name: &str,
@@ -2481,9 +2759,9 @@ fn extract_binary(
         .unwrap_or(false);
 
     if is_zip {
-        extract_zip(archive_path, dest_dir, &dest_dir_canonical)?;
+        extract_zip(archive, dest_dir, &dest_dir_canonical)?;
     } else {
-        extract_tar_gz(archive_path, dest_dir, &dest_dir_canonical)?;
+        extract_tar_gz(archive, dest_dir, &dest_dir_canonical)?;
     }
 
     // Binary name differs on Windows
@@ -2580,8 +2858,7 @@ fn ensure_regular_binary_in_root(root: &Path, relative_components: &[&str]) -> R
     Ok(cur)
 }
 
-fn extract_tar_gz(archive_path: &Path, dest_dir: &Path, dest_dir_canonical: &Path) -> Result<()> {
-    let file = File::open(archive_path).context("Failed to open archive")?;
+fn extract_tar_gz(file: File, dest_dir: &Path, dest_dir_canonical: &Path) -> Result<()> {
     let decoder = flate2::read::GzDecoder::new(file);
     let mut archive = tar::Archive::new(decoder);
 
@@ -2608,8 +2885,7 @@ fn extract_tar_gz(archive_path: &Path, dest_dir: &Path, dest_dir_canonical: &Pat
 }
 
 #[cfg(target_os = "windows")]
-fn extract_zip(archive_path: &Path, dest_dir: &Path, dest_dir_canonical: &Path) -> Result<()> {
-    let file = File::open(archive_path).context("Failed to open archive")?;
+fn extract_zip(file: File, dest_dir: &Path, dest_dir_canonical: &Path) -> Result<()> {
     let mut archive = zip::ZipArchive::new(file).context("Failed to read zip archive")?;
 
     for i in 0..archive.len() {
@@ -2644,7 +2920,7 @@ fn extract_zip(archive_path: &Path, dest_dir: &Path, dest_dir_canonical: &Path) 
 }
 
 #[cfg(not(target_os = "windows"))]
-fn extract_zip(_archive_path: &Path, _dest_dir: &Path, _dest_dir_canonical: &Path) -> Result<()> {
+fn extract_zip(_file: File, _dest_dir: &Path, _dest_dir_canonical: &Path) -> Result<()> {
     anyhow::bail!("Zip extraction is only supported on Windows")
 }
 
@@ -2766,10 +3042,18 @@ fn verify_binary(binary_path: &Path, expected_version: Option<&Version>) -> Resu
     // Set executable permissions first
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(binary_path)?.permissions();
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // Permissions are set on the open file, never by path: a symlink at
+        // `binary_path` is refused (O_NOFOLLOW) instead of having its target
+        // made executable.
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(binary_path)
+            .context("Failed to open extracted binary to set permissions")?;
+        let mut perms = file.metadata()?.permissions();
         perms.set_mode(0o755);
-        fs::set_permissions(binary_path, perms)?;
+        file.set_permissions(perms)?;
     }
 
     verify_binary_version(binary_path, expected_version)
@@ -2810,8 +3094,9 @@ fn ensure_service_file_updated_at(
     use std::os::unix::fs::MetadataExt;
 
     // Try user service first, unless running as root with a preserved non-root
-    // HOME (e.g. `sudo -E freenet update`) where we must not modify another
-    // user's unit file as root.
+    // HOME where we must not modify another user's unit file as root.
+    // `freenet update` itself now refuses root in a state directory root does
+    // not own, so this is a guard for other callers, not the usual route.
     if let Some(service_path) = user_service_path {
         if let Ok(meta) = fs::symlink_metadata(service_path) {
             if meta.file_type().is_file() && (euid != 0 || meta.uid() == 0) {
@@ -3991,7 +4276,7 @@ fn replace_binary_two_step_with_rename(
         if let Some(e) = last_err {
             drop(fs::remove_file(&temp_new));
             #[cfg(unix)]
-            let ctx = "Failed to backup current binary. You may need to run with sudo.";
+            let ctx = "Failed to backup current binary. If the binary is root-owned, run `freenet update` from a root login (`sudo -i`); `sudo freenet update` with your own home directory is refused.";
             #[cfg(not(unix))]
             let ctx = "Failed to backup current binary";
             return Err(e).context(ctx);
@@ -4050,7 +4335,7 @@ pub(crate) fn replace_binary(new_binary: &Path, dest: &Path) -> Result<()> {
         // keeps its old inode mapped until it exits.
         if let Err(e) = fs::rename(&temp_new, dest) {
             drop(fs::remove_file(&temp_new));
-            return Err(e).context("Failed to install new binary. You may need to run with sudo.");
+            return Err(e).context("Failed to install new binary. If the binary is root-owned, run `freenet update` from a root login (`sudo -i`); `sudo freenet update` with your own home directory is refused.");
         }
 
         sync_parent_dir(parent_dir);
@@ -5839,8 +6124,8 @@ done
             .find("required_checksum(checksums.as_ref(), &freenet_asset_name)")
             .expect("freenet checksum gate must exist in download_and_install");
         let verify = SRC
-            .find("verify_checksum(&freenet_archive_path")
-            .expect("freenet archive verify_checksum call must exist");
+            .find("verified_archive_copy(&freenet_archive_path")
+            .expect("freenet archive verified_archive_copy call must exist");
         let install = SRC
             .find("replace_binary(&extracted_freenet")
             .expect("replace_binary install call must exist");
@@ -6462,7 +6747,8 @@ done
             })
             .filter(|call| !call.starts_with("download_file(url"))
             .collect();
-        assert_eq!(calls.len(), 3, "{calls:?}");
+        // freenet archive, its re-download after a staged copy failed, fdev, DMG.
+        assert_eq!(calls.len(), 4, "{calls:?}");
         for call in calls {
             assert!(
                 call.replace(",)", ")").ends_with(",self.quiet,meter)"),
@@ -7467,6 +7753,514 @@ done
         }
     }
 
+    /// A `.tar.gz` holding a stub `freenet` that reports `version`.
+    #[cfg(unix)]
+    fn stub_release_archive(path: &Path, version: &str) {
+        let file = File::create(path).expect("create archive");
+        let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        let mut tar = tar::Builder::new(enc);
+        let script = format!(
+            "#!/bin/sh\necho 'Freenet version: {version} (hash)'\necho 'Build timestamp: 2026-01-01T00:00:00Z'\n"
+        );
+        let mut header = tar::Header::new_gnu();
+        header.set_size(script.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        tar.append_data(&mut header, "freenet", script.as_bytes())
+            .expect("append stub to tar");
+        tar.into_inner()
+            .expect("finish tar")
+            .finish()
+            .expect("finish gzip");
+    }
+
+    fn sha256_hex(path: &Path) -> String {
+        let mut file = File::open(path).unwrap();
+        hash_reader_into(&mut file, &mut io::sink()).unwrap()
+    }
+
+    /// The archive is hashed and extracted from one private copy: replacing
+    /// the file at its path after the check changes nothing that is extracted.
+    #[cfg(unix)]
+    #[test]
+    fn the_archive_extracted_is_the_archive_that_was_hashed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let expected = Version::parse("0.2.167").unwrap();
+        let path = dir.path().join("freenet-x86_64-unknown-linux-musl.tar.gz");
+        stub_release_archive(&path, "0.2.167");
+        let good_hash = sha256_hex(&path);
+
+        let copy = verified_archive_copy(&path, &good_hash, dir.path()).expect("matching hash");
+        // Swapped after the check: a different archive at the same path.
+        stub_release_archive(&path, "0.2.100");
+        assert_ne!(sha256_hex(&path), good_hash);
+
+        let dest = dir.path().join("extract");
+        fs::create_dir_all(&dest).unwrap();
+        let extracted = retry_on_etxtbsy(|| {
+            use std::io::Seek;
+            let mut copy = copy.try_clone().unwrap();
+            copy.rewind().unwrap();
+            extract_binary_from(copy, &path, &dest, "freenet", Some(&expected))
+        })
+        .expect("the verified copy (0.2.167) is what gets extracted");
+        let text = fs::read_to_string(extracted).unwrap();
+        assert!(
+            text.contains("0.2.167") && !text.contains("0.2.100"),
+            "{text}"
+        );
+    }
+
+    /// The uid that owns the files this test creates, trusted in place of root.
+    #[cfg(unix)]
+    fn my_uid() -> u32 {
+        // SAFETY: `geteuid(2)` is always safe and touches no memory.
+        unsafe { libc::geteuid() }
+    }
+
+    #[cfg(unix)]
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// `create_dir_all` with every new directory closed (0755), whatever the
+    /// umask of the machine running the tests.
+    #[cfg(unix)]
+    fn mkdirs(path: &Path) {
+        let mut missing = Vec::new();
+        let mut at = path;
+        while !at.exists() {
+            missing.push(at.to_path_buf());
+            at = at.parent().unwrap();
+        }
+        for dir in missing.iter().rev() {
+            fs::create_dir(dir).unwrap();
+            chmod(dir, 0o755);
+        }
+    }
+
+    /// A canonical temp root (macOS tempdirs sit behind a symlink) that every
+    /// test treats as the top of the trusted tree, owned by this test's uid.
+    #[cfg(unix)]
+    fn trusted_root() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = fs::canonicalize(tmp.path()).unwrap();
+        chmod(&top, 0o755);
+        (tmp, top)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_tree_owned_by_the_trusted_uid_is_accepted() {
+        let (_tmp, top) = trusted_root();
+        let state = top.join("a/state");
+        mkdirs(&state);
+        assert_eq!(state_dir_refusal(&[my_uid()], &top, &state), None);
+        // A state directory not yet created is judged by its nearest parent.
+        assert_eq!(
+            state_dir_refusal(&[my_uid()], &top, &state.join("not/yet")),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_owned_by_anyone_else_is_refused() {
+        // Trust a uid that does not own the tree: the same as root checking a
+        // user's home directory.
+        let (_tmp, top) = trusted_root();
+        let state = top.join("home/u/state");
+        mkdirs(&state);
+        let reason = state_dir_refusal(&[my_uid().wrapping_add(1)], &top, &state)
+            .expect("a foreign owner must be refused");
+        assert!(reason.contains("not root"), "{reason}");
+        assert!(reason.contains("without sudo"), "{reason}");
+        assert!(reason.contains(state.to_str().unwrap()), "{reason}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_writable_ancestor_is_refused() {
+        let (_tmp, top) = trusted_root();
+        let shared = top.join("shared");
+        let state = shared.join("freenet");
+        mkdirs(&state);
+        for mode in [0o777, 0o775, 0o757] {
+            chmod(&shared, mode);
+            let reason = state_dir_refusal(&[my_uid()], &top, &state)
+                .unwrap_or_else(|| panic!("mode {mode:o} must be refused"));
+            assert!(reason.contains("writable by group or others"), "{reason}");
+        }
+        chmod(&shared, 0o755);
+        assert_eq!(state_dir_refusal(&[my_uid()], &top, &state), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sticky_ancestor_is_allowed_only_above_a_closed_child() {
+        let (_tmp, top) = trusted_root();
+        let sticky = top.join("tmpish");
+        mkdirs(&sticky);
+        chmod(&sticky, 0o1777);
+        // A closed directory of the trusted uid inside a sticky one: fine.
+        let state = sticky.join("freenet");
+        mkdirs(&state);
+        chmod(&state, 0o755);
+        assert_eq!(state_dir_refusal(&[my_uid()], &top, &state), None);
+        // The sticky directory itself as the state directory: others can
+        // create files in it.
+        let reason = state_dir_refusal(&[my_uid()], &top, &sticky)
+            .expect("a sticky state directory is refused");
+        assert!(reason.contains("writable by group or others"), "{reason}");
+        // A directory that does not exist yet, directly in the sticky one.
+        assert!(state_dir_refusal(&[my_uid()], &top, &sticky.join("freenet-new")).is_some());
+        // A closed child that is itself writable is not a closed child.
+        chmod(&state, 0o777);
+        assert!(state_dir_refusal(&[my_uid()], &top, &state.join("x")).is_some());
+        // A sticky directory inside a sticky one: the inner one is a strict
+        // ancestor of a closed state directory, so it passes, but the outer
+        // one has a writable child and is refused.
+        let outer = top.join("outer");
+        mkdirs(&outer);
+        chmod(&outer, 0o1777);
+        let inner = outer.join("inner");
+        mkdirs(&inner);
+        chmod(&inner, 0o1777);
+        let nested = inner.join("freenet");
+        mkdirs(&nested);
+        let reason = state_dir_refusal(&[my_uid()], &top, &nested)
+            .expect("a sticky directory above a writable one is refused");
+        assert!(reason.contains(outer.to_str().unwrap()), "{reason}");
+        // A child of the sticky directory owned by someone else.
+        chmod(&state, 0o755);
+        assert!(state_dir_refusal(&[my_uid().wrapping_add(1)], &top, &state).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_judged_by_where_they_lead() {
+        let (_tmp, top) = trusted_root();
+        let home = top.join("home");
+        let closed = top.join("closed");
+        mkdirs(&home.join("u"));
+        mkdirs(&closed);
+        chmod(&home, 0o777);
+        // A link from a closed place into a writable one is refused.
+        let into_home = closed.join("link");
+        std::os::unix::fs::symlink(home.join("u"), &into_home).unwrap();
+        assert!(state_dir_refusal(&[my_uid()], &top, &into_home.join("state")).is_some());
+        // A link to a closed place is fine (macOS: /var -> /private/var).
+        let ok_target = top.join("real");
+        mkdirs(&ok_target);
+        let ok_link = top.join("ok_link");
+        std::os::unix::fs::symlink(&ok_target, &ok_link).unwrap();
+        assert_eq!(
+            state_dir_refusal(&[my_uid()], &top, &ok_link.join("state")),
+            None
+        );
+        // A link in a directory others can write, pointing into a closed tree:
+        // its target is fine, but the link itself can be replaced.
+        let shared = top.join("shared");
+        mkdirs(&shared);
+        chmod(&shared, 0o777);
+        let trusted_target = top.join("trusted_target");
+        mkdirs(&trusted_target);
+        let hijackable = shared.join("link");
+        std::os::unix::fs::symlink(&trusted_target, &hijackable).unwrap();
+        let reason = state_dir_refusal(&[my_uid()], &top, &hijackable.join("state"))
+            .expect("a link in a writable directory is refused");
+        assert!(reason.contains(shared.to_str().unwrap()), "{reason}");
+        // A dangling link cannot be resolved: refused, not skipped.
+        let dangling = top.join("dangling");
+        std::os::unix::fs::symlink(top.join("missing"), &dangling).unwrap();
+        let reason = state_dir_refusal(&[my_uid()], &top, &dangling.join("state"))
+            .expect("a dangling link is refused");
+        assert!(reason.contains("does not resolve"), "{reason}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dot_dot_after_a_missing_component_is_refused() {
+        let (_tmp, top) = trusted_root();
+        let user = top.join("user");
+        mkdirs(&user);
+        chmod(&user, 0o777);
+        // <closed top>/missing/../user: the nearest existing parent is the
+        // closed top, but the directory would be created in `user`.
+        let sneaky = top.join("missing").join("..").join("user").join("state");
+        let reason =
+            state_dir_refusal(&[my_uid()], &top, &sneaky).expect("a .. component is refused");
+        assert!(reason.contains("`..`"), "{reason}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_state_directory_is_refused() {
+        let (_tmp, top) = trusted_root();
+        let reason = state_dir_refusal(&[my_uid()], &top, Path::new("relative/state"))
+            .expect("relative refused");
+        assert!(reason.contains("not an absolute path"), "{reason}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_root_user_is_never_refused_and_root_uses_the_real_owner_lookup() {
+        // Runs at any uid. The directory belongs to this test's user.
+        let (_tmp, top) = trusted_root();
+        let state = vec![top.join("state")];
+        assert_eq!(root_state_dir_refusal(1000, &state), None);
+        // The production closure: trust uid 0 and read the real filesystem.
+        // When this suite itself runs as root the tempdir is root's and is
+        // legitimately accepted, so only the non-root half applies.
+        if my_uid() != 0 {
+            let reason = root_state_dir_refusal(0, &state).expect("a user's dir is refused");
+            assert!(reason.contains("not root"), "{reason}");
+        } else {
+            eprintln!("running as uid 0: skipping the user-owned-directory refusal check");
+            assert_eq!(root_state_dir_refusal(0, &state), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_temp_directory_is_never_a_state_directory_for_root() {
+        // STATE_DIRECTORY=/tmp, and /tmp/freenet not yet created. Holds at
+        // any uid: the check is on the mode of /tmp, which is world-writable.
+        let tmp = Path::new("/tmp");
+        if !tmp.is_dir() {
+            return;
+        }
+        assert!(state_dir_refusal(&[0, my_uid()], Path::new("/"), tmp).is_some());
+        assert!(
+            state_dir_refusal(
+                &[0, my_uid()],
+                Path::new("/"),
+                &tmp.join("freenet-not-created")
+            )
+            .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_root_check_examines_the_dirs_resolve_state_dir_would_try() {
+        let home = Some(PathBuf::from("/home/u"));
+        let systemd = std::ffi::OsString::from("/var/lib/freenet:/other");
+        assert_eq!(
+            super::super::auto_update::state_dir_candidates(home, Some(systemd.as_os_str())),
+            [
+                PathBuf::from("/home/u/.local/state/freenet"),
+                PathBuf::from("/var/lib/freenet")
+            ]
+        );
+        let src = include_str!("auto_update.rs");
+        assert!(
+            src.contains("for dir in state_dir_candidates(home, systemd_state)"),
+            "resolve_state_dir must use the shared candidate list"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_async_checks_the_root_state_dir_before_resolving_it() {
+        // Source pin: the refusal is the first thing run_async does, ahead of
+        // anything that resolves (and so creates) the state directory.
+        const SRC: &str = include_str!("update.rs");
+        let body = SRC
+            .split("async fn run_async(")
+            .nth(1)
+            .expect("run_async exists");
+        let guard = body
+            .find("refuse_root_in_foreign_state_dir()?")
+            .expect("run_async must call the root state-dir refusal");
+        let first_state_use = body.find("state_dir()").expect("run_async resolves state");
+        let first_post_stop = body.find("post_stop_status_from_env").unwrap();
+        assert!(guard < first_post_stop && guard < first_state_use);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_binary_does_not_chmod_through_a_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let victim = dir.path().join("victim");
+        fs::write(&victim, b"data").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("freenet");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        assert!(verify_binary(&link, None).is_err());
+        let mode = fs::metadata(&victim).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "the symlink target must not be made executable"
+        );
+    }
+
+    #[test]
+    fn verified_archive_copy_refuses_a_mismatch_and_survives_the_path_vanishing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("artifact.tar.gz");
+        fs::write(&path, b"archive bytes").unwrap();
+        let hash = sha256_hex(&path);
+
+        let err = verified_archive_copy(&path, &"0".repeat(64), dir.path()).unwrap_err();
+        assert!(is_release_verification_failure(&err), "{err}");
+
+        let mut copy = verified_archive_copy(&path, &hash, dir.path()).unwrap();
+        fs::remove_file(&path).unwrap();
+        let mut bytes = Vec::new();
+        io::Read::read_to_end(&mut copy, &mut bytes).unwrap();
+        assert_eq!(bytes, b"archive bytes");
+    }
+
+    #[test]
+    fn the_archive_copy_is_made_in_the_downloads_directory_not_tmpdir() {
+        let src = include_str!("update.rs");
+        let body = src
+            .split("pub(super) fn verified_archive_copy(")
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .expect("verified_archive_copy exists");
+        assert!(body.contains("tempfile::tempfile_in(dir)"), "{body}");
+        let inner = src
+            .split("fn verified_archive_copy_with(")
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .expect("verified_archive_copy_with exists");
+        assert!(inner.contains("path.parent()"), "{inner}");
+    }
+
+    /// A copy that cannot be made, or filled (a full disk), in an archive the
+    /// run downloaded into its own temporary directory: the archive is
+    /// checked in place and the install goes ahead.
+    #[cfg(unix)]
+    #[test]
+    fn a_full_disk_does_not_block_checking_an_archive_in_the_private_tempdir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("artifact.tar.gz");
+        fs::write(&path, b"archive bytes").unwrap();
+        let hash = sha256_hex(&path);
+        let full = |_: Option<&Path>| fs::OpenOptions::new().write(true).open("/dev/full");
+        let refused = |_: Option<&Path>| -> io::Result<File> { Err(io::Error::other("no space")) };
+
+        for make in [
+            &full as &dyn Fn(Option<&Path>) -> io::Result<File>,
+            &refused,
+        ] {
+            let mut file = verified_archive_copy_with(&path, &hash, dir.path(), make)
+                .expect("falls back to checking in place");
+            let mut bytes = Vec::new();
+            io::Read::read_to_end(&mut file, &mut bytes).unwrap();
+            assert_eq!(bytes, b"archive bytes");
+            // The fallback still checks the hash.
+            let err =
+                verified_archive_copy_with(&path, &"0".repeat(64), dir.path(), make).unwrap_err();
+            assert!(is_release_verification_failure(&err), "{err}");
+        }
+    }
+
+    /// The same failure for an archive outside the run's own directory (the
+    /// staged cache) keeps the error: the copy is what protects it.
+    /// A staged archive is copied into the run's private directory, not the
+    /// state directory it lives in, and the in-place fallback hands back the
+    /// handle it hashed.
+    #[test]
+    fn a_staged_archive_is_copied_into_the_private_directory() {
+        let cache = tempfile::tempdir().expect("tempdir");
+        let own = tempfile::tempdir().expect("tempdir");
+        let path = cache.path().join("artifact.tar.gz");
+        fs::write(&path, b"archive bytes").unwrap();
+        let hash = sha256_hex(&path);
+        let mut seen = None;
+        verified_archive_copy_with(&path, &hash, own.path(), |dir| {
+            seen = dir.map(Path::to_path_buf);
+            tempfile::tempfile()
+        })
+        .unwrap();
+        assert_eq!(seen.as_deref(), Some(own.path()));
+        // Inside the private directory the copy stays beside the download.
+        let inside = own.path().join("a.tar.gz");
+        fs::write(&inside, b"archive bytes").unwrap();
+        verified_archive_copy_with(&inside, &hash, own.path(), |dir| {
+            seen = dir.map(Path::to_path_buf);
+            tempfile::tempfile()
+        })
+        .unwrap();
+        assert_eq!(seen.as_deref(), Some(own.path()));
+
+        let src = include_str!("update.rs");
+        let inner = src
+            .split("fn verified_archive_copy_with(")
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .unwrap();
+        assert!(!inner.contains("Failed to reopen"), "{inner}");
+    }
+
+    /// The staged cache cannot be copied: the run drops it and downloads.
+    #[test]
+    fn a_staged_copy_failure_discards_the_stage_and_downloads_again() {
+        let src = include_str!("update.rs");
+        let body = src.split("let mut staged_in_use").nth(1).unwrap();
+        let body = body
+            .split("// Use a subdirectory per archive")
+            .next()
+            .unwrap();
+        assert!(body.contains("staged_in_use && !is_release_verification_failure"));
+        let arm = body.split("Err(e) if staged_in_use").nth(1).unwrap();
+        for needle in [
+            "staged::discard()",
+            "download_and_verify_checksums",
+            "download_file(",
+        ] {
+            assert!(arm.contains(needle), "missing {needle}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_copy_still_blocks_an_archive_outside_the_private_tempdir() {
+        let cache = tempfile::tempdir().expect("tempdir");
+        let own = tempfile::tempdir().expect("tempdir");
+        let path = cache.path().join("artifact.tar.gz");
+        fs::write(&path, b"archive bytes").unwrap();
+        let hash = sha256_hex(&path);
+        let err = verified_archive_copy_with(&path, &hash, own.path(), |_| {
+            Err(io::Error::other("no space"))
+        })
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("private archive copy"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn only_beginning_probation_removes_a_pin() {
+        // No check, deferred or not, removes a pin: a failure before the
+        // install is under way must keep it.
+        for src in [
+            include_str!("update.rs"),
+            include_str!("auto_update.rs"),
+            include_str!("update/staged.rs"),
+        ] {
+            let production = src.split("#[cfg(test)]").next().unwrap();
+            assert!(
+                !production.contains("clear_known_bad"),
+                "a check removes the pin"
+            );
+        }
+        let rollback = include_str!("rollback.rs");
+        let begin = rollback
+            .split("pub(crate) fn begin_probation_at(")
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .expect("begin_probation_at");
+        assert!(begin.contains("clear_known_bad_at(dir)"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn verify_binary_rejects_mismatched_version() {
@@ -7675,9 +8469,10 @@ done
         let download_install = region("\n    async fn download_and_install(", "\n    }\n");
         assert!(
             download_install.contains(
-                "extract_binary(&freenet_archive_path,&freenet_extract_dir,\"freenet\",Some(&expected_version))"
+                "extract_binary_from(freenet_archive,&freenet_archive_path,&freenet_extract_dir,\"freenet\",Some(&expected_version))"
             ),
-            "download_and_install must pass Some(&expected_version) to extract_binary for freenet"
+            "download_and_install must pass Some(&expected_version) to extract_binary_from for freenet, \
+             extracting the verified copy"
         );
         assert!(
             download_install.contains("if!self.force&&expected_version<=current_ver{"),
@@ -7686,7 +8481,9 @@ done
 
         let try_fdev = region("\n    async fn try_update_fdev(", "\n    }\n");
         assert!(
-            try_fdev.contains("extract_binary(&archive_path,&extract_dir,\"fdev\",None)"),
+            try_fdev.contains(
+                "extract_binary_from(fdev_archive,&archive_path,&extract_dir,\"fdev\",None)"
+            ),
             "try_update_fdev must pass None for fdev's independent crate version"
         );
 

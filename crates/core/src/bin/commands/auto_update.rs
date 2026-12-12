@@ -1482,23 +1482,36 @@ fn resolve_state_dir(
     home: Option<PathBuf>,
     systemd_state: Option<&std::ffi::OsStr>,
 ) -> Option<PathBuf> {
-    let home_state = home.map(|h| h.join(".local/state/freenet"));
-    if let Some(dir) = &home_state {
-        if is_usable_state_dir(dir) {
-            return home_state;
-        }
-    }
-    let systemd_dir = systemd_state
-        .and_then(|v| std::env::split_paths(v).next())
-        // systemd always passes absolute paths; a relative one would resolve
-        // against whatever the working directory happens to be.
-        .filter(|first| first.is_absolute());
-    if let Some(dir) = systemd_dir {
+    let home_state = home.as_ref().map(|h| h.join(".local/state/freenet"));
+    for dir in state_dir_candidates(home, systemd_state) {
         if is_usable_state_dir(&dir) {
             return Some(dir);
         }
     }
     home_state
+}
+
+/// The directories [`resolve_state_dir`] tries, in order: the home state
+/// directory, then the first absolute entry of `$STATE_DIRECTORY`. The only
+/// place the list is built, so `freenet update`'s root-ownership check
+/// (`update::root_state_dir_refusal`) examines exactly what would be used.
+pub(crate) fn state_dir_candidates(
+    home: Option<PathBuf>,
+    systemd_state: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(h) = home {
+        candidates.push(h.join(".local/state/freenet"));
+    }
+    if let Some(first) = systemd_state
+        .and_then(|v| std::env::split_paths(v).next())
+        // systemd always passes absolute paths; a relative one would resolve
+        // against whatever the working directory happens to be.
+        .filter(|first| first.is_absolute())
+    {
+        candidates.push(first);
+    }
+    candidates
 }
 
 /// Whether `dir` exists (creating it if needed) and this process may create
@@ -1528,9 +1541,14 @@ fn is_usable_state_dir(dir: &std::path::Path) -> bool {
     }
 }
 
+/// Marker whose mtime is the last update check.
+pub(crate) const LAST_UPDATE_CHECK_FILE: &str = "last_update_check";
+/// The current check backoff, in seconds.
+pub(crate) const UPDATE_BACKOFF_FILE: &str = "update_backoff_secs";
+
 /// Get the last time we checked for updates.
 fn get_last_check_time() -> Option<SystemTime> {
-    let marker = state_dir()?.join("last_update_check");
+    let marker = state_dir()?.join(LAST_UPDATE_CHECK_FILE);
     fs::metadata(&marker).ok()?.modified().ok()
 }
 
@@ -1538,14 +1556,13 @@ fn get_last_check_time() -> Option<SystemTime> {
 fn record_check_time() {
     if let Some(dir) = state_dir() {
         let _mkdir = fs::create_dir_all(&dir);
-        let marker = dir.join("last_update_check");
-        let _write = fs::write(&marker, "");
+        let _write = super::rollback::atomic_write_record(&dir.join(LAST_UPDATE_CHECK_FILE), b"");
     }
 }
 
 /// Get the current backoff interval from file, defaulting to INITIAL_BACKOFF.
 fn get_current_backoff() -> Duration {
-    let path = state_dir().map(|d| d.join("update_backoff_secs"));
+    let path = state_dir().map(|d| d.join(UPDATE_BACKOFF_FILE));
     path.and_then(|p| fs::read_to_string(p).ok())
         .and_then(|s| s.trim().parse::<u64>().ok())
         .map(Duration::from_secs)
@@ -1558,9 +1575,9 @@ fn increase_backoff() {
         let _mkdir = fs::create_dir_all(&dir);
         let current = get_current_backoff();
         let new_backoff = std::cmp::min(current * 2, MAX_BACKOFF);
-        let _write = fs::write(
-            dir.join("update_backoff_secs"),
-            new_backoff.as_secs().to_string(),
+        let _write = super::rollback::atomic_write_record(
+            &dir.join(UPDATE_BACKOFF_FILE),
+            new_backoff.as_secs().to_string().as_bytes(),
         );
     }
 }
@@ -1676,8 +1693,8 @@ pub(crate) fn update_state_summary_at(
     disabled: bool,
 ) -> serde_json::Value {
     use super::rollback::{
-        DOWNLOAD_BYTES_PER_DAY, INSTALL_FAILURE_GATE_THRESHOLD, download_bytes_at,
-        read_install_failures_at, read_update_cooldown_at,
+        DOWNLOAD_BYTES_PER_DAY, download_bytes_at, read_install_failures_at,
+        read_update_cooldown_at,
     };
     let bounded = |text: &str| {
         text.chars()
@@ -1704,9 +1721,9 @@ pub(crate) fn update_state_summary_at(
         "download_budget_blocks": super::update::download_budget_blocks_at(dir, now),
         "install_failures_version": install.as_ref().map(|i| bounded(&i.version)),
         "install_failures": install.as_ref().map_or(0, |i| i.count),
-        "install_gated": install
-            .as_ref()
-            .is_some_and(|i| i.count >= INSTALL_FAILURE_GATE_THRESHOLD),
+        "install_gated": install.as_ref().is_some_and(|i| {
+            super::rollback::is_version_install_gated_at_time(dir, &i.version, now_secs)
+        }),
     })
 }
 
@@ -1761,13 +1778,10 @@ pub(crate) fn record_update_failure_at(dir: &std::path::Path) {
         // If that fails, the in-place write is still tried: it is all that
         // was tried before, so this never records less than it used to.
         //
-        // The in-place fallback serves a directory the temporary cannot be
-        // created in (read-only or not ours) that still holds a counter this
-        // process may write, which is all the old code could record. A
-        // foreign-owned counter in a sticky directory (for example /tmp) is
-        // still not recordable: the rename is refused and so is the write.
-        let recorded = super::rollback::atomic_write_record(&path, raw.as_bytes()).is_ok()
-            || fs::write(&path, &raw).is_ok();
+        // There is no in-place fallback: `fs::write` follows a symlink, and
+        // the exclusive temporary is the only write that cannot be steered.
+        // A directory the temporary cannot be created in does not record.
+        let recorded = super::rollback::atomic_write_record(&path, raw.as_bytes()).is_ok();
         if !recorded {
             tracing::warn!(
                 path = %path.display(),
@@ -1842,11 +1856,11 @@ pub(crate) const GITHUB_POLL_BUCKET_CAPACITY: f64 = 8.0;
 pub(crate) const GITHUB_POLL_REFILL_SECS: f64 = 600.0;
 
 /// On-disk bucket file for the in-process node poll path (`get_latest_version`).
-const NODE_POLL_BUCKET_FILE: &str = "github_poll_bucket_node";
+pub(crate) const NODE_POLL_BUCKET_FILE: &str = "github_poll_bucket_node";
 
 /// On-disk bucket file for the supervisor-side installer (`get_latest_release`).
 /// Independent from the node bucket so the node cannot starve the installer.
-const INSTALL_POLL_BUCKET_FILE: &str = "github_poll_bucket_install";
+pub(crate) const INSTALL_POLL_BUCKET_FILE: &str = "github_poll_bucket_install";
 
 /// Token-bucket state persisted across processes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1958,10 +1972,14 @@ fn write_github_poll_bucket_at(
     bucket: &GithubPollBucket,
 ) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
-    fs::write(
-        dir.join(file),
-        format!("{} {}", bucket.tokens, bucket.updated_unix),
+    // A unique temporary created exclusively, then renamed: `fs::write` on the
+    // fixed name followed a symlink planted there, which a privileged writer
+    // in a shared state directory must not.
+    super::rollback::write_record_or_in_place(
+        &dir.join(file),
+        format!("{} {}", bucket.tokens, bucket.updated_unix).as_bytes(),
     )
+    .map_err(std::io::Error::other)
 }
 
 /// Try to consume one token from the named on-disk bucket in `dir`.
@@ -2063,7 +2081,7 @@ pub(crate) fn try_consume_install_poll() -> bool {
 // limit into a longer secondary block. One file, honoured by both.
 
 /// On-disk marker holding the Unix second before which no path may poll GitHub.
-const GITHUB_COOLDOWN_FILE: &str = "github_ratelimit_cooldown";
+pub(crate) const GITHUB_COOLDOWN_FILE: &str = "github_ratelimit_cooldown";
 
 /// Cooldown applied when GitHub rate-limits us without a usable `Retry-After` /
 /// `x-ratelimit-reset` header. Short enough that a transient limit does not
@@ -2145,7 +2163,13 @@ pub(crate) fn record_github_cooldown_at(
     let until = candidate.max(existing);
 
     if fs::create_dir_all(dir)
-        .and_then(|()| fs::write(dir.join(GITHUB_COOLDOWN_FILE), until.to_string()))
+        .map_err(anyhow::Error::from)
+        .and_then(|()| {
+            super::rollback::atomic_write_record(
+                &dir.join(GITHUB_COOLDOWN_FILE),
+                until.to_string().as_bytes(),
+            )
+        })
         .is_err()
     {
         // Best-effort: the token buckets still bound us if this cannot persist.
@@ -2517,16 +2541,12 @@ fn record_lockout_retry(
     // Replaced through a temporary and a rename, as the counter is: an old
     // stamp that cannot be overwritten in place (read-only, or owned by
     // another user) would otherwise refuse every claim and strand a
-    // locked-out node for good (#5763). The in-place write stays as the
-    // fallback, so this never refuses a claim the old code allowed.
-    //
-    // The in-place fallback serves a directory the temporary cannot be
-    // created in that still holds a stamp this process may write. A
-    // foreign-owned stamp in a sticky directory is still not recordable.
+    // locked-out node for good (#5763). When the directory refuses the
+    // temporary, a non-root writer overwrites the existing stamp in place,
+    // opened without following a symlink.
     let raw = since_epoch.as_secs().to_string();
     let path = dir.join(LOCKOUT_RETRY_FILE);
-    let recorded = super::rollback::atomic_write_record(&path, raw.as_bytes()).is_ok()
-        || fs::write(&path, &raw).is_ok();
+    let recorded = super::rollback::write_record_or_in_place(&path, raw.as_bytes()).is_ok();
     if !recorded {
         tracing::warn!(
             path = %path.display(),
@@ -3588,9 +3608,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_in_place_fallback_still_counts_when_no_temp_can_be_made() {
-        // The fallback is the old behaviour: a directory the temporary cannot
-        // be created in, around a counter this process can still write.
+    fn there_is_no_in_place_write_when_no_temp_can_be_made() {
+        // `fs::write` follows symlinks, so there is no fallback: a directory
+        // the temporary cannot be created in leaves the counter untouched.
         let tmp = tempfile::tempdir().unwrap();
         let counter = tmp.path().join(UPDATE_FAILURES_FILE);
         std::fs::write(&counter, "1").unwrap();
@@ -3598,7 +3618,7 @@ mod tests {
             return;
         };
         record_update_failure_at(tmp.path());
-        assert_eq!(std::fs::read_to_string(&counter).unwrap(), "2");
+        assert_eq!(std::fs::read_to_string(&counter).unwrap(), "1");
     }
 
     /// Both writes refused: a read-only counter in a read-only directory.
@@ -3660,21 +3680,42 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_in_place_fallback_still_records_the_retry_stamp() {
+    fn a_retry_stamp_in_a_directory_that_cannot_hold_a_temp_is_recorded_in_place() {
         let tmp = tempfile::tempdir().unwrap();
         let stamp = lock_out(tmp.path());
         let retry = tmp.path().join(LOCKOUT_RETRY_FILE);
         std::fs::write(&retry, "0").unwrap();
         let Some(_ro) = ReadOnlyDir::new(tmp.path()) else {
+            eprintln!("skipped: this user can write a read-only directory (running as root)");
             return;
         };
         let now = stamp + UPDATE_LOCKOUT_COOLDOWN;
+        // The directory refuses a temporary, but the stamp is writable: the
+        // locked-out node's retry is still recorded and allowed (0.2.177 did).
         assert!(claim_update_attempt_at(tmp.path(), now).is_ok());
         let secs = now
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
             .as_secs();
         assert_eq!(std::fs::read_to_string(&retry).unwrap(), secs.to_string());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_poll_bucket_in_a_directory_that_cannot_hold_a_temp_is_still_consumed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bucket = tmp.path().join(NODE_POLL_BUCKET_FILE);
+        std::fs::write(&bucket, "7 1000").unwrap();
+        let Some(_ro) = ReadOnlyDir::new(tmp.path()) else {
+            eprintln!("skipped: this user can write a read-only directory (running as root)");
+            return;
+        };
+        assert!(try_consume_github_poll_at(
+            tmp.path(),
+            NODE_POLL_BUCKET_FILE,
+            1000
+        ));
+        assert_eq!(std::fs::read_to_string(&bucket).unwrap(), "6 1000");
     }
 
     #[cfg(unix)]
@@ -4339,6 +4380,224 @@ mod tests {
             !try_consume_github_poll_at(dir, NODE_POLL_BUCKET_FILE, now),
             "only one token should have refilled"
         );
+    }
+
+    /// State as 0.2.177 left it (formats copied from that release's source,
+    /// the bucket from a real 0.2.177 run), plus the temporaries it could
+    /// leave behind under the names the new writers use. Every writer the
+    /// updater and the node use must still succeed over it.
+    #[cfg(unix)]
+    #[test]
+    fn writers_succeed_over_state_left_by_0_2_177() {
+        use super::super::rollback as rb;
+        let state = TestStateDir::new();
+        let dir = state.path().to_path_buf();
+        let pid = std::process::id();
+        let seed = |name: &str, body: &str| fs::write(dir.join(name), body).unwrap();
+        seed("known_bad_version", "0.2.176\n");
+        seed(
+            "install_failures.json",
+            r#"{"version":"0.2.176","count":3}"#,
+        );
+        seed(
+            "update_cooldown.json",
+            r#"{"version":"0.2.178","failures":2,"failed_at_unix":1797000000,"retry_at_unix":1797007200,"last_error":"x"}"#,
+        );
+        seed(
+            "download_budget.json",
+            r#"{"window_start_unix":1797000000,"bytes":123}"#,
+        );
+        seed(UPDATE_FAILURES_FILE, "2");
+        seed(LOCKOUT_RETRY_FILE, "1797000000");
+        seed(LAST_UPDATE_CHECK_FILE, "");
+        seed(UPDATE_BACKOFF_FILE, "300");
+        seed(GITHUB_COOLDOWN_FILE, "1797100000");
+        seed(NODE_POLL_BUCKET_FILE, "7 1797112419");
+        seed(INSTALL_POLL_BUCKET_FILE, "7 1797112419");
+        seed(
+            "running_node.json",
+            r#"{"version":"0.2.177","invocation_id":"0123456789abcdef0123456789abcdef","started_at_unix":1797000000}"#,
+        );
+        // Temporaries a killed 0.2.177 process (or this one's predecessor,
+        // with the same pid) left behind, under every name a writer uses.
+        for name in [
+            "update_cooldown.json",
+            "download_budget.json",
+            UPDATE_FAILURES_FILE,
+            LOCKOUT_RETRY_FILE,
+            LAST_UPDATE_CHECK_FILE,
+            UPDATE_BACKOFF_FILE,
+            GITHUB_COOLDOWN_FILE,
+            NODE_POLL_BUCKET_FILE,
+            INSTALL_POLL_BUCKET_FILE,
+            "running_node.json",
+        ] {
+            for seq in 0..4 {
+                seed(&format!(".{name}.{pid}.{seq}.tmp"), "stale");
+            }
+        }
+        for name in [
+            ".known_bad_version.tmp",
+            ".install_failures.json.tmp",
+            ".update_probation.json.tmp",
+            "known_good_binary.tmp",
+        ] {
+            seed(name, "stale");
+        }
+        // Read-only files, as a root-run updater or a restrictive umask leaves
+        // them.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in [
+                "update_cooldown.json",
+                UPDATE_FAILURES_FILE,
+                GITHUB_COOLDOWN_FILE,
+            ] {
+                fs::set_permissions(dir.join(name), fs::Permissions::from_mode(0o444)).unwrap();
+            }
+        }
+        let now = SystemTime::now();
+        let now_secs = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        // Updater and rollback records.
+        assert!(rb::pin_known_bad_at(&dir, "0.2.178").is_ok());
+        assert_eq!(rb::read_known_bad_at(&dir).as_deref(), Some("0.2.178"));
+        rb::record_install_failure_at(&dir, "0.2.176");
+        assert_eq!(rb::read_install_failures_at(&dir).unwrap().count, 4);
+        assert_eq!(
+            rb::record_update_failure_at(&dir, "0.2.178", "e", now, 0.5),
+            Some(3)
+        );
+        rb::charge_download_bytes_at(&dir, 10, now);
+        assert!(
+            rb::record_running_node_at(
+                &dir,
+                "0.2.177",
+                "fedcba9876543210fedcba9876543210",
+                now_secs
+            )
+            .is_ok()
+        );
+        let bin = dir.join("freenet-bin");
+        fs::write(&bin, b"binary").unwrap();
+        let meta = rb::capture_known_good_at(&dir, &bin).expect("known-good capture");
+        assert!(rb::begin_probation_at(&dir, "0.2.178", "0.2.177", &bin, &meta).is_ok());
+        assert!(rb::read_probation_at(&dir).is_some());
+
+        // Node and poll records.
+        record_update_failure_at(&dir);
+        assert_eq!(
+            fs::read_to_string(dir.join(UPDATE_FAILURES_FILE)).unwrap(),
+            "3"
+        );
+        assert!(record_lockout_retry(&dir, now).is_ok());
+        record_check_time();
+        increase_backoff();
+        record_github_cooldown_at(&dir, None, now_secs);
+        assert!(github_cooldown_remaining_at(&dir, now_secs).is_some());
+        assert!(try_consume_github_poll_at(
+            &dir,
+            NODE_POLL_BUCKET_FILE,
+            now_secs
+        ));
+        assert!(try_consume_github_poll_at(
+            &dir,
+            INSTALL_POLL_BUCKET_FILE,
+            now_secs
+        ));
+        assert!(get_last_check_time().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_poll_bucket_write_replaces_a_symlink_instead_of_following_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = tmp.path().join("victim");
+        fs::write(&victim, b"precious").unwrap();
+        std::os::unix::fs::symlink(&victim, tmp.path().join(INSTALL_POLL_BUCKET_FILE)).unwrap();
+
+        write_github_poll_bucket_at(
+            tmp.path(),
+            INSTALL_POLL_BUCKET_FILE,
+            &GithubPollBucket {
+                tokens: 1.0,
+                updated_unix: 5,
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"precious");
+        let bucket = tmp.path().join(INSTALL_POLL_BUCKET_FILE);
+        assert!(fs::symlink_metadata(&bucket).unwrap().is_file());
+        assert_eq!(fs::read_to_string(bucket).unwrap(), "1 5");
+    }
+
+    #[test]
+    fn production_code_has_no_in_place_state_writes() {
+        // `fs::write` follows a symlink at the state file's name; every state
+        // write goes through `atomic_write_record`.
+        let src = include_str!("auto_update.rs").replace("\r\n", "\n");
+        let production = src
+            .split_once(concat!("#[cfg(test)]\n", "mod tests {"))
+            .unwrap()
+            .0;
+        assert!(
+            !production.contains(concat!("fs::", "write(")),
+            "use rollback::atomic_write_record for state files"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_files_replace_a_symlink_instead_of_following_it() {
+        let state = TestStateDir::new();
+        let dir = state.path().to_path_buf();
+        let victim = dir.join("victim");
+        fs::write(&victim, b"precious").unwrap();
+        for name in [
+            LAST_UPDATE_CHECK_FILE,
+            UPDATE_BACKOFF_FILE,
+            GITHUB_COOLDOWN_FILE,
+            LOCKOUT_RETRY_FILE,
+            UPDATE_FAILURES_FILE,
+        ] {
+            std::os::unix::fs::symlink(&victim, dir.join(name)).unwrap();
+        }
+        record_check_time();
+        increase_backoff();
+        record_github_cooldown_at(&dir, None, 1_000);
+        let _claim = record_lockout_retry(&dir, SystemTime::now());
+        record_update_failure_at(&dir);
+        assert_eq!(fs::read(&victim).unwrap(), b"precious");
+        for name in [
+            LAST_UPDATE_CHECK_FILE,
+            UPDATE_BACKOFF_FILE,
+            GITHUB_COOLDOWN_FILE,
+            LOCKOUT_RETRY_FILE,
+            UPDATE_FAILURES_FILE,
+        ] {
+            let meta = fs::symlink_metadata(dir.join(name)).unwrap();
+            assert!(meta.is_file(), "{name} was replaced by a regular file");
+        }
+    }
+
+    #[test]
+    fn diagnostics_report_an_expired_install_gate_as_not_gated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for _ in 0..super::super::rollback::INSTALL_FAILURE_GATE_THRESHOLD {
+            super::super::rollback::record_install_failure_at(dir, "0.2.90");
+        }
+        let now = SystemTime::now();
+        let gated =
+            |at: SystemTime| update_state_summary_at(dir, at, false)["install_gated"].clone();
+        assert_eq!(gated(now), serde_json::json!(true));
+        let later = now
+            + super::super::rollback::INSTALL_FAILURE_GATE_TTL
+            + std::time::Duration::from_secs(60);
+        assert_eq!(gated(later), serde_json::json!(false));
     }
 
     #[test]
@@ -6643,9 +6902,17 @@ mod update_state_summary_tests {
             now,
         );
         charge_download_bytes_at(dir.path(), DOWNLOAD_BYTES_PER_DAY, now);
-        for _ in 0..INSTALL_FAILURE_GATE_THRESHOLD {
-            record_install_failure_at(dir.path(), "0.2.199");
-        }
+        // Failures stamped at `now` (the recorder stamps the real clock), so
+        // the gate is in force at the summary's time.
+        super::super::rollback::write_install_failures_at(
+            dir.path(),
+            &super::super::rollback::InstallFailureState {
+                version: "0.2.199".into(),
+                count: INSTALL_FAILURE_GATE_THRESHOLD,
+                last_failure_unix: 1_800_000_000,
+            },
+        )
+        .unwrap();
 
         let summary = update_state_summary_at(dir.path(), now, true);
 

@@ -826,6 +826,24 @@ assert_contains "$(cat "$WORK9/stdout")" "pinned KNOWN-BAD" \
 assert_not_contains "$(cat "$WORK9/stdout")" "seeded" \
   "...so the pinned-bad store binary is not installed over the running peer"
 
+# The wrapper has no expiry of its own: re-seeding would install the crashing
+# release with no known-good snapshot and no probation marker, so an old pin
+# keeps refusing until the node's own updater removes it.
+touch -d '8 days ago' "$HOME9/.local/state/freenet/known_bad_version"
+: >"$WORK9/log"
+env -u XDG_STATE_HOME -u HOME \
+  PATH="$FAKEBIN9:$PATH" \
+  FAKE_LOG="$WORK9/log" \
+  FAKE_PLAN="$WORK9/plan" \
+  FAKE_COUNT="$WORK9/count" \
+  FREENET_NIX_SEED_BINARY="$SEED9" \
+  STATE_DIRECTORY="$STATE9" \
+  FREENET_NODE_RESTART_SECS=0 \
+  bash "$WRAPPER" >"$WORK9/stdout-old" 2>&1 || true
+assert_contains "$(cat "$WORK9/stdout-old")" "pinned KNOWN-BAD" \
+  "a known-bad pin older than the node's 7-day expiry still refuses in the wrapper, which cannot roll back a re-seeded release"
+touch "$HOME9/.local/state/freenet/known_bad_version"
+
 # ...and when NO home can be resolved at all, say so. A silent skip reads
 # exactly like "no pin", which is the wrong direction to guess in.
 WORK10="$(mktemp -d)"

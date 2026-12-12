@@ -114,7 +114,10 @@
 //!    (`commands::update`) and the node's update checks
 //!    (`commands::auto_update`) so we never loop update -> crash -> revert ->
 //!    re-update. A later, strictly-newer release (a fix) is NOT pinned and is
-//!    applied normally.
+//!    applied normally. The pin expires after [`KNOWN_BAD_PIN_TTL`] (7 days),
+//!    so a crash loop caused by the host rather than the release does not
+//!    keep the node on the old version for good; a release that is really bad
+//!    crash-loops, rolls back and is pinned again.
 //!
 //! ## Bounded by construction (no new flap/loop)
 //!
@@ -318,6 +321,48 @@ fn fsync_dir(dir: &Path) {
     }
 }
 
+/// Create `path` for writing only if nothing exists there, never following a
+/// symlink (`O_CREAT|O_EXCL`, plus `O_NOFOLLOW` on unix). `mode` applies on
+/// unix, before the umask.
+///
+/// Why: the state directory and the binary's directory can be writable by
+/// someone other than the process writing in them (`freenet update` refuses to
+/// run as root in a state directory root does not own, but the binary's
+/// directory is not covered by that check). `File::create` and `fs::write`
+/// follow a symlink planted at a temporary's name, so a privileged process
+/// would truncate and write whatever file the link points at.
+pub(crate) fn create_exclusive(path: &Path, mode: u32) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    opts.open(path)
+}
+
+/// [`create_exclusive`] for a temporary with a FIXED name: whatever already
+/// sits at that name (a temporary a killed write left, or a symlink) is
+/// unlinked first, which removes a symlink itself and never its target, and
+/// the create is retried once. Something that reappears in between makes the
+/// create fail rather than be followed.
+pub(crate) fn create_fixed_temp(path: &Path, mode: u32) -> std::io::Result<std::fs::File> {
+    match create_exclusive(path, mode) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(path)?;
+            create_exclusive(path, mode)
+        }
+        other => other,
+    }
+}
+
+/// Mode for state files written by [`atomic_write`]: readable by the node's
+/// user when another account (a root-run update) wrote them.
+const STATE_FILE_MODE: u32 = 0o644;
+
 /// Write `bytes` to `path` atomically and durably: write a sibling temp,
 /// fsync it, rename into place, then fsync the directory. Used for the
 /// probation marker and the known-bad pin so a torn write can never leave a
@@ -332,7 +377,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         .to_string_lossy();
     let tmp = dir.join(format!(".{file_name}.tmp"));
     {
-        let mut f = std::fs::File::create(&tmp).context("create temp for atomic write")?;
+        let mut f =
+            create_fixed_temp(&tmp, STATE_FILE_MODE).context("create temp for atomic write")?;
         f.write_all(bytes).context("write temp for atomic write")?;
         f.sync_all().context("fsync temp for atomic write")?;
     }
@@ -366,6 +412,80 @@ pub(crate) fn atomic_write_record(path: &Path, bytes: &[u8]) -> Result<()> {
     )
 }
 
+/// [`atomic_write_record`] for the two records whose write failure would stop
+/// an update from being attempted at all (the GitHub poll buckets and the
+/// locked-out node's retry stamp): if the atomic write fails, a non-root
+/// process overwrites the EXISTING file in place, as 0.2.177 did. That covers
+/// a state directory this user cannot create files in, holding a record it can
+/// still write. The file is opened with `O_NOFOLLOW` and never created, and
+/// must be a regular file, so a planted symlink is still never followed.
+/// Root never takes this path: it is the writer a foreign-owned directory
+/// could redirect.
+pub(crate) fn write_record_or_in_place(path: &Path, bytes: &[u8]) -> Result<()> {
+    // SAFETY: `geteuid(2)` is always safe and touches no memory.
+    #[cfg(unix)]
+    let is_root = unsafe { libc::geteuid() } == 0;
+    #[cfg(not(unix))]
+    let is_root = true;
+    write_record_or_in_place_with(path, bytes, is_root, atomic_write_record)
+}
+
+fn write_record_or_in_place_with(
+    path: &Path,
+    bytes: &[u8],
+    is_root: bool,
+    atomic: impl FnOnce(&Path, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let Err(atomic_err) = atomic(path, bytes) else {
+        return Ok(());
+    };
+    if is_root {
+        return Err(atomic_err);
+    }
+    match overwrite_existing_no_follow(path, bytes) {
+        Ok(()) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %format!("{atomic_err:#}"),
+                "Could not replace the record through a temporary file; overwrote it in place"
+            );
+            Ok(())
+        }
+        Err(_) => Err(atomic_err),
+    }
+}
+
+#[cfg(unix)]
+fn overwrite_existing_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    // O_NONBLOCK: opening a FIFO for writing blocks until a reader appears, which
+    // would hang the update. With it the open fails (no reader) or returns, and
+    // the `is_file` check below refuses anything that is not a regular file.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    // One write at offset 0 and no truncation, so there is never a moment when
+    // the file is empty or cut short (a record cut short could read as a very
+    // old timestamp). Shorter content is padded with spaces to the old length;
+    // the record readers ignore surrounding whitespace.
+    let mut buf = bytes.to_vec();
+    if (buf.len() as u64) < meta.len() {
+        buf.resize(meta.len() as usize, b' ');
+    }
+    file.write_all(&buf)
+}
+
+#[cfg(not(unix))]
+fn overwrite_existing_no_follow(_path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
+    Err(std::io::Error::other("no in-place fallback off unix"))
+}
+
 /// Mode 0644 on a record temporary (a no-op off unix).
 fn set_record_mode(file: &std::fs::File) -> std::io::Result<()> {
     #[cfg(unix)]
@@ -380,6 +500,37 @@ fn set_record_mode(file: &std::fs::File) -> std::io::Result<()> {
     }
 }
 
+/// Attempts at an unused temporary name before giving up.
+const RECORD_TEMP_ATTEMPTS: u32 = 16;
+
+/// Create the unique temporary `.{file}.{pid}.{seq}.tmp` exclusively. A name
+/// that already exists (a temporary a killed process left behind with the same
+/// pid, as happens with PID 1 in containers) is skipped with the next sequence
+/// number, a bounded number of times. Returns the last name tried with its
+/// result.
+fn next_record_temp_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`create_record_temp`] with the sequence source injected.
+fn create_record_temp_with(
+    dir: &Path,
+    file_name: &str,
+    mut next_seq: impl FnMut() -> u64,
+) -> (PathBuf, std::io::Result<std::fs::File>) {
+    let mut last = None;
+    for _ in 0..RECORD_TEMP_ATTEMPTS {
+        let seq = next_seq();
+        let tmp = dir.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+        match create_exclusive(&tmp, STATE_FILE_MODE) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some((tmp, Err(e))),
+            other => return (tmp, other),
+        }
+    }
+    last.expect("RECORD_TEMP_ATTEMPTS is not zero")
+}
+
 /// [`atomic_write_record`] with the write and the chmod injected, so the
 /// cleanup and the chmod's best-effort handling are testable.
 fn atomic_write_record_with(
@@ -388,16 +539,28 @@ fn atomic_write_record_with(
     write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
     chmod: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
 ) -> Result<()> {
+    atomic_write_record_seq(path, bytes, write, chmod, next_record_temp_seq)
+}
+
+/// [`atomic_write_record_with`] with the temp-name sequence injected.
+fn atomic_write_record_seq(
+    path: &Path,
+    bytes: &[u8],
+    write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    chmod: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+    next_seq: impl FnMut() -> u64,
+) -> Result<()> {
     let dir = path.parent().context("path has no parent directory")?;
     std::fs::create_dir_all(dir).ok();
     let file_name = path
         .file_name()
         .context("path has no file name")?
         .to_string_lossy();
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
-    let written = std::fs::File::create(&tmp)
+    let (tmp, created) = create_record_temp_with(dir, &file_name, next_seq);
+    // Only a temp this call created is this call's to remove: after
+    // exhausting the names, the last one belongs to another writer.
+    let ours = created.is_ok();
+    let written = created
         .context("create temp for atomic write")
         .and_then(|mut f| {
             // The temporary replaces the record, so it must be readable by
@@ -426,7 +589,9 @@ fn atomic_write_record_with(
         });
     if let Err(e) = written {
         // A unique name is never reused, so a temp left here would stay.
-        let _rm = std::fs::remove_file(&tmp);
+        if ours {
+            let _rm = std::fs::remove_file(&tmp);
+        }
         return Err(e);
     }
     if let Err(e) = std::fs::rename(&tmp, path) {
@@ -441,15 +606,21 @@ fn atomic_write_record_with(
 /// their temporaries are swept; `record_writes_name_only_swept_files` keeps
 /// this list complete. Two are the #3934 lockout files, written from
 /// `auto_update` (#5763), then the auto-update opt-out record written by
-/// `freenet network` (#6664), and last the running-node record a node started
-/// by systemd writes for its post-stop run (#6700).
-const RECORD_FILES: [&str; 6] = [
+/// `freenet network` (#6664), the running-node record a node started by
+/// systemd writes for its post-stop run (#6700), and the two GitHub-poll
+/// rate-limit buckets.
+const RECORD_FILES: [&str; 11] = [
+    super::auto_update::LAST_UPDATE_CHECK_FILE,
+    super::auto_update::UPDATE_BACKOFF_FILE,
+    super::auto_update::GITHUB_COOLDOWN_FILE,
     UPDATE_COOLDOWN_FILE,
     DOWNLOAD_BUDGET_FILE,
     super::auto_update::UPDATE_FAILURES_FILE,
     super::auto_update::LOCKOUT_RETRY_FILE,
     super::auto_update::AUTO_UPDATE_OPT_OUT_FILE,
     RUNNING_NODE_FILE,
+    super::auto_update::NODE_POLL_BUCKET_FILE,
+    super::auto_update::INSTALL_POLL_BUCKET_FILE,
 ];
 /// How old a temporary must be before the sweep removes it: far longer than
 /// any write takes, so a write in progress in another process is never hit.
@@ -584,7 +755,7 @@ pub(crate) fn capture_known_good_at(dir: &Path, current_binary: &Path) -> Result
     // that would later be restored over a working binary (S3).
     {
         let mut src = std::fs::File::open(current_binary).context("open current binary")?;
-        let mut dst = std::fs::File::create(&tmp).context("create known-good temp")?;
+        let mut dst = create_fixed_temp(&tmp, 0o755).context("create known-good temp")?;
         std::io::copy(&mut src, &mut dst).context("copy known-good binary")?;
         dst.flush().ok();
         dst.sync_all().context("fsync known-good temp")?;
@@ -1144,7 +1315,65 @@ pub fn is_version_pinned_bad(version: &str) -> bool {
 }
 
 pub(crate) fn is_version_pinned_bad_at(dir: &Path, version: &str) -> bool {
-    read_known_bad_at(dir).as_deref() == Some(version)
+    is_version_pinned_bad_at_time(dir, version, SystemTime::now())
+}
+
+/// How long a crash-loop known-bad pin refuses its version. The pin records a
+/// crash loop on THIS host, which can come from the host rather than the
+/// release (memory pressure, a full disk, a broken dependency at that moment).
+/// An unbounded pin left such a node on the old version forever unless a newer
+/// release appeared or an operator ran `freenet update --force`. After this
+/// long the version is offered again; if it really is bad, the new install
+/// goes on probation, crash-loops, rolls back and is pinned again, so a bad
+/// release costs at most [`ROLLBACK_CRASH_THRESHOLD`] crashes per week.
+pub(crate) const KNOWN_BAD_PIN_TTL: std::time::Duration =
+    std::time::Duration::from_secs(7 * 24 * 3600);
+
+/// [`is_version_pinned_bad_at`] at `now`. The pin's age is the file's
+/// modification time: [`pin_known_bad_at`] writes a fresh file each time, and
+/// the file stays a single version string because `nix/freenet-node.sh` reads
+/// it as one. A pin older than [`KNOWN_BAD_PIN_TTL`], or dated more than that
+/// into the future (an implausible clock), reads as not pinned. A pin whose
+/// time cannot be read counts as pinned, which is the direction the pin
+/// existed to fail in. This only reads: a deferred check (the node deciding
+/// whether to exit for an update, a report) must not change state. An expired
+/// file is removed when an install of a version actually begins, by
+/// [`begin_probation_at`], which `freenet update` runs after the new binary has
+/// replaced the old one. It is skipped when no known-good snapshot could be
+/// taken, so in that case an expired pin can remain on disk; this check still
+/// reads it as expired. A failure before the replacement keeps the pin.
+pub(crate) fn is_version_pinned_bad_at_time(dir: &Path, version: &str, now: SystemTime) -> bool {
+    if read_known_bad_at(dir).as_deref() != Some(version) {
+        return false;
+    }
+    match known_bad_pin_age(dir, now) {
+        Some(PinAge::Within) | None => true,
+        // Dated in the future: tolerate a clock that moved back a little. A
+        // pin dated further ahead than its TTL (a clock that was wrong when it
+        // was written, such as a board with no RTC booting at 1970) cannot
+        // hold the version forever, so it reads as not pinned.
+        Some(PinAge::FutureWithinTtl) => true,
+        Some(PinAge::FutureBeyondTtl) | Some(PinAge::Expired) => false,
+    }
+}
+
+enum PinAge {
+    Within,
+    Expired,
+    FutureWithinTtl,
+    FutureBeyondTtl,
+}
+
+fn known_bad_pin_age(dir: &Path, now: SystemTime) -> Option<PinAge> {
+    let pinned_at = std::fs::metadata(dir.join(KNOWN_BAD_FILE))
+        .and_then(|m| m.modified())
+        .ok()?;
+    Some(match now.duration_since(pinned_at) {
+        Ok(age) if age < KNOWN_BAD_PIN_TTL => PinAge::Within,
+        Ok(_) => PinAge::Expired,
+        Err(ahead) if ahead.duration() <= KNOWN_BAD_PIN_TTL => PinAge::FutureWithinTtl,
+        Err(_) => PinAge::FutureBeyondTtl,
+    })
 }
 
 // ── Per-target-version install-failure gate ────────────────────────────────
@@ -1162,7 +1391,8 @@ pub(crate) fn is_version_pinned_bad_at(dir: &Path, version: &str) -> bool {
 // a persisted per-version counter; once the SAME version has failed
 // [`INSTALL_FAILURE_GATE_THRESHOLD`] times it is gated, and both the node's
 // update detection and the installer stop acting on it until a STRICTLY-NEWER
-// version appears. Like the pin, the gate is keyed by exact version string, so a
+// version appears, or [`INSTALL_FAILURE_GATE_TTL`] passes after its last failure
+// (so assets corrected under the same tag are tried again). Like the pin, the gate is keyed by exact version string, so a
 // newer release (a fix) never matches and installs normally.
 //
 // Degrade-safe (NOT fail-closed like the rate-limit bucket): a missing or
@@ -1178,6 +1408,16 @@ pub(crate) fn is_version_pinned_bad_at(dir: &Path, version: &str) -> bool {
 /// be unlucky, by the third the version is demonstrably not installable here).
 pub(crate) const INSTALL_FAILURE_GATE_THRESHOLD: u32 = 3;
 
+/// How long a gated version stays gated after its most recent failure. The
+/// failures it counts are a checksum mismatch or an invalid signature, and a
+/// release's assets can be corrected by re-uploading them under the same tag;
+/// a gate keyed only on the version string would never try the corrected
+/// assets. After this long one more attempt is made. If it fails too, the
+/// count is still at the threshold and the gate closes again for another
+/// period, so a genuinely bad release costs one attempt a day.
+pub(crate) const INSTALL_FAILURE_GATE_TTL: std::time::Duration =
+    std::time::Duration::from_secs(24 * 3600);
+
 /// Per-target-version install-failure record (JSON: version + consecutive count).
 const INSTALL_FAILURES_FILE: &str = "install_failures.json";
 
@@ -1187,6 +1427,11 @@ pub(crate) struct InstallFailureState {
     pub version: String,
     /// Consecutive failed installs of that version.
     pub count: u32,
+    /// Unix seconds of the most recent failure. Records written before this
+    /// field existed read as 0, so an existing gate expires and the version
+    /// gets one more attempt.
+    #[serde(default)]
+    pub last_failure_unix: u64,
 }
 
 pub(crate) fn read_install_failures_at(dir: &Path) -> Option<InstallFailureState> {
@@ -1194,7 +1439,7 @@ pub(crate) fn read_install_failures_at(dir: &Path) -> Option<InstallFailureState
     serde_json::from_str(&raw).ok()
 }
 
-fn write_install_failures_at(dir: &Path, state: &InstallFailureState) -> Result<()> {
+pub(crate) fn write_install_failures_at(dir: &Path, state: &InstallFailureState) -> Result<()> {
     let raw = serde_json::to_vec(state).context("serialize install-failure state")?;
     atomic_write(&dir.join(INSTALL_FAILURES_FILE), &raw)
 }
@@ -1212,10 +1457,12 @@ pub(crate) fn record_install_failure_at(dir: &Path, version: &str) {
         Some(prev) if prev.version == version => InstallFailureState {
             version: version.to_string(),
             count: prev.count.saturating_add(1),
+            last_failure_unix: now_unix(),
         },
         _ => InstallFailureState {
             version: version.to_string(),
             count: 1,
+            last_failure_unix: now_unix(),
         },
     };
     if let Err(e) = write_install_failures_at(dir, &next) {
@@ -1250,10 +1497,25 @@ pub fn clear_install_failures() {
 /// strictly-newer version never matches (different string), so a fix is never
 /// blocked. Degrade-safe: missing/corrupt record => not gated.
 pub(crate) fn is_version_install_gated_at(dir: &Path, version: &str) -> bool {
-    match read_install_failures_at(dir) {
-        Some(state) => state.version == version && state.count >= INSTALL_FAILURE_GATE_THRESHOLD,
-        None => false,
+    is_version_install_gated_at_time(dir, version, now_unix())
+}
+
+/// [`is_version_install_gated_at`] at `now_unix`. The gate holds for
+/// [`INSTALL_FAILURE_GATE_TTL`] after the most recent failure. A failure time
+/// more than that ahead of the clock is implausible and reads as expired, so a
+/// bad clock cannot hold the gate shut.
+pub(crate) fn is_version_install_gated_at_time(dir: &Path, version: &str, now_unix: u64) -> bool {
+    let Some(state) = read_install_failures_at(dir) else {
+        return false;
+    };
+    if state.version != version || state.count < INSTALL_FAILURE_GATE_THRESHOLD {
+        return false;
     }
+    let ttl = INSTALL_FAILURE_GATE_TTL.as_secs();
+    if state.last_failure_unix > now_unix.saturating_add(ttl) {
+        return false;
+    }
+    now_unix < state.last_failure_unix.saturating_add(ttl)
 }
 
 /// Whether `version` is install-gated against the shared state directory.
@@ -1507,12 +1769,15 @@ thread_local! {
 
 fn lock_records(dir: &Path) -> Option<std::fs::File> {
     std::fs::create_dir_all(dir).ok()?;
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join(RECORD_LOCK_FILE))
-        .ok()?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        // A symlink at the lock's name is refused, not opened and locked.
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(dir.join(RECORD_LOCK_FILE)).ok()?;
     // Bounded by time slept rather than a clock reading: crates/core may not
     // read `Instant::now()` outside a TimeSource (DST rule lint), and this
     // bound needs no precision.
@@ -1759,8 +2024,11 @@ pub(crate) fn update_cooldown_summary_at(
     if is_not_newer(&state.version, current_version) {
         return None;
     }
-    let wait = if is_version_install_gated_at(dir, &state.version)
-        || is_version_pinned_bad_at(dir, &state.version)
+    let now_secs = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let wait = if is_version_install_gated_at_time(dir, &state.version, now_secs)
+        || is_version_pinned_bad_at_time(dir, &state.version, now)
     {
         "auto-update will not retry it: it is blocked by repeated install failures or a \
          crash-loop rollback (#4073); run `freenet update --force` to override"
@@ -2411,7 +2679,7 @@ fn restore_binary(src: &Path, target: &Path) -> Result<()> {
     {
         use std::io::Write;
         let mut s = std::fs::File::open(src).context("open known-good binary")?;
-        let mut t = std::fs::File::create(&temp).context("create rollback temp")?;
+        let mut t = create_fixed_temp(&temp, 0o755).context("create rollback temp")?;
         std::io::copy(&mut s, &mut t).context("copy known-good binary into place")?;
         t.flush().ok();
         t.sync_all().context("fsync rollback temp")?;
@@ -3787,6 +4055,166 @@ pub(crate) mod tests {
         assert!(!is_version_pinned_bad_at(dir, "0.2.84"));
     }
 
+    /// Set the pin file's modification time to `at`.
+    fn date_pin(dir: &Path, at: SystemTime) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(KNOWN_BAD_FILE))
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_known_bad_pin_expires_after_its_ttl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = SystemTime::now();
+        let second = std::time::Duration::from_secs(1);
+
+        pin_known_bad_at(dir, "0.2.84").unwrap();
+        date_pin(dir, now - KNOWN_BAD_PIN_TTL + 60 * second);
+        assert!(
+            is_version_pinned_bad_at_time(dir, "0.2.84", now),
+            "a pin one minute short of its TTL still refuses the version"
+        );
+
+        date_pin(dir, now - KNOWN_BAD_PIN_TTL);
+        assert!(
+            !is_version_pinned_bad_at_time(dir, "0.2.84", now),
+            "a pin at its TTL no longer refuses the version"
+        );
+        assert!(
+            dir.join(KNOWN_BAD_FILE).exists(),
+            "a check does not remove the pin"
+        );
+        let meta = KnownGoodMeta {
+            size: 1,
+            sha256: "0".repeat(64),
+        };
+        begin_probation_at(dir, "0.2.84", "0.2.80", &dir.join("freenet"), &meta).unwrap();
+        assert!(
+            !dir.join(KNOWN_BAD_FILE).exists(),
+            "beginning probation removes the pin, which is what lets the Nix wrapper stop seeing it"
+        );
+        assert_eq!(KNOWN_BAD_PIN_TTL.as_secs(), 7 * 24 * 3600);
+    }
+
+    #[test]
+    fn a_known_bad_pin_dated_beyond_its_ttl_in_the_future_has_expired() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = SystemTime::now();
+        let hour = std::time::Duration::from_secs(3600);
+
+        pin_known_bad_at(dir, "0.2.84").unwrap();
+        date_pin(dir, now + hour);
+        assert!(
+            is_version_pinned_bad_at_time(dir, "0.2.84", now),
+            "a clock that moved back an hour keeps the pin"
+        );
+        date_pin(dir, now + KNOWN_BAD_PIN_TTL + hour);
+        assert!(
+            !is_version_pinned_bad_at_time(dir, "0.2.84", now),
+            "a pin dated further ahead than its TTL cannot hold the version forever"
+        );
+    }
+
+    #[test]
+    fn an_expired_pin_does_not_unpin_another_version_and_a_new_rollback_repins() {
+        // The protection against a genuinely bad release survives the expiry:
+        // after the pin lapses, a reinstall goes on probation and its crash
+        // loop rolls back and pins it again.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        pin_known_bad_at(dir, "0.2.84").unwrap();
+        date_pin(dir, SystemTime::now() - KNOWN_BAD_PIN_TTL);
+        assert!(!is_version_pinned_bad_at(dir, "0.2.84"));
+
+        setup_probation(dir, "0.2.84", "0.2.83");
+        for _ in 1..ROLLBACK_CRASH_THRESHOLD {
+            assert!(matches!(
+                handle_post_stop_at(dir, "101", "0.2.84", None),
+                PostStopOutcome::CrashRecorded { .. }
+            ));
+        }
+        assert!(matches!(
+            handle_post_stop_at(dir, "101", "0.2.84", None),
+            PostStopOutcome::RolledBack { .. }
+        ));
+        assert!(is_version_pinned_bad_at(dir, "0.2.84"));
+    }
+
+    /// A symlink planted at a write's temporary name, pointing at `victim`.
+    #[cfg(unix)]
+    fn plant_link(at: &Path, victim: &Path) {
+        std::os::unix::fs::symlink(victim, at).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_exclusive_never_follows_or_reuses_an_existing_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, b"precious").unwrap();
+        let link = tmp.path().join("link");
+        plant_link(&link, &victim);
+        let dangling = tmp.path().join("dangling");
+        plant_link(&dangling, &tmp.path().join("does-not-exist"));
+
+        for path in [&link, &dangling, &victim] {
+            let err = create_exclusive(path, 0o644).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{path:?}");
+        }
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        assert!(!tmp.path().join("does-not-exist").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_writes_do_not_follow_a_symlink_at_their_temporary_name() {
+        // A symlink planted at a fixed temporary name must not make the
+        // writer (possibly privileged) write through it.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        std::fs::create_dir(&dir).unwrap();
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, b"precious").unwrap();
+
+        plant_link(&dir.join(format!(".{KNOWN_BAD_FILE}.tmp")), &victim);
+        pin_known_bad_at(&dir, "0.2.84").unwrap();
+        assert_eq!(read_known_bad_at(&dir).as_deref(), Some("0.2.84"));
+
+        let binary = tmp.path().join("freenet");
+        write_dummy_binary(&binary, b"GOOD-BINARY");
+        plant_link(&dir.join(format!("{KNOWN_GOOD_BINARY_FILE}.tmp")), &victim);
+        capture_known_good_at(&dir, &binary).unwrap();
+        assert_eq!(
+            std::fs::read(dir.join(KNOWN_GOOD_BINARY_FILE)).unwrap(),
+            b"GOOD-BINARY"
+        );
+
+        plant_link(&tmp.path().join(".freenet.rollback.tmp"), &victim);
+        restore_binary(&dir.join(KNOWN_GOOD_BINARY_FILE), &binary).unwrap();
+
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        assert!(std::fs::symlink_metadata(&victim).unwrap().is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_record_write_replaces_a_symlink_at_the_record_name_instead_of_following_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, b"precious").unwrap();
+        let record = tmp.path().join(UPDATE_COOLDOWN_FILE);
+        plant_link(&record, &victim);
+
+        atomic_write_record(&record, b"{}").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        assert!(std::fs::symlink_metadata(&record).unwrap().is_file());
+    }
+
     #[test]
     fn rollback_is_bounded_to_one_generation() {
         // After a rollback there is no probation marker, so a further crash of
@@ -4415,6 +4843,53 @@ pub(crate) mod tests {
             is_version_install_gated_at(dir, "0.2.90"),
             "threshold reached: version must be gated"
         );
+    }
+
+    #[test]
+    fn install_gate_expires_after_its_ttl_and_closes_again_on_the_next_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for _ in 0..INSTALL_FAILURE_GATE_THRESHOLD {
+            record_install_failure_at(dir, "0.2.90");
+        }
+        let last = read_install_failures_at(dir).unwrap().last_failure_unix;
+        let ttl = INSTALL_FAILURE_GATE_TTL.as_secs();
+        assert_eq!(ttl, 24 * 3600);
+        assert!(is_version_install_gated_at_time(
+            dir,
+            "0.2.90",
+            last + ttl - 1
+        ));
+        assert!(
+            !is_version_install_gated_at_time(dir, "0.2.90", last + ttl),
+            "a corrected re-upload under the same tag is tried once the gate expires"
+        );
+
+        // The retry fails as well: the gate closes again at once.
+        record_install_failure_at(dir, "0.2.90");
+        assert!(is_version_install_gated_at(dir, "0.2.90"));
+    }
+
+    #[test]
+    fn a_gate_record_without_a_failure_time_or_dated_far_ahead_has_expired() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // Written by a binary from before the field existed.
+        std::fs::write(
+            dir.join(INSTALL_FAILURES_FILE),
+            br#"{"version":"0.2.90","count":5}"#,
+        )
+        .unwrap();
+        assert!(!is_version_install_gated_at(dir, "0.2.90"));
+
+        let now = now_unix();
+        let ahead = InstallFailureState {
+            version: "0.2.90".into(),
+            count: INSTALL_FAILURE_GATE_THRESHOLD,
+            last_failure_unix: now + INSTALL_FAILURE_GATE_TTL.as_secs() + 3600,
+        };
+        write_install_failures_at(dir, &ahead).unwrap();
+        assert!(!is_version_install_gated_at_time(dir, "0.2.90", now));
     }
 
     #[test]
@@ -5507,24 +5982,59 @@ pub(crate) mod tests {
             .split_whitespace()
             .collect();
         let mut au_records = files_written_by(&au_production, concat!("atomic_write", "_record"));
+        // The two records that may fall back to an in-place write try the
+        // same temporary first, so their names count too.
+        au_records.extend(files_written_by(
+            &au_production,
+            concat!("write_record_or_in", "_place"),
+        ));
         au_records.sort();
         assert_eq!(
             au_records,
             [
                 "AUTO_UPDATE_OPT_OUT_FILE",
+                "GITHUB_COOLDOWN_FILE",
+                "LAST_UPDATE_CHECK_FILE",
                 "LOCKOUT_RETRY_FILE",
-                "UPDATE_FAILURES_FILE"
+                "UPDATE_BACKOFF_FILE",
+                "UPDATE_FAILURES_FILE",
+                "file"
             ]
         );
+        // `file` is `write_github_poll_bucket_at`'s parameter. Every bucket
+        // name reaching it must be one of the two swept bucket files.
+        for caller in ["try_consume_poll_bucket(", "try_consume_github_poll_at("] {
+            for (at, _) in au_production.match_indices(caller) {
+                if au_production[..at].ends_with("fn") {
+                    continue;
+                }
+                let args = &au_production[at + caller.len()..];
+                let args = &args[..args.find(')').unwrap()];
+                let name = if caller == "try_consume_poll_bucket(" {
+                    args
+                } else {
+                    args.split(',').nth(1).unwrap()
+                };
+                assert!(
+                    ["file", "NODE_POLL_BUCKET_FILE", "INSTALL_POLL_BUCKET_FILE"].contains(&name),
+                    "poll bucket `{name}` written by atomic_write_record must be in RECORD_FILES"
+                );
+            }
+        }
         assert_eq!(
             RECORD_FILES,
             [
+                super::super::auto_update::LAST_UPDATE_CHECK_FILE,
+                super::super::auto_update::UPDATE_BACKOFF_FILE,
+                super::super::auto_update::GITHUB_COOLDOWN_FILE,
                 UPDATE_COOLDOWN_FILE,
                 DOWNLOAD_BUDGET_FILE,
                 super::super::auto_update::UPDATE_FAILURES_FILE,
                 super::super::auto_update::LOCKOUT_RETRY_FILE,
                 super::super::auto_update::AUTO_UPDATE_OPT_OUT_FILE,
                 RUNNING_NODE_FILE,
+                super::super::auto_update::NODE_POLL_BUCKET_FILE,
+                super::super::auto_update::INSTALL_POLL_BUCKET_FILE,
             ]
         );
         let mut rollback_files = written(concat!("atomic", "_write"));
@@ -5533,6 +6043,249 @@ pub(crate) mod tests {
             rollback_files,
             ["INSTALL_FAILURES_FILE", "KNOWN_BAD_FILE", "PROBATION_FILE"]
         );
+    }
+
+    #[test]
+    fn a_stale_temp_with_a_reused_pid_and_seq_does_not_fail_the_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let pid = std::process::id();
+        // Temporaries a killed process with this pid left behind.
+        for seq in 0..3 {
+            std::fs::write(dir.join(format!(".rec.{pid}.{seq}.tmp")), b"stale").unwrap();
+        }
+        let mut seq = 0;
+        let (tmp_path, created) = create_record_temp_with(dir, "rec", || {
+            seq += 1;
+            seq - 1
+        });
+        created.expect("the next unused sequence number is taken");
+        assert!(
+            tmp_path.ends_with(format!(".rec.{pid}.3.tmp")),
+            "{tmp_path:?}"
+        );
+        assert_eq!(
+            std::fs::read(dir.join(format!(".rec.{pid}.0.tmp"))).unwrap(),
+            b"stale",
+            "a stale temporary is skipped, never opened"
+        );
+    }
+
+    #[test]
+    fn a_write_that_finds_no_free_temp_name_does_not_delete_another_writers_temp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let pid = std::process::id();
+        let others: Vec<_> = (0..RECORD_TEMP_ATTEMPTS)
+            .map(|seq| dir.join(format!(".rec.{pid}.{seq}.tmp")))
+            .collect();
+        for p in &others {
+            std::fs::write(p, b"another writer").unwrap();
+        }
+        let mut seq = 0;
+        let failed = atomic_write_record_seq(
+            &dir.join("rec"),
+            b"x",
+            |_, _| unreachable!("no temp was created, so nothing is written"),
+            set_record_mode,
+            || {
+                seq += 1;
+                seq - 1
+            },
+        );
+        assert!(failed.is_err());
+        for p in &others {
+            assert_eq!(
+                std::fs::read(p).unwrap(),
+                b"another writer",
+                "{p:?} belongs to another writer"
+            );
+        }
+    }
+
+    #[test]
+    fn the_cooldown_summary_judges_the_install_gate_at_the_passed_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = SystemTime::now();
+        let now_secs = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        record_update_failure_at(dir, "0.2.90", "e", now, 0.5);
+        write_install_failures_at(
+            dir,
+            &InstallFailureState {
+                version: "0.2.90".to_string(),
+                count: INSTALL_FAILURE_GATE_THRESHOLD,
+                last_failure_unix: now_secs,
+            },
+        )
+        .unwrap();
+        let blocked = |at: SystemTime| {
+            update_cooldown_summary_at(dir, "0.2.80", at)
+                .unwrap()
+                .contains("will not retry")
+        };
+        assert!(blocked(now));
+        // Past the gate's TTL on the PASSED clock, whatever the real one says.
+        assert!(!blocked(
+            now + INSTALL_FAILURE_GATE_TTL + std::time::Duration::from_secs(60)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_record_the_directory_will_not_replace_is_overwritten_in_place_by_a_non_root_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bucket");
+        std::fs::write(&path, "7 100").unwrap();
+        let failing =
+            |_: &Path, _: &[u8]| -> Result<()> { anyhow::bail!("directory not writable") };
+        write_record_or_in_place_with(&path, b"3 200", false, failing).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "3 200");
+        // Shorter content keeps the old length (space padded), so the file is
+        // never cut short part-way.
+        write_record_or_in_place_with(&path, b"1", false, failing).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1    ");
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "1");
+        // The atomic write is tried first and its success is final.
+        let ok = |p: &Path, b: &[u8]| -> Result<()> {
+            std::fs::write(p, b)?;
+            Ok(())
+        };
+        write_record_or_in_place_with(&path, b"9", false, ok).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "9");
+    }
+
+    /// A FIFO at the record path must not hang the in-place open, with or
+    /// without a reader on the other end.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_at_a_record_path_is_refused_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bucket");
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        // No reader: the non-blocking open fails instead of hanging.
+        assert!(overwrite_existing_no_follow(&path, b"x").is_err());
+        // With a reader the open succeeds, and the regular-file check refuses.
+        let _reader = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+                .unwrap()
+        };
+        let err = overwrite_existing_no_follow(&path, b"x").unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_in_place_fallback_never_follows_a_symlink_creates_or_runs_as_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let failing =
+            |_: &Path, _: &[u8]| -> Result<()> { anyhow::bail!("directory not writable") };
+        // A symlink at the name is refused.
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, "precious").unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(write_record_or_in_place_with(&link, b"x", false, failing).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+        // A missing file is not created.
+        let missing = tmp.path().join("missing");
+        assert!(write_record_or_in_place_with(&missing, b"x", false, failing).is_err());
+        assert!(!missing.exists());
+        // A directory is refused.
+        assert!(write_record_or_in_place_with(tmp.path(), b"x", false, failing).is_err());
+        // Root gets the atomic error and the file is untouched.
+        let file = tmp.path().join("file");
+        std::fs::write(&file, "old").unwrap();
+        assert!(write_record_or_in_place_with(&file, b"new", true, failing).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old");
+    }
+
+    #[test]
+    fn the_temp_name_search_is_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let pid = std::process::id();
+        for seq in 0..RECORD_TEMP_ATTEMPTS {
+            std::fs::write(dir.join(format!(".rec.{pid}.{seq}.tmp")), b"x").unwrap();
+        }
+        let mut seq = 0;
+        let (_, created) = create_record_temp_with(dir, "rec", || {
+            seq += 1;
+            seq - 1
+        });
+        assert_eq!(
+            created.unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(seq, RECORD_TEMP_ATTEMPTS as u64);
+    }
+
+    #[test]
+    fn a_future_dated_pin_reads_as_unpinned_without_being_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = SystemTime::now();
+        let hour = std::time::Duration::from_secs(3600);
+        pin_known_bad_at(dir, "0.2.84").unwrap();
+        date_pin(dir, now + KNOWN_BAD_PIN_TTL + hour);
+        assert!(!is_version_pinned_bad_at_time(dir, "0.2.84", now));
+        assert!(
+            dir.join(KNOWN_BAD_FILE).exists(),
+            "a clock that is only wrong now must not destroy a real pin"
+        );
+        // The clock comes right: the pin is in force again.
+        date_pin(dir, now - hour);
+        assert!(is_version_pinned_bad_at_time(dir, "0.2.84", now));
+    }
+
+    #[test]
+    fn a_pin_check_never_deletes_and_beginning_probation_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = SystemTime::now();
+        pin_known_bad_at(dir, "0.2.84").unwrap();
+        date_pin(
+            dir,
+            now - KNOWN_BAD_PIN_TTL - std::time::Duration::from_secs(1),
+        );
+        assert!(!is_version_pinned_bad_at_time(dir, "0.2.84", now));
+        assert!(dir.join(KNOWN_BAD_FILE).exists());
+        // The report summary uses the read-only check.
+        record_update_failure_at(dir, "0.2.84", "e", now, 0.5);
+        let _ = update_cooldown_summary_at(dir, "0.2.80", now);
+        assert!(
+            dir.join(KNOWN_BAD_FILE).exists(),
+            "service report must not mutate state"
+        );
+        // Beginning probation (the install is going ahead) removes it.
+        let meta = KnownGoodMeta {
+            size: 1,
+            sha256: "0".repeat(64),
+        };
+        begin_probation_at(dir, "0.2.84", "0.2.80", &dir.join("freenet"), &meta).unwrap();
+        assert!(!dir.join(KNOWN_BAD_FILE).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_record_lock_is_not_taken_through_a_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"precious").unwrap();
+        plant_link(&dir.join(RECORD_LOCK_FILE), &victim);
+        assert!(lock_records(dir).is_none());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
     }
 
     #[test]

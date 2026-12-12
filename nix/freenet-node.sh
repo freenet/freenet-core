@@ -367,6 +367,16 @@ version_is_pinned_bad() {
     fi
     for dir in "${dirs[@]}"; do
         [ -f "$dir/known_bad_version" ] || continue
+        # No expiry check here, unlike the node's own (rollback::
+        # KNOWN_BAD_PIN_TTL, 7 days). Re-seeding an expired pin would install
+        # the release that crash-looped with no known-good snapshot and no
+        # probation marker (see the comment above), so a repeat crash loop
+        # could not roll back. The pin stays refusing until `freenet update`
+        # (this wrapper's ExecStopPost, or an operator) has downloaded and
+        # verified an install, replaced the binary and begun its crash
+        # probation, which removes the pin. An install that fails earlier
+        # keeps it, and so does one with no known-good snapshot, which skips
+        # probation.
         pinned="$(tr -d '[:space:]' <"$dir/known_bad_version" 2>/dev/null || true)"
         if [ -n "$pinned" ] && [ "$pinned" = "$want" ]; then
             return 0
