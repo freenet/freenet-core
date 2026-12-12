@@ -243,7 +243,8 @@ sends no DelegateNotification on a hosted node
 (send_delegate_contract_notifications), and handle_delegate_notification
 returns after the registry sweep if one arrives. Routing a run's output to
 its own user (route_to_apps_for + Recipients::User, nobody when it has no
-user) is a backstop on a hosted node, not a live path: no hosted run delivers
+user, and only to registrations whose attested app the run serves, see
+served_apps) is a backstop on a hosted node, not a live path: no hosted run delivers
 to apps today. The executor refuses an ApplicationMessages run
 with no user on a hosted node (is_hosted_run_without_user, logged at warn
 once per process, then debug: no client can send one, so it means a node path
@@ -256,12 +257,19 @@ Old delegate versions: a re-keyed delegate's OLD key keeps its record, and so
 its wake-ups, while any app stays bound to it. Only an unregister by a bound
 app from a local connection removes a binding (the record goes with the last
 one); a CLI unregister does not. Only a local client may unregister a
-delegate at all. On a hosted node a user's unregister removes only that
+delegate at all. An attested app's unregister removes only that app's own
+push registrations and binding and answers Ok; only a tokenless local client
+removes the delegate itself, clearing every app's registrations. Output of a
+node-started run (notification, lifecycle, wake-up) reaches an attested
+registration only when the run serves its app (served_apps: the app whose
+run created the subscription, Background grant holders, the inherited
+origin); tokenless local clients receive all of it. On a hosted node a user's unregister removes only that
 user's push registrations, a client without a user token is refused, and no
 client can remove the delegate itself: an operator does that by running the
 node without hosted mode. Secrets are never removed by an unregister. An app
 that re-keys should unregister the old key from its own tab once its
-migration is done.
+migration is done; that drops its binding, and the record goes once no app
+is bound.
 ```
 
 ### WASM Call Modes
