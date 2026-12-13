@@ -1214,10 +1214,449 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   // notification setup. Cheap and inert when no worker ever posts.
   installNotifyClickListener();
 
+  // --- Geolocation proxy -------------------------------------------------
+  // The app frame cannot use navigator.geolocation (opaque origin; see
+  // geolocation_shim.js, injected into every app page). The shim forwards
+  // getCurrentPosition / watchPosition / clearWatch here. The shell is on the
+  // node's real origin, so it can call the real API, but only after THIS
+  // contract has the user's consent, asked in a bar the shell draws (outside
+  // the app's frame, so the app cannot draw or click it).
+  //
+  // Scope: as with notifications, the browser's own geolocation grant is per
+  // ORIGIN and every app on this node shares the shell's origin. The shell's
+  // per-contract consent is what keeps one app's grant from serving another.
+  // The contract key comes from the server-routed path (contractConsentKey),
+  // never from a message.
+  //
+  // geo-broker:BEGIN (extracted verbatim and driven with fakes by
+  // shell_bridge_geolocation.test.mjs). Keep it free of globals: everything
+  // it touches comes in through `deps`.
+  //
+  // deps: {
+  //   geolocation: the real navigator.geolocation, or null,
+  //   storage: { get(key), set(key, value) } (may throw),
+  //   consentKey: 'freenet_geo:<contract>' or null (no contract: always deny),
+  //   hosted: true on a hosted node ("Always" is not offered there: hosted
+  //     nodes have no page to revoke it from),
+  //   prompt: function (offerAlways, decide) shows the consent bar and calls
+  //     decide('once' | 'always' | 'deny') exactly once,
+  //   post: function (msg) sends msg to the app frame,
+  // }
+  function makeGeoBroker(deps) {
+    var MAX_WATCHES = 8;
+    var MAX_GETS_IN_FLIGHT = 4;
+    var MAX_QUEUED = 16;
+    var MAX_TIMEOUT_MS = 10 * 60 * 1000;
+    var DOC_RE = /^[0-9a-zA-Z]{8,64}$/;
+
+    var currentDoc = null;
+    // 'once' | 'deny' | null, for the life of this shell page. A Deny is
+    // remembered here so an app that keeps asking gets PERMISSION_DENIED
+    // without a new bar each time.
+    var session = null;
+    // Set when the user chose "Always" but storage would not keep it (private
+    // window, storage disabled): honoured for this page only.
+    var alwaysThisPage = false;
+    var promptOpen = false;
+    var queue = [];
+    var watches = new Map(); // id -> realId (ids are per currentDoc)
+    var getsInFlight = 0;
+
+    function storedAlways() {
+      if (deps.hosted || !deps.consentKey) return false;
+      try {
+        return deps.storage.get(deps.consentKey) === 'granted';
+      } catch (e) {
+        return false;
+      }
+    }
+
+    // 'allow' | 'deny' | 'ask'
+    function decision() {
+      if (!deps.consentKey) return 'deny';
+      if (session === 'deny') return 'deny';
+      if (session === 'once' || alwaysThisPage || storedAlways()) {
+        return 'allow';
+      }
+      return 'ask';
+    }
+
+    function sendError(doc, id, code, message, final) {
+      deps.post({
+        __freenet_geo__: true,
+        doc: doc,
+        id: id,
+        kind: 'error',
+        final: final === true,
+        error: { code: code, message: message },
+      });
+    }
+
+    function plainPosition(p) {
+      var c = (p && p.coords) || {};
+      function num(v) {
+        return typeof v === 'number' && isFinite(v) ? v : null;
+      }
+      return {
+        timestamp: num(p && p.timestamp),
+        coords: {
+          latitude: num(c.latitude),
+          longitude: num(c.longitude),
+          accuracy: num(c.accuracy),
+          altitude: num(c.altitude),
+          altitudeAccuracy: num(c.altitudeAccuracy),
+          heading: num(c.heading),
+          speed: num(c.speed),
+        },
+      };
+    }
+
+    function cleanOptions(o) {
+      var out = {};
+      if (!o || typeof o !== 'object') return out;
+      if (o.enableHighAccuracy === true) out.enableHighAccuracy = true;
+      if (typeof o.timeout === 'number' && o.timeout >= 0) {
+        out.timeout = Math.min(o.timeout, MAX_TIMEOUT_MS);
+      }
+      if (typeof o.maximumAge === 'number' && o.maximumAge >= 0) {
+        out.maximumAge = o.maximumAge;
+      }
+      return out;
+    }
+
+    function stopWatch(id) {
+      var realId = watches.get(id);
+      if (realId === undefined) return;
+      watches.delete(id);
+      try {
+        deps.geolocation.clearWatch(realId);
+      } catch (e) {}
+    }
+
+    function stopAll() {
+      Array.from(watches.keys()).forEach(stopWatch);
+    }
+
+    // A position or error from the real API is delivered only if the
+    // requesting document is still the one in the frame and consent still
+    // holds; otherwise it is dropped (and a watch stopped).
+    function live(doc) {
+      return doc === currentDoc && decision() === 'allow';
+    }
+
+    function start(req) {
+      var doc = req.doc;
+      var id = req.id;
+      if (!deps.geolocation) {
+        sendError(doc, id, 2, 'Location is not available.', true);
+        return;
+      }
+      if (req.type === 'get') {
+        if (getsInFlight >= MAX_GETS_IN_FLIGHT) {
+          sendError(doc, id, 2, 'Too many location requests.', true);
+          return;
+        }
+        getsInFlight++;
+        var settled = false;
+        var settle = function () {
+          if (settled) return false;
+          settled = true;
+          getsInFlight--;
+          return true;
+        };
+        try {
+          deps.geolocation.getCurrentPosition(
+            function (p) {
+              if (!settle() || !live(doc)) return;
+              deps.post({
+                __freenet_geo__: true,
+                doc: doc,
+                id: id,
+                kind: 'position',
+                position: plainPosition(p),
+              });
+            },
+            function (err) {
+              if (!settle() || doc !== currentDoc) return;
+              sendError(doc, id, (err && err.code) || 2, '', true);
+            },
+            req.options,
+          );
+        } catch (e) {
+          if (settle()) sendError(doc, id, 2, '', true);
+        }
+        return;
+      }
+      // watch
+      if (watches.has(id)) return;
+      if (watches.size >= MAX_WATCHES) {
+        sendError(doc, id, 2, 'Too many location watches.', true);
+        return;
+      }
+      var realId;
+      try {
+        realId = deps.geolocation.watchPosition(
+          function (p) {
+            if (!live(doc)) {
+              if (doc === currentDoc) {
+                stopWatch(id);
+                sendError(doc, id, 1, 'Location access was revoked.', true);
+              }
+              return;
+            }
+            if (!watches.has(id)) return;
+            deps.post({
+              __freenet_geo__: true,
+              doc: doc,
+              id: id,
+              kind: 'position',
+              position: plainPosition(p),
+            });
+          },
+          function (err) {
+            if (doc !== currentDoc || !watches.has(id)) return;
+            var code = (err && err.code) || 2;
+            // Like the real API, a watch survives TIMEOUT / UNAVAILABLE and
+            // ends on PERMISSION_DENIED.
+            if (code === 1) stopWatch(id);
+            sendError(doc, id, code, '', code === 1);
+          },
+          req.options,
+        );
+      } catch (e) {
+        sendError(doc, id, 2, '', true);
+        return;
+      }
+      watches.set(id, realId);
+    }
+
+    function deny(req) {
+      sendError(req.doc, req.id, 1, 'User denied Geolocation', true);
+    }
+
+    function decide(choice) {
+      if (!promptOpen) return;
+      promptOpen = false;
+      if (choice === 'always' && !deps.hosted && deps.consentKey) {
+        var kept = false;
+        try {
+          deps.storage.set(deps.consentKey, 'granted');
+          kept = deps.storage.get(deps.consentKey) === 'granted';
+        } catch (e) {}
+        if (!kept) alwaysThisPage = true;
+      } else if (choice === 'once' || choice === 'always') {
+        session = 'once';
+      } else {
+        session = 'deny';
+      }
+      var pending = queue;
+      queue = [];
+      pending.forEach(function (req) {
+        if (req.doc !== currentDoc) return;
+        if (decision() === 'allow') start(req);
+        else deny(req);
+      });
+    }
+
+    function adoptDoc(doc) {
+      if (doc === currentDoc) return;
+      // Only one document is in the frame at a time, so a new one speaking
+      // means the previous one is gone: end everything it started.
+      stopAll();
+      queue = [];
+      currentDoc = doc;
+    }
+
+    function onMessage(msg) {
+      if (!msg || typeof msg.doc !== 'string' || !DOC_RE.test(msg.doc)) {
+        return;
+      }
+      var doc = msg.doc;
+      var type = msg.type;
+      if (type === 'hello') {
+        adoptDoc(doc);
+        return;
+      }
+      if (type === 'bye') {
+        if (doc === currentDoc) {
+          stopAll();
+          queue = [];
+          currentDoc = null;
+        }
+        return;
+      }
+      var id = msg.id;
+      if (typeof id !== 'number' || !(id >= 1 && id <= 1e9) || id % 1 !== 0) {
+        return;
+      }
+      if (type === 'clear') {
+        if (doc !== currentDoc) return;
+        stopWatch(id);
+        queue = queue.filter(function (r) {
+          return r.id !== id;
+        });
+        return;
+      }
+      if (type !== 'get' && type !== 'watch') return;
+      adoptDoc(doc);
+      var req = {
+        type: type,
+        doc: doc,
+        id: id,
+        options: cleanOptions(msg.options),
+      };
+      var d = decision();
+      if (d === 'allow') {
+        start(req);
+      } else if (d === 'deny') {
+        deny(req);
+      } else {
+        if (queue.length >= MAX_QUEUED) {
+          sendError(doc, id, 2, 'Too many location requests.', true);
+          return;
+        }
+        queue.push(req);
+        if (!promptOpen) {
+          promptOpen = true;
+          deps.prompt(!deps.hosted, decide);
+        }
+      }
+    }
+
+    // Consent changed in another tab (the /permission/apps page revoking it,
+    // or site data being cleared). Re-check, and stop everything if this page
+    // no longer has consent. An "Allow once" on this page is revoked too:
+    // revoking means stop now.
+    function onStorage(key) {
+      if (key !== null && key !== deps.consentKey) return;
+      if (storedAlways()) return;
+      alwaysThisPage = false;
+      if (session === 'once') session = null;
+      if (decision() !== 'allow') {
+        Array.from(watches.keys()).forEach(function (id) {
+          stopWatch(id);
+          if (currentDoc) {
+            sendError(currentDoc, id, 1, 'Location access was revoked.', true);
+          }
+        });
+      }
+    }
+
+    return {
+      onMessage: onMessage,
+      onStorage: onStorage,
+      watchCount: function () {
+        return watches.size;
+      },
+    };
+  }
+  // geo-broker:END
+
+  // Shell side of the consent bar for makeGeoBroker. Drawn in the shell's own
+  // document, above the app frame, styled like the notifications bar. The
+  // buttons ignore clicks for GEO_PROMPT_ARM_MS after the bar appears, so an
+  // app cannot get a user to click Allow by having them click quickly where
+  // the bar is about to appear.
+  var GEO_PROMPT_ARM_MS = 600;
+  function showGeoPrompt(offerAlways, decide) {
+    var bar = document.createElement('div');
+    bar.setAttribute('role', 'dialog');
+    bar.setAttribute('aria-label', 'Location request');
+    bar.style.cssText =
+      'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);' +
+      'z-index:2147483647;display:flex;align-items:center;gap:12px;' +
+      'flex-wrap:wrap;max-width:calc(100% - 32px);padding:10px 14px;' +
+      'border-radius:10px;background:#1b1f24;color:#fff;' +
+      'font:14px/1.3 system-ui,sans-serif;' +
+      'box-shadow:0 4px 20px rgba(0,0,0,0.35);';
+    var text = document.createElement('div');
+    text.style.cssText = 'flex:1;min-width:200px;';
+    var line = document.createElement('div');
+    line.textContent = 'This app wants to know your location.';
+    var who = document.createElement('div');
+    who.style.cssText =
+      'font:12px/1.3 monospace;color:#9aa4b2;word-break:break-all;';
+    var key = geoConsentKey();
+    var appId = key ? key.slice('freenet_geo:'.length) : '?';
+    who.textContent =
+      'Freenet app ' +
+      (appId.length > 20 ? appId.slice(0, 8) + '...' + appId.slice(-8) : appId);
+    var title = (document.title || '').slice(0, 64);
+    if (title && title !== 'Freenet') {
+      // The title is set by the app itself, so it is labelled as its claim.
+      who.textContent += ' - calls itself "' + title + '"';
+    }
+    text.appendChild(line);
+    text.appendChild(who);
+    bar.appendChild(text);
+
+    var shownAt = Date.now();
+    var done = false;
+    function button(label, choice, primary) {
+      var b = document.createElement('button');
+      b.textContent = label;
+      b.setAttribute('data-geo-choice', choice);
+      b.style.cssText =
+        'cursor:pointer;border:none;border-radius:6px;padding:6px 12px;' +
+        'font:inherit;' +
+        (primary
+          ? 'background:#2e65a0;color:#fff;font-weight:600;'
+          : 'background:transparent;color:#9aa4b2;');
+      b.addEventListener('click', function () {
+        if (done || Date.now() - shownAt < GEO_PROMPT_ARM_MS) return;
+        done = true;
+        try {
+          document.body.removeChild(bar);
+        } catch (e) {}
+        decide(choice);
+      });
+      bar.appendChild(b);
+    }
+    button('Allow once', 'once', !offerAlways);
+    if (offerAlways) button('Always allow this app', 'always', true);
+    button('Deny', 'deny', false);
+    document.body.appendChild(bar);
+  }
+
+  // Version-less per-contract key, from the same trusted path as the
+  // notification consent key but under its own prefix.
+  function geoConsentKey() {
+    var k = contractConsentKey();
+    return k ? 'freenet_geo:' + k.slice('freenet_notify:'.length) : null;
+  }
+
+  var geoBroker = makeGeoBroker({
+    geolocation:
+      typeof navigator !== 'undefined' && navigator.geolocation
+        ? navigator.geolocation
+        : null,
+    storage: {
+      get: function (k) {
+        return localStorage.getItem(k);
+      },
+      set: function (k, v) {
+        localStorage.setItem(k, v);
+      },
+    },
+    consentKey: geoConsentKey(),
+    hosted: hostedMode === true,
+    prompt: showGeoPrompt,
+    post: sendToIframe,
+  });
+  window.addEventListener('storage', function (e) {
+    geoBroker.onStorage(e.key);
+  });
+
   window.addEventListener('message', function (event) {
     if (event.source !== iframe.contentWindow) return;
     var msg = event.data;
     if (!msg) return;
+
+    // Geolocation requests from geolocation_shim.js (see makeGeoBroker).
+    if (msg.__freenet_geo__ === true) {
+      geoBroker.onMessage(msg);
+      return;
+    }
 
     // Handle shell-level messages (title, favicon) from iframe
     if (msg.__freenet_shell__) {

@@ -137,6 +137,13 @@
         to ask you again.
       </p>
       <div id="native"><div class="empty">Loading...</div></div>
+      <h2>Location</h2>
+      <p class="intro">
+        Apps you allowed to always know your location. This list is kept by this
+        browser, so it shows only what you allowed here. Revoking stops an app
+        that is using your location at once; it will ask again next time.
+      </p>
+      <div id="geo"><div class="empty">Loading...</div></div>
       <details class="stats">
         <summary>Counters</summary>
         <pre id="stats"></pre>
@@ -326,8 +333,74 @@
               },
             );
         }
+        // Location consent is kept by the app shell in this origin's
+        // localStorage under freenet_geo:<contract> (makeGeoBroker in
+        // shell_bridge.js). Removing the key fires a `storage` event in every
+        // open shell tab, which stops that app's location at once.
+        var geo = document.getElementById('geo');
+        var GEO_PREFIX = 'freenet_geo:';
+        function geoKeys() {
+          var keys = [];
+          try {
+            for (var i = 0; i < localStorage.length; i++) {
+              var k = localStorage.key(i);
+              if (
+                k &&
+                k.indexOf(GEO_PREFIX) === 0 &&
+                localStorage.getItem(k) === 'granted'
+              ) {
+                keys.push(k);
+              }
+            }
+          } catch (e) {}
+          return keys.sort();
+        }
+        function loadGeo() {
+          geo.textContent = '';
+          var keys = geoKeys();
+          if (!keys.length) {
+            var e = document.createElement('div');
+            e.className = 'empty';
+            e.textContent = 'No app is allowed to always know your location.';
+            geo.appendChild(e);
+            return;
+          }
+          keys.forEach(function (k) {
+            var r = document.createElement('div');
+            r.className = 'row';
+            var what = document.createElement('div');
+            what.className = 'what';
+            var line = document.createElement('div');
+            line.textContent = 'Allowed: know your location';
+            var app = document.createElement('div');
+            app.className = 'app';
+            app.textContent = 'Freenet app ' + k.slice(GEO_PREFIX.length);
+            what.appendChild(line);
+            what.appendChild(app);
+            var btn = document.createElement('button');
+            btn.textContent = 'Revoke';
+            btn.setAttribute('data-geo-key', k);
+            btn.onclick = function () {
+              try {
+                localStorage.removeItem(k);
+              } catch (e) {
+                showError('Could not revoke: this browser blocked storage.');
+              }
+              loadGeo();
+            };
+            r.appendChild(what);
+            r.appendChild(btn);
+            geo.appendChild(r);
+          });
+        }
+        window.addEventListener('storage', function (e) {
+          if (e.key === null || String(e.key).indexOf(GEO_PREFIX) === 0) {
+            loadGeo();
+          }
+        });
         load();
         loadNative();
+        loadGeo();
       })();
     </script>
   </body>

@@ -3580,9 +3580,10 @@ async fn sandbox_content_body(
     // interceptor catches <a> clicks AND overrides programmatic window.open,
     // routing both through postMessage for multi-page navigation without a
     // sandbox-inheriting popup (#4645). The title sync forwards this page's
-    // <title> to the shell so the browser tab reflects it.
+    // <title> to the shell so the browser tab reflects it. The geolocation
+    // shim routes navigator.geolocation through the shell's per-app consent.
     let injected_scripts = format!(
-        "<script>{WEBSOCKET_SHIM_JS}</script><script>{NAVIGATION_INTERCEPTOR_JS}</script><script>{TITLE_SYNC_JS}</script>"
+        "<script>{WEBSOCKET_SHIM_JS}</script><script>{NAVIGATION_INTERCEPTOR_JS}</script><script>{TITLE_SYNC_JS}</script><script>{GEOLOCATION_SHIM_JS}</script>"
     );
     if let Some(pos) = body.find("</head>") {
         body.insert_str(pos, &injected_scripts);
@@ -3709,6 +3710,17 @@ const NAVIGATION_INTERCEPTOR_JS: &str =
 /// "Freenet" forever. Injected into every sandboxed page unconditionally so
 /// the tab title is correct with zero per-app opt-in.
 const TITLE_SYNC_JS: &str = include_str!("path_handlers/assets/title_sync.js");
+
+/// JavaScript that gives the sandboxed app frame a working
+/// `navigator.geolocation`.
+///
+/// The frame has an opaque origin, which browsers refuse geolocation to before
+/// any prompt, whatever the iframe's `allow=` says. The shim forwards
+/// `getCurrentPosition` / `watchPosition` / `clearWatch` to the shell over
+/// postMessage; the shell asks the user per app (`makeGeoBroker` in
+/// `SHELL_BRIDGE_JS`) and calls the real API from the node's origin. The
+/// sandbox itself is unchanged.
+const GEOLOCATION_SHIM_JS: &str = include_str!("path_handlers/assets/geolocation_shim.js");
 
 /// Strips the version + contract + key prefix from a request path and returns
 /// the remaining relative asset path (e.g. `assets/app.js`, or `my image.png`).
@@ -9502,6 +9514,36 @@ mod tests {
             TITLE_SYNC_JS.contains("document.title"),
             "title sync script must read document.title, not a fixed string"
         );
+    }
+
+    /// Every sandboxed page gets the geolocation shim, so an app that calls
+    /// the standard `navigator.geolocation` reaches the shell's per-app
+    /// consent instead of failing on the frame's opaque origin. Scope: this
+    /// only shows the shim is in the page; what it may do is decided by the
+    /// shell (`shell_bridge_geolocation.test.mjs`) and exercised in a real
+    /// browser by `tests/playwright/tests/geolocation.spec.ts`.
+    #[tokio::test]
+    async fn sandbox_content_injects_geolocation_shim() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "testkey123";
+        let html = r#"<!DOCTYPE html><html><head><title>Map</title></head><body></body></html>"#;
+        std::fs::write(dir.path().join("index.html"), html).unwrap();
+
+        let result = response_body(
+            sandbox_content_body(dir.path(), key, ApiVersion::V1, "index.html")
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        assert!(
+            result.contains(GEOLOCATION_SHIM_JS),
+            "geolocation shim not injected into the sandboxed page"
+        );
+        // Injected in <head>, before any of the app's own scripts can run.
+        let shim_at = result.find(GEOLOCATION_SHIM_JS).unwrap();
+        let head_end = result.find("</head>").unwrap();
+        assert!(shim_at < head_end, "shim must be injected inside <head>");
     }
 
     #[tokio::test]
