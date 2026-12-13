@@ -1,0 +1,239 @@
+import { test, expect, type Frame, type Page } from "@playwright/test";
+
+// Geolocation for apps in the sandboxed app frame (freenet-core#4014).
+//
+// The app frame has an opaque origin, which every engine refuses geolocation
+// to. geolocation_shim.js (injected into each app page) forwards the standard
+// navigator.geolocation calls to the shell; the shell asks the user PER APP in
+// its own bar and calls the real API (makeGeoBroker in shell_bridge.js).
+//
+// The browser's own geolocation grant is per ORIGIN, and every app on a node
+// shares the node's origin, so these tests grant it up front for the whole
+// origin. That is the case the per-app consent exists for: with the browser
+// grant already in place, an app must still get nothing until its own bar is
+// answered.
+//
+// FREENET_SHELL_URL_B is a second contract (the same fixture under another
+// signing key), published by shell_smoke_via_playwright.
+
+const shellUrl = process.env.FREENET_SHELL_URL;
+const shellUrlB = process.env.FREENET_SHELL_URL_B;
+const POSITION = { latitude: 48.8584, longitude: 2.2945 };
+
+test.beforeAll(() => {
+  if (!shellUrl) {
+    throw new Error(
+      "FREENET_SHELL_URL is not set (normally exported by playwright_shell.rs)",
+    );
+  }
+});
+
+async function openApp(page: Page, url: string): Promise<Frame> {
+  await page.context().grantPermissions(["geolocation"], {
+    origin: new URL(url).origin,
+  });
+  await page.context().setGeolocation(POSITION);
+  await page.goto(url);
+  return appFrame(page);
+}
+
+async function appFrame(page: Page): Promise<Frame> {
+  let frame: Frame | undefined;
+  await expect
+    .poll(() => {
+      frame = page.frames().find((f) => f.url().includes("__sandbox"));
+      return !!frame;
+    })
+    .toBe(true);
+  // The shim is the last injected script; wait until it has run.
+  await frame!.waitForFunction(
+    () =>
+      typeof navigator.geolocation?.getCurrentPosition === "function" &&
+      document.readyState !== "loading",
+  );
+  return frame!;
+}
+
+// Starts a request in the app frame using the standard API, the way an app
+// does, and records what comes back in window.__geo.
+async function request(frame: Frame, kind: "get" | "watch"): Promise<void> {
+  await frame.evaluate((k) => {
+    const w = window as unknown as { __geo?: unknown[] };
+    w.__geo = w.__geo || [];
+    const ok = (p: GeolocationPosition) =>
+      w.__geo!.push({
+        ok: true,
+        lat: p.coords.latitude,
+        lon: p.coords.longitude,
+      });
+    const err = (e: GeolocationPositionError) =>
+      w.__geo!.push({ ok: false, code: e.code });
+    if (k === "get") navigator.geolocation.getCurrentPosition(ok, err);
+    else navigator.geolocation.watchPosition(ok, err);
+  }, kind);
+}
+
+type Result = { ok: boolean; lat?: number; lon?: number; code?: number };
+async function results(frame: Frame): Promise<Result[]> {
+  return frame.evaluate(
+    () => (window as unknown as { __geo?: Result[] }).__geo || [],
+  );
+}
+
+const bar = (page: Page) =>
+  page.getByRole("dialog", { name: "Location request" });
+const choice = (page: Page, c: "once" | "always" | "deny") =>
+  page.locator(`[data-geo-choice="${c}"]`);
+
+// The bar ignores clicks for its first 600 ms (against click-timing tricks).
+async function answer(page: Page, c: "once" | "always" | "deny") {
+  await expect(bar(page)).toBeVisible();
+  await page.waitForTimeout(700);
+  await choice(page, c).click();
+  await expect(bar(page)).toHaveCount(0);
+}
+
+test("an app gets a position only after its own Allow", async ({ page }) => {
+  const frame = await openApp(page, shellUrl!);
+  await request(frame, "get");
+  await expect(bar(page)).toBeVisible();
+  // Asking is not consent: nothing has reached the app.
+  await page.waitForTimeout(500);
+  expect(await results(frame)).toEqual([]);
+  // The bar is the shell's, not the app's: it is not inside the app frame.
+  expect(await frame.locator("[data-geo-choice]").count()).toBe(0);
+
+  await answer(page, "once");
+  await expect
+    .poll(() => results(frame))
+    .toEqual([{ ok: true, lat: POSITION.latitude, lon: POSITION.longitude }]);
+  // Allow once holds for this page without asking again.
+  await request(frame, "get");
+  await expect.poll(async () => (await results(frame)).length).toBe(2);
+  await expect(bar(page)).toHaveCount(0);
+});
+
+test("Deny gives PERMISSION_DENIED and is not asked again", async ({
+  page,
+}) => {
+  const frame = await openApp(page, shellUrl!);
+  await request(frame, "get");
+  await answer(page, "deny");
+  await expect.poll(() => results(frame)).toEqual([{ ok: false, code: 1 }]);
+  // A hostile app that keeps asking gets no new bar.
+  for (let i = 0; i < 5; i++) await request(frame, i % 2 ? "watch" : "get");
+  await expect.poll(async () => (await results(frame)).length).toBe(6);
+  expect((await results(frame)).every((r) => !r.ok && r.code === 1)).toBe(true);
+  await expect(bar(page)).toHaveCount(0);
+});
+
+test("a click arriving as the bar appears is ignored", async ({ page }) => {
+  const frame = await openApp(page, shellUrl!);
+  // Click "Allow once" in the same task the bar is added in, as a page timing
+  // a lure would try to.
+  await page.evaluate(() => {
+    new MutationObserver((records) => {
+      for (const r of records) {
+        r.addedNodes.forEach((n) => {
+          const b =
+            n instanceof Element &&
+            (n.querySelector('[data-geo-choice="once"]') as HTMLElement | null);
+          if (b) b.click();
+        });
+      }
+    }).observe(document.body, { childList: true });
+  });
+  await request(frame, "get");
+  await expect(bar(page)).toBeVisible();
+  await page.waitForTimeout(500);
+  expect(await results(frame)).toEqual([]);
+  await answer(page, "deny");
+  await expect.poll(() => results(frame)).toEqual([{ ok: false, code: 1 }]);
+});
+
+test("Always is per app: another app on the same node is still asked", async ({
+  page,
+}) => {
+  test.skip(!shellUrlB, "FREENET_SHELL_URL_B not set (second fixture app)");
+  const frameA = await openApp(page, shellUrl!);
+  await request(frameA, "get");
+  await answer(page, "always");
+  await expect.poll(async () => (await results(frameA)).length).toBe(1);
+
+  // App A again in a new tab: no bar, position straight away.
+  const pageA2 = await page.context().newPage();
+  const frameA2 = await openApp(pageA2, shellUrl!);
+  await request(frameA2, "get");
+  await expect
+    .poll(() => results(frameA2))
+    .toEqual([{ ok: true, lat: POSITION.latitude, lon: POSITION.longitude }]);
+  await expect(bar(pageA2)).toHaveCount(0);
+
+  // App B, same browser, same origin, browser grant already given: asked,
+  // and nothing until it answers.
+  const pageB = await page.context().newPage();
+  const frameB = await openApp(pageB, shellUrlB!);
+  await request(frameB, "watch");
+  await expect(bar(pageB)).toBeVisible();
+  await pageB.waitForTimeout(500);
+  expect(await results(frameB)).toEqual([]);
+  await answer(pageB, "deny");
+  await expect.poll(() => results(frameB)).toEqual([{ ok: false, code: 1 }]);
+});
+
+test("revoking on the permissions page stops the app at once", async ({
+  page,
+}) => {
+  const frame = await openApp(page, shellUrl!);
+  await request(frame, "watch");
+  await answer(page, "always");
+  await expect.poll(async () => (await results(frame)).length).toBe(1);
+
+  const apps = await page.context().newPage();
+  await apps.goto(new URL("/permission/apps", shellUrl!).href);
+  const revoke = apps.locator("[data-geo-key]");
+  await expect(revoke).toHaveCount(1);
+  await revoke.click();
+  await expect(apps.locator("[data-geo-key]")).toHaveCount(0);
+
+  // The open app's watch ends with PERMISSION_DENIED.
+  await expect
+    .poll(async () => (await results(frame)).some((r) => r.code === 1))
+    .toBe(true);
+  // And it is asked again.
+  await request(frame, "get");
+  await expect(bar(page)).toBeVisible();
+});
+
+test("a frame nested inside the app cannot ask in the app's name", async ({
+  page,
+}) => {
+  const frame = await openApp(page, shellUrl!);
+  // A child frame of the app posts a well-formed request straight to the
+  // shell. The shell accepts only its own app frame as the sender, so no bar
+  // appears. (If it accepted, the request would show the bar, since the app
+  // has no consent yet.)
+  await frame.evaluate(() => {
+    const child = document.createElement("iframe");
+    child.setAttribute("sandbox", "allow-scripts");
+    child.srcdoc =
+      "<script>for(var i=1;i<=3;i++)window.top.postMessage(" +
+      "{__freenet_geo__:true,doc:'cccccccccccccccc',type:'get',id:i},'*');" +
+      "</script>";
+    document.body.appendChild(child);
+  });
+  await page.waitForTimeout(1500);
+  await expect(bar(page)).toHaveCount(0);
+  // Control: the same request from the app frame itself does show the bar,
+  // so the silence above is the source check and not a broken shell.
+  await request(frame, "get");
+  await expect(bar(page)).toBeVisible();
+});
+
+test("the sandbox is unchanged", async ({ page }) => {
+  await page.goto(shellUrl!);
+  const sandbox = await page.locator("iframe#app").getAttribute("sandbox");
+  expect(sandbox).not.toContain("allow-same-origin");
+  const allow = (await page.locator("iframe#app").getAttribute("allow")) || "";
+  expect(allow).not.toContain("geolocation");
+});
