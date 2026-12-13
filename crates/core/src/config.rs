@@ -9330,6 +9330,196 @@ pub(crate) fn event_log_test_args(dir: &std::path::Path, mode: OperationMode) ->
 mod tests {
     use httptest::{Expectation, Server, matchers::*, responders::*};
 
+    /// #6823: a global tracing subscriber writes to stdout or stderr directly,
+    /// which libtest's output capture does not intercept. Installed from a lib
+    /// test, it turns on DEBUG output for every test that runs after it in the
+    /// same process: one `set_logger(None, None, None)` in a #6721 simulation
+    /// test made `cargo test -p freenet --lib` write about 12 GB. CI's nextest
+    /// runs each test in its own process, so it never sees this. A test that
+    /// needs log output uses `test_utils::TestLogger`, which is scoped to the
+    /// test.
+    ///
+    /// Every way into a global install is checked: the two public entry points
+    /// (callable only from `src/bin/`), the tracer functions behind them
+    /// (callable only from those entry points in this file), and the
+    /// `set_global_default` calls inside the tracer. Definitions, comments and
+    /// string literals (this module's source-scrape tests name the functions)
+    /// do not count.
+    #[test]
+    fn global_logger_is_installed_only_by_binary_entry_points() {
+        use std::path::{Path, PathBuf};
+
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read src dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        /// The source with comments removed and string and char literal
+        /// contents blanked, keeping line breaks so line numbers still match.
+        fn code_only(src: &str) -> String {
+            let c: Vec<char> = src.chars().collect();
+            let mut out = String::with_capacity(src.len());
+            let mut i = 0;
+            while i < c.len() {
+                let ch = c[i];
+                let next = c.get(i + 1).copied();
+                if ch == '/' && next == Some('/') {
+                    while i < c.len() && c[i] != '\n' {
+                        i += 1;
+                    }
+                } else if ch == '/' && next == Some('*') {
+                    // Rust block comments nest.
+                    i += 2;
+                    let mut depth = 1;
+                    while i < c.len() && depth > 0 {
+                        if c[i] == '/' && c.get(i + 1) == Some(&'*') {
+                            depth += 1;
+                            i += 2;
+                        } else if c[i] == '*' && c.get(i + 1) == Some(&'/') {
+                            depth -= 1;
+                            i += 2;
+                        } else {
+                            if c[i] == '\n' {
+                                out.push('\n');
+                            }
+                            i += 1;
+                        }
+                    }
+                } else if ch == 'r' && matches!(next, Some('"') | Some('#')) {
+                    let mut j = i + 1;
+                    let mut hashes = 0;
+                    while c.get(j) == Some(&'#') {
+                        hashes += 1;
+                        j += 1;
+                    }
+                    if c.get(j) != Some(&'"') {
+                        out.push(ch);
+                        i += 1;
+                        continue;
+                    }
+                    i = j + 1;
+                    out.push('"');
+                    while i < c.len() {
+                        if c[i] == '"' && (1..=hashes).all(|k| c.get(i + k) == Some(&'#')) {
+                            i += 1 + hashes;
+                            break;
+                        }
+                        if c[i] == '\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                    out.push('"');
+                } else if ch == '"' {
+                    i += 1;
+                    out.push('"');
+                    while i < c.len() && c[i] != '"' {
+                        if c[i] == '\\' {
+                            // Skip the escaped character, but keep a line
+                            // break (a `\` line continuation) so line
+                            // numbers stay right.
+                            i += 1;
+                        }
+                        if c.get(i) == Some(&'\n') {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                    i += 1;
+                    out.push('"');
+                } else if ch == '\'' && next == Some('\\') {
+                    // An escaped char literal such as '\'' or '\n': skip the
+                    // quote, the backslash and the escaped character, then
+                    // scan to the closing quote.
+                    i += 3;
+                    while i < c.len() && c[i] != '\'' {
+                        i += 1;
+                    }
+                    i += 1;
+                    out.push_str("' '");
+                } else if ch == '\'' && c.get(i + 2) == Some(&'\'') {
+                    // A plain char literal such as '"'; a lifetime has no
+                    // closing quote two characters on.
+                    i += 3;
+                    out.push_str("' '");
+                } else {
+                    out.push(ch);
+                    i += 1;
+                }
+            }
+            out
+        }
+
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let bin = src.join("bin");
+        let config = src.join("config.rs");
+        let tracer = src.join("tracing").join("tracer.rs");
+        // (call, the one file outside src/bin/ allowed to make it)
+        let checked: [(&str, Option<&Path>); 5] = [
+            ("set_logger(", None),
+            ("set_cli_logger(", None),
+            ("init_tracer(", Some(&config)),
+            ("init_cli_stderr_tracer(", Some(&config)),
+            ("set_global_default(", Some(&tracer)),
+        ];
+        let mut files = Vec::new();
+        walk(&src, &mut files);
+        assert!(
+            files.len() > 100,
+            "walked only {} files under {}; the scan is not seeing the crate",
+            files.len(),
+            src.display()
+        );
+        let mut offenders = Vec::new();
+        for file in files.iter().filter(|f| !f.starts_with(&bin)) {
+            let text = std::fs::read_to_string(file).expect("read source file");
+            for (i, line) in code_only(&text).lines().enumerate() {
+                for (call, allowed_in) in checked {
+                    let Some(at) = line.find(call) else { continue };
+                    let before = line[..at].trim_end();
+                    let is_definition = before.ends_with("fn");
+                    if is_definition || allowed_in.is_some_and(|f| f == file.as_path()) {
+                        continue;
+                    }
+                    offenders.push(format!("{}:{}: {}", file.display(), i + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "a global tracing subscriber may only be installed from src/bin/ (through \
+             config::set_logger / set_cli_logger); use test_utils::TestLogger in tests \
+             (#6823):\n{}",
+            offenders.join("\n")
+        );
+
+        // The scrubber must not hide a real call: a negative control.
+        let control = "let u = \"http://x\"; set_logger(None, None, None); // set_logger(\n\
+                       /* set_logger( */ let s = \"set_logger(\"; let q = '\"'; let e = '\\''; set_logger(\n\
+                       let r = r#\"set_logger(\"#; /* a /* set_logger( */ set_logger( */ fn x<'a>() {}\n";
+        let scrubbed = code_only(control);
+        assert_eq!(
+            scrubbed.match_indices("set_logger(").count(),
+            2,
+            "code_only should keep exactly the two real calls in: {scrubbed}"
+        );
+        // Offender line numbers come from the scrubbed text, so it must keep
+        // every line break, including one inside a string that ends a line
+        // with a `\` continuation and one inside a block comment.
+        let multiline = "let a = \"one \\\n two\";\n/* x\n y */\nset_logger(\n";
+        assert_eq!(
+            code_only(multiline).lines().count(),
+            multiline.lines().count(),
+            "code_only dropped a line break, so reported line numbers would be wrong"
+        );
+    }
+
     use std::collections::BTreeSet;
 
     use crate::node::NodeConfig;
