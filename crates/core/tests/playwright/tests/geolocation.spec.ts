@@ -703,6 +703,8 @@ test("the app's title is shown as its claim, cleaned", async ({ page }) => {
   // Joiners at either end join nothing and are dropped.
   expect(await shown("ab\u200D")).toBe("ab");
   expect(await shown("\u200Cabc")).toBe("abc");
+  // Also one the 64-character cut leaves at the end.
+  expect(await shown("a".repeat(63) + "\u200Db")).toBe("a".repeat(63));
   // Punctuation alone is not a name either.
   expect(await shown("-- !? --")).toBeNull();
   expect(await shown("\u{1F468}\u200D\u{1F469}\u200D\u{1F467}")).toBeNull();
