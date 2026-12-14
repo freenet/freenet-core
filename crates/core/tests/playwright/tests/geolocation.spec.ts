@@ -85,10 +85,13 @@ const bar = (page: Page) =>
 const choice = (page: Page, c: "once" | "always" | "deny") =>
   page.locator(`[data-geo-choice="${c}"]`);
 
-// The bar ignores clicks for its first 600 ms (against click-timing tricks).
+// The bar ignores clicks until 600 ms after it is painted (against
+// click-timing tricks); data-armed says when a click counts.
+const armed = (page: Page) =>
+  expect(bar(page)).toHaveAttribute("data-armed", "1");
 async function answer(page: Page, c: "once" | "always" | "deny") {
   await expect(bar(page)).toBeVisible();
-  await page.waitForTimeout(700);
+  await armed(page);
   await choice(page, c).click();
   await expect(bar(page)).toHaveCount(0);
 }
@@ -158,28 +161,176 @@ test("permissions.query reports the shell's per-app decision", async ({
   await expect.poll(state).toBe("granted");
 });
 
-test("a bar uncovered by another shell bar re-arms", async ({ page }) => {
-  const frame = await openApp(page, shellUrl!);
+// Runs `trigger` in the shell, then at once (same task, so no timing slack)
+// presses "Allow" by keyboard. Returns whether the bar was still armed.
+async function triggerThenPress(page: Page, trigger: string) {
+  return page.evaluate(async (code) => {
+    await new Function("return (async () => {" + code + "})()")();
+    const bar = document.querySelector('[aria-label="Location request"]')!;
+    const stillArmed = bar.hasAttribute("data-armed");
+    document
+      .querySelector('[data-geo-choice="once"]')!
+      .dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
+    return stillArmed;
+  }, trigger);
+}
+
+// The press must not count, and once the bar has re-armed a click does.
+async function expectRearmed(page: Page, frame: Frame, trigger: string) {
   await request(frame, "get");
   await expect(bar(page)).toBeVisible();
-  await page.waitForTimeout(700);
-  // Another fixed shell bar comes and goes over the location bar, as the
-  // notification bar would. A click right after it is gone must not count.
-  await page.evaluate(() => {
-    const d = document.createElement("div");
-    d.style.position = "fixed";
-    document.body.appendChild(d);
-    document.body.removeChild(d);
-  });
-  await choice(page, "always").click();
+  await armed(page);
+  expect(await triggerThenPress(page, trigger)).toBe(false);
   await expect(bar(page)).toBeVisible();
-  await page.waitForTimeout(300);
   expect(await results(frame)).toEqual([]);
-  // Once re-armed, a click works.
-  await page.waitForTimeout(500);
+  await armed(page);
   await choice(page, "once").click();
   await expect(bar(page)).toHaveCount(0);
   await expect.poll(async () => (await results(frame)).length).toBe(1);
+}
+
+test("a bar uncovered by another shell bar re-arms", async ({ page }) => {
+  // Another fixed shell bar comes and goes over the location bar, as the
+  // notification bar would.
+  const frame = await openApp(page, shellUrl!);
+  await expectRearmed(
+    page,
+    frame,
+    `const d = document.createElement("div");
+     d.style.position = "fixed";
+     document.body.appendChild(d);
+     await new Promise((r) => setTimeout(r, 0));
+     document.body.removeChild(d);
+     await new Promise((r) => setTimeout(r, 0));`,
+  );
+});
+
+test("a bar shown and hidden by style re-arms", async ({ page }) => {
+  // The delegate permission overlay is fixed by stylesheet and toggled by
+  // display.
+  const frame = await openApp(page, shellUrl!);
+  await page.evaluate(() => {
+    const st = document.createElement("style");
+    st.textContent = "#t-overlay{position:fixed;inset:0;display:none}";
+    document.head.appendChild(st);
+    const d = document.createElement("div");
+    d.id = "t-overlay";
+    document.body.appendChild(d);
+  });
+  await expectRearmed(
+    page,
+    frame,
+    `const d = document.getElementById("t-overlay");
+     d.style.display = "block";
+     await new Promise((r) => setTimeout(r, 0));
+     d.style.display = "none";
+     await new Promise((r) => setTimeout(r, 0));`,
+  );
+});
+
+test("the bar re-arms when the tab becomes visible", async ({ page }) => {
+  const frame = await openApp(page, shellUrl!);
+  await expectRearmed(
+    page,
+    frame,
+    `document.dispatchEvent(new Event("visibilitychange"));`,
+  );
+});
+
+test("the bar re-arms when focus comes back from another window", async ({
+  page,
+}) => {
+  // An app's popup placed over the bar takes focus away from the page.
+  const frame = await openApp(page, shellUrl!);
+  await expectRearmed(
+    page,
+    frame,
+    `const real = document.hasFocus.bind(document);
+     document.hasFocus = () => false;
+     window.dispatchEvent(new Event("blur"));
+     await new Promise((r) => setTimeout(r, 20));
+     document.hasFocus = real;
+     window.dispatchEvent(new Event("focus"));`,
+  );
+});
+
+test("focus moving from the app to the bar does not eat the click", async ({
+  page,
+}) => {
+  const frame = await openApp(page, shellUrl!);
+  await request(frame, "get");
+  await expect(bar(page)).toBeVisible();
+  await armed(page);
+  // Focus within the page (the app frame to the shell): no re-arm.
+  expect(
+    await triggerThenPress(
+      page,
+      `window.dispatchEvent(new Event("blur"));
+       await new Promise((r) => setTimeout(r, 20));
+       window.dispatchEvent(new Event("focus"));`,
+    ),
+  ).toBe(true);
+  await expect(bar(page)).toHaveCount(0);
+  await expect.poll(async () => (await results(frame)).length).toBe(1);
+});
+
+test("the bar re-arms when fullscreen ends", async ({ page }) => {
+  // Fullscreen puts the app frame above the bar.
+  const frame = await openApp(page, shellUrl!);
+  await expectRearmed(
+    page,
+    frame,
+    `document.dispatchEvent(new Event("fullscreenchange"));`,
+  );
+});
+
+test("a press that started before the bar was armed does not count", async ({
+  page,
+}) => {
+  const frame = await openApp(page, shellUrl!);
+  await request(frame, "get");
+  await expect(bar(page)).toBeVisible();
+  // Press down before the bar is armed, release after: a click whose press
+  // began while the bar could not yet be read.
+  await page.evaluate(() => {
+    const b = document.querySelector('[data-geo-choice="once"]')!;
+    b.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+  });
+  await armed(page);
+  await page.evaluate(() => {
+    const b = document.querySelector('[data-geo-choice="once"]')!;
+    b.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+  });
+  await expect(bar(page)).toBeVisible();
+  expect(await results(frame)).toEqual([]);
+  // A keyboard activation (detail 0) once armed is accepted.
+  await page.evaluate(() => {
+    const b = document.querySelector('[data-geo-choice="once"]')!;
+    b.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
+  });
+  await expect(bar(page)).toHaveCount(0);
+  await expect.poll(async () => (await results(frame)).length).toBe(1);
+});
+
+test("a Deny can be cleared on the permissions page", async ({ page }) => {
+  const frame = await openApp(page, shellUrl!);
+  await request(frame, "get");
+  await answer(page, "deny");
+  await expect.poll(() => results(frame)).toEqual([{ ok: false, code: 1 }]);
+
+  const apps = await page.context().newPage();
+  await apps.goto(new URL("/permission/apps", shellUrl!).href);
+  const clear = apps.locator("[data-geo-key]");
+  await expect(clear).toHaveCount(1);
+  await expect(clear).toHaveText("Clear");
+  await clear.click();
+  await expect(apps.locator("[data-geo-key]")).toHaveCount(0);
+
+  // After a reload the app may ask again.
+  await page.reload();
+  const again = await appFrame(page);
+  await request(again, "get");
+  await expect(bar(page)).toBeVisible();
 });
 
 test("a click arriving as the bar appears is ignored", async ({ page }) => {
@@ -275,20 +426,39 @@ test("a frame nested inside the app cannot ask in the app's name", async ({
   // shell. The shell accepts only its own app frame as the sender, so no bar
   // appears. (If it accepted, the request would show the bar, since the app
   // has no consent yet.)
-  await frame.evaluate(() => {
+  // The child says hello and asks, exactly as the shim would, then tells the
+  // app frame it has run, so a child that never ran cannot pass this test.
+  const POST =
+    "var d='cccccccccccccccc';" +
+    "window.top.postMessage({__freenet_geo__:true,doc:d,type:'hello'},'*');" +
+    "window.top.postMessage({__freenet_geo__:true,doc:d,type:'get',id:1},'*');";
+  await frame.evaluate((post) => {
+    const w = window as unknown as { __childRan?: boolean };
+    window.addEventListener("message", (e) => {
+      if (e.data === "child-ran") w.__childRan = true;
+    });
     const child = document.createElement("iframe");
     child.setAttribute("sandbox", "allow-scripts");
     child.srcdoc =
-      "<script>for(var i=1;i<=3;i++)window.top.postMessage(" +
-      "{__freenet_geo__:true,doc:'cccccccccccccccc',type:'get',id:i},'*');" +
-      "</script>";
+      "<script>" +
+      post +
+      "window.parent.postMessage('child-ran','*');</script>";
     document.body.appendChild(child);
-  });
-  await page.waitForTimeout(1500);
+  }, POST);
+  await expect
+    .poll(() =>
+      frame.evaluate(
+        () => (window as unknown as { __childRan?: boolean }).__childRan,
+      ),
+    )
+    .toBe(true);
+  await page.waitForTimeout(500);
   await expect(bar(page)).toHaveCount(0);
-  // Control: the same request from the app frame itself does show the bar,
-  // so the silence above is the source check and not a broken shell.
-  await request(frame, "get");
+  // Control: the identical messages posted by the app frame itself do show
+  // the bar, so the silence above is the source check alone.
+  await frame.evaluate((post) => {
+    new Function(post)();
+  }, POST);
   await expect(bar(page)).toBeVisible();
 });
 

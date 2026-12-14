@@ -3574,8 +3574,9 @@ async fn sandbox_content_body(
     body = body.replace("\"/./", &format!("\"{prefix}"));
     body = body.replace("'/./", &format!("'{prefix}"));
 
-    // Inject the WebSocket shim, navigation interceptor, and title sync before
-    // any other scripts. The shim overrides window.WebSocket so that
+    // Inject the WebSocket shim, navigation interceptor, title sync and
+    // geolocation shim at the end of <head> (before <body> scripts, after any
+    // script in <head>). The shim overrides window.WebSocket so that
     // wasm-bindgen routes connections through the shell page's bridge. The
     // interceptor catches <a> clicks AND overrides programmatic window.open,
     // routing both through postMessage for multi-page navigation without a
@@ -10721,7 +10722,9 @@ mod tests {
             html.matches(&format!("freenetBridge(\"{}\");", token.as_str()))
                 .count()
                 + html.matches("function freenetBridge(").count(),
-            "non-hosted shell must not pass the hosted-mode flag to the bridge"
+            "non-hosted shell must not pass the hosted-mode flag to the bridge \
+             (every `freenetBridge(` in the page, comments in the inlined bridge \
+             source included, must be the 1-arg call or the declaration)"
         );
     }
 

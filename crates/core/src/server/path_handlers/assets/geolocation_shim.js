@@ -206,6 +206,8 @@
     }
   } catch (e) {}
 
+  // A snapshot: it does not fire `change` when the user later decides or
+  // revokes. Query again to see the current state.
   function makeStatus(state) {
     return {
       name: 'geolocation',
@@ -258,8 +260,13 @@
   window.addEventListener('pageshow', function (e) {
     if (!e || !e.persisted) return;
     pending.forEach(function (entry, id) {
-      if (!entry.once && entry.error) {
-        entry.error(makeError(2, 'Location watch ended'));
+      if (entry.error) {
+        entry.error(
+          makeError(
+            2,
+            entry.once ? 'Position unavailable' : 'Location watch ended',
+          ),
+        );
       }
       pending.delete(id);
     });

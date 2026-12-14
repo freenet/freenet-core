@@ -87,10 +87,6 @@ function makeStorage({ throwing = false } = {}) {
       if (throwing) throw new Error('QuotaExceededError');
       map.set(k, v);
     },
-    remove(k) {
-      if (throwing) throw new Error('SecurityError');
-      map.delete(k);
-    },
   };
 }
 
@@ -335,7 +331,7 @@ function errorsTo(posted, doc) {
   const h4 = harness({ storage });
   h4.broker.onMessage(msg('get', { id: 1 }));
   check(h4.prompts.length === 1, 'a cleared Deny lets the app ask');
-  // Hosted mode keeps a Deny too (it only withholds Always).
+  // Hosted mode keeps a Deny too, for an hour (no page to clear it from).
   const hs = makeStorage();
   const h5 = harness({ storage: hs, hosted: true });
   h5.broker.onMessage(msg('get', { id: 1 }));
@@ -343,6 +339,64 @@ function errorsTo(posted, doc) {
   const h6 = harness({ storage: hs, hosted: true });
   h6.broker.onMessage(msg('get', { id: 1 }));
   check(h6.prompts.length === 0, 'hosted: Deny survives a reload');
+  const hourLater = clock.t + 60 * 60 * 1000 + 1;
+  const h7 = harness({ storage: hs, hosted: true, now: () => hourLater });
+  h7.broker.onMessage(msg('get', { id: 1 }));
+  check(h7.prompts.length === 1, 'hosted: a Deny lasts an hour, not a day');
+}
+{
+  // Allow in one tab clears a Deny another tab of the app recorded.
+  const storage = makeStorage();
+  const a = harness({ storage });
+  const b = harness({ storage });
+  a.broker.onMessage(msg('get', { id: 1 }));
+  b.broker.onMessage(msg('get', { id: 1 }));
+  a.prompts[0].decide('deny');
+  b.prompts[0].decide('always');
+  check(
+    b.geo.gets.length === 1 &&
+      storage.map.get('freenet_geo:AppA') === 'granted',
+    "Always in one tab is not overridden by another tab's Deny",
+  );
+  const c = harness({ storage });
+  c.broker.onMessage(msg('get', { id: 1 }));
+  check(
+    c.prompts.length === 0 && c.geo.gets.length === 1,
+    'after Allow, the old Deny no longer applies on reload',
+  );
+}
+{
+  // Always chosen in another tab answers this tab's open bar.
+  const storage = makeStorage();
+  const h = harness({ storage });
+  h.broker.onMessage(msg('get', { id: 1 }));
+  storage.map.set('freenet_geo:AppA', 'granted');
+  h.broker.onStorage('freenet_geo:AppA');
+  check(
+    h.prompts[0].closed === true && h.geo.gets.length === 1,
+    "another tab's Always closes this bar and starts its request",
+  );
+}
+{
+  // Clearing the Deny elsewhere lets an open page ask again.
+  const storage = makeStorage();
+  const h = harness({ storage });
+  h.broker.onMessage(msg('get', { id: 1 }));
+  h.prompts[0].decide('deny');
+  storage.map.delete('freenet_geo_deny:AppA');
+  h.broker.onStorage('freenet_geo_deny:AppA');
+  h.broker.onMessage(msg('get', { id: 2 }));
+  check(
+    h.prompts.length === 2,
+    'a Deny cleared elsewhere: the open page asks again',
+  );
+  // A Deny still on record is not undone by an unrelated storage event.
+  const h2 = harness({ storage });
+  h2.broker.onMessage(msg('get', { id: 1 }));
+  h2.prompts[0].decide('deny');
+  h2.broker.onStorage('freenet_geo_deny:AppA');
+  h2.broker.onMessage(msg('get', { id: 2 }));
+  check(h2.prompts.length === 1, 'a Deny still stored keeps the page denied');
 }
 
 // --- 5. Hosted mode: no Always, stored grant ignored -----------------------
@@ -475,6 +529,25 @@ function errorsTo(posted, doc) {
   );
 }
 {
+  // An app that keeps taking the bar away is denied for the page.
+  const h = harness();
+  h.broker.onMessage(msg('watch', { id: 1 }));
+  h.broker.onMessage(msg('clear', { id: 1 }));
+  h.broker.onMessage(msg('watch', { id: 2 }));
+  check(h.prompts.length === 2, 'one withdrawn bar: the app may ask again');
+  h.broker.onMessage(msg('clear', { id: 2 }));
+  h.broker.onMessage(msg('watch', { id: 3 }));
+  check(
+    h.prompts.length === 2 &&
+      errorsTo(h.posted, DOC1).some((m) => m.id === 3 && m.error.code === 1),
+    'a second withdrawn bar: denied for the page, no new bar',
+  );
+  check(
+    !h.storage.map.has('freenet_geo_deny:AppA'),
+    'a withdrawn bar is not recorded as a Deny',
+  );
+}
+{
   // bye while the bar is open removes the bar too.
   const h = harness();
   h.broker.onMessage(msg('get', { id: 1 }));
@@ -518,12 +591,23 @@ function errorsTo(posted, doc) {
   );
 }
 {
-  // Clearing a request still waiting for consent removes it from the queue.
+  // Clearing a request still waiting for consent removes it from the queue,
+  // and with nothing left waiting the bar goes too.
   const h = harness();
   h.broker.onMessage(msg('watch', { id: 5 }));
   h.broker.onMessage(msg('clear', { id: 5 }));
-  h.prompts[0].decide('once');
-  check(h.geo.watches.size === 0, 'clear while asking: watch never starts');
+  check(h.prompts[0].closed === true, 'clear while asking: bar removed');
+  h.prompts[0].decide('always');
+  check(
+    h.geo.watches.size === 0 && h.storage.map.size === 0,
+    'clear while asking: a late click grants nothing',
+  );
+  // With another request still waiting, the bar stays.
+  const h2 = harness();
+  h2.broker.onMessage(msg('watch', { id: 5 }));
+  h2.broker.onMessage(msg('get', { id: 6 }));
+  h2.broker.onMessage(msg('clear', { id: 5 }));
+  check(h2.prompts[0].closed === false, 'clear of one of two: bar stays');
 }
 
 // --- 9. Revocation from another tab ---------------------------------------
@@ -660,9 +744,12 @@ function errorsTo(posted, doc) {
   storage.map.set('freenet_geo:AppA', 'granted');
   const h = harness({ storage });
   h.broker.onMessage(msg('get', { id: 1, options: { timeout: 5000 } }));
+  // The app's timeout goes to the real API, which applies it without
+  // counting the browser's own prompt; the shell's deadline is the cap.
   check(
-    [...h.timers.values()][0].ms === 6000,
-    "the deadline follows the app's own timeout",
+    [...h.timers.values()][0].ms === 600000 + 1000 &&
+      h.geo.gets[0].options.timeout === 5000,
+    "the app's timeout goes to the real API; the shell's deadline is the cap",
   );
   h.geo.gets[0].ok(POS);
   check(h.timers.size === 0, 'an answered request cancels its deadline');
@@ -706,6 +793,13 @@ function errorsTo(posted, doc) {
   check(
     h2.posted.some((m) => m.kind === 'perm' && m.state === 'granted'),
     'permission state: granted with Always',
+  );
+  // A query from a document not yet adopted still settles.
+  const hq = harness({ hello: false });
+  hq.broker.onMessage(msg('perm', { id: 1 }));
+  check(
+    hq.posted.some((m) => m.kind === 'perm' && m.state === 'prompt'),
+    'permission query before hello: answered',
   );
   const h3 = harness({ geo: null });
   h3.broker.onMessage(msg('perm', { id: 1 }));

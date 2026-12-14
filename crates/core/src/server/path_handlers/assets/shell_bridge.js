@@ -1234,7 +1234,7 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   //
   // deps: {
   //   geolocation: the real navigator.geolocation, or null,
-  //   storage: { get(key), set(key, value), remove(key) } (may throw),
+  //   storage: { get(key), set(key, value) } (may throw),
   //   consentKey: 'freenet_geo:<contract>' or null (no contract: always deny),
   //   denyKey: 'freenet_geo_deny:<contract>' (when the user last chose Deny),
   //   now: function () returning the time in ms,
@@ -1249,6 +1249,12 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   //
   // "once" lasts for this shell page (the tab, until it is reloaded or leaves
   // the app), like a browser's "Allow this time"; the bar says so.
+  //
+  // Limit: consent belongs to the contract in the shell's URL, not to the
+  // document in the frame. A document the frame was navigated to without the
+  // shell (an app's own script, or a form in content the app renders) is
+  // served under the shell's contract. That needs the app's own page to do
+  // it, as with notification consent and the WebSocket bridge.
   function makeGeoBroker(deps) {
     var MAX_WATCHES = 8;
     // Equal to MAX_QUEUED, so every request held behind the bar can start
@@ -1258,9 +1264,11 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     var MAX_TIMEOUT_MS = 10 * 60 * 1000;
     var DOC_RE = /^[0-9a-zA-Z]{8,64}$/;
     // A Deny is kept this long, so an app that forces a reload (or the user
-    // pressing F5) does not bring the bar straight back. Same span as the
-    // notification bar's "Not now".
-    var DENY_MS = 24 * 60 * 60 * 1000;
+    // pressing F5) does not bring the bar straight back. Locally it is the
+    // notification bar's "Not now" span, and /permission/apps can clear it.
+    // A hosted node or custom domain has no page to clear it from, so a
+    // mistaken Deny there lasts an hour.
+    var DENY_MS = deps.hosted ? 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
 
     var currentDoc = null;
     // 'once' | 'deny' | null, for the life of this shell page. A Deny is
@@ -1273,6 +1281,12 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     var promptOpen = false;
     // Removes the bar unanswered (returned by deps.prompt).
     var closePrompt = null;
+    // Bars the app took away before the user answered (it left the page or
+    // cleared the request). One is ordinary navigation; after a second, the
+    // app gets PERMISSION_DENIED for this page without another bar, so it
+    // cannot keep showing the bar and pulling it away from the pointer.
+    var withdrawn = 0;
+    var MAX_WITHDRAWN = 2;
     var queue = [];
     var watches = new Map(); // id -> realId (ids are per currentDoc)
     var getsInFlight = 0;
@@ -1394,11 +1408,11 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
         // The real API may never call back (a dismissed browser prompt, no
         // location provider, no timeout given). The shell's own deadline
         // frees the slot and tells the app, so a stuck request cannot use
-        // up the cap for the rest of the page.
-        var deadline =
-          typeof req.options.timeout === 'number'
-            ? req.options.timeout
-            : MAX_TIMEOUT_MS;
+        // up the cap for the rest of the page. It is the cap, not the app's
+        // timeout: the real API applies that itself, and per the spec does
+        // not count the time the browser's own prompt is open, which a
+        // shell timer started here would.
+        var deadline = MAX_TIMEOUT_MS;
         timer = deps.setTimer(function () {
           timer = null;
           if (!settle() || doc !== currentDoc) return;
@@ -1482,6 +1496,14 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       if (!promptOpen) return;
       promptOpen = false;
       closePrompt = null;
+      if ((choice === 'once' || choice === 'always') && deps.denyKey) {
+        // A Deny recorded by another tab of this app gives way to this
+        // answer; otherwise it would override it.
+        try {
+          if (deps.storage.get(deps.denyKey))
+            deps.storage.set(deps.denyKey, '');
+        } catch (e) {}
+      }
       if (choice === 'always' && !deps.hosted && deps.consentKey) {
         var kept = false;
         try {
@@ -1512,6 +1534,8 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       queue = [];
       if (promptOpen) {
         promptOpen = false;
+        withdrawn++;
+        if (withdrawn >= MAX_WITHDRAWN && session === null) session = 'deny';
         var close = closePrompt;
         closePrompt = null;
         if (close) close();
@@ -1560,12 +1584,14 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
         queue = queue.filter(function (r) {
           return r.id !== id;
         });
+        // Nothing left waiting on the bar: remove it, so a later click does
+        // not grant for an app that no longer asks.
+        if (!queue.length) dropQueue();
         return;
       }
-      // Only the document that said hello last may act. A late message from
-      // a replaced document must not take the frame back from its successor.
-      if (doc !== currentDoc) return;
       if (type === 'perm') {
+        // Answered for any document of this frame, so the app's promise
+        // always settles; the answer is this app's own state.
         // navigator.permissions.query({name: 'geolocation'}) in the frame.
         deps.post({
           __freenet_geo__: true,
@@ -1576,6 +1602,9 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
         });
         return;
       }
+      // Only the document that said hello last may act. A late message from
+      // a replaced document must not take the frame back from its successor.
+      if (doc !== currentDoc) return;
       if (type !== 'get' && type !== 'watch') return;
       if (!deps.geolocation) {
         // No real API (e.g. an insecure http origin): say so without asking.
@@ -1611,8 +1640,23 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     // no longer has consent. An "Allow once" on this page is revoked too:
     // revoking means stop now.
     function onStorage(key) {
+      if (key !== null && key === deps.denyKey) {
+        // A Deny cleared on /permission/apps (or in another tab) lets this
+        // page ask again too.
+        if (session === 'deny' && !storedDeny()) session = null;
+        return;
+      }
+      if (key === null && session === 'deny' && !storedDeny()) session = null;
       if (key !== null && key !== deps.consentKey) return;
-      if (storedAlways()) return;
+      if (storedAlways()) {
+        // Always chosen in another tab: answer this tab's open bar the same.
+        if (promptOpen) {
+          var close = closePrompt;
+          if (close) close();
+          decide('always');
+        }
+        return;
+      }
       alwaysThisPage = false;
       if (session === 'once') session = null;
       if (decision() !== 'allow') {
@@ -1664,10 +1708,10 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     who.textContent =
       'Freenet app ' +
       (appId.length > 20 ? appId.slice(0, 8) + '...' + appId.slice(-8) : appId);
-    // Quotes are dropped so a title cannot close the quote and append text
-    // that reads as the shell's own.
+    // Quotes and bidi controls are dropped so a title cannot close the quote,
+    // or reorder the line, to make its own text read as the shell's.
     var title = (document.title || '')
-      .replace(/["\u201c\u201d]/g, '')
+      .replace(/["\u201c\u201d\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
       .slice(0, 64);
     if (title && title !== 'Freenet') {
       // The title is set by the app itself, so it is labelled as its claim.
@@ -1677,19 +1721,66 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     text.appendChild(who);
     bar.appendChild(text);
 
-    var armedAt = Date.now() + GEO_PROMPT_ARM_MS;
+    // Event timestamps (ev.timeStamp) and performance.now() share a clock.
+    // The wait starts only once the bar has been painted (two animation
+    // frames after it is added), and each press is judged by when the input
+    // happened, not when its handler ran. Otherwise an app on the shell's
+    // thread (Firefox and Safari run same-site frames there) could block the
+    // thread past the wait, and clicks queued meanwhile would land on a bar
+    // the user never saw.
+    function clock() {
+      return performance.now();
+    }
+    var armedAt = Infinity;
     var done = false;
     // Re-arm whenever something else may have covered or uncovered the bar:
-    // another shell bar (the notification bar sits in the same place) added
-    // or removed, or the tab coming back into view. Otherwise an app could
-    // show the bar under another one, and the click that dismisses the top
-    // bar would be followed by one on an already-armed button.
-    function rearm() {
-      armedAt = Date.now() + GEO_PROMPT_ARM_MS;
+    // another shell overlay (the notification bar sits in the same place;
+    // the delegate permission overlay is shown and hidden by style) added,
+    // removed, shown or hidden; the tab coming back into view; the window
+    // losing or regaining focus (an app's popup placed over the bar). And a
+    // press on the bar before it is armed starts the wait again, so a stream
+    // of taps never reaches an armed button. Otherwise the click that
+    // dismisses whatever covered the bar could be followed by one on an
+    // already-armed button.
+    // data-armed mirrors whether a click would count now (tests wait on it
+    // instead of guessing how long painting takes).
+    var armTimer = null;
+    function setArmedAt(t) {
+      armedAt = t;
+      bar.removeAttribute('data-armed');
+      if (armTimer !== null) clearTimeout(armTimer);
+      armTimer = null;
+      if (t === Infinity) return;
+      armTimer = setTimeout(function () {
+        armTimer = null;
+        if (!done && armedAt === t) bar.setAttribute('data-armed', '1');
+      }, Math.max(0, t - clock()) + 1);
     }
-    // Only a fixed-position element (a shell bar) can cover this one.
+    function rearm() {
+      if (armedAt === Infinity) return; // not painted yet; armed after paint
+      setArmedAt(clock() + GEO_PROMPT_ARM_MS);
+    }
+    function armAfterPaint() {
+      setArmedAt(Infinity);
+      requestAnimationFrame(function () {
+        requestAnimationFrame(function () {
+          if (!done) setArmedAt(clock() + GEO_PROMPT_ARM_MS);
+        });
+      });
+    }
+    // Fullscreen puts the app frame in the top layer, above the bar: no click
+    // counts while anything is fullscreen, and leaving fullscreen re-arms.
+    function onFullscreen() {
+      rearm();
+    }
+    // Only a fixed-position element (a shell overlay) can cover this one.
     function isOverlay(n) {
-      return n !== bar && n.nodeType === 1 && n.style.position === 'fixed';
+      if (!n || n.nodeType !== 1 || n === bar || bar.contains(n)) return false;
+      try {
+        return getComputedStyle(n).position === 'fixed';
+      } catch (e) {
+        return n.style && n.style.position === 'fixed';
+      }
     }
     var observer = null;
     try {
@@ -1699,19 +1790,81 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
           var nodes = Array.prototype.slice
             .call(r.addedNodes)
             .concat(Array.prototype.slice.call(r.removedNodes));
-          if (nodes.some(isOverlay)) {
+          // A removed node has no computed style; judge it by its own.
+          var removedFixed = Array.prototype.some.call(
+            r.removedNodes,
+            function (n) {
+              return (
+                n.nodeType === 1 &&
+                n !== bar &&
+                n.style &&
+                n.style.position === 'fixed'
+              );
+            },
+          );
+          if (
+            removedFixed ||
+            nodes.some(isOverlay) ||
+            (r.type === 'attributes' && isOverlay(r.target))
+          ) {
             rearm();
             return;
           }
         }
       });
-      observer.observe(document.body, { childList: true });
+      observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['style', 'class', 'hidden'],
+      });
     } catch (e) {}
     document.addEventListener('visibilitychange', rearm);
+    // Focus moving between the shell and the app frame (the user clicking
+    // the bar after using the app) also fires these, and must not eat that
+    // click. Only focus that left the page (another window, such as an app's
+    // popup over the bar) re-arms when it comes back.
+    var focusLeftPage = false;
+    function onBlur() {
+      setTimeout(function () {
+        if (!document.hasFocus()) focusLeftPage = true;
+      }, 0);
+    }
+    function onFocus() {
+      if (focusLeftPage) {
+        focusLeftPage = false;
+        rearm();
+      }
+    }
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('fullscreenchange', onFullscreen);
+    document.addEventListener('webkitfullscreenchange', onFullscreen);
+    bar.addEventListener(
+      'pointerdown',
+      function (ev) {
+        if (pressTime(ev) < armedAt) rearm();
+      },
+      true,
+    );
+    function pressTime(ev) {
+      var t = ev && typeof ev.timeStamp === 'number' ? ev.timeStamp : 0;
+      // Some engines once used epoch milliseconds for timeStamp; fall back
+      // to the handler time there.
+      return t > 0 && t < 1e12 ? t : clock();
+    }
+    function fullscreen() {
+      return !!(document.fullscreenElement || document.webkitFullscreenElement);
+    }
     function close() {
       done = true;
+      if (armTimer !== null) clearTimeout(armTimer);
       if (observer) observer.disconnect();
       document.removeEventListener('visibilitychange', rearm);
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('fullscreenchange', onFullscreen);
+      document.removeEventListener('webkitfullscreenchange', onFullscreen);
       try {
         document.body.removeChild(bar);
       } catch (e) {}
@@ -1730,23 +1883,33 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       // bar was armed, so a click already in progress when an app makes the
       // bar appear under the pointer cannot land on a button. A keyboard
       // activation (detail 0) needs only the bar to be armed.
-      var pressedAt = 0;
-      b.addEventListener('pointerdown', function () {
-        pressedAt = Date.now();
+      var pressedAt = -Infinity;
+      b.addEventListener('pointerdown', function (ev) {
+        pressedAt = pressTime(ev);
       });
       b.addEventListener('click', function (ev) {
-        var now = Date.now();
-        if (done || now < armedAt) return;
+        if (done || fullscreen() || pressTime(ev) < armedAt) return;
         if (ev && ev.detail > 0 && pressedAt < armedAt) return;
         close();
         decide(choice);
       });
-      bar.appendChild(b);
+      return b;
     }
-    button('Allow while this tab is open', 'once', true);
-    if (offerAlways) button('Always allow this app', 'always', false);
-    button('Deny', 'deny', false);
+    // Deny comes first in the DOM, so a Tab out of the app lands on it; the
+    // flex order keeps it last on screen.
+    var deny = button('Deny', 'deny', false);
+    deny.style.order = '3';
+    bar.appendChild(deny);
+    var once = button('Allow while this tab is open', 'once', true);
+    once.style.order = '1';
+    bar.appendChild(once);
+    if (offerAlways) {
+      var always = button('Always allow this app', 'always', false);
+      always.style.order = '2';
+      bar.appendChild(always);
+    }
     document.body.appendChild(bar);
+    armAfterPaint();
     return close;
   }
 
@@ -1773,9 +1936,6 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     storage: {
       get: function (k) {
         return localStorage.getItem(k);
-      },
-      remove: function (k) {
-        localStorage.removeItem(k);
       },
       set: function (k, v) {
         localStorage.setItem(k, v);

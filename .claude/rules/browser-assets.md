@@ -161,6 +161,12 @@ Consent lives in the node origin's localStorage: `freenet_geo:<contract>` is
 Deny (kept 24 h). `/permission/apps` (`apps_permissions.html`) reads and
 removes both prefixes directly, so a rename in one file silently breaks
 revocation in the other. Hosted nodes and custom domains never offer or read
-"Always": they have no reachable page to revoke it from. Browser coverage is
+"Always", and keep a Deny for one hour instead of 24: they have no reachable
+page to revoke or clear either from. The shell's "granted" is its own per-app
+consent; the browser may still show its own prompt for the node origin, and
+`permissions.query` returns a snapshot that never fires `change`. On a plain
+http origin (not a secure context) the shell answers POSITION_UNAVAILABLE
+without asking. A `<head>` script that calls geolocation while the page loads
+runs before the shim and gets the browser's refusal. Browser coverage is
 `tests/playwright/tests/geolocation.spec.ts`, which needs the second fixture
 contract (`FREENET_SHELL_URL_B`) for the per-app test.
