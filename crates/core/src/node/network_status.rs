@@ -2851,7 +2851,9 @@ fn is_well_formed_version(s: &str) -> bool {
 fn version_mismatch_html(local: &str, gateway: &str) -> String {
     if !(is_well_formed_version(local) && is_well_formed_version(gateway)) {
         return "<strong>Version mismatch</strong>: the gateway reported a version \
-                this node could not read. Update Freenet to the latest release."
+                this node could not read. Freenet normally updates itself; to update now, \
+                run <code>freenet update</code>, or download the latest from \
+                <a href=\"https://freenet.org/\">freenet.org</a>."
             .to_string();
     }
     let local = html_escape(local);
@@ -2859,7 +2861,9 @@ fn version_mismatch_html(local: &str, gateway: &str) -> String {
     format!(
         "<strong>Version mismatch</strong>: Your version: <code>{local}</code> \
          — Gateway requires: <code>{gateway}</code><br>\
-         Run: <code>cargo install --force freenet --version {gateway}</code>"
+         Freenet normally updates itself. To update now, run <code>freenet update</code>, \
+         or download the latest from <a href=\"https://freenet.org/\">freenet.org</a>.<br>\
+         If you built Freenet from source: <code>cargo install --force freenet --version {gateway}</code>"
     )
 }
 
@@ -3008,6 +3012,22 @@ mod tests {
             classify_transport_error(msg),
             FailureReason::Other(_)
         ));
+    }
+
+    #[test]
+    fn test_version_mismatch_html_leads_with_self_update_not_cargo() {
+        let html = version_mismatch_html("0.1.133", "0.1.135");
+        let update = html.find("freenet update").expect("names `freenet update`");
+        let cargo = html
+            .find("cargo install")
+            .expect("keeps the source-build note");
+        assert!(update < cargo, "{html}");
+        assert!(html.contains("normally updates itself"), "{html}");
+        assert!(html.contains("https://freenet.org/"), "{html}");
+        assert!(html.contains("built Freenet from source"), "{html}");
+
+        let unreadable = version_mismatch_html("0.1.133", "not a version");
+        assert!(unreadable.contains("freenet update"), "{unreadable}");
     }
 
     #[test]

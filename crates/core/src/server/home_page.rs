@@ -243,7 +243,7 @@ fn apps_status_notice(snap: &Option<network_status::NetworkStatusSnapshot>) -> S
             }
             network_status::HealthLevel::Trouble => {
                 let detail = if cards::has_version_mismatch(s) {
-                    "Version mismatch: update required"
+                    "Version mismatch: this Freenet is older than the network needs. It normally updates itself; to update now, run freenet update, or download the latest from freenet.org."
                 } else {
                     "Unable to connect: check firewall and network settings"
                 };
@@ -394,7 +394,7 @@ mod tests {
             "0.2.164",
             31350,
         );
-        assert!(!card.contains("update required"), "{card}");
+        assert!(!card.contains("Version mismatch"), "{card}");
         assert!(!card.contains("Version mismatch"), "{card}");
         assert!(!card.contains("--version 0.2.117"), "{card}");
     }
@@ -412,7 +412,7 @@ mod tests {
             "0.2.164",
             31352,
         );
-        assert!(!card.contains("update required"), "{card}");
+        assert!(!card.contains("Version mismatch"), "{card}");
         assert!(!card.contains("--version 0.2.117"), "{card}");
     }
 
@@ -429,7 +429,7 @@ mod tests {
             "0.2.164",
             31351,
         );
-        assert!(card.contains("update required"), "{card}");
+        assert!(card.contains("Version mismatch"), "{card}");
         assert!(card.contains("--version 0.2.170"), "{card}");
     }
 
@@ -662,7 +662,8 @@ mod tests {
         let mismatch_html = apps_status_notice(&Some(trouble_mismatch));
         assert!(
             mismatch_html.contains("health-trouble")
-                && mismatch_html.contains("Version mismatch: update required")
+                && mismatch_html
+                    .contains("Version mismatch: this Freenet is older than the network needs")
         );
     }
     // Explicit imports from submodules (not re-exported from root).
