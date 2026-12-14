@@ -690,6 +690,8 @@ test("the app's title is shown as its claim, cleaned", async ({ page }) => {
   // or digit left shows no claim.
   expect(await shown("a\u3164b")).toBe("ab");
   expect(await shown("\u3164\u3164")).toBeNull();
+  // Punctuation alone is not a name either.
+  expect(await shown("-- !? --")).toBeNull();
   expect(await shown("\u{1F468}\u200D\u{1F469}\u200D\u{1F467}")).toBeNull();
   // A very wide title stays on one line inside the bar.
   const long = "\uFDFA".repeat(64);
@@ -892,14 +894,12 @@ test("a key press is judged as one after a pointer press that did not click", as
   await expect(bar(page)).toBeVisible();
   await armed(page);
   await page.evaluate(() => {
-    document
-      .querySelector('[data-geo-choice="once"]')!
-      .dispatchEvent(
-        new PointerEvent("pointerdown", {
-          bubbles: true,
-          pointerType: "mouse",
-        }),
-      );
+    document.querySelector('[data-geo-choice="once"]')!.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true,
+        pointerType: "mouse",
+      }),
+    );
   });
   await choice(page, "once").focus();
   await armed(page);
