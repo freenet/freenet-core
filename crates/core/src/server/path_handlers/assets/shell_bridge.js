@@ -340,7 +340,7 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
 
   // clean-urls:BEGIN — pure; extracted verbatim and unit-tested by
   // shell_bridge_clean_urls.test.mjs. Keep it pure (params/locals only).
-  function consentKeyFor(path) {
+  function consentKeyFor(path, prefix) {
     var m = path.match(/\/v[12]\/contract\/web\/([^/?#]+)/);
     if (!m) return null;
     // Canonicalise: percent-encoded spellings of one key (`%41` vs `A`) must
@@ -350,7 +350,7 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     try {
       seg = decodeURIComponent(seg);
     } catch (_) {}
-    return 'freenet_notify:' + seg;
+    return (prefix || 'freenet_notify:') + seg;
   }
 
   // What the address bar shows for a same-contract page. Unchanged outside
@@ -1214,10 +1214,1051 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   // notification setup. Cheap and inert when no worker ever posts.
   installNotifyClickListener();
 
+  // --- Geolocation proxy -------------------------------------------------
+  // The app frame cannot use navigator.geolocation (opaque origin; see
+  // geolocation_shim.js, injected into every app page). The shim forwards
+  // getCurrentPosition / watchPosition / clearWatch here. The shell is on the
+  // node's real origin, so it can call the real API, but only after THIS
+  // contract has the user's consent, asked in a bar the shell draws (outside
+  // the app's frame, so the app cannot draw or click it).
+  //
+  // Scope: as with notifications, the browser's own geolocation grant is per
+  // ORIGIN and every app on this node shares the shell's origin. The shell's
+  // per-contract consent is what keeps one app's grant from serving another.
+  // The contract key comes from the server-routed path (contractConsentKey),
+  // never from a message.
+  //
+  // geo-broker:BEGIN (extracted verbatim and driven with fakes by
+  // shell_bridge_geolocation.test.mjs). Keep it free of globals: everything
+  // it touches comes in through `deps`.
+  //
+  // deps: {
+  //   geolocation: the real navigator.geolocation, or null,
+  //   storage: { get(key), set(key, value) } (may throw),
+  //   consentKey: 'freenet_geo:<contract>' or null (no contract: always deny),
+  //   denyKey: 'freenet_geo_deny:<contract>' (when the user last chose Deny),
+  //   now: function () returning the time in ms,
+  //   hosted: true on a hosted node ("Always" is not offered there: hosted
+  //     nodes have no page to revoke it from),
+  //   prompt: function (offerAlways, decide) shows the consent bar, calls
+  //     decide('once' | 'always' | 'deny') at most once, and returns a
+  //     function that removes the bar unanswered,
+  //   post: function (msg) sends msg to the app frame,
+  //   setTimer / clearTimer: setTimeout / clearTimeout (injected for tests),
+  // }
+  //
+  // "once" lasts for this shell page (the tab, until it is reloaded or leaves
+  // the app), like a browser's "Allow this time"; the bar says so.
+  //
+  // Limit: consent belongs to the contract in the shell's URL, not to the
+  // document in the frame. A document the frame was navigated to without the
+  // shell (an app's own script, or a form in content the app renders) is
+  // served under the shell's contract, and that includes a page on any other
+  // website (the sandbox lets the frame navigate itself). That needs the
+  // app's own page to do it, as with notification consent and the WebSocket
+  // bridge.
+  function makeGeoBroker(deps) {
+    var MAX_WATCHES = 8;
+    // Equal to MAX_QUEUED, so every request held behind the bar can start
+    // when the user allows.
+    var MAX_GETS_IN_FLIGHT = 16;
+    var MAX_QUEUED = 16;
+    var MAX_TIMEOUT_MS = 10 * 60 * 1000;
+    var DOC_RE = /^[0-9a-zA-Z]{8,64}$/;
+    // A Deny is kept this long, so an app that forces a reload (or the user
+    // pressing F5) does not bring the bar straight back. Locally it is the
+    // notification bar's "Not now" span, and /permission/apps can clear it.
+    // A hosted node or custom domain has no page to clear it from, so a
+    // mistaken Deny there lasts an hour.
+    var DENY_MS = deps.hosted ? 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
+
+    var currentDoc = null;
+    // 'once' | 'deny' | null, for the life of this shell page. A Deny is
+    // remembered here so an app that keeps asking gets PERMISSION_DENIED
+    // without a new bar each time.
+    var session = null;
+    // Set when the user chose "Always" but storage would not keep it (private
+    // window, storage disabled): honoured for this page only.
+    var alwaysThisPage = false;
+    var promptOpen = false;
+    // Removes the bar unanswered (returned by deps.prompt).
+    var closePrompt = null;
+    // Bars taken away before the user answered (the page went away, by the
+    // app or by the user navigating, or the request was cleared). One up
+    // for at least WITHDRAW_MIN_MS (the length of the arming wait, a proxy
+    // for having been clickable) counts towards MAX_WITHDRAWN; every one
+    // counts towards
+    // MAX_QUICK_WITHDRAWN, a looser limit that tolerates a component
+    // mounting twice or a request cleared at once, but stops a bar being
+    // shown and pulled away forever before it can be answered either way.
+    // Past either limit, further requests on this page fail with
+    // POSITION_UNAVAILABLE without a bar. This is not a Deny: nothing is
+    // stored. It ends on a reload, on another tab's Always or cleared Deny,
+    // or WITHDRAW_FORGET_MS after the last withdrawal; the counts are also
+    // forgotten after that long without one, and reset by any answer given
+    // before the limit is reached.
+    var withdrawn = 0;
+    var quickWithdrawn = 0;
+    var lastWithdrawnAt = 0;
+    var throttled = false;
+    var MAX_WITHDRAWN = 3;
+    var MAX_QUICK_WITHDRAWN = 8;
+    var WITHDRAW_MIN_MS = 600;
+    var WITHDRAW_FORGET_MS = 10 * 60 * 1000;
+    function unthrottle() {
+      throttled = false;
+      withdrawn = 0;
+      quickWithdrawn = 0;
+    }
+    var promptShownAt = 0;
+    var queue = [];
+    var watches = new Map(); // id -> realId (ids are per currentDoc)
+    // One-off requests of the current document still waiting on the real
+    // API. A replaced document's requests keep running until they settle or
+    // reach the deadline, so they are counted apart (getsTotal) under a
+    // larger cap, and do not hold the new document's slots.
+    var getsInFlight = 0;
+    var getsGen = 0;
+    var getsTotal = 0;
+    var MAX_GETS_TOTAL = 4 * MAX_GETS_IN_FLIGHT;
+
+    function storedAlways() {
+      if (deps.hosted || !deps.consentKey) return false;
+      try {
+        return deps.storage.get(deps.consentKey) === 'granted';
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function storedDeny() {
+      if (!deps.denyKey) return false;
+      try {
+        var ts = parseInt(deps.storage.get(deps.denyKey), 10);
+        return isFinite(ts) && Math.abs(deps.now() - ts) < DENY_MS;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    // 'allow' | 'deny' | 'throttled' | 'ask'. An answer given in this tab
+    // comes first: a Deny given in another tab does not take back this tab's
+    // "Allow while this tab is open", which is what that button promises.
+    function decision() {
+      if (!deps.consentKey) return 'deny';
+      if (session === 'deny') return 'deny';
+      if (session === 'once' || alwaysThisPage) return 'allow';
+      if (storedDeny()) return 'deny';
+      if (storedAlways()) return 'allow';
+      if (
+        throttled &&
+        Math.abs(deps.now() - lastWithdrawnAt) >= WITHDRAW_FORGET_MS
+      ) {
+        unthrottle();
+      }
+      if (throttled) return 'throttled';
+      return 'ask';
+    }
+
+    function sendError(doc, id, code, message, final) {
+      deps.post({
+        __freenet_geo__: true,
+        doc: doc,
+        id: id,
+        kind: 'error',
+        final: final === true,
+        error: { code: code, message: message },
+      });
+    }
+
+    function plainPosition(p) {
+      var c = (p && p.coords) || {};
+      function num(v) {
+        return typeof v === 'number' && isFinite(v) ? v : null;
+      }
+      return {
+        timestamp: num(p && p.timestamp),
+        coords: {
+          latitude: num(c.latitude),
+          longitude: num(c.longitude),
+          accuracy: num(c.accuracy),
+          altitude: num(c.altitude),
+          altitudeAccuracy: num(c.altitudeAccuracy),
+          heading: num(c.heading),
+          speed: num(c.speed),
+        },
+      };
+    }
+
+    function cleanOptions(o) {
+      var out = {};
+      if (!o || typeof o !== 'object') return out;
+      if (o.enableHighAccuracy === true) out.enableHighAccuracy = true;
+      if (typeof o.timeout === 'number' && o.timeout >= 0) {
+        out.timeout = Math.min(o.timeout, MAX_TIMEOUT_MS);
+      }
+      if (typeof o.maximumAge === 'number' && o.maximumAge >= 0) {
+        out.maximumAge = o.maximumAge;
+      }
+      return out;
+    }
+
+    function stopWatch(id) {
+      var realId = watches.get(id);
+      if (realId === undefined) return;
+      watches.delete(id);
+      try {
+        deps.geolocation.clearWatch(realId);
+      } catch (e) {}
+    }
+
+    function stopAll() {
+      Array.from(watches.keys()).forEach(stopWatch);
+    }
+
+    // A position or error from the real API is delivered only if the
+    // requesting document is still the one in the frame and consent still
+    // holds; otherwise it is dropped (and a watch stopped).
+    function live(doc) {
+      return doc === currentDoc && decision() === 'allow';
+    }
+
+    function start(req) {
+      var doc = req.doc;
+      var id = req.id;
+      if (!deps.geolocation) {
+        sendError(doc, id, 2, 'Location is not available.', true);
+        return;
+      }
+      if (req.type === 'get') {
+        if (getsInFlight >= MAX_GETS_IN_FLIGHT || getsTotal >= MAX_GETS_TOTAL) {
+          sendError(doc, id, 2, 'Too many location requests.', true);
+          return;
+        }
+        getsInFlight++;
+        getsTotal++;
+        var gen = getsGen;
+        var settled = false;
+        var timer = null;
+        var settle = function () {
+          if (settled) return false;
+          settled = true;
+          getsTotal--;
+          if (gen === getsGen) getsInFlight--;
+          if (timer !== null) deps.clearTimer(timer);
+          return true;
+        };
+        // The real API may never call back (a dismissed browser prompt, no
+        // location provider, no timeout given). The shell's own deadline
+        // frees the slot and tells the app, so a stuck request cannot use
+        // up the cap for the rest of the page. It is the cap, not the app's
+        // timeout: the real API applies that itself, and per the spec does
+        // not count the time the browser's own prompt is open, which a
+        // shell timer started here would.
+        var deadline = MAX_TIMEOUT_MS;
+        timer = deps.setTimer(function () {
+          timer = null;
+          if (!settle() || doc !== currentDoc) return;
+          sendError(doc, id, 3, 'Timeout expired', true);
+        }, deadline + 1000);
+        try {
+          deps.geolocation.getCurrentPosition(
+            function (p) {
+              if (!settle() || doc !== currentDoc) return;
+              if (decision() !== 'allow') {
+                sendError(doc, id, 1, 'Location access was revoked.', true);
+                return;
+              }
+              deps.post({
+                __freenet_geo__: true,
+                doc: doc,
+                id: id,
+                kind: 'position',
+                position: plainPosition(p),
+              });
+            },
+            function (err) {
+              if (!settle() || doc !== currentDoc) return;
+              sendError(doc, id, (err && err.code) || 2, '', true);
+            },
+            req.options,
+          );
+        } catch (e) {
+          if (settle()) sendError(doc, id, 2, '', true);
+        }
+        return;
+      }
+      // watch
+      if (watches.has(id)) return;
+      if (watches.size >= MAX_WATCHES) {
+        sendError(doc, id, 2, 'Too many location watches.', true);
+        return;
+      }
+      var realId;
+      try {
+        realId = deps.geolocation.watchPosition(
+          function (p) {
+            if (!live(doc)) {
+              if (doc === currentDoc) {
+                stopWatch(id);
+                sendError(doc, id, 1, 'Location access was revoked.', true);
+              }
+              return;
+            }
+            if (!watches.has(id)) return;
+            deps.post({
+              __freenet_geo__: true,
+              doc: doc,
+              id: id,
+              kind: 'position',
+              position: plainPosition(p),
+            });
+          },
+          function (err) {
+            if (doc !== currentDoc || !watches.has(id)) return;
+            var code = (err && err.code) || 2;
+            // Like the real API, a watch survives TIMEOUT / UNAVAILABLE and
+            // ends on PERMISSION_DENIED.
+            if (code === 1) stopWatch(id);
+            sendError(doc, id, code, '', code === 1);
+          },
+          req.options,
+        );
+      } catch (e) {
+        sendError(doc, id, 2, '', true);
+        return;
+      }
+      watches.set(id, realId);
+    }
+
+    function deny(req) {
+      sendError(req.doc, req.id, 1, 'User denied Geolocation', true);
+    }
+
+    function refuseThrottled(req) {
+      sendError(
+        req.doc,
+        req.id,
+        2,
+        'Location requests were withdrawn too often; reload, or wait ten minutes, to ask again.',
+        true,
+      );
+    }
+
+    // remember: false when the Deny was already stored by another tab.
+    function decide(choice, remember) {
+      if (!promptOpen) return;
+      promptOpen = false;
+      closePrompt = null;
+      unthrottle();
+      if ((choice === 'once' || choice === 'always') && deps.denyKey) {
+        // A Deny recorded by another tab of this app gives way to this
+        // answer; otherwise it would override it.
+        try {
+          if (deps.storage.get(deps.denyKey))
+            deps.storage.set(deps.denyKey, '');
+        } catch (e) {}
+      }
+      if (choice === 'always' && !deps.hosted && deps.consentKey) {
+        var kept = false;
+        try {
+          deps.storage.set(deps.consentKey, 'granted');
+          kept = deps.storage.get(deps.consentKey) === 'granted';
+        } catch (e) {}
+        if (!kept) alwaysThisPage = true;
+      } else if (choice === 'once' || choice === 'always') {
+        session = 'once';
+      } else {
+        session = 'deny';
+        try {
+          if (deps.denyKey && remember !== false) {
+            deps.storage.set(deps.denyKey, String(deps.now()));
+          }
+          // A Deny also ends an Always given earlier (in another tab), so the
+          // grant does not come back when the Deny expires.
+          if (!deps.hosted && deps.consentKey && storedAlways()) {
+            deps.storage.set(deps.consentKey, '');
+          }
+        } catch (e) {}
+      }
+      var pending = queue;
+      queue = [];
+      pending.forEach(function (req) {
+        if (req.doc !== currentDoc) return;
+        if (decision() === 'allow') start(req);
+        else deny(req);
+      });
+    }
+
+    // The document that asked is gone, so nothing is waiting on the bar:
+    // remove it rather than let a later click grant for nobody.
+    function dropQueue() {
+      queue = [];
+      if (promptOpen) {
+        promptOpen = false;
+        var t = deps.now();
+        if (Math.abs(t - lastWithdrawnAt) >= WITHDRAW_FORGET_MS) unthrottle();
+        lastWithdrawnAt = t;
+        quickWithdrawn++;
+        if (t - promptShownAt >= WITHDRAW_MIN_MS) withdrawn++;
+        if (
+          withdrawn >= MAX_WITHDRAWN ||
+          quickWithdrawn >= MAX_QUICK_WITHDRAWN
+        ) {
+          throttled = true;
+        }
+        var close = closePrompt;
+        closePrompt = null;
+        if (close) close();
+      }
+    }
+
+    function adoptDoc(doc) {
+      if (doc === currentDoc) return;
+      // Only one document is in the frame at a time, so a new one saying
+      // hello means the previous one is gone: end everything it started.
+      stopAll();
+      dropQueue();
+      currentDoc = doc;
+      getsGen++;
+      getsInFlight = 0;
+    }
+
+    // The shell's own per-app decision. The browser's permission for the
+    // node origin is separate: if the user blocked it there, this can say
+    // 'granted' and requests still fail with PERMISSION_DENIED.
+    function permissionState() {
+      var d = decision();
+      return d === 'allow' ? 'granted' : d === 'deny' ? 'denied' : 'prompt';
+    }
+
+    function onMessage(msg) {
+      if (!msg || typeof msg.doc !== 'string' || !DOC_RE.test(msg.doc)) {
+        return;
+      }
+      var doc = msg.doc;
+      var type = msg.type;
+      if (type === 'hello') {
+        adoptDoc(doc);
+        return;
+      }
+      if (type === 'bye') {
+        if (doc === currentDoc) {
+          stopAll();
+          dropQueue();
+          currentDoc = null;
+          getsGen++;
+          getsInFlight = 0;
+        }
+        return;
+      }
+      var id = msg.id;
+      if (typeof id !== 'number' || !(id >= 1 && id <= 1e9) || id % 1 !== 0) {
+        return;
+      }
+      if (type === 'clear') {
+        if (doc !== currentDoc) return;
+        stopWatch(id);
+        queue = queue.filter(function (r) {
+          return r.id !== id;
+        });
+        // Nothing left waiting on the bar: remove it, so a later click does
+        // not grant for an app that no longer asks.
+        if (!queue.length) dropQueue();
+        return;
+      }
+      if (type === 'perm') {
+        // navigator.permissions.query({name: 'geolocation'}) in the frame.
+        // Answered for any document of this frame, so the app's promise
+        // always settles; the answer is this app's own state.
+        deps.post({
+          __freenet_geo__: true,
+          doc: doc,
+          id: id,
+          kind: 'perm',
+          state: deps.geolocation ? permissionState() : 'denied',
+        });
+        return;
+      }
+      // Only the document that said hello last may act. A late message from
+      // a replaced document must not take the frame back from its successor.
+      if (doc !== currentDoc) return;
+      if (type !== 'get' && type !== 'watch') return;
+      if (!deps.geolocation) {
+        // No real API (e.g. an insecure http origin): say so without asking.
+        sendError(doc, id, 2, 'Location is not available.', true);
+        return;
+      }
+      var req = {
+        type: type,
+        doc: doc,
+        id: id,
+        options: cleanOptions(msg.options),
+      };
+      var d = decision();
+      if (d === 'allow') {
+        start(req);
+      } else if (d === 'deny') {
+        deny(req);
+      } else if (d === 'throttled') {
+        refuseThrottled(req);
+      } else {
+        if (queue.length >= MAX_QUEUED) {
+          sendError(doc, id, 2, 'Too many location requests.', true);
+          return;
+        }
+        queue.push(req);
+        if (!promptOpen) {
+          promptOpen = true;
+          promptShownAt = deps.now();
+          closePrompt = deps.prompt(!deps.hosted, decide) || null;
+        }
+      }
+    }
+
+    // Consent changed in another tab (the /permission/apps page revoking it,
+    // or site data being cleared). Re-check, and stop everything if this page
+    // no longer has consent. An "Allow once" on this page is revoked too:
+    // revoking means stop now.
+    function onStorage(key) {
+      if (key !== null && key === deps.denyKey) {
+        if (storedDeny()) {
+          // Deny chosen in another tab: answer this tab's open bar the same.
+          if (promptOpen) {
+            var closeBar = closePrompt;
+            if (closeBar) closeBar();
+            decide('deny', false);
+          }
+        } else {
+          // A Deny cleared on /permission/apps (or by an Allow in another
+          // tab, the user's newer answer for this app) lets this page ask
+          // again too.
+          if (session === 'deny') session = null;
+          unthrottle();
+        }
+        return;
+      }
+      if (key === null && session === 'deny' && !storedDeny()) session = null;
+      if (key !== null && key !== deps.consentKey) return;
+      if (storedAlways()) {
+        unthrottle();
+        // Always chosen in another tab: answer this tab's open bar the same.
+        if (promptOpen) {
+          var close = closePrompt;
+          if (close) close();
+          decide('always');
+        }
+        return;
+      }
+      // An Always removed because another tab chose Deny leaves this tab's
+      // own answer in place; one revoked on /permission/apps (or by
+      // clearing site data) ends it: revoking means stop now.
+      if (!storedDeny()) {
+        alwaysThisPage = false;
+        if (session === 'once') session = null;
+      }
+      if (decision() !== 'allow') {
+        Array.from(watches.keys()).forEach(function (id) {
+          stopWatch(id);
+          if (currentDoc) {
+            sendError(currentDoc, id, 1, 'Location access was revoked.', true);
+          }
+        });
+      }
+    }
+
+    return {
+      onMessage: onMessage,
+      onStorage: onStorage,
+      watchCount: function () {
+        return watches.size;
+      },
+    };
+  }
+  // geo-broker:END
+
+  // Shell side of the consent bar for makeGeoBroker. Drawn in the shell's own
+  // document, above the app frame, styled like the notifications bar. The
+  // buttons ignore clicks for GEO_PROMPT_ARM_MS after the bar appears, so an
+  // app cannot get a user to click Allow by having them click quickly where
+  // the bar is about to appear.
+  var GEO_PROMPT_ARM_MS = 600;
+  function showGeoPrompt(offerAlways, decide) {
+    var bar = document.createElement('div');
+    bar.setAttribute('role', 'dialog');
+    bar.setAttribute('aria-label', 'Location request');
+    bar.style.cssText =
+      'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);' +
+      // One below the notification bar and the delegate permission
+      // overlay (both 2147483647): the overlay must stay on top.
+      'z-index:2147483646;display:flex;align-items:center;gap:12px;' +
+      'flex-wrap:wrap;max-width:calc(100% - 32px);padding:10px 14px;' +
+      'border-radius:10px;background:#1b1f24;color:#fff;' +
+      'font:14px/1.3 system-ui,sans-serif;' +
+      'box-shadow:0 4px 20px rgba(0,0,0,0.35);';
+    var text = document.createElement('div');
+    text.style.cssText = 'flex:1;min-width:200px;';
+    var line = document.createElement('div');
+    line.textContent = 'This app wants to know your location.';
+    var who = document.createElement('div');
+    who.style.cssText =
+      'font:12px/1.3 monospace;color:#9aa4b2;word-break:break-all;';
+    var key = geoConsentKey();
+    var appId = key ? key.slice(GEO_KEY_PREFIX.length) : '?';
+    who.textContent =
+      'Freenet app ' +
+      (appId.length > 20 ? appId.slice(0, 8) + '...' + appId.slice(-8) : appId);
+    // The title is set by the app, so it is shown as its claim, in its own
+    // isolated span with its own colour and no quote marks around it, so
+    // there is no quote for a lookalike character (modifier letters
+    // included) to close. Letters with their marks, digits, spaces, plain
+    // punctuation and the joiners some scripts need (ZWNJ, ZWJ) are kept;
+    // Hangul fillers, which draw nothing, are not. Runs of combining marks
+    // and joiners together are cut to two, so a joiner cannot split a pile
+    // of marks into runs that each pass. A title with no letter or digit
+    // left (only emoji, say) shows no claim. The span is one line, clipped
+    // across but not up and down, so a very wide title cannot push the
+    // shell's own text off the screen and the marks above and below a
+    // letter are still drawn.
+    var title = Array.from(
+      (document.title || '')
+        .normalize('NFC')
+        .replace(/(?!\u200C|\u200D)[^\p{L}\p{M}\p{N} .,:;!?&()'+#@/_-]/gu, '')
+        .replace(/[\u115F\u1160\u3164\uFFA0]/gu, '')
+        .replace(/((?:\p{M}|\u200C|\u200D){2})(?:\p{M}|\u200C|\u200D)+/gu, '$1')
+        .replace(/^(?:\p{M}|\u200C|\u200D)+/u, ''),
+    )
+      .slice(0, 64)
+      .join('')
+      .replace(/(?:\u200C|\u200D)+$/u, '');
+    if (/[\p{L}\p{N}]/u.test(title) && title !== 'Freenet') {
+      who.appendChild(document.createTextNode(' - calls itself '));
+      var claim = document.createElement('span');
+      claim.setAttribute('data-geo-title', '');
+      claim.style.cssText =
+        'unicode-bidi:isolate;font-style:italic;color:#e6edf3;' +
+        'background:#2d333b;border-radius:3px;padding:0 4px;' +
+        'display:inline-block;max-width:100%;box-sizing:border-box;' +
+        'vertical-align:bottom;white-space:nowrap;word-break:normal;' +
+        'text-overflow:ellipsis;overflow:hidden;' +
+        'overflow-x:clip;overflow-y:visible;';
+      claim.setAttribute('dir', 'auto');
+      claim.textContent = title;
+      who.appendChild(claim);
+    }
+    // Says why a click did not count (the buttons are dimmed until armed;
+    // a mouse click also needs the pointer to have moved onto the button).
+    var hint = document.createElement('div');
+    hint.setAttribute('data-geo-hint', '');
+    hint.setAttribute('aria-live', 'polite');
+    // Shown above the bar so that it never changes the bar's layout: a
+    // button moving out from under the pointer would refuse the next click.
+    hint.style.cssText =
+      'position:absolute;left:0;right:0;bottom:calc(100% + 6px);' +
+      'font-size:12px;color:#f0c674;text-align:center;pointer-events:none;';
+    text.appendChild(line);
+    text.appendChild(who);
+    text.appendChild(hint);
+    bar.appendChild(text);
+
+    // Event timestamps (ev.timeStamp) and performance.now() share a clock.
+    // The wait starts only once the bar has been painted (two animation
+    // frames after it is added), and each press is judged by when the input
+    // happened, not when its handler ran. Otherwise an app on the shell's
+    // thread (Firefox and Safari run same-site frames there) could block the
+    // thread past the wait, and clicks queued meanwhile would land on a bar
+    // the user never saw.
+    function clock() {
+      return performance.now();
+    }
+    var armedAt = Infinity;
+    var done = false;
+    // Re-arm whenever something else may have covered or uncovered the bar:
+    // another shell overlay (the notification bar sits in the same place;
+    // the delegate permission overlay is shown and hidden by style) added,
+    // removed, shown or hidden; the tab coming back into view; the window
+    // regaining focus (an app's popup placed over the bar). And a press or
+    // key on the bar before it is armed, or a held key repeating, starts the
+    // wait again, so a stream of taps never reaches an armed button.
+    // Otherwise the click that dismisses whatever covered the bar could be
+    // followed by one on an already-armed button.
+    // data-armed mirrors whether a click would count now (tests wait on it
+    // instead of guessing how long painting takes); the buttons are dimmed
+    // until then, so an ignored click is visible.
+    var armTimer = null;
+    var buttons = [];
+    function showArmed(on) {
+      // A "wait" hint is out of date once the bar arms.
+      if (on && hint.textContent.indexOf('Wait') === 0) hint.textContent = '';
+      if (on) bar.setAttribute('data-armed', '1');
+      else bar.removeAttribute('data-armed');
+      buttons.forEach(function (b) {
+        b.style.opacity = on ? '1' : '0.5';
+      });
+    }
+    function setArmedAt(t) {
+      armedAt = t;
+      // Whatever re-armed the bar may have covered it: a mouse press needs
+      // fresh movement inside the bar again, away from where the pointer
+      // was when it re-armed.
+      hoverAt = lastAt;
+      hoverMoved = false;
+      hoverSince = Infinity;
+      showArmed(false);
+      if (armTimer !== null) clearTimeout(armTimer);
+      armTimer = null;
+      if (t === Infinity) return;
+      armTimer = setTimeout(
+        function () {
+          armTimer = null;
+          if (!done && armedAt === t) showArmed(true);
+        },
+        Math.max(0, t - clock()) + 1,
+      );
+    }
+    function rearm() {
+      if (armedAt === Infinity) return; // not painted yet; armed after paint
+      setArmedAt(clock() + GEO_PROMPT_ARM_MS);
+    }
+    function armAfterPaint() {
+      setArmedAt(Infinity);
+      requestAnimationFrame(function () {
+        requestAnimationFrame(function () {
+          if (!done) setArmedAt(clock() + GEO_PROMPT_ARM_MS);
+        });
+      });
+    }
+    // Fullscreen puts the app frame in the top layer, above the bar: no click
+    // counts while anything is fullscreen, and leaving fullscreen re-arms.
+    function onFullscreen() {
+      rearm();
+    }
+    // Only a fixed-position element (a shell overlay) can cover this one.
+    function isOverlay(n) {
+      if (!n || n.nodeType !== 1 || n === bar || bar.contains(n)) return false;
+      try {
+        return getComputedStyle(n).position === 'fixed';
+      } catch (e) {
+        return n.style && n.style.position === 'fixed';
+      }
+    }
+    // Fixed elements present now or added later, so that removing one is
+    // noticed even when it was fixed by a stylesheet (a detached node has
+    // no computed style).
+    var fixedSeen = new Set();
+    Array.prototype.forEach.call(document.body.children, function (n) {
+      if (isOverlay(n)) fixedSeen.add(n);
+    });
+    var observer = null;
+    try {
+      observer = new MutationObserver(function (records) {
+        for (var i = 0; i < records.length; i++) {
+          var r = records[i];
+          var nodes = Array.prototype.slice
+            .call(r.addedNodes)
+            .concat(Array.prototype.slice.call(r.removedNodes));
+          // A removed node has no computed style; judge it by its own.
+          var removedFixed = Array.prototype.some.call(
+            r.removedNodes,
+            function (n) {
+              return (
+                n.nodeType === 1 &&
+                n !== bar &&
+                (fixedSeen.has(n) || (n.style && n.style.position === 'fixed'))
+              );
+            },
+          );
+          Array.prototype.forEach.call(r.addedNodes, function (n) {
+            if (isOverlay(n)) fixedSeen.add(n);
+          });
+          // An element that is fixed now, or was (it may have stopped
+          // covering the bar).
+          var changed =
+            r.type === 'attributes' &&
+            (isOverlay(r.target) || fixedSeen.has(r.target));
+          if (r.type === 'attributes' && isOverlay(r.target)) {
+            fixedSeen.add(r.target);
+          }
+          if (removedFixed || nodes.some(isOverlay) || changed) {
+            rearm();
+            return;
+          }
+        }
+      });
+      observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['style', 'class', 'hidden'],
+      });
+    } catch (e) {}
+    document.addEventListener('visibilitychange', rearm);
+    // The page or the visual viewport changing size moves things relative
+    // to the bar (a soft keyboard closing, for one).
+    window.addEventListener('resize', rearm);
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', rearm);
+    }
+    // Focus leaving this browser window (an app's popup over the bar) and
+    // coming back re-arms. The app usually asks from a click in its own
+    // frame, so focus is in the frame and the shell window gets no blur or
+    // focus event for it; document.hasFocus() is true while any frame of
+    // this window has focus, so it is polled while the bar is up, and
+    // checked again on every press. Focus moving between the shell and the
+    // app frame does not change it, so the user's click on the bar counts.
+    var hadFocus = document.hasFocus();
+    function checkFocus() {
+      var f = document.hasFocus();
+      if (f && !hadFocus) rearm();
+      hadFocus = f;
+    }
+    var focusTimer = setInterval(checkFocus, 100);
+    window.addEventListener('focus', checkFocus);
+    document.addEventListener('fullscreenchange', onFullscreen);
+    document.addEventListener('webkitfullscreenchange', onFullscreen);
+    bar.addEventListener(
+      'pointerdown',
+      function (ev) {
+        checkFocus();
+        if (pressTime(ev) < armedAt) rearm();
+      },
+      true,
+    );
+    bar.addEventListener(
+      'keydown',
+      function (ev) {
+        checkFocus();
+        if (ev.repeat || pressTime(ev) < armedAt) rearm();
+      },
+      true,
+    );
+    // Focus arriving on a button re-arms it, so a quick "Tab, Tab, Enter"
+    // (which an app can talk a user through) does not grant: the user has
+    // to pause on the button. A mouse press never focuses a button (its
+    // mousedown is cancelled below), so this does not cost a mouse click.
+    bar.addEventListener('focusin', function () {
+      rearm();
+    });
+    // A mouse press counts only if the pointer moved inside the bar since
+    // it was last armed, at least HOVER_MIN_MS before the press. Something
+    // that covered the bar and closes under a still pointer (an app's popup,
+    // or a dropdown or picker from the app frame, none of which the shell
+    // can see) leaves the pointer over a button without it having moved
+    // there, and a quick second click would otherwise count. Touch and pen
+    // have no hover, so they are not held to this.
+    var HOVER_MIN_MS = 250;
+    var hoverAt = null;
+    var lastAt = null;
+    var hoverMoved = false;
+    var hoverSince = Infinity;
+    function onEnter(ev) {
+      hoverAt = lastAt = ev.clientX + ',' + ev.clientY;
+      hoverMoved = false;
+      hoverSince = Infinity;
+    }
+    // The dwell counts from the first movement, not from the pointer
+    // entering: a covering picker that closes may make the browser report
+    // the pointer as entering the bar where it already was.
+    function onMove(ev) {
+      var at = ev.clientX + ',' + ev.clientY;
+      lastAt = at;
+      if (hoverAt === null) hoverAt = at;
+      else if (at !== hoverAt && !hoverMoved) {
+        hoverMoved = true;
+        hoverSince = pressTime(ev);
+      }
+    }
+    function onLeave() {
+      hoverAt = lastAt = null;
+      hoverMoved = false;
+      hoverSince = Infinity;
+    }
+    bar.addEventListener('pointerenter', onEnter);
+    bar.addEventListener('pointermove', onMove);
+    bar.addEventListener('pointerleave', onLeave);
+    function pressTime(ev) {
+      var t = ev && typeof ev.timeStamp === 'number' ? ev.timeStamp : 0;
+      // Some engines once used epoch milliseconds for timeStamp; fall back
+      // to the handler time there.
+      return t > 0 && t < 1e12 ? t : clock();
+    }
+    function fullscreen() {
+      return !!(document.fullscreenElement || document.webkitFullscreenElement);
+    }
+    function close() {
+      done = true;
+      if (armTimer !== null) clearTimeout(armTimer);
+      if (observer) observer.disconnect();
+      document.removeEventListener('visibilitychange', rearm);
+      window.removeEventListener('resize', rearm);
+      if (window.visualViewport) {
+        window.visualViewport.removeEventListener('resize', rearm);
+      }
+      clearInterval(focusTimer);
+      window.removeEventListener('focus', checkFocus);
+      document.removeEventListener('fullscreenchange', onFullscreen);
+      document.removeEventListener('webkitfullscreenchange', onFullscreen);
+      try {
+        document.body.removeChild(bar);
+      } catch (e) {}
+    }
+    function button(label, choice, primary) {
+      var b = document.createElement('button');
+      b.textContent = label;
+      b.setAttribute('data-geo-choice', choice);
+      b.style.cssText =
+        'cursor:pointer;border:none;border-radius:6px;padding:6px 12px;' +
+        'font:inherit;' +
+        (primary
+          ? 'background:#2e65a0;color:#fff;font-weight:600;'
+          : 'background:transparent;color:#9aa4b2;');
+      // A click counts only if the press that made it (pointerdown, or the
+      // Enter / Space keydown for a keyboard activation, detail 0) started
+      // after the bar was armed, so a press already in progress when the bar
+      // appears or is uncovered cannot land on a button.
+      // A click with no key behind it and no pointer (a screen reader's
+      // or voice control's activate action) needs only the bar to be armed;
+      // the app cannot send events into the shell.
+      var pressedAt = -Infinity;
+      var pressMoved = false;
+      var keyAt = null;
+      var pressDwelt = true;
+      b.addEventListener('pointerdown', function (ev) {
+        var t = pressTime(ev);
+        pressedAt = t;
+        pressMoved = ev.pointerType !== 'mouse' || hoverMoved;
+        pressDwelt =
+          ev.pointerType !== 'mouse' || t - hoverSince >= HOVER_MIN_MS;
+      });
+      // A mouse press never moves focus into the bar. Otherwise a click
+      // the bar refuses (a still pointer, a double click as it appears)
+      // would leave a button focused, and a following Space or Enter would
+      // be judged only by the key rule and grant. Keyboard users reach the
+      // bar by Tab, which re-arms it (the focusin handler above).
+      b.addEventListener('mousedown', function (ev) {
+        ev.preventDefault();
+      });
+      b.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          keyAt = ev.repeat ? -Infinity : pressTime(ev);
+          // A pointer press that never became a click (dragged off,
+          // cancelled) must not make this key's click count as a pointer's.
+          pressedAt = -Infinity;
+        }
+      });
+      b.addEventListener('click', function (ev) {
+        checkFocus();
+        var key = keyAt;
+        var pressed = pressedAt;
+        keyAt = null;
+        pressedAt = -Infinity;
+        if (done) return;
+        var ok = !fullscreen() && pressTime(ev) >= armedAt;
+        var why = 'Wait a moment, then try again.';
+        // A click that followed a pointer press is judged as one, whatever
+        // its detail says.
+        if (ok && ((ev && ev.detail > 0) || pressed !== -Infinity)) {
+          ok = pressed >= armedAt && pressMoved && pressDwelt;
+          if (pressed >= armedAt && !pressMoved) {
+            why = 'Move the pointer onto the button, then click.';
+          } else if (pressed >= armedAt && !pressDwelt) {
+            why = 'Hold the pointer on the button a moment, then click.';
+          }
+        } else if (ok && key !== null) {
+          ok = key >= armedAt;
+        }
+        if (!ok) {
+          hint.textContent = why;
+          return;
+        }
+        close();
+        decide(choice);
+      });
+      b.style.opacity = '0.5';
+      buttons.push(b);
+      return b;
+    }
+    // Deny comes first in the DOM, so a Tab out of the app lands on it; the
+    // flex order keeps it last on screen.
+    var deny = button('Deny', 'deny', false);
+    deny.style.order = '3';
+    bar.appendChild(deny);
+    var once = button('Allow while this tab is open', 'once', true);
+    once.style.order = '1';
+    bar.appendChild(once);
+    if (offerAlways) {
+      var always = button('Always allow this app', 'always', false);
+      always.style.order = '2';
+      bar.appendChild(always);
+    }
+    document.body.appendChild(bar);
+    armAfterPaint();
+    return close;
+  }
+
+  // Version-less per-contract key, from the same trusted path as the
+  // notification consent key (contractConsentKey) but under its own prefix.
+  // apps_permissions.html lists and revokes keys with this prefix: keep the
+  // two in step.
+  var GEO_KEY_PREFIX = 'freenet_geo:';
+  var GEO_DENY_PREFIX = 'freenet_geo_deny:';
+  function geoConsentKey() {
+    var path = CLEAN_URLS
+      ? (iframe && iframe.getAttribute('data-src')) || ''
+      : location.pathname;
+    return consentKeyFor(path, GEO_KEY_PREFIX);
+  }
+
+  var geoBroker = makeGeoBroker({
+    // Without a secure context the real API exists but always fails, so the
+    // broker answers POSITION_UNAVAILABLE without showing the bar.
+    geolocation:
+      window.isSecureContext && navigator.geolocation
+        ? navigator.geolocation
+        : null,
+    storage: {
+      get: function (k) {
+        return localStorage.getItem(k);
+      },
+      set: function (k, v) {
+        localStorage.setItem(k, v);
+      },
+    },
+    consentKey: geoConsentKey(),
+    denyKey: (function () {
+      var k = geoConsentKey();
+      return k ? GEO_DENY_PREFIX + k.slice(GEO_KEY_PREFIX.length) : null;
+    })(),
+    now: function () {
+      return Date.now();
+    },
+    // A custom domain (clean-URL mode) is treated like a hosted node: its
+    // grants would live in that domain's storage, which the node's
+    // /permission/apps page cannot see or revoke.
+    hosted: hostedMode === true || CLEAN_URLS,
+    prompt: showGeoPrompt,
+    post: sendToIframe,
+    setTimer: function (fn, ms) {
+      return setTimeout(fn, ms);
+    },
+    clearTimer: function (t) {
+      clearTimeout(t);
+    },
+  });
+  window.addEventListener('storage', function (e) {
+    geoBroker.onStorage(e.key);
+  });
+
   window.addEventListener('message', function (event) {
     if (event.source !== iframe.contentWindow) return;
     var msg = event.data;
     if (!msg) return;
+
+    // Geolocation requests from geolocation_shim.js (see makeGeoBroker).
+    if (msg.__freenet_geo__ === true) {
+      geoBroker.onMessage(msg);
+      return;
+    }
 
     // Handle shell-level messages (title, favicon) from iframe
     if (msg.__freenet_shell__) {

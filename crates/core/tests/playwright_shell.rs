@@ -64,6 +64,13 @@ use freenet_macros::freenet_test;
 /// Name of the website signing key created in the temp config dir.
 const FIXTURE_KEY_NAME: &str = "smoke-fixture";
 
+/// Signing-key name of a SECOND copy of the fixture, published by
+/// [`shell_smoke_via_playwright`] under its own key so it is a different
+/// contract (a different app). `geolocation.spec.ts` uses it to show that one
+/// app's location consent does not carry over to another app on the same
+/// node origin.
+const SECOND_FIXTURE_KEY_NAME: &str = "smoke-fixture-b";
+
 /// Env flag that opts in to actually launching Playwright. Unset (the default,
 /// including a plain `cargo test`) makes the test publish + reach the shell and
 /// then return early, so the absence of Node/browsers is never a failure.
@@ -165,12 +172,12 @@ fn isolated_fdev(config_home: &Path) -> Command {
     cmd
 }
 
-/// Run `fdev website init <FIXTURE_KEY_NAME>` against an isolated config dir
-/// and return the contract key printed on the "Your website contract key:
-/// <key>" line.
-fn website_init(config_home: &Path) -> anyhow::Result<String> {
+/// Run `fdev website init <key_name>` against an isolated config dir and
+/// return the contract key printed on the "Your website contract key: <key>"
+/// line.
+fn website_init(config_home: &Path, key_name: &str) -> anyhow::Result<String> {
     let output = isolated_fdev(config_home)
-        .args(["website", "init", FIXTURE_KEY_NAME])
+        .args(["website", "init", key_name])
         .output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {
@@ -220,12 +227,12 @@ fn website_init(config_home: &Path) -> anyhow::Result<String> {
 /// during #5432: raising that window pushed this test from ~36 s straight to
 /// nextest's 240 s cap, three tries running, even though the shell still came
 /// up fine and the assertion this test makes was unaffected.
-fn website_publish_observed(config_home: &Path, ws_url: &str) {
+fn website_publish_observed(config_home: &Path, ws_url: &str, key_name: &str) {
     let output = isolated_fdev(config_home)
         .env("FDEV_RESPONSE_TIMEOUT", "30")
         .args(["--node-url", ws_url, "website", "publish"])
         .arg(fixture_webapp_dir())
-        .args(["--key", FIXTURE_KEY_NAME])
+        .args(["--key", key_name])
         .output()
         .expect("spawn fdev website publish");
     if output.status.success() {
@@ -362,16 +369,20 @@ fn run_playwright_with(
 // publish` step (now capped at 30s of client wait by `website_publish_observed`
 // — it was previously bounded only by fdev's 300s default, which is what made
 // this test hit nextest's cap when #5432 widened the node-side stall window),
-// the shell-readiness poll (up to 120s), and the Playwright suite (~90s for the
-// 16 specs in shell.spec.ts, plus every other suite under tests/playwright/tests,
-// connecting-recovery.spec.ts among them). An observed local
-// run finished in ~282s BEFORE that cap; it is well under that now. 600s gives
-// comfortable headroom without masking a genuine hang (the individual sub-steps
-// have their own tighter internal deadlines).
+// the shell-readiness poll (up to 120s), and the Playwright suite (every spec
+// under tests/playwright/tests). Measured in CI (ubicloud-standard-8): 243s on
+// main before geolocation.spec.ts, 357s with it; a loaded workstation took
+// 581s, and the node went away under a 600s limit when a run took longer
+// (every later test then failed with "connection refused"), so 900s leaves room
+// for a slow runner. When the limit passes the harness stops the node, not the
+// Playwright child, which keeps running against a dead node; the Playwright
+// suite has no overall limit of its own (each test has 60s, each expectation
+// 20s, in playwright.config.ts), so the job's timeout is what ends a run that
+// never ends.
 #[freenet_test(
     health_check_readiness = true,
     nodes = ["gateway"],
-    timeout_secs = 600,
+    timeout_secs = 900,
     startup_wait_secs = 30,
     tokio_flavor = "multi_thread",
     tokio_worker_threads = 4,
@@ -382,12 +393,12 @@ async fn shell_smoke_via_playwright(ctx: &mut TestContext) -> TestResult {
     // Isolate the website signing key in a temp config dir so we never touch
     // the developer's real ~/.config/freenet.
     let config_home = tempfile::tempdir()?;
-    let key = website_init(config_home.path())?;
+    let key = website_init(config_home.path(), FIXTURE_KEY_NAME)?;
     tracing::info!("fixture website contract key: {key}");
 
     // Publish the fixture via the real `fdev website publish` path.
     let ws_url = node.ws_url();
-    website_publish_observed(config_home.path(), &ws_url);
+    website_publish_observed(config_home.path(), &ws_url, FIXTURE_KEY_NAME);
 
     // The HTTP API server shares the node's WS port. Build the shell route.
     let shell_url = format!(
@@ -411,11 +422,31 @@ async fn shell_smoke_via_playwright(ctx: &mut TestContext) -> TestResult {
         return Ok(());
     }
 
+    // A second app: the same files under another signing key, hence another
+    // contract. Only geolocation.spec.ts uses it, so it is published only
+    // when the browser suite runs.
+    let key_b = website_init(config_home.path(), SECOND_FIXTURE_KEY_NAME)?;
+    website_publish_observed(config_home.path(), &ws_url, SECOND_FIXTURE_KEY_NAME);
+    let shell_url_b = format!(
+        "http://{}:{}/v1/contract/web/{}/",
+        node.ip, node.ws_port, key_b
+    );
+    assert!(
+        wait_for_shell(&shell_url_b, Duration::from_secs(120)).await?,
+        "second fixture shell never became ready at {shell_url_b}"
+    );
+
     // tokio is multi-threaded here; the blocking `npx` child is fine on a
     // worker thread for a one-shot suite run.
     let shell_url_for_pw = shell_url.clone();
-    tokio::task::spawn_blocking(move || run_playwright(&shell_url_for_pw, SpecSet::NotHosted))
-        .await??;
+    tokio::task::spawn_blocking(move || {
+        run_playwright_with(
+            &shell_url_for_pw,
+            SpecSet::NotHosted,
+            &[("FREENET_SHELL_URL_B", shell_url_b)],
+        )
+    })
+    .await??;
 
     Ok(())
 }
@@ -649,7 +680,7 @@ async fn publish_then_restart_hosted(
 
     // 1. Publish on a node that is not hosted.
     let config_home = tempfile::tempdir()?;
-    let contract_key = website_init(config_home.path())?;
+    let contract_key = website_init(config_home.path(), FIXTURE_KEY_NAME)?;
     let node = StandaloneNode::start(data_dir.path(), &keypair_path, false, None, |_| {}).await?;
     let ws_url = format!(
         "ws://127.0.0.1:{}/v1/contract/command?encodingProtocol=native",
@@ -664,7 +695,7 @@ async fn publish_then_restart_hosted(
     let published = async {
         let deadline = std::time::Instant::now() + Duration::from_secs(120);
         loop {
-            website_publish_observed(config_home.path(), &ws_url);
+            website_publish_observed(config_home.path(), &ws_url, FIXTURE_KEY_NAME);
             if wait_for_shell(&first_shell, Duration::from_secs(20)).await? {
                 return Ok(());
             }

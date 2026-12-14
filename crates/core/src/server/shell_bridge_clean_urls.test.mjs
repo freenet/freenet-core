@@ -232,6 +232,11 @@ check(
   'percent-encoded spelling canonicalises',
   consentKeyFor('/v1/contract/web/%41BC/') === 'freenet_notify:ABC',
 );
+check(
+  consentKeyFor(`${PREFIX}about?__sandbox=1`, 'freenet_geo:') ===
+    `freenet_geo:${ID}`,
+  'consentKeyFor: the geolocation key uses its own prefix, same contract',
+);
 
 if (failures > 0) {
   console.error(`\n${failures} check(s) failed`);
