@@ -319,12 +319,26 @@ fn finalize_originator_subscribe_contains_all_required_side_effects() {
          actually gated by the fetch result, not by some unrelated \
          later binding of the same name"
     );
-    // (6) add_local_client gated on !is_renewal. Anchor on the API,
-    // not the variable name.
+    // (6) local interest taken, gated on !is_renewal. Anchor on the API,
+    // not the variable name. Taken through `take_subscribe_interest`, which
+    // holds the clients' refcount once per contract (#6685); that helper must
+    // still reach `add_local_client` for both owners.
     assert!(
-        body.contains("add_local_client("),
-        "finalize_originator_subscribe must call `add_local_client(...)` \
-         so inbound ChangeInterests for this contract get processed"
+        body.contains("take_subscribe_interest("),
+        "finalize_originator_subscribe must take local interest through \
+         `take_subscribe_interest(...)` so inbound ChangeInterests for this \
+         contract get processed"
+    );
+    let take_start = SOURCE
+        .find("pub(crate) async fn take_subscribe_interest(")
+        .expect("take_subscribe_interest exists");
+    let take_body = &SOURCE[take_start..take_start + SOURCE[take_start..].find("\n}\n").unwrap()];
+    assert!(
+        take_body.contains("take_client_interest(")
+            && take_body.matches("add_local_client(").count() == 2,
+        "take_subscribe_interest must take the clients' refcount through \
+         `ring.take_client_interest` and a delegate's directly, both via \
+         `add_local_client`"
     );
     assert!(
         body.contains("!is_renewal"),

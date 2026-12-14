@@ -1238,8 +1238,8 @@ fn extract_contract_id(event: &ContractHandlerEvent) -> Option<ContractInstanceI
         | ContractHandlerEvent::RegisterSubscriberListener {
             key: instance_id, ..
         }
-        // Same per-contract queue as the registration it undoes, so an
-        // Unsubscribe is ordered after a Subscribe for the same contract.
+        // Same per-contract queue as the registration it undoes: it touches
+        // the same executor state, which that queue serialises.
         | ContractHandlerEvent::UnregisterSubscriberListener {
             key: instance_id, ..
         } => Some(*instance_id),
@@ -1856,6 +1856,14 @@ mod tests {
                     subscriber_listener: mpsc::channel(64).0,
                 },
             ),
+            // Same per-key queue as the registration it undoes (#6685).
+            (
+                "UnregisterSubscriberListener",
+                ContractHandlerEvent::UnregisterSubscriberListener {
+                    key: contract_id,
+                    client_id: crate::client_events::ClientId::next(),
+                },
+            ),
             // EvictContract must route to the contract's per-key queue so
             // disk reclamation is serialized with other ops on that key.
             (
@@ -1936,6 +1944,12 @@ mod tests {
             (
                 "RegisterSubscriberListenerResponse",
                 ContractHandlerEvent::RegisterSubscriberListenerResponse { result: Ok(()) },
+            ),
+            (
+                "UnregisterSubscriberListenerResponse",
+                ContractHandlerEvent::UnregisterSubscriberListenerResponse {
+                    was_subscribed: true,
+                },
             ),
             (
                 "QuerySubscriptionsResponse",

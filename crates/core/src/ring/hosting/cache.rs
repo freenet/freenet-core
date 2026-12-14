@@ -639,7 +639,9 @@ pub struct RecordAccessResult {
 pub struct EvictedInUseTeardown {
     pub key: ContractKey,
     pub downstream_peers: Vec<PeerKey>,
-    pub local_client_count: usize,
+    /// Local-client interest refcounts to release: the one the WebSocket
+    /// clients held between them, if any (0 or 1).
+    pub client_interest_count: usize,
     pub delegate_subscription_count: usize,
 }
 

@@ -48,8 +48,8 @@ use crate::ring::{PeerKeyLocation, RingError};
 use crate::operations::op_ctx::reply_key_matches_request;
 
 use super::{
-    InitialRequest, MAX_BREADTH, MAX_RETRIES, RETRY_BASE_DELAY, SubscribeMsg, SubscribeMsgResult,
-    complete_local_subscription, prepare_initial_request,
+    InitialRequest, InterestOwner, MAX_BREADTH, MAX_RETRIES, RETRY_BASE_DELAY, SubscribeMsg,
+    SubscribeMsgResult, complete_local_subscription, prepare_initial_request,
 };
 
 /// Advertised hosts a SUBSCRIBE terminus forwards to before giving up
@@ -171,6 +171,7 @@ pub(crate) async fn run_client_subscribe(
         instance_id,
         client_tx,
         /* is_renewal */ false,
+        InterestOwner::Clients,
         /* first_hop */ None,
     )
     .await;
@@ -355,6 +356,7 @@ pub(crate) async fn run_renewal_subscribe(
         instance_id,
         renewal_tx,
         /* is_renewal */ true,
+        InterestOwner::Clients,
         /* first_hop */ None,
     )
     .await;
@@ -505,6 +507,7 @@ pub(crate) async fn run_executor_subscribe(
         instance_id,
         executor_tx,
         /* is_renewal */ false,
+        InterestOwner::Delegate,
         /* first_hop */ None,
     )
     .await;
@@ -596,10 +599,18 @@ async fn drive_client_subscribe(
     instance_id: ContractInstanceId,
     client_tx: Transaction,
     is_renewal: bool,
+    interest: InterestOwner,
     first_hop: Option<PeerKeyLocation>,
 ) -> DriverOutcome {
-    match drive_client_subscribe_inner(&op_manager, instance_id, client_tx, is_renewal, first_hop)
-        .await
+    match drive_client_subscribe_inner(
+        &op_manager,
+        instance_id,
+        client_tx,
+        is_renewal,
+        interest,
+        first_hop,
+    )
+    .await
     {
         Ok(outcome) => outcome,
         Err(err) => DriverOutcome::InfrastructureError(err),
@@ -611,6 +622,9 @@ async fn drive_client_subscribe_inner(
     instance_id: ContractInstanceId,
     client_tx: Transaction,
     is_renewal: bool,
+    // Who owns the local interest a completed non-renewal subscribe takes.
+    // Ignored for renewals, which take none.
+    interest: InterestOwner,
     first_hop: Option<PeerKeyLocation>,
 ) -> Result<DriverOutcome, OpError> {
     // Anchor monotonic local start time on `client_tx` at driver entry (#6514)
@@ -677,7 +691,8 @@ async fn drive_client_subscribe_inner(
                 // so the driver MUST NOT deliver a second time — return
                 // `SkipAlreadyDelivered` to explicitly signal that to
                 // `deliver_outcome`.
-                complete_local_subscription(op_manager, client_tx, key, is_renewal).await?;
+                complete_local_subscription(op_manager, client_tx, key, is_renewal, interest)
+                    .await?;
                 return Ok(DriverOutcome::SkipAlreadyDelivered);
             }
             InitialRequest::NoHostingPeers => {
@@ -1143,6 +1158,7 @@ async fn drive_client_subscribe_inner(
                     key,
                     current_target_addr,
                     is_renewal,
+                    interest,
                     directed_holder.clone(),
                     target_via_bootstrap,
                 )
@@ -5013,6 +5029,7 @@ mod route_attempt_driver_tests {
             instance_id,
             Transaction::new::<SubscribeMsg>(),
             is_renewal,
+            InterestOwner::Clients,
             Some(first_hop),
         )
     }
@@ -5774,6 +5791,7 @@ mod bootstrap_subscription_tests {
             instance_id,
             Transaction::new::<SubscribeMsg>(),
             is_renewal,
+            InterestOwner::Clients,
             None,
         )
         .await
@@ -9607,6 +9625,7 @@ mod not_found_backoff_driver_tests {
             instance_id,
             Transaction::new::<SubscribeMsg>(),
             false,
+            InterestOwner::Clients,
             None,
         )
         .await
@@ -10050,6 +10069,7 @@ mod not_found_backoff_driver_tests {
                     instance_id,
                     Transaction::new::<SubscribeMsg>(),
                     false,
+                    InterestOwner::Clients,
                     None,
                 ),
             )
@@ -10386,6 +10406,7 @@ mod not_found_backoff_driver_tests {
                 instance_id,
                 Transaction::new::<SubscribeMsg>(),
                 true,
+                InterestOwner::Clients,
                 None,
             )
         };

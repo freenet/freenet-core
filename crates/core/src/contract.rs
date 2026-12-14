@@ -16396,7 +16396,7 @@ mod hol_4391_tests {
         let teardown = crate::ring::EvictedInUseTeardown {
             key,
             downstream_peers: Vec::new(),
-            local_client_count: 0,
+            client_interest_count: 0,
             delegate_subscription_count: 1,
         };
         crate::operations::sync_interest_for_evicted_in_use(&op_manager, &teardown);

@@ -5798,6 +5798,16 @@ impl Ring {
             .remove_client_from_contract(instance_id, client_id)
     }
 
+    /// Take the WebSocket clients' interest refcount for `key`. See
+    /// [`hosting::HostingManager::take_client_interest`].
+    pub fn take_client_interest(
+        &self,
+        key: &ContractKey,
+        add: impl FnOnce(&ContractKey) -> bool,
+    ) -> Option<bool> {
+        self.hosting_manager.take_client_interest(key, add)
+    }
+
     /// Whether `client_id`'s disconnect has already been swept, so a
     /// subscription registered for it now would never be removed.
     pub(crate) fn is_client_disconnected(&self, client_id: crate::client_events::ClientId) -> bool {

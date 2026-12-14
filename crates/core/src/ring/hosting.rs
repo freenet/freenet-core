@@ -730,8 +730,13 @@ impl DisconnectedClients {
 /// Result of removing all subscriptions for a disconnected client.
 #[derive(Debug)]
 pub struct ClientDisconnectResult {
-    /// All contracts where this client had a subscription (for cleanup).
+    /// All contracts where this client had a subscription and whose full key
+    /// could be resolved (for the upstream-teardown check).
     pub affected_contracts: Vec<ContractKey>,
+    /// Contracts whose clients' interest refcount the client handed back as
+    /// their last WebSocket client: the caller must release each exactly once
+    /// (`InterestManager::remove_local_client`).
+    pub released_interests: Vec<ContractKey>,
 }
 
 /// Result of removing one client's subscription to one contract.
@@ -740,8 +745,19 @@ pub struct ClientUnsubscribeResult {
     /// Whether the client held a subscription to the contract.
     pub was_subscribed: bool,
     /// The contract's full key, when it was subscribed and the key could be
-    /// resolved (for interest release and upstream teardown).
+    /// resolved (for the upstream-teardown check).
     pub contract: Option<ContractKey>,
+    /// The clients' interest refcount, when this client was the contract's
+    /// last WebSocket client and it was held: the caller must release it
+    /// exactly once.
+    pub released_interest: Option<ContractKey>,
+}
+
+/// What [`HostingManager::remove_client_from_contracts`] removed.
+struct ClientRemoval {
+    removed: usize,
+    affected_contracts: Vec<ContractKey>,
+    released_interests: Vec<ContractKey>,
 }
 
 /// Result of subscribing to a contract.
@@ -865,6 +881,18 @@ pub struct SubscribedContractSnapshot {
 pub(crate) struct LocalSubscribers {
     clients: HashSet<crate::client_events::ClientId>,
     delegates: usize,
+    /// The one `InterestManager` local-client refcount held on behalf of
+    /// `clients`, with the full key it was taken under (#6685).
+    ///
+    /// Client interest is held per CONTRACT, not per subscribe op: a completed
+    /// client-style subscribe takes it only while a client is registered and it
+    /// is not already held ([`HostingManager::take_client_interest`]), and the
+    /// last client to leave hands it back for release. Counting it per op, as
+    /// before, let a client that subscribed twice, unsubscribed before its op
+    /// completed, or unsubscribed after a failed subscribe leak a refcount or
+    /// release one it never took (another holder's). Delegate subscriptions
+    /// take their own refcounts and are not covered here.
+    client_interest: Option<ContractKey>,
 }
 
 impl LocalSubscribers {
@@ -2729,17 +2757,63 @@ impl HostingManager {
         AddClientSubscriptionResult { is_first_client }
     }
 
+    /// Take the clients' interest refcount for `key` if a WebSocket client is
+    /// registered for it and the refcount is not already held (see
+    /// [`LocalSubscribers::client_interest`]).
+    ///
+    /// `add` takes the refcount (`InterestManager::add_local_client`) and is
+    /// called while the contract's entry is locked, so a concurrent removal of
+    /// the last client cannot hand back a refcount before it has been taken.
+    /// Returns `add`'s result when it ran, `None` when nothing was taken: no
+    /// client is registered (it unsubscribed or disconnected before the
+    /// subscribe completed, or it never registered), or the clients already
+    /// hold it.
+    pub fn take_client_interest(
+        &self,
+        key: &ContractKey,
+        add: impl FnOnce(&ContractKey) -> bool,
+    ) -> Option<bool> {
+        let mut entry = self.client_subscriptions.get_mut(key.id())?;
+        if entry.clients.is_empty() || entry.client_interest.is_some() {
+            return None;
+        }
+        let became_interested = add(key);
+        entry.client_interest = Some(*key);
+        Some(became_interested)
+    }
+
     /// Remove a client subscription.
     /// Returns true if this was the last client subscription for this contract.
+    ///
+    /// Test-only: it discards the clients' interest refcount the last client
+    /// hands back. Production removes through
+    /// [`Self::remove_client_from_contracts`], which returns it for release.
+    #[cfg(test)]
     pub fn remove_client_subscription(
         &self,
         instance_id: &ContractInstanceId,
         client_id: crate::client_events::ClientId,
     ) -> bool {
+        self.remove_client_subscription_releasing(instance_id, client_id)
+            .0
+    }
+
+    /// Remove a client subscription. Returns whether it was the last local
+    /// subscription for the contract, and the clients' interest refcount when
+    /// this was the last WebSocket client (the caller must release it).
+    fn remove_client_subscription_releasing(
+        &self,
+        instance_id: &ContractInstanceId,
+        client_id: crate::client_events::ClientId,
+    ) -> (bool, Option<ContractKey>) {
         let mut no_more_subscriptions = false;
+        let mut released_interest = None;
 
         if let Some(mut clients) = self.client_subscriptions.get_mut(instance_id) {
             clients.clients.remove(&client_id);
+            if clients.clients.is_empty() {
+                released_interest = clients.client_interest.take();
+            }
             // `is_empty` counts delegates too, so a contract a delegate still
             // holds keeps its entry when its last WebSocket client leaves.
             if clients.is_empty() {
@@ -2758,10 +2832,11 @@ impl HostingManager {
             contract = %instance_id,
             %client_id,
             no_more_subscriptions,
+            released_interest = released_interest.is_some(),
             "remove_client_subscription: removed"
         );
 
-        no_more_subscriptions
+        (no_more_subscriptions, released_interest)
     }
 
     /// Check if there are any local subscriptions for a contract: a WebSocket
@@ -2900,15 +2975,19 @@ impl HostingManager {
         // undoes itself; one that landed before it is found by the sweep.
         self.disconnected_clients.lock().insert(client_id);
 
-        let (_, affected_contracts) = self.remove_client_from_contracts(client_id, None);
+        let removal = self.remove_client_from_contracts(client_id, None);
 
         debug!(
             %client_id,
-            affected_count = affected_contracts.len(),
+            affected_count = removal.affected_contracts.len(),
+            released_interests = removal.released_interests.len(),
             "remove_client_from_all_subscriptions: removed"
         );
 
-        ClientDisconnectResult { affected_contracts }
+        ClientDisconnectResult {
+            affected_contracts: removal.affected_contracts,
+            released_interests: removal.released_interests,
+        }
     }
 
     /// Remove one client's subscription to one contract, leaving the client's
@@ -2923,11 +3002,11 @@ impl HostingManager {
         instance_id: &ContractInstanceId,
         client_id: crate::client_events::ClientId,
     ) -> ClientUnsubscribeResult {
-        let (removed, affected_contracts) =
-            self.remove_client_from_contracts(client_id, Some(instance_id));
+        let removal = self.remove_client_from_contracts(client_id, Some(instance_id));
         let result = ClientUnsubscribeResult {
-            was_subscribed: removed > 0,
-            contract: affected_contracts.into_iter().next(),
+            was_subscribed: removal.removed > 0,
+            contract: removal.affected_contracts.into_iter().next(),
+            released_interest: removal.released_interests.into_iter().next(),
         };
         debug!(
             contract = %instance_id,
@@ -2943,20 +3022,21 @@ impl HostingManager {
     /// `only`'s, and do the hosting bookkeeping for each contract that leaves
     /// with no local demand (abandonment, last-access persistence, Tier-0 hold).
     ///
-    /// Returns how many subscriptions were removed, and the full keys of the
-    /// affected contracts that could be resolved (for interest release and
-    /// upstream teardown).
+    /// Returns how many subscriptions were removed, the full keys of the
+    /// affected contracts that could be resolved (for the upstream-teardown
+    /// check), and the clients' interest refcounts handed back for release.
     fn remove_client_from_contracts(
         &self,
         client_id: crate::client_events::ClientId,
         only: Option<&ContractInstanceId>,
-    ) -> (usize, Vec<ContractKey>) {
+    ) -> ClientRemoval {
         let holds = |id: &ContractInstanceId, subs: &LocalSubscribers| {
             only.is_none_or(|only| only == id) && subs.clients.contains(&client_id)
         };
 
         let mut removed = 0usize;
         let mut affected_contracts = Vec::new();
+        let mut released_interests = Vec::new();
         let mut to_persist = Vec::new();
 
         // Fast read-only pre-check: avoid taking the exclusive `hosting_cache.write()`
@@ -3001,7 +3081,9 @@ impl HostingManager {
             if !instance_ids_with_client.is_empty() {
                 removed = instance_ids_with_client.len();
                 for instance_id in &instance_ids_with_client {
-                    self.remove_client_subscription(instance_id, client_id);
+                    let (_, released) =
+                        self.remove_client_subscription_releasing(instance_id, client_id);
+                    released_interests.extend(released);
                 }
 
                 // Resolve full `ContractKey`s only for the client's affected
@@ -3009,12 +3091,21 @@ impl HostingManager {
                 // stopping early once every ID is matched).
                 let wanted: std::collections::HashSet<ContractInstanceId> =
                     instance_ids_with_client.iter().copied().collect();
+                // A released interest carries the key it was taken under, so a
+                // contract whose subscription lease and cached copy are both
+                // gone still resolves.
                 let mut key_by_id: std::collections::HashMap<ContractInstanceId, ContractKey> =
-                    std::collections::HashMap::with_capacity(wanted.len());
+                    released_interests
+                        .iter()
+                        .map(|key: &ContractKey| (*key.id(), *key))
+                        .collect();
                 for entry in self.active_subscriptions.iter() {
+                    if key_by_id.len() == wanted.len() {
+                        break;
+                    }
                     let id = *entry.key().id();
                     if wanted.contains(&id) {
-                        key_by_id.insert(id, *entry.key());
+                        key_by_id.entry(id).or_insert(*entry.key());
                         if key_by_id.len() == wanted.len() {
                             break;
                         }
@@ -3060,7 +3151,11 @@ impl HostingManager {
             self.persist_last_access_ms(contract, None, None);
         }
 
-        (removed, affected_contracts)
+        ClientRemoval {
+            removed,
+            affected_contracts,
+            released_interests,
+        }
     }
 
     // =========================================================================
@@ -3393,13 +3488,17 @@ impl HostingManager {
         // client-subscription-only shape `phantom_in_use_count` already
         // describes for WebSocket clients, bounded per delegate by
         // `MAX_CONTRACT_SUBSCRIPTIONS_PER_DELEGATE`.
-        let (local_client_count, delegate_subscription_count) =
+        // The WebSocket clients hold one interest refcount between them
+        // (`LocalSubscribers::client_interest`), so that is what the consumer
+        // releases, not one per client.
+        let (local_client_count, client_interest_count, delegate_subscription_count) =
             match self.client_subscriptions.get_mut(key.id()) {
                 Some(mut subscribers) => {
                     let clients = std::mem::take(&mut subscribers.clients).len();
-                    (clients, subscribers.delegates)
+                    let interest = usize::from(subscribers.client_interest.take().is_some());
+                    (clients, interest, subscribers.delegates)
                 }
-                None => (0, 0),
+                None => (0, 0, 0),
             };
         self.client_subscriptions
             .remove_if(key.id(), |_, subscribers| subscribers.is_empty());
@@ -3421,7 +3520,7 @@ impl HostingManager {
         EvictedInUseTeardown {
             key: *key,
             downstream_peers,
-            local_client_count,
+            client_interest_count,
             delegate_subscription_count,
         }
     }
@@ -7257,6 +7356,93 @@ mod tests {
         assert!(!manager.should_unsubscribe_upstream(&contract_b));
     }
 
+    /// The WebSocket clients hold one interest refcount per contract between
+    /// them: taken only while a client is registered and not already held,
+    /// handed back by the last client to leave and by no one else (#6685).
+    #[test]
+    fn client_interest_is_held_once_per_contract_and_released_by_the_last_client() {
+        let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+        let contract = make_contract_key(30);
+        let first = crate::client_events::ClientId::next();
+        let second = crate::client_events::ClientId::next();
+        let mut takes = 0;
+        let mut take = |manager: &HostingManager| {
+            manager.take_client_interest(&contract, |_| {
+                takes += 1;
+                true
+            })
+        };
+
+        // A subscribe completing with no registered client (it unsubscribed
+        // or disconnected first, or never registered) takes nothing.
+        assert_eq!(take(&manager), None);
+
+        manager.add_client_subscription(contract.id(), first);
+        assert_eq!(take(&manager), Some(true));
+        // A second completion (the same client subscribing again, or another
+        // client) takes nothing more.
+        manager.add_client_subscription(contract.id(), second);
+        assert_eq!(take(&manager), None);
+        assert_eq!(take(&manager), None);
+        assert_eq!(takes, 1, "one refcount for the contract, not one per op");
+
+        let not_last = manager.remove_client_from_contract(contract.id(), first);
+        assert!(not_last.was_subscribed);
+        assert_eq!(
+            not_last.released_interest, None,
+            "a client that is not the last must not release the clients' refcount"
+        );
+
+        let last = manager.remove_client_from_contract(contract.id(), second);
+        assert_eq!(last.released_interest, Some(contract));
+        assert_eq!(
+            last.contract,
+            Some(contract),
+            "the released interest's key resolves the contract even with no \
+             lease and no cached copy"
+        );
+
+        let again = manager.remove_client_from_contract(contract.id(), second);
+        assert_eq!(again.released_interest, None, "released exactly once");
+    }
+
+    /// A client whose interest was never taken (its subscribe failed or had
+    /// not completed) hands nothing back, so it cannot release a refcount
+    /// another holder took.
+    #[test]
+    fn client_without_taken_interest_releases_nothing() {
+        let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+        let contract = make_contract_key(31);
+        let client = crate::client_events::ClientId::next();
+        manager.subscribe(contract);
+        manager.add_client_subscription(contract.id(), client);
+
+        let result = manager.remove_client_from_contract(contract.id(), client);
+        assert!(result.was_subscribed);
+        assert_eq!(result.contract, Some(contract));
+        assert_eq!(result.released_interest, None);
+    }
+
+    /// A disconnect hands back the clients' refcount for every contract the
+    /// client was the last WebSocket client of, and only those.
+    #[test]
+    fn disconnect_releases_client_interest_only_where_it_was_the_last_client() {
+        let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+        let alone = make_contract_key(32);
+        let shared = make_contract_key(33);
+        let client = crate::client_events::ClientId::next();
+        let other = crate::client_events::ClientId::next();
+        manager.add_client_subscription(alone.id(), client);
+        manager.add_client_subscription(shared.id(), client);
+        manager.add_client_subscription(shared.id(), other);
+        assert!(manager.take_client_interest(&alone, |_| true).is_some());
+        assert!(manager.take_client_interest(&shared, |_| true).is_some());
+
+        let result = manager.remove_client_from_all_subscriptions(client);
+        assert_eq!(result.released_interests, vec![alone]);
+        assert!(result.affected_contracts.contains(&alone));
+    }
+
     /// Simulate downstream subscriber expiry triggering unsubscribe decisions.
     /// Uses manual timestamp manipulation via DashMap to simulate time passing.
     #[test]
@@ -9045,7 +9231,7 @@ mod tests {
             .iter()
             .find(|t| t.key == delegated)
             .expect("the shed delegate-held contract is torn down");
-        assert_eq!(teardown.local_client_count, 0);
+        assert_eq!(teardown.client_interest_count, 0);
         assert_eq!(
             teardown.delegate_subscription_count, 1,
             "the teardown must report the delegate subscription so the consumer \
