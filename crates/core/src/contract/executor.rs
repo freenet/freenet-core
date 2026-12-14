@@ -1354,6 +1354,20 @@ pub(crate) trait ContractExecutor: Send + 'static {
     /// Default implementation is a no-op (for mock executors that don't track subscriptions).
     fn remove_client(&self, _client_id: ClientId) {}
 
+    /// Remove one client's subscription to one contract (the client's
+    /// `ContractRequest::Unsubscribe`): drop its notification channel and
+    /// stored summary, and release its slot toward
+    /// [`MAX_SUBSCRIPTIONS_PER_CLIENT`]. Returns whether it was subscribed.
+    ///
+    /// Default implementation is a no-op (for mock executors that don't track subscriptions).
+    fn remove_client_subscription(
+        &mut self,
+        _instance_id: ContractInstanceId,
+        _client_id: ClientId,
+    ) -> bool {
+        false
+    }
+
     /// Reclaim a contract's on-disk storage (persisted state + parameters and
     /// the WASM code blob) after the contract was evicted from the hosting
     /// cache. Best-effort and idempotent: a double eviction is a no-op.

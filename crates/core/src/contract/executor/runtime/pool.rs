@@ -2037,6 +2037,25 @@ impl ContractExecutor for RuntimePool {
         }
     }
 
+    /// Remove one client's subscription to one contract.
+    ///
+    /// The single-pair form of [`Self::remove_client`]. Dropping the sender
+    /// closes the client's notification stream for this contract, and the
+    /// per-client counter is decremented so the slot can be reused.
+    fn remove_client_subscription(
+        &mut self,
+        instance_id: ContractInstanceId,
+        client_id: ClientId,
+    ) -> bool {
+        remove_shared_subscription(
+            &self.shared_notifications,
+            &self.shared_summaries,
+            &self.shared_client_counts,
+            instance_id,
+            client_id,
+        )
+    }
+
     async fn summarize_contract_state(
         &mut self,
         key: ContractKey,
@@ -2069,10 +2088,135 @@ impl ContractExecutor for RuntimePool {
     }
 }
 
+/// The pool's single-pair subscription removal, over the three maps the pool
+/// shares between its executors. A free function so it can be tested without
+/// constructing a `RuntimePool`.
+///
+/// Drops `client_id`'s notification sender for `instance_id` (closing the
+/// client's notification stream for that contract) and its stored summary, and
+/// decrements its per-client count. Returns whether a sender was registered.
+fn remove_shared_subscription(
+    notifications: &SharedNotifications,
+    summaries: &SharedSummaries,
+    client_counts: &SharedClientCounts,
+    instance_id: ContractInstanceId,
+    client_id: ClientId,
+) -> bool {
+    // `remove_if_mut` keeps the find-remove-and-drop-if-empty step under one
+    // shard lock, so a concurrent registration for the same contract cannot be
+    // deleted along with an entry that only looked empty.
+    let mut removed = false;
+    notifications.remove_if_mut(&instance_id, |_, channels| {
+        if let Ok(i) = channels.binary_search_by_key(&&client_id, |(id, _)| id) {
+            channels.remove(i);
+            removed = true;
+        }
+        channels.is_empty()
+    });
+
+    summaries.remove_if_mut(&instance_id, |_, client_summaries| {
+        client_summaries.remove(&client_id);
+        client_summaries.is_empty()
+    });
+
+    if removed {
+        let now_zero = client_counts
+            .get_mut(&client_id)
+            .map(|mut count| {
+                *count = count.saturating_sub(1);
+                *count == 0
+            })
+            .unwrap_or(false);
+        if now_zero {
+            // Conditional: a registration between the decrement and here has
+            // already raised the count again, and must keep its entry.
+            client_counts.remove_if(&client_id, |_, count| *count == 0);
+        }
+        tracing::debug!(
+            contract = %instance_id,
+            client = %client_id,
+            "Removed client subscription"
+        );
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{ConfigArgs, GlobalTestMetrics};
+
+    /// The pool's per-pair removal touches only the one (contract, client)
+    /// pair, closes that client's stream, and frees exactly one slot.
+    #[test]
+    fn remove_shared_subscription_removes_only_the_pair() {
+        let notifications: SharedNotifications = Arc::new(crate::util::compact_dashmap());
+        let summaries: SharedSummaries = Arc::new(crate::util::compact_dashmap());
+        let counts: SharedClientCounts = Arc::new(crate::util::compact_dashmap());
+
+        let a = ContractInstanceId::new([1; 32]);
+        let b = ContractInstanceId::new([2; 32]);
+        let me = ClientId::next();
+        let other = ClientId::next();
+
+        let (me_a_tx, mut me_a_rx) = tokio::sync::mpsc::channel(1);
+        let (me_b_tx, _me_b_rx) = tokio::sync::mpsc::channel(1);
+        let (other_a_tx, _other_a_rx) = tokio::sync::mpsc::channel(1);
+        let mut a_channels = vec![(me, me_a_tx), (other, other_a_tx)];
+        a_channels.sort_by_key(|(id, _)| *id);
+        notifications.insert(a, a_channels);
+        notifications.insert(b, vec![(me, me_b_tx)]);
+        summaries.insert(a, [(me, None), (other, None)].into_iter().collect());
+        summaries.insert(b, [(me, None)].into_iter().collect());
+        counts.insert(me, 2);
+        counts.insert(other, 1);
+
+        assert!(remove_shared_subscription(
+            &notifications,
+            &summaries,
+            &counts,
+            a,
+            me
+        ));
+
+        // The client's sender for A is gone, so its stream ends.
+        assert!(
+            me_a_rx.try_recv().is_err() && me_a_rx.is_closed(),
+            "the unsubscribed client's notification channel must be closed"
+        );
+        let a_now = notifications.get(&a).expect("other client still on A");
+        assert_eq!(a_now.len(), 1);
+        assert_eq!(a_now[0].0, other);
+        drop(a_now);
+        assert!(!summaries.get(&a).unwrap().contains_key(&me));
+        assert!(summaries.get(&a).unwrap().contains_key(&other));
+        // B untouched, one slot freed.
+        assert_eq!(notifications.get(&b).unwrap().len(), 1);
+        assert_eq!(*counts.get(&me).unwrap(), 1);
+        assert_eq!(*counts.get(&other).unwrap(), 1);
+
+        // Not subscribed any more: a no-op that must not decrement again.
+        assert!(!remove_shared_subscription(
+            &notifications,
+            &summaries,
+            &counts,
+            a,
+            me
+        ));
+        assert_eq!(*counts.get(&me).unwrap(), 1);
+
+        // Last subscription: the counter entry and the empty contract entries go.
+        assert!(remove_shared_subscription(
+            &notifications,
+            &summaries,
+            &counts,
+            b,
+            me
+        ));
+        assert!(counts.get(&me).is_none());
+        assert!(notifications.get(&b).is_none());
+        assert!(summaries.get(&b).is_none());
+    }
     use freenet_stdlib::prelude::{
         ContractCode, ContractContainer, ContractKey, ContractWasmAPIVersion, Parameters,
         WrappedContract, WrappedState,

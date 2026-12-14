@@ -1413,6 +1413,11 @@ pub(crate) enum QueryResult {
     },
     NetworkDebug(NetworkDebugInfo),
     NodeDiagnostics(freenet_stdlib::client_api::NodeDiagnosticsResponse),
+    /// A client's `ContractRequest::Unsubscribe` completed.
+    UnsubscribeResult {
+        instance_id: ContractInstanceId,
+        was_subscribed: bool,
+    },
 }
 
 impl std::fmt::Debug for QueryResult {
@@ -1442,6 +1447,14 @@ impl std::fmt::Debug for QueryResult {
                 .field("response", &HostResultSummary(response))
                 .finish(),
             Self::NetworkDebug(info) => f.debug_tuple("NetworkDebug").field(info).finish(),
+            Self::UnsubscribeResult {
+                instance_id,
+                was_subscribed,
+            } => f
+                .debug_struct("UnsubscribeResult")
+                .field("instance_id", instance_id)
+                .field("was_subscribed", was_subscribed)
+                .finish(),
             Self::NodeDiagnostics(freenet_stdlib::client_api::NodeDiagnosticsResponse {
                 node_info,
                 network_info,

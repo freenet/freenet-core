@@ -25,8 +25,9 @@ use parking_lot::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 pub use hosting::{
-    AddClientSubscriptionResult, AddSubscriberOutcome, ClientDisconnectResult, HostingReason,
-    HostingReasonStats, SubscribeResult, SubscribedContractSnapshot,
+    AddClientSubscriptionResult, AddSubscriberOutcome, ClientDisconnectResult,
+    ClientUnsubscribeResult, HostingReason, HostingReasonStats, SubscribeResult,
+    SubscribedContractSnapshot,
 };
 
 use crate::message::TransactionType;
@@ -5783,6 +5784,18 @@ impl Ring {
     ) -> ClientDisconnectResult {
         self.hosting_manager
             .remove_client_from_all_subscriptions(client_id)
+    }
+
+    /// Remove one client's subscription to one contract (the client's
+    /// `ContractRequest::Unsubscribe`). See
+    /// [`hosting::HostingManager::remove_client_from_contract`].
+    pub fn remove_client_from_contract(
+        &self,
+        instance_id: &ContractInstanceId,
+        client_id: crate::client_events::ClientId,
+    ) -> ClientUnsubscribeResult {
+        self.hosting_manager
+            .remove_client_from_contract(instance_id, client_id)
     }
 
     /// Whether `client_id`'s disconnect has already been swept, so a

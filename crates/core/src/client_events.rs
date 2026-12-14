@@ -223,6 +223,35 @@ pub(crate) fn should_serve_local_copy(
     local_satisfies_request && (connection_count == 0 || is_subscribed || has_local_interest)
 }
 
+/// Release the local interest one client subscription held in `contract`, and
+/// tear down the upstream subscription if nothing on this node still needs it.
+///
+/// Shared by the disconnect sweep (once per contract the client held) and a
+/// client's `Unsubscribe` (for the one contract), so the two cannot drift.
+/// Call it once per subscription actually removed from the ring.
+fn release_client_interest(op_manager: &Arc<OpManager>, contract: &ContractKey) {
+    op_manager.interest_manager.remove_local_client(contract);
+
+    // Send Unsubscribe upstream when no interest remains.
+    // FLIP (keystone P6, #4642): the collapse decision is driven by the
+    // reconcile controller's strict-farther interest gate
+    // (`reconcile_wants_collapse` = `!contract_in_use`), replacing the
+    // legacy ANY-downstream `should_unsubscribe_upstream`. The teardown
+    // still targets the STORED upstream (narrow flip keeps the flag).
+    // `contract_in_use` also counts a recent local GET/PUT, so a contract
+    // read within the lease window keeps its upstream for now (#4738).
+    if op_manager.reconcile_wants_collapse(
+        contract,
+        crate::node::network_status::ReconcileShadowSite::Collapse,
+    ) {
+        let op_mgr = op_manager.clone();
+        let contract = *contract;
+        GlobalExecutor::spawn(async move {
+            op_mgr.send_unsubscribe_upstream(&contract).await;
+        });
+    }
+}
+
 /// Remove everything a client's `Disconnect` is responsible for: delegate
 /// notification routing, ring and interest subscriptions, upstream
 /// subscriptions nobody needs any more, and the contract handler's
@@ -245,7 +274,7 @@ async fn sweep_disconnected_client(op_manager: &Arc<OpManager>, client_id: Clien
         .client_put_admission
         .client_disconnected(client_id);
     for contract in &result.affected_contracts {
-        op_manager.interest_manager.remove_local_client(contract);
+        release_client_interest(op_manager, contract);
     }
     if !result.affected_contracts.is_empty() {
         tracing::debug!(
@@ -253,25 +282,6 @@ async fn sweep_disconnected_client(op_manager: &Arc<OpManager>, client_id: Clien
             subscriptions_cleaned = result.affected_contracts.len(),
             "Cleaned up client subscriptions and interest tracking"
         );
-    }
-
-    // Send Unsubscribe upstream for contracts with no remaining interest.
-    // FLIP (keystone P6, #4642): the collapse decision is driven by the
-    // reconcile controller's strict-farther interest gate
-    // (`reconcile_wants_collapse` = `!contract_in_use`), replacing the
-    // legacy ANY-downstream `should_unsubscribe_upstream`. The teardown
-    // still targets the STORED upstream (narrow flip keeps the flag).
-    for contract in &result.affected_contracts {
-        if op_manager.reconcile_wants_collapse(
-            contract,
-            crate::node::network_status::ReconcileShadowSite::Collapse,
-        ) {
-            let op_mgr = op_manager.clone();
-            let contract = *contract;
-            GlobalExecutor::spawn(async move {
-                op_mgr.send_unsubscribe_upstream(&contract).await;
-            });
-        }
     }
 
     // Notify contract handler to clean up shared_summaries and
@@ -651,6 +661,14 @@ where
                             }
                             QueryResult::NodeDiagnostics(response) => {
                                 Ok(HostResponse::QueryResponse(QueryResponse::NodeDiagnostics(response)))
+                            }
+                            QueryResult::UnsubscribeResult { instance_id, was_subscribed } => {
+                                Ok(HostResponse::ContractResponse(
+                                    ContractResponse::UnsubscribeResponse {
+                                        instance_id,
+                                        was_subscribed,
+                                    },
+                                ))
                             }
                         };
                         if let Ok(result) = &res {
@@ -2095,6 +2113,94 @@ async fn process_open_request(
                             );
                         }
                     }
+                    ContractRequest::Unsubscribe { key } => {
+                        // Do not overtake this client's queued PUT of the
+                        // same contract (#6679): a queued `PUT{subscribe:true}`
+                        // landing afterwards would silently re-subscribe.
+                        op_manager
+                            .client_put_admission
+                            .wait_for_queued_put(client_id, key)
+                            .await;
+
+                        tracing::debug!(
+                            client_id = %client_id,
+                            request_id = %request_id,
+                            contract = %key,
+                            phase = "request",
+                            "Received UNSUBSCRIBE request from client"
+                        );
+
+                        // 1. Drop the notification channel and free the
+                        //    per-client slot. Routed through the same
+                        //    per-contract queue as a registration, so it is
+                        //    ordered after an earlier Subscribe's.
+                        let listener_removed = match op_manager
+                            .notify_contract_handler_prioritized(
+                                ContractHandlerEvent::UnregisterSubscriberListener {
+                                    key,
+                                    client_id,
+                                },
+                                crate::contract::Priority::ClientLocal,
+                            )
+                            .await
+                        {
+                            Ok(ContractHandlerEvent::UnregisterSubscriberListenerResponse {
+                                was_subscribed,
+                            }) => was_subscribed,
+                            // Errors name the contract: the wire error carries
+                            // only a message, and clients correlate on the key
+                            // in it (freenet-stdlib's TS `rejectForError`).
+                            Ok(other) => {
+                                tracing::error!(
+                                    client_id = %client_id,
+                                    request_id = %request_id,
+                                    contract = %key,
+                                    response = %other,
+                                    "Unexpected response to UnregisterSubscriberListener"
+                                );
+                                return Err(Error::Node(format!(
+                                    "failed to unsubscribe from contract {key}: unexpected \
+                                     contract handler response"
+                                )));
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    client_id = %client_id,
+                                    request_id = %request_id,
+                                    contract = %key,
+                                    error = %err,
+                                    "Unregister subscriber listener failed"
+                                );
+                                return Err(Error::Node(format!(
+                                    "failed to unsubscribe from contract {key}: {err}"
+                                )));
+                            }
+                        };
+
+                        // 2. Drop the ring's record of this client's demand,
+                        //    then release the interest it held and, if the
+                        //    contract is no longer in use, the upstream
+                        //    subscription: what a disconnect does, for one
+                        //    contract.
+                        let ring = op_manager.ring.remove_client_from_contract(&key, client_id);
+                        if let Some(contract) = &ring.contract {
+                            release_client_interest(&op_manager, contract);
+                        }
+
+                        let was_subscribed = listener_removed || ring.was_subscribed;
+                        tracing::debug!(
+                            client_id = %client_id,
+                            request_id = %request_id,
+                            contract = %key,
+                            was_subscribed,
+                            phase = "complete",
+                            "UNSUBSCRIBE complete"
+                        );
+                        return Ok(Some(Either::Left(QueryResult::UnsubscribeResult {
+                            instance_id: key,
+                            was_subscribed,
+                        })));
+                    }
                     _ => {
                         tracing::error!(
                             client_id = %client_id,
@@ -2102,7 +2208,7 @@ async fn process_open_request(
                             "Unsupported contract operation"
                         );
                         // `ContractRequest` is `#[non_exhaustive]`: a stdlib
-                        // bump can add a variant (e.g. `Unsubscribe`) that
+                        // bump can add a variant that
                         // this node's build doesn't know how to handle yet.
                         // Falling through silently left the client waiting
                         // forever with no response at all — surface a real
@@ -2720,9 +2826,9 @@ mod serve_during_gate_tests {
 /// Background: both `process_open_request` match statements — the
 /// `ContractRequest` dispatch and the outer `ClientRequest` dispatch — end
 /// in a catch-all arm required because `ContractRequest` and `ClientRequest`
-/// are `#[non_exhaustive]` (a stdlib bump can add a variant, e.g. the
-/// upcoming `ContractRequest::Unsubscribe`, that this node's build doesn't
-/// know how to handle yet). Before the fix, both catch-all arms only logged
+/// are `#[non_exhaustive]` (a stdlib bump can add a variant that this
+/// node's build doesn't know how to handle yet, as
+/// `ContractRequest::Unsubscribe` was for nodes built before it). Before the fix, both catch-all arms only logged
 /// and fell through to `Ok(None)`. The outer `client_event_handling` loop
 /// (`client_events.rs`) treats `Ok(None)` as "nothing to send" — so a client
 /// whose request lands in either arm waits forever with no response and no
@@ -2992,11 +3098,11 @@ mod unsupported_request_tests {
     /// `ContractRequest` dispatch inside `ClientRequest::ContractOp`).
     ///
     /// Why a source pin and not a behavioral test: `ContractRequest` is
-    /// `#[non_exhaustive]` and currently has exactly four variants (`Put`,
-    /// `Update`, `Get`, `Subscribe`), each with its own explicit arm — so
-    /// there is no `ContractRequest` value constructible today that actually
-    /// lands in this catch-all (it exists only for a stdlib bump that adds a
-    /// variant this build predates, e.g. the upcoming `Unsubscribe`). The
+    /// `#[non_exhaustive]` and every variant it currently has (`Put`,
+    /// `Update`, `Get`, `Subscribe`, `Unsubscribe`) has its own explicit
+    /// arm — so there is no `ContractRequest` value constructible today that
+    /// actually lands in this catch-all (it exists only for a stdlib bump
+    /// that adds a variant this build predates). The
     /// behavioral test above exercises the SAME bug shape (silently falling
     /// through to `Ok(None)`) via the sibling outer catch-all, which IS
     /// reachable with a real value.
@@ -3449,7 +3555,23 @@ mod disconnect_and_refusal_tests {
         let go = Arc::new(tokio::sync::Semaphore::new(0));
         let handler_go = go.clone();
         tokio::spawn(async move {
+            // Listeners registered so far, so an unregister can report whether
+            // there was one, as the executor does.
+            let mut listeners = std::collections::HashSet::new();
             while let Ok((event_id, ev, _priority)) = ch_channel.recv_from_sender().await {
+                if let ContractHandlerEvent::UnregisterSubscriberListener { key, client_id } = ev {
+                    let was_subscribed = listeners.remove(&(key, client_id));
+                    ch_channel
+                        .send_to_sender(
+                            event_id,
+                            ContractHandlerEvent::UnregisterSubscriberListenerResponse {
+                                was_subscribed,
+                            },
+                        )
+                        .await
+                        .ok();
+                    continue;
+                }
                 if let ContractHandlerEvent::GetQuery { .. } = ev {
                     let response = if has_contract {
                         Ok(crate::contract::StoreResponse {
@@ -3472,8 +3594,16 @@ mod disconnect_and_refusal_tests {
                         )
                         .await
                         .ok();
-                } else if let ContractHandlerEvent::RegisterSubscriberListener { .. } = ev {
+                } else if let ContractHandlerEvent::RegisterSubscriberListener {
+                    key,
+                    client_id,
+                    ..
+                } = ev
+                {
                     got_tx.send(()).ok();
+                    if !refuse {
+                        listeners.insert((key, client_id));
+                    }
                     if gated {
                         handler_go.acquire().await.expect("semaphore open").forget();
                     }
@@ -3570,6 +3700,101 @@ mod disconnect_and_refusal_tests {
             "the handler was asked to register"
         );
         assert!(!h.op_manager.ring.has_client_subscriptions(&contract_key()));
+    }
+
+    fn unsubscribe(client: ClientId) -> OpenRequest<'static> {
+        OpenRequest::new(
+            client,
+            Box::new(ClientRequest::ContractOp(ContractRequest::Unsubscribe {
+                key: *contract_key().id(),
+            })),
+        )
+    }
+
+    async fn unsubscribe_was_subscribed(h: &Harness, client: ClientId) -> bool {
+        match process_open_request(unsubscribe(client), h.op_manager.clone(), None)
+            .await
+            .await
+        {
+            Ok(Some(either::Either::Left(crate::message::QueryResult::UnsubscribeResult {
+                instance_id,
+                was_subscribed,
+            }))) => {
+                assert_eq!(instance_id, *contract_key().id());
+                was_subscribed
+            }
+            other => panic!("expected an UnsubscribeResult, got {other:?}"),
+        }
+    }
+
+    /// A client's `Unsubscribe` removes its own subscription to the contract
+    /// and no one else's, answers whether it was subscribed, and treats a
+    /// repeat as a no-op rather than an error (#6685).
+    #[tokio::test(flavor = "current_thread")]
+    async fn unsubscribe_removes_only_that_clients_subscription() {
+        let h = harness("unsubscribe-one-client", false, false, false).await;
+        let instance_id = *contract_key().id();
+        let leaving = ClientId::next();
+        let staying = ClientId::next();
+        // A completed subscribe records the contract in the ring
+        // (`ring.subscribe`); that is how unsubscribe resolves the full key.
+        h.op_manager.ring.subscribe(contract_key());
+        let mut listeners = Vec::new();
+        for client in [leaving, staying] {
+            let (listener, listener_rx) = mpsc::channel(1);
+            register_subscription_listener(&h.op_manager, instance_id, client, listener, "GET")
+                .await
+                .expect("registration returns");
+            listeners.push(listener_rx);
+            // What each client's completed subscribe takes (subscribe.rs).
+            h.op_manager
+                .interest_manager
+                .add_local_client(&contract_key());
+        }
+
+        assert!(unsubscribe_was_subscribed(&h, leaving).await);
+        assert!(
+            h.op_manager.ring.has_client_subscriptions(&contract_key()),
+            "the other client's subscription must survive"
+        );
+        assert!(
+            h.op_manager
+                .interest_manager
+                .has_local_interest(&contract_key()),
+            "the other client's local interest must survive"
+        );
+
+        assert!(
+            !unsubscribe_was_subscribed(&h, leaving).await,
+            "a repeated unsubscribe reports that nothing was subscribed"
+        );
+        assert!(h.op_manager.ring.has_client_subscriptions(&contract_key()));
+        assert!(
+            h.op_manager
+                .interest_manager
+                .has_local_interest(&contract_key()),
+            "a repeated unsubscribe must not release interest a second time"
+        );
+
+        assert!(unsubscribe_was_subscribed(&h, staying).await);
+        assert!(
+            !h.op_manager.ring.has_client_subscriptions(&contract_key()),
+            "the last client's unsubscribe leaves no local subscription"
+        );
+        assert!(
+            !h.op_manager
+                .interest_manager
+                .has_local_interest(&contract_key()),
+            "the last client's unsubscribe releases the node's local interest"
+        );
+    }
+
+    /// Unsubscribing from a contract the client never subscribed to is a
+    /// successful no-op, not an error.
+    #[tokio::test(flavor = "current_thread")]
+    async fn unsubscribe_without_a_subscription_is_not_an_error() {
+        let h = harness("unsubscribe-never-subscribed", false, false, false).await;
+        assert!(!unsubscribe_was_subscribed(&h, ClientId::next()).await);
     }
 
     /// A client that stays connected still gets its subscription.
@@ -4154,7 +4379,7 @@ mod disconnect_and_refusal_tests {
     }
 
     /// Each contract request that could overtake a queued PUT (GET, UPDATE,
-    /// SUBSCRIBE) waits for it at the top of its arm. A source pin: the
+    /// SUBSCRIBE, UNSUBSCRIBE) waits for it at the top of its arm. A source pin: the
     /// harness above exercises SUBSCRIBE; GET and UPDATE need a routable
     /// network to reach a point where the overtaking shows.
     #[test]
@@ -4178,6 +4403,10 @@ mod disconnect_and_refusal_tests {
             ),
             (
                 "ContractRequest::Get {\n                        key,",
+                "op_manager.client_put_admission.wait_for_queued_put(client_id,key).await;",
+            ),
+            (
+                "ContractRequest::Unsubscribe { key } => {",
                 "op_manager.client_put_admission.wait_for_queued_put(client_id,key).await;",
             ),
         ] {

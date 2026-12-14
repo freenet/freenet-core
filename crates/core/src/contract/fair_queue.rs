@@ -1237,6 +1237,11 @@ fn extract_contract_id(event: &ContractHandlerEvent) -> Option<ContractInstanceI
         ContractHandlerEvent::GetQuery { instance_id, .. }
         | ContractHandlerEvent::RegisterSubscriberListener {
             key: instance_id, ..
+        }
+        // Same per-contract queue as the registration it undoes, so an
+        // Unsubscribe is ordered after a Subscribe for the same contract.
+        | ContractHandlerEvent::UnregisterSubscriberListener {
+            key: instance_id, ..
         } => Some(*instance_id),
         // These events have no contract identity and are routed to the default queue.
         ContractHandlerEvent::DelegateRequest { .. }
@@ -1250,6 +1255,7 @@ fn extract_contract_id(event: &ContractHandlerEvent) -> Option<ContractInstanceI
         | ContractHandlerEvent::UpdateResponse { .. }
         | ContractHandlerEvent::UpdateNoChange { .. }
         | ContractHandlerEvent::RegisterSubscriberListenerResponse { .. }
+        | ContractHandlerEvent::UnregisterSubscriberListenerResponse { .. }
         | ContractHandlerEvent::QuerySubscriptions { .. }
         | ContractHandlerEvent::QuerySubscriptionsResponse
         | ContractHandlerEvent::GetSummaryResponse { .. }

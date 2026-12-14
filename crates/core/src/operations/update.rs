@@ -1267,6 +1267,8 @@ pub(crate) async fn update_contract(
                         | ContractHandlerEvent::UpdateNoChange { .. }
                         | ContractHandlerEvent::RegisterSubscriberListener { .. }
                         | ContractHandlerEvent::RegisterSubscriberListenerResponse { .. }
+                        | ContractHandlerEvent::UnregisterSubscriberListener { .. }
+                        | ContractHandlerEvent::UnregisterSubscriberListenerResponse { .. }
                         | ContractHandlerEvent::QuerySubscriptions { .. }
                         | ContractHandlerEvent::QuerySubscriptionsResponse
                         | ContractHandlerEvent::GetSummaryQuery { .. }

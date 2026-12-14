@@ -5649,6 +5649,8 @@ pub(crate) fn queue_full_response_for(
         | ContractHandlerEvent::UpdateNoChange { .. }
         | ContractHandlerEvent::RegisterSubscriberListener { .. }
         | ContractHandlerEvent::RegisterSubscriberListenerResponse { .. }
+        | ContractHandlerEvent::UnregisterSubscriberListener { .. }
+        | ContractHandlerEvent::UnregisterSubscriberListenerResponse { .. }
         | ContractHandlerEvent::QuerySubscriptions { .. }
         | ContractHandlerEvent::QuerySubscriptionsResponse
         | ContractHandlerEvent::GetSummaryResponse { .. }
@@ -8261,6 +8263,25 @@ where
                 );
             }
         }
+        ContractHandlerEvent::UnregisterSubscriberListener { key, client_id } => {
+            let was_subscribed = contract_handler
+                .executor()
+                .remove_client_subscription(key, client_id);
+            if let Err(error) = contract_handler
+                .channel()
+                .send_to_sender(
+                    id,
+                    ContractHandlerEvent::UnregisterSubscriberListenerResponse { was_subscribed },
+                )
+                .await
+            {
+                tracing::debug!(
+                    error = %error,
+                    contract = %key,
+                    "Failed to send UnregisterSubscriberListener response (client may have disconnected)"
+                );
+            }
+        }
         ContractHandlerEvent::QuerySubscriptions { callback } => {
             // Get subscription information from the executor and send it through the callback
             let subscriptions = contract_handler.executor().get_subscription_info();
@@ -8427,6 +8448,7 @@ where
         | ContractHandlerEvent::UpdateResponse { .. }
         | ContractHandlerEvent::UpdateNoChange { .. }
         | ContractHandlerEvent::RegisterSubscriberListenerResponse { .. }
+        | ContractHandlerEvent::UnregisterSubscriberListenerResponse { .. }
         | ContractHandlerEvent::QuerySubscriptionsResponse
         | ContractHandlerEvent::GetSummaryResponse { .. }
         | ContractHandlerEvent::GetDeltaResponse { .. }

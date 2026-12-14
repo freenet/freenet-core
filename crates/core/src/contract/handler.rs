@@ -1593,6 +1593,16 @@ pub(crate) enum ContractHandlerEvent {
         /// instead of a fake successful subscribe (#4681).
         result: Result<(), Box<RequestError>>,
     },
+    /// Remove one client's subscriber listener for one contract (the client's
+    /// `ContractRequest::Unsubscribe`).
+    UnregisterSubscriberListener {
+        key: ContractInstanceId,
+        client_id: ClientId,
+    },
+    UnregisterSubscriberListenerResponse {
+        /// Whether the client had a listener registered for the contract.
+        was_subscribed: bool,
+    },
     #[allow(dead_code)]
     QuerySubscriptions {
         callback: tokio::sync::mpsc::Sender<QueryResult>,
@@ -1814,6 +1824,15 @@ impl std::fmt::Debug for ContractHandlerEvent {
                 )
                 .field("subscriber_listener", subscriber_listener)
                 .finish(),
+            Self::UnregisterSubscriberListener { key, client_id } => f
+                .debug_struct("UnregisterSubscriberListener")
+                .field("key", key)
+                .field("client_id", client_id)
+                .finish(),
+            Self::UnregisterSubscriberListenerResponse { was_subscribed } => f
+                .debug_struct("UnregisterSubscriberListenerResponse")
+                .field("was_subscribed", was_subscribed)
+                .finish(),
             Self::RegisterSubscriberListenerResponse { result } => {
                 let mut ds = f.debug_struct("RegisterSubscriberListenerResponse");
                 match result {
@@ -1991,6 +2010,18 @@ impl std::fmt::Display for ContractHandlerEvent {
                 Ok(()) => write!(f, "register subscriber listener response"),
                 Err(e) => write!(f, "register subscriber listener failed {{ {e} }}"),
             },
+            ContractHandlerEvent::UnregisterSubscriberListener { key, client_id } => {
+                write!(
+                    f,
+                    "unregister subscriber listener {{ {key}, client_id: {client_id} }}",
+                )
+            }
+            ContractHandlerEvent::UnregisterSubscriberListenerResponse { was_subscribed } => {
+                write!(
+                    f,
+                    "unregister subscriber listener response {{ was_subscribed: {was_subscribed} }}",
+                )
+            }
             ContractHandlerEvent::QuerySubscriptions { .. } => {
                 write!(f, "query subscriptions")
             }

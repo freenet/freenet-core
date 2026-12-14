@@ -734,6 +734,16 @@ pub struct ClientDisconnectResult {
     pub affected_contracts: Vec<ContractKey>,
 }
 
+/// Result of removing one client's subscription to one contract.
+#[derive(Debug)]
+pub struct ClientUnsubscribeResult {
+    /// Whether the client held a subscription to the contract.
+    pub was_subscribed: bool,
+    /// The contract's full key, when it was subscribed and the key could be
+    /// resolved (for interest release and upstream teardown).
+    pub contract: Option<ContractKey>,
+}
+
 /// Result of subscribing to a contract.
 #[derive(Debug)]
 #[allow(dead_code)] // Fields available for future telemetry/diagnostics
@@ -2890,15 +2900,77 @@ impl HostingManager {
         // undoes itself; one that landed before it is found by the sweep.
         self.disconnected_clients.lock().insert(client_id);
 
+        let (_, affected_contracts) = self.remove_client_from_contracts(client_id, None);
+
+        debug!(
+            %client_id,
+            affected_count = affected_contracts.len(),
+            "remove_client_from_all_subscriptions: removed"
+        );
+
+        ClientDisconnectResult { affected_contracts }
+    }
+
+    /// Remove one client's subscription to one contract, leaving the client's
+    /// other subscriptions and every other subscriber untouched (a client's
+    /// `ContractRequest::Unsubscribe`).
+    ///
+    /// Does the same per-contract bookkeeping as
+    /// [`Self::remove_client_from_all_subscriptions`], through the same code,
+    /// but does not record the client as disconnected.
+    pub fn remove_client_from_contract(
+        &self,
+        instance_id: &ContractInstanceId,
+        client_id: crate::client_events::ClientId,
+    ) -> ClientUnsubscribeResult {
+        let (removed, affected_contracts) =
+            self.remove_client_from_contracts(client_id, Some(instance_id));
+        let result = ClientUnsubscribeResult {
+            was_subscribed: removed > 0,
+            contract: affected_contracts.into_iter().next(),
+        };
+        debug!(
+            contract = %instance_id,
+            %client_id,
+            was_subscribed = result.was_subscribed,
+            resolved_key = result.contract.is_some(),
+            "remove_client_from_contract: removed"
+        );
+        result
+    }
+
+    /// Remove `client_id` from the subscriptions it holds, all of them or only
+    /// `only`'s, and do the hosting bookkeeping for each contract that leaves
+    /// with no local demand (abandonment, last-access persistence, Tier-0 hold).
+    ///
+    /// Returns how many subscriptions were removed, and the full keys of the
+    /// affected contracts that could be resolved (for interest release and
+    /// upstream teardown).
+    fn remove_client_from_contracts(
+        &self,
+        client_id: crate::client_events::ClientId,
+        only: Option<&ContractInstanceId>,
+    ) -> (usize, Vec<ContractKey>) {
+        let holds = |id: &ContractInstanceId, subs: &LocalSubscribers| {
+            only.is_none_or(|only| only == id) && subs.clients.contains(&client_id)
+        };
+
+        let mut removed = 0usize;
         let mut affected_contracts = Vec::new();
         let mut to_persist = Vec::new();
 
         // Fast read-only pre-check: avoid taking the exclusive `hosting_cache.write()`
-        // lock when this disconnecting client holds no subscriptions at all.
-        let has_any = self
-            .client_subscriptions
-            .iter()
-            .any(|entry| entry.value().clients.contains(&client_id));
+        // lock when this client holds no matching subscription at all.
+        let has_any = match only {
+            Some(id) => self
+                .client_subscriptions
+                .get(id)
+                .is_some_and(|entry| holds(id, entry.value())),
+            None => self
+                .client_subscriptions
+                .iter()
+                .any(|entry| holds(entry.key(), entry.value())),
+        };
         if has_any {
             // Hold `hosting_cache.write()` across the batch subscription
             // removal, in-memory abandonment, and Tier-0 cap hold (strictly
@@ -2908,23 +2980,32 @@ impl HostingManager {
             // mid-loop.
             let mut cache = self.hosting_cache.write();
 
-            // Find all contracts where this client is subscribed (sorted for
-            // deterministic output order).
-            let mut instance_ids_with_client: Vec<ContractInstanceId> = self
-                .client_subscriptions
-                .iter()
-                .filter(|entry| entry.value().clients.contains(&client_id))
-                .map(|entry| *entry.key())
-                .collect();
+            // Find all matching contracts where this client is subscribed
+            // (sorted for deterministic output order).
+            let mut instance_ids_with_client: Vec<ContractInstanceId> = match only {
+                Some(id) => self
+                    .client_subscriptions
+                    .get(id)
+                    .filter(|entry| holds(id, entry.value()))
+                    .map(|_| vec![*id])
+                    .unwrap_or_default(),
+                None => self
+                    .client_subscriptions
+                    .iter()
+                    .filter(|entry| holds(entry.key(), entry.value()))
+                    .map(|entry| *entry.key())
+                    .collect(),
+            };
             instance_ids_with_client.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
 
             if !instance_ids_with_client.is_empty() {
+                removed = instance_ids_with_client.len();
                 for instance_id in &instance_ids_with_client {
                     self.remove_client_subscription(instance_id, client_id);
                 }
 
-                // Resolve full `ContractKey`s only for the disconnected client's
-                // affected instance IDs (bounded by `instance_ids_with_client.len()`,
+                // Resolve full `ContractKey`s only for the client's affected
+                // instance IDs (bounded by `instance_ids_with_client.len()`,
                 // stopping early once every ID is matched).
                 let wanted: std::collections::HashSet<ContractInstanceId> =
                     instance_ids_with_client.iter().copied().collect();
@@ -2979,13 +3060,7 @@ impl HostingManager {
             self.persist_last_access_ms(contract, None, None);
         }
 
-        debug!(
-            %client_id,
-            affected_count = affected_contracts.len(),
-            "remove_client_from_all_subscriptions: removed"
-        );
-
-        ClientDisconnectResult { affected_contracts }
+        (removed, affected_contracts)
     }
 
     // =========================================================================
@@ -7129,6 +7204,57 @@ mod tests {
             !manager.should_unsubscribe_upstream(&contract_b),
             "Contract with downstream subscribers should NOT trigger unsubscribe"
         );
+    }
+
+    /// A client's single-contract unsubscribe (#6685) removes that one
+    /// subscription, reports it, and leaves the client's other contracts and
+    /// other clients alone, without marking the client disconnected.
+    #[test]
+    fn test_client_unsubscribe_removes_one_contract_only() {
+        let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+        let contract_a = make_contract_key(10);
+        let contract_b = make_contract_key(20);
+        let client = crate::client_events::ClientId::next();
+        let other = crate::client_events::ClientId::next();
+
+        manager.subscribe(contract_a);
+        manager.subscribe(contract_b);
+        manager.add_client_subscription(contract_a.id(), client);
+        manager.add_client_subscription(contract_b.id(), client);
+        manager.add_client_subscription(contract_b.id(), other);
+
+        // A: the client is the only local subscriber.
+        let result = manager.remove_client_from_contract(contract_a.id(), client);
+        assert!(result.was_subscribed);
+        assert_eq!(result.contract, Some(contract_a));
+        assert!(!manager.has_client_subscriptions(contract_a.id()));
+        assert!(
+            manager.should_unsubscribe_upstream(&contract_a),
+            "no local or downstream interest remains in A"
+        );
+        assert!(
+            manager
+                .client_subscriptions
+                .get(contract_b.id())
+                .is_some_and(|s| s.clients.contains(&client)),
+            "the client's other subscription is untouched"
+        );
+        assert!(
+            !manager.is_client_disconnected(client),
+            "an unsubscribe is not a disconnect"
+        );
+
+        // A again: nothing to remove, and no key to release interest for.
+        let again = manager.remove_client_from_contract(contract_a.id(), client);
+        assert!(!again.was_subscribed);
+        assert_eq!(again.contract, None);
+
+        // B: another client still holds it, so it stays in use.
+        let result = manager.remove_client_from_contract(contract_b.id(), client);
+        assert!(result.was_subscribed);
+        assert_eq!(result.contract, Some(contract_b));
+        assert!(manager.has_client_subscriptions(contract_b.id()));
+        assert!(!manager.should_unsubscribe_upstream(&contract_b));
     }
 
     /// Simulate downstream subscriber expiry triggering unsubscribe decisions.

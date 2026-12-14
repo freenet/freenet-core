@@ -348,6 +348,14 @@ impl ContractExecutor for Executor<Runtime> {
         self.bridged_register_contract_notifier(instance_id, cli_id, notification_ch, summary)
     }
 
+    fn remove_client_subscription(
+        &mut self,
+        instance_id: ContractInstanceId,
+        client_id: ClientId,
+    ) -> bool {
+        self.bridged_remove_client_subscription(instance_id, client_id)
+    }
+
     async fn execute_delegate_request(
         &mut self,
         req: DelegateRequest<'_>,
@@ -879,6 +887,21 @@ impl Executor<Runtime> {
                 Ok(ContractResponse::SubscribeResponse {
                     key: full_key,
                     subscribed: true,
+                }
+                .into())
+            }
+            ContractRequest::Unsubscribe { key: instance_id } => {
+                tracing::debug!(
+                    client = %cli_id,
+                    contract = %instance_id,
+                    "unsubscribing from contract"
+                );
+                // Local mode has no network subscription to tear down; the
+                // client's listener is all there is.
+                let was_subscribed = self.remove_client_subscription(instance_id, cli_id);
+                Ok(ContractResponse::UnsubscribeResponse {
+                    instance_id,
+                    was_subscribed,
                 }
                 .into())
             }

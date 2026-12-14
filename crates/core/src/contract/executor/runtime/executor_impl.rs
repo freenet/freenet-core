@@ -1681,6 +1681,39 @@ where
         Ok(())
     }
 
+    /// Standalone twin of `RuntimePool::remove_client_subscription`.
+    pub(in crate::contract::executor) fn bridged_remove_client_subscription(
+        &mut self,
+        instance_id: ContractInstanceId,
+        cli_id: ClientId,
+    ) -> bool {
+        let mut removed = false;
+        if let Some(channels) = self.update_notifications.get_mut(&instance_id) {
+            if let Ok(i) = channels.binary_search_by_key(&&cli_id, |(id, _)| id) {
+                channels.remove(i);
+                removed = true;
+            }
+            if channels.is_empty() {
+                self.update_notifications.remove(&instance_id);
+            }
+        }
+        if let Some(summaries) = self.subscriber_summaries.get_mut(&instance_id) {
+            summaries.remove(&cli_id);
+            if summaries.is_empty() {
+                self.subscriber_summaries.remove(&instance_id);
+            }
+        }
+        if removed {
+            if let Some(count) = self.client_subscription_counts.get_mut(&cli_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.client_subscription_counts.remove(&cli_id);
+                }
+            }
+        }
+        removed
+    }
+
     pub(in crate::contract::executor) async fn bridged_summarize_contract_state(
         &mut self,
         key: ContractKey,
