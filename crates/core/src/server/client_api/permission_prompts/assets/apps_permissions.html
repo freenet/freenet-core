@@ -139,9 +139,11 @@
       <div id="native"><div class="empty">Loading...</div></div>
       <h2>Location</h2>
       <p class="intro">
-        Apps you allowed to always know your location. This list is kept by this
-        browser, so it shows only what you allowed here. Revoking stops an app
-        that is using your location at once; it will ask again next time.
+        Apps you allowed to always know your location, and apps you denied in
+        the last day. This list is kept by this browser, so it shows only what
+        you chose here. Revoking stops an app that is using your location at
+        once; it will ask again next time. Clearing a Deny lets the app ask
+        again.
       </p>
       <div id="geo"><div class="empty">Loading...</div></div>
       <details class="stats">
@@ -338,22 +340,40 @@
         // shell_bridge.js). Removing the key fires a `storage` event in every
         // open shell tab, which stops that app's location at once.
         var geo = document.getElementById('geo');
+        // A Deny is kept for a day under freenet_geo_deny:<contract> as the
+        // time it was chosen. Both prefixes must match shell_bridge.js
+        // (GEO_KEY_PREFIX, GEO_DENY_PREFIX).
         var GEO_PREFIX = 'freenet_geo:';
+        var GEO_DENY_PREFIX = 'freenet_geo_deny:';
+        var GEO_DENY_MS = 24 * 60 * 60 * 1000;
         function geoKeys() {
           var keys = [];
           try {
             for (var i = 0; i < localStorage.length; i++) {
               var k = localStorage.key(i);
-              if (
-                k &&
-                k.indexOf(GEO_PREFIX) === 0 &&
-                localStorage.getItem(k) === 'granted'
-              ) {
-                keys.push(k);
+              if (!k) continue;
+              var v = localStorage.getItem(k);
+              if (k.indexOf(GEO_PREFIX) === 0 && v === 'granted') {
+                keys.push({
+                  key: k,
+                  app: k.slice(GEO_PREFIX.length),
+                  deny: false,
+                });
+              } else if (k.indexOf(GEO_DENY_PREFIX) === 0) {
+                var ts = parseInt(v, 10);
+                if (isFinite(ts) && Math.abs(Date.now() - ts) < GEO_DENY_MS) {
+                  keys.push({
+                    key: k,
+                    app: k.slice(GEO_DENY_PREFIX.length),
+                    deny: true,
+                  });
+                }
               }
             }
           } catch (e) {}
-          return keys.sort();
+          return keys.sort(function (a, b) {
+            return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+          });
         }
         function loadGeo() {
           geo.textContent = '';
@@ -361,30 +381,34 @@
           if (!keys.length) {
             var e = document.createElement('div');
             e.className = 'empty';
-            e.textContent = 'No app is allowed to always know your location.';
+            e.textContent =
+              'No app is allowed to always know your location, and none is denied.';
             geo.appendChild(e);
             return;
           }
-          keys.forEach(function (k) {
+          keys.forEach(function (entry) {
+            var k = entry.key;
             var r = document.createElement('div');
             r.className = 'row';
             var what = document.createElement('div');
             what.className = 'what';
             var line = document.createElement('div');
-            line.textContent = 'Allowed: know your location';
+            line.textContent = entry.deny
+              ? 'Denied: know your location'
+              : 'Allowed: know your location';
             var app = document.createElement('div');
             app.className = 'app';
-            app.textContent = 'Freenet app ' + k.slice(GEO_PREFIX.length);
+            app.textContent = 'Freenet app ' + entry.app;
             what.appendChild(line);
             what.appendChild(app);
             var btn = document.createElement('button');
-            btn.textContent = 'Revoke';
+            btn.textContent = entry.deny ? 'Clear' : 'Revoke';
             btn.setAttribute('data-geo-key', k);
             btn.onclick = function () {
               try {
                 localStorage.removeItem(k);
               } catch (e) {
-                showError('Could not revoke: this browser blocked storage.');
+                showError('Could not change it: this browser blocked storage.');
               }
               loadGeo();
             };
@@ -394,7 +418,12 @@
           });
         }
         window.addEventListener('storage', function (e) {
-          if (e.key === null || String(e.key).indexOf(GEO_PREFIX) === 0) {
+          var key = e.key === null ? null : String(e.key);
+          if (
+            key === null ||
+            key.indexOf(GEO_PREFIX) === 0 ||
+            key.indexOf(GEO_DENY_PREFIX) === 0
+          ) {
             loadGeo();
           }
         });

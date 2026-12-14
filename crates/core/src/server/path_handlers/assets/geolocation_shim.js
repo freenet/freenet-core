@@ -14,6 +14,14 @@
   // Nothing here is a security boundary: any script in this frame can post
   // the same messages. The shell decides what this frame gets (see the
   // geo-broker section of shell_bridge.js).
+  //
+  // Delete this when app documents get real per-app origins (#5254): the
+  // browser's own per-origin permission would then be per app.
+  //
+  // Only the app frame itself has the shell as its parent. In a page loaded
+  // top-level, or in a frame nested inside the app, there is no shell to
+  // answer, so the native API is left alone there.
+  if (window.parent === window || window.parent !== window.top) return;
   var proto =
     typeof Geolocation !== 'undefined' && Geolocation.prototype
       ? Geolocation.prototype
@@ -58,10 +66,18 @@
     return out;
   }
 
+  var DEFAULT_MESSAGES = {
+    1: 'User denied Geolocation',
+    2: 'Position unavailable',
+    3: 'Timeout expired',
+  };
   function makeError(code, message) {
     return {
       code: code,
-      message: typeof message === 'string' ? message : '',
+      message:
+        typeof message === 'string' && message
+          ? message
+          : DEFAULT_MESSAGES[code] || '',
       PERMISSION_DENIED: 1,
       POSITION_UNAVAILABLE: 2,
       TIMEOUT: 3,
@@ -121,6 +137,9 @@
     return id;
   }
 
+  // id -> resolve, for navigator.permissions.query({name: 'geolocation'}).
+  var permQueries = new Map();
+
   var shim = {
     getCurrentPosition: function (success, error, options) {
       request('get', success, error, options);
@@ -156,10 +175,62 @@
     } catch (e) {}
   }
 
+  // Apps (map libraries among them) often check the permission before
+  // asking, and turn location off if it reads 'denied', which is what the
+  // browser reports for this opaque-origin frame. Answer the geolocation
+  // query from the shell's decision: 'prompt', 'granted' or 'denied'.
+  // Every other permission name goes to the browser unchanged.
+  try {
+    var perms = navigator.permissions;
+    if (perms && typeof perms.query === 'function') {
+      var nativeQuery = perms.query.bind(perms);
+      var patchedQuery = function (descriptor) {
+        if (!descriptor || descriptor.name !== 'geolocation') {
+          return nativeQuery(descriptor);
+        }
+        return new Promise(function (resolve) {
+          var id = ++nextId;
+          permQueries.set(id, resolve);
+          post({ type: 'perm', id: id });
+        });
+      };
+      var permProto =
+        typeof Permissions !== 'undefined' && Permissions.prototype
+          ? Permissions.prototype
+          : null;
+      if (permProto) {
+        permProto.query = patchedQuery;
+      } else {
+        perms.query = patchedQuery;
+      }
+    }
+  } catch (e) {}
+
+  function makeStatus(state) {
+    return {
+      name: 'geolocation',
+      state: state,
+      onchange: null,
+      addEventListener: function () {},
+      removeEventListener: function () {},
+      dispatchEvent: function () {
+        return false;
+      },
+    };
+  }
+
   window.addEventListener('message', function (event) {
     if (event.source !== window.parent) return;
     var msg = event.data;
     if (!msg || msg.__freenet_geo__ !== true || msg.doc !== doc) return;
+    if (msg.kind === 'perm') {
+      var resolve = permQueries.get(msg.id);
+      if (!resolve) return;
+      permQueries.delete(msg.id);
+      var st = msg.state;
+      resolve(makeStatus(st === 'granted' || st === 'denied' ? st : 'prompt'));
+      return;
+    }
     var entry = pending.get(msg.id);
     if (!entry) return;
     if (entry.once) pending.delete(msg.id);
@@ -181,5 +252,17 @@
   post({ type: 'hello' });
   window.addEventListener('pagehide', function () {
     post({ type: 'bye' });
+  });
+  // Restored from the back-forward cache: the shell stopped this document's
+  // watches on `bye`, so end them here too and announce the document again.
+  window.addEventListener('pageshow', function (e) {
+    if (!e || !e.persisted) return;
+    pending.forEach(function (entry, id) {
+      if (!entry.once && entry.error) {
+        entry.error(makeError(2, 'Location watch ended'));
+      }
+      pending.delete(id);
+    });
+    post({ type: 'hello' });
   });
 })();

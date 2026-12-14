@@ -127,6 +127,61 @@ test("Deny gives PERMISSION_DENIED and is not asked again", async ({
   await expect(bar(page)).toHaveCount(0);
 });
 
+test("Deny survives a reload of the shell page", async ({ page }) => {
+  const frame = await openApp(page, shellUrl!);
+  await request(frame, "get");
+  await answer(page, "deny");
+  await expect.poll(() => results(frame)).toEqual([{ ok: false, code: 1 }]);
+  // An app can force a fresh shell page; the Deny must not reset with it.
+  await page.reload();
+  const again = await appFrame(page);
+  await request(again, "get");
+  await expect.poll(() => results(again)).toEqual([{ ok: false, code: 1 }]);
+  await expect(bar(page)).toHaveCount(0);
+});
+
+test("permissions.query reports the shell's per-app decision", async ({
+  page,
+}) => {
+  const frame = await openApp(page, shellUrl!);
+  const state = () =>
+    frame.evaluate(async () => {
+      const s = await navigator.permissions.query({ name: "geolocation" });
+      return s.state;
+    });
+  // Without the shim answering it, the opaque-origin frame reads 'denied'
+  // (or rejects), and map libraries then turn their location button off.
+  expect(await state()).toBe("prompt");
+  expect(await bar(page).count()).toBe(0);
+  await request(frame, "get");
+  await answer(page, "once");
+  await expect.poll(state).toBe("granted");
+});
+
+test("a bar uncovered by another shell bar re-arms", async ({ page }) => {
+  const frame = await openApp(page, shellUrl!);
+  await request(frame, "get");
+  await expect(bar(page)).toBeVisible();
+  await page.waitForTimeout(700);
+  // Another fixed shell bar comes and goes over the location bar, as the
+  // notification bar would. A click right after it is gone must not count.
+  await page.evaluate(() => {
+    const d = document.createElement("div");
+    d.style.position = "fixed";
+    document.body.appendChild(d);
+    document.body.removeChild(d);
+  });
+  await choice(page, "always").click();
+  await expect(bar(page)).toBeVisible();
+  await page.waitForTimeout(300);
+  expect(await results(frame)).toEqual([]);
+  // Once re-armed, a click works.
+  await page.waitForTimeout(500);
+  await choice(page, "once").click();
+  await expect(bar(page)).toHaveCount(0);
+  await expect.poll(async () => (await results(frame)).length).toBe(1);
+});
+
 test("a click arriving as the bar appears is ignored", async ({ page }) => {
   const frame = await openApp(page, shellUrl!);
   // Click "Allow once" in the same task the bar is added in, as a page timing
@@ -154,7 +209,14 @@ test("a click arriving as the bar appears is ignored", async ({ page }) => {
 test("Always is per app: another app on the same node is still asked", async ({
   page,
 }) => {
-  test.skip(!shellUrlB, "FREENET_SHELL_URL_B not set (second fixture app)");
+  // The main per-app property: never skip it silently in the harness run.
+  if (!shellUrlB) {
+    test.skip(
+      !process.env.FREENET_PLAYWRIGHT && !process.env.CI,
+      "FREENET_SHELL_URL_B not set (second fixture app)",
+    );
+    throw new Error("FREENET_SHELL_URL_B is not set");
+  }
   const frameA = await openApp(page, shellUrl!);
   await request(frameA, "get");
   await answer(page, "always");

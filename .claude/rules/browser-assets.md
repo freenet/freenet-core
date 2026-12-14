@@ -144,3 +144,23 @@ only its own contract). They are unit-tested by
 `shell_bridge_clean_urls.test.mjs` and exercised in all three engines by
 `tests/playwright/tests/custom-domain.spec.ts`. Outside clean-URL mode every
 helper returns what the shell produced before.
+
+### 8. Geolocation goes through the shell, never through `allow=`
+
+The app frame's opaque origin makes every engine refuse geolocation, whatever
+the iframe's `allow=` says (#5254), so do not "fix" it by adding `geolocation`
+there. `geolocation_shim.js` (injected into each app page) forwards
+`navigator.geolocation` and `navigator.permissions.query({name:'geolocation'})`
+to the shell, and `makeGeoBroker` (between the `geo-broker:BEGIN/END` markers
+in `shell_bridge.js`) asks the user per app and calls the real API. Keep the
+broker free of globals: everything comes in through `deps`, which is what lets
+`shell_bridge_geolocation.test.mjs` run it in Node.
+
+Consent lives in the node origin's localStorage: `freenet_geo:<contract>` is
+`granted` for "Always", and `freenet_geo_deny:<contract>` holds the time of a
+Deny (kept 24 h). `/permission/apps` (`apps_permissions.html`) reads and
+removes both prefixes directly, so a rename in one file silently breaks
+revocation in the other. Hosted nodes and custom domains never offer or read
+"Always": they have no reachable page to revoke it from. Browser coverage is
+`tests/playwright/tests/geolocation.spec.ts`, which needs the second fixture
+contract (`FREENET_SHELL_URL_B`) for the per-app test.

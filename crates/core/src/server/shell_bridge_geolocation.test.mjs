@@ -87,8 +87,16 @@ function makeStorage({ throwing = false } = {}) {
       if (throwing) throw new Error('QuotaExceededError');
       map.set(k, v);
     },
+    remove(k) {
+      if (throwing) throw new Error('SecurityError');
+      map.delete(k);
+    },
   };
 }
+
+// Shared fake clock (ms).
+const clock = { t: 1_800_000_000_000 };
+const DAY = 24 * 60 * 60 * 1000;
 
 const POS = {
   timestamp: 1700000000000,
@@ -108,22 +116,50 @@ function harness({
   hosted = false,
   storage = makeStorage(),
   geo = makeFakeGeo(),
+  hello = true,
+  now = () => clock.t,
 } = {}) {
   const posted = [];
   const prompts = [];
+  // Fake timers: the test fires them by hand.
+  const timers = new Map();
+  let nextTimer = 1;
   const broker = makeGeoBroker({
     geolocation: geo,
     storage,
     consentKey,
+    denyKey: consentKey
+      ? consentKey.replace('freenet_geo:', 'freenet_geo_deny:')
+      : null,
+    now,
     hosted,
     prompt(offerAlways, decide) {
-      prompts.push({ offerAlways, decide });
+      const p = { offerAlways, decide, closed: false };
+      prompts.push(p);
+      return () => {
+        p.closed = true;
+      };
     },
     post(m) {
       posted.push(m);
     },
+    setTimer(fn, ms) {
+      const id = nextTimer++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimer(id) {
+      timers.delete(id);
+    },
   });
-  return { broker, posted, prompts, geo, storage };
+  // The shim says hello as soon as it loads, before any request.
+  if (hello) broker.onMessage(msg('hello'));
+  function fireTimers() {
+    const all = [...timers.values()];
+    timers.clear();
+    all.forEach((t) => t.fn());
+  }
+  return { broker, posted, prompts, geo, storage, timers, fireTimers };
 }
 
 const DOC1 = 'aaaaaaaaaaaaaaaaaaaaaaaa';
@@ -216,6 +252,7 @@ function errorsTo(posted, doc) {
     'Deny: every later request denied',
   );
   // A new document of the same app in the same shell is still denied.
+  h.broker.onMessage({ __freenet_geo__: true, doc: DOC2, type: 'hello' });
   h.broker.onMessage({ __freenet_geo__: true, doc: DOC2, type: 'get', id: 1 });
   check(
     h.prompts.length === 1 && errorsTo(h.posted, DOC2).length === 1,
@@ -260,8 +297,52 @@ function errorsTo(posted, doc) {
   );
   check(
     storage.map.get('freenet_geo:AppB') === undefined,
-    'app B: nothing stored',
+    'app B: no grant stored',
   );
+  check(
+    storage.map.get('freenet_geo_deny:AppB') === String(clock.t),
+    "app B's Deny is kept",
+  );
+  const a3 = harness({ storage, geo, consentKey: 'freenet_geo:AppA' });
+  a3.broker.onMessage(msg('get', { id: 1 }));
+  check(a3.prompts.length === 0, "app B's Deny does not affect app A");
+}
+
+// --- 4b. Deny survives a reload, for a day ---------------------------------
+{
+  const storage = makeStorage();
+  const h = harness({ storage });
+  h.broker.onMessage(msg('get', { id: 1 }));
+  h.prompts[0].decide('deny');
+  // The app forces a fresh shell page (reload, or a navigate to its own key
+  // under another spelling): no bar, still denied.
+  const h2 = harness({ storage });
+  h2.broker.onMessage(msg('get', { id: 1 }));
+  h2.broker.onMessage(msg('watch', { id: 2 }));
+  check(
+    h2.prompts.length === 0 &&
+      errorsTo(h2.posted, DOC1).length === 2 &&
+      errorsTo(h2.posted, DOC1).every((m) => m.error.code === 1),
+    'Deny survives a reload: no bar, PERMISSION_DENIED',
+  );
+  // A day later the app may ask again.
+  const later = clock.t + DAY + 1;
+  const h3 = harness({ storage, now: () => later });
+  h3.broker.onMessage(msg('get', { id: 1 }));
+  check(h3.prompts.length === 1, 'a Deny older than a day lets the app ask');
+  // Cleared on the permissions page (key removed): asks again.
+  storage.map.delete('freenet_geo_deny:AppA');
+  const h4 = harness({ storage });
+  h4.broker.onMessage(msg('get', { id: 1 }));
+  check(h4.prompts.length === 1, 'a cleared Deny lets the app ask');
+  // Hosted mode keeps a Deny too (it only withholds Always).
+  const hs = makeStorage();
+  const h5 = harness({ storage: hs, hosted: true });
+  h5.broker.onMessage(msg('get', { id: 1 }));
+  h5.prompts[0].decide('deny');
+  const h6 = harness({ storage: hs, hosted: true });
+  h6.broker.onMessage(msg('get', { id: 1 }));
+  check(h6.prompts.length === 0, 'hosted: Deny survives a reload');
 }
 
 // --- 5. Hosted mode: no Always, stored grant ignored -----------------------
@@ -294,6 +375,12 @@ function errorsTo(posted, doc) {
   check(
     h2.prompts.length === 1 && h2.geo.gets.length === 0,
     'throwing storage: next page asks again (no grant leaked)',
+  );
+  h2.prompts[0].decide('deny');
+  h2.broker.onMessage(msg('get', { id: 2 }));
+  check(
+    h2.prompts.length === 1 && h2.geo.gets.length === 0,
+    'throwing storage: Deny still holds for the page',
   );
 }
 {
@@ -354,10 +441,16 @@ function errorsTo(posted, doc) {
     h.broker.watchCount() === 0 && h.geo.cleared.length === 2,
     'bye: all watches cleared',
   );
+  // After bye the document is gone: its later requests are ignored.
+  h.broker.onMessage(msg('watch', { id: 3 }));
+  check(
+    h.broker.watchCount() === 0 && h.posted.length === 0,
+    'requests after bye are ignored',
+  );
   // A bye from some other document does nothing.
+  h.broker.onMessage(msg('hello'));
   h.broker.onMessage(msg('watch', { id: 3 }));
   h.broker.onMessage({ __freenet_geo__: true, doc: DOC2, type: 'bye' });
-  // DOC2 bye is not the current doc (DOC1 re-adopted by the watch).
   check(h.broker.watchCount() === 1, "another document's bye is ignored");
 }
 {
@@ -365,10 +458,46 @@ function errorsTo(posted, doc) {
   const h = harness();
   h.broker.onMessage(msg('get', { id: 1 }));
   h.broker.onMessage({ __freenet_geo__: true, doc: DOC2, type: 'hello' });
+  check(
+    h.prompts[0].closed === true,
+    'the bar of a replaced document is removed',
+  );
   h.prompts[0].decide('once');
   check(
     h.geo.gets.length === 0 && h.posted.length === 0,
     'queued request of a replaced document is not served',
+  );
+  // The removed bar granted nothing: the new document is asked afresh.
+  h.broker.onMessage({ __freenet_geo__: true, doc: DOC2, type: 'get', id: 1 });
+  check(
+    h.prompts.length === 2 && h.geo.gets.length === 0,
+    "a click on a replaced document's bar grants nothing",
+  );
+}
+{
+  // bye while the bar is open removes the bar too.
+  const h = harness();
+  h.broker.onMessage(msg('get', { id: 1 }));
+  h.broker.onMessage(msg('bye'));
+  check(h.prompts[0].closed === true, 'bye removes an open bar');
+}
+{
+  // A late message from a replaced document cannot take the frame back.
+  const storage = makeStorage();
+  storage.map.set('freenet_geo:AppA', 'granted');
+  const h = harness({ storage });
+  h.broker.onMessage({ __freenet_geo__: true, doc: DOC2, type: 'hello' });
+  h.broker.onMessage({
+    __freenet_geo__: true,
+    doc: DOC2,
+    type: 'watch',
+    id: 1,
+  });
+  h.broker.onMessage(msg('get', { id: 1 }));
+  h.broker.onMessage(msg('watch', { id: 2 }));
+  check(
+    h.broker.watchCount() === 1 && h.geo.gets.length === 0,
+    "a stale document's requests do not stop its successor's watch",
   );
 }
 
@@ -463,17 +592,21 @@ function errorsTo(posted, doc) {
       errorsTo(h.posted, DOC1)[0].id === 9,
     'the 9th watch gets an error',
   );
-  for (let i = 20; i <= 24; i++) h.broker.onMessage(msg('get', { id: i }));
-  check(h.geo.gets.length === 4, 'at most 4 position requests in flight');
+  for (let i = 20; i <= 36; i++) h.broker.onMessage(msg('get', { id: i }));
+  check(h.geo.gets.length === 16, 'at most 16 position requests in flight');
+  check(
+    errorsTo(h.posted, DOC1).some((m) => m.id === 36),
+    'the 17th request in flight gets an error',
+  );
   h.geo.gets[0].ok(POS);
-  h.broker.onMessage(msg('get', { id: 30 }));
-  check(h.geo.gets.length === 5, 'a finished request frees its slot');
+  h.broker.onMessage(msg('get', { id: 40 }));
+  check(h.geo.gets.length === 17, 'a finished request frees its slot');
   // A callback firing twice frees only one slot.
   h.geo.gets[1].ok(POS);
   h.geo.gets[1].ok(POS);
-  h.broker.onMessage(msg('get', { id: 31 }));
-  h.broker.onMessage(msg('get', { id: 32 }));
-  check(h.geo.gets.length === 6, 'a double callback does not free two slots');
+  h.broker.onMessage(msg('get', { id: 41 }));
+  h.broker.onMessage(msg('get', { id: 42 }));
+  check(h.geo.gets.length === 18, 'a double callback does not free two slots');
   // Repeating a watch id does not start a second real watch.
   h.broker.onMessage(msg('clear', { id: 1 }));
   h.broker.onMessage(msg('watch', { id: 2 }));
@@ -487,6 +620,98 @@ function errorsTo(posted, doc) {
     errorsTo(h.posted, DOC1).length === 1 &&
       errorsTo(h.posted, DOC1)[0].id === 17,
     'at most 16 requests wait for consent',
+  );
+  // Every request held behind the bar starts when the user allows.
+  h.prompts[0].decide('once');
+  check(
+    h.geo.gets.length === 16 && errorsTo(h.posted, DOC1).length === 1,
+    'Allow starts all 16 queued requests',
+  );
+}
+
+// --- 10b. A request the real API never answers ------------------------------
+{
+  const storage = makeStorage();
+  storage.map.set('freenet_geo:AppA', 'granted');
+  const h = harness({ storage });
+  for (let i = 1; i <= 16; i++) h.broker.onMessage(msg('get', { id: i }));
+  check(h.timers.size === 16, 'every request has a shell-side deadline');
+  check(
+    [...h.timers.values()].every((t) => t.ms === 600000 + 1000),
+    'no timeout given: the deadline is the 10-minute cap',
+  );
+  h.fireTimers();
+  const errs = errorsTo(h.posted, DOC1);
+  check(
+    errs.length === 16 && errs.every((m) => m.error.code === 3 && m.final),
+    'an unanswered request ends in TIMEOUT',
+  );
+  h.broker.onMessage(msg('get', { id: 20 }));
+  check(
+    h.geo.gets.length === 17,
+    'unanswered requests do not use up the limit',
+  );
+  // A late answer from the real API after the deadline is dropped.
+  h.geo.gets[0].ok(POS);
+  check(positionsTo(h.posted, DOC1).length === 0, 'a late answer is dropped');
+}
+{
+  const storage = makeStorage();
+  storage.map.set('freenet_geo:AppA', 'granted');
+  const h = harness({ storage });
+  h.broker.onMessage(msg('get', { id: 1, options: { timeout: 5000 } }));
+  check(
+    [...h.timers.values()][0].ms === 6000,
+    "the deadline follows the app's own timeout",
+  );
+  h.geo.gets[0].ok(POS);
+  check(h.timers.size === 0, 'an answered request cancels its deadline');
+}
+
+// --- 10c. A get in flight when consent is revoked ---------------------------
+{
+  const storage = makeStorage();
+  storage.map.set('freenet_geo:AppA', 'granted');
+  const h = harness({ storage });
+  h.broker.onMessage(msg('get', { id: 1 }));
+  storage.map.delete('freenet_geo:AppA');
+  h.broker.onStorage('freenet_geo:AppA');
+  h.geo.gets[0].ok(POS);
+  check(
+    positionsTo(h.posted, DOC1).length === 0 &&
+      errorsTo(h.posted, DOC1).some((m) => m.id === 1 && m.error.code === 1),
+    'revoked while in flight: PERMISSION_DENIED, not silence',
+  );
+}
+
+// --- 10d. navigator.permissions.query ----------------------------------------
+{
+  const storage = makeStorage();
+  const h = harness({ storage });
+  const perm = () =>
+    h.posted.filter((m) => m.kind === 'perm').map((m) => m.state);
+  h.broker.onMessage(msg('perm', { id: 1 }));
+  h.broker.onMessage(msg('get', { id: 2 }));
+  h.prompts[0].decide('deny');
+  h.broker.onMessage(msg('perm', { id: 3 }));
+  check(
+    perm().join() === 'prompt,denied',
+    'permission state: prompt before asking, denied after Deny',
+  );
+  check(h.prompts.length === 1, 'a permission query never shows the bar');
+  const granted = makeStorage();
+  granted.map.set('freenet_geo:AppA', 'granted');
+  const h2 = harness({ storage: granted });
+  h2.broker.onMessage(msg('perm', { id: 1 }));
+  check(
+    h2.posted.some((m) => m.kind === 'perm' && m.state === 'granted'),
+    'permission state: granted with Always',
+  );
+  const h3 = harness({ geo: null });
+  h3.broker.onMessage(msg('perm', { id: 1 }));
+  check(
+    h3.posted.some((m) => m.kind === 'perm' && m.state === 'denied'),
+    'permission state: denied with no real API',
   );
 }
 
@@ -567,7 +792,7 @@ function errorsTo(posted, doc) {
   // No geolocation API at all (e.g. an insecure http origin on the LAN).
   const h = harness({ geo: null });
   h.broker.onMessage(msg('get', { id: 1 }));
-  h.prompts[0].decide('once');
+  check(h.prompts.length === 0, 'no real API: the user is not asked');
   check(
     errorsTo(h.posted, DOC1).length === 1 && h.posted[0].error.code === 2,
     'no real API: POSITION_UNAVAILABLE',

@@ -396,11 +396,6 @@ async fn shell_smoke_via_playwright(ctx: &mut TestContext) -> TestResult {
     let ws_url = node.ws_url();
     website_publish_observed(config_home.path(), &ws_url, FIXTURE_KEY_NAME);
 
-    // A second app: the same files under another signing key, hence another
-    // contract. Only geolocation.spec.ts uses it.
-    let key_b = website_init(config_home.path(), SECOND_FIXTURE_KEY_NAME)?;
-    website_publish_observed(config_home.path(), &ws_url, SECOND_FIXTURE_KEY_NAME);
-
     // The HTTP API server shares the node's WS port. Build the shell route.
     let shell_url = format!(
         "http://{}:{}/v1/contract/web/{}/",
@@ -413,14 +408,6 @@ async fn shell_smoke_via_playwright(ctx: &mut TestContext) -> TestResult {
          publish + unpack within the deadline"
     );
     tracing::info!("shell ready at {shell_url}");
-    let shell_url_b = format!(
-        "http://{}:{}/v1/contract/web/{}/",
-        node.ip, node.ws_port, key_b
-    );
-    assert!(
-        wait_for_shell(&shell_url_b, Duration::from_secs(120)).await?,
-        "second fixture shell never became ready at {shell_url_b}"
-    );
 
     if !playwright_enabled() {
         tracing::warn!(
@@ -430,6 +417,20 @@ async fn shell_smoke_via_playwright(ctx: &mut TestContext) -> TestResult {
         );
         return Ok(());
     }
+
+    // A second app: the same files under another signing key, hence another
+    // contract. Only geolocation.spec.ts uses it, so it is published only
+    // when the browser suite runs.
+    let key_b = website_init(config_home.path(), SECOND_FIXTURE_KEY_NAME)?;
+    website_publish_observed(config_home.path(), &ws_url, SECOND_FIXTURE_KEY_NAME);
+    let shell_url_b = format!(
+        "http://{}:{}/v1/contract/web/{}/",
+        node.ip, node.ws_port, key_b
+    );
+    assert!(
+        wait_for_shell(&shell_url_b, Duration::from_secs(120)).await?,
+        "second fixture shell never became ready at {shell_url_b}"
+    );
 
     // tokio is multi-threaded here; the blocking `npx` child is fine on a
     // worker thread for a one-shot suite run.

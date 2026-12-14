@@ -340,7 +340,7 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
 
   // clean-urls:BEGIN — pure; extracted verbatim and unit-tested by
   // shell_bridge_clean_urls.test.mjs. Keep it pure (params/locals only).
-  function consentKeyFor(path) {
+  function consentKeyFor(path, prefix) {
     var m = path.match(/\/v[12]\/contract\/web\/([^/?#]+)/);
     if (!m) return null;
     // Canonicalise: percent-encoded spellings of one key (`%41` vs `A`) must
@@ -350,7 +350,7 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     try {
       seg = decodeURIComponent(seg);
     } catch (_) {}
-    return 'freenet_notify:' + seg;
+    return (prefix || 'freenet_notify:') + seg;
   }
 
   // What the address bar shows for a same-contract page. Unchanged outside
@@ -1234,20 +1234,33 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   //
   // deps: {
   //   geolocation: the real navigator.geolocation, or null,
-  //   storage: { get(key), set(key, value) } (may throw),
+  //   storage: { get(key), set(key, value), remove(key) } (may throw),
   //   consentKey: 'freenet_geo:<contract>' or null (no contract: always deny),
+  //   denyKey: 'freenet_geo_deny:<contract>' (when the user last chose Deny),
+  //   now: function () returning the time in ms,
   //   hosted: true on a hosted node ("Always" is not offered there: hosted
   //     nodes have no page to revoke it from),
-  //   prompt: function (offerAlways, decide) shows the consent bar and calls
-  //     decide('once' | 'always' | 'deny') exactly once,
+  //   prompt: function (offerAlways, decide) shows the consent bar, calls
+  //     decide('once' | 'always' | 'deny') at most once, and returns a
+  //     function that removes the bar unanswered,
   //   post: function (msg) sends msg to the app frame,
+  //   setTimer / clearTimer: setTimeout / clearTimeout (injected for tests),
   // }
+  //
+  // "once" lasts for this shell page (the tab, until it is reloaded or leaves
+  // the app), like a browser's "Allow this time"; the bar says so.
   function makeGeoBroker(deps) {
     var MAX_WATCHES = 8;
-    var MAX_GETS_IN_FLIGHT = 4;
+    // Equal to MAX_QUEUED, so every request held behind the bar can start
+    // when the user allows.
+    var MAX_GETS_IN_FLIGHT = 16;
     var MAX_QUEUED = 16;
     var MAX_TIMEOUT_MS = 10 * 60 * 1000;
     var DOC_RE = /^[0-9a-zA-Z]{8,64}$/;
+    // A Deny is kept this long, so an app that forces a reload (or the user
+    // pressing F5) does not bring the bar straight back. Same span as the
+    // notification bar's "Not now".
+    var DENY_MS = 24 * 60 * 60 * 1000;
 
     var currentDoc = null;
     // 'once' | 'deny' | null, for the life of this shell page. A Deny is
@@ -1258,6 +1271,8 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     // window, storage disabled): honoured for this page only.
     var alwaysThisPage = false;
     var promptOpen = false;
+    // Removes the bar unanswered (returned by deps.prompt).
+    var closePrompt = null;
     var queue = [];
     var watches = new Map(); // id -> realId (ids are per currentDoc)
     var getsInFlight = 0;
@@ -1271,10 +1286,20 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       }
     }
 
+    function storedDeny() {
+      if (!deps.denyKey) return false;
+      try {
+        var ts = parseInt(deps.storage.get(deps.denyKey), 10);
+        return isFinite(ts) && Math.abs(deps.now() - ts) < DENY_MS;
+      } catch (e) {
+        return false;
+      }
+    }
+
     // 'allow' | 'deny' | 'ask'
     function decision() {
       if (!deps.consentKey) return 'deny';
-      if (session === 'deny') return 'deny';
+      if (session === 'deny' || storedDeny()) return 'deny';
       if (session === 'once' || alwaysThisPage || storedAlways()) {
         return 'allow';
       }
@@ -1358,16 +1383,35 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
         }
         getsInFlight++;
         var settled = false;
+        var timer = null;
         var settle = function () {
           if (settled) return false;
           settled = true;
           getsInFlight--;
+          if (timer !== null) deps.clearTimer(timer);
           return true;
         };
+        // The real API may never call back (a dismissed browser prompt, no
+        // location provider, no timeout given). The shell's own deadline
+        // frees the slot and tells the app, so a stuck request cannot use
+        // up the cap for the rest of the page.
+        var deadline =
+          typeof req.options.timeout === 'number'
+            ? req.options.timeout
+            : MAX_TIMEOUT_MS;
+        timer = deps.setTimer(function () {
+          timer = null;
+          if (!settle() || doc !== currentDoc) return;
+          sendError(doc, id, 3, 'Timeout expired', true);
+        }, deadline + 1000);
         try {
           deps.geolocation.getCurrentPosition(
             function (p) {
-              if (!settle() || !live(doc)) return;
+              if (!settle() || doc !== currentDoc) return;
+              if (decision() !== 'allow') {
+                sendError(doc, id, 1, 'Location access was revoked.', true);
+                return;
+              }
               deps.post({
                 __freenet_geo__: true,
                 doc: doc,
@@ -1437,6 +1481,7 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     function decide(choice) {
       if (!promptOpen) return;
       promptOpen = false;
+      closePrompt = null;
       if (choice === 'always' && !deps.hosted && deps.consentKey) {
         var kept = false;
         try {
@@ -1448,6 +1493,9 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
         session = 'once';
       } else {
         session = 'deny';
+        try {
+          if (deps.denyKey) deps.storage.set(deps.denyKey, String(deps.now()));
+        } catch (e) {}
       }
       var pending = queue;
       queue = [];
@@ -1458,13 +1506,30 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       });
     }
 
+    // The document that asked is gone, so nothing is waiting on the bar:
+    // remove it rather than let a later click grant for nobody.
+    function dropQueue() {
+      queue = [];
+      if (promptOpen) {
+        promptOpen = false;
+        var close = closePrompt;
+        closePrompt = null;
+        if (close) close();
+      }
+    }
+
     function adoptDoc(doc) {
       if (doc === currentDoc) return;
-      // Only one document is in the frame at a time, so a new one speaking
-      // means the previous one is gone: end everything it started.
+      // Only one document is in the frame at a time, so a new one saying
+      // hello means the previous one is gone: end everything it started.
       stopAll();
-      queue = [];
+      dropQueue();
       currentDoc = doc;
+    }
+
+    function permissionState() {
+      var d = decision();
+      return d === 'allow' ? 'granted' : d === 'deny' ? 'denied' : 'prompt';
     }
 
     function onMessage(msg) {
@@ -1480,7 +1545,7 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       if (type === 'bye') {
         if (doc === currentDoc) {
           stopAll();
-          queue = [];
+          dropQueue();
           currentDoc = null;
         }
         return;
@@ -1497,8 +1562,26 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
         });
         return;
       }
+      // Only the document that said hello last may act. A late message from
+      // a replaced document must not take the frame back from its successor.
+      if (doc !== currentDoc) return;
+      if (type === 'perm') {
+        // navigator.permissions.query({name: 'geolocation'}) in the frame.
+        deps.post({
+          __freenet_geo__: true,
+          doc: doc,
+          id: id,
+          kind: 'perm',
+          state: deps.geolocation ? permissionState() : 'denied',
+        });
+        return;
+      }
       if (type !== 'get' && type !== 'watch') return;
-      adoptDoc(doc);
+      if (!deps.geolocation) {
+        // No real API (e.g. an insecure http origin): say so without asking.
+        sendError(doc, id, 2, 'Location is not available.', true);
+        return;
+      }
       var req = {
         type: type,
         doc: doc,
@@ -1518,7 +1601,7 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
         queue.push(req);
         if (!promptOpen) {
           promptOpen = true;
-          deps.prompt(!deps.hosted, decide);
+          closePrompt = deps.prompt(!deps.hosted, decide) || null;
         }
       }
     }
@@ -1577,11 +1660,15 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     who.style.cssText =
       'font:12px/1.3 monospace;color:#9aa4b2;word-break:break-all;';
     var key = geoConsentKey();
-    var appId = key ? key.slice('freenet_geo:'.length) : '?';
+    var appId = key ? key.slice(GEO_KEY_PREFIX.length) : '?';
     who.textContent =
       'Freenet app ' +
       (appId.length > 20 ? appId.slice(0, 8) + '...' + appId.slice(-8) : appId);
-    var title = (document.title || '').slice(0, 64);
+    // Quotes are dropped so a title cannot close the quote and append text
+    // that reads as the shell's own.
+    var title = (document.title || '')
+      .replace(/["\u201c\u201d]/g, '')
+      .slice(0, 64);
     if (title && title !== 'Freenet') {
       // The title is set by the app itself, so it is labelled as its claim.
       who.textContent += ' - calls itself "' + title + '"';
@@ -1590,8 +1677,45 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     text.appendChild(who);
     bar.appendChild(text);
 
-    var shownAt = Date.now();
+    var armedAt = Date.now() + GEO_PROMPT_ARM_MS;
     var done = false;
+    // Re-arm whenever something else may have covered or uncovered the bar:
+    // another shell bar (the notification bar sits in the same place) added
+    // or removed, or the tab coming back into view. Otherwise an app could
+    // show the bar under another one, and the click that dismisses the top
+    // bar would be followed by one on an already-armed button.
+    function rearm() {
+      armedAt = Date.now() + GEO_PROMPT_ARM_MS;
+    }
+    // Only a fixed-position element (a shell bar) can cover this one.
+    function isOverlay(n) {
+      return n !== bar && n.nodeType === 1 && n.style.position === 'fixed';
+    }
+    var observer = null;
+    try {
+      observer = new MutationObserver(function (records) {
+        for (var i = 0; i < records.length; i++) {
+          var r = records[i];
+          var nodes = Array.prototype.slice
+            .call(r.addedNodes)
+            .concat(Array.prototype.slice.call(r.removedNodes));
+          if (nodes.some(isOverlay)) {
+            rearm();
+            return;
+          }
+        }
+      });
+      observer.observe(document.body, { childList: true });
+    } catch (e) {}
+    document.addEventListener('visibilitychange', rearm);
+    function close() {
+      done = true;
+      if (observer) observer.disconnect();
+      document.removeEventListener('visibilitychange', rearm);
+      try {
+        document.body.removeChild(bar);
+      } catch (e) {}
+    }
     function button(label, choice, primary) {
       var b = document.createElement('button');
       b.textContent = label;
@@ -1602,46 +1726,81 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
         (primary
           ? 'background:#2e65a0;color:#fff;font-weight:600;'
           : 'background:transparent;color:#9aa4b2;');
-      b.addEventListener('click', function () {
-        if (done || Date.now() - shownAt < GEO_PROMPT_ARM_MS) return;
-        done = true;
-        try {
-          document.body.removeChild(bar);
-        } catch (e) {}
+      // A pointer click counts only if the press itself started after the
+      // bar was armed, so a click already in progress when an app makes the
+      // bar appear under the pointer cannot land on a button. A keyboard
+      // activation (detail 0) needs only the bar to be armed.
+      var pressedAt = 0;
+      b.addEventListener('pointerdown', function () {
+        pressedAt = Date.now();
+      });
+      b.addEventListener('click', function (ev) {
+        var now = Date.now();
+        if (done || now < armedAt) return;
+        if (ev && ev.detail > 0 && pressedAt < armedAt) return;
+        close();
         decide(choice);
       });
       bar.appendChild(b);
     }
-    button('Allow once', 'once', !offerAlways);
-    if (offerAlways) button('Always allow this app', 'always', true);
+    button('Allow while this tab is open', 'once', true);
+    if (offerAlways) button('Always allow this app', 'always', false);
     button('Deny', 'deny', false);
     document.body.appendChild(bar);
+    return close;
   }
 
   // Version-less per-contract key, from the same trusted path as the
-  // notification consent key but under its own prefix.
+  // notification consent key (contractConsentKey) but under its own prefix.
+  // apps_permissions.html lists and revokes keys with this prefix: keep the
+  // two in step.
+  var GEO_KEY_PREFIX = 'freenet_geo:';
+  var GEO_DENY_PREFIX = 'freenet_geo_deny:';
   function geoConsentKey() {
-    var k = contractConsentKey();
-    return k ? 'freenet_geo:' + k.slice('freenet_notify:'.length) : null;
+    var path = CLEAN_URLS
+      ? (iframe && iframe.getAttribute('data-src')) || ''
+      : location.pathname;
+    return consentKeyFor(path, GEO_KEY_PREFIX);
   }
 
   var geoBroker = makeGeoBroker({
+    // Without a secure context the real API exists but always fails, so the
+    // broker answers POSITION_UNAVAILABLE without showing the bar.
     geolocation:
-      typeof navigator !== 'undefined' && navigator.geolocation
+      window.isSecureContext && navigator.geolocation
         ? navigator.geolocation
         : null,
     storage: {
       get: function (k) {
         return localStorage.getItem(k);
       },
+      remove: function (k) {
+        localStorage.removeItem(k);
+      },
       set: function (k, v) {
         localStorage.setItem(k, v);
       },
     },
     consentKey: geoConsentKey(),
-    hosted: hostedMode === true,
+    denyKey: (function () {
+      var k = geoConsentKey();
+      return k ? GEO_DENY_PREFIX + k.slice(GEO_KEY_PREFIX.length) : null;
+    })(),
+    now: function () {
+      return Date.now();
+    },
+    // A custom domain (clean-URL mode) is treated like a hosted node: its
+    // grants would live in that domain's storage, which the node's
+    // /permission/apps page cannot see or revoke.
+    hosted: hostedMode === true || CLEAN_URLS,
     prompt: showGeoPrompt,
     post: sendToIframe,
+    setTimer: function (fn, ms) {
+      return setTimeout(fn, ms);
+    },
+    clearTimer: function (t) {
+      clearTimeout(t);
+    },
   });
   window.addEventListener('storage', function (e) {
     geoBroker.onStorage(e.key);
