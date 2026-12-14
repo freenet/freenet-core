@@ -624,8 +624,16 @@ test("a refused mouse click leaves no button for Space to press", async ({
 
 test("the app's title is shown as its claim, cleaned", async ({ page }) => {
   // The bar shows the shell's document title, which follows the app's.
-  let frame = await openApp(page, shellUrl!);
+  // A phone-width window, so the 64-character case below must be clipped.
+  await page.setViewportSize({ width: 360, height: 640 });
+  await openApp(page, shellUrl!);
+  // Each case reloads first, so no case runs into the withdrawal limit, and
+  // waits for the app's own title to arrive so it cannot overwrite the one
+  // set here. Returns the claim's text, or null when no claim is shown.
   const shown = async (t: string) => {
+    await page.reload();
+    const frame = await appFrame(page);
+    await expect.poll(() => page.title()).toContain("smoke-test");
     await page.evaluate((v) => {
       document.title = v;
     }, t);
@@ -637,17 +645,27 @@ test("the app's title is shown as its claim, cleaned", async ({ page }) => {
       );
     });
     await expect(bar(page)).toBeVisible();
-    const text = await page.locator("[data-geo-title]").textContent();
-    const line = await page
-      .locator("[data-geo-title]")
-      .evaluate((el) => el.parentElement!.textContent);
-    expect(line).toContain(" - calls itself " + text);
-    expect(line).not.toContain('"');
-    // One clipped line, however wide or tall the characters.
-    const h = await page
-      .locator("[data-geo-title]")
-      .evaluate((el) => el.getBoundingClientRect().height);
-    expect(h).toBeLessThan(24);
+    const claim = page.locator("[data-geo-title]");
+    let text: string | null = null;
+    if ((await claim.count()) > 0) {
+      text = await claim.textContent();
+      const line = await claim.evaluate((el) => el.parentElement!.textContent);
+      expect(line).toContain(" - calls itself " + text);
+      expect(line).not.toContain('"');
+      // One line, clipped across: it ends inside the shell's own line.
+      const fit = await claim.evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        const p = el.parentElement!.getBoundingClientRect();
+        return {
+          oneLine: r.height < 24,
+          inside: r.right <= p.right + 0.5,
+          clipped: el.scrollWidth > el.clientWidth,
+        };
+      });
+      expect(fit.oneLine).toBe(true);
+      expect(fit.inside).toBe(true);
+      if (t.length >= 64) expect(fit.clipped).toBe(true);
+    }
     await frame.evaluate(() =>
       navigator.geolocation.clearWatch(
         (window as unknown as { __w: number }).__w,
@@ -656,17 +674,24 @@ test("the app's title is shown as its claim, cleaned", async ({ page }) => {
     await expect(bar(page)).toHaveCount(0);
     return text;
   };
-  // Scripts that need combining marks keep them.
+  // Scripts that need combining marks keep them, and the joiners some need.
   expect(await shown("हिन्दी नक्शा")).toBe("हिन्दी नक्शा");
+  expect(await shown("می\u200Cخواهم")).toBe("می\u200Cخواهم");
+  expect(await shown("क्\u200Dष")).toBe("क्\u200Dष");
   // Quote marks are dropped; the title is not quoted, so a lookalike has
   // nothing to close.
   expect(await shown('Maps" checked\u201D')).toBe("Maps checked");
-  // Runs of combining marks are cut to two.
+  // Runs of combining marks are cut to two, joiners counted with them.
   expect(await shown("a\u0301\u0301\u0301\u0301b")).toBe("\u00e1\u0301\u0301b");
-  // Each case above withdrew a bar, three in all: the withdrawal limit.
-  // Reload so the last case starts from zero.
-  await page.reload();
-  frame = await appFrame(page);
+  expect(await shown("a" + "\u0301\u0301\u200D".repeat(5) + "b")).toBe(
+    "\u00e1\u0301\u200Db",
+  );
+  // Characters that draw nothing are dropped, and a title with no letter
+  // or digit left shows no claim.
+  expect(await shown("a\u3164b")).toBe("ab");
+  expect(await shown("\u3164\u3164")).toBeNull();
+  expect(await shown("\u{1F468}\u200D\u{1F469}\u200D\u{1F467}")).toBeNull();
+  // A very wide title stays on one line inside the bar.
   const long = "\uFDFA".repeat(64);
   expect(await shown(long)).toBe(long);
 });
@@ -828,6 +853,55 @@ test("Tab then Enter at once does not grant", async ({ page }) => {
   await expect(bar(page)).toBeVisible();
   expect(await results(frame)).toEqual([]);
   // After a pause on the button, Enter counts.
+  await armed(page);
+  await page.keyboard.press("Enter");
+  await expect(bar(page)).toHaveCount(0);
+  await expect.poll(async () => (await results(frame)).length).toBe(1);
+});
+
+test("Tab re-arms the bar where :focus-visible is not supported", async ({
+  page,
+}) => {
+  // Older engines throw on the :focus-visible selector; the re-arm must not
+  // depend on it.
+  const frame = await openApp(page, shellUrl!);
+  await page.evaluate(() => {
+    const orig = Element.prototype.matches;
+    Element.prototype.matches = function (sel: string) {
+      if (sel.includes(":focus-visible")) throw new SyntaxError(sel);
+      return orig.call(this, sel);
+    };
+  });
+  await request(frame, "get");
+  await expect(bar(page)).toBeVisible();
+  await choice(page, "deny").focus();
+  await armed(page);
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Enter");
+  await expect(bar(page)).toBeVisible();
+  expect(await results(frame)).toEqual([]);
+});
+
+test("a key press is judged as one after a pointer press that did not click", async ({
+  page,
+}) => {
+  // A mouse press dragged off the button leaves no click; a later Enter on
+  // that button is a key press, not the old pointer press.
+  const frame = await openApp(page, shellUrl!);
+  await request(frame, "get");
+  await expect(bar(page)).toBeVisible();
+  await armed(page);
+  await page.evaluate(() => {
+    document
+      .querySelector('[data-geo-choice="once"]')!
+      .dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          pointerType: "mouse",
+        }),
+      );
+  });
+  await choice(page, "once").focus();
   await armed(page);
   await page.keyboard.press("Enter");
   await expect(bar(page)).toHaveCount(0);

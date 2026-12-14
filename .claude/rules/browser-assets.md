@@ -179,7 +179,8 @@ The bar's click guards: the wait starts two animation frames after it is added
 and every press is judged by its input timestamp; it re-arms on shell overlays
 (added, removed, shown or hidden), visibility, window or viewport resize,
 focus returning to the window (polled, since focus is usually in the app
-frame), keyboard focus arriving on a button (`:focus-visible`), fullscreen
+frame), focus arriving on a button (any focus: a mouse press never gives
+it), fullscreen
 changes, early presses and repeating keys; no click counts while fullscreen; a
 mouse press needs pointer movement inside the bar since it last armed, at least
 250 ms before the press; a keyboard click needs its keydown after arming; a
@@ -189,16 +190,18 @@ refused click cannot leave a focused button for a later Space or Enter. A
 refused click says why in `[data-geo-hint]`, drawn above the bar so the buttons
 never move. All are browser-tested and mutation-checked. Do not add a shell
 widget that is `position: fixed` and animates by style or class while the bar
-is up: each change re-arms it. Known residual: touch has no hover, so a popup
-or picker that closes under a finger is not caught. Add a guard only for a gap
+is up: each change re-arms it. Known residual: touch and pen are not held to
+the movement rule, so a popup or picker that closes under a finger or a
+hovering pen is not caught. Add a guard only for a gap
 that grants consent outright (the keyboard-focus re-arm and the mouse focus
 rule each closed one); any other gap in the click timing is recorded here as a
 residual.
 
-The app's title is shown as its claim in its own span, unquoted, on one
-clipped line, with letters, marks (cut to two in a row), digits, plain
-punctuation and ZWNJ/ZWJ kept; Hangul fillers, which draw nothing, are
-dropped.
+The app's title is shown as its claim in its own span, unquoted, on one line
+clipped across (not up and down, so marks are drawn), with letters, marks,
+digits, plain punctuation and ZWNJ/ZWJ kept; runs of marks and joiners
+together are cut to two; Hangul fillers are dropped; a title with no letter
+or digit left shows no claim.
 
 The shell's "granted" is its own per-app consent; the browser may still show
 its own prompt for the node origin, and `permissions.query` returns a snapshot

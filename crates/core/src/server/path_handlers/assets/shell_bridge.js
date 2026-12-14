@@ -1350,7 +1350,10 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       if (session === 'once' || alwaysThisPage) return 'allow';
       if (storedDeny()) return 'deny';
       if (storedAlways()) return 'allow';
-      if (throttled && deps.now() - lastWithdrawnAt >= WITHDRAW_FORGET_MS) {
+      if (
+        throttled &&
+        Math.abs(deps.now() - lastWithdrawnAt) >= WITHDRAW_FORGET_MS
+      ) {
         unthrottle();
       }
       if (throttled) return 'throttled';
@@ -1594,7 +1597,7 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       if (promptOpen) {
         promptOpen = false;
         var t = deps.now();
-        if (t - lastWithdrawnAt >= WITHDRAW_FORGET_MS) unthrottle();
+        if (Math.abs(t - lastWithdrawnAt) >= WITHDRAW_FORGET_MS) unthrottle();
         lastWithdrawnAt = t;
         quickWithdrawn++;
         if (t - promptShownAt >= WITHDRAW_MIN_MS) withdrawn++;
@@ -1806,34 +1809,39 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       'Freenet app ' +
       (appId.length > 20 ? appId.slice(0, 8) + '...' + appId.slice(-8) : appId);
     // The title is set by the app, so it is shown as its claim, in its own
-    // isolated span with its own colour and no quote marks around it (so
-    // there is no quote for a lookalike character to close; modifier
-    // letters, which round 4 removed as quote lookalikes, are kept for that
-    // reason). Letters with their marks, digits, spaces, plain punctuation
-    // and the joiners some scripts need (ZWNJ, ZWJ) are kept; Hangul
-    // fillers, which draw nothing, are not; runs of combining marks are cut
-    // to two. The span is one clipped line, so a title of very wide or
-    // tall characters cannot push the shell's own text off the screen.
+    // isolated span with its own colour and no quote marks around it, so
+    // there is no quote for a lookalike character (modifier letters
+    // included) to close. Letters with their marks, digits, spaces, plain
+    // punctuation and the joiners some scripts need (ZWNJ, ZWJ) are kept;
+    // Hangul fillers, which draw nothing, are not. Runs of combining marks
+    // and joiners together are cut to two, so a joiner cannot split a pile
+    // of marks into runs that each pass. A title with no letter or digit
+    // left (only emoji, say) shows no claim. The span is one line, clipped
+    // across but not up and down, so a very wide title cannot push the
+    // shell's own text off the screen and the marks above and below a
+    // letter are still drawn.
     var title = Array.from(
       (document.title || '')
         .normalize('NFC')
         .replace(/(?!\u200C|\u200D)[^\p{L}\p{M}\p{N} .,:;!?&()'+#@/_-]/gu, '')
         .replace(/[\u115F\u1160\u3164\uFFA0]/gu, '')
-        .replace(/(\p{M}{2})\p{M}+/gu, '$1')
-        .replace(/^\p{M}+/u, ''),
+        .replace(/((?:\p{M}|\u200C|\u200D){2})(?:\p{M}|\u200C|\u200D)+/gu, '$1')
+        .replace(/^(?:\p{M}|\u200C|\u200D)+/u, '')
+        .replace(/(?:\u200C|\u200D)+$/u, ''),
     )
       .slice(0, 64)
       .join('');
-    if (title && title !== 'Freenet') {
+    if (/[\p{L}\p{N}]/u.test(title) && title !== 'Freenet') {
       who.appendChild(document.createTextNode(' - calls itself '));
       var claim = document.createElement('span');
       claim.setAttribute('data-geo-title', '');
       claim.style.cssText =
         'unicode-bidi:isolate;font-style:italic;color:#e6edf3;' +
         'background:#2d333b;border-radius:3px;padding:0 4px;' +
-        'display:inline-block;max-width:100%;max-height:1.6em;' +
-        'box-sizing:border-box;vertical-align:bottom;white-space:nowrap;' +
-        'overflow:hidden;text-overflow:ellipsis;word-break:normal;';
+        'display:inline-block;max-width:100%;box-sizing:border-box;' +
+        'vertical-align:bottom;white-space:nowrap;word-break:normal;' +
+        'text-overflow:ellipsis;overflow:hidden;' +
+        'overflow-x:clip;overflow-y:visible;';
       claim.setAttribute('dir', 'auto');
       claim.textContent = title;
       who.appendChild(claim);
@@ -2024,17 +2032,12 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       },
       true,
     );
-    // Keyboard focus arriving on a button re-arms it, so a quick
-    // "Tab, Tab, Enter" (which an app can talk a user through) does not
-    // grant: the user has to pause on the button. Focus from a mouse press
-    // is not :focus-visible and is left alone.
-    bar.addEventListener('focusin', function (ev) {
-      var t = ev.target;
-      var visible = false;
-      try {
-        visible = !!(t && t.matches && t.matches(':focus-visible'));
-      } catch (e) {}
-      if (visible) rearm();
+    // Focus arriving on a button re-arms it, so a quick "Tab, Tab, Enter"
+    // (which an app can talk a user through) does not grant: the user has
+    // to pause on the button. A mouse press never focuses a button (its
+    // mousedown is cancelled below), so this does not cost a mouse click.
+    bar.addEventListener('focusin', function () {
+      rearm();
     });
     // A mouse press counts only if the pointer moved inside the bar since
     // it was last armed, at least HOVER_MIN_MS before the press. Something

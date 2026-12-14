@@ -662,11 +662,12 @@ function errorsTo(posted, doc) {
   );
   // The ten minutes run from the LAST withdrawal: spread over the window,
   // three still count.
-  slow(5);
-  h.broker.onMessage(msg('watch', { id: 6 }));
+  h.broker.onMessage(msg('clear', { id: 5 }));
+  slow(6);
+  h.broker.onMessage(msg('watch', { id: 7 }));
   check(
-    h.prompts.length === 5 &&
-      errorsTo(h.posted, DOC1).some((m) => m.id === 6 && m.error.code === 2),
+    h.prompts.length === 6 &&
+      errorsTo(h.posted, DOC1).some((m) => m.id === 7 && m.error.code === 2),
     'a third withdrawal within ten minutes of the last throttles',
   );
 }
