@@ -663,11 +663,17 @@ test("the app's title is shown as its claim, cleaned", async ({ page }) => {
           // Overflowing text is painted past the box unless the box clips
           // it; the box itself stays inside the line either way.
           clips: getComputedStyle(el).overflowX !== "visible",
+          // ...but not up and down, where a letter's marks are drawn
+          // (an engine without overflow-x: clip falls back to hidden).
+          marksDrawn:
+            getComputedStyle(el).overflowY === "visible" ||
+            !CSS.supports("overflow-x", "clip"),
         };
       });
       expect(fit.oneLine).toBe(true);
       expect(fit.inside).toBe(true);
       expect(fit.clips).toBe(true);
+      expect(fit.marksDrawn).toBe(true);
       if (t.length >= 64) expect(fit.clipped).toBe(true);
     }
     await frame.evaluate(() =>
@@ -694,6 +700,9 @@ test("the app's title is shown as its claim, cleaned", async ({ page }) => {
   // or digit left shows no claim.
   expect(await shown("a\u3164b")).toBe("ab");
   expect(await shown("\u3164\u3164")).toBeNull();
+  // Joiners at either end join nothing and are dropped.
+  expect(await shown("ab\u200D")).toBe("ab");
+  expect(await shown("\u200Cabc")).toBe("abc");
   // Punctuation alone is not a name either.
   expect(await shown("-- !? --")).toBeNull();
   expect(await shown("\u{1F468}\u200D\u{1F469}\u200D\u{1F467}")).toBeNull();
@@ -868,8 +877,9 @@ test("Tab then Enter at once does not grant", async ({ page }) => {
 test("Tab re-arms the bar where :focus-visible is not supported", async ({
   page,
 }) => {
-  // Older engines throw on the :focus-visible selector; the re-arm must not
-  // depend on it.
+  // Older engines throw on the :focus-visible selector. The shell no longer
+  // uses it; this pins that a re-arm conditioned on it is not brought back.
+  // Otherwise the same as "Tab then Enter at once".
   const frame = await openApp(page, shellUrl!);
   await page.evaluate(() => {
     const orig = Element.prototype.matches;

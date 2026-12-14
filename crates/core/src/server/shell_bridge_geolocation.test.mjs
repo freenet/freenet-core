@@ -660,8 +660,9 @@ function errorsTo(posted, doc) {
     h.prompts.length === 5,
     'withdrawals ten minutes apart are not added together',
   );
-  // The ten minutes run from the LAST withdrawal: spread over the window,
-  // three still count.
+  // A quick withdrawal in between does not reset the count: the third
+  // slow one throttles. (That the ten minutes run from the last withdrawal
+  // is checked in the next block.)
   h.broker.onMessage(msg('clear', { id: 5 }));
   slow(6);
   h.broker.onMessage(msg('watch', { id: 7 }));
@@ -688,6 +689,43 @@ function errorsTo(posted, doc) {
     h.prompts.length === 3,
     'the ten minutes are measured from the last withdrawal, not the first',
   );
+}
+{
+  // A clock stepping backwards does not keep the app throttled for good.
+  const h = harness();
+  for (let i = 1; i <= 3; i++) {
+    h.broker.onMessage(msg('watch', { id: i }));
+    clock.t += 700;
+    h.broker.onMessage(msg('clear', { id: i }));
+  }
+  h.broker.onMessage(msg('watch', { id: 4 }));
+  check(h.prompts.length === 3, 'throttled before the clock steps back');
+  clock.t -= 20 * 60 * 1000;
+  h.broker.onMessage(msg('watch', { id: 5 }));
+  check(
+    h.prompts.length === 4,
+    'a clock stepped back ten minutes or more ends the throttle',
+  );
+  clock.t += 20 * 60 * 1000;
+}
+{
+  // ...and does not add a withdrawal after the step to the ones before it.
+  const h = harness();
+  for (let i = 1; i <= 2; i++) {
+    h.broker.onMessage(msg('watch', { id: i }));
+    clock.t += 700;
+    h.broker.onMessage(msg('clear', { id: i }));
+  }
+  clock.t -= 20 * 60 * 1000;
+  h.broker.onMessage(msg('watch', { id: 3 }));
+  clock.t += 700;
+  h.broker.onMessage(msg('clear', { id: 3 }));
+  h.broker.onMessage(msg('watch', { id: 4 }));
+  check(
+    h.prompts.length === 4,
+    'a withdrawal after the clock steps back starts a fresh count',
+  );
+  clock.t += 20 * 60 * 1000;
 }
 {
   // An answer in this tab resets the count: after Always is chosen and

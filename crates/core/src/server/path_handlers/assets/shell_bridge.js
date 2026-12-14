@@ -1826,11 +1826,11 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
         .replace(/(?!\u200C|\u200D)[^\p{L}\p{M}\p{N} .,:;!?&()'+#@/_-]/gu, '')
         .replace(/[\u115F\u1160\u3164\uFFA0]/gu, '')
         .replace(/((?:\p{M}|\u200C|\u200D){2})(?:\p{M}|\u200C|\u200D)+/gu, '$1')
-        .replace(/^(?:\p{M}|\u200C|\u200D)+/u, '')
-        .replace(/(?:\u200C|\u200D)+$/u, ''),
+        .replace(/^(?:\p{M}|\u200C|\u200D)+/u, ''),
     )
       .slice(0, 64)
-      .join('');
+      .join('')
+      .replace(/(?:\u200C|\u200D)+$/u, '');
     if (/[\p{L}\p{N}]/u.test(title) && title !== 'Freenet') {
       who.appendChild(document.createTextNode(' - calls itself '));
       var claim = document.createElement('span');
