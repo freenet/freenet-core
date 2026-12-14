@@ -3031,6 +3031,28 @@ mod tests {
     }
 
     #[test]
+    fn test_protocol_version_mismatch_text_points_to_self_update() {
+        let msg = crate::transport::TransportError::ProtocolVersionMismatch {
+            expected: "0.1.135".to_string(),
+            actual: "0.1.133".to_string(),
+        }
+        .to_string();
+        assert!(msg.contains("freenet update"), "{msg}");
+        assert!(msg.contains("https://freenet.org/"), "{msg}");
+        assert!(msg.contains("If you built Freenet from source"), "{msg}");
+        assert!(!msg.contains("cargo install --force"), "{msg}");
+        // The dashboard parses the leading lines of this text; keep them intact.
+        match classify_transport_error(&msg) {
+            FailureReason::VersionMismatch { local, gateway } => {
+                assert_eq!((local.as_str(), gateway.as_str()), ("0.1.133", "0.1.135"));
+            }
+            FailureReason::NatTraversalFailed
+            | FailureReason::Timeout
+            | FailureReason::Other(_) => panic!("expected VersionMismatch"),
+        }
+    }
+
+    #[test]
     fn test_version_mismatch_html_omits_command_for_unrecognised_text() {
         let html = version_mismatch_html("0.1.133", "1.0.0 --git https://example.invalid/x");
         assert!(!html.contains("cargo install"));
