@@ -168,7 +168,7 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
             .to_string(),
         network_status::HealthLevel::Trouble => {
             let detail = if has_version_mismatch(snap) {
-                "Version mismatch — update required"
+                "Version mismatch: this Freenet is older than the network needs. It normally updates itself; to update now, run freenet update, or download the latest from freenet.org."
             } else {
                 "Unable to connect — check firewall and network settings"
             };
