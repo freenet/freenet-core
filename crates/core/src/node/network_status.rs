@@ -3015,6 +3015,22 @@ mod tests {
     }
 
     #[test]
+    fn test_version_mismatch_html_leads_with_self_update_not_cargo() {
+        let html = version_mismatch_html("0.1.133", "0.1.135");
+        let update = html.find("freenet update").expect("names `freenet update`");
+        let cargo = html
+            .find("cargo install")
+            .expect("keeps the source-build note");
+        assert!(update < cargo, "{html}");
+        assert!(html.contains("normally updates itself"), "{html}");
+        assert!(html.contains("https://freenet.org/"), "{html}");
+        assert!(html.contains("built Freenet from source"), "{html}");
+
+        let unreadable = version_mismatch_html("0.1.133", "not a version");
+        assert!(unreadable.contains("freenet update"), "{unreadable}");
+    }
+
+    #[test]
     fn test_version_mismatch_html_omits_command_for_unrecognised_text() {
         let html = version_mismatch_html("0.1.133", "1.0.0 --git https://example.invalid/x");
         assert!(!html.contains("cargo install"));
