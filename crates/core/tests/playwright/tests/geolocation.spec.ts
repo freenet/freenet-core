@@ -660,10 +660,14 @@ test("the app's title is shown as its claim, cleaned", async ({ page }) => {
           oneLine: r.height < 24,
           inside: r.right <= p.right + 0.5,
           clipped: el.scrollWidth > el.clientWidth,
+          // Overflowing text is painted past the box unless the box clips
+          // it; the box itself stays inside the line either way.
+          clips: getComputedStyle(el).overflowX !== "visible",
         };
       });
       expect(fit.oneLine).toBe(true);
       expect(fit.inside).toBe(true);
+      expect(fit.clips).toBe(true);
       if (t.length >= 64) expect(fit.clipped).toBe(true);
     }
     await frame.evaluate(() =>
