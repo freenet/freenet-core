@@ -1152,8 +1152,8 @@ the wait. The window is bounded, not closed. A re-host from state already on
 disk also requires the contract code on disk, because a partial reclamation
 can delete the code and leave the state. This is the "manually-inlined side
 effects" row applied to hosting. The subscribe finalisers in `subscribe.rs`
-announce on their own: they register demand (`add_local_client`, a downstream
-subscriber) rather than cache hosting, so they are not cache host formation.
+announce on their own: they register demand (local interest via
+`take_subscribe_interest`, a downstream subscriber) rather than cache hosting, so they are not cache host formation.
 
 ### Audit
 

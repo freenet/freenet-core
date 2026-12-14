@@ -315,6 +315,10 @@ pub(crate) async fn run_renewal_subscribe(
         // renewal set (see rationale above). Local-only; never any wire traffic.
         if op_manager.ring.contract_in_use(&key) {
             op_manager.ring.subscribe(key);
+            // As any completed renewal does: a client registered without the
+            // clients' refcount (its own subscribe failed) gets it here.
+            // Idempotent, and a no-op with no client registered.
+            super::take_subscribe_interest(&op_manager, key, InterestOwner::Clients, true).await;
         }
         // A root has no upstream to be registered with, so a provisional
         // mark (#2524) is moot here. Left set, the lease would be due on every
@@ -619,8 +623,8 @@ async fn drive_client_subscribe_inner(
     instance_id: ContractInstanceId,
     client_tx: Transaction,
     is_renewal: bool,
-    // Who owns the local interest a completed non-renewal subscribe takes.
-    // Ignored for renewals, which take none.
+    // Who owns the local interest a completed subscribe takes. A renewal
+    // takes the clients' (idempotent) but not a delegate's.
     interest: InterestOwner,
     first_hop: Option<PeerKeyLocation>,
 ) -> Result<DriverOutcome, OpError> {

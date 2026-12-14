@@ -279,18 +279,22 @@ pub(crate) fn should_serve_local_copy(
 /// was held), and tear down the upstream subscription if nothing on this node
 /// still needs it.
 ///
+/// Returns whether the node lost local interest in `contract`. The caller
+/// tells neighbours at once, as a downstream unsubscribe does, rather than
+/// leaving them to learn it from the next interest heartbeat: the disconnect
+/// sweep batches every contract into one `ChangeInterests`, because a client
+/// can hold up to `MAX_SUBSCRIPTIONS_PER_CLIENT` and one event per contract
+/// would burst the event loop's notification channel.
+///
 /// Shared by the disconnect sweep (once per contract the client held) and a
 /// client's `Unsubscribe` (for the one contract), so the two cannot drift.
 async fn release_client_subscription(
     op_manager: &Arc<OpManager>,
     contract: &ContractKey,
     release_interest: bool,
-) {
-    if release_interest && op_manager.interest_manager.remove_local_client(contract) {
-        // Tell neighbours at once, as a downstream unsubscribe does, rather
-        // than leaving them to learn it from the next interest heartbeat.
-        crate::operations::broadcast_change_interests(op_manager, vec![], vec![*contract]).await;
-    }
+) -> bool {
+    let lost_interest =
+        release_interest && op_manager.interest_manager.remove_local_client(contract);
 
     // Send Unsubscribe upstream when no interest remains.
     // FLIP (keystone P6, #4642): the collapse decision is driven by the
@@ -317,6 +321,7 @@ async fn release_client_subscription(
             op_mgr.send_unsubscribe_upstream(&contract).await;
         });
     }
+    lost_interest
 }
 
 /// Remove everything a client's `Disconnect` is responsible for: delegate
@@ -340,9 +345,15 @@ async fn sweep_disconnected_client(op_manager: &Arc<OpManager>, client_id: Clien
     op_manager
         .client_put_admission
         .client_disconnected(client_id);
+    let mut lost_interest = Vec::new();
     for contract in &result.affected_contracts {
         let release_interest = result.released_interests.contains(contract);
-        release_client_subscription(op_manager, contract, release_interest).await;
+        if release_client_subscription(op_manager, contract, release_interest).await {
+            lost_interest.push(*contract);
+        }
+    }
+    if !lost_interest.is_empty() {
+        crate::operations::broadcast_change_interests(op_manager, vec![], lost_interest).await;
     }
     if !result.affected_contracts.is_empty() {
         tracing::debug!(
@@ -1726,7 +1737,9 @@ async fn process_open_request(
                                 } else {
                                     // Expected for HTTP web endpoint which sets subscribe=true
                                     // but has no notification channel. The subscription is
-                                    // handled at the node level, not the client level.
+                                    // handled at the node level, not the client level: no
+                                    // client is registered, so it takes no client interest
+                                    // refcount (#6685).
                                     tracing::debug!(
                                         client_id = %client_id,
                                         contract = %full_key,
@@ -2276,12 +2289,20 @@ async fn process_open_request(
                         //    contract.
                         let ring = op_manager.ring.remove_client_from_contract(&key, client_id);
                         if let Some(contract) = &ring.contract {
-                            release_client_subscription(
+                            if release_client_subscription(
                                 &op_manager,
                                 contract,
                                 ring.released_interest.is_some(),
                             )
-                            .await;
+                            .await
+                            {
+                                crate::operations::broadcast_change_interests(
+                                    &op_manager,
+                                    vec![],
+                                    vec![*contract],
+                                )
+                                .await;
+                            }
                         }
 
                         let was_subscribed = listener_removed || ring.was_subscribed;
@@ -4742,6 +4763,23 @@ mod disconnect_and_refusal_tests {
             );
         }
 
+        // Renewals complete as the clients' owner, so a registered client
+        // missing the refcount gets it (the take is idempotent).
+        let driver = include_str!("operations/subscribe/op_ctx_task.rs");
+        let start = driver
+            .find("pub(crate) async fn run_renewal_subscribe(")
+            .expect("run_renewal_subscribe exists");
+        let renewal = strip(&driver[start..start + driver[start..].find("\n}\n").expect("fn end")]);
+        assert!(
+            renewal.contains("/*is_renewal*/true,InterestOwner::Clients,"),
+            "the wire renewal must complete as the clients' owner"
+        );
+        assert!(
+            renewal
+                .contains("take_subscribe_interest(&op_manager,key,InterestOwner::Clients,true)"),
+            "the root short-circuit must take the clients' refcount too"
+        );
+
         let src = include_str!("client_events.rs");
         let prod = strip(
             &src[..src
@@ -4754,14 +4792,14 @@ mod disconnect_and_refusal_tests {
             "only release_client_subscription releases a client's interest"
         );
         assert!(prod.contains(
-            "ifrelease_interest&&op_manager.interest_manager.remove_local_client(contract)"
+            "release_interest&&op_manager.interest_manager.remove_local_client(contract);"
         ));
         assert!(prod.contains(
             "letrelease_interest=result.released_interests.contains(contract);\
-             release_client_subscription(op_manager,contract,release_interest).await;"
+             ifrelease_client_subscription(op_manager,contract,release_interest).await{"
         ));
         assert!(prod.contains(
-            "release_client_subscription(&op_manager,contract,ring.released_interest.is_some(),)"
+            "ifrelease_client_subscription(&op_manager,contract,ring.released_interest.is_some(),).await{"
         ));
 
         // Registration and `Unsubscribe` take the per-(client, contract) lock

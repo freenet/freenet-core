@@ -822,8 +822,8 @@ pub(super) async fn finalize_originator_subscribe(
     key: ContractKey,
     upstream_addr: std::net::SocketAddr,
     is_renewal: bool,
-    // Who owns the local interest a non-renewal subscribe takes; ignored for
-    // renewals.
+    // Who owns the local interest a completed subscribe takes. A renewal
+    // takes the clients' (idempotent) but not a delegate's.
     interest: InterestOwner,
     // `Some(_)` marks a directed placement nudge (`SubscribeHint`) subscribe;
     // `None` marks an ordinary subscribe. When `Some`, the body fetch is routed
@@ -975,9 +975,12 @@ pub(crate) enum InterestOwner {
     /// twice or unsubscribed before its subscribe completed, and released one
     /// it never took after a failed subscribe (#6685).
     Clients,
-    /// An executor auto-subscribe on behalf of a delegate. It takes its own
-    /// refcount, once per delegate hold (`already_subscribed` in
-    /// `contract.rs`), released with that hold.
+    /// An executor auto-subscribe (`run_executor_subscribe`). For a delegate
+    /// it takes its own refcount, once per delegate hold
+    /// (`already_subscribed` in `contract.rs`), released with that hold. The
+    /// executor's other subscribe callers (related-contract
+    /// `StateThenSubscribe`, local-mode Subscribe) also run here with no such
+    /// hold, so their refcount is never released (pre-existing).
     Delegate,
 }
 

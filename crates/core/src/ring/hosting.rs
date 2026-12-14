@@ -2767,7 +2767,8 @@ impl HostingManager {
     /// Returns `add`'s result when it ran, `None` when nothing was taken: no
     /// client is registered (it unsubscribed or disconnected before the
     /// subscribe completed, or it never registered), or the clients already
-    /// hold it.
+    /// hold it. The hold is recorded even when `add` returns `false` (the node
+    /// was already interested): the refcount was still counted.
     pub fn take_client_interest(
         &self,
         key: &ContractKey,

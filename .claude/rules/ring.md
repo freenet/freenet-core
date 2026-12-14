@@ -707,7 +707,11 @@ Concrete cases in this crate:
   ring, so keep it that way. Client interest is held once per contract,
   never once per subscribe op: take it only through
   `subscribe::take_subscribe_interest` and release only what the ring hands
-  back (`released_interests` / `released_interest` / `client_interest_count`).
+  back: `released_interests` (disconnect), `released_interest` (unsubscribe)
+  and `client_interest_count` (eviction teardown,
+  `teardown_evicted_in_use_contract`, which clears the hold with the clients).
+  The take records the hold even when `add_local_client` returns false (the
+  node was already interested): the refcount was still counted.
 
 Audit grep when adding a new method that touches multiple DashMaps:
 - Identify the primary map whose presence is the source of truth for
