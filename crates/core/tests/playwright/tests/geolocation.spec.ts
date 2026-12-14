@@ -284,6 +284,30 @@ test("the bar re-arms when fullscreen ends", async ({ page }) => {
   );
 });
 
+test("no click counts while something is fullscreen", async ({ page }) => {
+  // Fullscreen puts the app frame in the top layer, above the bar.
+  const frame = await openApp(page, shellUrl!);
+  await request(frame, "get");
+  await expect(bar(page)).toBeVisible();
+  await armed(page);
+  await page.evaluate(() =>
+    Object.defineProperty(document, "fullscreenElement", {
+      configurable: true,
+      get: () => document.body,
+    }),
+  );
+  await choice(page, "once").click();
+  await expect(bar(page)).toBeVisible();
+  expect(await results(frame)).toEqual([]);
+  await page.evaluate(() => {
+    delete (document as unknown as { fullscreenElement?: unknown })
+      .fullscreenElement;
+  });
+  await choice(page, "once").click();
+  await expect(bar(page)).toHaveCount(0);
+  await expect.poll(async () => (await results(frame)).length).toBe(1);
+});
+
 test("a press that started before the bar was armed does not count", async ({
   page,
 }) => {
