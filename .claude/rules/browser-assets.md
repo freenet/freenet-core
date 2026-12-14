@@ -167,11 +167,13 @@ page to revoke or clear either from.
 An answer given in a tab ("Allow while this tab is open" or Deny) comes before
 one stored by another tab, but a Deny being cleared (on `/permission/apps`, or
 by an Allow elsewhere) lets an open tab ask again, and revoking an Always ends
-"Allow while this tab is open" too. A bar the app removes unanswered counts as
-withdrawn: three that were up 600 ms (the arming wait), or eight of any length,
-and that page gets POSITION_UNAVAILABLE without a bar (not a Deny, nothing
-stored) until a reload, another tab's Always or cleared Deny, or ten minutes
-without a withdrawal.
+"Allow while this tab is open" too. A bar removed unanswered (the app cleared
+the request, or the page went away, whether the app or the user navigated)
+counts as withdrawn: three that were up at least 600 ms (the length of the
+arming wait), or eight of any length, and that page gets POSITION_UNAVAILABLE
+without a bar (not a Deny, nothing stored) until a reload, another tab's
+Always or cleared Deny, or ten minutes after the last withdrawal. Counts below
+the limit are forgotten after the same ten minutes.
 
 The bar's click guards: the wait starts two animation frames after it is added
 and every press is judged by its input timestamp; it re-arms on shell overlays
@@ -181,17 +183,22 @@ frame), keyboard focus arriving on a button (`:focus-visible`), fullscreen
 changes, early presses and repeating keys; no click counts while fullscreen; a
 mouse press needs pointer movement inside the bar since it last armed, at least
 250 ms before the press; a keyboard click needs its keydown after arming; a
-click with no key or pointer (assistive technology) needs only the arming. A
+click with no key or pointer (assistive technology) needs only the arming; a
+mouse press never moves focus into the bar (`mousedown` is cancelled), so a
+refused click cannot leave a focused button for a later Space or Enter. A
 refused click says why in `[data-geo-hint]`, drawn above the bar so the buttons
 never move. All are browser-tested and mutation-checked. Do not add a shell
 widget that is `position: fixed` and animates by style or class while the bar
 is up: each change re-arms it. Known residual: touch has no hover, so a popup
-or picker that closes under a finger is not caught. Stop adding guards: a new
-gap in the click timing is recorded here as a residual unless it grants
-consent outright.
+or picker that closes under a finger is not caught. Add a guard only for a gap
+that grants consent outright (the keyboard-focus re-arm and the mouse focus
+rule each closed one); any other gap in the click timing is recorded here as a
+residual.
 
-The app's title is shown as its claim in its own span, unquoted, with letters,
-marks (cut to two in a row), digits and plain punctuation kept.
+The app's title is shown as its claim in its own span, unquoted, on one
+clipped line, with letters, marks (cut to two in a row), digits, plain
+punctuation and ZWNJ/ZWJ kept; Hangul fillers, which draw nothing, are
+dropped.
 
 The shell's "granted" is its own per-app consent; the browser may still show
 its own prompt for the node origin, and `permissions.query` returns a snapshot

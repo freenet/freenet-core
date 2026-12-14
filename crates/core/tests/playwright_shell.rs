@@ -372,10 +372,13 @@ fn run_playwright_with(
 // the shell-readiness poll (up to 120s), and the Playwright suite (every spec
 // under tests/playwright/tests). Measured in CI (ubicloud-standard-8): 243s on
 // main before geolocation.spec.ts, 357s with it; a loaded workstation took
-// 581s, and the node went away under a 600s limit when a run took longer. The
-// Playwright suite itself has no overall limit (each test has 60s, each
-// expectation 20s, in playwright.config.ts); the job's own timeout is what
-// stops a run that never ends.
+// 581s, and the node went away under a 600s limit when a run took longer
+// (every later test then failed with "connection refused"), so 900s leaves room
+// for a slow runner. When the limit passes the harness stops the node, not the
+// Playwright child, which keeps running against a dead node; the Playwright
+// suite has no overall limit of its own (each test has 60s, each expectation
+// 20s, in playwright.config.ts), so the job's timeout is what ends a run that
+// never ends.
 #[freenet_test(
     health_check_readiness = true,
     nodes = ["gateway"],

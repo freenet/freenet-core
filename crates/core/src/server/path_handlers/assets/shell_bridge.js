@@ -1283,17 +1283,20 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     var promptOpen = false;
     // Removes the bar unanswered (returned by deps.prompt).
     var closePrompt = null;
-    // Bars the app took away before the user answered (it left the page or
-    // cleared the request). One up for WITHDRAW_MIN_MS (the bar's arming
-    // wait) counts towards MAX_WITHDRAWN; every one counts towards
+    // Bars taken away before the user answered (the page went away, by the
+    // app or by the user navigating, or the request was cleared). One up
+    // for at least WITHDRAW_MIN_MS (the length of the arming wait, a proxy
+    // for having been clickable) counts towards MAX_WITHDRAWN; every one
+    // counts towards
     // MAX_QUICK_WITHDRAWN, a looser limit that tolerates a component
     // mounting twice or a request cleared at once, but stops a bar being
     // shown and pulled away forever before it can be answered either way.
     // Past either limit, further requests on this page fail with
     // POSITION_UNAVAILABLE without a bar. This is not a Deny: nothing is
     // stored. It ends on a reload, on another tab's Always or cleared Deny,
-    // or after WITHDRAW_FORGET_MS with no withdrawal (an answer in this tab
-    // resets the counts, though no bar is shown here once it has started).
+    // or WITHDRAW_FORGET_MS after the last withdrawal; the counts are also
+    // forgotten after that long without one, and reset by any answer given
+    // before the limit is reached.
     var withdrawn = 0;
     var quickWithdrawn = 0;
     var lastWithdrawnAt = 0;
@@ -1534,7 +1537,7 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
         req.doc,
         req.id,
         2,
-        'Location requests were withdrawn too often; reload to ask again.',
+        'Location requests were withdrawn too often; reload, or wait ten minutes, to ask again.',
         true,
       );
     }
@@ -1804,14 +1807,18 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       (appId.length > 20 ? appId.slice(0, 8) + '...' + appId.slice(-8) : appId);
     // The title is set by the app, so it is shown as its claim, in its own
     // isolated span with its own colour and no quote marks around it (so
-    // there is no quote for a lookalike character to close). Letters with
-    // their marks, digits, spaces and plain punctuation are kept; runs of
-    // combining marks are cut to two, so they cannot pile up over the text
-    // above.
+    // there is no quote for a lookalike character to close; modifier
+    // letters, which round 4 removed as quote lookalikes, are kept for that
+    // reason). Letters with their marks, digits, spaces, plain punctuation
+    // and the joiners some scripts need (ZWNJ, ZWJ) are kept; Hangul
+    // fillers, which draw nothing, are not; runs of combining marks are cut
+    // to two. The span is one clipped line, so a title of very wide or
+    // tall characters cannot push the shell's own text off the screen.
     var title = Array.from(
       (document.title || '')
         .normalize('NFC')
-        .replace(/[^\p{L}\p{M}\p{N} .,:;!?&()'+#@/_-]/gu, '')
+        .replace(/(?!\u200C|\u200D)[^\p{L}\p{M}\p{N} .,:;!?&()'+#@/_-]/gu, '')
+        .replace(/[\u115F\u1160\u3164\uFFA0]/gu, '')
         .replace(/(\p{M}{2})\p{M}+/gu, '$1')
         .replace(/^\p{M}+/u, ''),
     )
@@ -1823,7 +1830,10 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       claim.setAttribute('data-geo-title', '');
       claim.style.cssText =
         'unicode-bidi:isolate;font-style:italic;color:#e6edf3;' +
-        'background:#2d333b;border-radius:3px;padding:0 4px;';
+        'background:#2d333b;border-radius:3px;padding:0 4px;' +
+        'display:inline-block;max-width:100%;max-height:1.6em;' +
+        'box-sizing:border-box;vertical-align:bottom;white-space:nowrap;' +
+        'overflow:hidden;text-overflow:ellipsis;word-break:normal;';
       claim.setAttribute('dir', 'auto');
       claim.textContent = title;
       who.appendChild(claim);
@@ -2117,9 +2127,20 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
         pressDwelt =
           ev.pointerType !== 'mouse' || t - hoverSince >= HOVER_MIN_MS;
       });
+      // A mouse press never moves focus into the bar. Otherwise a click
+      // the bar refuses (a still pointer, a double click as it appears)
+      // would leave a button focused, and a following Space or Enter would
+      // be judged only by the key rule and grant. Keyboard users reach the
+      // bar by Tab, which re-arms it (the focusin handler above).
+      b.addEventListener('mousedown', function (ev) {
+        ev.preventDefault();
+      });
       b.addEventListener('keydown', function (ev) {
         if (ev.key === 'Enter' || ev.key === ' ') {
           keyAt = ev.repeat ? -Infinity : pressTime(ev);
+          // A pointer press that never became a click (dragged off,
+          // cancelled) must not make this key's click count as a pointer's.
+          pressedAt = -Infinity;
         }
       });
       b.addEventListener('click', function (ev) {

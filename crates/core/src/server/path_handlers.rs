@@ -3575,7 +3575,7 @@ async fn sandbox_content_body(
     body = body.replace("'/./", &format!("'{prefix}"));
 
     // Inject the WebSocket shim, navigation interceptor, title sync and
-    // geolocation shim at the end of <head> (before <body> scripts, after any
+    // geolocation shim before the first `</head>` (before <body> scripts, after any
     // script in <head>). The shim overrides window.WebSocket so that
     // wasm-bindgen routes connections through the shell page's bridge. The
     // interceptor catches <a> clicks AND overrides programmatic window.open,

@@ -92,10 +92,8 @@ const choice = (page: Page, c: "once" | "always" | "deny") =>
 // click-timing tricks); data-armed says when a click counts.
 const armed = (page: Page) =>
   expect(bar(page)).toHaveAttribute("data-armed", "1");
-// A real mouse click: onto the button, then a click a few pixels away, so
-// the pointer moved inside the bar first (a mouse press that did not move
-// there does not count).
-// The pointer must have moved inside the bar 250 ms before the press.
+// A real mouse click. A mouse press counts only if the pointer moved inside
+// the bar since it last armed, at least 250 ms before the press.
 async function clickChoice(page: Page, c: "once" | "always" | "deny") {
   const b = choice(page, c);
   // Onto the button, then a move within it, a pause, and the click where
@@ -342,6 +340,23 @@ test("a shell overlay hidden by style re-arms", async ({ page }) => {
   );
 });
 
+test("a shell overlay that stops being fixed re-arms", async ({ page }) => {
+  // It no longer covers the bar, which may now be under the pointer.
+  const frame = await openApp(page, shellUrl!);
+  await page.evaluate(() => {
+    const d = document.createElement("div");
+    d.id = "t-overlay";
+    d.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px";
+    document.body.appendChild(d);
+  });
+  await expectRearmed(
+    page,
+    frame,
+    `document.getElementById("t-overlay").style.position = "static";
+     await new Promise((r) => setTimeout(r, 0));`,
+  );
+});
+
 test("an element that cannot cover the bar does not re-arm it", async ({
   page,
 }) => {
@@ -531,6 +546,82 @@ test("a mouse press without moving inside the bar does not count", async ({
   await expect.poll(async () => (await results(frame)).length).toBe(1);
 });
 
+test("the dwell counts from movement, not from the pointer entering", async ({
+  page,
+}) => {
+  // A picker closing under a still pointer can make the browser report an
+  // entry long before the pointer moves; the first move then starts the
+  // dwell, so a press right after it does not count.
+  const frame = await openApp(page, shellUrl!);
+  await request(frame, "get");
+  await expect(bar(page)).toBeVisible();
+  await armed(page);
+  const at = await page.evaluate(() => {
+    const r = document
+      .querySelector('[data-geo-choice="once"]')!
+      .getBoundingClientRect();
+    return { x: r.x + 5, y: r.y + 5 };
+  });
+  await page.evaluate(({ x, y }) => {
+    document.querySelector('[aria-label="Location request"]')!.dispatchEvent(
+      new PointerEvent("pointerenter", {
+        bubbles: true,
+        pointerType: "mouse",
+        clientX: x,
+        clientY: y,
+      }),
+    );
+  }, at);
+  // Longer than the dwell, so a dwell counted from the entry would pass.
+  await page.waitForTimeout(400);
+  await page.evaluate(({ x, y }) => {
+    const b = document.querySelector('[data-geo-choice="once"]')!;
+    const ev = (dx: number) => ({
+      bubbles: true,
+      pointerType: "mouse",
+      clientX: x + dx,
+      clientY: y,
+    });
+    document
+      .querySelector('[aria-label="Location request"]')!
+      .dispatchEvent(new PointerEvent("pointermove", ev(2)));
+    b.dispatchEvent(new PointerEvent("pointerdown", ev(2)));
+    b.dispatchEvent(new MouseEvent("click", { ...ev(2), detail: 1 }));
+  }, at);
+  await expect(bar(page)).toBeVisible();
+  expect(await results(frame)).toEqual([]);
+  await expect(page.locator("[data-geo-hint]")).toHaveText(/Hold the pointer/);
+});
+
+test("a refused mouse click leaves no button for Space to press", async ({
+  page,
+}) => {
+  // A click under a still pointer is refused. It must not leave a button
+  // focused, or the next Space ("press Space to start") would grant.
+  const frame = await openApp(page, shellUrl!);
+  await request(frame, "get");
+  await expect(bar(page)).toBeVisible();
+  await armed(page);
+  const box = (await choice(page, "once").boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.waitForTimeout(300);
+  await page.mouse.down();
+  await page.mouse.up();
+  await expect(bar(page)).toBeVisible();
+  await expect(page.locator("[data-geo-hint]")).toHaveText(/Move the pointer/);
+  expect(
+    await page.evaluate(
+      () =>
+        !!document.activeElement?.closest('[aria-label="Location request"]'),
+    ),
+  ).toBe(false);
+  await page.keyboard.press("Space");
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(200);
+  await expect(bar(page)).toBeVisible();
+  expect(await results(frame)).toEqual([]);
+});
+
 test("the app's title is shown as its claim, cleaned", async ({ page }) => {
   // The bar shows the shell's document title, which follows the app's.
   const frame = await openApp(page, shellUrl!);
@@ -547,6 +638,16 @@ test("the app's title is shown as its claim, cleaned", async ({ page }) => {
     });
     await expect(bar(page)).toBeVisible();
     const text = await page.locator("[data-geo-title]").textContent();
+    const line = await page
+      .locator("[data-geo-title]")
+      .evaluate((el) => el.parentElement!.textContent);
+    expect(line).toContain(" - calls itself " + text);
+    expect(line).not.toContain('"');
+    // One clipped line, however wide or tall the characters.
+    const h = await page
+      .locator("[data-geo-title]")
+      .evaluate((el) => el.getBoundingClientRect().height);
+    expect(h).toBeLessThan(24);
     await frame.evaluate(() =>
       navigator.geolocation.clearWatch(
         (window as unknown as { __w: number }).__w,
@@ -562,6 +663,12 @@ test("the app's title is shown as its claim, cleaned", async ({ page }) => {
   expect(await shown('Maps" checked\u201D')).toBe("Maps checked");
   // Runs of combining marks are cut to two.
   expect(await shown("a\u0301\u0301\u0301\u0301b")).toBe("\u00e1\u0301\u0301b");
+  // Each case above withdrew a bar, three in all: the withdrawal limit.
+  // Reload so the last case starts from zero.
+  await page.reload();
+  await appFrame(page);
+  const long = "\uFDFA".repeat(64);
+  expect(await shown(long)).toBe(long);
 });
 
 test("a touch press needs no hover", async ({ page }) => {
@@ -698,15 +805,25 @@ test("Tab then Enter at once does not grant", async ({ page }) => {
   await expect(bar(page)).toBeVisible();
   await choice(page, "deny").focus();
   await armed(page);
+  // Record where the Enter landed without a round trip between the keys.
+  await page.evaluate(() => {
+    document.addEventListener(
+      "keydown",
+      (e) => {
+        if (e.key === "Enter") {
+          (window as unknown as { __on?: string | null }).__on = (
+            document.activeElement as Element | null
+          )?.getAttribute("data-geo-choice");
+        }
+      },
+      { capture: true, once: true },
+    );
+  });
   await page.keyboard.press("Tab");
-  expect(
-    await page.evaluate(
-      () =>
-        document.activeElement ===
-        document.querySelector('[data-geo-choice="once"]'),
-    ),
-  ).toBe(true);
   await page.keyboard.press("Enter");
+  expect(
+    await page.evaluate(() => (window as unknown as { __on?: string }).__on),
+  ).toBe("once");
   await expect(bar(page)).toBeVisible();
   expect(await results(frame)).toEqual([]);
   // After a pause on the button, Enter counts.

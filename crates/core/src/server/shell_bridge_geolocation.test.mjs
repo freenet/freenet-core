@@ -628,10 +628,65 @@ function errorsTo(posted, doc) {
       errorsTo(h.posted, DOC1).some((m) => m.id === 9 && m.error.code === 2),
     'eight quick withdrawals: no new bar',
   );
-  // Forgotten after ten minutes without one.
-  clock.t += 10 * 60 * 1000;
+  // Not forgotten just short of ten minutes after the last one.
+  clock.t += 10 * 60 * 1000 - 200;
   h.broker.onMessage(msg('watch', { id: 10 }));
+  check(
+    h.prompts.length === 8 &&
+      errorsTo(h.posted, DOC1).some((m) => m.id === 10 && m.error.code === 2),
+    'just under ten minutes after the last withdrawal: still no bar',
+  );
+  // Forgotten ten minutes after the last one.
+  clock.t += 200;
+  h.broker.onMessage(msg('watch', { id: 11 }));
   check(h.prompts.length === 9, 'ten minutes later the app is asked again');
+}
+{
+  // Counts below the limit are forgotten too: two slow withdrawals, a
+  // quiet ten minutes, then two more do not throttle.
+  const h = harness();
+  const slow = (id) => {
+    h.broker.onMessage(msg('watch', { id }));
+    clock.t += 700;
+    h.broker.onMessage(msg('clear', { id }));
+  };
+  slow(1);
+  slow(2);
+  clock.t += 10 * 60 * 1000;
+  slow(3);
+  slow(4);
+  h.broker.onMessage(msg('watch', { id: 5 }));
+  check(
+    h.prompts.length === 5,
+    'withdrawals ten minutes apart are not added together',
+  );
+  // The ten minutes run from the LAST withdrawal: spread over the window,
+  // three still count.
+  slow(5);
+  h.broker.onMessage(msg('watch', { id: 6 }));
+  check(
+    h.prompts.length === 5 &&
+      errorsTo(h.posted, DOC1).some((m) => m.id === 6 && m.error.code === 2),
+    'a third withdrawal within ten minutes of the last throttles',
+  );
+}
+{
+  const h = harness();
+  const slow = (id, gap) => {
+    h.broker.onMessage(msg('watch', { id }));
+    clock.t += 700;
+    h.broker.onMessage(msg('clear', { id }));
+    clock.t += gap;
+  };
+  // Each gap is under ten minutes, the whole span is well over.
+  slow(1, 9 * 60 * 1000);
+  slow(2, 9 * 60 * 1000);
+  slow(3, 0);
+  h.broker.onMessage(msg('watch', { id: 4 }));
+  check(
+    h.prompts.length === 3,
+    'the ten minutes are measured from the last withdrawal, not the first',
+  );
 }
 {
   // An answer in this tab resets the count: after Always is chosen and
