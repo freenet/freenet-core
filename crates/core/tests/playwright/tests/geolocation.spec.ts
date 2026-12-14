@@ -89,10 +89,18 @@ const choice = (page: Page, c: "once" | "always" | "deny") =>
 // click-timing tricks); data-armed says when a click counts.
 const armed = (page: Page) =>
   expect(bar(page)).toHaveAttribute("data-armed", "1");
+// A real mouse click: onto the button, then a click a few pixels away, so
+// the pointer moved inside the bar first (a mouse press that did not move
+// there does not count).
+async function clickChoice(page: Page, c: "once" | "always" | "deny") {
+  const b = choice(page, c);
+  await b.hover();
+  await b.click({ position: { x: 3, y: 3 } });
+}
 async function answer(page: Page, c: "once" | "always" | "deny") {
   await expect(bar(page)).toBeVisible();
   await armed(page);
-  await choice(page, c).click();
+  await clickChoice(page, c);
   await expect(bar(page)).toHaveCount(0);
 }
 
@@ -162,16 +170,18 @@ test("permissions.query reports the shell's per-app decision", async ({
 });
 
 // Runs `trigger` in the shell, then at once (same task, so no timing slack)
-// presses "Allow" by keyboard. Returns whether the bar was still armed.
+// presses "Allow" by keyboard (Enter keydown, then the click it makes).
+// Returns whether the bar was still armed after the press.
 async function triggerThenPress(page: Page, trigger: string) {
   return page.evaluate(async (code) => {
     await new Function("return (async () => {" + code + "})()")();
     const bar = document.querySelector('[aria-label="Location request"]')!;
-    const stillArmed = bar.hasAttribute("data-armed");
-    document
-      .querySelector('[data-geo-choice="once"]')!
-      .dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
-    return stillArmed;
+    const b = document.querySelector('[data-geo-choice="once"]')!;
+    b.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    );
+    b.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
+    return bar.hasAttribute("data-armed");
   }, trigger);
 }
 
@@ -184,7 +194,7 @@ async function expectRearmed(page: Page, frame: Frame, trigger: string) {
   await expect(bar(page)).toBeVisible();
   expect(await results(frame)).toEqual([]);
   await armed(page);
-  await choice(page, "once").click();
+  await clickChoice(page, "once");
   await expect(bar(page)).toHaveCount(0);
   await expect.poll(async () => (await results(frame)).length).toBe(1);
 }
@@ -228,6 +238,63 @@ test("a bar shown and hidden by style re-arms", async ({ page }) => {
   );
 });
 
+test("a shell overlay removed from over the bar re-arms", async ({ page }) => {
+  // The overlay was there before the bar; only its removal happens now.
+  const frame = await openApp(page, shellUrl!);
+  await page.evaluate(() => {
+    const d = document.createElement("div");
+    d.id = "t-overlay";
+    d.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px";
+    document.body.appendChild(d);
+  });
+  await expectRearmed(
+    page,
+    frame,
+    `document.getElementById("t-overlay").remove();
+     await new Promise((r) => setTimeout(r, 0));`,
+  );
+});
+
+test("a shell overlay hidden by style re-arms", async ({ page }) => {
+  const frame = await openApp(page, shellUrl!);
+  await page.evaluate(() => {
+    const st = document.createElement("style");
+    st.textContent =
+      "#t-overlay{position:fixed;top:0;left:0;width:1px;height:1px}";
+    document.head.appendChild(st);
+    const d = document.createElement("div");
+    d.id = "t-overlay";
+    document.body.appendChild(d);
+  });
+  await expectRearmed(
+    page,
+    frame,
+    `document.getElementById("t-overlay").style.display = "none";
+     await new Promise((r) => setTimeout(r, 0));`,
+  );
+});
+
+test("an element that cannot cover the bar does not re-arm it", async ({
+  page,
+}) => {
+  const frame = await openApp(page, shellUrl!);
+  await request(frame, "get");
+  await expect(bar(page)).toBeVisible();
+  await armed(page);
+  expect(
+    await triggerThenPress(
+      page,
+      `const d = document.createElement("div");
+       document.body.appendChild(d);
+       await new Promise((r) => setTimeout(r, 0));
+       d.remove();
+       await new Promise((r) => setTimeout(r, 0));`,
+    ),
+  ).toBe(true);
+  await expect(bar(page)).toHaveCount(0);
+  await expect.poll(async () => (await results(frame)).length).toBe(1);
+});
+
 test("the bar re-arms when the tab becomes visible", async ({ page }) => {
   const frame = await openApp(page, shellUrl!);
   await expectRearmed(
@@ -245,12 +312,12 @@ test("the bar re-arms when focus comes back from another window", async ({
   await expectRearmed(
     page,
     frame,
+    // No blur or focus event reaches the shell window when focus was in
+    // the app frame; the bar notices from document.hasFocus() alone.
     `const real = document.hasFocus.bind(document);
      document.hasFocus = () => false;
-     window.dispatchEvent(new Event("blur"));
-     await new Promise((r) => setTimeout(r, 20));
-     document.hasFocus = real;
-     window.dispatchEvent(new Event("focus"));`,
+     await new Promise((r) => setTimeout(r, 300));
+     document.hasFocus = real;`,
   );
 });
 
@@ -296,14 +363,101 @@ test("no click counts while something is fullscreen", async ({ page }) => {
       get: () => document.body,
     }),
   );
-  await choice(page, "once").click();
+  await clickChoice(page, "once");
   await expect(bar(page)).toBeVisible();
   expect(await results(frame)).toEqual([]);
   await page.evaluate(() => {
     delete (document as unknown as { fullscreenElement?: unknown })
       .fullscreenElement;
   });
-  await choice(page, "once").click();
+  await clickChoice(page, "once");
+  await expect(bar(page)).toHaveCount(0);
+  await expect.poll(async () => (await results(frame)).length).toBe(1);
+});
+
+test("no click counts while something is fullscreen (webkit name)", async ({
+  page,
+}) => {
+  const frame = await openApp(page, shellUrl!);
+  await request(frame, "get");
+  await expect(bar(page)).toBeVisible();
+  await armed(page);
+  await page.evaluate(() =>
+    Object.defineProperty(document, "webkitFullscreenElement", {
+      configurable: true,
+      get: () => document.body,
+    }),
+  );
+  await clickChoice(page, "once");
+  await expect(bar(page)).toBeVisible();
+  expect(await results(frame)).toEqual([]);
+});
+
+test("a mouse press without moving inside the bar does not count", async ({
+  page,
+}) => {
+  // What is left under a still pointer when a popup or a dropdown that
+  // covered the bar closes.
+  const frame = await openApp(page, shellUrl!);
+  await request(frame, "get");
+  await expect(bar(page)).toBeVisible();
+  await armed(page);
+  const box = (await choice(page, "once").boundingBox())!;
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  // One move event, landing on the button: the pointer arrives there
+  // without moving inside the bar.
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.up();
+  await expect(bar(page)).toBeVisible();
+  expect(await results(frame)).toEqual([]);
+  // Moving within the bar, then clicking, counts.
+  await page.mouse.move(x + 3, y);
+  await page.mouse.down();
+  await page.mouse.up();
+  await expect(bar(page)).toHaveCount(0);
+  await expect.poll(async () => (await results(frame)).length).toBe(1);
+});
+
+test("a held key does not activate the bar", async ({ page }) => {
+  const frame = await openApp(page, shellUrl!);
+  await request(frame, "get");
+  await expect(bar(page)).toBeVisible();
+  // Space pressed before the bar was armed and released after (Space
+  // activates on release).
+  const early = await page.evaluate(() => {
+    const bar = document.querySelector('[aria-label="Location request"]')!;
+    const was = bar.hasAttribute("data-armed");
+    document
+      .querySelector('[data-geo-choice="once"]')!
+      .dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+    return was;
+  });
+  expect(early).toBe(false);
+  await armed(page);
+  // Enter auto-repeat: a repeated keydown re-arms and does not count.
+  const after = await page.evaluate(() => {
+    const bar = document.querySelector('[aria-label="Location request"]')!;
+    const b = document.querySelector('[data-geo-choice="once"]')!;
+    b.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
+    b.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Enter",
+        repeat: true,
+        bubbles: true,
+      }),
+    );
+    b.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
+    return bar.hasAttribute("data-armed");
+  });
+  expect(after).toBe(false);
+  await expect(bar(page)).toBeVisible();
+  expect(await results(frame)).toEqual([]);
+  // A real key press once armed is accepted.
+  await armed(page);
+  await choice(page, "once").focus();
+  await page.keyboard.press("Enter");
   await expect(bar(page)).toHaveCount(0);
   await expect.poll(async () => (await results(frame)).length).toBe(1);
 });
@@ -316,10 +470,14 @@ test("a press that started before the bar was armed does not count", async ({
   await expect(bar(page)).toBeVisible();
   // Press down before the bar is armed, release after: a click whose press
   // began while the bar could not yet be read.
-  await page.evaluate(() => {
+  const wasArmed = await page.evaluate(() => {
+    const bar = document.querySelector('[aria-label="Location request"]')!;
+    const was = bar.hasAttribute("data-armed");
     const b = document.querySelector('[data-geo-choice="once"]')!;
     b.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    return was;
   });
+  expect(wasArmed).toBe(false);
   await armed(page);
   await page.evaluate(() => {
     const b = document.querySelector('[data-geo-choice="once"]')!;
@@ -327,13 +485,87 @@ test("a press that started before the bar was armed does not count", async ({
   });
   await expect(bar(page)).toBeVisible();
   expect(await results(frame)).toEqual([]);
-  // A keyboard activation (detail 0) once armed is accepted.
+  // A keyboard activation whose key went down once armed is accepted.
   await page.evaluate(() => {
     const b = document.querySelector('[data-geo-choice="once"]')!;
+    b.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    );
     b.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
   });
   await expect(bar(page)).toHaveCount(0);
   await expect.poll(async () => (await results(frame)).length).toBe(1);
+});
+
+test("presses on the bar before it is armed keep it from arming", async ({
+  page,
+}) => {
+  // A stream of taps where the bar is about to appear never reaches an
+  // armed button.
+  const frame = await openApp(page, shellUrl!);
+  await request(frame, "get");
+  await expect(bar(page)).toBeVisible();
+  const [first, last] = await page.evaluate(async () => {
+    const bar = document.querySelector('[aria-label="Location request"]')!;
+    const b = document.querySelector('[data-geo-choice="once"]')!;
+    const first = bar.hasAttribute("data-armed");
+    for (let i = 0; i < 15; i++) {
+      b.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return [first, bar.hasAttribute("data-armed")];
+  });
+  expect(first).toBe(false);
+  expect(last).toBe(false);
+  expect(await results(frame)).toEqual([]);
+});
+
+test("Allow while this tab is open does not survive a reload", async ({
+  page,
+}) => {
+  const frame = await openApp(page, shellUrl!);
+  await request(frame, "get");
+  await answer(page, "once");
+  await expect.poll(async () => (await results(frame)).length).toBe(1);
+  await page.reload();
+  const again = await appFrame(page);
+  await request(again, "get");
+  await expect(bar(page)).toBeVisible();
+});
+
+test("clearWatch in the app stops that watch only", async ({ page }) => {
+  const frame = await openApp(page, shellUrl!);
+  await frame.evaluate(() => {
+    const w = window as unknown as {
+      __a: number;
+      __b: number;
+      __ida: number;
+    };
+    w.__a = 0;
+    w.__b = 0;
+    w.__ida = navigator.geolocation.watchPosition(() => w.__a++);
+    navigator.geolocation.watchPosition(() => w.__b++);
+  });
+  await answer(page, "once");
+  const counts = () =>
+    frame.evaluate(() => {
+      const w = window as unknown as { __a: number; __b: number };
+      return [w.__a, w.__b];
+    });
+  await expect.poll(counts).toEqual([1, 1]);
+  await frame.evaluate(() =>
+    navigator.geolocation.clearWatch(
+      (window as unknown as { __ida: number }).__ida,
+    ),
+  );
+  // Positions keep coming to the other watch, not to the cleared one.
+  for (let i = 1; i <= 3; i++) {
+    await page
+      .context()
+      .setGeolocation({ latitude: POSITION.latitude + i / 100, longitude: 2 });
+  }
+  await expect.poll(async () => (await counts())[1]).toBeGreaterThan(1);
+  expect((await counts())[0]).toBe(1);
 });
 
 test("a Deny can be cleared on the permissions page", async ({ page }) => {
@@ -355,6 +587,21 @@ test("a Deny can be cleared on the permissions page", async ({ page }) => {
   const again = await appFrame(page);
   await request(again, "get");
   await expect(bar(page)).toBeVisible();
+});
+
+test("the permissions page shows a stored key as text", async ({ page }) => {
+  await page.goto(shellUrl!);
+  const hostile = 'freenet_geo:<img src=x onerror="window.__pwned=1">';
+  await page.evaluate((k) => localStorage.setItem(k, "granted"), hostile);
+  const apps = await page.context().newPage();
+  await apps.goto(new URL("/permission/apps", shellUrl!).href);
+  await expect(apps.locator("[data-geo-key]")).toHaveCount(1);
+  expect(await apps.locator("img").count()).toBe(0);
+  expect(
+    await apps.evaluate(
+      () => (window as unknown as { __pwned?: number }).__pwned,
+    ),
+  ).toBeUndefined();
 });
 
 test("a click arriving as the bar appears is ignored", async ({ page }) => {
@@ -456,6 +703,17 @@ test("a frame nested inside the app cannot ask in the app's name", async ({
     "var d='cccccccccccccccc';" +
     "window.top.postMessage({__freenet_geo__:true,doc:d,type:'hello'},'*');" +
     "window.top.postMessage({__freenet_geo__:true,doc:d,type:'get',id:1},'*');";
+  // A listener on the shell page, added after the shell's own, sees the
+  // child's messages only after the shell has handled them.
+  await page.evaluate(() => {
+    const w = window as unknown as { __seen?: number };
+    w.__seen = 0;
+    window.addEventListener("message", (e) => {
+      if (e.data && e.data.__freenet_geo__ && e.data.doc === "c".repeat(16)) {
+        w.__seen!++;
+      }
+    });
+  });
   await frame.evaluate((post) => {
     const w = window as unknown as { __childRan?: boolean };
     window.addEventListener("message", (e) => {
@@ -476,8 +734,12 @@ test("a frame nested inside the app cannot ask in the app's name", async ({
       ),
     )
     .toBe(true);
-  await page.waitForTimeout(500);
-  await expect(bar(page)).toHaveCount(0);
+  await expect
+    .poll(() =>
+      page.evaluate(() => (window as unknown as { __seen?: number }).__seen),
+    )
+    .toBe(2);
+  expect(await bar(page).count()).toBe(0);
   // Control: the identical messages posted by the app frame itself do show
   // the bar, so the silence above is the source check alone.
   await frame.evaluate((post) => {

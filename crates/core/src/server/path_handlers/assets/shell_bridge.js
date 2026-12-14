@@ -1253,8 +1253,10 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   // Limit: consent belongs to the contract in the shell's URL, not to the
   // document in the frame. A document the frame was navigated to without the
   // shell (an app's own script, or a form in content the app renders) is
-  // served under the shell's contract. That needs the app's own page to do
-  // it, as with notification consent and the WebSocket bridge.
+  // served under the shell's contract, and that includes a page on any other
+  // website (the sandbox lets the frame navigate itself). That needs the
+  // app's own page to do it, as with notification consent and the WebSocket
+  // bridge.
   function makeGeoBroker(deps) {
     var MAX_WATCHES = 8;
     // Equal to MAX_QUEUED, so every request held behind the bar can start
@@ -1282,14 +1284,27 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     // Removes the bar unanswered (returned by deps.prompt).
     var closePrompt = null;
     // Bars the app took away before the user answered (it left the page or
-    // cleared the request). One is ordinary navigation; after a second, the
-    // app gets PERMISSION_DENIED for this page without another bar, so it
-    // cannot keep showing the bar and pulling it away from the pointer.
+    // cleared the request) after they had been up for WITHDRAW_MIN_MS, long
+    // enough to be read and clicked. Quick ones (a component mounting twice,
+    // a request cleared at once) do not count. After MAX_WITHDRAWN, further
+    // requests on this page fail with POSITION_UNAVAILABLE without a bar, so
+    // an app cannot keep showing the bar and pulling it away. This is not a
+    // Deny: nothing is stored, and the user's own answer in any tab ends it.
     var withdrawn = 0;
-    var MAX_WITHDRAWN = 2;
+    var throttled = false;
+    var MAX_WITHDRAWN = 3;
+    var WITHDRAW_MIN_MS = 2000;
+    var promptShownAt = 0;
     var queue = [];
     var watches = new Map(); // id -> realId (ids are per currentDoc)
+    // One-off requests of the current document still waiting on the real
+    // API. A replaced document's requests keep running until they settle or
+    // reach the deadline, so they are counted apart (getsTotal) under a
+    // larger cap, and do not hold the new document's slots.
     var getsInFlight = 0;
+    var getsGen = 0;
+    var getsTotal = 0;
+    var MAX_GETS_TOTAL = 4 * MAX_GETS_IN_FLIGHT;
 
     function storedAlways() {
       if (deps.hosted || !deps.consentKey) return false;
@@ -1310,13 +1325,16 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       }
     }
 
-    // 'allow' | 'deny' | 'ask'
+    // 'allow' | 'deny' | 'throttled' | 'ask'. An answer given in this tab
+    // comes first: a Deny given in another tab does not take back this tab's
+    // "Allow while this tab is open", which is what that button promises.
     function decision() {
       if (!deps.consentKey) return 'deny';
-      if (session === 'deny' || storedDeny()) return 'deny';
-      if (session === 'once' || alwaysThisPage || storedAlways()) {
-        return 'allow';
-      }
+      if (session === 'deny') return 'deny';
+      if (session === 'once' || alwaysThisPage) return 'allow';
+      if (storedDeny()) return 'deny';
+      if (storedAlways()) return 'allow';
+      if (throttled) return 'throttled';
       return 'ask';
     }
 
@@ -1391,17 +1409,20 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
         return;
       }
       if (req.type === 'get') {
-        if (getsInFlight >= MAX_GETS_IN_FLIGHT) {
+        if (getsInFlight >= MAX_GETS_IN_FLIGHT || getsTotal >= MAX_GETS_TOTAL) {
           sendError(doc, id, 2, 'Too many location requests.', true);
           return;
         }
         getsInFlight++;
+        getsTotal++;
+        var gen = getsGen;
         var settled = false;
         var timer = null;
         var settle = function () {
           if (settled) return false;
           settled = true;
-          getsInFlight--;
+          getsTotal--;
+          if (gen === getsGen) getsInFlight--;
           if (timer !== null) deps.clearTimer(timer);
           return true;
         };
@@ -1492,10 +1513,22 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       sendError(req.doc, req.id, 1, 'User denied Geolocation', true);
     }
 
-    function decide(choice) {
+    function refuseThrottled(req) {
+      sendError(
+        req.doc,
+        req.id,
+        2,
+        'Location requests were withdrawn too often; reload to ask again.',
+        true,
+      );
+    }
+
+    // remember: false when the Deny was already stored by another tab.
+    function decide(choice, remember) {
       if (!promptOpen) return;
       promptOpen = false;
       closePrompt = null;
+      throttled = false;
       if ((choice === 'once' || choice === 'always') && deps.denyKey) {
         // A Deny recorded by another tab of this app gives way to this
         // answer; otherwise it would override it.
@@ -1516,7 +1549,14 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       } else {
         session = 'deny';
         try {
-          if (deps.denyKey) deps.storage.set(deps.denyKey, String(deps.now()));
+          if (deps.denyKey && remember !== false) {
+            deps.storage.set(deps.denyKey, String(deps.now()));
+          }
+          // A Deny also ends an Always given earlier (in another tab), so the
+          // grant does not come back when the Deny expires.
+          if (!deps.hosted && deps.consentKey && storedAlways()) {
+            deps.storage.set(deps.consentKey, '');
+          }
         } catch (e) {}
       }
       var pending = queue;
@@ -1534,8 +1574,10 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       queue = [];
       if (promptOpen) {
         promptOpen = false;
-        withdrawn++;
-        if (withdrawn >= MAX_WITHDRAWN && session === null) session = 'deny';
+        if (deps.now() - promptShownAt >= WITHDRAW_MIN_MS) {
+          withdrawn++;
+          if (withdrawn >= MAX_WITHDRAWN) throttled = true;
+        }
         var close = closePrompt;
         closePrompt = null;
         if (close) close();
@@ -1549,8 +1591,13 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       stopAll();
       dropQueue();
       currentDoc = doc;
+      getsGen++;
+      getsInFlight = 0;
     }
 
+    // The shell's own per-app decision. The browser's permission for the
+    // node origin is separate: if the user blocked it there, this can say
+    // 'granted' and requests still fail with PERMISSION_DENIED.
     function permissionState() {
       var d = decision();
       return d === 'allow' ? 'granted' : d === 'deny' ? 'denied' : 'prompt';
@@ -1571,6 +1618,8 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
           stopAll();
           dropQueue();
           currentDoc = null;
+          getsGen++;
+          getsInFlight = 0;
         }
         return;
       }
@@ -1590,9 +1639,9 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
         return;
       }
       if (type === 'perm') {
+        // navigator.permissions.query({name: 'geolocation'}) in the frame.
         // Answered for any document of this frame, so the app's promise
         // always settles; the answer is this app's own state.
-        // navigator.permissions.query({name: 'geolocation'}) in the frame.
         deps.post({
           __freenet_geo__: true,
           doc: doc,
@@ -1622,6 +1671,8 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
         start(req);
       } else if (d === 'deny') {
         deny(req);
+      } else if (d === 'throttled') {
+        refuseThrottled(req);
       } else {
         if (queue.length >= MAX_QUEUED) {
           sendError(doc, id, 2, 'Too many location requests.', true);
@@ -1630,6 +1681,7 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
         queue.push(req);
         if (!promptOpen) {
           promptOpen = true;
+          promptShownAt = deps.now();
           closePrompt = deps.prompt(!deps.hosted, decide) || null;
         }
       }
@@ -1641,14 +1693,24 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     // revoking means stop now.
     function onStorage(key) {
       if (key !== null && key === deps.denyKey) {
-        // A Deny cleared on /permission/apps (or in another tab) lets this
-        // page ask again too.
-        if (session === 'deny' && !storedDeny()) session = null;
+        if (storedDeny()) {
+          // Deny chosen in another tab: answer this tab's open bar the same.
+          if (promptOpen) {
+            var closeBar = closePrompt;
+            if (closeBar) closeBar();
+            decide('deny', false);
+          }
+        } else if (session === 'deny') {
+          // A Deny cleared on /permission/apps (or in another tab) lets this
+          // page ask again too.
+          session = null;
+        }
         return;
       }
       if (key === null && session === 'deny' && !storedDeny()) session = null;
       if (key !== null && key !== deps.consentKey) return;
       if (storedAlways()) {
+        throttled = false;
         // Always chosen in another tab: answer this tab's open bar the same.
         if (promptOpen) {
           var close = closePrompt;
@@ -1691,11 +1753,12 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     bar.setAttribute('aria-label', 'Location request');
     bar.style.cssText =
       'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);' +
-      'z-index:2147483647;display:flex;align-items:center;gap:12px;' +
+      'z-index:2147483646;display:flex;align-items:center;gap:12px;' +
       'flex-wrap:wrap;max-width:calc(100% - 32px);padding:10px 14px;' +
       'border-radius:10px;background:#1b1f24;color:#fff;' +
       'font:14px/1.3 system-ui,sans-serif;' +
       'box-shadow:0 4px 20px rgba(0,0,0,0.35);';
+    // One below the delegate permission overlay, which must stay on top.
     var text = document.createElement('div');
     text.style.cssText = 'flex:1;min-width:200px;';
     var line = document.createElement('div');
@@ -1708,10 +1771,12 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     who.textContent =
       'Freenet app ' +
       (appId.length > 20 ? appId.slice(0, 8) + '...' + appId.slice(-8) : appId);
-    // Quotes and bidi controls are dropped so a title cannot close the quote,
-    // or reorder the line, to make its own text read as the shell's.
+    // Only letters, digits, spaces and plain punctuation are kept, so a
+    // title cannot close the quote (with any of Unicode's quote marks) or
+    // reorder the line (bidi controls) to make its own text read as the
+    // shell's.
     var title = (document.title || '')
-      .replace(/["\u201c\u201d\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
+      .replace(/[^\p{L}\p{M}\p{N} .,:;!?&()'+#@/_-]/gu, '')
       .slice(0, 64);
     if (title && title !== 'Freenet') {
       // The title is set by the app itself, so it is labelled as its claim.
@@ -1737,24 +1802,36 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     // another shell overlay (the notification bar sits in the same place;
     // the delegate permission overlay is shown and hidden by style) added,
     // removed, shown or hidden; the tab coming back into view; the window
-    // losing or regaining focus (an app's popup placed over the bar). And a
-    // press on the bar before it is armed starts the wait again, so a stream
-    // of taps never reaches an armed button. Otherwise the click that
-    // dismisses whatever covered the bar could be followed by one on an
-    // already-armed button.
+    // regaining focus (an app's popup placed over the bar). And a press or
+    // key on the bar before it is armed, or a held key repeating, starts the
+    // wait again, so a stream of taps never reaches an armed button.
+    // Otherwise the click that dismisses whatever covered the bar could be
+    // followed by one on an already-armed button.
     // data-armed mirrors whether a click would count now (tests wait on it
-    // instead of guessing how long painting takes).
+    // instead of guessing how long painting takes); the buttons are dimmed
+    // until then, so an ignored click is visible.
     var armTimer = null;
+    var buttons = [];
+    function showArmed(on) {
+      if (on) bar.setAttribute('data-armed', '1');
+      else bar.removeAttribute('data-armed');
+      buttons.forEach(function (b) {
+        b.style.opacity = on ? '1' : '0.5';
+      });
+    }
     function setArmedAt(t) {
       armedAt = t;
-      bar.removeAttribute('data-armed');
+      showArmed(false);
       if (armTimer !== null) clearTimeout(armTimer);
       armTimer = null;
       if (t === Infinity) return;
-      armTimer = setTimeout(function () {
-        armTimer = null;
-        if (!done && armedAt === t) bar.setAttribute('data-armed', '1');
-      }, Math.max(0, t - clock()) + 1);
+      armTimer = setTimeout(
+        function () {
+          armTimer = null;
+          if (!done && armedAt === t) showArmed(true);
+        },
+        Math.max(0, t - clock()) + 1,
+      );
     }
     function rearm() {
       if (armedAt === Infinity) return; // not painted yet; armed after paint
@@ -1820,33 +1897,63 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       });
     } catch (e) {}
     document.addEventListener('visibilitychange', rearm);
-    // Focus moving between the shell and the app frame (the user clicking
-    // the bar after using the app) also fires these, and must not eat that
-    // click. Only focus that left the page (another window, such as an app's
-    // popup over the bar) re-arms when it comes back.
-    var focusLeftPage = false;
-    function onBlur() {
-      setTimeout(function () {
-        if (!document.hasFocus()) focusLeftPage = true;
-      }, 0);
+    // Focus leaving this browser window (an app's popup over the bar) and
+    // coming back re-arms. The app usually asks from a click in its own
+    // frame, so focus is in the frame and the shell window gets no blur or
+    // focus event for it; document.hasFocus() is true while any frame of
+    // this window has focus, so it is polled while the bar is up, and
+    // checked again on every press. Focus moving between the shell and the
+    // app frame does not change it, so the user's click on the bar counts.
+    var hadFocus = document.hasFocus();
+    function checkFocus() {
+      var f = document.hasFocus();
+      if (f && !hadFocus) rearm();
+      hadFocus = f;
     }
-    function onFocus() {
-      if (focusLeftPage) {
-        focusLeftPage = false;
-        rearm();
-      }
-    }
-    window.addEventListener('blur', onBlur);
-    window.addEventListener('focus', onFocus);
+    var focusTimer = setInterval(checkFocus, 100);
+    window.addEventListener('focus', checkFocus);
     document.addEventListener('fullscreenchange', onFullscreen);
     document.addEventListener('webkitfullscreenchange', onFullscreen);
     bar.addEventListener(
       'pointerdown',
       function (ev) {
+        checkFocus();
         if (pressTime(ev) < armedAt) rearm();
       },
       true,
     );
+    bar.addEventListener(
+      'keydown',
+      function (ev) {
+        checkFocus();
+        if (ev.repeat || pressTime(ev) < armedAt) rearm();
+      },
+      true,
+    );
+    // A mouse press counts only if the pointer moved inside the bar first.
+    // Something that covered the bar and closes under a still pointer (an
+    // app's popup or a dropdown from the app frame) leaves the pointer over
+    // a button without it having moved there, and the next click would
+    // otherwise count. Touch and pen have no hover, so they are not held to
+    // this.
+    var hoverAt = null;
+    var hoverMoved = false;
+    function onEnter(ev) {
+      hoverAt = ev.clientX + ',' + ev.clientY;
+      hoverMoved = false;
+    }
+    function onMove(ev) {
+      var at = ev.clientX + ',' + ev.clientY;
+      if (hoverAt === null) hoverAt = at;
+      else if (at !== hoverAt) hoverMoved = true;
+    }
+    function onLeave() {
+      hoverAt = null;
+      hoverMoved = false;
+    }
+    bar.addEventListener('pointerenter', onEnter);
+    bar.addEventListener('pointermove', onMove);
+    bar.addEventListener('pointerleave', onLeave);
     function pressTime(ev) {
       var t = ev && typeof ev.timeStamp === 'number' ? ev.timeStamp : 0;
       // Some engines once used epoch milliseconds for timeStamp; fall back
@@ -1861,8 +1968,8 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       if (armTimer !== null) clearTimeout(armTimer);
       if (observer) observer.disconnect();
       document.removeEventListener('visibilitychange', rearm);
-      window.removeEventListener('blur', onBlur);
-      window.removeEventListener('focus', onFocus);
+      clearInterval(focusTimer);
+      window.removeEventListener('focus', checkFocus);
       document.removeEventListener('fullscreenchange', onFullscreen);
       document.removeEventListener('webkitfullscreenchange', onFullscreen);
       try {
@@ -1879,20 +1986,35 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
         (primary
           ? 'background:#2e65a0;color:#fff;font-weight:600;'
           : 'background:transparent;color:#9aa4b2;');
-      // A pointer click counts only if the press itself started after the
-      // bar was armed, so a click already in progress when an app makes the
-      // bar appear under the pointer cannot land on a button. A keyboard
-      // activation (detail 0) needs only the bar to be armed.
+      // A click counts only if the press that made it (pointerdown, or the
+      // Enter / Space keydown for a keyboard activation, detail 0) started
+      // after the bar was armed, so a press already in progress when the bar
+      // appears or is uncovered cannot land on a button.
       var pressedAt = -Infinity;
+      var pressMoved = false;
+      var keyAt = -Infinity;
       b.addEventListener('pointerdown', function (ev) {
         pressedAt = pressTime(ev);
+        pressMoved = ev.pointerType !== 'mouse' || hoverMoved;
+      });
+      b.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          keyAt = ev.repeat ? -Infinity : pressTime(ev);
+        }
       });
       b.addEventListener('click', function (ev) {
+        checkFocus();
         if (done || fullscreen() || pressTime(ev) < armedAt) return;
-        if (ev && ev.detail > 0 && pressedAt < armedAt) return;
+        if (ev && ev.detail > 0) {
+          if (pressedAt < armedAt || !pressMoved) return;
+        } else if (keyAt < armedAt) {
+          return;
+        }
         close();
         decide(choice);
       });
+      b.style.opacity = '0.5';
+      buttons.push(b);
       return b;
     }
     // Deny comes first in the DOM, so a Tab out of the app lands on it; the

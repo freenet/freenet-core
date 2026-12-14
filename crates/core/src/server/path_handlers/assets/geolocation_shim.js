@@ -41,6 +41,15 @@
     doc = String(Math.random()).slice(2) + String(Date.now());
   }
 
+  // The shell is served from the same host as this document; a page on any
+  // other site that frames this one directly must not answer for it, nor
+  // receive its requests.
+  var shellOrigin = '';
+  try {
+    shellOrigin = new URL(location.href).origin;
+  } catch (e) {}
+  if (!shellOrigin || shellOrigin === 'null') return;
+
   var nextId = 0;
   // id -> { success, error, once }
   var pending = new Map();
@@ -49,7 +58,7 @@
     msg.__freenet_geo__ = true;
     msg.doc = doc;
     try {
-      window.parent.postMessage(msg, '*');
+      window.parent.postMessage(msg, shellOrigin);
     } catch (e) {}
   }
 
@@ -222,7 +231,7 @@
   }
 
   window.addEventListener('message', function (event) {
-    if (event.source !== window.parent) return;
+    if (event.source !== window.parent || event.origin !== shellOrigin) return;
     var msg = event.data;
     if (!msg || msg.__freenet_geo__ !== true || msg.doc !== doc) return;
     if (msg.kind === 'perm') {
@@ -271,5 +280,9 @@
       pending.delete(id);
     });
     post({ type: 'hello' });
+    // Queries asked before the page was cached may have lost their answer.
+    permQueries.forEach(function (resolve, id) {
+      post({ type: 'perm', id: id });
+    });
   });
 })();

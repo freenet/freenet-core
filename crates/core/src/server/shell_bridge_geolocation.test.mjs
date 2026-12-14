@@ -529,23 +529,136 @@ function errorsTo(posted, doc) {
   );
 }
 {
-  // An app that keeps taking the bar away is denied for the page.
+  // A bar taken away at once (a component mounting twice, a request cleared
+  // straight away) does not count against the app.
   const h = harness();
-  h.broker.onMessage(msg('watch', { id: 1 }));
-  h.broker.onMessage(msg('clear', { id: 1 }));
-  h.broker.onMessage(msg('watch', { id: 2 }));
-  check(h.prompts.length === 2, 'one withdrawn bar: the app may ask again');
-  h.broker.onMessage(msg('clear', { id: 2 }));
+  for (let i = 1; i <= 6; i++) {
+    h.broker.onMessage(msg('watch', { id: i }));
+    h.broker.onMessage(msg('clear', { id: i }));
+  }
+  h.broker.onMessage(msg('watch', { id: 9 }));
+  check(h.prompts.length === 7, 'quick withdrawals: the app is still asked');
+}
+{
+  // An app that keeps taking the bar away after it could be read stops
+  // getting a bar for the page, but is not treated as denied.
+  const h = harness();
+  const perm = () => {
+    h.broker.onMessage(msg('perm', { id: 900 + h.posted.length }));
+    return h.posted.filter((m) => m.kind === 'perm').pop().state;
+  };
+  const slowWithdraw = (id) => {
+    h.broker.onMessage(msg('watch', { id }));
+    clock.t += 2500;
+    h.broker.onMessage(msg('clear', { id }));
+  };
+  slowWithdraw(1);
+  slowWithdraw(2);
   h.broker.onMessage(msg('watch', { id: 3 }));
+  check(h.prompts.length === 3, 'two slow withdrawals: the app may ask again');
+  clock.t += 2500;
+  h.broker.onMessage(msg('clear', { id: 3 }));
+  h.broker.onMessage(msg('watch', { id: 4 }));
   check(
-    h.prompts.length === 2 &&
-      errorsTo(h.posted, DOC1).some((m) => m.id === 3 && m.error.code === 1),
-    'a second withdrawn bar: denied for the page, no new bar',
+    h.prompts.length === 3 &&
+      errorsTo(h.posted, DOC1).some((m) => m.id === 4 && m.error.code === 2),
+    'a third slow withdrawal: POSITION_UNAVAILABLE, no new bar',
   );
+  check(perm() === 'prompt', 'withdrawals do not report denied');
   check(
     !h.storage.map.has('freenet_geo_deny:AppA'),
     'a withdrawn bar is not recorded as a Deny',
   );
+  // Always chosen in another tab ends it.
+  h.storage.map.set('freenet_geo:AppA', 'granted');
+  h.broker.onStorage('freenet_geo:AppA');
+  h.broker.onMessage(msg('get', { id: 5 }));
+  check(
+    h.geo.gets.length === 1,
+    "another tab's Always ends the withdrawal block",
+  );
+  // And it stays ended once that Always is revoked: the app is asked.
+  h.storage.map.delete('freenet_geo:AppA');
+  h.broker.onStorage('freenet_geo:AppA');
+  h.broker.onMessage(msg('get', { id: 6 }));
+  check(
+    h.prompts.length === 4,
+    'after the Always is revoked, the app is asked',
+  );
+}
+{
+  // Deny in another tab does not take back this tab's "Allow while this
+  // tab is open", and answers this tab's open bar.
+  const storage = makeStorage();
+  const a = harness({ storage });
+  a.broker.onMessage(msg('watch', { id: 1 }));
+  a.prompts[0].decide('once');
+  const b = harness({ storage });
+  b.broker.onMessage(msg('get', { id: 1 }));
+  b.prompts[0].decide('deny');
+  a.broker.onStorage('freenet_geo_deny:AppA');
+  a.broker.onMessage(msg('get', { id: 2 }));
+  check(
+    a.geo.gets.length === 1 && a.geo.watches.size === 1,
+    "another tab's Deny leaves this tab's Allow in place",
+  );
+  const c = harness({ storage: makeStorage() });
+  c.broker.onMessage(msg('get', { id: 1 }));
+  const stamp = String(clock.t);
+  c.storage.map.set('freenet_geo_deny:AppA', stamp);
+  clock.t += 5;
+  c.broker.onStorage('freenet_geo_deny:AppA');
+  check(
+    c.prompts[0].closed === true &&
+      errorsTo(c.posted, DOC1).some((m) => m.id === 1 && m.error.code === 1),
+    "another tab's Deny answers this tab's open bar",
+  );
+  check(
+    c.storage.map.get('freenet_geo_deny:AppA') === stamp,
+    "answering with another tab's Deny does not restamp it",
+  );
+}
+{
+  // Deny also removes an Always stored earlier by another tab.
+  const storage = makeStorage();
+  const h = harness({ storage });
+  h.broker.onMessage(msg('get', { id: 1 }));
+  storage.map.set('freenet_geo:AppA', 'granted');
+  h.prompts[0].decide('deny');
+  check(
+    storage.map.get('freenet_geo:AppA') === '',
+    'Deny clears a stored Always',
+  );
+}
+{
+  // A replaced document's requests still waiting on the real API do not
+  // hold the new document's slots, but all of them are capped.
+  const storage = makeStorage();
+  storage.map.set('freenet_geo:AppA', 'granted');
+  const h = harness({ storage });
+  for (let i = 1; i <= 16; i++) h.broker.onMessage(msg('get', { id: i }));
+  h.broker.onMessage({ __freenet_geo__: true, doc: DOC2, type: 'hello' });
+  const d2 = (type, extra) => ({
+    __freenet_geo__: true,
+    doc: DOC2,
+    type,
+    ...extra,
+  });
+  h.broker.onMessage(d2('get', { id: 1 }));
+  check(
+    h.geo.gets.length === 17 && errorsTo(h.posted, DOC2).length === 0,
+    "a new document is not refused for its predecessor's requests",
+  );
+  for (let i = 2; i <= 60; i++) h.broker.onMessage(d2('get', { id: i }));
+  check(h.geo.gets.length === 32, 'per-document cap still 16');
+  const docs = ['c', 'd', 'e', 'f'].map((ch) => ch.repeat(24));
+  docs.forEach((d) => {
+    h.broker.onMessage({ __freenet_geo__: true, doc: d, type: 'hello' });
+    for (let i = 1; i <= 16; i++) {
+      h.broker.onMessage({ __freenet_geo__: true, doc: d, type: 'get', id: i });
+    }
+  });
+  check(h.geo.gets.length === 64, 'all documents together: capped at 64');
 }
 {
   // bye while the bar is open removes the bar too.

@@ -162,7 +162,15 @@ Deny (kept 24 h). `/permission/apps` (`apps_permissions.html`) reads and
 removes both prefixes directly, so a rename in one file silently breaks
 revocation in the other. Hosted nodes and custom domains never offer or read
 "Always", and keep a Deny for one hour instead of 24: they have no reachable
-page to revoke or clear either from. The shell's "granted" is its own per-app
+page to revoke or clear either from. An answer given in a tab ("Allow while this tab is open" or Deny) comes
+before one stored by another tab. A bar the app removes after it has been up
+for 2 s counts as withdrawn; after three, that page gets POSITION_UNAVAILABLE
+without a bar (not a Deny, nothing stored). The bar's click guards (paint
+then 600 ms, judged by input timestamps; re-arm on overlays, focus returning
+to the window, fullscreen and early presses or held keys; a mouse press must
+follow movement inside the bar) are browser-tested; touch has no hover, so a
+covering popup or picker that closes under a finger is a known residual. The
+shell's "granted" is its own per-app
 consent; the browser may still show its own prompt for the node origin, and
 `permissions.query` returns a snapshot that never fires `change`. On a plain
 http origin (not a secure context) the shell answers POSITION_UNAVAILABLE

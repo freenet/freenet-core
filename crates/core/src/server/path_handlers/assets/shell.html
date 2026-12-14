@@ -9,6 +9,7 @@
 </head>
 <body>
 <!-- allow="fullscreen *": the `*` is REQUIRED, do not tidy it to `fullscreen`. A bare `fullscreen` means `fullscreen 'src'`, and this frame is opaque-origin (sandbox withholds allow-same-origin), which 'src' cannot match in Firefox or WebKit - only Chromium resolves it against the src URL. `*` is the only allowlist form that matches an opaque origin; it grants nothing extra, since the frame only ever loads this node's own contract bytes. -->
+<!-- Do not add geolocation to allow=: every engine refuses it to this opaque-origin frame whatever allow= says (#5254). Apps get it through the shell instead (geolocation_shim.js, makeGeoBroker in shell_bridge.js). -->
 {hosted_bar}<iframe id="app" sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals" allow="clipboard-read; clipboard-write; fullscreen *" data-src="{iframe_src}"></iframe>
 <script>
 {SHELL_BRIDGE_JS}

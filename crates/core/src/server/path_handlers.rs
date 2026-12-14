@@ -9577,6 +9577,14 @@ mod tests {
             shim_pos < body_pos,
             "shim should be injected before <body> tag"
         );
+        // The geolocation shim rides along on the same fallback path.
+        let geo_pos = result
+            .find(GEOLOCATION_SHIM_JS)
+            .expect("geolocation shim not injected when no </head> tag");
+        assert!(
+            geo_pos < body_pos,
+            "geolocation shim should be injected before <body> tag"
+        );
     }
 
     #[tokio::test]
