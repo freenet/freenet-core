@@ -369,13 +369,13 @@ fn run_playwright_with(
 // publish` step (now capped at 30s of client wait by `website_publish_observed`
 // — it was previously bounded only by fdev's 300s default, which is what made
 // this test hit nextest's cap when #5432 widened the node-side stall window),
-// the shell-readiness poll (up to 120s), and the Playwright suite (~90s for the
-// 16 specs in shell.spec.ts, plus every other suite under tests/playwright/tests,
-// connecting-recovery.spec.ts among them). Measured in CI (ubicloud-standard-8):
-// 243s on main before geolocation.spec.ts, 357s with it; a loaded workstation
-// took 581s. 900s leaves room for that without masking a genuine hang (each
-// Playwright step has its own 20s limit, and the sub-steps above have their
-// own tighter deadlines).
+// the shell-readiness poll (up to 120s), and the Playwright suite (every spec
+// under tests/playwright/tests). Measured in CI (ubicloud-standard-8): 243s on
+// main before geolocation.spec.ts, 357s with it; a loaded workstation took
+// 581s, and the node went away under a 600s limit when a run took longer. The
+// Playwright suite itself has no overall limit (each test has 60s, each
+// expectation 20s, in playwright.config.ts); the job's own timeout is what
+// stops a run that never ends.
 #[freenet_test(
     health_check_readiness = true,
     nodes = ["gateway"],

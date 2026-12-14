@@ -167,23 +167,31 @@ page to revoke or clear either from.
 An answer given in a tab ("Allow while this tab is open" or Deny) comes before
 one stored by another tab, but a Deny being cleared (on `/permission/apps`, or
 by an Allow elsewhere) lets an open tab ask again, and revoking an Always ends
-"Allow while this tab is open" too. A bar the app removes after it could have
-armed counts as withdrawn; after three, that page gets POSITION_UNAVAILABLE
-without a bar (not a Deny, nothing stored) until the user answers.
+"Allow while this tab is open" too. A bar the app removes unanswered counts as
+withdrawn: three that were up 600 ms (the arming wait), or eight of any length,
+and that page gets POSITION_UNAVAILABLE without a bar (not a Deny, nothing
+stored) until a reload, another tab's Always or cleared Deny, or ten minutes
+without a withdrawal.
 
 The bar's click guards: the wait starts two animation frames after it is added
 and every press is judged by its input timestamp; it re-arms on shell overlays
 (added, removed, shown or hidden), visibility, window or viewport resize,
 focus returning to the window (polled, since focus is usually in the app
-frame), fullscreen changes, early presses and repeating keys; no click counts
-while fullscreen; a mouse press needs pointer movement inside the bar since it
-last armed and 250 ms inside it; a keyboard click needs its keydown after
-arming; a click with no key or pointer (assistive technology) needs only the
-arming. All are browser-tested and mutation-checked. Do not add a shell widget
-that is `position: fixed` and animates by style or class while the bar is up:
-each change re-arms it. Known residuals: touch has no hover, so a popup or
-picker that closes under a finger is not caught, and an app can talk a user
-through Tab, Tab, Enter.
+frame), keyboard focus arriving on a button (`:focus-visible`), fullscreen
+changes, early presses and repeating keys; no click counts while fullscreen; a
+mouse press needs pointer movement inside the bar since it last armed, at least
+250 ms before the press; a keyboard click needs its keydown after arming; a
+click with no key or pointer (assistive technology) needs only the arming. A
+refused click says why in `[data-geo-hint]`, drawn above the bar so the buttons
+never move. All are browser-tested and mutation-checked. Do not add a shell
+widget that is `position: fixed` and animates by style or class while the bar
+is up: each change re-arms it. Known residual: touch has no hover, so a popup
+or picker that closes under a finger is not caught. Stop adding guards: a new
+gap in the click timing is recorded here as a residual unless it grants
+consent outright.
+
+The app's title is shown as its claim in its own span, unquoted, with letters,
+marks (cut to two in a row), digits and plain punctuation kept.
 
 The shell's "granted" is its own per-app consent; the browser may still show
 its own prompt for the node origin, and `permissions.query` returns a snapshot

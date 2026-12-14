@@ -1284,21 +1284,28 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     // Removes the bar unanswered (returned by deps.prompt).
     var closePrompt = null;
     // Bars the app took away before the user answered (it left the page or
-    // cleared the request) after they had been up for WITHDRAW_MIN_MS, long
-    // enough to have armed (paint plus the 600 ms wait). Quicker ones (a
-    // component mounting twice, a request cleared at once) do not count,
-    // since they could not have been clicked. After MAX_WITHDRAWN, further
-    // requests on this page fail with POSITION_UNAVAILABLE without a bar, so
-    // an app cannot keep showing the bar and pulling it away. This is not a
-    // Deny: nothing is stored, and the user's answer ends it (any answer in
-    // this tab; Always, or a Deny being cleared, in another).
+    // cleared the request). One up for WITHDRAW_MIN_MS (the bar's arming
+    // wait) counts towards MAX_WITHDRAWN; every one counts towards
+    // MAX_QUICK_WITHDRAWN, a looser limit that tolerates a component
+    // mounting twice or a request cleared at once, but stops a bar being
+    // shown and pulled away forever before it can be answered either way.
+    // Past either limit, further requests on this page fail with
+    // POSITION_UNAVAILABLE without a bar. This is not a Deny: nothing is
+    // stored. It ends on a reload, on another tab's Always or cleared Deny,
+    // or after WITHDRAW_FORGET_MS with no withdrawal (an answer in this tab
+    // resets the counts, though no bar is shown here once it has started).
     var withdrawn = 0;
+    var quickWithdrawn = 0;
+    var lastWithdrawnAt = 0;
     var throttled = false;
     var MAX_WITHDRAWN = 3;
+    var MAX_QUICK_WITHDRAWN = 8;
     var WITHDRAW_MIN_MS = 600;
+    var WITHDRAW_FORGET_MS = 10 * 60 * 1000;
     function unthrottle() {
       throttled = false;
       withdrawn = 0;
+      quickWithdrawn = 0;
     }
     var promptShownAt = 0;
     var queue = [];
@@ -1340,6 +1347,9 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       if (session === 'once' || alwaysThisPage) return 'allow';
       if (storedDeny()) return 'deny';
       if (storedAlways()) return 'allow';
+      if (throttled && deps.now() - lastWithdrawnAt >= WITHDRAW_FORGET_MS) {
+        unthrottle();
+      }
       if (throttled) return 'throttled';
       return 'ask';
     }
@@ -1580,9 +1590,16 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       queue = [];
       if (promptOpen) {
         promptOpen = false;
-        if (deps.now() - promptShownAt >= WITHDRAW_MIN_MS) {
-          withdrawn++;
-          if (withdrawn >= MAX_WITHDRAWN) throttled = true;
+        var t = deps.now();
+        if (t - lastWithdrawnAt >= WITHDRAW_FORGET_MS) unthrottle();
+        lastWithdrawnAt = t;
+        quickWithdrawn++;
+        if (t - promptShownAt >= WITHDRAW_MIN_MS) withdrawn++;
+        if (
+          withdrawn >= MAX_WITHDRAWN ||
+          quickWithdrawn >= MAX_QUICK_WITHDRAWN
+        ) {
+          throttled = true;
         }
         var close = closePrompt;
         closePrompt = null;
@@ -1785,27 +1802,31 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     who.textContent =
       'Freenet app ' +
       (appId.length > 20 ? appId.slice(0, 8) + '...' + appId.slice(-8) : appId);
-    // Only letters (not modifier letters, some of which look like quote
-    // marks), digits, spaces and plain punctuation are kept, and the title
-    // is shown in its own isolated, styled span, so it cannot close the
-    // quote or reorder the line to make its own text read as the shell's.
+    // The title is set by the app, so it is shown as its claim, in its own
+    // isolated span with its own colour and no quote marks around it (so
+    // there is no quote for a lookalike character to close). Letters with
+    // their marks, digits, spaces and plain punctuation are kept; runs of
+    // combining marks are cut to two, so they cannot pile up over the text
+    // above.
     var title = Array.from(
-      (document.title || '').replace(
-        /[^\p{Lu}\p{Ll}\p{Lt}\p{Lo}\p{N} .,:;!?&()'+#@/_-]/gu,
-        '',
-      ),
+      (document.title || '')
+        .normalize('NFC')
+        .replace(/[^\p{L}\p{M}\p{N} .,:;!?&()'+#@/_-]/gu, '')
+        .replace(/(\p{M}{2})\p{M}+/gu, '$1')
+        .replace(/^\p{M}+/u, ''),
     )
       .slice(0, 64)
       .join('');
     if (title && title !== 'Freenet') {
-      // The title is set by the app itself, so it is labelled as its claim.
-      who.appendChild(document.createTextNode(' - calls itself "'));
+      who.appendChild(document.createTextNode(' - calls itself '));
       var claim = document.createElement('span');
-      claim.style.cssText = 'unicode-bidi:isolate;font-style:italic;';
+      claim.setAttribute('data-geo-title', '');
+      claim.style.cssText =
+        'unicode-bidi:isolate;font-style:italic;color:#e6edf3;' +
+        'background:#2d333b;border-radius:3px;padding:0 4px;';
       claim.setAttribute('dir', 'auto');
       claim.textContent = title;
       who.appendChild(claim);
-      who.appendChild(document.createTextNode('"'));
     }
     // Says why a click did not count (the buttons are dimmed until armed;
     // a mouse click also needs the pointer to have moved onto the button).
@@ -1849,6 +1870,8 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     var armTimer = null;
     var buttons = [];
     function showArmed(on) {
+      // A "wait" hint is out of date once the bar arms.
+      if (on && hint.textContent.indexOf('Wait') === 0) hint.textContent = '';
       if (on) bar.setAttribute('data-armed', '1');
       else bar.removeAttribute('data-armed');
       buttons.forEach(function (b) {
@@ -1930,14 +1953,15 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
           Array.prototype.forEach.call(r.addedNodes, function (n) {
             if (isOverlay(n)) fixedSeen.add(n);
           });
+          // An element that is fixed now, or was (it may have stopped
+          // covering the bar).
+          var changed =
+            r.type === 'attributes' &&
+            (isOverlay(r.target) || fixedSeen.has(r.target));
           if (r.type === 'attributes' && isOverlay(r.target)) {
             fixedSeen.add(r.target);
           }
-          if (
-            removedFixed ||
-            nodes.some(isOverlay) ||
-            (r.type === 'attributes' && isOverlay(r.target))
-          ) {
+          if (removedFixed || nodes.some(isOverlay) || changed) {
             rearm();
             return;
           }
@@ -1990,8 +2014,20 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       },
       true,
     );
+    // Keyboard focus arriving on a button re-arms it, so a quick
+    // "Tab, Tab, Enter" (which an app can talk a user through) does not
+    // grant: the user has to pause on the button. Focus from a mouse press
+    // is not :focus-visible and is left alone.
+    bar.addEventListener('focusin', function (ev) {
+      var t = ev.target;
+      var visible = false;
+      try {
+        visible = !!(t && t.matches && t.matches(':focus-visible'));
+      } catch (e) {}
+      if (visible) rearm();
+    });
     // A mouse press counts only if the pointer moved inside the bar since
-    // it was last armed, and has been inside it for HOVER_MIN_MS. Something
+    // it was last armed, at least HOVER_MIN_MS before the press. Something
     // that covered the bar and closes under a still pointer (an app's popup,
     // or a dropdown or picker from the app frame, none of which the shell
     // can see) leaves the pointer over a button without it having moved
@@ -2005,14 +2041,19 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     function onEnter(ev) {
       hoverAt = lastAt = ev.clientX + ',' + ev.clientY;
       hoverMoved = false;
-      hoverSince = pressTime(ev);
+      hoverSince = Infinity;
     }
+    // The dwell counts from the first movement, not from the pointer
+    // entering: a covering picker that closes may make the browser report
+    // the pointer as entering the bar where it already was.
     function onMove(ev) {
       var at = ev.clientX + ',' + ev.clientY;
       lastAt = at;
-      if (hoverSince === Infinity) hoverSince = pressTime(ev);
       if (hoverAt === null) hoverAt = at;
-      else if (at !== hoverAt) hoverMoved = true;
+      else if (at !== hoverAt && !hoverMoved) {
+        hoverMoved = true;
+        hoverSince = pressTime(ev);
+      }
     }
     function onLeave() {
       hoverAt = lastAt = null;
@@ -2068,12 +2109,13 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       var pressedAt = -Infinity;
       var pressMoved = false;
       var keyAt = null;
+      var pressDwelt = true;
       b.addEventListener('pointerdown', function (ev) {
         var t = pressTime(ev);
         pressedAt = t;
-        pressMoved =
-          ev.pointerType !== 'mouse' ||
-          (hoverMoved && t - hoverSince >= HOVER_MIN_MS);
+        pressMoved = ev.pointerType !== 'mouse' || hoverMoved;
+        pressDwelt =
+          ev.pointerType !== 'mouse' || t - hoverSince >= HOVER_MIN_MS;
       });
       b.addEventListener('keydown', function (ev) {
         if (ev.key === 'Enter' || ev.key === ' ') {
@@ -2083,20 +2125,26 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       b.addEventListener('click', function (ev) {
         checkFocus();
         var key = keyAt;
+        var pressed = pressedAt;
         keyAt = null;
+        pressedAt = -Infinity;
         if (done) return;
         var ok = !fullscreen() && pressTime(ev) >= armedAt;
-        var moveHint = false;
-        if (ok && ev && ev.detail > 0) {
-          ok = pressedAt >= armedAt && pressMoved;
-          moveHint = pressedAt >= armedAt && !pressMoved;
+        var why = 'Wait a moment, then try again.';
+        // A click that followed a pointer press is judged as one, whatever
+        // its detail says.
+        if (ok && ((ev && ev.detail > 0) || pressed !== -Infinity)) {
+          ok = pressed >= armedAt && pressMoved && pressDwelt;
+          if (pressed >= armedAt && !pressMoved) {
+            why = 'Move the pointer onto the button, then click.';
+          } else if (pressed >= armedAt && !pressDwelt) {
+            why = 'Hold the pointer on the button a moment, then click.';
+          }
         } else if (ok && key !== null) {
           ok = key >= armedAt;
         }
         if (!ok) {
-          hint.textContent = moveHint
-            ? 'Move the pointer onto the button, then click.'
-            : 'Wait a moment, then try again.';
+          hint.textContent = why;
           return;
         }
         close();

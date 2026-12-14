@@ -9541,8 +9541,8 @@ mod tests {
             result.contains(GEOLOCATION_SHIM_JS),
             "geolocation shim not injected into the sandboxed page"
         );
-        // Injected at the end of <head>, like the other shims: before the
-        // app's <body> scripts, but after any script in <head>. A <head>
+        // Injected before the first `</head>`, like the other shims: after
+        // the app's <head> scripts and before its <body> scripts. A <head>
         // script that calls geolocation while the page loads gets the
         // browser's refusal; calls made later (a button, an event) use the
         // shim.

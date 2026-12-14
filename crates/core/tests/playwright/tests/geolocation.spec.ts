@@ -18,7 +18,7 @@ import { test, expect, type Frame, type Page } from "@playwright/test";
 
 const shellUrl = process.env.FREENET_SHELL_URL;
 const shellUrlB = process.env.FREENET_SHELL_URL_B;
-const POSITION = { latitude: 48.8584, longitude: 2.2945 };
+const POSITION = { latitude: 48.8584, longitude: 2.2945, accuracy: 12 };
 
 test.beforeAll(() => {
   if (!shellUrl) {
@@ -58,14 +58,17 @@ async function appFrame(page: Page): Promise<Frame> {
 // does, and records what comes back in window.__geo.
 async function request(frame: Frame, kind: "get" | "watch"): Promise<void> {
   await frame.evaluate((k) => {
-    const w = window as unknown as { __geo?: unknown[] };
+    const w = window as unknown as { __geo?: unknown[]; __last?: unknown };
     w.__geo = w.__geo || [];
-    const ok = (p: GeolocationPosition) =>
+    const ok = (p: GeolocationPosition) => {
+      // The whole shape apps and map libraries read, as JSON.
+      w.__last = JSON.parse(JSON.stringify(p));
       w.__geo!.push({
         ok: true,
         lat: p.coords.latitude,
         lon: p.coords.longitude,
       });
+    };
     const err = (e: GeolocationPositionError) =>
       w.__geo!.push({ ok: false, code: e.code });
     if (k === "get") navigator.geolocation.getCurrentPosition(ok, err);
@@ -147,6 +150,18 @@ test("an app gets a position only after its own Allow", async ({ page }) => {
   await expect
     .poll(() => results(frame))
     .toEqual([{ ok: true, lat: POSITION.latitude, lon: POSITION.longitude }]);
+  const last = (await frame.evaluate(
+    () => (window as unknown as { __last?: unknown }).__last,
+  )) as { coords: Record<string, unknown>; timestamp: unknown };
+  expect(last.coords).toMatchObject({
+    latitude: POSITION.latitude,
+    longitude: POSITION.longitude,
+    accuracy: POSITION.accuracy,
+  });
+  for (const k of ["altitude", "altitudeAccuracy", "heading", "speed"]) {
+    expect(k in last.coords).toBe(true);
+  }
+  expect(typeof last.timestamp).toBe("number");
   // Allow once holds for this page without asking again.
   await request(frame, "get");
   await expect.poll(async () => (await results(frame)).length).toBe(2);
@@ -457,6 +472,7 @@ test("no click counts while something is fullscreen (webkit name)", async ({
   });
   await clickChoice(page, "once");
   await expect(bar(page)).toHaveCount(0);
+  await expect.poll(async () => (await results(frame)).length).toBe(1);
 });
 
 test("a mouse press without moving inside the bar does not count", async ({
@@ -468,6 +484,29 @@ test("a mouse press without moving inside the bar does not count", async ({
   await request(frame, "get");
   await expect(bar(page)).toBeVisible();
   await armed(page);
+  // A move followed at once by a press (a jitter between two clicks the app
+  // asked for) does not count: the pointer must have moved 250 ms before
+  // the press. Done in one task, so the elapsed time is near zero on any
+  // machine; it ends by leaving the bar so the real pointer below enters it.
+  await page.evaluate(() => {
+    const b = document.querySelector('[data-geo-choice="once"]')!;
+    const r = b.getBoundingClientRect();
+    const at = (dx: number) => ({
+      bubbles: true,
+      pointerType: "mouse",
+      clientX: r.x + 5 + dx,
+      clientY: r.y + 5,
+    });
+    const bar = document.querySelector('[aria-label="Location request"]')!;
+    bar.dispatchEvent(new PointerEvent("pointerenter", at(0)));
+    bar.dispatchEvent(new PointerEvent("pointermove", at(1)));
+    b.dispatchEvent(new PointerEvent("pointerdown", at(1)));
+    b.dispatchEvent(new MouseEvent("click", { ...at(1), detail: 1 }));
+    bar.dispatchEvent(new PointerEvent("pointerleave", at(1)));
+  });
+  await expect(bar(page)).toBeVisible();
+  expect(await results(frame)).toEqual([]);
+  await expect(page.locator("[data-geo-hint]")).toHaveText(/Hold the pointer/);
   const box = (await choice(page, "once").boundingBox())!;
   const x = box.x + box.width / 2;
   const y = box.y + box.height / 2;
@@ -479,34 +518,62 @@ test("a mouse press without moving inside the bar does not count", async ({
   await page.mouse.up();
   await expect(bar(page)).toBeVisible();
   expect(await results(frame)).toEqual([]);
-  // The bar says why.
   await expect(page.locator("[data-geo-hint]")).toHaveText(/Move the pointer/);
-  // A move followed at once by a press (a jitter between two clicks the app
-  // asked for) does not count: the pointer must have been in the bar 250 ms.
-  // Done in one task, so the elapsed time is near zero on any machine.
-  await page.evaluate(() => {
-    const b = document.querySelector('[data-geo-choice="once"]')!;
-    const r = b.getBoundingClientRect();
-    const at = (dx: number) => ({
-      bubbles: true,
-      pointerType: "mouse",
-      clientX: r.x + 5 + dx,
-      clientY: r.y + 5,
-    });
-    const bar = document.querySelector('[aria-label="Location request"]')!;
-    bar.dispatchEvent(new PointerEvent("pointerleave", at(0)));
-    bar.dispatchEvent(new PointerEvent("pointerenter", at(0)));
-    bar.dispatchEvent(new PointerEvent("pointermove", at(1)));
-    b.dispatchEvent(new PointerEvent("pointerdown", at(1)));
-    b.dispatchEvent(new MouseEvent("click", { ...at(1), detail: 1 }));
-  });
-  await expect(bar(page)).toBeVisible();
-  expect(await results(frame)).toEqual([]);
   // Moving within the bar, then clicking, counts.
   await page.mouse.move(x + 3, y);
   await page.waitForTimeout(300);
   await page.mouse.down();
   await page.mouse.up();
+  await expect(bar(page)).toHaveCount(0);
+  await expect.poll(async () => (await results(frame)).length).toBe(1);
+});
+
+test("the app's title is shown as its claim, cleaned", async ({ page }) => {
+  // The bar shows the shell's document title, which follows the app's.
+  const frame = await openApp(page, shellUrl!);
+  const shown = async (t: string) => {
+    await page.evaluate((v) => {
+      document.title = v;
+    }, t);
+    await frame.evaluate(() => {
+      const w = window as unknown as { __w?: number };
+      w.__w = navigator.geolocation.watchPosition(
+        () => {},
+        () => {},
+      );
+    });
+    await expect(bar(page)).toBeVisible();
+    const text = await page.locator("[data-geo-title]").textContent();
+    await frame.evaluate(() =>
+      navigator.geolocation.clearWatch(
+        (window as unknown as { __w: number }).__w,
+      ),
+    );
+    await expect(bar(page)).toHaveCount(0);
+    return text;
+  };
+  // Scripts that need combining marks keep them.
+  expect(await shown("हिन्दी नक्शा")).toBe("हिन्दी नक्शा");
+  // Quote marks are dropped; the title is not quoted, so a lookalike has
+  // nothing to close.
+  expect(await shown('Maps" checked\u201D')).toBe("Maps checked");
+  // Runs of combining marks are cut to two.
+  expect(await shown("a\u0301\u0301\u0301\u0301b")).toBe("\u00e1\u0301\u0301b");
+});
+
+test("a touch press needs no hover", async ({ page }) => {
+  // Touch and pen have no hover, so the movement rule does not apply.
+  const frame = await openApp(page, shellUrl!);
+  await request(frame, "get");
+  await expect(bar(page)).toBeVisible();
+  await armed(page);
+  await page.evaluate(() => {
+    const b = document.querySelector('[data-geo-choice="once"]')!;
+    b.dispatchEvent(
+      new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch" }),
+    );
+    b.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+  });
   await expect(bar(page)).toHaveCount(0);
   await expect.poll(async () => (await results(frame)).length).toBe(1);
 });
@@ -546,11 +613,30 @@ test("after the bar re-arms, the pointer must move again", async ({ page }) => {
 test("a click with no key or pointer behind it counts once armed", async ({
   page,
 }) => {
-  // A screen reader's or voice control's activate action.
+  // A screen reader's or voice control's activate action. Before the bar
+  // is armed it does not count.
   const frame = await openApp(page, shellUrl!);
+  await whenBarAppears(
+    page,
+    `b.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
+     return document.contains(bar);`,
+  );
   await request(frame, "get");
   await expect(bar(page)).toBeVisible();
+  expect(await early(page)).toBe(true);
+  expect(await results(frame)).toEqual([]);
   await armed(page);
+  // A click that followed a mouse press is judged as a pointer click, even
+  // with detail 0: no movement inside the bar, so it does not count.
+  await page.evaluate(() => {
+    const b = document.querySelector('[data-geo-choice="once"]')!;
+    b.dispatchEvent(
+      new PointerEvent("pointerdown", { bubbles: true, pointerType: "mouse" }),
+    );
+    b.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
+  });
+  await expect(bar(page)).toBeVisible();
+  expect(await results(frame)).toEqual([]);
   await page.evaluate(() =>
     document
       .querySelector('[data-geo-choice="once"]')!
@@ -571,6 +657,7 @@ test("a held key does not activate the bar", async ({ page }) => {
   );
   await request(frame, "get");
   await expect(bar(page)).toBeVisible();
+  // The helper ran before the bar armed; the refusal is checked below.
   expect(await early(page)).toBe(false);
   await armed(page);
   // Enter auto-repeat: a repeated keydown re-arms and does not count.
@@ -591,9 +678,36 @@ test("a held key does not activate the bar", async ({ page }) => {
   expect(after).toBe(false);
   await expect(bar(page)).toBeVisible();
   expect(await results(frame)).toEqual([]);
-  // A real key press once armed is accepted.
-  await armed(page);
+  // A real key press once armed is accepted (keyboard focus arriving on
+  // the button re-arms it, so the press waits for that).
   await choice(page, "once").focus();
+  await armed(page);
+  await page.keyboard.press("Enter");
+  await expect(bar(page)).toHaveCount(0);
+  await expect.poll(async () => (await results(frame)).length).toBe(1);
+});
+
+test("Tab then Enter at once does not grant", async ({ page }) => {
+  // An app can talk a user through "Tab, Tab, Enter"; keyboard focus
+  // arriving on a button re-arms the bar, so the Enter has to wait.
+  const frame = await openApp(page, shellUrl!);
+  await request(frame, "get");
+  await expect(bar(page)).toBeVisible();
+  await choice(page, "deny").focus();
+  await armed(page);
+  await page.keyboard.press("Tab");
+  expect(
+    await page.evaluate(
+      () =>
+        document.activeElement ===
+        document.querySelector('[data-geo-choice="once"]'),
+    ),
+  ).toBe(true);
+  await page.keyboard.press("Enter");
+  await expect(bar(page)).toBeVisible();
+  expect(await results(frame)).toEqual([]);
+  // After a pause on the button, Enter counts.
+  await armed(page);
   await page.keyboard.press("Enter");
   await expect(bar(page)).toHaveCount(0);
   await expect.poll(async () => (await results(frame)).length).toBe(1);
@@ -612,6 +726,7 @@ test("a press that started before the bar was armed does not count", async ({
   );
   await request(frame, "get");
   await expect(bar(page)).toBeVisible();
+  // The helper ran before the bar armed; the refusal is checked below.
   expect(await early(page)).toBe(false);
   await armed(page);
   await page.evaluate(() => {

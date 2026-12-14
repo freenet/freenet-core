@@ -614,6 +614,81 @@ function errorsTo(posted, doc) {
   check(h.prompts.length === 5, 'and the withdrawal count starts again');
 }
 {
+  // Bars pulled before they can be clicked are still limited, more loosely:
+  // a component mounting twice is fine, an endless loop is not.
+  const h = harness();
+  for (let i = 1; i <= 8; i++) {
+    h.broker.onMessage(msg('watch', { id: i }));
+    clock.t += 100;
+    h.broker.onMessage(msg('clear', { id: i }));
+  }
+  h.broker.onMessage(msg('watch', { id: 9 }));
+  check(
+    h.prompts.length === 8 &&
+      errorsTo(h.posted, DOC1).some((m) => m.id === 9 && m.error.code === 2),
+    'eight quick withdrawals: no new bar',
+  );
+  // Forgotten after ten minutes without one.
+  clock.t += 10 * 60 * 1000;
+  h.broker.onMessage(msg('watch', { id: 10 }));
+  check(h.prompts.length === 9, 'ten minutes later the app is asked again');
+}
+{
+  // An answer in this tab resets the count: after Always is chosen and
+  // later revoked, one more withdrawal does not throttle.
+  const h = harness();
+  for (let i = 1; i <= 2; i++) {
+    h.broker.onMessage(msg('watch', { id: i }));
+    clock.t += 700;
+    h.broker.onMessage(msg('clear', { id: i }));
+  }
+  h.broker.onMessage(msg('watch', { id: 3 }));
+  h.prompts[2].decide('always');
+  h.storage.map.set('freenet_geo:AppA', '');
+  h.broker.onStorage('freenet_geo:AppA');
+  h.broker.onMessage(msg('watch', { id: 4 }));
+  clock.t += 700;
+  h.broker.onMessage(msg('clear', { id: 4 }));
+  h.broker.onMessage(msg('watch', { id: 5 }));
+  check(h.prompts.length === 5, 'an answer here resets the withdrawal count');
+}
+{
+  // The quick count is reset by an answer as well.
+  const h = harness();
+  for (let i = 1; i <= 7; i++) {
+    h.broker.onMessage(msg('watch', { id: i }));
+    clock.t += 100;
+    h.broker.onMessage(msg('clear', { id: i }));
+  }
+  h.broker.onMessage(msg('watch', { id: 8 }));
+  h.prompts[7].decide('always');
+  h.storage.map.set('freenet_geo:AppA', '');
+  h.broker.onStorage('freenet_geo:AppA');
+  h.broker.onMessage(msg('watch', { id: 9 }));
+  clock.t += 100;
+  h.broker.onMessage(msg('clear', { id: 9 }));
+  h.broker.onMessage(msg('watch', { id: 10 }));
+  check(h.prompts.length === 10, 'an answer resets the quick withdrawal count');
+}
+{
+  // Another tab's Always resets the count too.
+  const h = harness();
+  for (let i = 1; i <= 2; i++) {
+    h.broker.onMessage(msg('watch', { id: i }));
+    clock.t += 700;
+    h.broker.onMessage(msg('clear', { id: i }));
+  }
+  h.storage.map.set('freenet_geo:AppA', 'granted');
+  h.broker.onStorage('freenet_geo:AppA');
+  h.storage.map.set('freenet_geo:AppA', '');
+  h.broker.onStorage('freenet_geo:AppA');
+  h.broker.onMessage(msg('watch', { id: 3 }));
+  clock.t += 700;
+  h.broker.onMessage(msg('clear', { id: 3 }));
+  h.broker.onMessage(msg('watch', { id: 4 }));
+  check(h.prompts.length === 4, "another tab's Always resets the count");
+}
+{
   // Another tab's Deny that removes a stored Always leaves this tab's own
   // "Allow while this tab is open" in place; a revocation does not.
   const storage = makeStorage();
