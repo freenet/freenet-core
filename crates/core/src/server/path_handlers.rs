@@ -10714,8 +10714,13 @@ mod tests {
             html.contains(&format!("freenetBridge(\"{}\");", token.as_str())),
             "non-hosted shell must use the 1-arg freenetBridge call; got: {html}"
         );
-        assert!(
-            !html.contains(", true);"),
+        // Checked on the bridge call itself: the bridge source is inlined in
+        // the same page and has its own `, true);` calls.
+        assert_eq!(
+            html.matches("freenetBridge(").count(),
+            html.matches(&format!("freenetBridge(\"{}\");", token.as_str()))
+                .count()
+                + html.matches("function freenetBridge(").count(),
             "non-hosted shell must not pass the hosted-mode flag to the bridge"
         );
     }
