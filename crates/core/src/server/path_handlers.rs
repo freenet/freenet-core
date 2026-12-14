@@ -9527,7 +9527,7 @@ mod tests {
     async fn sandbox_content_injects_geolocation_shim() {
         let dir = tempfile::tempdir().unwrap();
         let key = "testkey123";
-        let html = r#"<!DOCTYPE html><html><head><title>Map</title></head><body></body></html>"#;
+        let html = r#"<!DOCTYPE html><html><head><title>Map</title><script>var appHeadScript = 1;</script></head><body></body></html>"#;
         std::fs::write(dir.path().join("index.html"), html).unwrap();
 
         let result = response_body(
@@ -9548,7 +9548,17 @@ mod tests {
         // shim.
         let shim_at = result.find(GEOLOCATION_SHIM_JS).unwrap();
         let head_end = result.find("</head>").unwrap();
+        let app_head_script = result.find("appHeadScript").unwrap();
         assert!(shim_at < head_end, "shim must be injected inside <head>");
+        assert!(
+            app_head_script < shim_at,
+            "shim must come after the app's own <head> scripts"
+        );
+        assert_eq!(
+            result.matches(GEOLOCATION_SHIM_JS).count(),
+            1,
+            "shim must be injected exactly once"
+        );
     }
 
     #[tokio::test]

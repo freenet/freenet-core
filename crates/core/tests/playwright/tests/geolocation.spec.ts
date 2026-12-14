@@ -92,11 +92,40 @@ const armed = (page: Page) =>
 // A real mouse click: onto the button, then a click a few pixels away, so
 // the pointer moved inside the bar first (a mouse press that did not move
 // there does not count).
+// The pointer must also have been inside the bar for 250 ms.
 async function clickChoice(page: Page, c: "once" | "always" | "deny") {
   const b = choice(page, c);
   await b.hover();
+  await page.waitForTimeout(300);
   await b.click({ position: { x: 3, y: 3 } });
 }
+
+// Runs `code` (with `bar` and `b`, the "Allow" button, in scope) in the same
+// task the shell adds the bar, so it happens before the bar can be armed
+// however slow the machine is. Install before the request.
+async function whenBarAppears(page: Page, code: string) {
+  await page.evaluate((c) => {
+    const run = new Function("bar", "b", c);
+    new MutationObserver((records, obs) => {
+      for (const r of records) {
+        r.addedNodes.forEach((n) => {
+          if (
+            n instanceof Element &&
+            n.getAttribute("aria-label") === "Location request"
+          ) {
+            obs.disconnect();
+            (window as unknown as { __early?: unknown }).__early = run(
+              n,
+              n.querySelector('[data-geo-choice="once"]'),
+            );
+          }
+        });
+      }
+    }).observe(document.body, { childList: true });
+  }, code);
+}
+const early = (page: Page) =>
+  page.evaluate(() => (window as unknown as { __early?: unknown }).__early);
 async function answer(page: Page, c: "once" | "always" | "deny") {
   await expect(bar(page)).toBeVisible();
   await armed(page);
@@ -255,6 +284,27 @@ test("a shell overlay removed from over the bar re-arms", async ({ page }) => {
   );
 });
 
+test("a shell overlay fixed by stylesheet and removed re-arms", async ({
+  page,
+}) => {
+  const frame = await openApp(page, shellUrl!);
+  await page.evaluate(() => {
+    const st = document.createElement("style");
+    st.textContent =
+      "#t-overlay{position:fixed;top:0;left:0;width:1px;height:1px}";
+    document.head.appendChild(st);
+    const d = document.createElement("div");
+    d.id = "t-overlay";
+    document.body.appendChild(d);
+  });
+  await expectRearmed(
+    page,
+    frame,
+    `document.getElementById("t-overlay").remove();
+     await new Promise((r) => setTimeout(r, 0));`,
+  );
+});
+
 test("a shell overlay hidden by style re-arms", async ({ page }) => {
   const frame = await openApp(page, shellUrl!);
   await page.evaluate(() => {
@@ -293,6 +343,16 @@ test("an element that cannot cover the bar does not re-arm it", async ({
   ).toBe(true);
   await expect(bar(page)).toHaveCount(0);
   await expect.poll(async () => (await results(frame)).length).toBe(1);
+});
+
+test("the bar re-arms when the window is resized", async ({ page }) => {
+  // A soft keyboard closing resizes the viewport and moves things.
+  const frame = await openApp(page, shellUrl!);
+  await expectRearmed(
+    page,
+    frame,
+    `window.dispatchEvent(new Event("resize"));`,
+  );
 });
 
 test("the bar re-arms when the tab becomes visible", async ({ page }) => {
@@ -391,6 +451,12 @@ test("no click counts while something is fullscreen (webkit name)", async ({
   await clickChoice(page, "once");
   await expect(bar(page)).toBeVisible();
   expect(await results(frame)).toEqual([]);
+  await page.evaluate(() => {
+    delete (document as unknown as { webkitFullscreenElement?: unknown })
+      .webkitFullscreenElement;
+  });
+  await clickChoice(page, "once");
+  await expect(bar(page)).toHaveCount(0);
 });
 
 test("a mouse press without moving inside the bar does not count", async ({
@@ -408,33 +474,104 @@ test("a mouse press without moving inside the bar does not count", async ({
   // One move event, landing on the button: the pointer arrives there
   // without moving inside the bar.
   await page.mouse.move(x, y);
+  await page.waitForTimeout(300);
   await page.mouse.down();
   await page.mouse.up();
   await expect(bar(page)).toBeVisible();
   expect(await results(frame)).toEqual([]);
+  // The bar says why.
+  await expect(page.locator("[data-geo-hint]")).toHaveText(/Move the pointer/);
+  // A move followed at once by a press (a jitter between two clicks the app
+  // asked for) does not count: the pointer must have been in the bar 250 ms.
+  // Done in one task, so the elapsed time is near zero on any machine.
+  await page.evaluate(() => {
+    const b = document.querySelector('[data-geo-choice="once"]')!;
+    const r = b.getBoundingClientRect();
+    const at = (dx: number) => ({
+      bubbles: true,
+      pointerType: "mouse",
+      clientX: r.x + 5 + dx,
+      clientY: r.y + 5,
+    });
+    const bar = document.querySelector('[aria-label="Location request"]')!;
+    bar.dispatchEvent(new PointerEvent("pointerleave", at(0)));
+    bar.dispatchEvent(new PointerEvent("pointerenter", at(0)));
+    bar.dispatchEvent(new PointerEvent("pointermove", at(1)));
+    b.dispatchEvent(new PointerEvent("pointerdown", at(1)));
+    b.dispatchEvent(new MouseEvent("click", { ...at(1), detail: 1 }));
+  });
+  await expect(bar(page)).toBeVisible();
+  expect(await results(frame)).toEqual([]);
   // Moving within the bar, then clicking, counts.
   await page.mouse.move(x + 3, y);
+  await page.waitForTimeout(300);
   await page.mouse.down();
   await page.mouse.up();
   await expect(bar(page)).toHaveCount(0);
   await expect.poll(async () => (await results(frame)).length).toBe(1);
 });
 
-test("a held key does not activate the bar", async ({ page }) => {
+test("after the bar re-arms, the pointer must move again", async ({ page }) => {
   const frame = await openApp(page, shellUrl!);
   await request(frame, "get");
   await expect(bar(page)).toBeVisible();
-  // Space pressed before the bar was armed and released after (Space
-  // activates on release).
-  const early = await page.evaluate(() => {
-    const bar = document.querySelector('[aria-label="Location request"]')!;
-    const was = bar.hasAttribute("data-armed");
+  await armed(page);
+  const box = (await choice(page, "once").boundingBox())!;
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  // The pointer moves onto the button, then something covers the bar and
+  // goes away (here a shell overlay) without the pointer leaving it.
+  await page.mouse.move(x, y);
+  await page.mouse.move(x + 2, y);
+  await page.evaluate(async () => {
+    const d = document.createElement("div");
+    d.style.position = "fixed";
+    document.body.appendChild(d);
+    await new Promise((r) => setTimeout(r, 0));
+    d.remove();
+  });
+  await armed(page);
+  await page.waitForTimeout(300);
+  await page.mouse.down();
+  await page.mouse.up();
+  await expect(bar(page)).toBeVisible();
+  expect(await results(frame)).toEqual([]);
+  await page.mouse.move(x + 4, y);
+  await page.waitForTimeout(300);
+  await page.mouse.down();
+  await page.mouse.up();
+  await expect(bar(page)).toHaveCount(0);
+});
+
+test("a click with no key or pointer behind it counts once armed", async ({
+  page,
+}) => {
+  // A screen reader's or voice control's activate action.
+  const frame = await openApp(page, shellUrl!);
+  await request(frame, "get");
+  await expect(bar(page)).toBeVisible();
+  await armed(page);
+  await page.evaluate(() =>
     document
       .querySelector('[data-geo-choice="once"]')!
-      .dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
-    return was;
-  });
-  expect(early).toBe(false);
+      .dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 })),
+  );
+  await expect(bar(page)).toHaveCount(0);
+  await expect.poll(async () => (await results(frame)).length).toBe(1);
+});
+
+test("a held key does not activate the bar", async ({ page }) => {
+  const frame = await openApp(page, shellUrl!);
+  // Space pressed before the bar was armed and released after (Space
+  // activates on release).
+  await whenBarAppears(
+    page,
+    `b.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+     return bar.hasAttribute("data-armed");`,
+  );
+  await request(frame, "get");
+  await expect(bar(page)).toBeVisible();
+  expect(await early(page)).toBe(false);
   await armed(page);
   // Enter auto-repeat: a repeated keydown re-arms and does not count.
   const after = await page.evaluate(() => {
@@ -466,18 +603,16 @@ test("a press that started before the bar was armed does not count", async ({
   page,
 }) => {
   const frame = await openApp(page, shellUrl!);
-  await request(frame, "get");
-  await expect(bar(page)).toBeVisible();
   // Press down before the bar is armed, release after: a click whose press
   // began while the bar could not yet be read.
-  const wasArmed = await page.evaluate(() => {
-    const bar = document.querySelector('[aria-label="Location request"]')!;
-    const was = bar.hasAttribute("data-armed");
-    const b = document.querySelector('[data-geo-choice="once"]')!;
-    b.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
-    return was;
-  });
-  expect(wasArmed).toBe(false);
+  await whenBarAppears(
+    page,
+    `b.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+     return bar.hasAttribute("data-armed");`,
+  );
+  await request(frame, "get");
+  await expect(bar(page)).toBeVisible();
+  expect(await early(page)).toBe(false);
   await armed(page);
   await page.evaluate(() => {
     const b = document.querySelector('[data-geo-choice="once"]')!;
@@ -503,20 +638,21 @@ test("presses on the bar before it is armed keep it from arming", async ({
   // A stream of taps where the bar is about to appear never reaches an
   // armed button.
   const frame = await openApp(page, shellUrl!);
+  await whenBarAppears(
+    page,
+    `return (async () => {
+       for (let i = 0; i < 15; i++) {
+         b.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+         await new Promise((r) => setTimeout(r, 100));
+       }
+       return bar.hasAttribute("data-armed");
+     })();`,
+  );
   await request(frame, "get");
   await expect(bar(page)).toBeVisible();
-  const [first, last] = await page.evaluate(async () => {
-    const bar = document.querySelector('[aria-label="Location request"]')!;
-    const b = document.querySelector('[data-geo-choice="once"]')!;
-    const first = bar.hasAttribute("data-armed");
-    for (let i = 0; i < 15; i++) {
-      b.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
-      await new Promise((r) => setTimeout(r, 100));
-    }
-    return [first, bar.hasAttribute("data-armed")];
-  });
-  expect(first).toBe(false);
-  expect(last).toBe(false);
+  // The value is read once the presses are over (the evaluate waits for
+  // them): the bar never armed in 1.5 s, well past its 600 ms wait.
+  expect(await early(page)).toBe(false);
   expect(await results(frame)).toEqual([]);
 });
 
@@ -739,6 +875,9 @@ test("a frame nested inside the app cannot ask in the app's name", async ({
       page.evaluate(() => (window as unknown as { __seen?: number }).__seen),
     )
     .toBe(2);
+  await page.evaluate(
+    () => new Promise((r) => requestAnimationFrame(() => r(null))),
+  );
   expect(await bar(page).count()).toBe(0);
   // Control: the identical messages posted by the app frame itself do show
   // the bar, so the silence above is the source check alone.

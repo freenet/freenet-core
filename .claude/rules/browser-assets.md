@@ -162,19 +162,34 @@ Deny (kept 24 h). `/permission/apps` (`apps_permissions.html`) reads and
 removes both prefixes directly, so a rename in one file silently breaks
 revocation in the other. Hosted nodes and custom domains never offer or read
 "Always", and keep a Deny for one hour instead of 24: they have no reachable
-page to revoke or clear either from. An answer given in a tab ("Allow while this tab is open" or Deny) comes
-before one stored by another tab. A bar the app removes after it has been up
-for 2 s counts as withdrawn; after three, that page gets POSITION_UNAVAILABLE
-without a bar (not a Deny, nothing stored). The bar's click guards (paint
-then 600 ms, judged by input timestamps; re-arm on overlays, focus returning
-to the window, fullscreen and early presses or held keys; a mouse press must
-follow movement inside the bar) are browser-tested; touch has no hover, so a
-covering popup or picker that closes under a finger is a known residual. The
-shell's "granted" is its own per-app
-consent; the browser may still show its own prompt for the node origin, and
-`permissions.query` returns a snapshot that never fires `change`. On a plain
-http origin (not a secure context) the shell answers POSITION_UNAVAILABLE
-without asking. A `<head>` script that calls geolocation while the page loads
-runs before the shim and gets the browser's refusal. Browser coverage is
-`tests/playwright/tests/geolocation.spec.ts`, which needs the second fixture
-contract (`FREENET_SHELL_URL_B`) for the per-app test.
+page to revoke or clear either from.
+
+An answer given in a tab ("Allow while this tab is open" or Deny) comes before
+one stored by another tab, but a Deny being cleared (on `/permission/apps`, or
+by an Allow elsewhere) lets an open tab ask again, and revoking an Always ends
+"Allow while this tab is open" too. A bar the app removes after it could have
+armed counts as withdrawn; after three, that page gets POSITION_UNAVAILABLE
+without a bar (not a Deny, nothing stored) until the user answers.
+
+The bar's click guards: the wait starts two animation frames after it is added
+and every press is judged by its input timestamp; it re-arms on shell overlays
+(added, removed, shown or hidden), visibility, window or viewport resize,
+focus returning to the window (polled, since focus is usually in the app
+frame), fullscreen changes, early presses and repeating keys; no click counts
+while fullscreen; a mouse press needs pointer movement inside the bar since it
+last armed and 250 ms inside it; a keyboard click needs its keydown after
+arming; a click with no key or pointer (assistive technology) needs only the
+arming. All are browser-tested and mutation-checked. Do not add a shell widget
+that is `position: fixed` and animates by style or class while the bar is up:
+each change re-arms it. Known residuals: touch has no hover, so a popup or
+picker that closes under a finger is not caught, and an app can talk a user
+through Tab, Tab, Enter.
+
+The shell's "granted" is its own per-app consent; the browser may still show
+its own prompt for the node origin, and `permissions.query` returns a snapshot
+that never fires `change`. On a plain http origin (not a secure context) the
+shell answers POSITION_UNAVAILABLE without asking. A `<head>` script that calls
+geolocation while the page loads runs before the shim and gets the browser's
+refusal. The shim exchanges messages only with a parent on its own origin.
+Browser coverage is `tests/playwright/tests/geolocation.spec.ts`, which needs
+the second fixture contract (`FREENET_SHELL_URL_B`) for the per-app test.

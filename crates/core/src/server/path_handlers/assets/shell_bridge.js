@@ -1285,15 +1285,21 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     var closePrompt = null;
     // Bars the app took away before the user answered (it left the page or
     // cleared the request) after they had been up for WITHDRAW_MIN_MS, long
-    // enough to be read and clicked. Quick ones (a component mounting twice,
-    // a request cleared at once) do not count. After MAX_WITHDRAWN, further
+    // enough to have armed (paint plus the 600 ms wait). Quicker ones (a
+    // component mounting twice, a request cleared at once) do not count,
+    // since they could not have been clicked. After MAX_WITHDRAWN, further
     // requests on this page fail with POSITION_UNAVAILABLE without a bar, so
     // an app cannot keep showing the bar and pulling it away. This is not a
-    // Deny: nothing is stored, and the user's own answer in any tab ends it.
+    // Deny: nothing is stored, and the user's answer ends it (any answer in
+    // this tab; Always, or a Deny being cleared, in another).
     var withdrawn = 0;
     var throttled = false;
     var MAX_WITHDRAWN = 3;
-    var WITHDRAW_MIN_MS = 2000;
+    var WITHDRAW_MIN_MS = 600;
+    function unthrottle() {
+      throttled = false;
+      withdrawn = 0;
+    }
     var promptShownAt = 0;
     var queue = [];
     var watches = new Map(); // id -> realId (ids are per currentDoc)
@@ -1528,7 +1534,7 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       if (!promptOpen) return;
       promptOpen = false;
       closePrompt = null;
-      throttled = false;
+      unthrottle();
       if ((choice === 'once' || choice === 'always') && deps.denyKey) {
         // A Deny recorded by another tab of this app gives way to this
         // answer; otherwise it would override it.
@@ -1700,17 +1706,19 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
             if (closeBar) closeBar();
             decide('deny', false);
           }
-        } else if (session === 'deny') {
-          // A Deny cleared on /permission/apps (or in another tab) lets this
-          // page ask again too.
-          session = null;
+        } else {
+          // A Deny cleared on /permission/apps (or by an Allow in another
+          // tab, the user's newer answer for this app) lets this page ask
+          // again too.
+          if (session === 'deny') session = null;
+          unthrottle();
         }
         return;
       }
       if (key === null && session === 'deny' && !storedDeny()) session = null;
       if (key !== null && key !== deps.consentKey) return;
       if (storedAlways()) {
-        throttled = false;
+        unthrottle();
         // Always chosen in another tab: answer this tab's open bar the same.
         if (promptOpen) {
           var close = closePrompt;
@@ -1719,8 +1727,13 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
         }
         return;
       }
-      alwaysThisPage = false;
-      if (session === 'once') session = null;
+      // An Always removed because another tab chose Deny leaves this tab's
+      // own answer in place; one revoked on /permission/apps (or by
+      // clearing site data) ends it: revoking means stop now.
+      if (!storedDeny()) {
+        alwaysThisPage = false;
+        if (session === 'once') session = null;
+      }
       if (decision() !== 'allow') {
         Array.from(watches.keys()).forEach(function (id) {
           stopWatch(id);
@@ -1753,12 +1766,13 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     bar.setAttribute('aria-label', 'Location request');
     bar.style.cssText =
       'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);' +
+      // One below the notification bar and the delegate permission
+      // overlay (both 2147483647): the overlay must stay on top.
       'z-index:2147483646;display:flex;align-items:center;gap:12px;' +
       'flex-wrap:wrap;max-width:calc(100% - 32px);padding:10px 14px;' +
       'border-radius:10px;background:#1b1f24;color:#fff;' +
       'font:14px/1.3 system-ui,sans-serif;' +
       'box-shadow:0 4px 20px rgba(0,0,0,0.35);';
-    // One below the delegate permission overlay, which must stay on top.
     var text = document.createElement('div');
     text.style.cssText = 'flex:1;min-width:200px;';
     var line = document.createElement('div');
@@ -1771,19 +1785,41 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     who.textContent =
       'Freenet app ' +
       (appId.length > 20 ? appId.slice(0, 8) + '...' + appId.slice(-8) : appId);
-    // Only letters, digits, spaces and plain punctuation are kept, so a
-    // title cannot close the quote (with any of Unicode's quote marks) or
-    // reorder the line (bidi controls) to make its own text read as the
-    // shell's.
-    var title = (document.title || '')
-      .replace(/[^\p{L}\p{M}\p{N} .,:;!?&()'+#@/_-]/gu, '')
-      .slice(0, 64);
+    // Only letters (not modifier letters, some of which look like quote
+    // marks), digits, spaces and plain punctuation are kept, and the title
+    // is shown in its own isolated, styled span, so it cannot close the
+    // quote or reorder the line to make its own text read as the shell's.
+    var title = Array.from(
+      (document.title || '').replace(
+        /[^\p{Lu}\p{Ll}\p{Lt}\p{Lo}\p{N} .,:;!?&()'+#@/_-]/gu,
+        '',
+      ),
+    )
+      .slice(0, 64)
+      .join('');
     if (title && title !== 'Freenet') {
       // The title is set by the app itself, so it is labelled as its claim.
-      who.textContent += ' - calls itself "' + title + '"';
+      who.appendChild(document.createTextNode(' - calls itself "'));
+      var claim = document.createElement('span');
+      claim.style.cssText = 'unicode-bidi:isolate;font-style:italic;';
+      claim.setAttribute('dir', 'auto');
+      claim.textContent = title;
+      who.appendChild(claim);
+      who.appendChild(document.createTextNode('"'));
     }
+    // Says why a click did not count (the buttons are dimmed until armed;
+    // a mouse click also needs the pointer to have moved onto the button).
+    var hint = document.createElement('div');
+    hint.setAttribute('data-geo-hint', '');
+    hint.setAttribute('aria-live', 'polite');
+    // Shown above the bar so that it never changes the bar's layout: a
+    // button moving out from under the pointer would refuse the next click.
+    hint.style.cssText =
+      'position:absolute;left:0;right:0;bottom:calc(100% + 6px);' +
+      'font-size:12px;color:#f0c674;text-align:center;pointer-events:none;';
     text.appendChild(line);
     text.appendChild(who);
+    text.appendChild(hint);
     bar.appendChild(text);
 
     // Event timestamps (ev.timeStamp) and performance.now() share a clock.
@@ -1821,6 +1857,12 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     }
     function setArmedAt(t) {
       armedAt = t;
+      // Whatever re-armed the bar may have covered it: a mouse press needs
+      // fresh movement inside the bar again, away from where the pointer
+      // was when it re-armed.
+      hoverAt = lastAt;
+      hoverMoved = false;
+      hoverSince = Infinity;
       showArmed(false);
       if (armTimer !== null) clearTimeout(armTimer);
       armTimer = null;
@@ -1859,6 +1901,13 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
         return n.style && n.style.position === 'fixed';
       }
     }
+    // Fixed elements present now or added later, so that removing one is
+    // noticed even when it was fixed by a stylesheet (a detached node has
+    // no computed style).
+    var fixedSeen = new Set();
+    Array.prototype.forEach.call(document.body.children, function (n) {
+      if (isOverlay(n)) fixedSeen.add(n);
+    });
     var observer = null;
     try {
       observer = new MutationObserver(function (records) {
@@ -1874,11 +1923,16 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
               return (
                 n.nodeType === 1 &&
                 n !== bar &&
-                n.style &&
-                n.style.position === 'fixed'
+                (fixedSeen.has(n) || (n.style && n.style.position === 'fixed'))
               );
             },
           );
+          Array.prototype.forEach.call(r.addedNodes, function (n) {
+            if (isOverlay(n)) fixedSeen.add(n);
+          });
+          if (r.type === 'attributes' && isOverlay(r.target)) {
+            fixedSeen.add(r.target);
+          }
           if (
             removedFixed ||
             nodes.some(isOverlay) ||
@@ -1897,6 +1951,12 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       });
     } catch (e) {}
     document.addEventListener('visibilitychange', rearm);
+    // The page or the visual viewport changing size moves things relative
+    // to the bar (a soft keyboard closing, for one).
+    window.addEventListener('resize', rearm);
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', rearm);
+    }
     // Focus leaving this browser window (an app's popup over the bar) and
     // coming back re-arms. The app usually asks from a click in its own
     // frame, so focus is in the frame and the shell window gets no blur or
@@ -1930,26 +1990,34 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       },
       true,
     );
-    // A mouse press counts only if the pointer moved inside the bar first.
-    // Something that covered the bar and closes under a still pointer (an
-    // app's popup or a dropdown from the app frame) leaves the pointer over
-    // a button without it having moved there, and the next click would
-    // otherwise count. Touch and pen have no hover, so they are not held to
-    // this.
+    // A mouse press counts only if the pointer moved inside the bar since
+    // it was last armed, and has been inside it for HOVER_MIN_MS. Something
+    // that covered the bar and closes under a still pointer (an app's popup,
+    // or a dropdown or picker from the app frame, none of which the shell
+    // can see) leaves the pointer over a button without it having moved
+    // there, and a quick second click would otherwise count. Touch and pen
+    // have no hover, so they are not held to this.
+    var HOVER_MIN_MS = 250;
     var hoverAt = null;
+    var lastAt = null;
     var hoverMoved = false;
+    var hoverSince = Infinity;
     function onEnter(ev) {
-      hoverAt = ev.clientX + ',' + ev.clientY;
+      hoverAt = lastAt = ev.clientX + ',' + ev.clientY;
       hoverMoved = false;
+      hoverSince = pressTime(ev);
     }
     function onMove(ev) {
       var at = ev.clientX + ',' + ev.clientY;
+      lastAt = at;
+      if (hoverSince === Infinity) hoverSince = pressTime(ev);
       if (hoverAt === null) hoverAt = at;
       else if (at !== hoverAt) hoverMoved = true;
     }
     function onLeave() {
-      hoverAt = null;
+      hoverAt = lastAt = null;
       hoverMoved = false;
+      hoverSince = Infinity;
     }
     bar.addEventListener('pointerenter', onEnter);
     bar.addEventListener('pointermove', onMove);
@@ -1968,6 +2036,10 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       if (armTimer !== null) clearTimeout(armTimer);
       if (observer) observer.disconnect();
       document.removeEventListener('visibilitychange', rearm);
+      window.removeEventListener('resize', rearm);
+      if (window.visualViewport) {
+        window.visualViewport.removeEventListener('resize', rearm);
+      }
       clearInterval(focusTimer);
       window.removeEventListener('focus', checkFocus);
       document.removeEventListener('fullscreenchange', onFullscreen);
@@ -1990,12 +2062,18 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       // Enter / Space keydown for a keyboard activation, detail 0) started
       // after the bar was armed, so a press already in progress when the bar
       // appears or is uncovered cannot land on a button.
+      // A click with no key behind it and no pointer (a screen reader's
+      // or voice control's activate action) needs only the bar to be armed;
+      // the app cannot send events into the shell.
       var pressedAt = -Infinity;
       var pressMoved = false;
-      var keyAt = -Infinity;
+      var keyAt = null;
       b.addEventListener('pointerdown', function (ev) {
-        pressedAt = pressTime(ev);
-        pressMoved = ev.pointerType !== 'mouse' || hoverMoved;
+        var t = pressTime(ev);
+        pressedAt = t;
+        pressMoved =
+          ev.pointerType !== 'mouse' ||
+          (hoverMoved && t - hoverSince >= HOVER_MIN_MS);
       });
       b.addEventListener('keydown', function (ev) {
         if (ev.key === 'Enter' || ev.key === ' ') {
@@ -2004,10 +2082,21 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       });
       b.addEventListener('click', function (ev) {
         checkFocus();
-        if (done || fullscreen() || pressTime(ev) < armedAt) return;
-        if (ev && ev.detail > 0) {
-          if (pressedAt < armedAt || !pressMoved) return;
-        } else if (keyAt < armedAt) {
+        var key = keyAt;
+        keyAt = null;
+        if (done) return;
+        var ok = !fullscreen() && pressTime(ev) >= armedAt;
+        var moveHint = false;
+        if (ok && ev && ev.detail > 0) {
+          ok = pressedAt >= armedAt && pressMoved;
+          moveHint = pressedAt >= armedAt && !pressMoved;
+        } else if (ok && key !== null) {
+          ok = key >= armedAt;
+        }
+        if (!ok) {
+          hint.textContent = moveHint
+            ? 'Move the pointer onto the button, then click.'
+            : 'Wait a moment, then try again.';
           return;
         }
         close();

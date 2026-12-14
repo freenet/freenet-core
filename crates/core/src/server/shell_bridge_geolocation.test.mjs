@@ -587,6 +587,51 @@ function errorsTo(posted, doc) {
   );
 }
 {
+  // Withdrawals once the bar could have been clicked all count, however
+  // soon after that: a show-and-pull loop is not free.
+  const h = harness();
+  for (let i = 1; i <= 3; i++) {
+    h.broker.onMessage(msg('watch', { id: i }));
+    clock.t += 700;
+    h.broker.onMessage(msg('clear', { id: i }));
+  }
+  h.broker.onMessage(msg('watch', { id: 4 }));
+  check(
+    h.prompts.length === 3 &&
+      errorsTo(h.posted, DOC1).some((m) => m.id === 4 && m.error.code === 2),
+    'three withdrawals of an armed bar: no new bar',
+  );
+  // An answer in this tab ends it, and the count starts again.
+  h.storage.map.set('freenet_geo_deny:AppA', String(clock.t));
+  h.broker.onStorage('freenet_geo_deny:AppA');
+  h.storage.map.set('freenet_geo_deny:AppA', '');
+  h.broker.onStorage('freenet_geo_deny:AppA');
+  h.broker.onMessage(msg('watch', { id: 5 }));
+  check(h.prompts.length === 4, 'a Deny cleared elsewhere ends the block');
+  clock.t += 700;
+  h.broker.onMessage(msg('clear', { id: 5 }));
+  h.broker.onMessage(msg('watch', { id: 6 }));
+  check(h.prompts.length === 5, 'and the withdrawal count starts again');
+}
+{
+  // Another tab's Deny that removes a stored Always leaves this tab's own
+  // "Allow while this tab is open" in place; a revocation does not.
+  const storage = makeStorage();
+  const a = harness({ storage });
+  a.broker.onMessage(msg('watch', { id: 1 }));
+  a.prompts[0].decide('once');
+  storage.map.set('freenet_geo_deny:AppA', String(clock.t));
+  storage.map.set('freenet_geo:AppA', '');
+  a.broker.onStorage('freenet_geo:AppA');
+  check(
+    a.geo.watches.size === 1,
+    "another tab's Deny clearing Always: watch kept",
+  );
+  storage.map.set('freenet_geo_deny:AppA', '');
+  a.broker.onStorage('freenet_geo:AppA');
+  check(a.geo.watches.size === 0, 'a revocation still stops it');
+}
+{
   // Deny in another tab does not take back this tab's "Allow while this
   // tab is open", and answers this tab's open bar.
   const storage = makeStorage();
