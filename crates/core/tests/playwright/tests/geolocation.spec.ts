@@ -95,10 +95,13 @@ const armed = (page: Page) =>
 // A real mouse click: onto the button, then a click a few pixels away, so
 // the pointer moved inside the bar first (a mouse press that did not move
 // there does not count).
-// The pointer must also have been inside the bar for 250 ms.
+// The pointer must have moved inside the bar 250 ms before the press.
 async function clickChoice(page: Page, c: "once" | "always" | "deny") {
   const b = choice(page, c);
+  // Onto the button, then a move within it, a pause, and the click where
+  // the pointer already is: what a person's mouse does.
   await b.hover();
+  await b.hover({ position: { x: 3, y: 3 } });
   await page.waitForTimeout(300);
   await b.click({ position: { x: 3, y: 3 } });
 }
