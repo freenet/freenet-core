@@ -624,7 +624,7 @@ test("a refused mouse click leaves no button for Space to press", async ({
 
 test("the app's title is shown as its claim, cleaned", async ({ page }) => {
   // The bar shows the shell's document title, which follows the app's.
-  const frame = await openApp(page, shellUrl!);
+  let frame = await openApp(page, shellUrl!);
   const shown = async (t: string) => {
     await page.evaluate((v) => {
       document.title = v;
@@ -666,7 +666,7 @@ test("the app's title is shown as its claim, cleaned", async ({ page }) => {
   // Each case above withdrew a bar, three in all: the withdrawal limit.
   // Reload so the last case starts from zero.
   await page.reload();
-  await appFrame(page);
+  frame = await appFrame(page);
   const long = "\uFDFA".repeat(64);
   expect(await shown(long)).toBe(long);
 });
@@ -810,13 +810,14 @@ test("Tab then Enter at once does not grant", async ({ page }) => {
     document.addEventListener(
       "keydown",
       (e) => {
-        if (e.key === "Enter") {
-          (window as unknown as { __on?: string | null }).__on = (
-            document.activeElement as Element | null
-          )?.getAttribute("data-geo-choice");
+        const w = window as unknown as { __on?: string | null };
+        if (e.key === "Enter" && w.__on === undefined) {
+          w.__on = (document.activeElement as Element | null)?.getAttribute(
+            "data-geo-choice",
+          );
         }
       },
-      { capture: true, once: true },
+      true,
     );
   });
   await page.keyboard.press("Tab");
