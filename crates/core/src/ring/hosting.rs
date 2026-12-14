@@ -2738,7 +2738,7 @@ impl HostingManager {
         let is_first_client = entry.clients.is_empty();
         // Idempotent re-subscribe (same client + same contract) no
         // longer needs special handling for governance: benefit is a
-        // live snapshot of `local_client_count`, so a duplicate insert
+        // live snapshot of this client set's size, so a duplicate insert
         // into the set is a no-op and cannot inflate the count.
         let is_new_for_client = entry.clients.insert(client_id);
         drop(entry);
@@ -3453,8 +3453,8 @@ impl HostingManager {
     /// replay the identical removals against the `InterestManager` (which lives
     /// on `OpManager`, not here) via
     /// [`InterestManager::remove_evicted_in_use`](crate::ring::interest::InterestManager::remove_evicted_in_use);
-    /// otherwise ghost `interested_peers` / `peer_contracts` /
-    /// `local_client_count` entries survive and mis-target UPDATE broadcasts /
+    /// otherwise ghost `interested_peers` / `peer_contracts` / local-client
+    /// refcount entries survive and mis-target UPDATE broadcasts /
     /// inflate upstream interest counts (PR #4734 Fix 1). See
     /// [`EvictedInUseTeardown`].
     ///
@@ -3491,7 +3491,7 @@ impl HostingManager {
         // The WebSocket clients hold one interest refcount between them
         // (`LocalSubscribers::client_interest`), so that is what the consumer
         // releases, not one per client.
-        let (local_client_count, client_interest_count, delegate_subscription_count) =
+        let (client_count, client_interest_count, delegate_subscription_count) =
             match self.client_subscriptions.get_mut(key.id()) {
                 Some(mut subscribers) => {
                     let clients = std::mem::take(&mut subscribers.clients).len();
@@ -3506,7 +3506,7 @@ impl HostingManager {
         // suspenders `ring.unsubscribe`), so renewal section 1 won't re-drive it.
         self.unsubscribe(key);
         let had_downstream = !downstream_peers.is_empty();
-        let had_client = local_client_count > 0;
+        let had_client = client_count > 0;
         if had_downstream || had_client || delegate_subscription_count > 0 {
             debug!(
                 contract = %key,
@@ -7421,6 +7421,39 @@ mod tests {
         assert!(result.was_subscribed);
         assert_eq!(result.contract, Some(contract));
         assert_eq!(result.released_interest, None);
+    }
+
+    /// An eviction teardown of a contract several clients hold hands back the
+    /// clients' single refcount, not one per client, and leaves nothing for a
+    /// later removal to release a second time (#6685).
+    #[test]
+    fn eviction_teardown_hands_back_the_clients_single_interest() {
+        let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+        let contract = make_contract_key(33);
+        let first = crate::client_events::ClientId::next();
+        let second = crate::client_events::ClientId::next();
+        manager.add_client_subscription(contract.id(), first);
+        manager.add_client_subscription(contract.id(), second);
+        assert_eq!(
+            manager.take_client_interest(&contract, |_| true),
+            Some(true)
+        );
+
+        let teardown = manager.teardown_evicted_in_use_contract(&contract);
+        assert_eq!(
+            teardown.client_interest_count, 1,
+            "two clients hold one refcount between them"
+        );
+        assert_eq!(
+            manager.take_client_interest(&contract, |_| true),
+            None,
+            "no client is left to take a refcount for"
+        );
+        let later = manager.remove_client_from_contract(contract.id(), first);
+        assert_eq!(
+            later.released_interest, None,
+            "the teardown already handed the refcount back"
+        );
     }
 
     /// A disconnect hands back the clients' refcount for every contract the

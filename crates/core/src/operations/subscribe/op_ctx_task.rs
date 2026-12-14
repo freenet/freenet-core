@@ -465,14 +465,11 @@ pub(crate) async fn run_executor_subscribe(
                 tx = %executor_tx,
                 "executor subscribe: local hit, completing inline"
             );
-            // Mirror the interest-registration side-effect of
-            // `complete_local_subscription` for non-renewal locals.
-            // Skip the `LocalSubscribeComplete` event because the
-            // executor has no client waiter on `executor_tx`.
-            let became_interested = op_manager.interest_manager.add_local_client(&key);
-            if became_interested {
-                crate::operations::broadcast_change_interests(&op_manager, vec![key], vec![]).await;
-            }
+            // The interest side effect of `complete_local_subscription`,
+            // taken for the delegate. Skip the `LocalSubscribeComplete`
+            // event because the executor has no client waiter on
+            // `executor_tx`.
+            super::take_subscribe_interest(&op_manager, key, InterestOwner::Delegate, false).await;
             op_manager.completed(executor_tx);
             return Ok(());
         }
@@ -4528,10 +4525,13 @@ mod tests {
         // and complete the op (replaces the side effects of
         // complete_local_subscription).
         assert!(
-            body.contains("interest_manager.add_local_client"),
+            stripped
+                .split_whitespace()
+                .collect::<String>()
+                .contains("take_subscribe_interest(&op_manager,key,InterestOwner::Delegate,false)"),
             "run_executor_subscribe LocallyComplete arm must register \
-             local interest (mirrors complete_local_subscription side \
-             effect)"
+             local interest for the delegate (mirrors complete_local_subscription \
+             side effect)"
         );
         assert!(
             body.contains("op_manager.completed("),

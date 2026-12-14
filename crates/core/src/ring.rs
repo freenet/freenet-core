@@ -5744,8 +5744,8 @@ impl Ring {
         // No governance demand is ingested here anymore. A local client
         // subscription is the strong demand signal (full
         // LOCAL_DEMAND_WEIGHT = 1.0), but benefit is now a LIVE SNAPSHOT
-        // read fresh each reaper tick from
-        // `HostingManager::local_client_count` (see
+        // read fresh each reaper tick from the live client set in
+        // `HostingManager::client_subscriptions` (see
         // `Ring::governance_tick`), not an accumulator fed here. The
         // snapshot counts the currently-subscribed client set, so an
         // idempotent re-subscribe cannot inflate benefit and there is no

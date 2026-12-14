@@ -73,7 +73,9 @@ static STARTED_WITH_SUBSCRIBE: std::sync::Mutex<Vec<(ClientId, bool)>> =
 
 /// Per-(client, contract) locks serialising a client's subscription
 /// registration (listener, then ring entry) against its `Unsubscribe`
-/// (listener, then ring entry) for the same contract (#6685).
+/// (listener, then ring entry) for the same contract (#6685). The Subscribe
+/// arm holds it to the end of the arm, which also covers starting the op;
+/// GET and PUT hold it only across the registration.
 ///
 /// Each side touches the executor and then the ring with an await between, so
 /// without this a registration landing inside an unsubscribe's gap could leave
@@ -1704,7 +1706,9 @@ async fn process_open_request(
 
                             // Handle subscription for locally found contracts
                             if subscribe {
-                                if let Some(subscription_listener) = subscription_listener {
+                                let registered = if let Some(subscription_listener) =
+                                    subscription_listener
+                                {
                                     if !register_subscription_listener(
                                         &op_manager,
                                         *full_key.id(),
@@ -1718,6 +1722,7 @@ async fn process_open_request(
                                         // and no subscription to establish.
                                         return Ok(None);
                                     }
+                                    true
                                 } else {
                                     // Expected for HTTP web endpoint which sets subscribe=true
                                     // but has no notification channel. The subscription is
@@ -1727,7 +1732,8 @@ async fn process_open_request(
                                         contract = %full_key,
                                         "GET with subscribe=true but no subscription_listener (expected for HTTP clients)"
                                     );
-                                }
+                                    false
+                                };
 
                                 // serve-DURING (#4642 R3 piece C): a subscribe=true GET
                                 // served from a LOCAL copy did NOT route through the
@@ -1773,6 +1779,17 @@ async fn process_open_request(
                                         full_key,
                                         true,               // subscribe
                                         blocking_subscribe, // honor the client's #4524 flag
+                                    )
+                                    .await;
+                                } else if registered {
+                                    // No op runs to complete, so take the
+                                    // clients' interest here; a no-op if a
+                                    // client already holds it (#6685).
+                                    crate::operations::subscribe::take_subscribe_interest(
+                                        &op_manager,
+                                        full_key,
+                                        crate::operations::subscribe::InterestOwner::Clients,
+                                        false,
                                     )
                                     .await;
                                 }
@@ -3653,6 +3670,7 @@ mod disconnect_and_refusal_tests {
                     continue;
                 }
                 if let ContractHandlerEvent::GetQuery { .. } = ev {
+                    let found_key = has_contract.then(contract_key);
                     let response = if has_contract {
                         Ok(crate::contract::StoreResponse {
                             state: Some(WrappedState::new(vec![1u8])),
@@ -3668,7 +3686,7 @@ mod disconnect_and_refusal_tests {
                         .send_to_sender(
                             event_id,
                             ContractHandlerEvent::GetResponse {
-                                key: None,
+                                key: found_key,
                                 response,
                             },
                         )
@@ -3873,6 +3891,7 @@ mod disconnect_and_refusal_tests {
             &h.op_manager,
             contract_key(),
             crate::operations::subscribe::InterestOwner::Clients,
+            false,
         )
         .await;
     }
@@ -3948,6 +3967,7 @@ mod disconnect_and_refusal_tests {
             &h.op_manager,
             contract_key(),
             crate::operations::subscribe::InterestOwner::Delegate,
+            false,
         )
         .await;
         let client = ClientId::next();
@@ -3957,6 +3977,147 @@ mod disconnect_and_refusal_tests {
         assert!(
             has_local_interest(&h),
             "the client's unsubscribe released a refcount it never took"
+        );
+    }
+
+    /// A renewal that completes for a client registered without the clients'
+    /// refcount (its own subscribe failed and a renewal re-established the
+    /// upstream) takes it; a delegate's renewal takes nothing, because its
+    /// refcount is not idempotent.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_renewal_takes_a_registered_clients_missing_interest() {
+        let h = harness("renewal-takes-interest", false, false, false).await;
+        h.op_manager.ring.subscribe(contract_key());
+        let client = ClientId::next();
+        let _listener = register(&h, client).await;
+        assert!(!has_local_interest(&h));
+
+        crate::operations::subscribe::take_subscribe_interest(
+            &h.op_manager,
+            contract_key(),
+            crate::operations::subscribe::InterestOwner::Delegate,
+            true,
+        )
+        .await;
+        assert!(
+            !has_local_interest(&h),
+            "a delegate renewal took a refcount"
+        );
+
+        crate::operations::subscribe::take_subscribe_interest(
+            &h.op_manager,
+            contract_key(),
+            crate::operations::subscribe::InterestOwner::Clients,
+            true,
+        )
+        .await;
+        assert!(has_local_interest(&h));
+        assert!(unsubscribe_was_subscribed(&h, client).await);
+        assert!(!has_local_interest(&h));
+    }
+
+    /// A GET with `subscribe: true` answered from a contract the node already
+    /// receives updates for starts no subscribe op, so it takes the clients'
+    /// refcount itself, and the client's unsubscribe releases it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn subscribing_local_get_on_a_subscribed_contract_takes_interest() {
+        let h = harness("local-get-subscribed", false, false, true).await;
+        h.op_manager.ring.subscribe(contract_key());
+        let client = ClientId::next();
+        let (listener, _listener_rx) = mpsc::channel(1);
+        let mut request = OpenRequest::new(
+            client,
+            Box::new(ClientRequest::ContractOp(ContractRequest::Get {
+                key: *contract_key().id(),
+                return_contract_code: false,
+                subscribe: true,
+                blocking_subscribe: false,
+            })),
+        );
+        request.notification_channel = Some(listener);
+        let outcome = process_open_request(request, h.op_manager.clone(), None)
+            .await
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                Ok(Some(either::Either::Left(
+                    crate::message::QueryResult::GetResult { .. }
+                )))
+            ),
+            "expected a locally served GET, got {outcome:?}"
+        );
+        assert!(h.op_manager.ring.has_client_subscriptions(&contract_key()));
+        assert!(
+            has_local_interest(&h),
+            "a subscribed client with no op to complete took no interest"
+        );
+
+        assert!(unsubscribe_was_subscribed(&h, client).await);
+        assert!(!has_local_interest(&h));
+    }
+
+    /// A client's disconnect, through the real sweep, releases the clients'
+    /// refcount it was the last holder of.
+    #[tokio::test(flavor = "current_thread")]
+    async fn disconnect_of_the_last_client_releases_interest() {
+        let h = harness("disconnect-releases-interest", false, false, false).await;
+        h.op_manager.ring.subscribe(contract_key());
+        let client = ClientId::next();
+        let _listener = register(&h, client).await;
+        complete_client_subscribe(&h).await;
+        assert!(has_local_interest(&h));
+
+        process_open_request(disconnect(client), h.op_manager.clone(), None)
+            .await
+            .await
+            .expect("disconnect is handled");
+        assert!(!h.op_manager.ring.has_client_subscriptions(&contract_key()));
+        assert!(!has_local_interest(&h));
+    }
+
+    /// An `Unsubscribe` issued while the same client's registration is still
+    /// in flight leaves no subscription in either the executor or the ring,
+    /// and the per-(client, contract) lock entry is gone afterwards. The
+    /// scripted handler answers one event at a time and neither side awaits
+    /// between its executor and ring steps, so this cannot force the
+    /// interleaving the lock prevents on a multi-threaded runtime; the lock's
+    /// acquisition is pinned in `client_interest_has_one_taker_and_one_releaser`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn unsubscribe_after_an_in_flight_registration_leaves_no_subscription() {
+        let mut h = harness("unsubscribe-waits-registration", false, true, false).await;
+        h.op_manager.ring.subscribe(contract_key());
+        let instance_id = *contract_key().id();
+        let client = ClientId::next();
+        let (listener, _listener_rx) = mpsc::channel(1);
+        let op_manager = h.op_manager.clone();
+        let registration = tokio::spawn(async move {
+            register_subscription_listener(&op_manager, instance_id, client, listener, "GET").await
+        });
+        h.got_rx
+            .recv()
+            .await
+            .expect("handler received the listener");
+
+        let unsubscribe = tokio::spawn(
+            process_open_request(unsubscribe(client), h.op_manager.clone(), None).await,
+        );
+        h.go.add_permits(1);
+        registration.await.unwrap().expect("registration returns");
+        match unsubscribe.await.expect("unsubscribe task") {
+            Ok(Some(either::Either::Left(crate::message::QueryResult::UnsubscribeResult {
+                was_subscribed,
+                ..
+            }))) => assert!(was_subscribed),
+            other => panic!("expected an UnsubscribeResult, got {other:?}"),
+        }
+        assert!(
+            !h.op_manager.ring.has_client_subscriptions(&contract_key()),
+            "the registration outlived the unsubscribe that followed it"
+        );
+        assert!(
+            !super::SUBSCRIPTION_CHANGE_LOCKS.contains_key(&(client, instance_id)),
+            "the per-(client, contract) lock outlived its holders"
         );
     }
 
@@ -4572,7 +4733,7 @@ mod disconnect_and_refusal_tests {
                 .map_or(subscribe.len(), |i| at + completion.len() + i);
             let body = &subscribe[at..next_fn];
             assert!(
-                body.contains("take_subscribe_interest(op_manager,key,interest).await;"),
+                body.contains("take_subscribe_interest(op_manager,key,interest,is_renewal).await;"),
                 "`{completion}` must take interest through take_subscribe_interest"
             );
             assert!(
@@ -4601,6 +4762,18 @@ mod disconnect_and_refusal_tests {
         ));
         assert!(prod.contains(
             "release_client_subscription(&op_manager,contract,ring.released_interest.is_some(),)"
+        ));
+
+        // Registration and `Unsubscribe` take the per-(client, contract) lock
+        // before their executor step (the Subscribe arm registers directly).
+        assert_eq!(
+            prod.matches("let_subscription_change=lock_subscription_change(client_id,key).await;")
+                .count(),
+            2,
+            "the Subscribe and Unsubscribe arms must take the subscription-change lock"
+        );
+        assert!(prod.contains(
+            "let_subscription_change=lock_subscription_change(client_id,instance_id).await;"
         ));
     }
 
