@@ -436,7 +436,7 @@ pub enum TransportError {
     #[error("failed while establishing connection, reason: {cause}")]
     ConnectionEstablishmentFailure { cause: Cow<'static, str> },
     #[error(
-        "Version incompatibility with gateway\n  Your client version: {actual}\n  Gateway version: {expected}\n  \n  To fix this, update your Freenet client:\n    cargo install --force freenet --version {expected}\n  \n  Or if building from source:\n    git pull && cargo install --path crates/core"
+        "Version incompatibility with gateway\n  Your client version: {actual}\n  Gateway version: {expected}\n  \n  This Freenet is older than the network needs. It normally updates itself; to update now, run `freenet update`, or download the latest from https://freenet.org/\n  \n  If you built Freenet from source:\n    git pull && cargo install --path crates/core"
     )]
     ProtocolVersionMismatch { expected: String, actual: String },
     /// The remote peer runs an OLDER release that refused us. We do not need
