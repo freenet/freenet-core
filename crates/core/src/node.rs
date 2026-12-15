@@ -5057,7 +5057,8 @@ async fn handle_interest_sync_message(
                 // (measured mean exactly 1.000, `max_entries` 1, over 418,476
                 // messages on 1,284 peers; corroborated in two further
                 // windows), because `broadcast_change_interests` gossips one
-                // contract per message. It is ALSO version-gated to digests and
+                // ADDED contract per message (removals, which a disconnect
+                // batches, get no reply). It is ALSO version-gated to digests and
                 // the fleet is past the floor, so 95-99% of its sends arrive
                 // here. Meanwhile a notification ships full bytes
                 // unconditionally (`send_proactive_summary_notification`), so a

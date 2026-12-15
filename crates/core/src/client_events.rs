@@ -352,6 +352,10 @@ async fn sweep_disconnected_client(op_manager: &Arc<OpManager>, client_id: Clien
             lost_interest.push(*contract);
         }
     }
+    // A subscribe completing during the loop may have taken interest again
+    // and announced it; retracting it after that would leave neighbours
+    // believing the node uninterested until the next interest heartbeat.
+    lost_interest.retain(|contract| !op_manager.interest_manager.has_local_interest(contract));
     if !lost_interest.is_empty() {
         crate::operations::broadcast_change_interests(op_manager, vec![], lost_interest).await;
     }
@@ -3608,6 +3612,8 @@ mod disconnect_and_refusal_tests {
         got_rx: mpsc::UnboundedReceiver<()>,
         /// A gated handler holds its reply until a permit is added.
         go: Arc<tokio::sync::Semaphore>,
+        /// The node events the code under test emits (`ChangeInterests`).
+        notifications: crate::node::EventLoopNotificationsReceiver,
         /// Results published to clients through the result router.
         result_rx: mpsc::Receiver<(
             crate::message::Transaction,
@@ -3754,7 +3760,8 @@ mod disconnect_and_refusal_tests {
             got_rx,
             go,
             result_rx: result_router_rx,
-            _guards: Box::new((notification_rx, task_monitor)),
+            notifications: notification_rx,
+            _guards: Box::new(task_monitor),
         }
     }
 
@@ -4001,10 +4008,12 @@ mod disconnect_and_refusal_tests {
         );
     }
 
-    /// A renewal that completes for a client registered without the clients'
-    /// refcount (its own subscribe failed and a renewal re-established the
-    /// upstream) takes it; a delegate's renewal takes nothing, because its
-    /// refcount is not idempotent.
+    /// The take a renewal's completion performs: for a client registered
+    /// without the clients' refcount (its own subscribe failed and a renewal
+    /// re-established the upstream) it takes it; for a delegate it takes
+    /// nothing, because that refcount is not idempotent. Calls the helper the
+    /// renewal paths use; that they call it as the clients' owner is
+    /// source-pinned in `client_interest_has_one_taker_and_one_releaser`.
     #[tokio::test(flavor = "current_thread")]
     async fn a_renewal_takes_a_registered_clients_missing_interest() {
         let h = harness("renewal-takes-interest", false, false, false).await;
@@ -4076,6 +4085,113 @@ mod disconnect_and_refusal_tests {
 
         assert!(unsubscribe_was_subscribed(&h, client).await);
         assert!(!has_local_interest(&h));
+    }
+
+    /// Contract `n` of the multi-contract tests (`contract_key` is 3).
+    fn nth_key(n: u8) -> ContractKey {
+        ContractKey::from_id_and_code(ContractInstanceId::new([n; 32]), CodeHash::new([4u8; 32]))
+    }
+
+    /// The `removed` lists of the `ChangeInterests` broadcasts emitted so far.
+    fn interest_removals(h: &mut Harness) -> Vec<Vec<u32>> {
+        let mut removals = Vec::new();
+        while let Ok(event) = h.notifications.notifications_receiver.try_recv() {
+            if let either::Either::Right(crate::message::NodeEvent::BroadcastChangeInterests {
+                removed,
+                ..
+            }) = event
+            {
+                if !removed.is_empty() {
+                    removals.push(removed);
+                }
+            }
+        }
+        removals
+    }
+
+    /// A disconnect releases interest in every contract the client was the
+    /// last holder of, keeps it where another client remains, and tells
+    /// neighbours in ONE `ChangeInterests`: a client can hold 500
+    /// subscriptions, and one event each would burst the event loop's channel.
+    #[tokio::test(flavor = "current_thread")]
+    async fn disconnect_releases_each_last_held_contract_in_one_broadcast() {
+        let mut h = harness("disconnect-batches-broadcast", false, false, false).await;
+        let (only_a, only_b, shared) = (nth_key(10), nth_key(11), nth_key(12));
+        let leaving = ClientId::next();
+        let staying = ClientId::next();
+        let mut listeners = Vec::new();
+        for (key, clients) in [
+            (only_a, vec![leaving]),
+            (only_b, vec![leaving]),
+            (shared, vec![leaving, staying]),
+        ] {
+            h.op_manager.ring.subscribe(key);
+            for client in clients {
+                let (listener, listener_rx) = mpsc::channel(1);
+                listeners.push(listener_rx);
+                register_subscription_listener(&h.op_manager, *key.id(), client, listener, "GET")
+                    .await
+                    .expect("registration returns");
+                crate::operations::subscribe::take_subscribe_interest(
+                    &h.op_manager,
+                    key,
+                    crate::operations::subscribe::InterestOwner::Clients,
+                    false,
+                )
+                .await;
+            }
+        }
+        let interested =
+            |h: &Harness, key: &ContractKey| h.op_manager.interest_manager.has_local_interest(key);
+        assert!(interested(&h, &only_a) && interested(&h, &only_b) && interested(&h, &shared));
+        interest_removals(&mut h);
+
+        process_open_request(disconnect(leaving), h.op_manager.clone(), None)
+            .await
+            .await
+            .expect("disconnect is handled");
+
+        assert!(!interested(&h, &only_a));
+        assert!(!interested(&h, &only_b));
+        assert!(
+            interested(&h, &shared),
+            "the staying client's interest was released"
+        );
+        let mut removals = interest_removals(&mut h);
+        assert_eq!(
+            removals.len(),
+            1,
+            "one broadcast per disconnect: {removals:?}"
+        );
+        let mut removed = removals.remove(0);
+        removed.sort_unstable();
+        let mut expected = vec![
+            crate::ring::interest::contract_hash(&only_a),
+            crate::ring::interest::contract_hash(&only_b),
+        ];
+        expected.sort_unstable();
+        assert_eq!(removed, expected);
+    }
+
+    /// A client's `Unsubscribe` that loses the node's interest tells
+    /// neighbours; one that leaves another client's interest says nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn unsubscribe_broadcasts_only_lost_interest() {
+        let mut h = harness("unsubscribe-broadcasts", false, false, false).await;
+        h.op_manager.ring.subscribe(contract_key());
+        let (first, second) = (ClientId::next(), ClientId::next());
+        let _first = register(&h, first).await;
+        complete_client_subscribe(&h).await;
+        let _second = register(&h, second).await;
+        interest_removals(&mut h);
+
+        assert!(unsubscribe_was_subscribed(&h, first).await);
+        assert!(interest_removals(&mut h).is_empty());
+        assert!(unsubscribe_was_subscribed(&h, second).await);
+        assert_eq!(
+            interest_removals(&mut h),
+            vec![vec![crate::ring::interest::contract_hash(&contract_key())]]
+        );
     }
 
     /// A client's disconnect, through the real sweep, releases the clients'

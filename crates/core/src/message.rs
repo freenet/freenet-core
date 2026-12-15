@@ -787,8 +787,9 @@ pub enum SummariesEmitter {
     ///
     /// Corrected 2026-08-12 (#5153 review
     /// F1); this said "also multi-entry" and that was measurably false.
-    /// `operations::broadcast_change_interests` is called with one contract per
-    /// gossip, so the reply built for it carries one entry: mean **1.000**
+    /// `operations::broadcast_change_interests` is called with one ADDED contract
+    /// per gossip (a disconnect batches its removals, but the reply is built
+    /// from `added` only), so the reply built for it carries one entry: mean **1.000**
     /// entries/msg with `max_entries` **1** across 418,476 messages on 1,284
     /// peers in one window. Load-bearing, not trivia — it is why message LENGTH
     /// is not a clean proxy for "this is a notification", which the R4b
