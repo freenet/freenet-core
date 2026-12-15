@@ -185,6 +185,7 @@ pub(crate) mod hosted_export;
 pub(crate) mod hosted_import;
 pub(crate) mod hosted_migrate;
 mod permission_prompts;
+pub(crate) mod telemetry;
 mod v1;
 mod v2;
 
@@ -477,6 +478,9 @@ impl HttpClientApi {
             // Live upload bandwidth cap control from the local dashboard (#6375).
             .merge(bandwidth_limit::routes(ApiVersion::V1))
             .merge(bandwidth_limit::routes(ApiVersion::V2))
+            // Local dashboard telemetry opt-in/opt-out control (#6516).
+            .merge(telemetry::routes(ApiVersion::V1))
+            .merge(telemetry::routes(ApiVersion::V2))
             .merge(permission_prompts::routes())
             // User-approved app grants for native clients (#5264).
             .merge(app_grants::routes())

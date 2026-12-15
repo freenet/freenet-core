@@ -757,6 +757,105 @@ pub(super) fn build_transfer_card_for(
     )
 }
 
+/// One-time telemetry opt-in prompt for existing users upgrading to the
+/// opt-in default (#6516). Shown only on local (non-hosted) nodes until
+/// the user answers or dismisses it, or if telemetry is already enabled.
+pub(super) fn build_telemetry_prompt_for(
+    snap: &Option<network_status::NetworkStatusSnapshot>,
+    hosted: bool,
+) -> String {
+    if hosted {
+        return String::new();
+    }
+    let Some(snap) = snap else {
+        return String::new();
+    };
+    let t = snap.telemetry_control;
+    if !t.configurable || t.prompted || t.running_enabled || t.saved_enabled {
+        return String::new();
+    }
+    r#"<div class="card telemetry-prompt" id="telemetry-prompt" role="region" aria-label="Telemetry opt-in">
+        <div class="telemetry-prompt-header">
+            <h2>Help improve Freenet with node telemetry?</h2>
+            <button type="button" class="telemetry-dismiss-btn" data-telemetry-choice="false" aria-label="Dismiss telemetry prompt" title="Keep telemetry off">&times;</button>
+        </div>
+        <p class="note">
+            Telemetry is now off by default. If you turn it on, this node sends its public IP address and port, public key, peer connections, contract keys, OS/architecture, version, and operation timings over HTTPS to the public dashboard at <a href="https://telemetry.freenet.org" target="_blank" rel="noopener noreferrer">telemetry.freenet.org</a>. Contract content is never sent.
+        </p>
+        <div class="telemetry-actions">
+            <button type="button" class="import-btn import-btn-primary telemetry-choice-btn" data-telemetry-choice="true">Share telemetry</button>
+            <button type="button" class="import-btn import-btn-secondary telemetry-choice-btn" data-telemetry-choice="false">Keep off</button>
+            <span class="telemetry-status" id="telemetry-prompt-status" role="status" aria-live="polite"></span>
+        </div>
+    </div>"#.to_string()
+}
+
+/// Permanent telemetry toggle card in the Diagnostics tab (#6516).
+/// Rendered only on local (non-hosted) nodes with a wired controller.
+pub(super) fn build_telemetry_card_for(
+    snap: &Option<network_status::NetworkStatusSnapshot>,
+    hosted: bool,
+) -> String {
+    if hosted {
+        return String::new();
+    }
+    let Some(snap) = snap else {
+        return String::new();
+    };
+    let t = snap.telemetry_control;
+    if !t.configurable {
+        return String::new();
+    }
+    let off_active = if !t.saved_enabled {
+        " bw-preset-active"
+    } else {
+        ""
+    };
+    let on_active = if t.saved_enabled {
+        " bw-preset-active"
+    } else {
+        ""
+    };
+    let off_pressed = if !t.saved_enabled { "true" } else { "false" };
+    let on_pressed = if t.saved_enabled { "true" } else { "false" };
+    let override_note = if t.overridden_by_cli_or_env {
+        r#"<p class="note">Note: telemetry is currently set by a CLI flag or <code>FREENET_TELEMETRY_ENABLED</code>, which overrides <code>config.toml</code> on startup.</p>"#
+    } else {
+        ""
+    };
+    let state_note = if t.restart_required {
+        if t.saved_enabled {
+            r#"<p class="telemetry-restart-note">Saved as On in <code>config.toml</code>. Restart Freenet to start sending telemetry.</p>"#
+        } else {
+            r#"<p class="telemetry-restart-note">Saved as Off in <code>config.toml</code>. Restart Freenet to stop sending telemetry.</p>"#
+        }
+    } else if t.running_enabled {
+        r#"<p class="note">Currently On. Sending node telemetry to <a href="https://telemetry.freenet.org" target="_blank" rel="noopener noreferrer">telemetry.freenet.org</a>.</p>"#
+    } else {
+        r#"<p class="note">Currently Off. No telemetry is being sent.</p>"#
+    };
+    format!(
+        r#"<div class="card" id="telemetry-card">
+            <h2>Telemetry</h2>
+            <p class="note">
+                Share node telemetry with the public dashboard at <a href="https://telemetry.freenet.org" target="_blank" rel="noopener noreferrer">telemetry.freenet.org</a> to help improve Freenet. Includes this node's public IP address and port, public key, peer connections, contract keys, OS/architecture, version, and operation timings over HTTPS. Contract content is never sent.
+            </p>
+            <div class="bw-control">
+                <div class="bw-control-header">
+                    <span class="bw-control-title">Node telemetry</span>
+                    <span class="bw-cap-status" id="telemetry-card-status" role="status" aria-live="polite"></span>
+                </div>
+                <div class="bw-presets" role="group" aria-label="Telemetry setting">
+                    <button type="button" class="bw-preset telemetry-choice-btn{off_active}" data-telemetry-choice="false" aria-pressed="{off_pressed}"><span class="bw-preset-name">Off</span><span class="bw-preset-sub">Default</span></button>
+                    <button type="button" class="bw-preset telemetry-choice-btn{on_active}" data-telemetry-choice="true" aria-pressed="{on_pressed}"><span class="bw-preset-name">On</span><span class="bw-preset-sub">Share via HTTPS</span></button>
+                </div>
+            </div>
+            {state_note}
+            {override_note}
+        </div>"#,
+    )
+}
+
 /// Simple preset selector for the live upload bandwidth cap (#6375).
 /// Rendered only on local (non-hosted) nodes with a wired controller.
 fn bandwidth_control_section(bw: &network_status::BandwidthControlSnapshot) -> String {

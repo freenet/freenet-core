@@ -370,10 +370,11 @@ Operator-facing documentation (encryption model, migration matrix,
 ## Two independent telemetry pipelines
 
 `telemetry-enabled` / `telemetry-endpoint` feed the project's central dashboard
-(`tracing/telemetry.rs`). `otel-telemetry-enabled` / `otel-endpoint` are a
-**separate, unrelated** OpenTelemetry SDK metrics pipeline (`tracing/otel.rs`):
-no shared config, no shared endpoint, no fallback in either direction, and
-`otel-endpoint` must never default to the dashboard collector.
+(`tracing/telemetry.rs`). Central telemetry is **opt-in** (default `false`) and
+sends over HTTPS to `https://telemetry.freenet.org` when enabled. `otel-telemetry-enabled`
+/ `otel-endpoint` are a **separate, unrelated** OpenTelemetry SDK metrics pipeline
+(`tracing/otel.rs`): no shared config, no shared endpoint, no fallback in either
+direction, and `otel-endpoint` must never default to the dashboard collector.
 
 Rules when touching `tracing/otel.rs`:
 

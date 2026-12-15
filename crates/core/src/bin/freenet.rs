@@ -126,6 +126,19 @@ enum Command {
     /// feature; not for everyday use.
     #[command(hide = true)]
     BuildInfo,
+    /// Record or query the user's telemetry preference (used by install.sh and install.ps1).
+    #[command(hide = true)]
+    SetTelemetryPreference {
+        /// Whether to enable node telemetry.
+        #[arg(long, action = clap::ArgAction::Set, required_unless_present = "check_prompted")]
+        enabled: Option<bool>,
+        /// Exit 0 if the user has already answered the telemetry prompt, 1 otherwise.
+        #[arg(long)]
+        check_prompted: bool,
+        /// Optional config directory override.
+        #[arg(long)]
+        config_dir: Option<std::path::PathBuf>,
+    },
 }
 
 /// Build metadata embedded at compile time
@@ -2441,6 +2454,28 @@ fn freenet_main() -> anyhow::Result<()> {
             );
             Ok(())
         }
+        Some(Command::SetTelemetryPreference {
+            enabled,
+            check_prompted,
+            config_dir,
+        }) => {
+            let dir = match config_dir.or(cli.config.config_paths.config_dir) {
+                Some(d) => d,
+                None => freenet::config::ConfigPathsArgs::default()
+                    .build(None)?
+                    .config_dir(),
+            };
+            if check_prompted {
+                if freenet::config::is_telemetry_prompted(&dir) {
+                    return Ok(());
+                }
+                std::process::exit(1);
+            }
+            if let Some(enabled) = enabled {
+                freenet::config::persist_telemetry_preference(&dir, enabled, true)?;
+            }
+            Ok(())
+        }
         // Launched by the OS with an untrusted link from any website: no
         // config build (it fetches gateways), no node, no setup wizard.
         Some(Command::Open(cmd)) => cmd.run(cli.config.config_paths.config_dir.as_deref()),
@@ -3610,6 +3645,50 @@ mod tests {
 
     /// One case of the test below, run in a child process with the case in
     /// its environment. In a normal test run (no case set) it does nothing.
+    #[test]
+    fn set_telemetry_preference_subcommand_parses_flags() {
+        use super::{Cli, Command};
+        use clap::Parser;
+        let cli = Cli::try_parse_from([
+            "freenet",
+            "set-telemetry-preference",
+            "--enabled=true",
+            "--config-dir",
+            "/tmp/freenet-tel-test",
+        ])
+        .expect("set-telemetry-preference --enabled=true must parse");
+        match cli.command {
+            Some(Command::SetTelemetryPreference {
+                enabled,
+                check_prompted,
+                config_dir,
+            }) => {
+                assert_eq!(enabled, Some(true));
+                assert!(!check_prompted);
+                assert_eq!(
+                    config_dir.as_deref(),
+                    Some(std::path::Path::new("/tmp/freenet-tel-test"))
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let check =
+            Cli::try_parse_from(["freenet", "set-telemetry-preference", "--check-prompted"])
+                .expect("--check-prompted must parse without --enabled");
+        match check.command {
+            Some(Command::SetTelemetryPreference {
+                enabled,
+                check_prompted,
+                ..
+            }) => {
+                assert_eq!(enabled, None);
+                assert!(check_prompted);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
     #[test]
     fn telemetry_enabled_case_in_a_child() {
         use super::{Cli, telemetry_enabled_from};

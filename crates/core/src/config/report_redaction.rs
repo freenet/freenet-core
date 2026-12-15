@@ -71,6 +71,7 @@ pub const SAFE_CONFIG_KEYS: &[&str] = &[
     "per-user-export-min-interval-secs",
     "hosted-max-active-users",
     "telemetry-enabled",
+    "telemetry-prompted",
     "transport-snapshot-interval-secs",
     "reference-ping-enabled",
     "iface-tx-enabled",

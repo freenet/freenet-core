@@ -2067,3 +2067,47 @@ table.sortable thead th.sort-desc::after {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Telemetry opt-in prompt & restart notice (#6516) */
+.telemetry-prompt {
+  border-left: 3px solid var(--fn-accent, #3b82f6);
+}
+.telemetry-prompt-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+.telemetry-prompt-header h2 {
+  margin: 0;
+}
+.telemetry-dismiss-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-secondary);
+  font-size: 1.25rem;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0.1rem 0.35rem;
+  border-radius: 4px;
+}
+.telemetry-dismiss-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-tertiary);
+}
+.telemetry-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+.telemetry-status {
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+}
+.telemetry-restart-note {
+  margin-top: 0.65rem;
+  font-size: 0.85rem;
+  color: var(--dash-caution, #d97706);
+}

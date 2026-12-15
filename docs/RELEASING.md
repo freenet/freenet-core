@@ -1536,7 +1536,10 @@ Before raising it:
   `gateway_joins` record, not from fleet telemetry: node telemetry is opt-in
   for 1.0 (#6516), so the peers a floor cuts off are the ones least likely to
   report. `gateway_joins` is a field of the hourly `join_versions` event (#5940,
-  `crates/core/src/transport/join_versions.rs`). Each gateway counts every
+  `crates/core/src/transport/join_versions.rs`). Because telemetry is opt-in,
+  project gateways, canaries, and soak nodes must explicitly set
+  `--telemetry-enabled` (or `FREENET_TELEMETRY_ENABLED=true`) in their service
+  units so `gateway_joins` and baseline metrics keep arriving. Each gateway counts every
   successful inbound handshake by the joiner's version, whether or not the
   joiner has telemetry on, and uploads the counts once an hour (the project
   gateways report at about :39 and :49 past the hour, so a window shorter than

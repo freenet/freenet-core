@@ -454,6 +454,39 @@ pub fn set_bandwidth_control_provider(provider: BandwidthControlProvider) {
     *BANDWIDTH_CONTROL_PROVIDER.write() = Some(provider);
 }
 
+/// Snapshot of the node's telemetry opt-in state for the local dashboard (#6516).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TelemetryControlSnapshot {
+    /// Whether telemetry is active in this running process.
+    pub running_enabled: bool,
+    /// Saved `telemetry-enabled` value in `config.toml`.
+    pub saved_enabled: bool,
+    /// Whether the user has already answered or dismissed the one-time prompt.
+    pub prompted: bool,
+    /// True when `saved_enabled != running_enabled` (a restart is needed).
+    pub restart_required: bool,
+    /// True when a CLI flag or `FREENET_TELEMETRY_ENABLED` env var overrides
+    /// `config.toml` for this process.
+    pub overridden_by_cli_or_env: bool,
+    /// True when the node has a telemetry controller wired.
+    pub configurable: bool,
+}
+
+/// Closure returning the telemetry opt-in state for the dashboard.
+pub type TelemetryControlProvider =
+    std::sync::Arc<dyn Fn() -> TelemetryControlSnapshot + Send + Sync>;
+
+// Process-wide provider matching BANDWIDTH_CONTROL_PROVIDER and
+// TRANSFER_TOTALS_PROVIDER (in multi-node test processes the last registered
+// node wins; HTTP mutations still route per-node via ExportOpManagerHandle).
+static TELEMETRY_CONTROL_PROVIDER: parking_lot::RwLock<Option<TelemetryControlProvider>> =
+    parking_lot::RwLock::new(None);
+
+/// Register the dashboard's telemetry control data source (#6516).
+pub fn set_telemetry_control_provider(provider: TelemetryControlProvider) {
+    *TELEMETRY_CONTROL_PROVIDER.write() = Some(provider);
+}
+
 /// Closure returning the persisted daily/monthly transfer totals for the dashboard.
 pub type TransferTotalsProvider = std::sync::Arc<
     dyn Fn() -> crate::transport::transfer_totals::TransferTotalsSnapshot + Send + Sync,
@@ -2260,6 +2293,8 @@ pub struct NetworkStatusSnapshot {
     pub transfer_totals: crate::transport::transfer_totals::TransferTotalsSnapshot,
     /// Live upload bandwidth cap state for the local dashboard (#6375).
     pub bandwidth_control: BandwidthControlSnapshot,
+    /// Telemetry opt-in state for the local dashboard (#6516).
+    pub telemetry_control: TelemetryControlSnapshot,
     /// Upload and download rates over the last minute, oldest first, from
     /// the 1 Hz sampler of the two counters above. At most
     /// `bandwidth_history::MAX_SAMPLES` entries.
@@ -2814,6 +2849,11 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
             .map(|p| p())
             .unwrap_or_default(),
         bandwidth_control: BANDWIDTH_CONTROL_PROVIDER
+            .read()
+            .as_ref()
+            .map(|p| p())
+            .unwrap_or_default(),
+        telemetry_control: TELEMETRY_CONTROL_PROVIDER
             .read()
             .as_ref()
             .map(|p| p())

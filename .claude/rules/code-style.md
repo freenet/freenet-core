@@ -483,6 +483,16 @@ more for those.
     the serde default: list it in `config::resolved_defaults`.
     `a_fresh_node_writes_only_required_and_derived_settings` fails until you
     do, because the node then writes it.
+  - **Rollback-safety exception (privacy/opt-in flips):** if flipping a
+    default from `true` to `false` means a crash-loop rollback to the
+    immediately-previous binary would silently re-enable the old behavior
+    when the key is omitted (e.g. `telemetry-enabled` in 0.2.178, #6516),
+    always write the key in the flip release and list it in
+    `WRITTEN_WITHOUT_A_CHOICE`. That exception can be removed one release
+    later once rollback can no longer restore a default-on binary. Also add
+    a `STALE_DEFAULTS` entry for any pre-format-3 default that should
+    re-derive (e.g. `telemetry-enabled = true` without `telemetry-prompted`,
+    or legacy plain-HTTP `telemetry-endpoint` values).
 
 ### NEVER change the key an EXISTING field is written under
 

@@ -22,6 +22,7 @@
 #   FREENET_NO_SERVICE   - Set to 1 to install WITHOUT a service. The node
 #                          will NOT auto-update until you set one up.
 #   FREENET_VERSION      - Specific version to install (default: latest)
+#   FREENET_TELEMETRY_ENABLED - Set to true/false to skip the telemetry prompt
 #
 # NOTE: This file is mirrored at hugo-site/static/install.sh in
 # freenet/web (served from https://freenet.org/install.sh). Keep the
@@ -1080,6 +1081,93 @@ print_closing_hints() {
 #   $2 = interactive ("1"/"0")
 #   $3 = system_was_active ("1"/"0", optional, defaults to "0")
 #   $4 = user_was_active   ("1"/"0", optional, defaults to "0")
+save_telemetry_preference() {
+    bin=$1
+    enabled=$2
+    if is_root && [ -n "${SUDO_USER:-}" ]; then
+        sudo -H -u "$SUDO_USER" "$bin" set-telemetry-preference --enabled="$enabled"
+    else
+        "$bin" set-telemetry-preference --enabled="$enabled"
+    fi
+}
+
+telemetry_already_prompted() {
+    bin=$1
+    if is_root && [ -n "${SUDO_USER:-}" ]; then
+        sudo -H -u "$SUDO_USER" "$bin" set-telemetry-preference --check-prompted >/dev/null 2>&1
+    else
+        "$bin" set-telemetry-preference --check-prompted >/dev/null 2>&1
+    fi
+}
+
+# Configure opt-in telemetry before starting the service (#6516).
+#   $1 = bin
+#   $2 = answer_src ("tty", "stdin", or "")
+#   $3 = has_tty ("1" if interactive terminal or /dev/tty is available, "0" otherwise)
+# Only prompts when has_tty=1 so piped automation such as
+# `printf 'n\n' | sh install.sh` still feeds its answer to the service prompt.
+configure_telemetry() {
+    bin=$1
+    src=$2
+    tty_ok=${3:-0}
+
+    if [ -n "${FREENET_TELEMETRY_ENABLED:-}" ]; then
+        case "$FREENET_TELEMETRY_ENABLED" in
+            true|TRUE|1|yes|YES)
+                if save_telemetry_preference "$bin" true; then
+                    info "Telemetry enabled (FREENET_TELEMETRY_ENABLED=$FREENET_TELEMETRY_ENABLED)."
+                else
+                    warn "Could not save telemetry preference; you can set it in the node dashboard or config.toml."
+                fi
+                ;;
+            *)
+                if save_telemetry_preference "$bin" false; then
+                    info "Telemetry kept off (FREENET_TELEMETRY_ENABLED=$FREENET_TELEMETRY_ENABLED)."
+                else
+                    warn "Could not save telemetry preference; you can set it in the node dashboard or config.toml."
+                fi
+                ;;
+        esac
+        return
+    fi
+
+    if [ -z "$src" ] || [ "$tty_ok" != "1" ]; then
+        info "Telemetry is off by default. You can turn it on anytime in the node dashboard or config.toml."
+        return
+    fi
+
+    if telemetry_already_prompted "$bin"; then
+        return
+    fi
+
+    echo ""
+    echo "Freenet can send node telemetry to the public dashboard at https://telemetry.freenet.org to help improve the network."
+    echo "This includes your node's public IP address and port, public key, peer connections, contract keys, OS/architecture, version, and operation timings. Contract content is never sent."
+    printf "Share node telemetry? [y/N] "
+    tel_response=""
+    if [ "$src" = "tty" ]; then
+        read -r tel_response </dev/tty || tel_response=""
+    else
+        read -r tel_response || tel_response=""
+    fi
+    case "$tel_response" in
+        [yY]|[yY][eE][sS])
+            if save_telemetry_preference "$bin" true; then
+                info "Telemetry enabled. You can change this anytime in the node dashboard or config.toml."
+            else
+                warn "Could not save telemetry preference; you can enable it in the node dashboard or config.toml."
+            fi
+            ;;
+        *)
+            if save_telemetry_preference "$bin" false; then
+                info "Telemetry kept off. You can turn it on anytime in the node dashboard or config.toml."
+            else
+                warn "Could not save telemetry preference; telemetry remains off by default."
+            fi
+            ;;
+    esac
+}
+
 setup_service() {
     bin=$1
     interactive=$2
@@ -1577,37 +1665,42 @@ main() {
     #
     # `read -r response || response=""` keeps EOF (e.g. Ctrl-D, closed stdin)
     # from aborting the script under `set -eu`.
+    # answer_src: where to read y/n answers from ("tty", "stdin", or ""
+    # for none). has_tty: whether a real terminal exists, used to decide
+    # whether an interactive sudo password prompt is possible.
+    answer_src=""
+    has_tty=0
+    case "${0##*/}" in
+        sh|bash|dash|ash|zsh|ksh|mksh|pdksh|yash|busybox|-sh|-bash|-dash|-ash|-zsh|-ksh|-mksh|-yash)
+            # `curl | sh` form: the script source is on stdin, so the only
+            # place an answer can come from is the controlling terminal.
+            if { true </dev/tty; } 2>/dev/null; then
+                answer_src="tty"
+                has_tty=1
+            fi
+            ;;
+        *)
+            # Script ran as a file: stdin carries the answer (a terminal OR
+            # a pipe), preserving automation like
+            # `printf 'n\n' | sh install.sh`. An empty/EOF read keeps the
+            # supervised default.
+            answer_src="stdin"
+            if [ -t 0 ]; then
+                has_tty=1
+            fi
+            ;;
+    esac
+
+    # Ask about node telemetry before starting the service so the first boot
+    # picks up the user's choice (#6516). Only prompts on a real TTY so piped
+    # stdin like `printf 'n\n' | sh install.sh` still reaches the service prompt.
+    configure_telemetry "$install_dir/freenet" "$answer_src" "$has_tty"
+
     if [ "${FREENET_NO_SERVICE:-0}" = "1" ]; then
         info "FREENET_NO_SERVICE is set: installing without a service."
         warn_unsupervised "$install_dir/freenet"
     else
         echo ""
-        # answer_src: where to read the y/n answer from ("tty", "stdin", or ""
-        # for none). has_tty: whether a real terminal exists, used to decide
-        # whether an interactive sudo password prompt is possible.
-        answer_src=""
-        has_tty=0
-        case "${0##*/}" in
-            sh|bash|dash|ash|zsh|ksh|mksh|pdksh|yash|busybox|-sh|-bash|-dash|-ash|-zsh|-ksh|-mksh|-yash)
-                # `curl | sh` form: the script source is on stdin, so the only
-                # place an answer can come from is the controlling terminal.
-                if { true </dev/tty; } 2>/dev/null; then
-                    answer_src="tty"
-                    has_tty=1
-                fi
-                ;;
-            *)
-                # Script ran as a file: stdin carries the answer (a terminal OR
-                # a pipe), preserving automation like
-                # `printf 'n\n' | sh install.sh`. An empty/EOF read keeps the
-                # supervised default.
-                answer_src="stdin"
-                if [ -t 0 ]; then
-                    has_tty=1
-                fi
-                ;;
-        esac
-
         decline=0
         if [ -n "$answer_src" ]; then
             # Default is YES (supervision) - note the [Y/n].

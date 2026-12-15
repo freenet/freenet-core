@@ -210,7 +210,7 @@ features. The two pipelines are not expected to share a backend. Concretely:
   field on it.
 - `otel::init` takes `&OtelConfig` only and must never read `TelemetryConfig`.
 - No endpoint fallback between them. `otel-endpoint` never defaults to
-  `DEFAULT_TELEMETRY_ENDPOINT` (nova).
+  `DEFAULT_TELEMETRY_ENDPOINT` (`https://telemetry.freenet.org`).
 - Enabling or disabling one has no effect on the other.
 - The only shared code is the test-harness detection helper, a free function.
 
@@ -229,10 +229,10 @@ Default is `false`: nothing is exported yet, so off is the no-behavior-change
 default. Operators opt in.
 
 `otel-telemetry-enabled` is `Option<bool>` in `OtelArgs` and has no clap
-`default_value`, unlike its `telemetry-*` siblings. With a default, "unset" and
+`default_value` (matching `telemetry-enabled`). With a default, "unset" and
 "explicitly false" are indistinguishable after parsing, so
 `--otel-telemetry-enabled=false` could not override a `config.toml` that says
-`true` — the off switch would not work.
+`true`: the off switch would not work.
 
 ### Collector authentication
 

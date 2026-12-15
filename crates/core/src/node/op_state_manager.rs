@@ -477,6 +477,9 @@ pub(crate) struct OpManager {
     live_bandwidth: Arc<
         parking_lot::RwLock<Option<Arc<crate::transport::live_bandwidth::LiveBandwidthControl>>>,
     >,
+    /// Per-node dashboard telemetry preference controller (#6516).
+    telemetry_control:
+        Arc<parking_lot::RwLock<Option<Arc<crate::tracing::telemetry::TelemetryControl>>>>,
 }
 
 impl Clone for OpManager {
@@ -543,6 +546,7 @@ impl Clone for OpManager {
             shutting_down: self.shutting_down.clone(),
             outbound_target_peers: self.outbound_target_peers.clone(),
             live_bandwidth: self.live_bandwidth.clone(),
+            telemetry_control: self.telemetry_control.clone(),
         }
     }
 }
@@ -1079,6 +1083,7 @@ impl OpManager {
             delegate_capabilities: Arc::new(OnceLock::new()),
             outbound_target_peers: Arc::new(crate::util::compact_dashmap()),
             live_bandwidth: Arc::new(parking_lot::RwLock::new(None)),
+            telemetry_control: Arc::new(parking_lot::RwLock::new(None)),
             orphan_stream_registry,
             stream_progress_registry: Arc::new(StreamProgressRegistry::new()),
             attempt_hop_registry: Arc::new(
@@ -1350,6 +1355,21 @@ impl OpManager {
         &self,
     ) -> Option<Arc<crate::transport::live_bandwidth::LiveBandwidthControl>> {
         self.live_bandwidth.read().clone()
+    }
+
+    /// Wire this node's dashboard telemetry preference controller (#6516).
+    pub(crate) fn set_telemetry_control(
+        &self,
+        control: Arc<crate::tracing::telemetry::TelemetryControl>,
+    ) {
+        *self.telemetry_control.write() = Some(control);
+    }
+
+    /// Return this node's dashboard telemetry preference controller, if wired.
+    pub(crate) fn telemetry_control(
+        &self,
+    ) -> Option<Arc<crate::tracing::telemetry::TelemetryControl>> {
+        self.telemetry_control.read().clone()
     }
 
     /// Set the request router for cleaning up stale entries when operations complete.

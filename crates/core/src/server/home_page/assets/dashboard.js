@@ -1375,6 +1375,66 @@ document.addEventListener('DOMContentLoaded', function () {
     }
   }
 
+  var telemetryUpdateInFlight = false;
+
+  function setTelemetryButtonsDisabled(disabled) {
+    document
+      .querySelectorAll('[data-telemetry-choice]')
+      .forEach(function (btn) {
+        btn.disabled = disabled;
+      });
+  }
+
+  function setTelemetryInlineStatus(msg, isError) {
+    ['telemetry-prompt-status', 'telemetry-card-status'].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (!el) return;
+      el.textContent = msg;
+      el.classList.toggle('bw-cap-status-error', Boolean(isError));
+    });
+  }
+
+  function applyTelemetryChoice(enabled) {
+    if (telemetryUpdateInFlight) return;
+    telemetryUpdateInFlight = true;
+    setTelemetryButtonsDisabled(true);
+    setTelemetryInlineStatus('Saving...', false);
+    fetch('/v1/config/telemetry', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: enabled }),
+    })
+      .then(function (resp) {
+        if (resp.ok) return resp.json();
+        return resp.text().then(function (msg) {
+          throw new Error(msg || 'Failed to save telemetry setting');
+        });
+      })
+      .then(function (state) {
+        setTelemetryInlineStatus('', false);
+        if (state && state.restart_required) {
+          showToast(
+            state.saved_enabled
+              ? 'Telemetry enabled. Restart Freenet to apply.'
+              : 'Telemetry disabled. Restart Freenet to apply.',
+          );
+        } else {
+          showToast(enabled ? 'Telemetry is On' : 'Telemetry kept off');
+        }
+        return refreshScheduler.refreshNow();
+      })
+      .catch(function (err) {
+        setTelemetryInlineStatus(err.message || 'Save failed', true);
+        showToast(err.message || 'Failed to save telemetry setting', {
+          error: true,
+        });
+      })
+      .finally(function () {
+        telemetryUpdateInFlight = false;
+        setTelemetryButtonsDisabled(false);
+      });
+  }
+
   function setBwPresetsDisabled(disabled) {
     document.querySelectorAll('.bw-preset').forEach(function (btn) {
       btn.disabled = disabled;
@@ -1543,6 +1603,15 @@ document.addEventListener('DOMContentLoaded', function () {
       ev.preventDefault();
       var currentAttr = Number(bwCustomOpen.getAttribute('data-bw-current'));
       openBwCustomModal(Number.isFinite(currentAttr) ? currentAttr : 0);
+      return;
+    }
+    var telemetryBtn =
+      ev.target.closest && ev.target.closest('[data-telemetry-choice]');
+    if (telemetryBtn) {
+      ev.preventDefault();
+      applyTelemetryChoice(
+        telemetryBtn.getAttribute('data-telemetry-choice') === 'true',
+      );
       return;
     }
     var bwPreset =
