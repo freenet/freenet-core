@@ -1704,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "freenet"
-version = "0.2.177"
+version = "0.2.178"
 dependencies = [
  "aes-gcm",
  "ahash",
@@ -1738,7 +1738,7 @@ dependencies = [
  "freenet-crypto",
  "freenet-quinn",
  "freenet-quinn-proto",
- "freenet-stdlib 0.12.1",
+ "freenet-stdlib 0.12.4",
  "futures",
  "headers",
  "hex",
@@ -1849,9 +1849,9 @@ dependencies = [
 
 [[package]]
 name = "freenet-macros"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6447ac80d17ad1a22d87f470d1c170ca3cfa976a433883de6472c1ede381e525"
+checksum = "033a1d7ad74d3429a7e404ef0a478d5189087dd3fd99d813951776c2923b183e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2008,9 +2008,9 @@ dependencies = [
 
 [[package]]
 name = "freenet-stdlib"
-version = "0.12.1"
+version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d1d34436ce7088f277e65a616951ab8ea43091e04bb18f9af562651019b656f"
+checksum = "c22b0c2942bb0263ef559e1c0fa8378e04d727db24b3e3fc975a37aa4bd392dc"
 dependencies = [
  "arbitrary",
  "bincode",
@@ -2020,7 +2020,7 @@ dependencies = [
  "bytes",
  "chrono",
  "flatbuffers 24.12.23",
- "freenet-macros 0.3.1",
+ "freenet-macros 0.3.2",
  "futures",
  "js-sys",
  "semver",
