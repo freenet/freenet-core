@@ -352,9 +352,12 @@ async fn sweep_disconnected_client(op_manager: &Arc<OpManager>, client_id: Clien
             lost_interest.push(*contract);
         }
     }
-    // A subscribe completing during the loop may have taken interest again
-    // and announced it; retracting it after that would leave neighbours
-    // believing the node uninterested until the next interest heartbeat.
+    // A subscribe completing on another worker thread since its contract's
+    // release may have taken interest again and announced it; retracting it
+    // after that would leave neighbours believing the node uninterested until
+    // the next interest heartbeat. This narrows that window, as the
+    // subscription-cache sweep's identical filter does (`ring.rs`); a re-take
+    // between here and the send remains (#5780).
     lost_interest.retain(|contract| !op_manager.interest_manager.has_local_interest(contract));
     if !lost_interest.is_empty() {
         crate::operations::broadcast_change_interests(op_manager, vec![], lost_interest).await;
@@ -4917,6 +4920,12 @@ mod disconnect_and_refusal_tests {
         assert!(prod.contains(
             "ifrelease_client_subscription(&op_manager,contract,ring.released_interest.is_some(),).await{"
         ));
+        assert!(
+            prod.contains(
+                "lost_interest.retain(|contract|!op_manager.interest_manager.has_local_interest(contract));"
+            ),
+            "the disconnect sweep must not retract interest a concurrent subscribe re-took"
+        );
 
         // Registration and `Unsubscribe` take the per-(client, contract) lock
         // before their executor step (the Subscribe arm registers directly).
