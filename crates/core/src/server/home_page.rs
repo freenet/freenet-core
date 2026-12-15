@@ -6349,6 +6349,7 @@ mod tests {
             saved_enabled: false,
             prompted: false,
             restart_required: false,
+            overridden_by_cli_or_env: false,
             configurable: true,
         };
         let prompt = cards::build_telemetry_prompt_for(&snap, false);

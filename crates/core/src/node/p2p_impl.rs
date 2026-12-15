@@ -655,6 +655,7 @@ impl NodeP2P {
                         saved_enabled: state.saved_enabled,
                         prompted: state.prompted,
                         restart_required: state.restart_required,
+                        overridden_by_cli_or_env: state.overridden_by_cli_or_env,
                         configurable: true,
                     }
                 })
@@ -1093,8 +1094,10 @@ impl NodeP2P {
         op_manager.ring.attach_op_manager(&op_manager);
         op_manager.set_telemetry_control(Arc::new(
             crate::tracing::telemetry::TelemetryControl::new(
-                config.config.telemetry.enabled,
+                shadow_telemetry_enabled,
+                config.config.telemetry.saved_enabled,
                 config.config.telemetry.prompted,
+                config.config.telemetry.overridden_by_cli_or_env,
                 Some(config.config.config_file_dir()),
             ),
         ));

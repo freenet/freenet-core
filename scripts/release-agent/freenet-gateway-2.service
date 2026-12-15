@@ -47,7 +47,8 @@ ExecStart=/usr/local/bin/freenet network \
   --ws-api-port 7510 \
   --config-dir /home/freenet/gw2/config \
   --data-dir /home/freenet/gw2/data \
-  --telemetry-endpoint http://nova.locut.us:4318 \
+  --telemetry-enabled \
+  --telemetry-endpoint https://telemetry.freenet.org \
   --reference-ping-enabled \
   --gateways '{ "address": "5.9.111.215:31337", "public_key": "/home/freenet/.ssh/public.nova.gw.pem" }'
 

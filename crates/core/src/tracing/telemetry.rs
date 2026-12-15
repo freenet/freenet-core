@@ -1006,11 +1006,10 @@ pub fn current_timestamp_ms() -> u64 {
     }
 }
 
-/// Telemetry reporter that sends events to a central OTLP collector.
 /// Snapshot of the node's telemetry configuration for the local dashboard (#6516).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TelemetryControlState {
-    /// Whether telemetry is active in this running process.
+    /// Whether telemetry is actually sending in this running process.
     pub running_enabled: bool,
     /// Persisted `telemetry-enabled` value in `config.toml`.
     pub saved_enabled: bool,
@@ -1018,12 +1017,16 @@ pub(crate) struct TelemetryControlState {
     pub prompted: bool,
     /// True when `saved_enabled != running_enabled` (a restart is needed).
     pub restart_required: bool,
+    /// True when a CLI flag or `FREENET_TELEMETRY_ENABLED` env var overrides
+    /// `config.toml` for this process.
+    pub overridden_by_cli_or_env: bool,
 }
 
 /// Per-node controller for reading and persisting the telemetry opt-in setting
 /// from the local dashboard (#6516).
 pub(crate) struct TelemetryControl {
     running_enabled: bool,
+    overridden_by_cli_or_env: bool,
     config_dir: Option<std::path::PathBuf>,
     state: parking_lot::Mutex<(bool, bool)>,
     persist_lock: parking_lot::Mutex<()>,
@@ -1032,13 +1035,16 @@ pub(crate) struct TelemetryControl {
 impl TelemetryControl {
     pub(crate) fn new(
         running_enabled: bool,
+        saved_enabled: bool,
         prompted: bool,
+        overridden_by_cli_or_env: bool,
         config_dir: Option<std::path::PathBuf>,
     ) -> Self {
         Self {
             running_enabled,
+            overridden_by_cli_or_env,
             config_dir,
-            state: parking_lot::Mutex::new((running_enabled, prompted)),
+            state: parking_lot::Mutex::new((saved_enabled, prompted)),
             persist_lock: parking_lot::Mutex::new(()),
         }
     }
@@ -1050,6 +1056,7 @@ impl TelemetryControl {
             saved_enabled,
             prompted,
             restart_required: saved_enabled != self.running_enabled,
+            overridden_by_cli_or_env: self.overridden_by_cli_or_env,
         }
     }
 
@@ -1066,10 +1073,12 @@ impl TelemetryControl {
             saved_enabled: enabled,
             prompted: true,
             restart_required: enabled != self.running_enabled,
+            overridden_by_cli_or_env: self.overridden_by_cli_or_env,
         })
     }
 }
 
+/// Telemetry reporter that sends events to a central OTLP collector.
 #[derive(Clone)]
 pub struct TelemetryReporter {
     sender: mpsc::Sender<TelemetryCommand>,
@@ -5306,6 +5315,8 @@ mod tests {
             reference_ping_enabled: false,
             iface_tx_enabled: false,
             prompted: false,
+            saved_enabled: true,
+            overridden_by_cli_or_env: false,
         }
     }
 

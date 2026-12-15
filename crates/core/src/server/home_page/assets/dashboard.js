@@ -1386,14 +1386,12 @@ document.addEventListener('DOMContentLoaded', function () {
   }
 
   function setTelemetryInlineStatus(msg, isError) {
-    ['telemetry-prompt-status', 'telemetry-card-status'].forEach(
-      function (id) {
-        var el = document.getElementById(id);
-        if (!el) return;
-        el.textContent = msg;
-        el.classList.toggle('bw-cap-status-error', Boolean(isError));
-      },
-    );
+    ['telemetry-prompt-status', 'telemetry-card-status'].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (!el) return;
+      el.textContent = msg;
+      el.classList.toggle('bw-cap-status-error', Boolean(isError));
+    });
   }
 
   function applyTelemetryChoice(enabled) {

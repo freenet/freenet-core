@@ -236,6 +236,8 @@ mod tests {
         let ctrl = Arc::new(TelemetryControl::new(
             false,
             false,
+            false,
+            false,
             Some(dir.path().to_path_buf()),
         ));
         let app = test_router(ctrl, true);
@@ -253,6 +255,8 @@ mod tests {
     async fn rejects_missing_cross_site_and_cross_port_origins() {
         let dir = tempfile::tempdir().unwrap();
         let ctrl = Arc::new(TelemetryControl::new(
+            false,
+            false,
             false,
             false,
             Some(dir.path().to_path_buf()),
@@ -283,6 +287,8 @@ mod tests {
     async fn rejects_non_json_content_type_and_bad_payloads() {
         let dir = tempfile::tempdir().unwrap();
         let ctrl = Arc::new(TelemetryControl::new(
+            false,
+            false,
             false,
             false,
             Some(dir.path().to_path_buf()),
@@ -329,6 +335,8 @@ mod tests {
         std::fs::write(&cfg_path, "config-format = 3\ntelemetry-enabled = false\n").unwrap();
 
         let ctrl = Arc::new(TelemetryControl::new(
+            false,
+            false,
             false,
             false,
             Some(dir.path().to_path_buf()),
@@ -387,6 +395,137 @@ mod tests {
                 prompted: true,
                 restart_required: false,
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn returns_503_when_no_controller_registered() {
+        let app = Router::new()
+            .merge(routes(ApiVersion::V1))
+            .layer(Extension(HostedMode(false)))
+            .layer(Extension(ConnectInfo(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                54321,
+            ))));
+        let req = json_request(
+            "/v1/config/telemetry",
+            "127.0.0.1:7509",
+            Some("http://127.0.0.1:7509"),
+            r#"{"enabled":true}"#,
+        );
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn rejects_non_loopback_source_and_oversized_body_and_handles_corrupt_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = Arc::new(TelemetryControl::new(
+            false,
+            false,
+            false,
+            false,
+            Some(dir.path().to_path_buf()),
+        ));
+
+        // Non-loopback ConnectInfo -> 403
+        let app_remote = Router::new()
+            .merge(routes(ApiVersion::V1))
+            .layer(Extension(Arc::clone(&ctrl)))
+            .layer(Extension(HostedMode(false)))
+            .layer(Extension(ConnectInfo(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+                54321,
+            ))));
+        let req = json_request(
+            "/v1/config/telemetry",
+            "127.0.0.1:7509",
+            Some("http://127.0.0.1:7509"),
+            r#"{"enabled":true}"#,
+        );
+        assert_eq!(
+            app_remote.oneshot(req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Oversized body (> 4 KiB) -> 413
+        let app_big = test_router(Arc::clone(&ctrl), false);
+        let huge = format!(r#"{{"enabled":true,"pad":"{}"}}"#, "a".repeat(5000));
+        let req = json_request(
+            "/v1/config/telemetry",
+            "127.0.0.1:7509",
+            Some("http://127.0.0.1:7509"),
+            &huge,
+        );
+        assert_eq!(
+            app_big.oneshot(req).await.unwrap().status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        // Unparseable config.toml -> 500
+        std::fs::write(dir.path().join("config.toml"), "invalid = [toml").unwrap();
+        let app_bad = test_router(ctrl, false);
+        let req = json_request(
+            "/v1/config/telemetry",
+            "127.0.0.1:7509",
+            Some("http://127.0.0.1:7509"),
+            r#"{"enabled":true}"#,
+        );
+        assert_eq!(
+            app_bad.oneshot(req).await.unwrap().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[test]
+    fn telemetry_control_handles_cli_override_and_none_config_dir_and_concurrency() {
+        // running != saved (e.g. CLI --telemetry-enabled over saved false)
+        let ctrl = TelemetryControl::new(true, false, false, true, None);
+        let snap = ctrl.snapshot();
+        assert!(snap.running_enabled);
+        assert!(!snap.saved_enabled);
+        assert!(snap.restart_required);
+        assert!(snap.overridden_by_cli_or_env);
+
+        // config_dir: None updates in-memory state cleanly without touching disk
+        let updated = ctrl.set_preference(true).unwrap();
+        assert!(updated.saved_enabled);
+        assert!(updated.prompted);
+        assert!(!updated.restart_required);
+
+        // Concurrent set_preference calls against a real config dir
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "config-format = 3\n").unwrap();
+        let shared = Arc::new(TelemetryControl::new(
+            false,
+            false,
+            false,
+            false,
+            Some(dir.path().to_path_buf()),
+        ));
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let c = Arc::clone(&shared);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..10 {
+                    c.set_preference((t + i) % 2 == 0).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let disk: toml::Table =
+            toml::from_str(&std::fs::read_to_string(dir.path().join("config.toml")).unwrap())
+                .unwrap();
+        assert_eq!(
+            disk.get("telemetry-prompted"),
+            Some(&toml::Value::Boolean(true))
+        );
+        assert!(
+            disk.get("telemetry-enabled")
+                .and_then(toml::Value::as_bool)
+                .is_some()
         );
     }
 }

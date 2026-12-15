@@ -818,6 +818,11 @@ pub(super) fn build_telemetry_card_for(
     };
     let off_pressed = if !t.saved_enabled { "true" } else { "false" };
     let on_pressed = if t.saved_enabled { "true" } else { "false" };
+    let override_note = if t.overridden_by_cli_or_env {
+        r#"<p class="note">Note: telemetry is currently set by a CLI flag or <code>FREENET_TELEMETRY_ENABLED</code>, which overrides <code>config.toml</code> on startup.</p>"#
+    } else {
+        ""
+    };
     let state_note = if t.restart_required {
         if t.saved_enabled {
             r#"<p class="telemetry-restart-note">Saved as On in <code>config.toml</code>. Restart Freenet to start sending telemetry.</p>"#
@@ -846,6 +851,7 @@ pub(super) fn build_telemetry_card_for(
                 </div>
             </div>
             {state_note}
+            {override_note}
         </div>"#,
     )
 }

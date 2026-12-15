@@ -465,6 +465,9 @@ pub struct TelemetryControlSnapshot {
     pub prompted: bool,
     /// True when `saved_enabled != running_enabled` (a restart is needed).
     pub restart_required: bool,
+    /// True when a CLI flag or `FREENET_TELEMETRY_ENABLED` env var overrides
+    /// `config.toml` for this process.
+    pub overridden_by_cli_or_env: bool,
     /// True when the node has a telemetry controller wired.
     pub configurable: bool,
 }
@@ -473,6 +476,9 @@ pub struct TelemetryControlSnapshot {
 pub type TelemetryControlProvider =
     std::sync::Arc<dyn Fn() -> TelemetryControlSnapshot + Send + Sync>;
 
+// Process-wide provider matching BANDWIDTH_CONTROL_PROVIDER and
+// TRANSFER_TOTALS_PROVIDER (in multi-node test processes the last registered
+// node wins; HTTP mutations still route per-node via ExportOpManagerHandle).
 static TELEMETRY_CONTROL_PROVIDER: parking_lot::RwLock<Option<TelemetryControlProvider>> =
     parking_lot::RwLock::new(None);
 

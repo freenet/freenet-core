@@ -2191,14 +2191,22 @@ impl ConfigArgs {
                         );
                     }
                 }
+                let file_enabled = file_values
+                    .get(TELEMETRY_ENABLED_KEY)
+                    .and_then(toml::Value::as_bool);
+                let enabled = resolve_telemetry_enabled(
+                    self.telemetry.enabled,
+                    file_enabled,
+                    default_telemetry_enabled(),
+                );
+                let saved_enabled = match (file_enabled, self.telemetry.enabled) {
+                    (Some(stored), Some(cli)) => stored && cli,
+                    (Some(stored), None) => stored,
+                    (None, Some(cli)) => cli,
+                    (None, None) => default_telemetry_enabled(),
+                };
                 TelemetryConfig {
-                    enabled: resolve_telemetry_enabled(
-                        self.telemetry.enabled,
-                        file_values
-                            .get(TELEMETRY_ENABLED_KEY)
-                            .and_then(toml::Value::as_bool),
-                        default_telemetry_enabled(),
-                    ),
+                    enabled,
                     endpoint: self
                         .telemetry
                         .endpoint
@@ -2214,6 +2222,8 @@ impl ConfigArgs {
                     reference_ping_enabled: self.telemetry.reference_ping_enabled,
                     iface_tx_enabled: self.telemetry.iface_tx_enabled,
                     prompted: file_telemetry_prompted,
+                    saved_enabled,
+                    overridden_by_cli_or_env: self.telemetry.enabled.is_some(),
                 }
             },
             otel: OtelConfig {
@@ -2387,10 +2397,43 @@ static LIVE_CONFIG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 /// [`DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT`] (#6045). Writes to a PID+sequence
 /// temp file (`*.toml.tmp`), fsyncs, and atomically renames into place,
 /// removing the temp file if any step fails.
+/// Process-wide lock serializing read-modify-write updates to `config.toml`
+/// from live dashboard controls (bandwidth cap and telemetry preference) so
+/// concurrent mutations cannot overwrite each other.
+static LIVE_CONFIG_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Write a rendered TOML document atomically via a PID+sequence temp file,
+/// fsync, and rename, removing the temp file on failure.
+fn write_toml_atomically(target_path: &std::path::Path, rendered: &str) -> std::io::Result<()> {
+    if let Some(parent) = target_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = LIVE_CONFIG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = target_path.with_extension(format!("{}.{}.toml.tmp", std::process::id(), seq));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(rendered.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, target_path)?;
+        Ok(())
+    })();
+    if write_res.is_err()
+        && let Err(rm_err) = std::fs::remove_file(&tmp_path)
+        && rm_err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::debug!(path = %tmp_path.display(), error = %rm_err, "Failed to clean up temp config file");
+    }
+    write_res
+}
+
 pub(crate) fn persist_total_bandwidth_limit(
     config_path: &std::path::Path,
     limit: Option<u64>,
 ) -> std::io::Result<()> {
+    let _guard = LIVE_CONFIG_WRITE_LOCK.lock();
     let content = std::fs::read_to_string(config_path)?;
     let mut table: toml::Table = toml::from_str(&content)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -2416,35 +2459,18 @@ pub(crate) fn persist_total_bandwidth_limit(
 
     let rendered = toml::to_string(&table)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-
-    if let Some(parent) = config_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let seq = LIVE_CONFIG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_path = config_path.with_extension(format!("{}.{}.toml.tmp", std::process::id(), seq));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(rendered.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp_path, config_path)?;
-        Ok(())
-    })();
-    if write_res.is_err()
-        && let Err(rm_err) = std::fs::remove_file(&tmp_path)
-        && rm_err.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::debug!(path = %tmp_path.display(), error = %rm_err, "Failed to clean up temp config file");
-    }
-    write_res
+    write_toml_atomically(config_path, &rendered)
 }
 
 /// Pending preference file written by `install.sh` / `install.ps1` on a fresh
-/// install before `config.toml` exists. Consumed once on the first boot.
+/// install before `config.toml` exists. Consumed once on the first Network-mode
+/// boot once `config.toml` is persisted (ignored and left intact by Local mode
+/// or when persisting `config.toml` fails).
 const TELEMETRY_PREFERENCE_FILE: &str = "telemetry-preference.toml";
 
+/// Read a pending installer telemetry preference from `telemetry-preference.toml`,
+/// returning `None` if the file is absent, unreadable, malformed, or lacks a
+/// boolean `telemetry-enabled` entry.
 fn read_pending_telemetry_preference(config_dir: &Path) -> Option<(bool, bool)> {
     let path = config_dir.join(TELEMETRY_PREFERENCE_FILE);
     let content = std::fs::read_to_string(&path).ok()?;
@@ -2457,14 +2483,40 @@ fn read_pending_telemetry_preference(config_dir: &Path) -> Option<(bool, bool)> 
     Some((enabled, prompted))
 }
 
+/// Return whether the user has already answered or dismissed the telemetry
+/// prompt (`telemetry-prompted = true` in `config.toml` or
+/// `telemetry-preference.toml`). Used by `install.sh` and `install.ps1` so
+/// reinstalls and upgrades do not re-prompt or overwrite a saved choice.
+pub fn is_telemetry_prompted(config_dir: &std::path::Path) -> bool {
+    for filename in ["config.toml", TELEMETRY_PREFERENCE_FILE] {
+        let path = config_dir.join(filename);
+        if let Ok(content) = std::fs::read_to_string(&path)
+            && let Ok(table) = toml::from_str::<toml::Table>(&content)
+            && table
+                .get(TELEMETRY_PROMPTED_KEY)
+                .and_then(toml::Value::as_bool)
+                == Some(true)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Atomically write `telemetry-enabled` (and optionally `telemetry-prompted`)
 /// to `config.toml` if it already exists, or to `telemetry-preference.toml`
 /// on a fresh install before the node has generated `config.toml` (#6516).
+///
+/// # Errors
+/// Returns an error if an existing `config.toml` cannot be read or parsed as
+/// TOML (`InvalidData`), or if creating, syncing, or renaming the temporary
+/// file fails.
 pub fn persist_telemetry_preference(
     config_dir: &std::path::Path,
     enabled: bool,
     prompted: bool,
 ) -> std::io::Result<()> {
+    let _guard = LIVE_CONFIG_WRITE_LOCK.lock();
     let config_path = config_dir.join("config.toml");
     let (target_path, mut table) = if config_path.exists() {
         let content = std::fs::read_to_string(&config_path)?;
@@ -2493,29 +2545,7 @@ pub fn persist_telemetry_preference(
 
     let rendered = toml::to_string(&table)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-
-    if let Some(parent) = target_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let seq = LIVE_CONFIG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_path = target_path.with_extension(format!("{}.{}.toml.tmp", std::process::id(), seq));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(rendered.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp_path, &target_path)?;
-        Ok(())
-    })();
-    if write_res.is_err()
-        && let Err(rm_err) = std::fs::remove_file(&tmp_path)
-        && rm_err.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::debug!(path = %tmp_path.display(), error = %rm_err, "Failed to clean up temp telemetry config file");
-    }
-    write_res
+    write_toml_atomically(&target_path, &rendered)
 }
 
 mod serde_log_level_filter {
@@ -3487,10 +3517,17 @@ const STALE_DEFAULTS: &[StaleDefault] = &[
     StaleDefault {
         // Every release before `PRESENCE_CONFIG_FORMAT` wrote
         // `telemetry-enabled = true`, chosen or not. Keep those files from
-        // reading as an opt-in now that the default is off (#6516).
+        // reading as an opt-in now that the default is off (#6516), unless
+        // `telemetry-prompted = true` proves the user explicitly opted in
+        // (e.g. via the installer during an upgrade from <=0.2.174).
         key: TELEMETRY_ENABLED_KEY,
-        matches: |value, _table, ctx| {
-            ctx.format < PRESENCE_CONFIG_FORMAT && value.as_bool() == Some(true)
+        matches: |value, table, ctx| {
+            ctx.format < PRESENCE_CONFIG_FORMAT
+                && value.as_bool() == Some(true)
+                && table
+                    .get(TELEMETRY_PROMPTED_KEY)
+                    .and_then(toml::Value::as_bool)
+                    != Some(true)
         },
     },
     StaleDefault {
@@ -3856,6 +3893,9 @@ fn render_config_toml(config: &Config, file_values: &toml::Table) -> std::io::Re
         // Always write `telemetry-enabled` in the opt-in flip release (#6516).
         // If this release crash-loops and rolls back to a prior binary whose
         // default is `true`, an omitted key would silently re-enable telemetry.
+        // Safe to revert to presence-only once the previous release that
+        // rollback can restore also defaults `telemetry-enabled` to `false`
+        // (i.e. one release after 0.2.178).
         // When a value was already stored, a one-off `--telemetry-enabled`
         // must never erase a saved opt-out, whereas `--telemetry-enabled=false`
         // saves off over a saved on.
@@ -5932,6 +5972,17 @@ pub struct TelemetryConfig {
     /// telemetry prompt (in the installer or node dashboard).
     #[serde(default, rename = "telemetry-prompted")]
     pub prompted: bool,
+
+    /// Persisted `telemetry-enabled` value written to `config.toml` (may
+    /// differ from `enabled` when a one-off CLI flag or env var overrides
+    /// a saved opt-out).
+    #[serde(skip)]
+    pub saved_enabled: bool,
+
+    /// Whether a CLI flag or `FREENET_TELEMETRY_ENABLED` env var was
+    /// supplied for this run.
+    #[serde(skip)]
+    pub overridden_by_cli_or_env: bool,
 }
 
 fn default_transport_snapshot_interval_secs() -> u64 {
@@ -6087,6 +6138,8 @@ impl Default for TelemetryConfig {
             reference_ping_enabled: false,
             iface_tx_enabled: false,
             prompted: false,
+            saved_enabled: default_telemetry_enabled(),
+            overridden_by_cli_or_env: false,
         }
     }
 }
@@ -15379,6 +15432,8 @@ shutdown-drain-secs = 42
                 reference_ping_enabled: true,
                 iface_tx_enabled: true,
                 prompted: true,
+                saved_enabled: true,
+                overridden_by_cli_or_env: false,
             },
             otel: OtelConfig {
                 enabled: true,
@@ -15795,6 +15850,8 @@ shutdown-drain-secs = 42
             reference_ping_enabled,
             iface_tx_enabled,
             prompted,
+            saved_enabled: _,            // serde-skip, derived at build time
+            overridden_by_cli_or_env: _, // serde-skip, derived at build time
         } = telemetry;
         assert_eq!(enabled, seed.telemetry.enabled, "telemetry.enabled");
         assert_eq!(endpoint, seed.telemetry.endpoint, "telemetry.endpoint");
@@ -21729,5 +21786,142 @@ shutdown-drain-secs = 30
         .await;
         assert!(!second.telemetry.enabled);
         assert!(second.telemetry.prompted);
+    }
+
+    /// Regression test (code-first/testing/skeptical blocking #1): upgrading from
+    /// a pre-format-3 `config.toml` via the installer and answering yes must keep
+    /// telemetry enabled on the next boot instead of stripping `true` as a stale default.
+    #[tokio::test]
+    async fn legacy_config_installer_opt_in_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let first = rebuild(
+            ws_api_test_args(OperationMode::Network, dir.path()),
+            &index_url,
+        )
+        .await;
+        // Simulate a pre-format-3 config.toml (no config-format key, telemetry-enabled = true).
+        let mut legacy = written_table(&first);
+        legacy.remove(CONFIG_FORMAT_KEY);
+        legacy.insert("telemetry-enabled".into(), toml::Value::Boolean(true));
+        legacy.insert(
+            "telemetry-endpoint".into(),
+            "http://custom-legacy.example.invalid:4318".into(),
+        );
+        write_table(&first, &legacy);
+
+        assert!(!is_telemetry_prompted(dir.path()));
+        persist_telemetry_preference(dir.path(), true, true).unwrap();
+        assert!(is_telemetry_prompted(dir.path()));
+
+        let upgraded = rebuild(
+            ws_api_test_args(OperationMode::Network, dir.path()),
+            &index_url,
+        )
+        .await;
+        assert!(
+            upgraded.telemetry.enabled,
+            "installer opt-in on pre-format-3 config must survive upgrade"
+        );
+        assert!(upgraded.telemetry.prompted);
+        assert_eq!(
+            upgraded.telemetry.endpoint, "http://custom-legacy.example.invalid:4318",
+            "custom endpoint in pre-format-3 config must survive migration"
+        );
+    }
+
+    /// Edge cases for `persist_telemetry_preference` and `telemetry-preference.toml`.
+    #[tokio::test]
+    async fn telemetry_preference_edge_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+
+        // 1. Malformed pending files are ignored cleanly without crashing.
+        let pending = dir.path().join(TELEMETRY_PREFERENCE_FILE);
+        for bad in [
+            "not = [valid toml",
+            "telemetry-enabled = \"yes\"\n",
+            "telemetry-prompted = true\n",
+        ] {
+            std::fs::write(&pending, bad).unwrap();
+            assert_eq!(read_pending_telemetry_preference(dir.path()), None);
+        }
+
+        // 2. Local mode neither applies nor deletes the pending preference file.
+        persist_telemetry_preference(dir.path(), true, true).unwrap();
+        assert!(is_telemetry_prompted(dir.path()));
+        let local_cfg = ws_api_test_args(OperationMode::Local, dir.path())
+            .build()
+            .await
+            .unwrap();
+        assert!(
+            !local_cfg.telemetry.enabled,
+            "local mode must ignore pending file"
+        );
+        assert!(
+            pending.exists(),
+            "local mode must leave pending file intact"
+        );
+
+        // 3. Pending enabled=false + CLI --telemetry-enabled: CLI wins this run, false saved.
+        persist_telemetry_preference(dir.path(), false, true).unwrap();
+        let mut cli = ws_api_test_args(OperationMode::Network, dir.path());
+        cli.telemetry.enabled = Some(true);
+        let booted = rebuild(cli, &index_url).await;
+        assert!(booted.telemetry.enabled, "CLI wins for this run");
+        assert!(
+            !booted.telemetry.saved_enabled,
+            "saved_enabled reflects persisted opt-out"
+        );
+        assert!(booted.telemetry.overridden_by_cli_or_env);
+        assert_eq!(
+            written_table(&booted).get("telemetry-enabled"),
+            Some(&toml::Value::Boolean(false)),
+            "one-off CLI flag must not overwrite pending opt-out"
+        );
+
+        // 4. Unparseable config.toml returns InvalidData.
+        std::fs::write(dir.path().join("config.toml"), "not = [valid").unwrap();
+        let err = persist_telemetry_preference(dir.path(), true, true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    /// Concurrent live config writers (bandwidth cap + telemetry preference) share
+    /// `LIVE_CONFIG_WRITE_LOCK` so neither can clobber the other's key.
+    #[test]
+    fn concurrent_bandwidth_and_telemetry_writes_preserve_both_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "config-format = 3\n").unwrap();
+
+        let dir_a = dir.path().to_path_buf();
+        let path_b = cfg_path.clone();
+        let t1 = std::thread::spawn(move || {
+            for i in 0..25 {
+                persist_telemetry_preference(&dir_a, i % 2 == 0, true).unwrap();
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for i in 1..=25u64 {
+                persist_total_bandwidth_limit(&path_b, Some(i * 1024 * 1024)).unwrap();
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let table: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(
+            table.get("telemetry-enabled"),
+            Some(&toml::Value::Boolean(true))
+        );
+        assert_eq!(
+            table.get("telemetry-prompted"),
+            Some(&toml::Value::Boolean(true))
+        );
+        assert_eq!(
+            table.get("total_bandwidth_limit"),
+            Some(&toml::Value::Integer(25 * 1024 * 1024))
+        );
     }
 }
