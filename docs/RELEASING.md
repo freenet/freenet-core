@@ -1498,6 +1498,33 @@ If you're bumping a major or minor version, double-check the binstall
 URL rewrite (a regression test in `crates/fdev/tests/binstall_metadata.rs`
 covers this).
 
+### Reading telemetry after the opt-in (version adoption and release gates)
+
+From 0.2.178 node telemetry is opt-in (#6516), so the records the project
+collects come from a small, self-selected sample of nodes, not the whole
+network. Two rules follow.
+
+- **Version adoption comes from `gateway_joins`, not from fleet telemetry.**
+  Count successful inbound handshakes by joiner version with
+  `scripts/gateway_joins_below_floor.sh` (see "Before raising it" below). It
+  counts every joiner whether or not that node reports telemetry. A share read
+  from the telemetry sample describes the opted-in nodes only, and those nodes
+  are not a random draw: they skew toward operators who read release notes. Use
+  the sample's version share as a cross-check, never as the adoption number.
+  The adoption-shape alarm (`fleet_version_capture.py` in the admin scripts)
+  skips its +6h judgement when the snapshot holds fewer than 20 opted-in peers
+  and says so, rather than raising or clearing an alarm from a handful of nodes.
+- **Every telemetry gate states its n and refuses to judge below a minimum.**
+  `release-health.py` and `post-release-telemetry.py` print the node count and
+  GET terminal count per cohort and stop at fewer than 20 nodes or 200 GET
+  terminals in a judged cohort (override with `--min-nodes` / `--min-ops` only
+  to look, never to gate). Our own nodes (gw1, gw2, the hosted node, gw3, the
+  lyra peer and the framework soak node) always opt in, so the scripts also print
+  their GET and SUBSCRIBE success as a fixed control: a drop in the sample that
+  the control does not show is more likely a change in who reports than in the
+  release. A gate that cannot judge is not a pass. Say so in the release report
+  and fall back to the soak, the canaries and the gateways' own counters.
+
 ### The handshake floor (`min-compatible-version`)
 
 `[package.metadata.freenet] min-compatible-version` in `crates/core/Cargo.toml`
