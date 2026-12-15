@@ -1506,23 +1506,28 @@ network. Two rules follow.
 
 - **Version adoption comes from `gateway_joins`, not from fleet telemetry.**
   Count successful inbound handshakes by joiner version with
-  `scripts/gateway_joins_below_floor.sh` (see "Before raising it" below). It
-  counts every joiner whether or not that node reports telemetry. A share read
+  `scripts/gateway_joins_below_floor.sh`, passing the release version as the
+  floor (see "Before raising it" below). It counts every inbound handshake at
+  the project gateways, whether or not the joiner reports telemetry. A share read
   from the telemetry sample describes the opted-in nodes only, and those nodes
   are not a random draw: they skew toward operators who read release notes. Use
   the sample's version share as a cross-check, never as the adoption number.
-  The adoption-shape alarm (`fleet_version_capture.py` in the admin scripts)
-  skips its +6h judgement when the snapshot holds fewer than 20 opted-in peers
-  and says so, rather than raising or clearing an alarm from a handful of nodes.
+  The maintainers' adoption-shape alarm (`fleet_version_capture.py` in the
+  `sanity/admin-scripts` repo, `nova/freenet/`) skips its +6h and stuck-cohort
+  judgements when the snapshot holds fewer than 20 opted-in peers and says so,
+  rather than raising or clearing an alarm from a handful of nodes.
 - **Every telemetry gate states its n and refuses to judge below a minimum.**
-  `release-health.py` and `post-release-telemetry.py` print the node count and
-  GET terminal count per cohort and stop at fewer than 20 nodes or 200 GET
-  terminals in a judged cohort (override with `--min-nodes` / `--min-ops` only
-  to look, never to gate). Our own nodes (gw1, gw2, the hosted node, gw3, the
-  lyra peer and the framework soak node) always opt in, so the scripts also print
-  their GET and SUBSCRIBE success as a fixed control: a drop in the sample that
-  the control does not show is more likely a change in who reports than in the
-  release. A gate that cannot judge is not a pass. Say so in the release report
+  The maintainers' `release-health.py` prints the node count and GET terminal
+  count per judged cohort and refuses (exit status 2, rate rows withheld) below
+  20 nodes or 200 GET terminals, not counting our own nodes
+  (`--min-nodes` / `--min-ops` change the limits, `--force-table` shows the
+  table to look at, never to gate). `post-release-telemetry.py` does the same
+  for its node count (`--min-nodes`; it has no GET count). Our own nodes (gw1,
+  gw2, the hosted node, gw3, the lyra peer and the framework soak node) always
+  opt in, so `release-health.py` also prints their GET and SUBSCRIBE success as
+  a fixed control, and `post-release-telemetry.py` prints their own block
+  figures: a drop in the sample that the control does not show is more likely a
+  change in who reports than in the release. A gate that cannot judge is not a pass. Say so in the release report
   and fall back to the soak, the canaries and the gateways' own counters.
 
 ### The handshake floor (`min-compatible-version`)
@@ -1561,7 +1566,7 @@ Before raising it:
 - **Count what it cuts.** It is a single threshold, so it also refuses every
   older release. Count the peers below the new value from the gateways'
   `gateway_joins` record, not from fleet telemetry: node telemetry is opt-in
-  for 1.0 (#6516), so the peers a floor cuts off are the ones least likely to
+  from 0.2.178 (#6516), so the peers a floor cuts off are the ones least likely to
   report. `gateway_joins` is a field of the hourly `join_versions` event (#5940,
   `crates/core/src/transport/join_versions.rs`). Because telemetry is opt-in,
   project gateways, canaries, and soak nodes must explicitly set
@@ -1715,7 +1720,7 @@ Before raising it:
   procedure also needs the project gateways to keep telemetry on: the reporter
   does not start when `telemetry.enabled` is false
   (`spawn_join_versions_reporter_if_enabled`), so the opt-in change in #6516
-  must leave the gateways' telemetry on, or this count disappears.
+  (0.2.178) must leave the gateways' telemetry on, or this count disappears.
 
   Optional cross-checks, not inputs to the decision: the `neighbours` field of
   the same event (live connections by version, reported only by nodes with
