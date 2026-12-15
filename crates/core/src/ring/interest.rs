@@ -3518,8 +3518,8 @@ impl<T: TimeSource + Sync> InterestManager<T> {
     /// - `handle_unsubscribe_inbound` per downstream peer: `remove_peer_interest`
     ///   (clears `interested_peers` / `peer_contracts`) + `remove_downstream_subscriber`
     ///   (decrements the local `downstream_subscriber_count`).
-    /// - the client-disconnect path per local client: `remove_local_client`
-    ///   (decrements `local_client_count`).
+    /// - the client-disconnect path for the WebSocket clients' one interest
+    ///   refcount: `remove_local_client` (decrements `local_client_count`).
     ///
     /// Idempotent and safe on an already-clean contract (each removal is a
     /// no-op when absent).
@@ -3527,13 +3527,13 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         &self,
         contract: &ContractKey,
         downstream_peers: &[PeerKey],
-        local_client_count: usize,
+        client_interest_count: usize,
     ) {
         for peer in downstream_peers {
             self.remove_peer_interest_for(contract, peer, InterestRemovalCause::Eviction);
             self.remove_downstream_subscriber(contract);
         }
-        for _ in 0..local_client_count {
+        for _ in 0..client_interest_count {
             self.remove_local_client(contract);
         }
     }

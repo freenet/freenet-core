@@ -25,8 +25,9 @@ use parking_lot::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 pub use hosting::{
-    AddClientSubscriptionResult, AddSubscriberOutcome, ClientDisconnectResult, HostingReason,
-    HostingReasonStats, SubscribeResult, SubscribedContractSnapshot,
+    AddClientSubscriptionResult, AddSubscriberOutcome, ClientDisconnectResult,
+    ClientUnsubscribeResult, HostingReason, HostingReasonStats, SubscribeResult,
+    SubscribedContractSnapshot,
 };
 
 use crate::message::TransactionType;
@@ -5743,8 +5744,8 @@ impl Ring {
         // No governance demand is ingested here anymore. A local client
         // subscription is the strong demand signal (full
         // LOCAL_DEMAND_WEIGHT = 1.0), but benefit is now a LIVE SNAPSHOT
-        // read fresh each reaper tick from
-        // `HostingManager::local_client_count` (see
+        // read fresh each reaper tick from the live client set in
+        // `HostingManager::client_subscriptions` (see
         // `Ring::governance_tick`), not an accumulator fed here. The
         // snapshot counts the currently-subscribed client set, so an
         // idempotent re-subscribe cannot inflate benefit and there is no
@@ -5783,6 +5784,28 @@ impl Ring {
     ) -> ClientDisconnectResult {
         self.hosting_manager
             .remove_client_from_all_subscriptions(client_id)
+    }
+
+    /// Remove one client's subscription to one contract (the client's
+    /// `ContractRequest::Unsubscribe`). See
+    /// [`hosting::HostingManager::remove_client_from_contract`].
+    pub fn remove_client_from_contract(
+        &self,
+        instance_id: &ContractInstanceId,
+        client_id: crate::client_events::ClientId,
+    ) -> ClientUnsubscribeResult {
+        self.hosting_manager
+            .remove_client_from_contract(instance_id, client_id)
+    }
+
+    /// Take the WebSocket clients' interest refcount for `key`. See
+    /// [`hosting::HostingManager::take_client_interest`].
+    pub fn take_client_interest(
+        &self,
+        key: &ContractKey,
+        add: impl FnOnce(&ContractKey) -> bool,
+    ) -> Option<bool> {
+        self.hosting_manager.take_client_interest(key, add)
     }
 
     /// Whether `client_id`'s disconnect has already been swept, so a

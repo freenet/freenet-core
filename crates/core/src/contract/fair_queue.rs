@@ -1237,6 +1237,11 @@ fn extract_contract_id(event: &ContractHandlerEvent) -> Option<ContractInstanceI
         ContractHandlerEvent::GetQuery { instance_id, .. }
         | ContractHandlerEvent::RegisterSubscriberListener {
             key: instance_id, ..
+        }
+        // Same per-contract queue as the registration it undoes: it touches
+        // the same executor state, which that queue serialises.
+        | ContractHandlerEvent::UnregisterSubscriberListener {
+            key: instance_id, ..
         } => Some(*instance_id),
         // These events have no contract identity and are routed to the default queue.
         ContractHandlerEvent::DelegateRequest { .. }
@@ -1250,6 +1255,7 @@ fn extract_contract_id(event: &ContractHandlerEvent) -> Option<ContractInstanceI
         | ContractHandlerEvent::UpdateResponse { .. }
         | ContractHandlerEvent::UpdateNoChange { .. }
         | ContractHandlerEvent::RegisterSubscriberListenerResponse { .. }
+        | ContractHandlerEvent::UnregisterSubscriberListenerResponse { .. }
         | ContractHandlerEvent::QuerySubscriptions { .. }
         | ContractHandlerEvent::QuerySubscriptionsResponse
         | ContractHandlerEvent::GetSummaryResponse { .. }
@@ -1850,6 +1856,14 @@ mod tests {
                     subscriber_listener: mpsc::channel(64).0,
                 },
             ),
+            // Same per-key queue as the registration it undoes (#6685).
+            (
+                "UnregisterSubscriberListener",
+                ContractHandlerEvent::UnregisterSubscriberListener {
+                    key: contract_id,
+                    client_id: crate::client_events::ClientId::next(),
+                },
+            ),
             // EvictContract must route to the contract's per-key queue so
             // disk reclamation is serialized with other ops on that key.
             (
@@ -1930,6 +1944,12 @@ mod tests {
             (
                 "RegisterSubscriberListenerResponse",
                 ContractHandlerEvent::RegisterSubscriberListenerResponse { result: Ok(()) },
+            ),
+            (
+                "UnregisterSubscriberListenerResponse",
+                ContractHandlerEvent::UnregisterSubscriberListenerResponse {
+                    was_subscribed: true,
+                },
             ),
             (
                 "QuerySubscriptionsResponse",

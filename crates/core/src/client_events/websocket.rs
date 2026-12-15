@@ -2656,9 +2656,9 @@ fn rate_limited_target(req: &ClientRequest<'_>) -> Option<String> {
                 Some(format!("contract {}", contract.key().id()))
             }
             ContractRequest::Update { key, .. } => Some(format!("contract {}", key.id())),
-            ContractRequest::Get { key, .. } | ContractRequest::Subscribe { key, .. } => {
-                Some(format!("contract {key}"))
-            }
+            ContractRequest::Get { key, .. }
+            | ContractRequest::Subscribe { key, .. }
+            | ContractRequest::Unsubscribe { key } => Some(format!("contract {key}")),
             // `ContractRequest` is `#[non_exhaustive]`, so a variant added in
             // freenet-stdlib lands here and falls back to the unnamed message.
             _ => None,

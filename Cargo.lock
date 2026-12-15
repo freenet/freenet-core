@@ -1952,7 +1952,7 @@ dependencies = [
  "ed25519-dalek",
  "either",
  "freenet",
- "freenet-stdlib 0.12.2",
+ "freenet-stdlib 0.12.4",
  "futures 0.3.34",
  "glob",
  "hex",
@@ -2155,7 +2155,7 @@ dependencies = [
  "freenet-macros 0.1.0",
  "freenet-quinn",
  "freenet-quinn-proto",
- "freenet-stdlib 0.12.2",
+ "freenet-stdlib 0.12.4",
  "freenet-test-network",
  "futures 0.3.34",
  "headers",
@@ -2301,7 +2301,7 @@ dependencies = [
  "clap",
  "freenet",
  "freenet-ping-types",
- "freenet-stdlib 0.12.2",
+ "freenet-stdlib 0.12.4",
  "freenet-test-network",
  "futures 0.3.34",
  "rand 0.9.4",
@@ -2321,7 +2321,7 @@ name = "freenet-ping-contract"
 version = "0.1.11"
 dependencies = [
  "freenet-ping-types",
- "freenet-stdlib 0.12.2",
+ "freenet-stdlib 0.12.4",
  "serde_json",
 ]
 
@@ -2331,7 +2331,7 @@ version = "0.1.11"
 dependencies = [
  "chrono",
  "clap",
- "freenet-stdlib 0.12.2",
+ "freenet-stdlib 0.12.4",
  "humantime",
  "humantime-serde",
  "serde",
@@ -2447,9 +2447,9 @@ dependencies = [
 
 [[package]]
 name = "freenet-stdlib"
-version = "0.12.2"
+version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8373521ac2407fbd14502b69da90d54b6e799ac94224c144289bf740c8ed6c0"
+checksum = "c22b0c2942bb0263ef559e1c0fa8378e04d727db24b3e3fc975a37aa4bd392dc"
 dependencies = [
  "arbitrary",
  "bincode",
@@ -2511,7 +2511,7 @@ dependencies = [
  "byteorder",
  "ciborium",
  "ed25519-dalek",
- "freenet-stdlib 0.12.2",
+ "freenet-stdlib 0.12.4",
  "rand 0.9.4",
  "serde",
 ]
@@ -4440,7 +4440,7 @@ dependencies = [
  "blake3",
  "chrono",
  "clap",
- "freenet-stdlib 0.12.2",
+ "freenet-stdlib 0.12.4",
  "futures 0.3.34",
  "hex",
  "rand 0.9.4",
@@ -7075,14 +7075,14 @@ dependencies = [
 name = "test-contract-delta-trap"
 version = "0.1.0"
 dependencies = [
- "freenet-stdlib 0.12.2",
+ "freenet-stdlib 0.12.4",
 ]
 
 [[package]]
 name = "test-contract-integration"
 version = "0.1.11"
 dependencies = [
- "freenet-stdlib 0.12.2",
+ "freenet-stdlib 0.12.4",
  "serde",
  "serde_json",
 ]
@@ -7092,21 +7092,21 @@ name = "test-contract-mock-aligned"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "freenet-stdlib 0.12.2",
+ "freenet-stdlib 0.12.4",
 ]
 
 [[package]]
 name = "test-contract-requires-related"
 version = "0.1.0"
 dependencies = [
- "freenet-stdlib 0.12.2",
+ "freenet-stdlib 0.12.4",
 ]
 
 [[package]]
 name = "test-contract-update-nochange"
 version = "0.1.0"
 dependencies = [
- "freenet-stdlib 0.12.2",
+ "freenet-stdlib 0.12.4",
  "serde",
  "serde_json",
 ]
@@ -7116,7 +7116,7 @@ name = "test-contract-update-validates"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "freenet-stdlib 0.12.2",
+ "freenet-stdlib 0.12.4",
 ]
 
 [[package]]
@@ -7124,7 +7124,7 @@ name = "test-contract-update-validates-off"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "freenet-stdlib 0.12.2",
+ "freenet-stdlib 0.12.4",
 ]
 
 [[package]]

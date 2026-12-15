@@ -242,6 +242,97 @@ async fn test_per_client_subscription_limit_enforced() {
     );
 }
 
+/// A client's `Unsubscribe` frees its slot: a client at the per-client limit
+/// unsubscribes from one contract and can then subscribe to a new one, without
+/// disconnecting (#6685). The unsubscribed contract's stream is closed, and a
+/// repeated unsubscribe is a no-op that does not free a second slot.
+#[tokio::test(flavor = "current_thread")]
+async fn test_unsubscribe_frees_a_per_client_slot() {
+    let mut executor = create_executor().await;
+    let client_id = ClientId::next();
+
+    let mut keys = Vec::new();
+    let mut receivers = Vec::new();
+    for i in 0..MAX_SUBSCRIPTIONS_PER_CLIENT {
+        let seed = format!("unsubscribe_slot_test_{i}");
+        let key = store_contract(&mut executor, seed.as_bytes()).await;
+        let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        executor
+            .register_contract_notifier(*key.id(), client_id, tx, None)
+            .expect("registration within the limit");
+        keys.push(key);
+        receivers.push(rx);
+    }
+
+    let extra = store_contract(&mut executor, b"unsubscribe_slot_extra").await;
+    let (tx, _extra_rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+    assert!(
+        executor
+            .register_contract_notifier(*extra.id(), client_id, tx, None)
+            .is_err(),
+        "precondition: the client is at the limit"
+    );
+
+    assert!(
+        executor.remove_client_subscription(*keys[0].id(), client_id),
+        "the client was subscribed to the first contract"
+    );
+    assert!(
+        receivers[0].is_closed(),
+        "unsubscribing must close that contract's notification stream"
+    );
+    assert!(
+        !receivers[1].is_closed(),
+        "other subscriptions of the same client are untouched"
+    );
+    assert!(
+        !executor.remove_client_subscription(*keys[0].id(), client_id),
+        "a second unsubscribe is a no-op"
+    );
+
+    let (tx, _extra_rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+    executor
+        .register_contract_notifier(*extra.id(), client_id, tx, None)
+        .expect("the freed slot must be usable");
+
+    // Exactly one slot was freed, despite the repeated unsubscribe.
+    let extra2 = store_contract(&mut executor, b"unsubscribe_slot_extra_2").await;
+    let (tx, _extra2_rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+    assert!(
+        executor
+            .register_contract_notifier(*extra2.id(), client_id, tx, None)
+            .is_err(),
+        "a repeated unsubscribe must not free a second slot"
+    );
+}
+
+/// Unsubscribing one client leaves another client's subscription to the same
+/// contract in place.
+#[tokio::test(flavor = "current_thread")]
+async fn test_unsubscribe_leaves_other_clients_subscribed() {
+    let mut executor = create_executor().await;
+    let key = store_contract(&mut executor, b"unsubscribe_other_clients").await;
+    let leaving = ClientId::next();
+    let staying = ClientId::next();
+
+    let (tx, leaving_rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+    executor
+        .register_contract_notifier(*key.id(), leaving, tx, None)
+        .unwrap();
+    let (tx, staying_rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+    executor
+        .register_contract_notifier(*key.id(), staying, tx, None)
+        .unwrap();
+
+    assert!(executor.remove_client_subscription(*key.id(), leaving));
+    assert!(leaving_rx.is_closed());
+    assert!(!staying_rx.is_closed());
+
+    let infos = executor.get_subscription_info();
+    assert_eq!(infos.len(), 1, "only the staying client remains: {infos:?}");
+    assert_eq!(infos[0].client_id, staying);
+}
+
 /// Regression test for raising `MAX_SUBSCRIPTIONS_PER_CLIENT` from 50 to 500
 /// (2026-08-22). Registers a client to more subscriptions than the FORMER cap of 50
 /// allowed; before the raise this would have failed partway through with a

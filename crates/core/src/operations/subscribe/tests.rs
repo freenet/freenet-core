@@ -319,22 +319,41 @@ fn finalize_originator_subscribe_contains_all_required_side_effects() {
          actually gated by the fetch result, not by some unrelated \
          later binding of the same name"
     );
-    // (6) add_local_client gated on !is_renewal. Anchor on the API,
-    // not the variable name.
+    // (6) local interest taken through `take_subscribe_interest`, which
+    // forwards the caller's owner and renewal flag (#6685). Anchor on the
+    // API, whitespace-stripped.
+    let strip = |s: &str| s.split_whitespace().collect::<String>();
     assert!(
-        body.contains("add_local_client("),
-        "finalize_originator_subscribe must call `add_local_client(...)` \
-         so inbound ChangeInterests for this contract get processed"
+        strip(body).contains("take_subscribe_interest(op_manager,key,interest,is_renewal).await;"),
+        "finalize_originator_subscribe must take local interest through \
+         `take_subscribe_interest`, forwarding its owner and `is_renewal`, so \
+         inbound ChangeInterests for this contract get processed"
     );
-    assert!(
-        body.contains("!is_renewal"),
-        "finalize_originator_subscribe must gate `add_local_client` on \
-         `!is_renewal` — `add_client` is NOT idempotent \
-         (`ring::interest::Contract::add_client` increments \
-         `local_client_count` on every call), so an unconditional call \
-         on every ~2-minute renewal cycle would leak the gauge \
-         unboundedly"
-    );
+    let take_start = SOURCE
+        .find("pub(crate) async fn take_subscribe_interest(")
+        .expect("take_subscribe_interest exists");
+    let take_body =
+        strip(&SOURCE[take_start..take_start + SOURCE[take_start..].find("\n}\n").unwrap()]);
+    for (arm, why) in [
+        (
+            "InterestOwner::Delegateifis_renewal=>false,",
+            "a delegate's `add_local_client` is NOT idempotent \
+             (`ring::interest::Contract::add_client` counts every call), so a \
+             renewal must not take it: every ~2-minute renewal would leak the \
+             gauge unboundedly",
+        ),
+        (
+            "InterestOwner::Clients=>op_manager.ring.take_client_interest(&key,|key|{op_manager.interest_manager.add_local_client(key)})",
+            "the clients' refcount is taken once per contract, under the ring's \
+             client entry, through `take_client_interest`",
+        ),
+        (
+            "InterestOwner::Delegate=>op_manager.interest_manager.add_local_client(&key),",
+            "a non-renewal delegate subscribe takes its own refcount",
+        ),
+    ] {
+        assert!(take_body.contains(arm), "take_subscribe_interest: {why}");
+    }
 }
 
 /// Pin: the task-per-tx subscribe driver's `ReplyClass::Subscribed`

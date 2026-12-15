@@ -896,7 +896,7 @@ pub(crate) fn sync_interest_for_evicted_in_use(
     op_manager.interest_manager.remove_evicted_in_use(
         &teardown.key,
         &teardown.downstream_peers,
-        teardown.local_client_count,
+        teardown.client_interest_count,
     );
     if teardown.delegate_subscription_count > 0 {
         crate::wasm_runtime::delegate_interest::release_contract_for_node(
@@ -1119,6 +1119,8 @@ pub(crate) async fn has_contract(
         | crate::contract::ContractHandlerEvent::UpdateNoChange { .. }
         | crate::contract::ContractHandlerEvent::RegisterSubscriberListener { .. }
         | crate::contract::ContractHandlerEvent::RegisterSubscriberListenerResponse { .. }
+        | crate::contract::ContractHandlerEvent::UnregisterSubscriberListener { .. }
+        | crate::contract::ContractHandlerEvent::UnregisterSubscriberListenerResponse { .. }
         | crate::contract::ContractHandlerEvent::QuerySubscriptions { .. }
         | crate::contract::ContractHandlerEvent::QuerySubscriptionsResponse
         | crate::contract::ContractHandlerEvent::GetSummaryQuery { .. }

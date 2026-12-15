@@ -673,6 +673,7 @@ async fn complete_local_subscription(
     id: Transaction,
     key: ContractKey,
     is_renewal: bool,
+    interest: InterestOwner,
 ) -> Result<(), OpError> {
     tracing::debug!(
         %key,
@@ -686,12 +687,7 @@ async fn complete_local_subscription(
     // announce they seed this contract, our has_local_interest() check
     // passes, and we register their peer interest, enabling direct
     // update broadcasts from them to us.
-    if !is_renewal {
-        let became_interested = op_manager.interest_manager.add_local_client(&key);
-        if became_interested {
-            super::broadcast_change_interests(op_manager, vec![key], vec![]).await;
-        }
-    }
+    take_subscribe_interest(op_manager, key, interest, is_renewal).await;
 
     // Notify client layer that subscription is complete. The actual update
     // delivery happens through the executor's update_notifications when
@@ -801,10 +797,11 @@ pub(super) async fn fetch_contract_if_missing(
 /// 6. Register the contract in our local interest manager (so inbound
 ///    `ChangeInterests` for this contract get processed) and broadcast
 ///    a `ChangeInterests` so connected peers learn we became interested.
-///    Gated on `!is_renewal` — `add_local_client` is NOT idempotent
-///    (`ring::interest::Contract::add_client` increments
-///    `local_client_count` on every call); calling it on every renewal
-///    cycle (~2 minutes) would leak the gauge unboundedly.
+///    Through [`take_subscribe_interest`]: a client subscribe takes the
+///    clients' one refcount per contract, only while a client is still
+///    registered, on renewals too ([`InterestOwner::Clients`]); a delegate's
+///    is taken on non-renewals only, because `add_local_client` is NOT
+///    idempotent and a per-renewal call would leak the gauge unboundedly.
 ///
 /// Latency note: because this function is awaited before the driver
 /// publishes `SubscribeResponse` to the client, a first-time subscribe
@@ -825,6 +822,9 @@ pub(super) async fn finalize_originator_subscribe(
     key: ContractKey,
     upstream_addr: std::net::SocketAddr,
     is_renewal: bool,
+    // Who owns the local interest a completed subscribe takes. A renewal
+    // takes the clients' (idempotent) but not a delegate's.
+    interest: InterestOwner,
     // `Some(_)` marks a directed placement nudge (`SubscribeHint`) subscribe;
     // `None` marks an ordinary subscribe. When `Some`, the body fetch is routed
     // through the peer that accepted the subscription (`upstream_addr`) so it
@@ -960,11 +960,62 @@ pub(super) async fn finalize_originator_subscribe(
         }
     }
 
-    if !is_renewal {
-        let became_interested = op_manager.interest_manager.add_local_client(&key);
-        if became_interested {
-            super::broadcast_change_interests(op_manager, vec![key], vec![]).await;
-        }
+    take_subscribe_interest(op_manager, key, interest, is_renewal).await;
+}
+
+/// Who owns the local interest a completed subscribe takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InterestOwner {
+    /// A WebSocket client's subscribe, or a GET/PUT's `subscribe: true`
+    /// child. The clients hold one refcount per contract between them, taken
+    /// only while a client is registered for it
+    /// ([`crate::ring::Ring::take_client_interest`]) and released by the last
+    /// client to leave (unsubscribe, disconnect or eviction). Taking one per
+    /// completed op instead leaked a refcount for a client that subscribed
+    /// twice or unsubscribed before its subscribe completed, and released one
+    /// it never took after a failed subscribe (#6685).
+    Clients,
+    /// An executor auto-subscribe (`run_executor_subscribe`). For a delegate
+    /// it takes its own refcount, once per delegate hold
+    /// (`already_subscribed` in `contract.rs`), released with that hold. The
+    /// executor's other subscribe callers (related-contract
+    /// `StateThenSubscribe`, local-mode Subscribe) also run here with no such
+    /// hold, so their refcount is never released (pre-existing).
+    Delegate,
+}
+
+/// Take the local interest a completed subscribe establishes, and tell
+/// neighbours when the node newly became interested.
+///
+/// The clients' take is idempotent, so it runs on renewals too: a client
+/// whose own subscribe failed and whose upstream a renewal re-established, or
+/// one registered by a GET that started no op, gets the refcount from the
+/// next completion. A delegate's `add_local_client` is not idempotent
+/// (`ring::interest::Contract::add_client` counts every call), so renewals
+/// skip it: on every ~2-minute renewal it would leak the gauge unboundedly.
+///
+/// Lock order: the clients' take runs `add_local_client` while holding the
+/// ring's `client_subscriptions` entry guard (`client_subscriptions`, then
+/// the interest manager's maps). The interest manager never reaches back into
+/// the ring, so no path takes these in the reverse order.
+pub(crate) async fn take_subscribe_interest(
+    op_manager: &OpManager,
+    key: ContractKey,
+    owner: InterestOwner,
+    is_renewal: bool,
+) {
+    let became_interested = match owner {
+        InterestOwner::Delegate if is_renewal => false,
+        InterestOwner::Clients => op_manager
+            .ring
+            .take_client_interest(&key, |key| {
+                op_manager.interest_manager.add_local_client(key)
+            })
+            .unwrap_or(false),
+        InterestOwner::Delegate => op_manager.interest_manager.add_local_client(&key),
+    };
+    if became_interested {
+        super::broadcast_change_interests(op_manager, vec![key], vec![]).await;
     }
 }
 
@@ -2194,7 +2245,16 @@ mod pr6636_subscribe_admission_tests {
 
         // A renewal, so the only possible source of local interest is the
         // hosting registration that host formation performs.
-        finalize_originator_subscribe(&op_manager, key, upstream, true, None, false).await;
+        finalize_originator_subscribe(
+            &op_manager,
+            key,
+            upstream,
+            true,
+            InterestOwner::Clients,
+            None,
+            false,
+        )
+        .await;
 
         assert!(op_manager.ring.is_hosting_contract(&key));
         assert!(
@@ -2229,7 +2289,16 @@ mod pr6636_subscribe_admission_tests {
         });
         let upstream = peers[0].socket_addr().expect("peer addr");
 
-        finalize_originator_subscribe(&op_manager, key, upstream, true, None, false).await;
+        finalize_originator_subscribe(
+            &op_manager,
+            key,
+            upstream,
+            true,
+            InterestOwner::Clients,
+            None,
+            false,
+        )
+        .await;
 
         assert!(
             !op_manager.ring.is_hosting_contract(&key),
