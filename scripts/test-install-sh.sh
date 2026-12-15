@@ -1922,6 +1922,41 @@ calls=$(FAKE_INSTALL_SYS_FAIL=1 run_setup_scenario '
 expected=$(printf 'SUDO:-- %s service install --system\nBIN:service install --system' "$FAKE_SVC_BIN")
 check_eq "setup_service: existing system unit sudo failure does not fall back or restart" "$expected" "$calls"
 
+# 15. configure_telemetry: y -> true, default/empty -> false, non-interactive -> no call, env override
+run_tel_scenario() {
+    input=$1
+    src=$2
+    env_val=$3
+    log_file=$(mktemp)
+    (
+        FREENET_INSTALL_SH_LIB=1
+        # shellcheck source=scripts/install.sh
+        . "$INSTALL"
+        is_root() { return 1; }
+        info() { :; }
+        if [ -n "$env_val" ]; then
+            FREENET_TELEMETRY_ENABLED="$env_val"
+            export FREENET_TELEMETRY_ENABLED
+        else
+            unset FREENET_TELEMETRY_ENABLED
+        fi
+        fake_bin=$(mktemp)
+        printf '#!/bin/sh\necho "$*" >> "%s"\n' "$log_file" > "$fake_bin"
+        chmod +x "$fake_bin"
+        printf '%s' "$input" | configure_telemetry "$fake_bin" "$src" >/dev/null
+        rm -f "$fake_bin"
+    )
+    cat "$log_file"
+    rm -f "$log_file"
+}
+check_eq "configure_telemetry: y enables" "set-telemetry-preference --enabled=true" "$(run_tel_scenario "y
+" "stdin" "")"
+check_eq "configure_telemetry: empty defaults to false" "set-telemetry-preference --enabled=false" "$(run_tel_scenario "
+" "stdin" "")"
+check_eq "configure_telemetry: non-interactive skips persisting" "" "$(run_tel_scenario "" "" "")"
+check_eq "configure_telemetry: env true enables without prompt" "set-telemetry-preference --enabled=true" "$(run_tel_scenario "" "" "true")"
+check_eq "configure_telemetry: env false disables without prompt" "set-telemetry-preference --enabled=false" "$(run_tel_scenario "" "" "false")"
+
 echo
 if [ "$fails" -eq 0 ]; then
     echo "All install.sh smoke tests passed."

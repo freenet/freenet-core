@@ -643,6 +643,23 @@ impl NodeP2P {
                 })
                 .unwrap_or_default()
         }));
+        let tel_op_manager = Arc::downgrade(&self.op_manager);
+        super::network_status::set_telemetry_control_provider(std::sync::Arc::new(move || {
+            tel_op_manager
+                .upgrade()
+                .and_then(|om| om.telemetry_control())
+                .map(|ctrl| {
+                    let state = ctrl.snapshot();
+                    super::network_status::TelemetryControlSnapshot {
+                        running_enabled: state.running_enabled,
+                        saved_enabled: state.saved_enabled,
+                        prompted: state.prompted,
+                        restart_required: state.restart_required,
+                        configurable: true,
+                    }
+                })
+                .unwrap_or_default()
+        }));
         let weak_totals = Arc::downgrade(&self.transfer_totals);
         super::network_status::set_transfer_totals_provider(std::sync::Arc::new(move || {
             weak_totals
@@ -1074,6 +1091,13 @@ impl NodeP2P {
             &background_task_monitor,
         )?);
         op_manager.ring.attach_op_manager(&op_manager);
+        op_manager.set_telemetry_control(Arc::new(
+            crate::tracing::telemetry::TelemetryControl::new(
+                config.config.telemetry.enabled,
+                config.config.telemetry.prompted,
+                Some(config.config.config_file_dir()),
+            ),
+        ));
 
         // Fan-out payload-mix (#3335) and outbound message-kind (#4956)
         // rollups: pure OTLP-only periodic emitters backed by strictly bounded

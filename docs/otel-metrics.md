@@ -1,9 +1,10 @@
 # Exporting node metrics to an OpenTelemetry collector
 
-A freenet node can export its own metrics — transport, ring, contract queue,
-process RSS — to any OTLP/HTTP collector. It is **off by default** and
-completely separate from `telemetry-enabled`, which feeds the project's central
-dashboard: turning one on or off has no effect on the other.
+A freenet node can export its own metrics (transport, ring, contract queue,
+process RSS) to any OTLP/HTTP collector. It is **off by default** and
+completely separate from `telemetry-enabled`, which is also opt-in (off by
+default) and feeds the project's central dashboard over HTTPS: turning one on
+or off has no effect on the other.
 
 Design notes and the full instrument list are in
 [`docs/design/otel-metrics-exporter.md`](design/otel-metrics-exporter.md).

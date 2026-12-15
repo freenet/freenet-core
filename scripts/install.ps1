@@ -496,6 +496,32 @@ try {
         Write-Info "$installDir is already in PATH."
     }
 
+    # -- Telemetry opt-in ---------------------------------------------
+
+    if ($env:FREENET_TELEMETRY_ENABLED) {
+        if ($env:FREENET_TELEMETRY_ENABLED -match "^(true|1|yes)$") {
+            & $installedFreenet set-telemetry-preference --enabled=true
+            Write-Info "Telemetry enabled (FREENET_TELEMETRY_ENABLED=$($env:FREENET_TELEMETRY_ENABLED))."
+        } else {
+            & $installedFreenet set-telemetry-preference --enabled=false
+            Write-Info "Telemetry kept off (FREENET_TELEMETRY_ENABLED=$($env:FREENET_TELEMETRY_ENABLED))."
+        }
+    } elseif ([Environment]::UserInteractive -and [Console]::In -ne $null) {
+        Write-Host ""
+        Write-Host "Freenet can send node telemetry to the public dashboard at https://telemetry.freenet.org to help improve the network."
+        Write-Host "This includes your node's public IP address and port, public key, peer connections, contract keys, OS/architecture, version, and operation timings. Contract content is never sent."
+        $shareTelemetry = Read-Host "Share node telemetry? [y/N]"
+        if ($shareTelemetry -match "^[Yy](es)?$") {
+            & $installedFreenet set-telemetry-preference --enabled=true
+            Write-Info "Telemetry enabled. You can change this anytime in the node dashboard or config.toml."
+        } else {
+            & $installedFreenet set-telemetry-preference --enabled=false
+            Write-Info "Telemetry kept off. You can turn it on anytime in the node dashboard or config.toml."
+        }
+    } else {
+        Write-Info "Telemetry is off by default. You can turn it on anytime in the node dashboard or config.toml."
+    }
+
     # -- Service installation -----------------------------------------
 
     if ($env:FREENET_NO_SERVICE -eq "1") {

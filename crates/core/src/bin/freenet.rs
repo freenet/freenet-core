@@ -126,6 +126,16 @@ enum Command {
     /// feature; not for everyday use.
     #[command(hide = true)]
     BuildInfo,
+    /// Record the user's telemetry preference (used by install.sh and install.ps1).
+    #[command(hide = true)]
+    SetTelemetryPreference {
+        /// Whether to enable node telemetry.
+        #[arg(long, action = clap::ArgAction::Set)]
+        enabled: bool,
+        /// Optional config directory override.
+        #[arg(long)]
+        config_dir: Option<std::path::PathBuf>,
+    },
 }
 
 /// Build metadata embedded at compile time
@@ -2443,6 +2453,19 @@ fn freenet_main() -> anyhow::Result<()> {
         }
         // Launched by the OS with an untrusted link from any website: no
         // config build (it fetches gateways), no node, no setup wizard.
+        Some(Command::SetTelemetryPreference {
+            enabled,
+            config_dir,
+        }) => {
+            let dir = match config_dir.or(cli.config.config_paths.config_dir) {
+                Some(d) => d,
+                None => freenet::config::ConfigPathsArgs::default()
+                    .build(None)?
+                    .config_dir(),
+            };
+            freenet::config::persist_telemetry_preference(&dir, enabled, true)?;
+            Ok(())
+        }
         Some(Command::Open(cmd)) => cmd.run(cli.config.config_paths.config_dir.as_deref()),
         Some(Command::Secrets(cfg)) => {
             // CLI utility; uses simple current-thread runtime (no

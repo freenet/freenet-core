@@ -299,6 +299,8 @@ fn homepage_html_for(snap: Option<network_status::NetworkStatusSnapshot>, hosted
     let contracts_card = build_contracts_card(&snap);
     let ops_card = build_ops_card(&snap);
     let transfer_card = cards::build_transfer_card_for(&snap, hosted);
+    let telemetry_prompt = cards::build_telemetry_prompt_for(&snap, hosted);
+    let telemetry_card = cards::build_telemetry_card_for(&snap, hosted);
 
     let peer_id = snap
         .as_ref()
@@ -352,11 +354,13 @@ fn homepage_html_for(snap: Option<network_status::NetworkStatusSnapshot>, hosted
         status_card = status_card,
         peers_card = peers_card,
         transfer_card = transfer_card,
+        telemetry_card = telemetry_card,
         hosting_card = hosting_card,
         ban_list_card = ban_list_card,
         contracts_card = contracts_card,
         ops_card = ops_card,
         apps_status_notice = apps_status_notice(&snap),
+        telemetry_prompt = telemetry_prompt,
         apps_card = apps_card(hosted),
     )
 }
@@ -782,6 +786,7 @@ mod tests {
             bytes_downloaded: 0,
             transfer_totals: Default::default(),
             bandwidth_control: Default::default(),
+            telemetry_control: Default::default(),
             bandwidth_history: Vec::new(),
             health: HealthLevel::Connecting,
             ring_stats: RingStatsSnapshot::default(),
@@ -6334,5 +6339,54 @@ mod tests {
                 "{route} must preserve text/html content-type (got {ct:?})"
             );
         }
+    }
+
+    #[test]
+    fn telemetry_prompt_and_card_respect_hosted_prompted_and_restart_state() {
+        let mut snap = Some(base_snapshot());
+        snap.as_mut().unwrap().telemetry_control = network_status::TelemetryControlSnapshot {
+            running_enabled: false,
+            saved_enabled: false,
+            prompted: false,
+            restart_required: false,
+            configurable: true,
+        };
+        let prompt = cards::build_telemetry_prompt_for(&snap, false);
+        assert!(
+            prompt.contains("telemetry.freenet.org"),
+            "prompt must name telemetry.freenet.org"
+        );
+        assert!(
+            prompt.contains("Share telemetry"),
+            "prompt must offer opt-in"
+        );
+        assert!(prompt.contains("Keep off"), "prompt must offer opt-out");
+        assert!(
+            !prompt.contains("anonymous"),
+            "prompt must not call telemetry anonymous"
+        );
+        assert!(
+            cards::build_telemetry_prompt_for(&snap, true).is_empty(),
+            "hidden on hosted"
+        );
+
+        let card = cards::build_telemetry_card_for(&snap, false);
+        assert!(card.contains("id=\"telemetry-card\""));
+        assert!(card.contains("Currently Off"));
+        assert!(
+            cards::build_telemetry_card_for(&snap, true).is_empty(),
+            "card hidden on hosted"
+        );
+
+        // Once prompted and saved as On (pending restart): prompt hides, card asks for restart.
+        {
+            let t = &mut snap.as_mut().unwrap().telemetry_control;
+            t.saved_enabled = true;
+            t.prompted = true;
+            t.restart_required = true;
+        }
+        assert!(cards::build_telemetry_prompt_for(&snap, false).is_empty());
+        let card_restart = cards::build_telemetry_card_for(&snap, false);
+        assert!(card_restart.contains("Restart Freenet to start sending telemetry"));
     }
 }
