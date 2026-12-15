@@ -85,7 +85,7 @@ static STARTED_WITH_SUBSCRIBE: std::sync::Mutex<Vec<(ClientId, bool)>> =
 /// reply can still run before that registration, so a client should await
 /// the reply first. Entries are removed when the last holder lets go.
 static SUBSCRIPTION_CHANGE_LOCKS: std::sync::LazyLock<SubscriptionChangeLocks> =
-    std::sync::LazyLock::new(dashmap::DashMap::new);
+    std::sync::LazyLock::new(crate::util::compact_dashmap::compact_dashmap);
 
 type SubscriptionChangeLocks =
     dashmap::DashMap<(ClientId, ContractInstanceId), Arc<tokio::sync::Mutex<()>>>;
