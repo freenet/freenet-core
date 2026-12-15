@@ -1938,6 +1938,7 @@ run_tel_scenario() {
         info() { :; }
         warn() { :; }
         if [ -n "$env_val" ]; then
+            # shellcheck disable=SC2030
             FREENET_TELEMETRY_ENABLED="$env_val"
             export FREENET_TELEMETRY_ENABLED
         else
@@ -1945,8 +1946,10 @@ run_tel_scenario() {
         fi
         fake_bin=$(mktemp)
         if [ "$already_prompted" = "1" ]; then
+            # shellcheck disable=SC2016
             printf '#!/bin/sh\nif [ "$2" = "--check-prompted" ]; then exit 0; fi\necho "$*" >> "%s"\n' "$log_file" > "$fake_bin"
         else
+            # shellcheck disable=SC2016
             printf '#!/bin/sh\nif [ "$2" = "--check-prompted" ]; then exit 1; fi\necho "$*" >> "%s"\n' "$log_file" > "$fake_bin"
         fi
         chmod +x "$fake_bin"
