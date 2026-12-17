@@ -109,7 +109,7 @@ pub(crate) use network_bridge::p2p_protoc::tests::{collect_rs_files, strip_cfg_t
 pub use network_bridge::{EventLoopExitReason, NetworkStats, reset_channel_id_counter};
 
 use crate::topology::rate::Rate;
-use crate::transport::{TransportKeypair, TransportPublicKey};
+use crate::transport::{PublicKeyTextError, TransportKeypair, TransportPublicKey};
 pub(crate) use op_state_manager::OpManager;
 #[cfg(test)]
 pub(crate) use op_state_manager::test_support as op_state_manager_test_support;
@@ -806,7 +806,7 @@ impl NodeConfig {
             // come from a remote index and a cache, so one bad entry (a key the
             // index lists before it serves it, a truncated download) must not
             // stop the node bootstrapping through the other gateways.
-            let mut key_bytes = None;
+            let mut parsed_key = None;
             for attempt in 0..10 {
                 let buf = match std::fs::read_to_string(public_key_path) {
                     Ok(buf) => buf,
@@ -847,20 +847,20 @@ impl NodeConfig {
                     }
                 }
 
-                match hex::decode(buf) {
-                    Ok(bytes) if bytes.len() == 32 => {
-                        key_bytes = Some(bytes);
+                // Hex (what every release writes) or base58.
+                match TransportPublicKey::from_text(buf) {
+                    Ok(key) => {
+                        parsed_key = Some(key);
                     }
-                    Ok(bytes) => {
+                    Err(PublicKeyTextError::Length(len)) => {
                         tracing::warn!(
                             public_key_path = ?public_key_path,
                             address = ?address,
                             "Skipping gateway with invalid public key length {} (expected 32)",
-                            bytes.len()
+                            len
                         );
                         skipped_reasons.push(format!(
-                            "{address:?}: invalid gateway pubkey length {} (expected 32) from {public_key_path:?}",
-                            bytes.len()
+                            "{address:?}: invalid gateway pubkey length {len} (expected 32) from {public_key_path:?}"
                         ));
                     }
                     Err(e) => {
@@ -868,23 +868,20 @@ impl NodeConfig {
                             public_key_path = ?public_key_path,
                             address = ?address,
                             error = %e,
-                            "Skipping gateway whose public key is not valid hex"
+                            "Skipping gateway whose public key is neither hex nor base58"
                         );
                         skipped_reasons.push(format!(
-                            "{address:?}: failed to decode gateway pubkey hex from {public_key_path:?}: {e}"
+                            "{address:?}: failed to decode gateway pubkey from {public_key_path:?}: {e}"
                         ));
                     }
                 }
                 break;
             }
 
-            let key_bytes = match key_bytes {
-                Some(bytes) => bytes,
+            let transport_pub_key = match parsed_key {
+                Some(key) => key,
                 None => continue, // Skip this gateway
             };
-            let mut key_arr = [0u8; 32];
-            key_arr.copy_from_slice(&key_bytes);
-            let transport_pub_key = TransportPublicKey::from_bytes(key_arr);
 
             // Skip if this gateway's public key matches our own
             if &transport_pub_key == own_pub_key {
@@ -8282,7 +8279,7 @@ mod tests {
         for reason in [
             "invalid gateway pubkey length 31",
             "invalid gateway pubkey length 33",
-            "failed to decode gateway pubkey hex",
+            "failed to decode gateway pubkey from",
             "failed loading gateway pubkey",
         ] {
             assert!(msg.contains(reason), "missing {reason:?} in: {msg}");
@@ -8292,6 +8289,65 @@ mod tests {
             .await
             .expect("a gateway with no usable bootstrap peer must still start");
         assert!(gateway.gateways.is_empty());
+    }
+
+    /// A gateway key file in base58 is used just like a hex one, and a hex
+    /// file as older releases wrote it (here uppercase with a trailing
+    /// newline) still loads, so a new node reads every existing key file.
+    #[tokio::test]
+    async fn gateway_key_file_in_base58_or_legacy_hex_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let b58_key = TransportKeypair::new().public().clone();
+        let hex_key = TransportKeypair::new().public().clone();
+        let b58_path = dir.path().join("b58.pub");
+        std::fs::write(&b58_path, bs58::encode(b58_key.as_bytes()).into_string()).unwrap();
+        let hex_path = dir.path().join("hex.pub");
+        std::fs::write(
+            &hex_path,
+            format!("{}\n", hex::encode_upper(hex_key.as_bytes())),
+        )
+        .unwrap();
+
+        let gw = |addr: &str, key: &std::path::PathBuf| GatewayConfig {
+            address: Address::HostAddress(addr.parse().unwrap()),
+            public_key_path: key.clone(),
+            location: None,
+            native: false,
+        };
+        let mut config = crate::config::ConfigArgs {
+            id: Some("base58-or-hex-gateway-key".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        }
+        .build()
+        .await
+        .expect("build Config");
+        config.gateways = vec![
+            gw("127.0.0.1:31337", &b58_path),
+            gw("127.0.0.2:31337", &hex_path),
+        ];
+        config.is_gateway = false;
+        let node_config = NodeConfig::new(config)
+            .await
+            .expect("both gateway keys are usable");
+
+        let loaded = node_config
+            .gateways
+            .iter()
+            .map(|gw| {
+                (
+                    gw.peer_key_location.socket_addr(),
+                    gw.peer_key_location.pub_key().clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            loaded,
+            vec![
+                (Some("127.0.0.1:31337".parse().unwrap()), b58_key),
+                (Some("127.0.0.2:31337".parse().unwrap()), hex_key),
+            ]
+        );
     }
 
     /// A gateway key that stays in the legacy RSA PEM format is skipped like
