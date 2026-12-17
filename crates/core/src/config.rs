@@ -111,8 +111,8 @@ const APPLICATION: &str = "Freenet";
 
 const FREENET_GATEWAYS_INDEX: &str = "https://freenet.org/keys/gateways.toml";
 
-/// Official gateways compiled into the binary as `("host:port", hex X25519
-/// public key)`, mirroring [`FREENET_GATEWAYS_INDEX`]. The address is spelled
+/// Official gateways compiled into the binary as `("host:port", X25519 public
+/// key)` (hex or base58; the shipped entries are hex), mirroring [`FREENET_GATEWAYS_INDEX`]. The address is spelled
 /// exactly as the index spells it (`hostname = "..."`), because entries are
 /// deduplicated against the cached index by [`Address`] equality and
 /// `Address::Hostname` never equals the same gateway as `Address::Host`.
@@ -4601,7 +4601,8 @@ pub struct InlineGwConfig {
     /// Address of the gateway.
     pub address: SocketAddr,
 
-    /// Path to the public key of the gateway (hex-encoded X25519 key).
+    /// Path to the public key of the gateway (an X25519 key as 64 hex
+    /// characters or base58, see [`TransportPublicKey::from_text`]).
     ///
     /// Deliberately NO `public-key` alias, unlike [`GatewayConfig`]: this is
     /// the hidden `--gateways` JSON flag, emitted only by test harnesses, so a
@@ -7543,7 +7544,10 @@ pub struct GatewayConfig {
     /// Address of the gateway. It can be either a hostname or an IP address and port.
     pub address: Address,
 
-    /// Path to the public key of the gateway (hex-encoded X25519 key).
+    /// Path to the public key of the gateway: an X25519 key as 64 hex
+    /// characters or base58 (see [`TransportPublicKey::from_text`]). Files the
+    /// node writes, and the published index key files, are hex, which every
+    /// release reads.
     #[serde(rename = "public_key", alias = "public-key")]
     pub public_key_path: PathBuf,
 
@@ -17227,8 +17231,11 @@ shutdown-drain-secs = 42
     #[test]
     fn parse_gateway_rejects_base58_key_of_wrong_length() {
         let tmp_dir = tempfile::tempdir().unwrap();
-        for len in [31usize, 33] {
-            let key_b58 = bs58::encode(vec![7u8; len]).into_string();
+        // 32 zero bytes then 0xff is 34 base58 characters, inside the
+        // 44-character bound that a plain 33-byte value would exceed.
+        let thirty_three = [[0u8; 32].as_slice(), &[0xff]].concat();
+        for (len, bytes) in [(31usize, vec![7u8; 31]), (33, thirty_three)] {
+            let key_b58 = bs58::encode(bytes).into_string();
             let err = parse_gateway(&format!("192.168.1.1:31337,{key_b58}"), tmp_dir.path())
                 .expect_err("a key that is not 32 bytes must be refused");
             assert!(
@@ -18286,9 +18293,8 @@ shutdown-drain-secs = 42
     fn fallback_gateways_are_well_formed() {
         assert!(!FALLBACK_GATEWAYS.is_empty());
         let mut seen = HashSet::new();
-        for (hostname, key_hex) in FALLBACK_GATEWAYS {
-            let bytes = hex::decode(key_hex).unwrap_or_else(|e| panic!("{hostname}: {e}"));
-            assert_eq!(bytes.len(), 32, "{hostname}: key must be 32 bytes");
+        for (hostname, key_text) in FALLBACK_GATEWAYS {
+            TransportPublicKey::from_text(key_text).unwrap_or_else(|e| panic!("{hostname}: {e}"));
             let (host, port) = hostname
                 .rsplit_once(':')
                 .unwrap_or_else(|| panic!("{hostname}: expected host:port"));

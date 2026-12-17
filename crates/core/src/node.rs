@@ -798,7 +798,7 @@ impl NodeConfig {
                 native,
             } = gw;
 
-            // Wait for the public key file to be in X25519 hex format.
+            // Wait for the public key file to hold an X25519 key (hex or base58).
             // The gateway may still be initializing and converting from RSA PEM.
             //
             // A key that is missing, unreadable, or malformed skips THIS

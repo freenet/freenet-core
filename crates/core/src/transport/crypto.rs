@@ -263,10 +263,19 @@ impl TransportPublicKey {
     /// bytes, otherwise the hex or base58 decoding error.
     pub(crate) fn from_text(text: &str) -> Result<Self, PublicKeyTextError> {
         let text = text.trim();
+        let all_hex_digits = !text.is_empty() && text.bytes().all(|b| b.is_ascii_hexdigit());
         let bytes = if text.len() == 64 {
             hex::decode(text)?
+        } else if text.len() > MAX_BASE58_KEY_CHARS {
+            // Too long to be base58 of 32 bytes. Base58 decoding is quadratic
+            // in the input length and the text can be a downloaded index key,
+            // so it is never attempted here; hex decoding is linear and keeps
+            // the length error a truncated or padded hex key always gave.
+            if !all_hex_digits {
+                return Err(PublicKeyTextError::TextLength(text.len()));
+            }
+            hex::decode(text)?
         } else {
-            let all_hex_digits = !text.is_empty() && text.bytes().all(|b| b.is_ascii_hexdigit());
             match bs58::decode(text).into_vec() {
                 Ok(bytes) if bytes.len() == 32 => bytes,
                 // Hex of the wrong length (a truncated key file) reports the
@@ -284,11 +293,19 @@ impl TransportPublicKey {
     }
 }
 
+/// The longest base58 encoding of 32 bytes (`[0xff; 32]`); a key in base58 is
+/// never longer.
+const MAX_BASE58_KEY_CHARS: usize = 44;
+
 /// Why [`TransportPublicKey::from_text`] refused a key.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PublicKeyTextError {
     #[error("invalid public key length {0} (expected 32 bytes)")]
     Length(usize),
+    #[error(
+        "public key text is {0} characters (expected 64 hex characters or at most 44 base58 characters)"
+    )]
+    TextLength(usize),
     #[error("public key is not valid hex: {0}")]
     Hex(#[from] hex::FromHexError),
     #[error("public key is neither 64 hex characters nor base58: {0}")]
@@ -770,13 +787,38 @@ mod crypto_tests {
             Length(31)
         ));
         assert!(matches!(
-            decode(&bs58::encode([7u8; 33]).into_string()),
+            // 32 zero bytes then 0xff: 34 base58 characters, not all hex digits.
+            decode(&bs58::encode([[0u8; 32].as_slice(), &[0xff]].concat()).into_string()),
             Length(33)
         ));
         assert!(matches!(decode(&"z".repeat(64)), Hex(_)));
         assert!(matches!(decode("abc"), Hex(_)));
         assert!(matches!(decode("zz-not-a-key"), Base58(_)));
         assert!(matches!(decode("-----BEGIN PUBLIC KEY-----"), Base58(_)));
+    }
+
+    /// 44 characters is the longest base58 a 32-byte key has, and text longer
+    /// than that is refused without a base58 decode (quadratic in the length,
+    /// and the text can be a downloaded index key). A long all-hex text still
+    /// reports the length its hex encodes, as before base58 was accepted.
+    #[test]
+    fn public_key_from_text_bounds_base58_length() {
+        use PublicKeyTextError::{Length, TextLength};
+        assert_eq!(
+            bs58::encode([0xffu8; 32]).into_string().len(),
+            MAX_BASE58_KEY_CHARS
+        );
+        // One character past the bound.
+        let b58_45 = bs58::encode([7u8; 33]).into_string();
+        assert_eq!(b58_45.len(), 45);
+        let decode = |text: &str| TransportPublicKey::from_text(text).unwrap_err();
+        assert!(matches!(decode(&b58_45), TextLength(45)));
+        // A megabyte of valid base58 alphabet is refused promptly.
+        let huge = "z".repeat(1 << 20);
+        let started = std::time::Instant::now();
+        assert!(matches!(decode(&huge), TextLength(n) if n == huge.len()));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(matches!(decode(&hex::encode([7u8; 4096])), Length(4096)));
     }
 }
 
