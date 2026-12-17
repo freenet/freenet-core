@@ -19,9 +19,10 @@ use super::open_url_in_browser;
 // First-run marker helpers + dashboard reachability probe live in the parent
 // `service` module; the first-run onboarding opener below references them.
 use super::{
-    SENTINEL_RESTART, SENTINEL_STOP, WRAPPER_EXIT_ALREADY_RUNNING, WRAPPER_EXIT_UPDATE_NEEDED,
-    WRAPPER_INITIAL_BACKOFF_SECS, WRAPPER_MAX_BACKOFF_SECS, WRAPPER_MAX_CONSECUTIVE_FAILURES,
-    WRAPPER_MAX_PORT_CONFLICT_KILLS, WRAPPER_MIN_HEALTHY_RUNTIME_SECS,
+    SENTINEL_RESTART, SENTINEL_STOP, WRAPPER_EXIT_ALREADY_RUNNING, WRAPPER_EXIT_PORT_IN_USE,
+    WRAPPER_EXIT_UPDATE_NEEDED, WRAPPER_INITIAL_BACKOFF_SECS, WRAPPER_MAX_BACKOFF_SECS,
+    WRAPPER_MAX_CONSECUTIVE_FAILURES, WRAPPER_MAX_PORT_CONFLICT_KILLS,
+    WRAPPER_MIN_HEALTHY_RUNTIME_SECS,
 };
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use super::{
@@ -278,6 +279,7 @@ pub(super) fn crash_update_wanted(
     consecutive_failures: u32,
 ) -> bool {
     exit_code != WRAPPER_EXIT_UPDATE_NEEDED
+        && exit_code != WRAPPER_EXIT_PORT_IN_USE
         && !is_port_conflict
         && !probation_crash
         && crash_update_due(consecutive_failures)
@@ -472,6 +474,7 @@ pub(super) fn is_probation_crash(
 ) -> bool {
     exit_code != 0
         && exit_code != WRAPPER_EXIT_ALREADY_RUNNING
+        && exit_code != WRAPPER_EXIT_PORT_IN_USE
         && exit_code != WRAPPER_EXIT_UPDATE_NEEDED
         && !is_port_conflict
         && probation_live
@@ -581,6 +584,22 @@ pub(super) fn next_wrapper_action(
             };
             state.stuck_just_crossed = state.record_failure_signature(sig);
             WrapperAction::Exit
+        }
+        code if code == WRAPPER_EXIT_PORT_IN_USE => {
+            // Another (non-Freenet) program holds the dashboard/client API port.
+            // Never kill stale Freenet processes (the holder is not Freenet) and
+            // never run freenet update; record the stuck signature and back off
+            // so the node recovers if the user stops that program.
+            let sig = FailureSignature {
+                exit_code,
+                is_port_conflict: true,
+            };
+            state.stuck_just_crossed = state.record_failure_signature(sig);
+            state.consecutive_failures += 1;
+            state.port_conflict_kills = 0;
+            let secs = state.backoff_secs;
+            state.backoff_secs = (state.backoff_secs * 2).min(WRAPPER_MAX_BACKOFF_SECS);
+            WrapperAction::BackoffAndRelaunch { secs }
         }
         0 => {
             // Clean exit — the wrapper is making progress, so a later failure
@@ -2164,7 +2183,9 @@ pub(super) struct StuckWrapperStatus {
 
 impl StuckWrapperStatus {
     pub(super) fn new(exit_code: i32, is_port_conflict: bool, failure_count: u32) -> Self {
-        let cause = if is_port_conflict {
+        let cause = if exit_code == WRAPPER_EXIT_PORT_IN_USE {
+            format!("exit {exit_code}: the dashboard port is held by another (non-Freenet) program")
+        } else if is_port_conflict {
             // exit 43 / "address already in use" against a held port is the
             // #3967 stale-orphan signature.
             format!("exit {exit_code} — the dashboard port is held by another process")
@@ -2173,7 +2194,11 @@ impl StuckWrapperStatus {
         };
         let last_error =
             format!("Node failed {failure_count} times in a row with the same cause: {cause}.");
-        let recovery_hint = if is_port_conflict {
+        let recovery_hint = if exit_code == WRAPPER_EXIT_PORT_IN_USE {
+            "Another program is using Freenet's dashboard port. \
+             Stop that program or configure Freenet to use a different port with --ws-api-port."
+                .to_string()
+        } else if is_port_conflict {
             "The background service looks stuck on an old process holding the port. \
              Recover with: freenet service stop && freenet service start \
              (or kill the stale 'freenet network' process holding the dashboard port)."
@@ -2186,7 +2211,7 @@ impl StuckWrapperStatus {
         };
         Self {
             exit_code,
-            is_port_conflict,
+            is_port_conflict: is_port_conflict || exit_code == WRAPPER_EXIT_PORT_IN_USE,
             failure_count,
             last_error,
             recovery_hint,

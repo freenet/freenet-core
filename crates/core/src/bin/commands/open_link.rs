@@ -425,7 +425,10 @@ fn freenet_answers_on(port: u16) -> bool {
 }
 
 /// Pure check of a raw HTTP response to `GET /v1/version`.
-fn looks_like_freenet_version_response(response: &str) -> bool {
+///
+/// Shared by `open_link` and startup port-conflict classification (`bin/freenet.rs`)
+/// so both agree on what counts as a live Freenet client API response.
+pub(crate) fn looks_like_freenet_version_response(response: &str) -> bool {
     let Some((head, body)) = response.split_once("\r\n\r\n") else {
         return false;
     };
@@ -437,7 +440,7 @@ fn looks_like_freenet_version_response(response: &str) -> bool {
         && serde_json::from_str::<serde_json::Value>(body.trim())
             .ok()
             .and_then(|v| v.get("version")?.as_str().map(str::to_owned))
-            .is_some()
+            .is_some_and(|v| !v.is_empty())
 }
 
 // ── Opening things ──────────────────────────────────────────────────────────
@@ -1187,6 +1190,9 @@ mod tests {
         ));
         assert!(!looks_like_freenet_version_response(
             "HTTP/1.1 200 OK\r\n\r\n{\"version\":1}"
+        ));
+        assert!(!looks_like_freenet_version_response(
+            "HTTP/1.1 200 OK\r\n\r\n{\"version\":\"\"}"
         ));
         assert!(!looks_like_freenet_version_response("garbage"));
     }

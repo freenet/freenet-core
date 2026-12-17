@@ -1959,6 +1959,11 @@ pub(crate) fn classify_stop(status: &str) -> StopClass {
         // under the in-process wrapper, see the module docs), it takes the
         // ordinary update flow.
         "46" => StopClass::NotCrash,
+        // 47 = EXIT_CODE_PORT_IN_USE: the client API port is held by another
+        // (non-Freenet) program on the host. Not a crash of this release: an
+        // environment port conflict would otherwise roll back and pin a good
+        // release during probation.
+        "47" => StopClass::NotCrash,
         // 45 (fast crash), 1, 101, 134/137/139, signal names (SEGV/ABRT/KILL),
         // or any other/unrecognized status -> a crash.
         _ => StopClass::Crash,
@@ -2557,7 +2562,21 @@ pub(crate) mod tests {
         );
         // It must stay distinct from every other node and updater code, so
         // no supervisor branch meant for one of those catches it.
-        for taken in [0, 1, 2, 42, 43, 44, 45, 101] {
+        for taken in [0, 1, 2, 42, 43, 44, 45, 47, 101] {
+            assert_ne!(code, taken);
+        }
+    }
+
+    #[test]
+    fn port_in_use_is_not_a_crash() {
+        let code = super::super::auto_update::EXIT_CODE_PORT_IN_USE;
+        assert_eq!(code, 47);
+        assert_eq!(
+            classify_stop(&code.to_string()),
+            StopClass::NotCrash,
+            "exit {code}"
+        );
+        for taken in [0, 1, 2, 42, 43, 44, 45, 46, 101] {
             assert_ne!(code, taken);
         }
     }
@@ -2565,7 +2584,7 @@ pub(crate) mod tests {
     #[test]
     fn classify_stop_crash_vs_not() {
         // Clean / voluntary-update / already-running: never a crash.
-        for s in ["0", "2", "42", "43", "44", "46", " 42 ", "0\n"] {
+        for s in ["0", "2", "42", "43", "44", "46", "47", " 42 ", "0\n"] {
             assert_eq!(classify_stop(s), StopClass::NotCrash, "status {s:?}");
         }
         // Fast crash, panics, signals (numeric and name), early errors, unknown.

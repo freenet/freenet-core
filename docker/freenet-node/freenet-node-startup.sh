@@ -183,10 +183,11 @@ update_after_exit() {
     # name silently overwrote it.
     stop_status="$1"
     case "$stop_status" in
-        0 | 43)
-            # Same skip set as the unit's ExecStopPost. 0 is a clean stop and 43
-            # is "another instance already holds the port", neither of which an
-            # update would fix.
+        0 | 43 | 47)
+            # Same skip set as the unit's ExecStopPost. 0 is a clean stop, 43 is
+            # "another instance already holds the port", and 47 is "another
+            # (non-Freenet) process holds the port", none of which an update
+            # would fix.
             return 0
             ;;
     esac
@@ -467,6 +468,12 @@ while :; do
             # restarting would loop forever without ever making progress.
             log "another Freenet instance is already running (exit 43); stopping"
             exit 43
+            ;;
+        47)
+            # RestartPreventExitStatus=47. Another (non-Freenet) process holds
+            # the client API port, so restarting or updating cannot fix it.
+            log "client API port is held by another process (exit 47); stopping"
+            exit 47
             ;;
         42)
             log "update available (exit 42) after ${ran_for}s"

@@ -423,6 +423,18 @@ while true; do
         fi
         log_event "Another instance (current version) is already running, exiting cleanly"
         exit 0
+    elif [ $EXIT_CODE -eq {port_in_use} ]; then
+        # Another (non-Freenet) process holds the dashboard/client API port.
+        # Do NOT pkill Freenet or run freenet update (neither can dislodge an
+        # unrelated program); back off so the node recovers if the user stops
+        # that program, and give up after MAX_CONSECUTIVE_FAILURES.
+        CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
+        give_up_if_failing
+        PORT_CONFLICT_KILLS=0
+        log_event "Dashboard port is already in use by another process (exit $EXIT_CODE); stop that process or configure --ws-api-port. Backing off $BACKOFF seconds..."
+        sleep $BACKOFF
+        BACKOFF=$((BACKOFF * 2))
+        [ $BACKOFF -gt $MAX_BACKOFF ] && BACKOFF=$MAX_BACKOFF
     elif [ $EXIT_CODE -eq 0 ]; then
         log_event "Normal shutdown"
         exit 0
@@ -467,6 +479,7 @@ while true; do
 done
 "#,
         binary = binary_path.display(),
+        port_in_use = super::super::auto_update::EXIT_CODE_PORT_IN_USE,
         supervised_env = super::super::auto_update::SUPERVISED_ENV_VAR,
         fast_crash_marker = super::super::auto_update::SYSTEMD_FAST_CRASH_ENV_VAR,
         post_stop_env = super::super::rollback::POST_STOP_EXIT_CODE_ENV_VAR,
@@ -1379,6 +1392,65 @@ mod tests {
             h.sleeps(),
             vec![2],
             "successful update/rollback on exit 45 must restart promptly after 2s"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn macos_wrapper_exit_47_backs_off_without_pkill_or_update() {
+        let port_in_use = super::super::super::auto_update::EXIT_CODE_PORT_IN_USE;
+        // Emit "already in use" to stderr so that if exit 47 ever fell through
+        // to the generic `else` arm, the wrapper would hit the pkill branch.
+        let fake = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = network ]; then\n\
+                 echo run >> \"$TEST_RUNS_LOG\"\n\
+                 echo 'Error: Port 7509 (127.0.0.1:7509) is already in use by another process.' >&2\n\
+                 exit {port_in_use}\n\
+             elif [ \"$1\" = update ]; then\n\
+                 echo update >> \"$TEST_UPDATES_LOG\"\n\
+                 exit 0\n\
+             fi\n\
+             exit 0\n"
+        );
+        let h = WrapperHarness::new(&fake, 1);
+        let status = h.run();
+        assert!(
+            status.success(),
+            "wrapper gives up cleanly after max failures"
+        );
+        assert_eq!(
+            h.run_lines().len(),
+            50,
+            "wrapper must stop after MAX_CONSECUTIVE_FAILURES (50) on repeated exit 47"
+        );
+        assert!(
+            h.update_lines().is_empty(),
+            "exit 47 must never invoke freenet update"
+        );
+        let sleeps = h.sleeps();
+        assert_eq!(sleeps.len(), 49);
+        assert_eq!(
+            &sleeps[..3],
+            &[10, 20, 40],
+            "exit 47 must back off exponentially"
+        );
+        assert!(
+            !sleeps.contains(&2),
+            "exit 47 must never enter the 2s pkill retry branch: {sleeps:?}"
+        );
+        let events = h.events();
+        assert!(
+            events.contains("Dashboard port is already in use by another process"),
+            "expected non-Freenet port conflict log event: {events}"
+        );
+        assert!(
+            !events.contains("killing stale freenet process"),
+            "exit 47 must never run pkill against freenet: {events}"
+        );
+        assert!(
+            events.contains("Giving up after 50 consecutive failures"),
+            "wrapper must log give-up event: {events}"
         );
     }
 }

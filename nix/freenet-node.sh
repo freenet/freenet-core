@@ -640,6 +640,13 @@ while true; do
             echo "freenet-node: another Freenet instance is already holding the port; stopping and leaving the retry to the service manager."
             exit 0
             ;;
+        47)
+            # RestartPreventExitStatus=47 (kept out of SuccessExitStatus): a
+            # non-Freenet process holds the client API port. Running the updater
+            # cannot free that port, so exit 47 directly for the service manager.
+            echo "freenet-node: the client API port is held by another (non-Freenet) process (exit 47); stop that process or configure --ws-api-port." >&2
+            exit 47
+            ;;
         *)
             # Everything else -- panic (101), early-startup error (1), the
             # update-needed exit 42, and the signal-shaped statuses

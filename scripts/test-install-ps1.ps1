@@ -651,11 +651,11 @@ try {
         $dlOut = Join-Path $tempRoot "dl-test.bin"
         Invoke-DownloadFile -Uri "https://example.invalid/freenet.zip" -OutFile $dlOut
         Assert-Eq "Invoke-DownloadFile invokes Invoke-WebRequest once" 1 $script:iwrCalls
-        Assert-Eq "Invoke-DownloadFile sets ProgressPreference=SilentlyContinue inside Invoke-WebRequest" "SilentlyContinue" $script:iwrObservedProgress
+        Assert-Eq "Invoke-DownloadFile sets ProgressPreference=SilentlyContinue inside Invoke-WebRequest" "SilentlyContinue" ([string]$script:iwrObservedProgress)
         Assert-Eq "Invoke-DownloadFile passes -UseBasicParsing" $true $script:iwrObservedBasic
         Assert-Eq "Invoke-DownloadFile forwards Uri" "https://example.invalid/freenet.zip" $script:iwrObservedUri
         Assert-Eq "Invoke-DownloadFile forwards OutFile" $dlOut $script:iwrObservedOutFile
-        Assert-Eq "Invoke-DownloadFile does not leak ProgressPreference to caller" "Continue" $ProgressPreference
+        Assert-Eq "Invoke-DownloadFile does not leak ProgressPreference to caller" "Continue" ([string]$ProgressPreference)
     } finally {
         $ProgressPreference = $savedProgress
         Remove-Item Function:\Invoke-WebRequest -ErrorAction SilentlyContinue
@@ -675,8 +675,8 @@ try {
         $ProgressPreference = "Continue"
         $got = Get-LatestFreenetVersion -LatestUrl "http://127.0.0.1:$($srv.Port)/releases/latest" -ApiUrl "http://127.0.0.1:1/api"
         Assert-Eq "Get-LatestFreenetVersion fallback returns version" "0.2.178" $got
-        Assert-Eq "Get-LatestFreenetVersion sets ProgressPreference=SilentlyContinue for Invoke-RestMethod" "SilentlyContinue" $script:irmObservedProgress
-        Assert-Eq "Get-LatestFreenetVersion does not leak ProgressPreference to caller" "Continue" $ProgressPreference
+        Assert-Eq "Get-LatestFreenetVersion sets ProgressPreference=SilentlyContinue for Invoke-RestMethod" "SilentlyContinue" ([string]$script:irmObservedProgress)
+        Assert-Eq "Get-LatestFreenetVersion does not leak ProgressPreference to caller" "Continue" ([string]$ProgressPreference)
     } finally {
         $ProgressPreference = $savedProgress2
         Stop-OneShotHttpServer $srv

@@ -36,7 +36,8 @@ pub const EXIT_CODE_UPDATE_NEEDED: i32 = 42;
 /// `EXIT_CODE_ALREADY_UP_TO_DATE` (updater), 42 [`EXIT_CODE_UPDATE_NEEDED`]
 /// (also the fatal-listener and QUIC-restart exit), 43
 /// `EXIT_CODE_ALREADY_RUNNING`, 44 `EXIT_CODE_BUNDLE_UPDATE_STAGED` (updater),
-/// 45 the fast-crash code (`p2p_impl`).
+/// 45 the fast-crash code (`p2p_impl`), 46 [`EXIT_CODE_UPDATE_TASK_ENDED`],
+/// 47 [`EXIT_CODE_PORT_IN_USE`].
 ///
 /// It has its own code for two reasons:
 /// - It must restart the node under every supervisor. Exit 0 did not: launchd
@@ -76,6 +77,25 @@ pub const EXIT_CODE_UPDATE_NEEDED: i32 = 42;
 /// failure; that list does not change the start limit, which counts every
 /// start.
 pub const EXIT_CODE_UPDATE_TASK_ENDED: i32 = 46;
+
+/// Exit code when the WS/dashboard API port is held by a **non-Freenet**
+/// process (or a client API bind conflict occurs on either the primary or
+/// dual-stack companion address).
+///
+/// Distinct from `EXIT_CODE_ALREADY_RUNNING` (43) and generic crash (1):
+/// - Interactive users see a non-zero exit with an actionable `--ws-api-port`
+///   message instead of a false "already running" notice.
+/// - `rollback::classify_stop` treats 47 as `NotCrash` so an external program
+///   holding the port during post-update probation never rolls back and pins a
+///   good Freenet release.
+/// - systemd skips `ExecStopPost` (`0|43|47`), prevents restart loops
+///   (`RestartPreventExitStatus=43 47`), and keeps 47 out of
+///   `SuccessExitStatus` so the failure stays visible in `systemctl status`.
+/// - The macOS launchd script and the in-process wrapper never run
+///   `pkill` / `kill_stale_freenet_processes` or `freenet update` on 47; they
+///   back off with a message pointing at the conflicting non-Freenet program.
+/// - The Nix and Docker wrappers skip `freenet update` and exit 47.
+pub const EXIT_CODE_PORT_IN_USE: i32 = 47;
 
 /// Environment variable set by every Freenet supervisor (systemd unit, macOS
 /// launchd wrapper script, and the Windows/Linux in-process `service

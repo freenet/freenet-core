@@ -1246,6 +1246,69 @@ mod tests {
             !html.contains("Failed attempts are normal"),
             "must not say 'Failed attempts are normal' while showing firewall warning"
         );
+
+        // Even with some NAT successes (not looks_blocked), persisting
+        // gateway-only warning must still suppress "Failed attempts are normal"
+        // and keep failures prominent.
+        let mut snap = base_snapshot();
+        snap.open_connections = 1;
+        snap.health = HealthLevel::Degraded;
+        snap.gateway_only_persisting = true;
+        snap.nat_stats.attempts = 4;
+        snap.nat_stats.successes = 2;
+        snap.failures.push(FailureSnapshot {
+            address: "5.6.7.8:5678".parse().unwrap(),
+            reason_html: "timeout".to_string(),
+        });
+        let html = build_status_card(&Some(snap));
+        assert!(html.contains(r#"class="diagnostics""#));
+        assert!(!html.contains("diagnostics-muted"));
+        assert!(!html.contains("(normal)"));
+        assert!(!html.contains("Failed attempts are normal"));
+
+        // Positive control: a healthy connected node (not gateway-only, not
+        // NAT-blocked) MUST still demote occasional failures with "(normal)"
+        // and show "Failed attempts are normal".
+        let mut snap = base_snapshot();
+        snap.open_connections = 3;
+        snap.health = HealthLevel::Healthy;
+        snap.gateway_only_persisting = false;
+        snap.nat_stats.attempts = 4;
+        snap.nat_stats.successes = 2;
+        snap.failures.push(FailureSnapshot {
+            address: "5.6.7.8:5678".parse().unwrap(),
+            reason_html: "timeout".to_string(),
+        });
+        let html = build_status_card(&Some(snap));
+        assert!(
+            html.contains(r#"class="diagnostics-muted""#),
+            "healthy connected node should still demote routine failures"
+        );
+        assert!(
+            html.contains("(normal)"),
+            "healthy connected node should still mark routine failures '(normal)'"
+        );
+        assert!(
+            html.contains("Failed attempts are normal"),
+            "healthy connected node with partial NAT failures should still show reassurance"
+        );
+
+        // Disconnected node (open_connections == 0) with failures must keep the
+        // attempts counter line inside the prominent diagnostics box.
+        let mut snap = base_snapshot();
+        snap.open_connections = 0;
+        snap.connection_attempts = 5;
+        snap.elapsed_secs = 12;
+        snap.failures.push(FailureSnapshot {
+            address: "5.6.7.8:5678".parse().unwrap(),
+            reason_html: "timeout".to_string(),
+        });
+        let html = build_status_card(&Some(snap));
+        assert!(html.contains(r#"class="diagnostics""#));
+        assert!(
+            html.contains("Attempted 5 connection(s)"),
+            "disconnected node must retain attempts summary line"
+        );
     }
 
     #[test]

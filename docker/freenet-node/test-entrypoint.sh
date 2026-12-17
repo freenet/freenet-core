@@ -329,6 +329,10 @@ update_after_exit 43
 check "no update on exit 43 (already running)" "" "$(cat "$STATE/update.log")"
 
 reset_state
+update_after_exit 47
+check "no update on exit 47 (port held by non-Freenet process)" "" "$(cat "$STATE/update.log")"
+
+reset_state
 update_after_exit 42
 check "update runs on exit 42, with the status forwarded" \
     "update post_stop=42" "$(cat "$STATE/update.log")"
@@ -407,6 +411,13 @@ printf '43\n' > "$STATE/exit-codes"
 check "exit 43 stops rather than restarting" 43 "$(run_entrypoint)"
 check "exit 43 attempts no update" "" "$(cat "$STATE/update.log")"
 check "exit 43 starts the node exactly once" \
+    1 "$(grep -c '^network ' "$STATE/network.log")"
+
+fresh_run
+printf '47\n' > "$STATE/exit-codes"
+check "exit 47 stops rather than restarting" 47 "$(run_entrypoint)"
+check "exit 47 attempts no update" "" "$(cat "$STATE/update.log")"
+check "exit 47 starts the node exactly once" \
     1 "$(grep -c '^network ' "$STATE/network.log")"
 
 # The case this whole image exists for: an available update must be applied

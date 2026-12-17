@@ -228,6 +228,7 @@ impl ServiceCommand {
 /// Exit codes from the freenet binary that we handle specially.
 const WRAPPER_EXIT_UPDATE_NEEDED: i32 = 42;
 const WRAPPER_EXIT_ALREADY_RUNNING: i32 = 43;
+const WRAPPER_EXIT_PORT_IN_USE: i32 = super::auto_update::EXIT_CODE_PORT_IN_USE;
 
 /// Internal sentinel exit codes used by the wrapper loop (never from the child).
 /// Restart: skip exit-code handling and relaunch immediately.
@@ -1885,7 +1886,7 @@ mod tests {
         // SuccessExitStatus still count toward StartLimitBurst. A `case` (not
         // `&&`/`||`) avoids shell-precedence pitfalls.
         assert!(
-            service_content.contains("case \"$$EXIT_STATUS\" in 0|43) ;; *)")
+            service_content.contains("case \"$$EXIT_STATUS\" in 0|43|47) ;; *)")
                 && service_content.contains("update --quiet"),
             "ExecStopPost must run `freenet update` for any non-graceful exit via a \
              case that skips 0 and 43 (#4073 broadened crash coverage; #4551). Since \
@@ -1915,7 +1916,8 @@ mod tests {
         assert!(service_content.contains("SuccessExitStatus=42 43"));
 
         // Verify exit code 43 prevents restart (another instance already running)
-        assert!(service_content.contains("RestartPreventExitStatus=43"));
+        assert!(service_content.contains("RestartPreventExitStatus=43 47"));
+        assert!(!service_content.contains("SuccessExitStatus=42 43 47"));
 
         // Regression for #3967: orphan self-heal pre-flight. Because
         // RestartPreventExitStatus=43 blocks restart on exit 43, the
@@ -1993,7 +1995,7 @@ mod tests {
         // exit (every status except 0 and 43, and since #5227 except a deliberate
         // stop identified by $SERVICE_RESULT) — system unit too.
         assert!(
-            service_content.contains("case \"$$EXIT_STATUS\" in 0|43) ;; *)")
+            service_content.contains("case \"$$EXIT_STATUS\" in 0|43|47) ;; *)")
                 && service_content.contains("update --quiet"),
             "ExecStopPost must run `freenet update` for any non-graceful exit via a \
              case that skips 0 and 43 (#4073 broadened crash coverage; #4551). Since \
@@ -2020,7 +2022,8 @@ mod tests {
         assert!(service_content.contains("SuccessExitStatus=42 43"));
 
         // Verify exit code 43 prevents restart (another instance already running)
-        assert!(service_content.contains("RestartPreventExitStatus=43"));
+        assert!(service_content.contains("RestartPreventExitStatus=43 47"));
+        assert!(!service_content.contains("SuccessExitStatus=42 43 47"));
 
         // Regression for #3967: orphan self-heal pre-flight (system unit).
         assert!(
@@ -4268,7 +4271,12 @@ echo "RC=$?"
     /// any other exit does only while an unexpired marker exists.
     #[test]
     fn probation_crash_gate_needs_a_crash_exit_and_a_live_marker() {
-        for code in [0, WRAPPER_EXIT_UPDATE_NEEDED, WRAPPER_EXIT_ALREADY_RUNNING] {
+        for code in [
+            0,
+            WRAPPER_EXIT_UPDATE_NEEDED,
+            WRAPPER_EXIT_ALREADY_RUNNING,
+            WRAPPER_EXIT_PORT_IN_USE,
+        ] {
             assert!(!is_probation_crash(code, false, true), "exit {code}");
         }
         assert!(!is_probation_crash(1, true, true), "port conflict");
@@ -4900,6 +4908,43 @@ echo "RC=$?"
         assert!(!crash.is_port_conflict);
         assert!(crash.last_error.contains("exit 101"));
         assert!(crash.recovery_hint.contains("crashing"));
+
+        let ext_port = StuckWrapperStatus::new(WRAPPER_EXIT_PORT_IN_USE, false, 3);
+        assert!(ext_port.is_port_conflict);
+        assert!(ext_port.last_error.contains("non-Freenet"));
+        assert!(ext_port.recovery_hint.contains("--ws-api-port"));
+        assert!(!ext_port.recovery_hint.contains("kill the stale"));
+    }
+
+    #[test]
+    fn test_wrapper_exit_port_in_use_backs_off_without_kill_update_or_probation() {
+        assert!(!is_probation_crash(WRAPPER_EXIT_PORT_IN_USE, false, true));
+        assert!(!is_probation_crash(WRAPPER_EXIT_PORT_IN_USE, true, true));
+        assert!(!crash_update_wanted(
+            WRAPPER_EXIT_PORT_IN_USE,
+            false,
+            false,
+            3
+        ));
+        assert!(!crash_update_wanted(
+            WRAPPER_EXIT_PORT_IN_USE,
+            true,
+            false,
+            3
+        ));
+
+        let mut state = WrapperState::new();
+        // Even if stderr also contained "already in use", exit 47 must NOT
+        // return KillAndRetry (the holder is not Freenet).
+        let a1 = next_wrapper_action(&mut state, WRAPPER_EXIT_PORT_IN_USE, true, None);
+        assert!(matches!(a1, WrapperAction::BackoffAndRelaunch { secs } if secs > 0));
+        assert_eq!(state.port_conflict_kills, 0);
+        assert_eq!(state.consecutive_failures, 1);
+
+        let a2 = next_wrapper_action(&mut state, WRAPPER_EXIT_PORT_IN_USE, true, None);
+        assert!(matches!(a2, WrapperAction::BackoffAndRelaunch { .. }));
+        assert_eq!(state.port_conflict_kills, 0);
+        assert_eq!(state.consecutive_failures, 2);
     }
 
     #[test]

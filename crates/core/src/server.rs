@@ -216,6 +216,56 @@ impl std::fmt::Debug for HostCallbackResult {
 /// Returns `None` for any specific (non-wildcard, non-loopback) address: an
 /// operator who binds the API to a particular interface IP gets exactly that
 /// one socket, with no companion in the other family.
+/// Typed error attached as the inner source of an `io::Error` when binding the
+/// HTTP/WebSocket client API fails because the port is already occupied (on
+/// either the primary or dual-stack companion address).
+///
+/// `bin/freenet.rs` inspects `anyhow::Error::chain()` for this marker so a
+/// bind conflict that slipped past the preflight probe still exits with
+/// `EXIT_CODE_PORT_IN_USE` (47) instead of a generic crash (1).
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct ClientApiPortInUse {
+    message: String,
+}
+
+impl ClientApiPortInUse {
+    /// Returns `true` if `err` (or any cause in its `anyhow::Error::chain()`)
+    /// is a [`ClientApiPortInUse`] directly or wrapped inside a `std::io::Error`
+    /// payload (`std::io::Error::source()` delegates past its custom inner error,
+    /// so a plain `downcast_ref::<ClientApiPortInUse>()` on `chain()` misses it).
+    pub fn is_in_chain(err: &anyhow::Error) -> bool {
+        err.chain().any(|cause| {
+            cause.downcast_ref::<Self>().is_some()
+                || cause
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::get_ref)
+                    .is_some_and(|inner| inner.downcast_ref::<Self>().is_some())
+        })
+    }
+}
+
+/// Whether a `bind()` error indicates the client API port is already occupied
+/// by another listener rather than an unsupported/unavailable address family.
+///
+/// On Windows, `WSAEACCES` (`ErrorKind::PermissionDenied`) is returned when
+/// another process holds the port with `SO_EXCLUSIVEADDRUSE` or when the port
+/// falls in an excluded port range, so it is treated as a bind conflict there.
+/// On Unix, `EACCES` on a low port is a privilege error, not a port conflict.
+fn is_port_conflict_io_error(e: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        e.kind() == std::io::ErrorKind::AddrInUse
+    }
+}
+
 pub fn companion_bind_addr(addr: IpAddr) -> Option<IpAddr> {
     match addr {
         IpAddr::V6(v6) if v6 == Ipv6Addr::UNSPECIFIED => Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
@@ -239,8 +289,6 @@ fn bind_tcp_listener(
             tokio::net::TcpListener::from_std(std_listener)
         }
         None => {
-            // Use SO_REUSEADDR so we can rebind immediately if the previous
-            // process exited but the socket is still in TIME_WAIT.
             let std_listener = {
                 let is_ipv6 = socket.is_ipv6();
                 let sock = socket2::Socket::new(
@@ -269,18 +317,27 @@ fn bind_tcp_listener(
                 if is_ipv6 {
                     sock.set_only_v6(true)?;
                 }
+                // On Unix, SO_REUSEADDR allows immediate rebind over TIME_WAIT
+                // while still rejecting a second simultaneous listener on the
+                // same address and port. On Windows, SO_REUSEADDR permits
+                // co-binding an actively listening port and suppresses
+                // AddrInUse when another non-exclusive listener holds the port,
+                // so never enable it on Windows.
+                #[cfg(unix)]
                 sock.set_reuse_address(true)?;
                 sock.set_nonblocking(true)?;
                 sock.bind(&socket.into()).map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::AddrInUse {
+                    if is_port_conflict_io_error(&e) {
                         std::io::Error::new(
-                            std::io::ErrorKind::AddrInUse,
-                            format!(
-                                "Port {} ({}) is already in use. Another process (or another freenet instance) may be using it. \
-                                 Stop that process or specify a different port with --ws-api-port.",
-                                socket.port(),
-                                socket
-                            ),
+                            e.kind(),
+                            ClientApiPortInUse {
+                                message: format!(
+                                    "Port {} ({}) is already in use. Another process (or another freenet instance) may be using it. \
+                                     Stop that process or specify a different port with --ws-api-port.",
+                                    socket.port(),
+                                    socket
+                                ),
+                            },
                         )
                     } else {
                         e
@@ -1047,7 +1104,7 @@ async fn serve_dual_stack(
                 aborts.push(spawn_http_server(primary, primary_listener, router.clone()));
                 aborts.push(spawn_http_server(companion, companion_listener, router));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            Err(e) if is_port_conflict_io_error(&e) => {
                 drop(primary_listener);
                 return Err(e);
             }
@@ -1885,6 +1942,11 @@ mod tests {
             std::io::ErrorKind::AddrInUse,
             "expected AddrInUse, got: {err:?}"
         );
+        let wrapped = anyhow::Error::from(err).context("failed to start HTTP/WebSocket client API");
+        assert!(
+            ClientApiPortInUse::is_in_chain(&wrapped),
+            "companion AddrInUse must carry ClientApiPortInUse marker in error chain"
+        );
 
         // The primary listener must have been released synchronously on error
         // (not leaked onto [::1]:port while `aborts` is still alive).
@@ -1922,6 +1984,11 @@ mod tests {
             std::io::ErrorKind::AddrInUse,
             "expected AddrInUse, got: {err:?}"
         );
+        let wrapped = anyhow::Error::from(err).context("failed to start HTTP/WebSocket client API");
+        assert!(
+            ClientApiPortInUse::is_in_chain(&wrapped),
+            "IPv6 companion AddrInUse must carry ClientApiPortInUse marker in error chain"
+        );
 
         let rebound = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port));
         assert!(
@@ -1930,6 +1997,26 @@ mod tests {
             rebound.err()
         );
         drop(ipv6_holder);
+    }
+
+    #[test]
+    fn is_port_conflict_io_error_matches_only_bind_conflicts() {
+        assert!(is_port_conflict_io_error(&std::io::Error::from(
+            std::io::ErrorKind::AddrInUse
+        )));
+        assert!(!is_port_conflict_io_error(&std::io::Error::from(
+            std::io::ErrorKind::AddrNotAvailable
+        )));
+        assert!(!ClientApiPortInUse::is_in_chain(&anyhow::Error::from(
+            std::io::Error::from(std::io::ErrorKind::AddrInUse)
+        )));
+        assert!(!is_port_conflict_io_error(&std::io::Error::from(
+            std::io::ErrorKind::Unsupported
+        )));
+        assert_eq!(
+            is_port_conflict_io_error(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            cfg!(windows)
+        );
     }
 
     /// The router must be built from the NODE'S configured webapp cache root.
