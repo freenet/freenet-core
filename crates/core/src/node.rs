@@ -868,7 +868,7 @@ impl NodeConfig {
                             public_key_path = ?public_key_path,
                             address = ?address,
                             error = %e,
-                            "Skipping gateway whose public key is neither hex nor base58"
+                            "Skipping gateway whose public key cannot be decoded"
                         );
                         skipped_reasons.push(format!(
                             "{address:?}: failed to decode gateway pubkey from {public_key_path:?}: {e}"
