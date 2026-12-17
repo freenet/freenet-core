@@ -408,6 +408,7 @@ pub(crate) use self::boundary::{
 pub use self::boundary::{IncomingChunks, IncomingStream, StreamIdentity};
 pub use self::connection_handler::create_connection_handler;
 pub(crate) use self::connection_handler::{UdpTransportConfig, open_udp_transport};
+pub(crate) use self::crypto::PublicKeyTextError;
 pub use self::crypto::{TransportKeypair, TransportPublicKey};
 /// Returned (wrapped around the socket type) by [`create_connection_handler`].
 pub use self::demux::DemuxSocket;

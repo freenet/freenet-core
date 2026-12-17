@@ -19,7 +19,9 @@ use crate::{
     dev_tool::PeerId,
     local_node::OperationMode,
     tracing::tracer::get_log_dir,
-    transport::{CongestionControlAlgorithm, CongestionControlConfig, TransportKeypair},
+    transport::{
+        CongestionControlAlgorithm, CongestionControlConfig, TransportKeypair, TransportPublicKey,
+    },
 };
 
 pub(crate) mod kek;
@@ -109,8 +111,8 @@ const APPLICATION: &str = "Freenet";
 
 const FREENET_GATEWAYS_INDEX: &str = "https://freenet.org/keys/gateways.toml";
 
-/// Official gateways compiled into the binary as `("host:port", hex X25519
-/// public key)`, mirroring [`FREENET_GATEWAYS_INDEX`]. The address is spelled
+/// Official gateways compiled into the binary as `("host:port", X25519 public
+/// key)` (hex or base58; the shipped entries are hex), mirroring [`FREENET_GATEWAYS_INDEX`]. The address is spelled
 /// exactly as the index spells it (`hostname = "..."`), because entries are
 /// deduplicated against the cached index by [`Address`] equality and
 /// `Address::Hostname` never equals the same gateway as `Address::Host`.
@@ -4313,8 +4315,9 @@ pub struct NetworkArgs {
     #[arg(long, hide = true)]
     pub gateways: Option<Vec<String>>,
 
-    /// Gateway peers to connect to, specified as "ip:port,hex-pubkey".
-    /// The hex-pubkey is a 64-character hex-encoded X25519 public key (32 bytes).
+    /// Gateway peers to connect to, specified as "ip:port,pubkey".
+    /// The pubkey is the gateway's 32-byte X25519 public key, as 64 hex
+    /// characters or in base58.
     /// Can be repeated: --gateway "1.2.3.4:31337,abcd..." --gateway "5.6.7.8:31337,ef01..."
     #[arg(long)]
     #[serde(rename = "gateway", skip_serializing_if = "Option::is_none")]
@@ -4598,7 +4601,8 @@ pub struct InlineGwConfig {
     /// Address of the gateway.
     pub address: SocketAddr,
 
-    /// Path to the public key of the gateway (hex-encoded X25519 key).
+    /// Path to the public key of the gateway (an X25519 key as 64 hex
+    /// characters or base58, see [`TransportPublicKey::from_text`]).
     ///
     /// Deliberately NO `public-key` alias, unlike [`GatewayConfig`]: this is
     /// the hidden `--gateways` JSON flag, emitted only by test harnesses, so a
@@ -4612,9 +4616,10 @@ pub struct InlineGwConfig {
     pub location: Option<f64>,
 }
 
-/// Turn `("host:port", hex key)` entries (see [`FALLBACK_GATEWAYS`]) into
-/// gateway configs, writing each key to `secrets_dir` where `NodeConfig` reads
-/// gateway keys from.
+/// Turn `("host:port", key)` entries (see [`FALLBACK_GATEWAYS`]; the key is hex
+/// or base58, see [`TransportPublicKey::from_text`]) into gateway configs,
+/// writing each key, as hex, to `secrets_dir` where `NodeConfig` reads gateway
+/// keys from.
 ///
 /// Never fails: this is a last resort, so it must not turn a startup that
 /// worked without it into one that does not. An entry with a malformed key (a
@@ -4624,18 +4629,22 @@ pub struct InlineGwConfig {
 /// bootstrap the node.
 fn compiled_fallback_gateways(entries: &[(&str, &str)], secrets_dir: &Path) -> Gateways {
     let mut gateways = Vec::with_capacity(entries.len());
-    for &(hostname, key_hex) in entries {
-        if !matches!(hex::decode(key_hex), Ok(bytes) if bytes.len() == 32) {
-            tracing::error!(
-                hostname,
-                "Compiled-in fallback gateway has an invalid public key; skipping it"
-            );
-            continue;
-        }
+    for &(hostname, key_text) in entries {
+        let key = match TransportPublicKey::from_text(key_text) {
+            Ok(key) => key,
+            Err(error) => {
+                tracing::error!(
+                    hostname,
+                    error = %error,
+                    "Compiled-in fallback gateway has an invalid public key; skipping it"
+                );
+                continue;
+            }
+        };
         // Hex-encode the address so the filename is safe on every platform.
         let key_path = secrets_dir.join(format!("fallback_gw_{}.pub", hex::encode(hostname)));
-        if let Err(error) =
-            fs::create_dir_all(secrets_dir).and_then(|()| fs::write(&key_path, key_hex))
+        if let Err(error) = fs::create_dir_all(secrets_dir)
+            .and_then(|()| fs::write(&key_path, hex::encode(key.as_bytes())))
         {
             tracing::warn!(
                 hostname,
@@ -4655,15 +4664,14 @@ fn compiled_fallback_gateways(entries: &[(&str, &str)], secrets_dir: &Path) -> G
     Gateways { gateways }
 }
 
-/// Parse a `--gateway` value in the format "ip:port,hex-pubkey".
+/// Parse a `--gateway` value in the format "ip:port,pubkey".
 ///
-/// Validates the socket address and the 32-byte X25519 public key (64 hex chars),
-/// writes the key to a file in `secrets_dir`, and returns a `GatewayConfig`.
+/// Validates the socket address and the 32-byte X25519 public key (64 hex
+/// characters or base58, see [`TransportPublicKey::from_text`]), writes the key
+/// as hex to a file in `secrets_dir`, and returns a `GatewayConfig`.
 fn parse_gateway(input: &str, secrets_dir: &Path) -> anyhow::Result<GatewayConfig> {
-    let (addr_str, key_hex) = input.split_once(',').ok_or_else(|| {
-        anyhow::anyhow!(
-            "Invalid --gateway format: expected \"ip:port,hex-pubkey\", got \"{input}\""
-        )
+    let (addr_str, key_text) = input.split_once(',').ok_or_else(|| {
+        anyhow::anyhow!("Invalid --gateway format: expected \"ip:port,pubkey\", got \"{input}\"")
     })?;
 
     let addr: SocketAddr = addr_str
@@ -4671,18 +4679,14 @@ fn parse_gateway(input: &str, secrets_dir: &Path) -> anyhow::Result<GatewayConfi
         .parse()
         .map_err(|e| anyhow::anyhow!("Invalid socket address \"{addr_str}\" in --gateway: {e}"))?;
 
-    let key_bytes = hex::decode(key_hex.trim())
-        .map_err(|e| anyhow::anyhow!("Invalid hex public key in --gateway: {e}"))?;
+    let key = TransportPublicKey::from_text(key_text).map_err(|e| {
+        anyhow::anyhow!("Invalid public key in --gateway (64 hex characters or base58): {e}")
+    })?;
+    // Written as hex, whatever the operator typed: a release before base58
+    // support (crash-loop rollback can reinstall one) reads only hex.
+    let key_hex = hex::encode(key.as_bytes());
 
-    if key_bytes.len() != 32 {
-        anyhow::bail!(
-            "Invalid public key length {} in --gateway (expected 32 bytes / 64 hex chars)",
-            key_bytes.len()
-        );
-    }
-
-    // Write the hex-encoded key to secrets_dir so NodeConfig::new can load it
-    // (NodeConfig reads the file and calls hex::decode on the contents).
+    // Write the key to secrets_dir so NodeConfig::new can load it.
     fs::create_dir_all(secrets_dir)?;
     // Use hex-encoded address for the filename to avoid IPv6 bracket/colon issues
     let key_filename = format!("cli_gw_{}.pub", hex::encode(addr.to_string()));
@@ -4699,11 +4703,11 @@ fn parse_gateway(input: &str, secrets_dir: &Path) -> anyhow::Result<GatewayConfi
             .truncate(true)
             .mode(0o600)
             .open(&key_path)?;
-        file.write_all(key_hex.trim().as_bytes())?;
+        file.write_all(key_hex.as_bytes())?;
     }
     #[cfg(not(unix))]
     {
-        fs::write(&key_path, key_hex.trim())?;
+        fs::write(&key_path, &key_hex)?;
     }
 
     Ok(GatewayConfig {
@@ -7540,7 +7544,10 @@ pub struct GatewayConfig {
     /// Address of the gateway. It can be either a hostname or an IP address and port.
     pub address: Address,
 
-    /// Path to the public key of the gateway (hex-encoded X25519 key).
+    /// Path to the public key of the gateway: an X25519 key as 64 hex
+    /// characters or base58 (see [`TransportPublicKey::from_text`]). Files the
+    /// node writes, and the published index key files, are hex, which every
+    /// release reads.
     #[serde(rename = "public_key", alias = "public-key")]
     pub public_key_path: PathBuf,
 
@@ -9281,7 +9288,9 @@ enum IndexKeyError {
 fn cached_gateway_key(gateway: &GatewayConfig, pub_keys_dir: &Path) -> Option<PathBuf> {
     let path = pub_keys_dir.join(gateway.public_key_path.file_name()?);
     let content = fs::read_to_string(&path).ok()?;
-    matches!(hex::decode(content.trim()), Ok(bytes) if bytes.len() == 32).then_some(path)
+    TransportPublicKey::from_text(&content)
+        .is_ok()
+        .then_some(path)
 }
 
 /// Fetch one index gateway's public key into `pub_keys_dir` and return the
@@ -9313,7 +9322,7 @@ async fn fetch_index_gateway_key(
         .file_name()
         .ok_or_else(|| Unusable(anyhow::anyhow!("Invalid public key path")))?;
 
-    // Validate the public key (hex-encoded X25519 public key, 32 bytes = 64 hex chars)
+    // Validate the public key (X25519, 32 bytes, hex or base58)
     let text = std::str::from_utf8(&content)
         .map_err(|_| Unusable(anyhow::anyhow!("public key is not valid UTF-8")))?
         .trim();
@@ -9323,17 +9332,13 @@ async fn fetch_index_gateway_key(
             "legacy RSA PEM public key format; gateway needs to be updated to X25519"
         )));
     }
-    let key_bytes = hex::decode(text)
-        .map_err(|e| Unusable(anyhow::anyhow!("invalid public key hex encoding: {e}")))?;
-    if key_bytes.len() != 32 {
-        return Err(Unusable(anyhow::anyhow!(
-            "invalid public key length {} (expected 32)",
-            key_bytes.len()
-        )));
-    }
+    let key = TransportPublicKey::from_text(text).map_err(|e| Unusable(e.into()))?;
 
+    // Cached as hex whatever the index served: a release before base58
+    // support (crash-loop rollback can reinstall one) reads this cache and
+    // understands only hex.
     let local_path = pub_keys_dir.join(file_name);
-    fs::write(&local_path, &content).map_err(|e| {
+    fs::write(&local_path, hex::encode(key.as_bytes())).map_err(|e| {
         LocalWrite(
             anyhow::Error::new(e)
                 .context(format!("failed writing gateway pubkey to {local_path:?}")),
@@ -17204,6 +17209,130 @@ shutdown-drain-secs = 42
         assert!(parse_gateway(&format!("not_an_addr,{key_hex}"), tmp_dir.path()).is_err());
     }
 
+    /// A `--gateway` key may be given in base58 as well as hex. The key file
+    /// the node writes stays hex, so the immediately-previous release (which
+    /// crash-loop rollback can reinstall, and which only reads hex) can still
+    /// load it.
+    #[test]
+    fn parse_gateway_accepts_base58_key_and_writes_hex() {
+        let keypair = TransportKeypair::new();
+        let key_b58 = bs58::encode(keypair.public().as_bytes()).into_string();
+        let tmp_dir = tempfile::tempdir().unwrap();
+
+        let gw = parse_gateway(&format!("192.168.1.1:31337,{key_b58}"), tmp_dir.path())
+            .expect("a base58 gateway key must be accepted");
+
+        let saved_key = std::fs::read_to_string(&gw.public_key_path).unwrap();
+        assert_eq!(saved_key, hex::encode(keypair.public().as_bytes()));
+    }
+
+    /// Base58 that decodes to anything but 32 bytes is refused with the
+    /// decoded length, on both sides of 32.
+    #[test]
+    fn parse_gateway_rejects_base58_key_of_wrong_length() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        // 32 zero bytes then 0xff is 34 base58 characters, inside the
+        // 44-character bound that a plain 33-byte value would exceed.
+        let thirty_three = [[0u8; 32].as_slice(), &[0xff]].concat();
+        for (len, bytes) in [(31usize, vec![7u8; 31]), (33, thirty_three)] {
+            let key_b58 = bs58::encode(bytes).into_string();
+            let err = parse_gateway(&format!("192.168.1.1:31337,{key_b58}"), tmp_dir.path())
+                .expect_err("a key that is not 32 bytes must be refused");
+            assert!(
+                format!("{err}").contains(&format!("length {len}")),
+                "{len} bytes: {err}"
+            );
+        }
+        assert!(parse_gateway("192.168.1.1:31337,", tmp_dir.path()).is_err());
+    }
+
+    /// The cached index key check accepts a base58 file as well as a hex one
+    /// an older release wrote (trailing newline, uppercase), and still refuses
+    /// a key of the wrong length in either encoding.
+    #[test]
+    fn cached_gateway_key_accepts_base58_and_legacy_hex() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = TransportKeypair::new();
+        let key_bytes = key.public().as_bytes();
+        let files = [
+            ("hex.pub", format!("{}\n", hex::encode(key_bytes)), true),
+            ("upper.pub", hex::encode_upper(key_bytes), true),
+            ("b58.pub", bs58::encode(key_bytes).into_string(), true),
+            (
+                "short_b58.pub",
+                bs58::encode([7u8; 31]).into_string(),
+                false,
+            ),
+            ("short_hex.pub", hex::encode([7u8; 31]), false),
+            ("garbage.pub", "zz-not-a-key".to_string(), false),
+        ];
+        for (name, content, usable) in files {
+            std::fs::write(dir.path().join(name), content).unwrap();
+            let gateway = GatewayConfig {
+                address: Address::Hostname("gw.example.com".to_string()),
+                public_key_path: PathBuf::from(format!("/keys/{name}")),
+                location: None,
+                native: false,
+            };
+            assert_eq!(
+                cached_gateway_key(&gateway, dir.path()),
+                usable.then(|| dir.path().join(name)),
+                "{name}"
+            );
+        }
+    }
+
+    /// An index that serves a base58 key is usable, and the copy cached
+    /// locally is hex so a rolled-back release can still read the cache.
+    #[tokio::test]
+    async fn load_gateways_from_index_accepts_base58_key_and_caches_hex() {
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(all_of!(request::method("GET"), request::path("/gateways")))
+                .respond_with(status_code(200).body(
+                    r#"
+                    [[gateways]]
+                    address = { hostname = "example.com" }
+                    public_key = "/keys/gw.pub"
+                    "#,
+                )),
+        );
+        let keypair = TransportKeypair::new();
+        let key_b58 = bs58::encode(keypair.public().as_bytes()).into_string();
+        server.expect(
+            Expectation::matching(request::path("/keys/gw.pub"))
+                .respond_with(status_code(200).body(format!("{key_b58}\n"))),
+        );
+
+        let pub_keys_dir = tempfile::tempdir().unwrap();
+        let gateways = load_gateways_from_index(&server.url_str("/gateways"), pub_keys_dir.path())
+            .await
+            .unwrap()
+            .gateways;
+
+        assert_eq!(gateways.gateways.len(), 1, "the base58 key must be usable");
+        let cached = std::fs::read_to_string(pub_keys_dir.path().join("gw.pub")).unwrap();
+        assert_eq!(cached, hex::encode(keypair.public().as_bytes()));
+    }
+
+    /// A compiled-in fallback entry may carry a base58 key; the key file it
+    /// produces is hex for the same rollback reason as above.
+    #[test]
+    fn compiled_fallback_gateway_accepts_base58_key_and_writes_hex() {
+        let keypair = TransportKeypair::new();
+        let key_b58 = bs58::encode(keypair.public().as_bytes()).into_string();
+        let dir = tempfile::tempdir().unwrap();
+
+        let gateways =
+            compiled_fallback_gateways(&[("gw9.example.org:31337", key_b58.as_str())], dir.path());
+
+        assert_eq!(gateways.gateways.len(), 1, "the base58 entry must be kept");
+        assert_eq!(
+            std::fs::read_to_string(&gateways.gateways[0].public_key_path).unwrap(),
+            hex::encode(keypair.public().as_bytes())
+        );
+    }
+
     /// Tests `merge_and_deduplicate` using the production call order from `build()`:
     /// CLI gateways are `self`, file-loaded are `other`. On address collision, CLI wins.
     #[test]
@@ -18164,9 +18293,8 @@ shutdown-drain-secs = 42
     fn fallback_gateways_are_well_formed() {
         assert!(!FALLBACK_GATEWAYS.is_empty());
         let mut seen = HashSet::new();
-        for (hostname, key_hex) in FALLBACK_GATEWAYS {
-            let bytes = hex::decode(key_hex).unwrap_or_else(|e| panic!("{hostname}: {e}"));
-            assert_eq!(bytes.len(), 32, "{hostname}: key must be 32 bytes");
+        for (hostname, key_text) in FALLBACK_GATEWAYS {
+            TransportPublicKey::from_text(key_text).unwrap_or_else(|e| panic!("{hostname}: {e}"));
             let (host, port) = hostname
                 .rsplit_once(':')
                 .unwrap_or_else(|| panic!("{hostname}: expected host:port"));

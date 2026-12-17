@@ -108,7 +108,8 @@ pub struct GetArgs {
     #[arg(long)]
     pub ephemeral_dir: Option<PathBuf>,
 
-    /// Gateway(s) the ephemeral node joins through, as "ip:port,hex-pubkey".
+    /// Gateway(s) the ephemeral node joins through, as "ip:port,pubkey" (the
+    /// key in hex, or base58 for a freenet release that accepts it).
     /// May be repeated. When set, the node skips the remote gateway index and
     /// uses only these.
     ///
@@ -210,7 +211,8 @@ pub struct LocalGatewayArgs {
     #[arg(long)]
     pub dir: Option<PathBuf>,
 
-    /// Other gateway(s) this one connects to, as "ip:port,hex-pubkey".
+    /// Other gateway(s) this one connects to, as "ip:port,pubkey" (the key in
+    /// hex, or base58 for a freenet release that accepts it).
     /// Two linked local gateways reproduce the production topology on one
     /// machine: PUT through the first, join the ephemeral peer through the
     /// second, so the GETs are actually routed instead of being answered by
