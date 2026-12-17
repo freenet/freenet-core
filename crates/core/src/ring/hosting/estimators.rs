@@ -54,8 +54,8 @@ const MOM_PRIOR_SHRINKAGE_CONTRACTS: f64 = 32.0;
 const MIN_PRIOR_ALPHA: f64 = 0.05;
 const MAX_PRIOR_ALPHA: f64 = 4.0;
 
-/// Bounds on online-adapted Gamma prior exposure `beta_0` (1 hour to 30 days).
-const MIN_PRIOR_BETA_SECS: f64 = 3600.0;
+/// Bounds on online-adapted Gamma prior exposure `beta_0` (1 day to 30 days).
+const MIN_PRIOR_BETA_SECS: f64 = 24.0 * 3600.0;
 const MAX_PRIOR_BETA_SECS: f64 = 30.0 * 24.0 * 3600.0;
 
 /// Minimum `!was_hosted` forwarded-GET samples before PAV overrides cold-start prior.
@@ -190,6 +190,9 @@ fn fit_single_channel_mom(obs: &[(f64, f64)], default_alpha: f64, default_beta: 
         default_alpha
     };
     let raw_beta = (raw_alpha / mu_hat).clamp(MIN_PRIOR_BETA_SECS, MAX_PRIOR_BETA_SECS);
+    // Reconcile raw_alpha when raw_beta hits either bound so raw_alpha / raw_beta
+    // preserves mu_hat whenever feasible instead of inflating cold_start_rate_per_sec.
+    let raw_alpha = (mu_hat * raw_beta).clamp(MIN_PRIOR_ALPHA, MAX_PRIOR_ALPHA);
 
     let w = (n as f64) / (n as f64 + MOM_PRIOR_SHRINKAGE_CONTRACTS);
     let alpha = ((1.0 - w) * default_alpha + w * raw_alpha).clamp(MIN_PRIOR_ALPHA, MAX_PRIOR_ALPHA);
@@ -382,7 +385,22 @@ impl AltRetrievabilityEstimator {
     /// Expected retrievability loss `1 - P_alt(d)` if this node drops the contract.
     #[inline]
     pub fn loss_weight(&self, distance: f64) -> f64 {
-        (1.0 - self.predict(distance)).clamp(
+        let d = if distance.is_finite() {
+            distance.clamp(0.0, 0.5)
+        } else {
+            0.5
+        };
+        let p_local = self.predict(d);
+        // Outer-ring (`d > 0.06`) `!was_hosted` forwarded-GET misses often reflect
+        // unroutable or nonexistent keys rather than local sole-copy risk, which can
+        // pull monotone PAV into a flat plateau across `[0.06, 0.50]`. Smoothly blend
+        // in the cold-start prior's distance-increasing floor outside `0.06` so
+        // `loss_weight(d)` remains strictly decreasing with ring distance.
+        let outer_t = ((d - 0.06) / (0.5 - 0.06)).clamp(0.0, 1.0);
+        let p_eff = ((1.0 - outer_t) * p_local
+            + outer_t * p_local.max(cold_start_alt_retrievability(d)))
+        .clamp(MIN_ALT_RETRIEVABILITY_PROB, MAX_ALT_RETRIEVABILITY_PROB);
+        (1.0 - p_eff).clamp(
             1.0 - MAX_ALT_RETRIEVABILITY_PROB,
             1.0 - MIN_ALT_RETRIEVABILITY_PROB,
         )
@@ -648,5 +666,69 @@ mod tests {
         let fitted_const = ReadRatePriors::fit_online_mom(constant);
         assert!(fitted_const.client_alpha.is_finite());
         assert!(fitted_const.client_beta_secs.is_finite());
+    }
+
+    #[test]
+    fn fit_online_mom_preserves_mean_when_beta_clamped_to_max() {
+        // Quiet cache: 512 contracts with very low read rate mu_hat = 2e-8/s and
+        // zero overdispersion, so raw_alpha falls back to default_alpha (0.35)
+        // and raw_alpha / mu_hat = 1.75e7s > MAX_PRIOR_BETA_SECS (2.592e6s).
+        // Clamping raw_beta down to MAX_PRIOR_BETA_SECS without scaling raw_alpha
+        // leaves raw_alpha / raw_beta = 1.35e-7/s (6.75x above mu_hat!).
+        let exposure = 1_000_000.0;
+        let samples = (0..512).map(|_| (0.0, 0.02, exposure));
+        let fitted = ReadRatePriors::fit_online_mom(samples);
+        let mu_hat = 0.02 / exposure; // 2e-8/s
+        let defaults = ReadRatePriors::default();
+        let default_transit_mu = defaults.transit_alpha / defaults.transit_beta_secs;
+        let w = 512.0 / (512.0 + MOM_PRIOR_SHRINKAGE_CONTRACTS);
+        let expected_shrunk_mu = (1.0 - w) * default_transit_mu + w * mu_hat;
+        let actual_transit_mu = fitted.transit_alpha / fitted.transit_beta_secs;
+        assert!(
+            actual_transit_mu <= expected_shrunk_mu * 1.25,
+            "clamping beta to MAX_PRIOR_BETA_SECS must not inflate transit cold rate: actual={actual_transit_mu:.3e}, expected<={:.3e}",
+            expected_shrunk_mu * 1.25
+        );
+    }
+
+    #[test]
+    fn alt_retrievability_loss_weight_preserves_outer_locality_under_far_bucket_misses() {
+        // Simulate gw2 empirical forwarded-GET distribution: rising P_alt in
+        // buckets 0..4, then dropping in buckets 6..7 (d > 0.20), which pulls
+        // monotone PAV into a flat plateau across [0.06, 0.50].
+        let mut est = AltRetrievabilityEstimator::new();
+        let bucket_rates = [
+            (0.0025, 0.06),
+            (0.0100, 0.09),
+            (0.0225, 0.30),
+            (0.0450, 0.40),
+            (0.0800, 0.51),
+            (0.1500, 0.51),
+            (0.2750, 0.37),
+            (0.4250, 0.10),
+        ];
+        for round in 0..80 {
+            for &(d, rate) in &bucket_rates {
+                let threshold = (rate * 100.0) as usize;
+                let outcome = if (round * 17) % 100 < threshold {
+                    ForwardedGetOutcome::Found
+                } else {
+                    ForwardedGetOutcome::NotFound
+                };
+                est.observe_unhosted(d, outcome);
+            }
+        }
+        assert!(
+            est.loss_weight(0.0025) > est.loss_weight(0.08),
+            "inner loss_weight must exceed mid-ring loss_weight"
+        );
+        assert!(
+            est.loss_weight(0.08) > est.loss_weight(0.28)
+                && est.loss_weight(0.28) > est.loss_weight(0.45),
+            "outer-ring misses must not flatten loss_weight across [0.06, 0.50]: lw(0.08)={:.4}, lw(0.28)={:.4}, lw(0.45)={:.4}",
+            est.loss_weight(0.08),
+            est.loss_weight(0.28),
+            est.loss_weight(0.45),
+        );
     }
 }

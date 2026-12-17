@@ -32,7 +32,9 @@ use super::decision::{
     SUBSCRIPTION_TIER_COUNT, SubscriptionTier, evaluate_offer, item_net_score, plan_evictions,
     sanitize_resource_vec, within_capacities,
 };
-use super::estimators::{AltRetrievabilityEstimator, ReadRatePriors, ReadRateState};
+use super::estimators::{
+    AltRetrievabilityEstimator, READ_RATE_DECAY_PER_SEC, ReadRatePriors, ReadRateState,
+};
 use super::observation::{EvictionObservation, EvictionObservationReason};
 use crate::ring::Location;
 use crate::ring::interest::PeerKey;
@@ -666,6 +668,10 @@ pub struct HostedContract {
     pub last_cost_rates: [f64; 3],
     /// Discounted Gamma-Poisson read-rate estimator state (`H = 4d`).
     pub read_rate: ReadRateState,
+    /// Initial `(client, transit)` admission read seed recorded at `inserted_at`,
+    /// subtracted when fitting online MoM priors so admission reads do not create
+    /// a `1 / lifetime` churn treadmill.
+    pub initial_read_seed: (f64, f64),
     /// Timestamp when `read_rate` was last decayed/updated.
     pub read_rate_updated_at: Instant,
     /// Last time this contract was accessed (GET/PUT/SUBSCRIBE).
@@ -712,6 +718,21 @@ impl HostedContract {
             now.saturating_duration_since(at)
                 .saturating_add(self.persisted_idle_overflow)
         })
+    }
+
+    /// Discounted post-admission `(client, transit)` reads at `now`, excluding
+    /// the initial admission seed recorded at `inserted_at`.
+    pub(crate) fn post_admission_reads(&self, now: Instant, decayed: &ReadRateState) -> (f64, f64) {
+        let since_insert = now
+            .saturating_duration_since(self.inserted_at)
+            .as_secs_f64()
+            .max(0.0);
+        let seed_decay = (-READ_RATE_DECAY_PER_SEC * since_insert).exp();
+        let post_c =
+            (decayed.discounted_client_reads - self.initial_read_seed.0 * seed_decay).max(0.0);
+        let post_t =
+            (decayed.discounted_transit_reads - self.initial_read_seed.1 * seed_decay).max(0.0);
+        (post_c, post_t)
     }
 }
 
@@ -1039,22 +1060,41 @@ impl<T: TimeSource> HostingCache<T> {
             return Vec::new();
         }
 
-        tracing::info!(
-            current_bytes = self.current_bytes,
-            budget_bytes = self.budget_bytes,
-            contract_count = self.contracts.len(),
-            tier0_count_cap = self.tier0_count_cap,
-            resident_overhead_bytes = self.resident_overhead_bytes(),
-            resident_overhead_budget_bytes = self.resident_overhead_budget_bytes,
-            victim_count = plan.victims.len(),
-            shadow_disk = plan.shadow_prices[ResourceAxis::DiskBytes.index()],
-            shadow_mem = plan.shadow_prices[ResourceAxis::ResidentMemBytes.index()],
-            shadow_cpu = plan.shadow_prices[ResourceAxis::UpdateCpuMicrosPerSec.index()],
-            shadow_bw = plan.shadow_prices[ResourceAxis::FanoutBandwidthBytesPerSec.index()],
-            shadow_msgs = plan.shadow_prices[ResourceAxis::UpdateMsgRatePerSec.index()],
-            shadow_tier0_count = plan.shadow_prices[ResourceAxis::Tier0ContractCount.index()],
-            "unified hosting decision shedding contracts under resource pressure"
-        );
+        if protected.is_some() && plan.victims.len() == 1 {
+            tracing::debug!(
+                current_bytes = self.current_bytes,
+                budget_bytes = self.budget_bytes,
+                contract_count = self.contracts.len(),
+                tier0_count_cap = self.tier0_count_cap,
+                resident_overhead_bytes = self.resident_overhead_bytes(),
+                resident_overhead_budget_bytes = self.resident_overhead_budget_bytes,
+                victim_count = plan.victims.len(),
+                shadow_disk = plan.shadow_prices[ResourceAxis::DiskBytes.index()],
+                shadow_mem = plan.shadow_prices[ResourceAxis::ResidentMemBytes.index()],
+                shadow_cpu = plan.shadow_prices[ResourceAxis::UpdateCpuMicrosPerSec.index()],
+                shadow_bw = plan.shadow_prices[ResourceAxis::FanoutBandwidthBytesPerSec.index()],
+                shadow_msgs = plan.shadow_prices[ResourceAxis::UpdateMsgRatePerSec.index()],
+                shadow_tier0_count = plan.shadow_prices[ResourceAxis::Tier0ContractCount.index()],
+                "unified hosting decision shedding contracts under resource pressure"
+            );
+        } else {
+            tracing::info!(
+                current_bytes = self.current_bytes,
+                budget_bytes = self.budget_bytes,
+                contract_count = self.contracts.len(),
+                tier0_count_cap = self.tier0_count_cap,
+                resident_overhead_bytes = self.resident_overhead_bytes(),
+                resident_overhead_budget_bytes = self.resident_overhead_budget_bytes,
+                victim_count = plan.victims.len(),
+                shadow_disk = plan.shadow_prices[ResourceAxis::DiskBytes.index()],
+                shadow_mem = plan.shadow_prices[ResourceAxis::ResidentMemBytes.index()],
+                shadow_cpu = plan.shadow_prices[ResourceAxis::UpdateCpuMicrosPerSec.index()],
+                shadow_bw = plan.shadow_prices[ResourceAxis::FanoutBandwidthBytesPerSec.index()],
+                shadow_msgs = plan.shadow_prices[ResourceAxis::UpdateMsgRatePerSec.index()],
+                shadow_tier0_count = plan.shadow_prices[ResourceAxis::Tier0ContractCount.index()],
+                "unified hosting decision shedding contracts under resource pressure"
+            );
+        }
 
         let mut evicted = Vec::with_capacity(plan.victims.len());
         for (key, dom_axis) in plan.victims {
@@ -1399,11 +1439,16 @@ impl<T: TimeSource> HostingCache<T> {
 
             let mut read_rate = ReadRateState::new();
             read_rate.observe(Duration::ZERO, is_client_read, is_transit_read);
+            let initial_read_seed = (
+                if is_client_read { 1.0 } else { 0.0 },
+                if is_transit_read { 1.0 } else { 0.0 },
+            );
             let contract = HostedContract {
                 size_bytes,
                 interest_bytes: 0,
                 last_cost_rates: initial_cost_rates,
                 read_rate,
+                initial_read_seed,
                 read_rate_updated_at: now,
                 last_accessed: now,
                 recency_seq: if resets_recency { seq } else { 0 },
@@ -1507,15 +1552,21 @@ impl<T: TimeSource> HostingCache<T> {
         }
         self.tracked_cost_totals = exact_cost_totals;
 
-        self.read_rate_priors = ReadRatePriors::fit_online_mom(self.contracts.values().map(|e| {
-            let dt = now.saturating_duration_since(e.read_rate_updated_at);
-            let s = e.read_rate.decayed(dt);
-            (
-                s.discounted_client_reads,
-                s.discounted_transit_reads,
-                s.discounted_exposure_secs,
-            )
-        }));
+        // Fit empirical-Bayes priors only across Tier-0 (unsubscribed) contracts
+        // using post-admission reads: subscribed contracts are pinned and carry
+        // subscriber-driven traffic, while initial admission reads at t=0 would
+        // otherwise drive cold_lambda ~= 1 / mean_age and cause 1-for-1 Tier-0 churn.
+        self.read_rate_priors = ReadRatePriors::fit_online_mom(
+            self.contracts
+                .iter()
+                .filter(|(key, _)| subscriber_counts(key) == (0, 0))
+                .map(|(_, e)| {
+                    let dt = now.saturating_duration_since(e.read_rate_updated_at);
+                    let s = e.read_rate.decayed(dt);
+                    let (post_c, post_t) = e.post_admission_reads(now, &s);
+                    (post_c, post_t, s.discounted_exposure_secs)
+                }),
+        );
 
         self.post_eviction_costs
             .prune_older_than(now, Duration::from_secs(30 * 24 * 3600));
@@ -1923,11 +1974,16 @@ impl<T: TimeSource> HostingCache<T> {
             0
         };
 
+        let restored_read_rate = ReadRateState::from_restored(restored_reads, last_access_age);
         let contract = HostedContract {
             size_bytes,
             interest_bytes: 0,
             last_cost_rates: [0.0; 3],
-            read_rate: ReadRateState::from_restored(restored_reads, last_access_age),
+            read_rate: restored_read_rate,
+            initial_read_seed: (
+                restored_read_rate.discounted_client_reads,
+                restored_read_rate.discounted_transit_reads,
+            ),
             read_rate_updated_at: now,
             last_accessed,
             recency_seq: 0,
@@ -3128,5 +3184,98 @@ mod tests {
         assert_eq!(cache.count_tier0(no_subs), 2);
         assert_eq!(cache.stats().tier0_count_evictions_total, 1);
         assert_eq!(cache.stats().evictions_tier0_total, 1);
+    }
+
+    fn make_key_u16(seed: u16) -> ContractKey {
+        let mut id = [0u8; 32];
+        id[0..2].copy_from_slice(&seed.to_le_bytes());
+        let mut code = [1u8; 32];
+        code[0..2].copy_from_slice(&seed.to_le_bytes());
+        ContractKey::from_id_and_code(ContractInstanceId::new(id), CodeHash::new(code))
+    }
+
+    #[test]
+    fn tier0_churn_does_not_evict_1read_incumbent_via_mom_treadmill_or_subscribed_inflation() {
+        let (mut cache, time) = make_cache(100_000_000);
+        cache.set_tier0_count_cap(2048);
+
+        // 128 active subscribed contracts (Tier 1/2) with heavy read traffic must not
+        // inflate Tier-0 cold_start_rate_per_sec.
+        let sub_keys: std::collections::HashSet<ContractKey> =
+            (1..=128u16).map(make_key_u16).collect();
+        let subs = |k: &ContractKey| -> (usize, usize) {
+            if sub_keys.contains(k) { (1, 0) } else { (0, 0) }
+        };
+        for &sk in &sub_keys {
+            cache.record_access_with_policy(
+                sk,
+                100,
+                AccessType::Get,
+                1,
+                HostingCause::ClientGet,
+                DemandOrigin::ClientGet,
+                AdmissionPolicy::Unconditional,
+                None,
+                subs,
+            );
+            for _ in 0..40 {
+                cache.record_access_with_policy(
+                    sk,
+                    100,
+                    AccessType::Get,
+                    1,
+                    HostingCause::TransitGet,
+                    DemandOrigin::TransitGet,
+                    AdmissionPolicy::Unconditional,
+                    None,
+                    subs,
+                );
+            }
+        }
+
+        // Fill the 2048-slot Tier-0 pool with TransitGet admissions (1 initial read each).
+        for i in 1000..3048u16 {
+            let k = make_key_u16(i);
+            let res = cache.record_access_with_policy(
+                k,
+                100,
+                AccessType::Get,
+                1,
+                HostingCause::TransitGet,
+                DemandOrigin::TransitGet,
+                AdmissionPolicy::Offer,
+                None,
+                subs,
+            );
+            assert!(res.admitted);
+        }
+        assert_eq!(cache.count_tier0(subs), 2048);
+
+        // Advance 24 hours with zero extra reads on the 2048 Tier-0 contracts and run
+        // sweep_unified so ReadRatePriors::fit_online_mom adapts to the live cache.
+        time.advance_time(Duration::from_secs(24 * 3600));
+        let evicted = cache.sweep_unified(subs, &ContractCostSnapshot::default(), None);
+        assert!(evicted.is_empty());
+
+        // A cold TransitGet offer must NOT displace a 24h-old 1-read Tier-0 incumbent
+        // via a subscribed-inflated or admission-read-treadmill cold_lambda.
+        let cold_offer = make_key_u16(9999);
+        let offer_res = cache.record_access_with_policy(
+            cold_offer,
+            100,
+            AccessType::Get,
+            1,
+            HostingCause::TransitGet,
+            DemandOrigin::TransitGet,
+            AdmissionPolicy::Offer,
+            None,
+            subs,
+        );
+        assert!(
+            !offer_res.admitted,
+            "cold TransitGet offer must not displace 24h-old 1-read Tier-0 incumbent (priors={:?})",
+            cache.unified_diagnostics().read_rate_priors
+        );
+        assert_eq!(cache.stats().tier0_count_evictions_total, 0);
     }
 }
