@@ -216,7 +216,7 @@ impl std::fmt::Debug for HostCallbackResult {
 /// Returns `None` for any specific (non-wildcard, non-loopback) address: an
 /// operator who binds the API to a particular interface IP gets exactly that
 /// one socket, with no companion in the other family.
-fn companion_bind_addr(addr: IpAddr) -> Option<IpAddr> {
+pub fn companion_bind_addr(addr: IpAddr) -> Option<IpAddr> {
     match addr {
         IpAddr::V6(v6) if v6 == Ipv6Addr::UNSPECIFIED => Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
         IpAddr::V6(v6) if v6 == Ipv6Addr::LOCALHOST => Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
@@ -229,15 +229,14 @@ fn companion_bind_addr(addr: IpAddr) -> Option<IpAddr> {
     }
 }
 
-async fn serve_with_listener(
+fn bind_tcp_listener(
     socket: SocketAddr,
-    router: axum::Router,
     pre_bound: Option<std::net::TcpListener>,
-) -> std::io::Result<tokio::task::AbortHandle> {
-    let listener = match pre_bound {
+) -> std::io::Result<tokio::net::TcpListener> {
+    match pre_bound {
         Some(std_listener) => {
             std_listener.set_nonblocking(true)?;
-            tokio::net::TcpListener::from_std(std_listener)?
+            tokio::net::TcpListener::from_std(std_listener)
         }
         None => {
             // Use SO_REUSEADDR so we can rebind immediately if the previous
@@ -277,9 +276,10 @@ async fn serve_with_listener(
                         std::io::Error::new(
                             std::io::ErrorKind::AddrInUse,
                             format!(
-                                "Port {} is already in use. Another freenet process may be running. \
-                                 Use 'pkill freenet' to stop it, or specify a different port with --ws-api-port.",
-                                socket.port()
+                                "Port {} ({}) is already in use. Another process (or another freenet instance) may be using it. \
+                                 Stop that process or specify a different port with --ws-api-port.",
+                                socket.port(),
+                                socket
                             ),
                         )
                     } else {
@@ -289,9 +289,16 @@ async fn serve_with_listener(
                 sock.listen(128)?;
                 std::net::TcpListener::from(sock)
             };
-            tokio::net::TcpListener::from_std(std_listener)?
+            tokio::net::TcpListener::from_std(std_listener)
         }
-    };
+    }
+}
+
+fn spawn_http_server(
+    socket: SocketAddr,
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+) -> tokio::task::AbortHandle {
     tracing::info!("HTTP client API listening on {}", socket);
     // Retain the spawn's AbortHandle so the node can tear the server down on
     // graceful shutdown (issue #4401). Dropping the JoinHandle alone does NOT
@@ -307,7 +314,7 @@ async fn serve_with_listener(
             tracing::error!("Error while running HTTP client API server: {e}");
         })
     });
-    Ok(handle.abort_handle())
+    handle.abort_handle()
 }
 
 /// Returns `true` if the IP is a private/local address suitable for LAN access.
@@ -1008,16 +1015,20 @@ fn custom_domains_test_dns() -> Option<Arc<dyn custom_domains::DnsResolver>> {
     None
 }
 
-/// Serve `router` on `primary`, and — when `primary` is a wildcard/loopback
-/// address whose bind we own — also on a companion socket in the other IP
+/// Serve `router` on `primary`, and (when `primary` is a wildcard/loopback
+/// address whose bind we own) also on a companion socket in the other IP
 /// family (see [`companion_bind_addr`]). This is what makes the client API
 /// reachable over both `127.0.0.1` and `::1`/`localhost` on every OS (#4330).
 ///
 /// A caller-provided `pre_bound` listener is used as-is, with no companion: the
-/// caller chose that exact socket. The companion bind is best-effort — if the
-/// other family is unavailable on this host (e.g. IPv4 or IPv6 disabled), the
-/// node keeps serving on the primary rather than failing to start. A failure to
-/// bind the primary is still fatal.
+/// caller chose that exact socket. Binding the primary is always fatal.
+/// For the companion socket, `AddrInUse` is also fatal (another process holds
+/// this port on the other IP family, so continuing would silently break
+/// `http://127.0.0.1:<port>/` or `http://[::1]:<port>/`); the primary listener
+/// is dropped synchronously before returning the error. Other companion bind
+/// errors (such as `EAFNOSUPPORT` or `EADDRNOTAVAIL` when IPv6 or IPv4 is
+/// disabled on the host) remain best-effort so the node still serves on the
+/// primary family.
 async fn serve_dual_stack(
     primary: SocketAddr,
     router: axum::Router,
@@ -1029,23 +1040,31 @@ async fn serve_dual_stack(
     } else {
         None
     };
+    let primary_listener = bind_tcp_listener(primary, pre_bound)?;
     match companion {
-        Some(companion) => {
-            aborts.push(serve_with_listener(primary, router.clone(), pre_bound).await?);
-            match serve_with_listener(companion, router, None).await {
-                Ok(handle) => aborts.push(handle),
-                Err(e) => tracing::warn!(
+        Some(companion) => match bind_tcp_listener(companion, None) {
+            Ok(companion_listener) => {
+                aborts.push(spawn_http_server(primary, primary_listener, router.clone()));
+                aborts.push(spawn_http_server(companion, companion_listener, router));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                drop(primary_listener);
+                return Err(e);
+            }
+            Err(e) => {
+                tracing::warn!(
                     %companion,
                     primary = %primary,
                     error = %e,
                     "Could not bind companion {} listener for the client API; \
                      continuing with the primary listener only",
                     if companion.is_ipv4() { "IPv4" } else { "IPv6" },
-                ),
+                );
+                aborts.push(spawn_http_server(primary, primary_listener, router));
             }
-        }
+        },
         None => {
-            aborts.push(serve_with_listener(primary, router, pre_bound).await?);
+            aborts.push(spawn_http_server(primary, primary_listener, router));
         }
     }
     Ok(())
@@ -1831,6 +1850,86 @@ mod tests {
                 .unwrap();
             assert_eq!(body, MARKER, "wrong server answered {url}");
         }
+    }
+
+    /// When a non-Freenet process already holds the companion loopback address
+    /// (e.g. `127.0.0.1:7509` while the primary default is `[::1]:7509`),
+    /// `serve_dual_stack` must fail fatally with `AddrInUse` instead of
+    /// logging a warning and leaving the node running with a broken IPv4
+    /// dashboard endpoint. It must also release the primary listener so the
+    /// primary port is not leaked.
+    #[tokio::test]
+    async fn serve_dual_stack_fails_fatally_on_companion_addr_in_use() {
+        use axum::{Router, routing::get};
+
+        // Hold an IPv4 loopback port with an unrelated listener, simulating
+        // another service occupying 127.0.0.1:7509 while [::1]:7509 is free.
+        let ipv4_holder = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = ipv4_holder.local_addr().unwrap().port();
+
+        // Confirm [::1]:port is currently free so the primary bind succeeds
+        // and only the companion bind hits AddrInUse.
+        let v6_check = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, port))
+            .expect("IPv6 loopback port should be free for this test");
+        drop(v6_check);
+
+        let primary = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+        let router = Router::new().route("/", get(|| async { "ok" }));
+        let mut aborts = crate::util::AbortOnDrop::new();
+
+        let err = serve_dual_stack(primary, router, None, &mut aborts)
+            .await
+            .expect_err("companion AddrInUse must fail serve_dual_stack fatally");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::AddrInUse,
+            "expected AddrInUse, got: {err:?}"
+        );
+
+        // The primary listener must have been released synchronously on error
+        // (not leaked onto [::1]:port while `aborts` is still alive).
+        let rebound = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, port));
+        assert!(
+            rebound.is_ok(),
+            "primary listener should be released when companion fails with AddrInUse: {:?}",
+            rebound.err()
+        );
+        drop(ipv4_holder);
+    }
+
+    /// Symmetric check: primary on IPv4 loopback, companion on IPv6 loopback
+    /// already held by another listener.
+    #[tokio::test]
+    async fn serve_dual_stack_fails_fatally_on_ipv6_companion_addr_in_use() {
+        use axum::{Router, routing::get};
+
+        let ipv6_holder = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        let port = ipv6_holder.local_addr().unwrap().port();
+
+        let v4_check = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+            .expect("IPv4 loopback port should be free for this test");
+        drop(v4_check);
+
+        let primary = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let router = Router::new().route("/", get(|| async { "ok" }));
+        let mut aborts = crate::util::AbortOnDrop::new();
+
+        let err = serve_dual_stack(primary, router, None, &mut aborts)
+            .await
+            .expect_err("IPv6 companion AddrInUse must fail serve_dual_stack fatally");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::AddrInUse,
+            "expected AddrInUse, got: {err:?}"
+        );
+
+        let rebound = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port));
+        assert!(
+            rebound.is_ok(),
+            "IPv4 primary listener should be released when IPv6 companion fails with AddrInUse: {:?}",
+            rebound.err()
+        );
+        drop(ipv6_holder);
     }
 
     /// The router must be built from the NODE'S configured webapp cache root.

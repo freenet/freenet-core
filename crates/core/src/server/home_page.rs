@@ -1175,6 +1175,80 @@ mod tests {
     }
 
     #[test]
+    fn failures_prominent_when_gateway_only_or_nat_blocked() {
+        // Connected only to gateways with persisting firewall warning:
+        // failures must be prominent diagnostics, NOT demoted with "(normal)".
+        let mut snap = base_snapshot();
+        snap.open_connections = 1;
+        snap.health = HealthLevel::Degraded;
+        snap.gateway_only_persisting = true;
+        snap.failures.push(FailureSnapshot {
+            address: "1.2.3.4:1234".parse().unwrap(),
+            reason_html: "NAT traversal failed".to_string(),
+        });
+        let html = build_status_card(&Some(snap));
+        assert!(
+            html.contains(r#"class="diagnostics""#),
+            "failures should be prominent when gateway_only_persisting is true"
+        );
+        assert!(
+            !html.contains("diagnostics-muted"),
+            "failures must not be demoted when gateway_only_persisting is true"
+        );
+        assert!(
+            !html.contains("(normal)"),
+            "must not label failures '(normal)' when gateway_only_persisting is true"
+        );
+        assert!(
+            !html.contains("Attempted 0 connection(s)"),
+            "should not show misleading 0-attempts line when open_connections > 0"
+        );
+
+        // Connected to peers but all NAT hole-punching attempts failed
+        // (looks_blocked): failures must also be prominent, NOT "(normal)".
+        let mut snap = base_snapshot();
+        snap.open_connections = 2;
+        snap.health = HealthLevel::Degraded;
+        snap.gateway_only_persisting = false;
+        snap.nat_stats.attempts = 10;
+        snap.nat_stats.successes = 0;
+        snap.nat_stats.recent_attempts = 5;
+        snap.nat_stats.recent_successes = 0;
+        snap.failures.push(FailureSnapshot {
+            address: "5.6.7.8:5678".parse().unwrap(),
+            reason_html: "timeout".to_string(),
+        });
+        let html = build_status_card(&Some(snap));
+        assert!(
+            html.contains(r#"class="diagnostics""#),
+            "failures should be prominent when NAT looks blocked"
+        );
+        assert!(
+            !html.contains("diagnostics-muted"),
+            "failures must not be demoted when NAT looks blocked"
+        );
+        assert!(
+            !html.contains("(normal)"),
+            "must not label failures '(normal)' when NAT looks blocked"
+        );
+
+        // Even before NAT attempts reach the looks_blocked threshold, a
+        // persisting gateway-only warning must not contradict itself with
+        // "Failed attempts are normal".
+        let mut snap = base_snapshot();
+        snap.open_connections = 1;
+        snap.health = HealthLevel::Degraded;
+        snap.gateway_only_persisting = true;
+        snap.nat_stats.attempts = 2;
+        snap.nat_stats.successes = 0;
+        let html = build_status_card(&Some(snap));
+        assert!(
+            !html.contains("Failed attempts are normal"),
+            "must not say 'Failed attempts are normal' while showing firewall warning"
+        );
+    }
+
+    #[test]
     fn rate_limit_stats_hidden_when_no_traffic() {
         // A fresh node (no relayed UPDATEs yet) must not render the
         // UPDATE rate-limiter row — keeps the idle dashboard uncluttered.
