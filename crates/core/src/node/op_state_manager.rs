@@ -7489,6 +7489,92 @@ mod tests {
         op_manager.ring.trigger_shutdown();
     }
 
+    /// #4565: a transaction that is sent but never reaches `completed()`
+    /// (relayed UPDATE broadcasts, the gossip `Transaction::NULL`, a CONNECT
+    /// whose driver ended elsewhere) stayed in the live transaction tracker
+    /// until its peer disconnected, so a node with long-lived connections
+    /// leaked about one entry per relayed UPDATE (a 24h jemalloc profile of a
+    /// staging peer held 128 MiB here). The GC task must sweep entries that
+    /// have not been registered again within the retention window, while
+    /// leaving recent ones, and the `has_live_connection` signal they feed,
+    /// in place.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn garbage_cleanup_task_sweeps_live_transactions_that_never_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_args = crate::config::ConfigArgs {
+            id: Some("gc-live-tx-sweep".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            config_paths: crate::config::ConfigPathsArgs {
+                config_dir: Some(dir.path().to_path_buf()),
+                data_dir: Some(dir.path().to_path_buf()),
+                log_dir: Some(dir.path().to_path_buf()),
+            },
+            ..Default::default()
+        };
+        let node_config = crate::node::NodeConfig::new(config_args.build().await.expect("Config"))
+            .await
+            .expect("NodeConfig");
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = mpsc::channel(16);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = OpManager::new(
+            notification_tx,
+            ops_ch_channel,
+            &node_config,
+            crate::tracing::DynamicRegister::new(vec![]),
+            connection_manager,
+            result_router_tx,
+            &task_monitor,
+        )
+        .expect("OpManager::new");
+
+        let tracker = &op_manager.ring.live_tx_tracker;
+        let peer: std::net::SocketAddr = "10.0.0.1:31337".parse().unwrap();
+        let other: std::net::SocketAddr = "10.0.0.2:31337".parse().unwrap();
+        // A relayed UPDATE broadcast to two peers: the second registration
+        // rebinds the reverse index and leaves the first peer's entry behind.
+        let update = Transaction::new::<crate::operations::update::UpdateMsg>();
+        tracker.add_transaction(peer, update);
+        tracker.add_transaction(other, update);
+        // Gossip and control messages carry `Transaction::NULL`.
+        tracker.add_transaction(peer, *Transaction::NULL);
+        assert!(tracker.has_live_connection(peer));
+        assert!(tracker.has_live_connection(other));
+
+        // Inside the retention window nothing is swept.
+        for _ in 0..(5 * 60 / 5) {
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            tracker.has_live_connection(peer) && tracker.has_live_connection(other),
+            "entries younger than the retention window must survive the sweep"
+        );
+
+        // A transaction registered again stays; one that is not is swept.
+        let fresh = Transaction::new::<crate::operations::get::GetMsg>();
+        tracker.add_transaction(other, fresh);
+        for _ in 0..(10 * 60 / 5) {
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !tracker.has_live_connection(peer),
+            "never-completed transactions must not pin a peer forever"
+        );
+        assert_eq!(
+            tracker.active_transaction_count(),
+            1,
+            "only the transaction registered within the window may remain"
+        );
+        assert!(tracker.has_live_connection(other));
+
+        op_manager.ring.trigger_shutdown();
+    }
+
     /// #6766: once every `OpManager` (and so every `new_transactions`
     /// sender) is dropped, `garbage_cleanup_task` must neither spin nor
     /// return. Before the fix `recv()` returned `None` on every poll and the

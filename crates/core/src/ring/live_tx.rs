@@ -454,6 +454,37 @@ mod tests {
         assert_eq!(tracker.active_transaction_count(), 0);
     }
 
+    /// #4565: every outbound message registers its transaction, so a
+    /// transaction that sends several messages to one peer, and the
+    /// `Transaction::NULL` that gossip and control messages carry, must
+    /// occupy one entry per peer, not one per message. Before the fix each
+    /// send pushed another copy into the peer's list.
+    #[test]
+    fn repeated_registration_of_one_tx_to_one_peer_keeps_one_entry() {
+        let tracker = LiveTransactionTracker::new();
+        let peer: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let tx = Transaction::new::<GetMsg>();
+
+        for _ in 0..3 {
+            tracker.add_transaction(peer, tx);
+        }
+        assert_eq!(tracker.active_transaction_count(), 1);
+
+        for _ in 0..100 {
+            tracker.add_transaction(peer, *Transaction::NULL);
+        }
+        assert_eq!(
+            tracker.active_transaction_count(),
+            2,
+            "repeated gossip sends must not grow the peer's list"
+        );
+
+        // Completion still clears the transaction in one call.
+        tracker.remove_finished_transaction(tx);
+        assert_eq!(tracker.active_transaction_count(), 1);
+        assert!(tracker.has_live_connection(peer));
+    }
+
     #[test]
     fn acquisition_count_empty() {
         let tracker = LiveTransactionTracker::new();
