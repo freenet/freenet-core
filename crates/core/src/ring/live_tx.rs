@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
 
-use crate::util::time_source::{DynTimeSource, InstantTimeSrc};
+use crate::util::time_source::DynTimeSource;
 
 /// How long a transaction stays tracked against a peer after its most recent
 /// registration there, if neither completion nor a disconnect removes it
@@ -24,7 +24,15 @@ use crate::util::time_source::{DynTimeSource, InstantTimeSrc};
 /// Ten minutes is twice the `5 * OPERATION_TTL` cutoff after which the GC task
 /// stops waiting for an op still in `under_progress`, so no driver that is
 /// still allowed to run loses its entry while it keeps sending.
-pub(crate) const LIVE_TX_RETENTION: Duration = Duration::from_secs(600);
+pub(crate) const LIVE_TX_RETENTION: Duration =
+    Duration::from_secs(10 * crate::config::OPERATION_TTL.as_secs());
+
+// A swept entry is no longer returned as orphaned when its peer disconnects,
+// so the retention must outlast every driver still allowed to wait on a peer.
+const _: () = assert!(
+    LIVE_TX_RETENTION.as_secs() >= 2 * 5 * crate::config::OPERATION_TTL.as_secs(),
+    "LIVE_TX_RETENTION must stay well above the 5x OPERATION_TTL GC cutoff"
+);
 
 /// After a sweep, a map whose table holds more than this many slots per
 /// entry is shrunk, so a burst does not pin its peak table size for the
@@ -280,7 +288,9 @@ impl LiveTransactionTracker {
         // NOTE: this is the pre-#4154 behavior. Re-registering the same
         // `tx` against multiple peers leaves stale entries in the older
         // peers' `tx_per_peer` maps until `sweep_expired` drops them after
-        // `LIVE_TX_RETENTION` (#4565). Rebind-safe semantics were attempted
+        // `LIVE_TX_RETENTION` (#4565), so a peer with no registration in that
+        // window drops out of `has_live_connection` and becomes a topology
+        // candidate again. Rebind-safe semantics were attempted
         // in PR #4164 but interacted badly with topology maintenance:
         // the "inflated" Vec entries acted as a soft signal that masked
         // peers from neighbor consideration, and tightening that
@@ -317,8 +327,9 @@ impl LiveTransactionTracker {
         self.acquisition_txs.insert(tx);
     }
 
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self::with_time_source(Arc::new(InstantTimeSrc::new()))
+        Self::with_time_source(Arc::new(crate::util::time_source::InstantTimeSrc::new()))
     }
 
     pub(crate) fn with_time_source(time_source: DynTimeSource) -> Self {
@@ -654,10 +665,14 @@ mod tests {
         for _ in 0..3 {
             clock.advance_time(LIVE_TX_RETENTION / 2);
             tracker.add_transaction(peer, *Transaction::NULL);
+            clock.advance_time(LIVE_TX_RETENTION / 2);
+            // Exactly one retention after the first registration and half a
+            // retention after the latest: both maps must have been restamped.
             assert_eq!(tracker.sweep_expired(), 0);
+            assert!(tracker.has_live_connection(peer));
+            assert_eq!(tracker.active_transaction_count(), 1);
+            assert_eq!(tracker.tracked_transaction_count(), 1);
         }
-        assert!(tracker.has_live_connection(peer));
-        assert_eq!(tracker.active_transaction_count(), 1);
     }
 
     /// A transaction rebound to a second peer leaves its entry in the first

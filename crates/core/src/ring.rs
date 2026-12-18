@@ -792,8 +792,6 @@ impl Ring {
         connection_manager: ConnectionManager,
         task_monitor: &crate::node::background_task_monitor::BackgroundTaskMonitor,
     ) -> anyhow::Result<Arc<Self>> {
-        let live_tx_tracker = LiveTransactionTracker::new();
-
         let max_hops_to_live = if let Some(v) = config.max_hops_to_live {
             v
         } else {
@@ -860,6 +858,9 @@ impl Ring {
         };
         let time_source: Arc<dyn crate::util::time_source::TimeSource + Send + Sync> =
             Arc::new(InstantTimeSrc::new());
+        // Same clock as the ring, so the tracker's retention sweep (#4565)
+        // ages entries on the virtual time the direct simulation runner moves.
+        let live_tx_tracker = LiveTransactionTracker::with_time_source(time_source.clone());
         // Read before `connection_manager` is moved into the literal.
         // The UPDATE limiter's per-sender budget is keyed by the
         // immediate upstream hop, so its map is sized from this node's
