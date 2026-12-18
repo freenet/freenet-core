@@ -2731,22 +2731,28 @@ impl HostingManager {
         instance_id: &ContractInstanceId,
         client_id: crate::client_events::ClientId,
     ) -> AddClientSubscriptionResult {
-        let mut entry = self.client_subscriptions.entry(*instance_id).or_default();
-        // "First" WebSocket client: `hosting_started` telemetry keys on this,
-        // and delegates do not emit it, so a delegate already holding the
-        // contract must not suppress it.
-        let is_first_client = entry.clients.is_empty();
-        // Idempotent re-subscribe (same client + same contract) no
-        // longer needs special handling for governance: benefit is a
-        // live snapshot of this client set's size, so a duplicate insert
-        // into the set is a no-op and cannot inflate the count.
-        let is_new_for_client = entry.clients.insert(client_id);
-        drop(entry);
-        if is_new_for_client {
-            self.hosting_cache
-                .write()
-                .clear_abandonment_by_instance_id(instance_id);
-        }
+        // Hold `hosting_cache.write()` across the map mutation and
+        // `clear_abandonment_by_instance_id` (canonical lock order:
+        // `hosting_cache` -> `client_subscriptions`) so concurrent
+        // unsubscribes cannot leave `tier0_was_subscribed` stale.
+        let (is_first_client, is_new_for_client) = {
+            let mut cache = self.hosting_cache.write();
+            let mut entry = self.client_subscriptions.entry(*instance_id).or_default();
+            // "First" WebSocket client: `hosting_started` telemetry keys on this,
+            // and delegates do not emit it, so a delegate already holding the
+            // contract must not suppress it.
+            let is_first_client = entry.clients.is_empty();
+            // Idempotent re-subscribe (same client + same contract) no
+            // longer needs special handling for governance: benefit is a
+            // live snapshot of this client set's size, so a duplicate insert
+            // into the set is a no-op and cannot inflate the count.
+            let is_new_for_client = entry.clients.insert(client_id);
+            drop(entry);
+            if is_new_for_client {
+                cache.clear_abandonment_by_instance_id(instance_id);
+            }
+            (is_first_client, is_new_for_client)
+        };
         debug!(
             contract = %instance_id,
             %client_id,
@@ -2861,11 +2867,15 @@ impl HostingManager {
     /// counts holds, and a node holds at most one per `(contract, delegate)`.
     pub(crate) fn add_delegate_subscription(&self, contract: &ContractKey) {
         let delegates = {
-            let mut entry = self.client_subscriptions.entry(*contract.id()).or_default();
-            entry.delegates += 1;
-            entry.delegates
+            let mut cache = self.hosting_cache.write();
+            let delegates = {
+                let mut entry = self.client_subscriptions.entry(*contract.id()).or_default();
+                entry.delegates += 1;
+                entry.delegates
+            };
+            cache.clear_abandonment(contract);
+            delegates
         };
-        self.hosting_cache.write().clear_abandonment(contract);
         debug!(
             contract = %contract,
             delegates,
@@ -3179,6 +3189,7 @@ impl HostingManager {
         contract: &ContractKey,
         peer: PeerKey,
     ) -> AddSubscriberOutcome {
+        let mut cache = self.hosting_cache.write();
         let mut entry = self.downstream_subscribers.entry(*contract).or_default();
         let is_new = !entry.contains_key(&peer);
         if is_new && entry.len() >= MAX_DOWNSTREAM_SUBSCRIBERS_PER_CONTRACT {
@@ -3192,7 +3203,7 @@ impl HostingManager {
         entry.insert(peer, self.time_source.now());
         drop(entry);
         if is_new {
-            self.hosting_cache.write().clear_abandonment(contract);
+            cache.clear_abandonment(contract);
             AddSubscriberOutcome::NewAdd
         } else {
             AddSubscriberOutcome::Renewal
@@ -3263,23 +3274,37 @@ impl HostingManager {
     /// Remove a downstream peer's subscription for a contract.
     /// Returns true if the peer was found and removed.
     pub fn remove_downstream_subscriber(&self, contract: &ContractKey, peer: &PeerKey) -> bool {
-        let removed = if let Some(mut peers) = self.downstream_subscribers.get_mut(contract) {
-            peers.remove(peer).is_some()
-        } else {
-            false
+        if !self
+            .downstream_subscribers
+            .get(contract)
+            .is_some_and(|peers| peers.contains_key(peer))
+        {
+            return false;
+        }
+        let (removed, persist) = {
+            let mut cache = self.hosting_cache.write();
+            let removed = if let Some(mut peers) = self.downstream_subscribers.get_mut(contract) {
+                peers.remove(peer).is_some()
+            } else {
+                false
+            };
+            let persist = if removed {
+                // Remove the map entry if no peers remain
+                self.downstream_subscribers
+                    .remove_if(contract, |_, peers| peers.is_empty());
+                // If the contract has just transitioned to no-longer-in-use, record
+                // abandonment while holding `hosting_cache.write()` so a concurrent
+                // subscribe cannot interleave. A single remote Unsubscribe drops at
+                // most one contract, so it never creates a bulk-eviction cliff and
+                // does not raise `tier0_count_cap`.
+                self.maybe_record_abandonment_in_memory_locked(&mut cache, contract)
+            } else {
+                false
+            };
+            (removed, persist)
         };
-        if removed {
-            // Remove the map entry if no peers remain
-            self.downstream_subscribers
-                .remove_if(contract, |_, peers| peers.is_empty());
-            // If the contract has just transitioned to no-longer-in-use, record
-            // abandonment. A single remote Unsubscribe drops at most one
-            // contract, so it never creates a bulk-eviction cliff and does not
-            // raise `tier0_count_cap` (preventing churn-driven cap inflation
-            // and O(N) write-lock scans per remote Unsubscribe).
-            if self.maybe_record_abandonment_in_memory(contract) {
-                self.persist_last_access_ms(contract, None, None);
-            }
+        if persist {
+            self.persist_last_access_ms(contract, None, None);
         }
         removed
     }
@@ -3541,17 +3566,21 @@ impl HostingManager {
     /// eviction *eligibility*. A contract with no budget pressure on it
     /// stays cached regardless.
     ///
-    /// Lock-order note: `contract_in_use` reads only the subscription
-    /// DashMaps and never touches `hosting_cache`, so calling it from
-    /// here is safe even though we then take the `hosting_cache` write
-    /// lock. Callers must invoke this AFTER any subscription-map guard
-    /// they hold has been dropped (the guard is needed to mutate state,
-    /// not to read `contract_in_use`).
-    fn maybe_record_abandonment_in_memory(&self, contract: &ContractKey) -> bool {
+    /// Record abandonment in `cache` when `contract` is no longer in use,
+    /// returning whether `last_access_ms` persistence is needed after the lock
+    /// is released.
+    ///
+    /// Callers must already hold `hosting_cache.write()` across both their
+    /// subscription-map mutation and this check, with any DashMap guard dropped
+    /// beforehand (canonical lock order: `hosting_cache` -> subscription maps).
+    fn maybe_record_abandonment_in_memory_locked(
+        &self,
+        cache: &mut HostingCache<DynTimeSource>,
+        contract: &ContractKey,
+    ) -> bool {
         if self.contract_in_use(contract) {
             return false;
         }
-        let mut cache = self.hosting_cache.write();
         let had_entry = cache
             .get(contract)
             .is_some_and(|e| e.abandoned_at.is_none());
@@ -3885,18 +3914,25 @@ impl HostingManager {
     /// Non-cycling: a re-registration must go through `finalize_host_subscribe`
     /// (fetch-first), which registers nothing while state is unfetchable.
     pub(crate) fn drop_phantom_downstream(&self, key: &ContractKey) -> usize {
-        let removed = self
-            .downstream_subscribers
-            .remove(key)
-            .map(|(_, peers)| peers.len())
-            .unwrap_or(0);
-        if removed > 0 {
-            // Same as lease expiry: the contract may have just transitioned to
-            // no-longer-in-use. A phantom drop handles one contract at a time
-            // and never triggers a bulk-eviction cliff.
-            if self.maybe_record_abandonment_in_memory(key) {
-                self.persist_last_access_ms(key, None, None);
-            }
+        let (removed, persist) = {
+            let mut cache = self.hosting_cache.write();
+            let removed = self
+                .downstream_subscribers
+                .remove(key)
+                .map(|(_, peers)| peers.len())
+                .unwrap_or(0);
+            let persist = if removed > 0 {
+                // Same as lease expiry: the contract may have just transitioned to
+                // no-longer-in-use. Hold `hosting_cache.write()` across removal and
+                // abandonment so concurrent subscribes cannot interleave.
+                self.maybe_record_abandonment_in_memory_locked(&mut cache, key)
+            } else {
+                false
+            };
+            (removed, persist)
+        };
+        if persist {
+            self.persist_last_access_ms(key, None, None);
         }
         self.phantom_repair.remove(key);
         removed
@@ -4607,7 +4643,11 @@ impl HostingManager {
     pub fn touch_hosting(&self, key: &ContractKey) {
         let persist_due = {
             let mut cache = self.hosting_cache.write();
-            cache.touch(key);
+            cache.touch_with_tier(key, || {
+                let (c_subs, d_subs) = self.local_and_downstream_counts(key);
+                decision::SubscriptionTier::from_counts(c_subs, d_subs)
+                    != decision::SubscriptionTier::Unsubscribed
+            });
             cache.take_access_persist_due(key, METADATA_ACCESS_PERSIST_INTERVAL)
         };
         // Debounced redb persistence of genuine local-cache GET timestamps so
@@ -14267,5 +14307,62 @@ mod shrink_pacing_tests {
             16_450,
             "runtime batch drop must never shrink an existing higher startup hold when cache.len() > installed"
         );
+    }
+    #[test]
+    fn concurrent_subscription_transitions_keep_tier0_was_subscribed_in_sync() {
+        let manager = HostingManager::new(10_000_000);
+        let key = key(777);
+        assert!(
+            manager
+                .record_contract_access(key, 100, AccessType::Get, HostingCause::TransitGet)
+                .admitted
+        );
+
+        let client_id = crate::client_events::ClientId::next();
+        let peer = crate::ring::interest::PeerKey(
+            crate::transport::TransportKeypair::new().public().clone(),
+        );
+
+        std::thread::scope(|s| {
+            let m = &manager;
+            s.spawn(move || {
+                for _ in 0..300 {
+                    m.add_client_subscription(key.id(), client_id);
+                    let _ = m.remove_client_from_contract(key.id(), client_id);
+                }
+            });
+            s.spawn(move || {
+                for _ in 0..300 {
+                    m.add_delegate_subscription(&key);
+                    m.remove_delegate_subscription(&key);
+                }
+            });
+            s.spawn(move || {
+                for _ in 0..300 {
+                    let _ = m.add_downstream_subscriber_if_hosted(&key, peer.clone());
+                    let _ = m.remove_downstream_subscriber(&key, &peer);
+                }
+            });
+            s.spawn(move || {
+                for _ in 0..400 {
+                    let cache = m.hosting_cache.read();
+                    let in_use = m.contract_in_use(&key);
+                    let was_sub = cache
+                        .get(&key)
+                        .expect("contract remains hosted")
+                        .tier0_was_subscribed;
+                    assert_eq!(
+                        was_sub, in_use,
+                        "tier0_was_subscribed ({was_sub}) diverged from contract_in_use ({in_use})"
+                    );
+                }
+            });
+        });
+
+        let cache = manager.hosting_cache.read();
+        let in_use = manager.contract_in_use(&key);
+        let entry = cache.get(&key).expect("contract remains hosted");
+        assert_eq!(entry.tier0_was_subscribed, in_use);
+        assert!(!in_use);
     }
 }

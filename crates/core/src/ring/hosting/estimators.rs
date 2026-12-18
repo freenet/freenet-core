@@ -54,8 +54,8 @@ const MOM_PRIOR_SHRINKAGE_CONTRACTS: f64 = 32.0;
 const MIN_PRIOR_ALPHA: f64 = 0.05;
 const MAX_PRIOR_ALPHA: f64 = 4.0;
 
-/// Bounds on online-adapted Gamma prior exposure `beta_0` (1 hour to 30 days).
-const MIN_PRIOR_BETA_SECS: f64 = 3600.0;
+/// Bounds on online-adapted Gamma prior exposure `beta_0` (1 day to 30 days).
+const MIN_PRIOR_BETA_SECS: f64 = 24.0 * 3600.0;
 const MAX_PRIOR_BETA_SECS: f64 = 30.0 * 24.0 * 3600.0;
 
 /// Minimum `!was_hosted` forwarded-GET samples before PAV overrides cold-start prior.
@@ -169,7 +169,7 @@ fn fit_single_channel_mom(obs: &[(f64, f64)], default_alpha: f64, default_beta: 
         sum_t += t;
         sum_t2 += t * t;
     }
-    if sum_t <= 0.0 || sum_t2 <= 0.0 || sum_y <= 0.0 {
+    if sum_t <= 0.0 || sum_t2 <= 0.0 || sum_y <= 1e-12 {
         return (default_alpha, default_beta);
     }
     let mu_hat = sum_y / sum_t;
@@ -189,7 +189,18 @@ fn fit_single_channel_mom(obs: &[(f64, f64)], default_alpha: f64, default_beta: 
     } else {
         default_alpha
     };
-    let raw_beta = (raw_alpha / mu_hat).clamp(MIN_PRIOR_BETA_SECS, MAX_PRIOR_BETA_SECS);
+    let unclamped_beta = raw_alpha / mu_hat;
+    let raw_beta = unclamped_beta.clamp(MIN_PRIOR_BETA_SECS, MAX_PRIOR_BETA_SECS);
+    // Scale raw_alpha down when raw_beta hits MAX_PRIOR_BETA_SECS (quiet caches)
+    // so raw_alpha / raw_beta preserves mu_hat down to MIN_PRIOR_ALPHA / MAX_PRIOR_BETA_SECS.
+    // Never scale raw_alpha upward when raw_beta hits MIN_PRIOR_BETA_SECS: heavy-tailed
+    // hot-key outliers have low raw_alpha and high mu_hat, and raising raw_alpha toward
+    // MAX_PRIOR_ALPHA would impute hot-key demand to every cold offer.
+    let raw_alpha = if unclamped_beta > MAX_PRIOR_BETA_SECS {
+        (mu_hat * raw_beta).clamp(MIN_PRIOR_ALPHA, raw_alpha)
+    } else {
+        raw_alpha
+    };
 
     let w = (n as f64) / (n as f64 + MOM_PRIOR_SHRINKAGE_CONTRACTS);
     let alpha = ((1.0 - w) * default_alpha + w * raw_alpha).clamp(MIN_PRIOR_ALPHA, MAX_PRIOR_ALPHA);
@@ -240,6 +251,22 @@ impl ReadRateState {
             discounted_client_reads: 0.5 * decayed_reads,
             discounted_transit_reads: 0.5 * decayed_reads,
             discounted_exposure_secs: exposure,
+        }
+    }
+
+    /// Decay counts and existing exposure by `dt` without adding new exposure
+    /// (used while a contract is subscribed so subscribed time does not inflate
+    /// zero-read Tier-0 exposure).
+    pub fn decayed_existing(&self, dt: Duration) -> Self {
+        let dt_secs = dt.as_secs_f64();
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return *self;
+        }
+        let w = (-READ_RATE_DECAY_PER_SEC * dt_secs).exp();
+        Self {
+            discounted_client_reads: self.discounted_client_reads * w,
+            discounted_transit_reads: self.discounted_transit_reads * w,
+            discounted_exposure_secs: self.discounted_exposure_secs * w,
         }
     }
 
@@ -382,7 +409,27 @@ impl AltRetrievabilityEstimator {
     /// Expected retrievability loss `1 - P_alt(d)` if this node drops the contract.
     #[inline]
     pub fn loss_weight(&self, distance: f64) -> f64 {
-        (1.0 - self.predict(distance)).clamp(
+        const OUTER_BLEND_START_DIST: f64 = DISTANCE_BUCKET_UPPER_BOUNDS[3]; // 0.06
+        const OUTER_PRIOR_FLOOR_MAX_WEIGHT: f64 = 0.25;
+
+        let d = if distance.is_finite() {
+            distance.clamp(0.0, 0.5)
+        } else {
+            0.5
+        };
+        let p_local = self.predict(d);
+        // Outer-ring (`d > 0.06`) `!was_hosted` forwarded-GET misses often reflect
+        // unroutable or nonexistent keys rather than local sole-copy risk, which can
+        // pull monotone PAV into a flat plateau across `[0.06, 0.50]`. Gently blend
+        // in up to 25% of the cold-start prior floor outside `0.06` so `loss_weight(d)`
+        // remains monotone non-increasing (and strictly decreasing where the prior
+        // exceeds `p_local`) without overriding strong empirical demand signals.
+        let outer_weight = OUTER_PRIOR_FLOOR_MAX_WEIGHT
+            * ((d - OUTER_BLEND_START_DIST) / (0.5 - OUTER_BLEND_START_DIST)).clamp(0.0, 1.0);
+        let p_eff = ((1.0 - outer_weight) * p_local
+            + outer_weight * p_local.max(cold_start_alt_retrievability(d)))
+        .clamp(MIN_ALT_RETRIEVABILITY_PROB, MAX_ALT_RETRIEVABILITY_PROB);
+        (1.0 - p_eff).clamp(
             1.0 - MAX_ALT_RETRIEVABILITY_PROB,
             1.0 - MIN_ALT_RETRIEVABILITY_PROB,
         )
@@ -648,5 +695,125 @@ mod tests {
         let fitted_const = ReadRatePriors::fit_online_mom(constant);
         assert!(fitted_const.client_alpha.is_finite());
         assert!(fitted_const.client_beta_secs.is_finite());
+    }
+
+    #[test]
+    fn fit_online_mom_preserves_mean_when_beta_clamped_to_max() {
+        // Quiet cache: 512 contracts with very low read rate mu_hat = 2e-8/s and
+        // zero overdispersion, so raw_alpha falls back to default_alpha (0.35)
+        // and raw_alpha / mu_hat = 1.75e7s > MAX_PRIOR_BETA_SECS (2.592e6s).
+        // Clamping raw_beta down to MAX_PRIOR_BETA_SECS without scaling raw_alpha
+        // leaves raw_alpha / raw_beta = 1.35e-7/s (6.75x above mu_hat!).
+        let exposure = 1_000_000.0;
+        let samples = (0..512).map(|_| (0.0, 0.02, exposure));
+        let fitted = ReadRatePriors::fit_online_mom(samples);
+        let mu_hat = 0.02 / exposure; // 2e-8/s
+        let defaults = ReadRatePriors::default();
+        let default_transit_mu = defaults.transit_alpha / defaults.transit_beta_secs;
+        let w = 512.0 / (512.0 + MOM_PRIOR_SHRINKAGE_CONTRACTS);
+        let expected_shrunk_mu = (1.0 - w) * default_transit_mu + w * mu_hat;
+        let actual_transit_mu = fitted.transit_alpha / fitted.transit_beta_secs;
+        assert!(
+            actual_transit_mu <= expected_shrunk_mu * 1.25,
+            "clamping beta to MAX_PRIOR_BETA_SECS must not inflate transit cold rate: actual={actual_transit_mu:.3e}, expected<={:.3e}",
+            expected_shrunk_mu * 1.25
+        );
+    }
+
+    #[test]
+    fn alt_retrievability_loss_weight_preserves_outer_locality_under_far_bucket_misses() {
+        // Simulate gw2 empirical forwarded-GET distribution: rising P_alt in
+        // buckets 0..4, then dropping in buckets 6..7 (d > 0.20), which pulls
+        // monotone PAV into a flat plateau across [0.06, 0.50].
+        let mut est = AltRetrievabilityEstimator::new();
+        let bucket_rates = [
+            (0.0025, 0.06),
+            (0.0100, 0.09),
+            (0.0225, 0.30),
+            (0.0450, 0.40),
+            (0.0800, 0.51),
+            (0.1500, 0.51),
+            (0.2750, 0.37),
+            (0.4250, 0.10),
+        ];
+        for round in 0..80 {
+            for &(d, rate) in &bucket_rates {
+                let threshold = (rate * 100.0) as usize;
+                let outcome = if (round * 17) % 100 < threshold {
+                    ForwardedGetOutcome::Found
+                } else {
+                    ForwardedGetOutcome::NotFound
+                };
+                est.observe_unhosted(d, outcome);
+            }
+        }
+        assert!(
+            est.loss_weight(0.0025) > est.loss_weight(0.08),
+            "inner loss_weight must exceed mid-ring loss_weight"
+        );
+        assert!(
+            est.brier_skill().is_none_or(|s| s >= 0.0),
+            "test fixture must keep non-negative skill so PAV curve is active: {:?}",
+            est.brier_skill()
+        );
+        assert!(
+            (est.loss_weight(0.03) - (1.0 - est.predict(0.03))).abs() < 1e-12,
+            "d <= 0.06 must match 1 - predict(d) unchanged"
+        );
+        assert!(
+            est.loss_weight(0.08) > est.loss_weight(0.28)
+                && est.loss_weight(0.28) > est.loss_weight(0.45),
+            "outer-ring misses must not flatten loss_weight across [0.06, 0.50]: lw(0.08)={:.4}, lw(0.28)={:.4}, lw(0.45)={:.4}",
+            est.loss_weight(0.08),
+            est.loss_weight(0.28),
+            est.loss_weight(0.45),
+        );
+        assert!(
+            est.loss_weight(0.45) > 0.40,
+            "outer floor blend must preserve empirical demand signal instead of crushing far loss_weight: lw(0.45)={:.4}",
+            est.loss_weight(0.45)
+        );
+    }
+
+    #[test]
+    fn fit_online_mom_does_not_inflate_cold_rate_under_hot_key_outliers() {
+        // 8192 Tier-0 contracts at hour 12: 8176 quiet (0 post-admission reads)
+        // and 16 hot outliers with 1024 transit reads in hour 1 (decayed ~920 at hour 12).
+        // Clamping raw_beta up to MIN_PRIOR_BETA_SECS (24h) must NOT raise raw_alpha
+        // above the heavy-tailed MoM shape, otherwise cold offers would beat 12h 1-read incumbents.
+        let dt_11h = Duration::from_secs(11 * 3600);
+        let dt_12h = Duration::from_secs(12 * 3600);
+        let mut quiet = ReadRateState::new();
+        quiet.observe(dt_12h, false, false);
+        let mut hot = ReadRateState::new();
+        for _ in 0..1024 {
+            hot.observe(Duration::from_secs(3), false, true);
+        }
+        let hot = hot.decayed(dt_11h);
+
+        let samples = (0..8176)
+            .map(|_| (0.0, 0.0, quiet.discounted_exposure_secs))
+            .chain((0..16).map(|_| {
+                (
+                    0.0,
+                    hot.discounted_transit_reads,
+                    hot.discounted_exposure_secs,
+                )
+            }));
+        let fitted = ReadRatePriors::fit_online_mom(samples);
+        assert!(
+            fitted.transit_beta_secs >= MIN_PRIOR_BETA_SECS - 1e-6,
+            "transit_beta_secs must respect 24h minimum floor: {}",
+            fitted.transit_beta_secs
+        );
+
+        let cold_rate = ReadRateState::cold_start_rate_per_sec(&fitted);
+        let mut incumbent = ReadRateState::new();
+        incumbent.observe(Duration::ZERO, false, true);
+        let incumbent_12h = incumbent.expected_read_rate_per_sec(dt_12h, &fitted);
+        assert!(
+            cold_rate < incumbent_12h,
+            "hot-key outliers must not raise cold_rate ({cold_rate:.3e}) above 12h 1-read incumbent ({incumbent_12h:.3e}); priors={fitted:?}"
+        );
     }
 }
