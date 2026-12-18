@@ -134,6 +134,7 @@ function Get-LatestFreenetVersion {
         # Fall back to the GitHub REST API below.
     }
 
+    $ProgressPreference = "SilentlyContinue"
     $release = Invoke-RestMethod -Uri $ApiUrl -Headers @{ "User-Agent" = "freenet-installer" }
     return (Resolve-ValidatedVersion -RawVersion $release.tag_name)
 }
@@ -314,7 +315,26 @@ function Parse-ChecksumsManifest {
     return $checksums
 }
 
+# Download a URL to a local file with the progress bar suppressed.
+# In Windows PowerShell 5.1, Invoke-WebRequest updates the console progress bar
+# on every buffer chunk unless $ProgressPreference is SilentlyContinue, which
+# slows multi-megabyte downloads by ~10-20x. Assigning $ProgressPreference inside
+# the function keeps it scoped locally so `irm ... | iex` does not mutate the
+# caller's session preference.
+function Invoke-DownloadFile {
+    param(
+        [Parameter(Mandatory=$true)][string]$Uri,
+        [Parameter(Mandatory=$true)][string]$OutFile
+    )
+    $ProgressPreference = "SilentlyContinue"
+    Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing
+}
+
 function Invoke-FreenetInstall {
+# Suppress the PowerShell 5.1 progress bar for downloads and Expand-Archive
+# within this function scope only (does not leak into the caller's session).
+$ProgressPreference = "SilentlyContinue"
+
 # -- Platform check ---------------------------------------------------
 
 if ([System.Environment]::Is64BitOperatingSystem -eq $false) {
@@ -385,7 +405,7 @@ try {
     $checksumsPath = Join-Path $tempDir "SHA256SUMS.txt"
     try {
         Write-Info "Downloading checksums..."
-        Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $checksumsPath -UseBasicParsing
+        Invoke-DownloadFile -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $checksumsPath
     } catch {
         Write-Err "Failed to download SHA256SUMS.txt for version ${version}; refusing to install an unverified release: $_"
     }
@@ -396,7 +416,7 @@ try {
     $sigPath = Join-Path $tempDir "SHA256SUMS.txt.sig"
     try {
         Write-Info "Downloading release signature..."
-        Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt.sig" -OutFile $sigPath -UseBasicParsing
+        Invoke-DownloadFile -Uri "$baseUrl/SHA256SUMS.txt.sig" -OutFile $sigPath
     } catch {
         Write-Err "Failed to download SHA256SUMS.txt.sig for version ${version}; refusing to install an unverified release: $_"
     }
@@ -412,7 +432,7 @@ try {
     }
     $freenetZipPath = Join-Path $tempDir $freenetZip
     Write-Info "Downloading freenet..."
-    Invoke-WebRequest -Uri "$baseUrl/$freenetZip" -OutFile $freenetZipPath -UseBasicParsing
+    Invoke-DownloadFile -Uri "$baseUrl/$freenetZip" -OutFile $freenetZipPath
 
     Write-Info "Verifying freenet checksum..."
     $actual = (Get-FileHash -Path $freenetZipPath -Algorithm SHA256).Hash.ToLower()
@@ -426,7 +446,7 @@ try {
     $fdevZipPath = Join-Path $tempDir $fdevZip
     try {
         Write-Info "Downloading fdev..."
-        Invoke-WebRequest -Uri "$baseUrl/$fdevZip" -OutFile $fdevZipPath -UseBasicParsing
+        Invoke-DownloadFile -Uri "$baseUrl/$fdevZip" -OutFile $fdevZipPath
     } catch {
         Write-Warn "fdev not available for this release. Skipping."
         $fdevZipPath = $null

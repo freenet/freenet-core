@@ -311,6 +311,13 @@ assert_eq "$RC" "0" "exit 43 is reported as success (SuccessExitStatus=42 43)"
 assert_eq "$(starts_of)" "1" "exit 43 does NOT restart the node in-process"
 assert_not_contains "$LOG" "update|" "exit 43 does NOT run the updater"
 
+# 4b. Exit 47 (a non-Freenet process holds the client API port): exit 47
+#     without restarting in-process and without running the updater.
+run_wrapper "$(printf '47\n0')"
+assert_eq "$RC" "47" "exit 47 propagates non-zero exit 47 to the service manager"
+assert_eq "$(starts_of)" "1" "exit 47 does NOT restart the node in-process"
+assert_not_contains "$LOG" "update|" "exit 47 does NOT run the updater"
+
 # ---------------------------------------------------------------------------
 # 5. A signal aimed at the NODE ALONE is not a stop of the service, so it must
 #    restart and self-heal like any other unexpected death.

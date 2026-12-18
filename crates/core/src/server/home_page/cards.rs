@@ -468,10 +468,14 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
             a = snap.nat_stats.attempts,
             recent = recent,
             verdict = verdict,
-            // Only when some attempts failed but not all: with no failures the
-            // note would describe something that did not happen, and when all
-            // failed the port-forward advice applies instead.
-            note = if all_failed || snap.nat_stats.successes >= snap.nat_stats.attempts {
+            // Only when some attempts failed but not all, and not while the
+            // persisting gateway-only firewall warning is active: with no
+            // failures the note would describe something that did not happen,
+            // and when blocked or gateway-only it contradicts the warning.
+            note = if all_failed
+                || snap.gateway_only_persisting
+                || snap.nat_stats.successes >= snap.nat_stats.attempts
+            {
                 ""
             } else {
                 r#"<p class="muted-hint">Failed attempts are normal: many peers sit behind routers that block unsolicited connections, and your node keeps trying others.</p>"#
@@ -484,7 +488,9 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         String::new()
     };
 
-    // Failure diagnostics — demoted when connected (muted style, collapsed)
+    // Failure diagnostics: demoted only when the node is connected and not
+    // degraded by a persisting gateway-only or blocked-NAT state. Showing
+    // "(normal)" alongside a firewall or NAT warning contradicts the warning.
     let failures_html = if !snap.failures.is_empty() {
         let mut items = String::new();
         for f in &snap.failures {
@@ -493,9 +499,12 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
                 f.address, f.reason_html
             ));
         }
-        if snap.open_connections > 0 {
-            // Demoted: muted style when node is otherwise connected. The id
-            // lets dashboard.js keep it open across the 5 s refresh.
+        let demote_failures = snap.open_connections > 0
+            && !snap.gateway_only_persisting
+            && !snap.nat_stats.looks_blocked();
+        if demote_failures {
+            // Demoted: muted style when node is otherwise connected and healthy.
+            // The id lets dashboard.js keep it open across the 5 s refresh.
             format!(
                 r#"<details class="diagnostics-muted" id="connection-failures">
                     <summary>{n} recent connection attempt(s) failed <span class="muted-hint">(normal)</span></summary>
@@ -505,16 +514,25 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
                 items = items,
             )
         } else {
-            // Prominent: when not connected, failures are actionable
+            // Prominent: when disconnected or degraded (gateway-only / blocked NAT),
+            // failures are actionable diagnostics rather than normal churn.
+            let attempts_line = if snap.open_connections == 0 {
+                format!(
+                    r#"<p class="attempts">Attempted {attempts} connection(s) over {elapsed}. Retrying...</p>"#,
+                    attempts = snap.connection_attempts,
+                    elapsed = format_duration(snap.elapsed_secs),
+                )
+            } else {
+                String::new()
+            };
             format!(
                 r#"<div class="diagnostics">
                     <h3>Connection Issues</h3>
                     <ul>{items}</ul>
-                    <p class="attempts">Attempted {attempts} connection(s) over {elapsed}. Retrying...</p>
+                    {attempts_line}
                 </div>"#,
                 items = items,
-                attempts = snap.connection_attempts,
-                elapsed = format_duration(snap.elapsed_secs),
+                attempts_line = attempts_line,
             )
         }
     } else if snap.open_connections == 0 && snap.connection_attempts > 0 {

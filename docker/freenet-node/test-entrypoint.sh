@@ -313,7 +313,7 @@ check "the backoff ceiling is jittered as well" \
 check "restart_delay never exceeds the maximum" 300 "$(restart_delay 40)"
 
 # ---------------------------------------------------------------------------
-# The 0|43 skip set must match the systemd unit's ExecStopPost. Getting this
+# The 0|43|47 skip set must match the systemd unit's ExecStopPost. Getting this
 # wrong means either updating on a clean shutdown (pointless work on every
 # stop) or, far worse, NOT updating on a crash, which removes the self-heal
 # path that lets a later fixed release rescue a wedged node.
@@ -327,6 +327,10 @@ check "no update on a clean exit" "" "$(cat "$STATE/update.log")"
 reset_state
 update_after_exit 43
 check "no update on exit 43 (already running)" "" "$(cat "$STATE/update.log")"
+
+reset_state
+update_after_exit 47
+check "no update on exit 47 (port held by non-Freenet process)" "" "$(cat "$STATE/update.log")"
 
 reset_state
 update_after_exit 42
@@ -407,6 +411,13 @@ printf '43\n' > "$STATE/exit-codes"
 check "exit 43 stops rather than restarting" 43 "$(run_entrypoint)"
 check "exit 43 attempts no update" "" "$(cat "$STATE/update.log")"
 check "exit 43 starts the node exactly once" \
+    1 "$(grep -c '^network ' "$STATE/network.log")"
+
+fresh_run
+printf '47\n' > "$STATE/exit-codes"
+check "exit 47 stops rather than restarting" 47 "$(run_entrypoint)"
+check "exit 47 attempts no update" "" "$(cat "$STATE/update.log")"
+check "exit 47 starts the node exactly once" \
     1 "$(grep -c '^network ' "$STATE/network.log")"
 
 # The case this whole image exists for: an available update must be applied

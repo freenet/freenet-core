@@ -1641,7 +1641,7 @@ TimeoutStopSec=45
 
 # Auto-update / crash-loop rollback / boot-crash self-heal: run `freenet update`
 # before systemd restarts the service on ANY non-graceful exit — every
-# $EXIT_STATUS except 0 (graceful) and 43 (another instance already running).
+# $EXIT_STATUS except 0 (graceful), 43 (another instance), and 47 (port in use).
 # That covers the voluntary update-needed exit 42, the fast-crash code 45
 # (#4551), AND the crash codes the listener watchdog never produces: panics
 # (101), SIGABRT/SIGKILL/SIGSEGV (134/137/139, which systemd may pass as signal
@@ -1709,7 +1709,7 @@ TimeoutStopSec=45
 #    ambiguity that caused #5227 and cannot be kept without reinstating the bug.
 #    Detecting a startup HANG needs a real mechanism — WatchdogSec=, or
 #    installing the signal handler before the heavy startup work — not this hook.
-ExecStopPost=-/bin/sh -c 'case "$$SERVICE_RESULT $$EXIT_CODE" in "success killed") exit 0 ;; esac; case "$$EXIT_STATUS" in 0|43) ;; *) {post_stop_env}="$$EXIT_STATUS" {binary} update --quiet ;; esac'
+ExecStopPost=-/bin/sh -c 'case "$$SERVICE_RESULT $$EXIT_CODE" in "success killed") exit 0 ;; esac; case "$$EXIT_STATUS" in 0|43|47) ;; *) {post_stop_env}="$$EXIT_STATUS" {binary} update --quiet ;; esac'
 # Exit 42 (auto-update) and 43 (another instance) are clean exits, so they are
 # not counted as failures — without this, rapid update cycles (exit 42 →
 # ExecStopPost → restart) could exhaust the burst limit and kill the service.
@@ -1721,8 +1721,13 @@ ExecStopPost=-/bin/sh -c 'case "$$SERVICE_RESULT $$EXIT_CODE" in "success killed
 # newer release fixes. (44 is the internal bundle-update-staged code, never
 # emitted by `freenet network`.)
 SuccessExitStatus=42 43
-# Exit code 43 = another instance is already running on the port.
-# Do NOT restart — the existing instance is healthy.
+# Exit code 43 = another Freenet instance is already running on the port (stand down).
+# Exit code 47 = another (non-Freenet) process holds the client API port: kept
+# out of SuccessExitStatus (so conflicts surface as non-success) and skipped by
+# ExecStopPost above (no update/rollback). Left out of RestartPreventExitStatus
+# so a brief transient port holder gets ~5 retries under StartLimitBurst=5 /
+# StartLimitIntervalSec=120 (~1-2 min) before systemd stops the unit in failed
+# state cleanly without triggering rollback (recover with `systemctl reset-failed`).
 RestartPreventExitStatus=43
 
 # Logging
@@ -1868,7 +1873,7 @@ TimeoutStopSec=45
 
 # Auto-update / crash-loop rollback / boot-crash self-heal: run `freenet update`
 # before systemd restarts the service on ANY non-graceful exit — every
-# $EXIT_STATUS except 0 (graceful) and 43 (another instance already running).
+# $EXIT_STATUS except 0 (graceful), 43 (another instance), and 47 (port in use).
 # That covers the voluntary update-needed exit 42, the fast-crash code 45
 # (#4551), AND the crash codes the listener watchdog never produces: panics
 # (101), SIGABRT/SIGKILL/SIGSEGV (134/137/139, which systemd may pass as signal
@@ -1936,7 +1941,7 @@ TimeoutStopSec=45
 #    ambiguity that caused #5227 and cannot be kept without reinstating the bug.
 #    Detecting a startup HANG needs a real mechanism — WatchdogSec=, or
 #    installing the signal handler before the heavy startup work — not this hook.
-ExecStopPost=-/bin/sh -c 'case "$$SERVICE_RESULT $$EXIT_CODE" in "success killed") exit 0 ;; esac; case "$$EXIT_STATUS" in 0|43) ;; *) {post_stop_env}="$$EXIT_STATUS" {binary} update --quiet ;; esac'
+ExecStopPost=-/bin/sh -c 'case "$$SERVICE_RESULT $$EXIT_CODE" in "success killed") exit 0 ;; esac; case "$$EXIT_STATUS" in 0|43|47) ;; *) {post_stop_env}="$$EXIT_STATUS" {binary} update --quiet ;; esac'
 # Exit 42 (auto-update) and 43 (another instance) are clean exits, so they are
 # not counted as failures — without this, rapid update cycles (exit 42 →
 # ExecStopPost → restart) could exhaust the burst limit and kill the service.
@@ -1948,8 +1953,13 @@ ExecStopPost=-/bin/sh -c 'case "$$SERVICE_RESULT $$EXIT_CODE" in "success killed
 # newer release fixes. (44 is the internal bundle-update-staged code, never
 # emitted by `freenet network`.)
 SuccessExitStatus=42 43
-# Exit code 43 = another instance is already running on the port.
-# Do NOT restart — the existing instance is healthy.
+# Exit code 43 = another Freenet instance is already running on the port (stand down).
+# Exit code 47 = another (non-Freenet) process holds the client API port: kept
+# out of SuccessExitStatus (so conflicts surface as non-success) and skipped by
+# ExecStopPost above (no update/rollback). Left out of RestartPreventExitStatus
+# so a brief transient port holder gets ~5 retries under StartLimitBurst=5 /
+# StartLimitIntervalSec=120 (~1-2 min) before systemd stops the unit in failed
+# state cleanly without triggering rollback (recover with `systemctl reset-failed`).
 RestartPreventExitStatus=43
 
 # Logging
@@ -2490,7 +2500,7 @@ mod tests {
         let env = super::super::super::rollback::POST_STOP_EXIT_CODE_ENV_VAR;
         // Skip 0 and 43; run update (with the status forwarded) for everything
         // else that gets past the #5227 deliberate-stop guard.
-        let expected = format!(r#"case "$$EXIT_STATUS" in 0|43) ;; *) {env}="$$EXIT_STATUS""#);
+        let expected = format!(r#"case "$$EXIT_STATUS" in 0|43|47) ;; *) {env}="$$EXIT_STATUS""#);
         let user_unit = generate_user_service_file(
             Path::new("/usr/local/bin/freenet"),
             Path::new("/home/test/.local/state/freenet"),
@@ -2711,6 +2721,13 @@ mod tests {
                 service_result: Some("success"),
                 exit_code: Some("exited"),
                 exit_status: Some("43"),
+                expect_update: false,
+            },
+            StopPostCase {
+                scenario: "a non-Freenet process holds the client API port (exit 47)",
+                service_result: Some("exit-code"),
+                exit_code: Some("exited"),
+                exit_status: Some("47"),
                 expect_update: false,
             },
             // ── Faults and the voluntary update: MUST still run the hook ───

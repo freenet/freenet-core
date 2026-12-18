@@ -62,7 +62,7 @@ argument parsing. Two starts are not recognised that early, a macOS app launch
 and a flag value that spells a subcommand (`--id update network`); for those
 the running node reconciles the entry once it holds its port, like every node
 does. That ordering matters in both directions: a start that loses to a
-running node (exit 43) must not write, and a start that clap rejects (exit 2)
+running node (exit 43) or another process holding the port (exit 47) must not write, and a start that clap rejects (exit 2)
 must still clear. Only a supervisor-run update without `--force`
 honours the record; an absent, unreadable or corrupt record means not opted
 out. To clear a stale one, delete the file.
@@ -73,7 +73,7 @@ protects upgrades FROM a version that writes it; a missing, unknown,
 overwritten or unconsumable record counts the crash as before; and it is a
 hint, never authoritative: never use it to add a count, roll back, or decide
 anything else. Unlike the opt-out record it IS written by a start that later
-loses with exit 43 (it is written first so an early crash still finds one);
+loses with exit 43 or 47 (it is written first so an early crash still finds one); exit 47 is deliberately excluded from systemd `SuccessExitStatus` (so conflicts surface as non-success, bounded by `StartLimitBurst=5`/`StartLimitIntervalSec=120` over ~1-2 min) and skipped by `ExecStopPost` (so it never runs `freenet update` or triggers rollback);
 that only drops the protection for the running instance, which then counts.
 
 There are THREE ways the gate is controlled, not two. The third is BUILD-TIME

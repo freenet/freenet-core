@@ -42,6 +42,11 @@ struct RuntimeVersion {
     version: &'static str,
 }
 
+/// Response header identifying the `/v1/version` endpoint as a Freenet node
+/// so startup port-conflict probes can distinguish Freenet from an unrelated
+/// HTTP server that also happens to return `{"version": "..."}`.
+pub const FREENET_NODE_HEADER: &str = "x-freenet-node";
+
 /// `GET /v1/version` — reports the running node's version so the homepage JS
 /// can detect when it is rendering a stale, cached page from an older binary.
 ///
@@ -50,9 +55,12 @@ struct RuntimeVersion {
 /// constant, but reading the constant directly is always available, even
 /// during the startup window before the snapshot exists.
 async fn runtime_version() -> impl IntoResponse {
-    axum::Json(RuntimeVersion {
-        version: crate::config::PCK_VERSION,
-    })
+    (
+        [(FREENET_NODE_HEADER, "true")],
+        axum::Json(RuntimeVersion {
+            version: crate::config::PCK_VERSION,
+        }),
+    )
 }
 
 async fn web_home_v1(
@@ -172,6 +180,14 @@ mod tests {
 
         let response = runtime_version().await.into_response();
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(FREENET_NODE_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("true"),
+            "endpoint must include the product-specific Freenet identity header"
+        );
 
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();

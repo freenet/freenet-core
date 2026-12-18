@@ -2030,8 +2030,8 @@ curl -sS -o /dev/null -w '%{http_code}\n' -A 'freenet-release-driver' \
   `binstall-smoke-test` will go red until a published release exists.
 
 1. Read the job log. It distinguishes a genuine parse failure from `UNVERIFIED`
-   (GitHub was unreachable) or a port collision (exit 43, another node or
-   canary run on the host — re-run the job).
+   (GitHub was unreachable) or a port collision (exit 43 or 47, another node,
+   canary run, or local service on the host; re-run the job).
 
    It does not always name an offending *line*, and an earlier version of this
    step said it did. The parse-fail and fetch-fail branches echo the offending

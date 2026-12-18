@@ -421,6 +421,130 @@ else
     ok "exit 43 is diagnosed as a port collision, not as an auto-update fault"
 fi
 
+FAKE_47="$TMPROOT/fake-port-in-use-47"
+cat > "$FAKE_47" <<'FAKE47'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+    echo "Freenet version: 0.2.122 (deadbeefcafe)"
+    exit 0
+fi
+logdir=""
+ws_port=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --log-dir) logdir="$2"; shift 2 ;;
+        --ws-api-port) ws_port="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$logdir"
+echo "2026-08-08T02:00:00.000000Z  ERROR freenet: Port ${ws_port:-7509} is occupied by another process" \
+    >> "$logdir/freenet.2026-08-08-02.log"
+exit 47
+FAKE47
+chmod +x "$FAKE_47"
+COLLIDE47_OUT="$(cmd_preflight "$FAKE_47" 2>&1)"
+if [[ "$COLLIDE47_OUT" != *"port collision"* ]]; then
+    bad "cmd_preflight did not diagnose exit 47 as a port collision; got: $COLLIDE47_OUT"
+elif [[ "$COLLIDE47_OUT" == *"the startup update check never ran"* ]]; then
+    bad "cmd_preflight reports exit 47 as 'the startup update check never ran'"
+elif [[ "$COLLIDE47_OUT" == *"GitHub unreachable"* ]]; then
+    bad "cmd_preflight exhausted-retry summary blamed GitHub instead of port collisions; got: $COLLIDE47_OUT"
+elif [[ "$COLLIDE47_OUT" != *"because of port collisions"* ]]; then
+    bad "cmd_preflight exhausted-retry summary did not preserve port collision diagnosis; got: $COLLIDE47_OUT"
+else
+    ok "exit 47 is diagnosed as a port collision (including exhausted-retry summary)"
+fi
+
+# Retry recovery: attempt 1 exits 47 on port N; attempt 2 gets port N+1 and succeeds.
+FAKE_47_RECOVER="$TMPROOT/fake-port-in-use-47-recover"
+RECOVER_PORTS_LOG="$TMPROOT/recover-47-ports.log"
+cat > "$FAKE_47_RECOVER" <<FAKE47REC
+#!/usr/bin/env bash
+if [ "\${1:-}" = "--version" ]; then
+    echo "Freenet version: 0.2.122 (deadbeefcafe)"
+    exit 0
+fi
+logdir=""
+ws_port=""
+while [ \$# -gt 0 ]; do
+    case "\$1" in
+        --log-dir) logdir="\$2"; shift 2 ;;
+        --ws-api-port) ws_port="\$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "\$logdir"
+echo "\$ws_port" >> "$RECOVER_PORTS_LOG"
+count=\$(wc -l < "$RECOVER_PORTS_LOG" | tr -d ' ')
+if [ "\$count" -eq 1 ]; then
+    echo "2026-08-08T02:00:00.000000Z  ERROR freenet: Port \$ws_port is occupied by another process" \
+        >> "\$logdir/freenet.2026-08-08-02.log"
+    exit 47
+fi
+printf '2026-08-08T02:00:01.000000Z  %s\n2026-08-08T02:00:02.000000Z  %s\n2026-08-08T02:00:03.000000Z  %s\n' \
+    "$CHECK_LINE" "$LATEST_SEEN_LINE" "$COMPLETE_LINE" \
+    >> "\$logdir/freenet.2026-08-08-02.log"
+trap 'exit 143' TERM
+while true; do sleep 1; done
+FAKE47REC
+chmod +x "$FAKE_47_RECOVER"
+RECOVER47_RC=0
+RECOVER47_OUT="$(CANARY_ATTEMPTS=2 CANARY_RETRY_SLEEP=0 cmd_preflight "$FAKE_47_RECOVER" 2>&1)" || RECOVER47_RC=$?
+RECOVER_STARTS="$(wc -l < "$RECOVER_PORTS_LOG" | tr -d ' ')"
+RECOVER_PORT_1="$(sed -n '1p' "$RECOVER_PORTS_LOG")"
+RECOVER_PORT_2="$(sed -n '2p' "$RECOVER_PORTS_LOG")"
+if [ "$RECOVER47_RC" -ne 0 ]; then
+    bad "cmd_preflight did not recover after transient exit 47 (rc=$RECOVER47_RC): $RECOVER47_OUT"
+elif [ "$RECOVER_STARTS" -ne 2 ]; then
+    bad "cmd_preflight expected 2 starts for transient exit 47 recovery, got $RECOVER_STARTS"
+elif [ -z "$RECOVER_PORT_1" ] || [ -z "$RECOVER_PORT_2" ] || [ "$RECOVER_PORT_1" = "$RECOVER_PORT_2" ]; then
+    bad "cmd_preflight retry did not rotate ws port: p1=$RECOVER_PORT_1 p2=$RECOVER_PORT_2"
+else
+    ok "exit 47 triggers a retry on a fresh port and passes Gate A when attempt 2 succeeds"
+fi
+
+# Mixed failure causes: attempt 1 hits exit 47 port collision, attempt 2 produces
+# no verdict (e.g. GitHub unreachable). The exhausted summary must report mixed
+# causes rather than blaming all attempts on port collisions.
+FAKE_47_MIXED="$TMPROOT/fake-port-in-use-47-mixed"
+MIXED_COUNT_LOG="$TMPROOT/mixed-47-count.log"
+cat > "$FAKE_47_MIXED" <<FAKE47MIX
+#!/usr/bin/env bash
+if [ "\${1:-}" = "--version" ]; then
+    echo "Freenet version: 0.2.122 (deadbeefcafe)"
+    exit 0
+fi
+logdir=""
+while [ \$# -gt 0 ]; do
+    case "\$1" in
+        --log-dir) logdir="\$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "\$logdir"
+echo "x" >> "$MIXED_COUNT_LOG"
+count=\$(wc -l < "$MIXED_COUNT_LOG" | tr -d ' ')
+if [ "\$count" -eq 1 ]; then
+    exit 47
+fi
+# Attempt 2: starts and logs check, never logs outcome (GitHub unreachable)
+echo "2026-08-08T02:00:01.000000Z  $CHECK_LINE" >> "\$logdir/freenet.2026-08-08-02.log"
+exit 0
+FAKE47MIX
+chmod +x "$FAKE_47_MIXED"
+MIXED47_RC=0
+MIXED47_OUT="$(CANARY_ATTEMPTS=2 CANARY_RETRY_SLEEP=0 cmd_preflight "$FAKE_47_MIXED" 2>&1)" || MIXED47_RC=$?
+if [ "$MIXED47_RC" -eq 0 ]; then
+    bad "cmd_preflight unexpectedly succeeded on mixed exit-47 + no-verdict fixture"
+elif [[ "$MIXED47_OUT" == *"because of port collisions"* ]]; then
+    bad "cmd_preflight blamed ALL attempts on port collisions for mixed failure: $MIXED47_OUT"
+elif [[ "$MIXED47_OUT" != *"1 hit port collisions"* ]]; then
+    bad "cmd_preflight did not report partial port-collision count on mixed failure: $MIXED47_OUT"
+else
+    ok "mixed port-collision + other failure reports partial collision count accurately"
+fi
+
 # ---------------------------------------------------------------------------
 # 8. A BLOCKING gate must leave the node's own output behind.
 #

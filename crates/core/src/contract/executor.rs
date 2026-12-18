@@ -3846,6 +3846,11 @@ mod tests {
                  for guard-elided delegate wasmtime memories; virtual address space only, zero \
                  resident memory charge (#6690)",
             ),
+            (
+                "HTTP_PROBE_MAX_BYTES",
+                "transient 8 KiB read cap for the startup client-API port conflict probe; \
+                 allocated only when a bind fails and dropped before the node starts (#6842)",
+            ),
         ];
 
         // WHAT THE SUM ACTUALLY CONSUMED, not what its source text mentions.

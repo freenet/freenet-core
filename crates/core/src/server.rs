@@ -41,7 +41,7 @@ use crate::{
 pub use app_packaging::{MAX_DECOMPRESSED_STREAM_BYTES, MAX_XZ_DECODER_MEM_BYTES, WebApp};
 
 // Export types needed for integration testing
-pub use client_api::{OriginContract, OriginContractMap};
+pub use client_api::{FREENET_NODE_HEADER, OriginContract, OriginContractMap};
 
 /// API version for websocket and HTTP client API **routing**.
 ///
@@ -202,6 +202,108 @@ impl std::fmt::Debug for HostCallbackResult {
     }
 }
 
+/// Typed error attached as the inner source of an `io::Error` when binding or
+/// listening on the HTTP/WebSocket client API fails because the port is
+/// already occupied (on either the primary or dual-stack companion address).
+///
+/// `bin/freenet.rs` inspects `anyhow::Error::chain()` for this marker so a
+/// bind conflict can classify the live occupant on [`ClientApiPortInUse::addr`]
+/// and choose the matching exit code (`EXIT_CODE_ALREADY_RUNNING`,
+/// `EXIT_CODE_PORT_IN_USE`, or generic exit 1).
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct ClientApiPortInUse {
+    addr: SocketAddr,
+    error_kind: std::io::ErrorKind,
+    message: String,
+}
+
+impl ClientApiPortInUse {
+    /// The socket address whose bind/listen failed with a port conflict.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Underlying `std::io::ErrorKind` (`AddrInUse`, or `PermissionDenied` for
+    /// Windows `WSAEACCES` / excluded port ranges).
+    pub fn error_kind(&self) -> std::io::ErrorKind {
+        self.error_kind
+    }
+
+    /// Returns the first [`ClientApiPortInUse`] in `err`'s cause chain, whether
+    /// present directly or wrapped as a custom `std::io::Error` payload
+    /// (`std::io::Error::source()` delegates past its custom inner error, so a
+    /// plain `downcast_ref::<ClientApiPortInUse>()` on `chain()` misses it).
+    pub fn find_in_chain(err: &anyhow::Error) -> Option<&Self> {
+        err.chain().find_map(|cause| {
+            cause.downcast_ref::<Self>().or_else(|| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::get_ref)
+                    .and_then(|inner| inner.downcast_ref::<Self>())
+            })
+        })
+    }
+
+    /// Returns `true` if `err` (or any cause in its `anyhow::Error::chain()`)
+    /// carries a [`ClientApiPortInUse`] marker.
+    pub fn is_in_chain(err: &anyhow::Error) -> bool {
+        Self::find_in_chain(err).is_some()
+    }
+}
+
+/// Whether a `bind()` or `listen()` error indicates the client API port is
+/// already occupied by another listener rather than an unsupported/unavailable
+/// address family.
+///
+/// On Windows, `WSAEACCES` (`ErrorKind::PermissionDenied`) is returned when
+/// another process holds the port with `SO_EXCLUSIVEADDRUSE` or when the port
+/// falls in a Hyper-V / WinNAT excluded port range, so it is treated as a bind
+/// conflict there. On Unix, `EACCES` on a low port is a privilege error, not a
+/// port conflict.
+fn is_port_conflict_io_error(e: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        e.kind() == std::io::ErrorKind::AddrInUse
+    }
+}
+
+fn wrap_port_conflict(e: std::io::Error, socket: SocketAddr) -> std::io::Error {
+    if !is_port_conflict_io_error(&e) {
+        return e;
+    }
+    let kind = e.kind();
+    let message = if kind == std::io::ErrorKind::PermissionDenied {
+        let family = if socket.is_ipv6() { "ipv6" } else { "ipv4" };
+        format!(
+            "Port {} ({}) cannot be bound (permission denied). On Windows this can mean another process holds it exclusively or the port is in a Hyper-V/WinNAT excluded range (check `netsh int {family} show excludedportrange protocol=tcp`). Stop that process or specify a different port with --ws-api-port.",
+            socket.port(),
+            socket
+        )
+    } else {
+        format!(
+            "Port {} ({}) is already in use. Another process (or another freenet instance) may be using it. Stop that process or specify a different port with --ws-api-port.",
+            socket.port(),
+            socket
+        )
+    };
+    std::io::Error::new(
+        kind,
+        ClientApiPortInUse {
+            addr: socket,
+            error_kind: kind,
+            message,
+        },
+    )
+}
+
 /// For a wildcard or loopback bind address, returns the equivalent address in
 /// the other IP family so the client API can be served on a second, explicit
 /// socket and thus be reachable over both IPv4 and IPv6.
@@ -209,14 +311,14 @@ impl std::fmt::Debug for HostCallbackResult {
 /// This is what makes `http://127.0.0.1:7509/` AND `http://[::1]:7509/` (and
 /// `localhost`, which resolves to either) work on every OS. A single IPv6
 /// socket is not enough: IPv4-mapped acceptance (`IPV6_V6ONLY=false`) applies
-/// only to the `::` wildcard — never to a specific address like `::1` — and is
+/// only to the `::` wildcard (never to a specific address like `::1`) and is
 /// unreliable on Windows even for `::`, so the literal IPv4 loopback is refused
 /// there. See issue #4330.
 ///
 /// Returns `None` for any specific (non-wildcard, non-loopback) address: an
 /// operator who binds the API to a particular interface IP gets exactly that
 /// one socket, with no companion in the other family.
-fn companion_bind_addr(addr: IpAddr) -> Option<IpAddr> {
+pub fn companion_bind_addr(addr: IpAddr) -> Option<IpAddr> {
     match addr {
         IpAddr::V6(v6) if v6 == Ipv6Addr::UNSPECIFIED => Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
         IpAddr::V6(v6) if v6 == Ipv6Addr::LOCALHOST => Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
@@ -229,19 +331,16 @@ fn companion_bind_addr(addr: IpAddr) -> Option<IpAddr> {
     }
 }
 
-async fn serve_with_listener(
+fn bind_tcp_listener(
     socket: SocketAddr,
-    router: axum::Router,
     pre_bound: Option<std::net::TcpListener>,
-) -> std::io::Result<tokio::task::AbortHandle> {
-    let listener = match pre_bound {
+) -> std::io::Result<tokio::net::TcpListener> {
+    match pre_bound {
         Some(std_listener) => {
             std_listener.set_nonblocking(true)?;
-            tokio::net::TcpListener::from_std(std_listener)?
+            tokio::net::TcpListener::from_std(std_listener)
         }
         None => {
-            // Use SO_REUSEADDR so we can rebind immediately if the previous
-            // process exited but the socket is still in TIME_WAIT.
             let std_listener = {
                 let is_ipv6 = socket.is_ipv6();
                 let sock = socket2::Socket::new(
@@ -270,28 +369,31 @@ async fn serve_with_listener(
                 if is_ipv6 {
                     sock.set_only_v6(true)?;
                 }
+                // On Unix, SO_REUSEADDR allows immediate rebind over TIME_WAIT
+                // while still rejecting a second simultaneous listener on the
+                // same address and port. On Windows, SO_REUSEADDR permits
+                // co-binding an actively listening port and suppresses
+                // AddrInUse when another non-exclusive listener holds the port,
+                // so never enable it on Windows.
+                #[cfg(unix)]
                 sock.set_reuse_address(true)?;
                 sock.set_nonblocking(true)?;
-                sock.bind(&socket.into()).map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::AddrInUse {
-                        std::io::Error::new(
-                            std::io::ErrorKind::AddrInUse,
-                            format!(
-                                "Port {} is already in use. Another freenet process may be running. \
-                                 Use 'pkill freenet' to stop it, or specify a different port with --ws-api-port.",
-                                socket.port()
-                            ),
-                        )
-                    } else {
-                        e
-                    }
-                })?;
-                sock.listen(128)?;
+                sock.bind(&socket.into())
+                    .map_err(|e| wrap_port_conflict(e, socket))?;
+                sock.listen(128)
+                    .map_err(|e| wrap_port_conflict(e, socket))?;
                 std::net::TcpListener::from(sock)
             };
-            tokio::net::TcpListener::from_std(std_listener)?
+            tokio::net::TcpListener::from_std(std_listener)
         }
-    };
+    }
+}
+
+fn spawn_http_server(
+    socket: SocketAddr,
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+) -> tokio::task::AbortHandle {
     tracing::info!("HTTP client API listening on {}", socket);
     // Retain the spawn's AbortHandle so the node can tear the server down on
     // graceful shutdown (issue #4401). Dropping the JoinHandle alone does NOT
@@ -307,7 +409,7 @@ async fn serve_with_listener(
             tracing::error!("Error while running HTTP client API server: {e}");
         })
     });
-    Ok(handle.abort_handle())
+    handle.abort_handle()
 }
 
 /// Returns `true` if the IP is a private/local address suitable for LAN access.
@@ -1008,16 +1110,20 @@ fn custom_domains_test_dns() -> Option<Arc<dyn custom_domains::DnsResolver>> {
     None
 }
 
-/// Serve `router` on `primary`, and — when `primary` is a wildcard/loopback
-/// address whose bind we own — also on a companion socket in the other IP
+/// Serve `router` on `primary`, and (when `primary` is a wildcard/loopback
+/// address whose bind we own) also on a companion socket in the other IP
 /// family (see [`companion_bind_addr`]). This is what makes the client API
 /// reachable over both `127.0.0.1` and `::1`/`localhost` on every OS (#4330).
 ///
 /// A caller-provided `pre_bound` listener is used as-is, with no companion: the
-/// caller chose that exact socket. The companion bind is best-effort — if the
-/// other family is unavailable on this host (e.g. IPv4 or IPv6 disabled), the
-/// node keeps serving on the primary rather than failing to start. A failure to
-/// bind the primary is still fatal.
+/// caller chose that exact socket. Binding the primary is always fatal.
+/// For the companion socket, `AddrInUse` is also fatal (another process holds
+/// this port on the other IP family, so continuing would silently break
+/// `http://127.0.0.1:<port>/` or `http://[::1]:<port>/`); the primary listener
+/// is dropped synchronously before returning the error. Other companion bind
+/// errors (such as `EAFNOSUPPORT` or `EADDRNOTAVAIL` when IPv6 or IPv4 is
+/// disabled on the host) remain best-effort so the node still serves on the
+/// primary family.
 async fn serve_dual_stack(
     primary: SocketAddr,
     router: axum::Router,
@@ -1029,23 +1135,31 @@ async fn serve_dual_stack(
     } else {
         None
     };
+    let primary_listener = bind_tcp_listener(primary, pre_bound)?;
     match companion {
-        Some(companion) => {
-            aborts.push(serve_with_listener(primary, router.clone(), pre_bound).await?);
-            match serve_with_listener(companion, router, None).await {
-                Ok(handle) => aborts.push(handle),
-                Err(e) => tracing::warn!(
+        Some(companion) => match bind_tcp_listener(companion, None) {
+            Ok(companion_listener) => {
+                aborts.push(spawn_http_server(primary, primary_listener, router.clone()));
+                aborts.push(spawn_http_server(companion, companion_listener, router));
+            }
+            Err(e) if is_port_conflict_io_error(&e) => {
+                drop(primary_listener);
+                return Err(e);
+            }
+            Err(e) => {
+                tracing::warn!(
                     %companion,
                     primary = %primary,
                     error = %e,
                     "Could not bind companion {} listener for the client API; \
                      continuing with the primary listener only",
                     if companion.is_ipv4() { "IPv4" } else { "IPv6" },
-                ),
+                );
+                aborts.push(spawn_http_server(primary, primary_listener, router));
             }
-        }
+        },
         None => {
-            aborts.push(serve_with_listener(primary, router, pre_bound).await?);
+            aborts.push(spawn_http_server(primary, primary_listener, router));
         }
     }
     Ok(())
@@ -1798,7 +1912,7 @@ mod tests {
         }
 
         // Grab an OS-assigned port on the IPv6 loopback, then reuse it for the
-        // dual-family bind (serve_with_listener sets SO_REUSEADDR).
+        // dual-family bind (bind_tcp_listener sets SO_REUSEADDR on Unix).
         let probe = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         let port = probe.local_addr().unwrap().port();
         drop(probe);
@@ -1831,6 +1945,168 @@ mod tests {
                 .unwrap();
             assert_eq!(body, MARKER, "wrong server answered {url}");
         }
+    }
+
+    /// When a non-Freenet process already holds the companion loopback address
+    /// (e.g. `127.0.0.1:7509` while the primary default is `[::1]:7509`),
+    /// `serve_dual_stack` must fail fatally with `AddrInUse` instead of
+    /// logging a warning and leaving the node running with a broken IPv4
+    /// dashboard endpoint. It must also release the primary listener so the
+    /// primary port is not leaked.
+    #[tokio::test]
+    async fn serve_dual_stack_fails_fatally_on_companion_addr_in_use() {
+        use axum::{Router, routing::get};
+
+        // Hold an IPv4 loopback port with an unrelated listener whose port
+        // number is free on IPv6 loopback, simulating another service occupying
+        // 127.0.0.1:7509 while [::1]:7509 is free. Retry a few times in case a
+        // parallel test happens to hold the same ephemeral port on [::1].
+        let (ipv4_holder, port) = (0..16)
+            .find_map(|_| {
+                let holder = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+                let p = holder.local_addr().ok()?.port();
+                let v6_check = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, p)).ok()?;
+                drop(v6_check);
+                Some((holder, p))
+            })
+            .expect("should find an ephemeral port free on IPv6 loopback");
+
+        let primary = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+        let router = Router::new().route("/", get(|| async { "ok" }));
+        let mut aborts = crate::util::AbortOnDrop::new();
+
+        let err = serve_dual_stack(primary, router, None, &mut aborts)
+            .await
+            .expect_err("companion AddrInUse must fail serve_dual_stack fatally");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::AddrInUse,
+            "expected AddrInUse, got: {err:?}"
+        );
+        let wrapped = anyhow::Error::from(err).context("failed to start HTTP/WebSocket client API");
+        assert!(
+            ClientApiPortInUse::is_in_chain(&wrapped),
+            "companion AddrInUse must carry ClientApiPortInUse marker in error chain"
+        );
+
+        // The primary listener must have been released synchronously on error
+        // (not leaked onto [::1]:port while `aborts` is still alive).
+        let rebound = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, port));
+        assert!(
+            rebound.is_ok(),
+            "primary listener should be released when companion fails with AddrInUse: {:?}",
+            rebound.err()
+        );
+        drop(ipv4_holder);
+    }
+
+    /// Symmetric check: primary on IPv4 loopback, companion on IPv6 loopback
+    /// already held by another listener.
+    #[tokio::test]
+    async fn serve_dual_stack_fails_fatally_on_ipv6_companion_addr_in_use() {
+        use axum::{Router, routing::get};
+
+        let (ipv6_holder, port) = (0..16)
+            .find_map(|_| {
+                let holder = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).ok()?;
+                let p = holder.local_addr().ok()?.port();
+                let v4_check = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, p)).ok()?;
+                drop(v4_check);
+                Some((holder, p))
+            })
+            .expect("should find an ephemeral port free on IPv4 loopback");
+
+        let primary = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let router = Router::new().route("/", get(|| async { "ok" }));
+        let mut aborts = crate::util::AbortOnDrop::new();
+
+        let err = serve_dual_stack(primary, router, None, &mut aborts)
+            .await
+            .expect_err("IPv6 companion AddrInUse must fail serve_dual_stack fatally");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::AddrInUse,
+            "expected AddrInUse, got: {err:?}"
+        );
+        let wrapped = anyhow::Error::from(err).context("failed to start HTTP/WebSocket client API");
+        assert!(
+            ClientApiPortInUse::is_in_chain(&wrapped),
+            "IPv6 companion AddrInUse must carry ClientApiPortInUse marker in error chain"
+        );
+
+        let rebound = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port));
+        assert!(
+            rebound.is_ok(),
+            "IPv4 primary listener should be released when IPv6 companion fails with AddrInUse: {:?}",
+            rebound.err()
+        );
+        drop(ipv6_holder);
+    }
+
+    /// Primary-address and companion-address bind conflicts must carry
+    /// `ClientApiPortInUse` with the exact conflicting address and propagate
+    /// cleanly through `serve_client_api_in` into `anyhow::Error`.
+    #[tokio::test]
+    async fn serve_client_api_in_preserves_client_api_port_in_use_on_primary_and_companion() {
+        // 1. Primary bind conflict on 127.0.0.1:<port>
+        let primary_holder = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let primary_addr = primary_holder.local_addr().unwrap();
+        let primary_cfg = WebsocketApiConfig {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: primary_addr.port(),
+            ..Default::default()
+        };
+        let primary_err: anyhow::Error = serve_client_api_in(primary_cfg)
+            .await
+            .err()
+            .expect("primary AddrInUse must fail serve_client_api_in")
+            .into();
+        let found_primary = ClientApiPortInUse::find_in_chain(&primary_err)
+            .expect("primary bind conflict must preserve ClientApiPortInUse through anyhow");
+        assert_eq!(found_primary.addr(), primary_addr);
+        drop(primary_holder);
+
+        // 2. Companion bind conflict: primary [::1]:<port> free, companion 127.0.0.1:<port> held
+        let companion_holder = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let companion_addr = companion_holder.local_addr().unwrap();
+        let v6_check = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, companion_addr.port()))
+            .expect("IPv6 loopback port should be free for this test");
+        drop(v6_check);
+
+        let companion_cfg = WebsocketApiConfig {
+            address: IpAddr::V6(Ipv6Addr::LOCALHOST),
+            port: companion_addr.port(),
+            ..Default::default()
+        };
+        let companion_err: anyhow::Error = serve_client_api_in(companion_cfg)
+            .await
+            .err()
+            .expect("companion AddrInUse must fail serve_client_api_in")
+            .into();
+        let found_companion = ClientApiPortInUse::find_in_chain(&companion_err)
+            .expect("companion bind conflict must preserve ClientApiPortInUse through anyhow");
+        assert_eq!(found_companion.addr(), companion_addr);
+        drop(companion_holder);
+    }
+
+    #[test]
+    fn is_port_conflict_io_error_matches_only_bind_conflicts() {
+        assert!(is_port_conflict_io_error(&std::io::Error::from(
+            std::io::ErrorKind::AddrInUse
+        )));
+        assert!(!is_port_conflict_io_error(&std::io::Error::from(
+            std::io::ErrorKind::AddrNotAvailable
+        )));
+        assert!(!ClientApiPortInUse::is_in_chain(&anyhow::Error::from(
+            std::io::Error::from(std::io::ErrorKind::AddrInUse)
+        )));
+        assert!(!is_port_conflict_io_error(&std::io::Error::from(
+            std::io::ErrorKind::Unsupported
+        )));
+        assert_eq!(
+            is_port_conflict_io_error(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            cfg!(windows)
+        );
     }
 
     /// The router must be built from the NODE'S configured webapp cache root.
@@ -2033,5 +2309,38 @@ mod tests {
         let extreme_handle = spawn_token_cleanup_task(map, 60, u64::MAX);
         tokio::task::yield_now().await;
         extreme_handle.abort();
+    }
+
+    #[test]
+    fn wrap_port_conflict_formats_clean_single_spaced_messages() {
+        let addr_v4: SocketAddr = "127.0.0.1:7509".parse().unwrap();
+        let addr_v6: SocketAddr = "[::1]:7509".parse().unwrap();
+
+        let in_use = wrap_port_conflict(
+            std::io::Error::new(std::io::ErrorKind::AddrInUse, "in use"),
+            addr_v4,
+        );
+        let in_use_msg = in_use.to_string();
+        assert!(
+            !in_use_msg.contains("  "),
+            "AddrInUse message must not contain runs of spaces: {in_use_msg:?}"
+        );
+        assert!(in_use_msg.contains("--ws-api-port"));
+
+        #[cfg(windows)]
+        {
+            let denied = wrap_port_conflict(
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+                addr_v6,
+            );
+            let denied_msg = denied.to_string();
+            assert!(
+                !denied_msg.contains("  "),
+                "PermissionDenied message must not contain runs of spaces: {denied_msg:?}"
+            );
+            assert!(denied_msg.contains("netsh int ipv6 show excludedportrange"));
+        }
+        #[cfg(not(windows))]
+        let _ = addr_v6;
     }
 }

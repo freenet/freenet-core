@@ -318,8 +318,9 @@ using. A manual update replaces the binary but not the running process, so
 restart the service afterwards (`sudo systemctl restart freenet-node`).
 
 Do **not** add `SuccessExitStatus=42 43` or `RestartPreventExitStatus=43` here:
-those belong to a unit supervising `freenet network` directly, and
-`freenet-node` already absorbs those codes — it exits 0 for both.
+those belong to a unit supervising `freenet network` directly. `freenet-node`
+absorbs 42 and 43 (exiting 0 on 43) and exits 47 directly without running
+`freenet update` so systemd retries on `RestartSec=30` once the port clears.
 
 For a *crash* loop it exits 1 once more than five counted failures land inside
 two minutes, which is the case `Restart` is there to back-stop. That limiter deliberately does not cover
@@ -423,8 +424,8 @@ watch it.
 `scripts/nix-node-wrapper_test.sh` drives `nix/freenet-node.sh` against a fake
 `freenet` and asserts, by execution:
 
-* the exit-code contract in both directions — `freenet update` runs on 42, on a
-  crash, and on a signal aimed at the node alone; it does **not** run on 0 or 43;
+* the exit-code contract in both directions: `freenet update` runs on 42, on a
+  crash, and on a signal aimed at the node alone; it does **not** run on 0, 43, or 47;
 * **which binary each invocation ran.** The fake logs `$0`, and both
   `freenet network` and `freenet update` must come from the state directory.
   Run either from the store seed and `current_exe()` is read-only, every update

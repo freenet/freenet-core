@@ -127,8 +127,10 @@ in
         # The config directory holds the node's private keys.
         StateDirectoryMode = "0700";
         # Load-bearing: the wrapper exits 0 for a stood-down peer (exit 43,
-        # port already held) as well as a clean shutdown, and only `always`
-        # brings it back. `systemctl stop` still stops it.
+        # port held by another Freenet node) and exits 47 (skipping the updater)
+        # when a non-Freenet process holds the client API port; `always` with
+        # `RestartSec = 30` brings the node back once the port clears.
+        # `systemctl stop` still stops it.
         Restart = "always";
         RestartSec = 30;
         NoNewPrivileges = true;
