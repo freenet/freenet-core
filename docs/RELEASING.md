@@ -1762,29 +1762,35 @@ binary as lyra's ordinary peer (`freenet.service`) and is
 updater cannot install an older version, so roll back by hand.
 
 Run this from nova. `BAD` is the release being rolled back and `GOOD` the
-previous good one, both as bare versions such as `0.2.178`. lyra may run
+previous good one, both as bare `X.Y.Z` versions (replace the example
+values); the script refuses unless `GOOD` is older than `BAD`. lyra may run
 either: if it has not updated to `BAD` yet, the script only pins `BAD`, with
 both units stopped so an update cannot slip in. The script changes nothing
 until `GOOD` has downloaded, verified, and reported the right version. Once
 it has stopped the units, any failure or signal starts both units again on
-whichever binary is in place. The whole script is parsed before anything runs,
-so a dropped connection cannot run half of it. lyra's login shell is fish, so
-the script is piped to `bash` rather than typed at the prompt.
+whichever binary is in place, and says so if starting them fails. The script
+needs passwordless sudo on lyra (it checks first). The whole script is parsed
+before anything runs, so a dropped connection cannot run half of it. lyra's
+login shell is fish, so the script is piped to `bash` rather than typed at the
+prompt.
 
 ```bash
-ssh ian@lyra env BAD=X.Y.Z GOOD=X.Y.W bash -euo pipefail -s <<'EOF'
+ssh ian@lyra env BAD=0.2.179 GOOD=0.2.178 bash -euo pipefail -s <<'EOF'
 main() {
-  semver='^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$'
+  semver='^[0-9]+\.[0-9]+\.[0-9]+$'
   [[ $BAD =~ $semver && $GOOD =~ $semver && $BAD != "$GOOD" ]] ||
     { echo "use two different bare versions such as 0.2.178" >&2; exit 1; }
+  [ "$(printf '%s\n' "$BAD" "$GOOD" | sort -V | head -1)" = "$GOOD" ] ||
+    { echo "GOOD ($GOOD) must be older than BAD ($BAD)" >&2; exit 1; }
   bin=~/.local/bin/freenet state=~/.local/state/freenet
-  units="freenet.service freenet-gateway-3.service"
+  units=(freenet.service freenet-gateway-3.service)
   ver() { "$1" --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?' | head -1; }
   cur=$(ver "$bin")
   [ "$cur" = "$BAD" ] || [ "$cur" = "$GOOD" ] ||
     { echo "lyra runs $cur, neither $BAD nor $GOOD" >&2; exit 1; }
   [ -d "$state" ] && [ -w "$state" ] || { echo "$state is not writable" >&2; exit 1; }
-  stopped=0 finished=0
+  sudo -n true || { echo "needs passwordless sudo on lyra" >&2; exit 1; }
+  stopped=0
   d=$(mktemp -d)
   trap cleanup EXIT
   trap 'exit 1' HUP INT TERM
@@ -1794,7 +1800,8 @@ main() {
   # 1. Stage and verify the previous good release. Nothing is replaced yet.
   base=https://github.com/freenet/freenet-core/releases/download/v$GOOD
   for f in SHA256SUMS.txt SHA256SUMS.txt.sigset freenet-x86_64-unknown-linux-musl.tar.gz; do
-    curl -fsSL --proto =https --proto-redir =https -o "$f" "$base/$f"
+    curl -fsSL --proto =https --proto-redir =https --connect-timeout 20 \
+      --max-time 300 -o "$f" "$base/$f"
   done
   "$bin" verify-release . --expect release   # the signed manifest
   sha256sum -c --ignore-missing SHA256SUMS.txt # the archive against it
@@ -1807,7 +1814,7 @@ main() {
   # 2. Stop both nodes. The stop waits for the peer's ExecStopPost updater,
   #    so no update is in flight while the pin and the binary change.
   stopped=1
-  sudo systemctl stop $units
+  sudo -n systemctl stop "${units[@]}"
   if pgrep -u "$(id -u)" -f '[f]reenet update' >/dev/null; then
     echo "an updater is still running; re-run when it has finished" >&2; exit 1
   elif [ $? -gt 1 ]; then
@@ -1821,35 +1828,54 @@ main() {
   [ "$(cat "$state/known_bad_version")" = "$BAD" ]
   cur=$(ver "$bin")
   if [ "$cur" = "$BAD" ]; then
-    [ -e "$bin.bad-$BAD" ] || cp -p "$bin" "$bin.bad-$BAD"
+    if [ ! -e "$bin.bad-$BAD" ]; then
+      cp -p "$bin" "$bin.bad-$BAD.part"
+      mv -fT "$bin.bad-$BAD.part" "$bin.bad-$BAD"
+    fi
     mv -fT "$bin.rollback" "$bin"
   elif [ "$cur" != "$GOOD" ]; then
     echo "lyra now runs $cur; not swapping" >&2; exit 1
   fi
 
-  # 4. Start both units explicitly and check each one.
+  # 4. Start both units, then check them for up to two minutes.
   start_units
+  stopped=0
   sleep 30
-  for u in freenet freenet-gateway-3; do
-    systemctl is-active --quiet "$u" || { echo "$u is not active" >&2; exit 1; }
-    exe=$(readlink "/proc/$(systemctl show -p MainPID --value "$u")/exe")
-    [ "$exe" = "$bin" ] || { echo "$u runs $exe" >&2; exit 1; }
+  for _ in $(seq 18); do
+    check && break
+    sleep 5
   done
-  [ "$(ver "$bin")" = "$GOOD" ] || { echo "$bin is no longer $GOOD" >&2; exit 1; }
-  gw=$(systemctl show -p MainPID --value freenet-gateway-3)
-  ss -Hlunp 'sport = :31336' | grep "pid=$gw," >/dev/null ||
-    { echo "gw3 is not listening on UDP 31336" >&2; exit 1; }
-  finished=1
+  check || { echo "$why; see journalctl -u freenet-gateway-3" >&2; exit 1; }
   echo "lyra runs $GOOD with $BAD pinned"
 }
-start_units() { sudo systemctl reset-failed $units || true; sudo systemctl start $units; }
+check() {
+  local u pid exe
+  [ "$(ver "$bin")" = "$GOOD" ] || { why="$bin is no longer $GOOD"; return 1; }
+  for u in freenet freenet-gateway-3; do
+    systemctl is-active --quiet "$u" || { why="$u is not active"; return 1; }
+    pid=$(systemctl show -p MainPID --value "$u")
+    [ "$pid" -gt 0 ] || { why="$u has no main process"; return 1; }
+    exe=$(readlink -f "/proc/$pid/exe") || { why="$u exited"; return 1; }
+    [ "$exe" = "$(readlink -f "$bin")" ] || { why="$u runs $exe"; return 1; }
+  done
+  pid=$(systemctl show -p MainPID --value freenet-gateway-3)
+  ss -Hlunp 'sport = :31336' | grep "pid=$pid," >/dev/null ||
+    { why="gw3 is not listening on UDP 31336"; return 1; }
+}
+start_units() {
+  sudo -n systemctl reset-failed "${units[@]}" || true
+  sudo -n systemctl start "${units[@]}"
+}
 cleanup() {
   trap '' HUP INT TERM
-  if [ "$stopped" = 1 ] && [ "$finished" = 0 ]; then
-    start_units || true
-    echo "rollback failed; started both units again" >&2 || true
+  if [ "$stopped" = 1 ]; then
+    if start_units; then
+      echo "rollback failed; started both units again" >&2 || true
+    else
+      echo "rollback failed and both units are DOWN; start them by hand" >&2 || true
+    fi
   fi
-  cd /; rm -rf "$d" "${pin:-}" "$bin.rollback"
+  cd /; rm -rf "$d" "$bin.rollback" ${pin:+"$pin"} "$bin.bad-$BAD.part"
 }
 main
 exit
@@ -1879,8 +1905,13 @@ previous release was signed with the recovery key set, use
 stops before changing anything; verify the files with a working `freenet`
 elsewhere and do the same steps by hand. A manual swap writes no probation
 marker, so crash-loop rollback does not guard the restored binary. The bad
-binary is kept as `~/.local/bin/freenet.bad-X.Y.Z`; read
-`journalctl -u freenet-gateway-3` (or `-u freenet`) if a check fails.
+binary is kept as `~/.local/bin/freenet.bad-X.Y.Z`. After the start, the
+script checks for up to two minutes that both units run the restored binary
+and gw3 listens on UDP 31336. If a check fails the units stay as they are for
+inspection; read `journalctl -u freenet-gateway-3` (or `-u freenet`).
+
+Roll back gw1 on nova first and let it come back before running this, so the
+fallback gateways do not all restart at once.
 
 ## Skip mechanisms
 
