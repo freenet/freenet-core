@@ -4750,6 +4750,17 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     "in_use_unhosted_contracts".to_string(),
                     serde_json::json!(snapshot.in_use_unhosted_contracts),
                 );
+                // Live transaction tracker size and retention-sweep total
+                // (#4565). Hand-mirrored; pinned by
+                // `router_snapshot_json_includes_live_tx_tracker_gauges`.
+                obj.insert(
+                    "live_tx_tracked_transactions".to_string(),
+                    serde_json::json!(snapshot.live_tx_tracked_transactions),
+                );
+                obj.insert(
+                    "live_tx_swept_total".to_string(),
+                    serde_json::json!(snapshot.live_tx_swept_total),
+                );
                 // Relayed SUBSCRIBEs that registered no downstream subscriber,
                 // by cause. Hand-mirrored; pinned by
                 // `router_snapshot_json_includes_subscribe_unadmitted_counters`.
@@ -6231,6 +6242,21 @@ mod tests {
             json["in_use_unhosted_contracts"], 3,
             "in_use_unhosted_contracts must reach the OTLP body"
         );
+    }
+
+    /// Pin: the live transaction tracker gauges must reach the hand-mirrored
+    /// body, or tracker growth (#4565) is invisible centrally.
+    #[test]
+    fn router_snapshot_json_includes_live_tx_tracker_gauges() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.live_tx_tracked_transactions = Some(11);
+        info.live_tx_swept_total = Some(13);
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
+        assert_eq!(json["live_tx_tracked_transactions"], 11);
+        assert_eq!(json["live_tx_swept_total"], 13);
     }
 
     /// Pin: the unadmitted-subscribe counters must reach the hand-mirrored OTLP

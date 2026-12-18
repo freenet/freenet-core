@@ -3392,8 +3392,9 @@ async fn garbage_cleanup_task(
                 }
 
 
-                // Periodically clean up stale pending_contract_fetches and
-                // expired BroadcastDedupCache entries every 60s.
+                // Periodically clean up stale pending_contract_fetches,
+                // expired BroadcastDedupCache entries, and live-tracker
+                // entries for transactions that never completed, every 60s.
                 if tick_count % 12 == 0 {
                     let cooldown_ms = crate::operations::update::CONTRACT_FETCH_COOLDOWN_MS;
                     let now_ms = crate::config::GlobalSimulationTime::read_time_ms();
@@ -3401,36 +3402,43 @@ async fn garbage_cleanup_task(
                         now_ms.saturating_sub(*ts) < cooldown_ms * 2
                     });
                     broadcast_dedup_cache.sweep_expired(interest_time_source.now());
+                    // #4565: the only removal path for transactions that are
+                    // sent but never reach `completed()` (relayed UPDATE
+                    // broadcasts, gossip's `Transaction::NULL`) on a peer that
+                    // stays connected.
+                    let swept = live_tx_tracker.sweep_expired();
+                    if swept > 0 {
+                        tracing::debug!(
+                            swept,
+                            tracked = live_tx_tracker.tracked_transaction_count(),
+                            "Swept live transactions past their retention"
+                        );
+                    }
                 }
 
                 let old_missing = std::mem::take(&mut delayed);
+                // An op deferred last tick (still `under_progress`, inside the
+                // 5x TTL cutoff) is timed out now. Every op runs on a driver
+                // that owns its own timeout reporting (via
+                // `Relay*InflightGuard` failure paths or
+                // `RetryLoopOutcome::Exhausted`), so nothing is re-deferred.
                 for tx in old_missing {
-                    // Every op runs on a driver and owns
-                    // its own timeout reporting (via
-                    // `Relay*InflightGuard` failure paths or
-                    // `RetryLoopOutcome::Exhausted`). Nothing for the
-                    // GC sweep to remove per-op anymore.
-                    let still_waiting = false;
-                    if still_waiting {
-                        delayed.push(tx);
-                    } else {
-                        ops.under_progress.remove(&tx);
-                        tracing::info!(
-                            tx = %tx,
-                            tx_type = ?tx.transaction_type(),
-                            elapsed_ms = tx.elapsed().as_millis(),
-                            ttl_ms = crate::config::OPERATION_TTL.as_millis(),
-                            "Transaction timed out"
-                        );
+                    ops.under_progress.remove(&tx);
+                    tracing::info!(
+                        tx = %tx,
+                        tx_type = ?tx.transaction_type(),
+                        elapsed_ms = tx.elapsed().as_millis(),
+                        ttl_ms = crate::config::OPERATION_TTL.as_millis(),
+                        "Transaction timed out"
+                    );
 
-                        notify_transaction_timeout(&event_loop_notifier, tx);
-                        live_tx_tracker.remove_finished_transaction(tx);
+                    notify_transaction_timeout(&event_loop_notifier, tx);
+                    live_tx_tracker.remove_finished_transaction(tx);
 
-                        // Clean up request router to prevent stale entries from blocking
-                        // subsequent requests for the same resource after timeout
-                        if let Some(router) = request_router.get() {
-                            router.complete_operation(tx);
-                        }
+                    // Clean up request router to prevent stale entries from blocking
+                    // subsequent requests for the same resource after timeout
+                    if let Some(router) = request_router.get() {
+                        router.complete_operation(tx);
                     }
                 }
 
@@ -3451,30 +3459,10 @@ async fn garbage_cleanup_task(
                         }
                         tracing::warn!(tx = %tx, "Cleaning up under_progress op that exceeded absolute timeout (5× TTL)");
                         ops.under_progress.remove(&tx);
-                        // Fall through to normal cleanup below
                     }
-                    // Same as above: every op owns its own timeout
-                    // reporting; the GC sweep has nothing per-op to
-                    // remove.
-                    let removed = false;
-                    if removed {
-                        tracing::info!(
-                            tx = %tx,
-                            tx_type = ?tx.transaction_type(),
-                            elapsed_ms = tx.elapsed().as_millis(),
-                            ttl_ms = crate::config::OPERATION_TTL.as_millis(),
-                            "Transaction timed out"
-                        );
-
-                        notify_transaction_timeout(&event_loop_notifier, tx);
-                        live_tx_tracker.remove_finished_transaction(tx);
-
-                        // Clean up request router to prevent stale entries from blocking
-                        // subsequent requests for the same resource after timeout
-                        if let Some(router) = request_router.get() {
-                            router.complete_operation(tx);
-                        }
-                    }
+                    // Every op owns its own timeout reporting, so the GC
+                    // sweep has nothing else to remove per op. Live-tracker
+                    // entries are swept by age above (#4565).
                 }
             },
         }
@@ -7544,11 +7532,18 @@ mod tests {
         assert!(tracker.has_live_connection(peer));
         assert!(tracker.has_live_connection(other));
 
-        // Inside the retention window nothing is swept.
-        for _ in 0..(5 * 60 / 5) {
-            tokio::time::advance(Duration::from_secs(5)).await;
-            tokio::task::yield_now().await;
+        // Drive the GC task's 5 s ticks (it sweeps the tracker every 12th).
+        async fn run_gc_for(d: Duration) {
+            for _ in 0..(d.as_secs() / 5) {
+                tokio::time::advance(Duration::from_secs(5)).await;
+                tokio::task::yield_now().await;
+            }
         }
+        let retention = crate::ring::LIVE_TX_RETENTION;
+
+        // Inside the retention window nothing is swept, though several
+        // sweeps run.
+        run_gc_for(retention - Duration::from_secs(120)).await;
         assert!(
             tracker.has_live_connection(peer) && tracker.has_live_connection(other),
             "entries younger than the retention window must survive the sweep"
@@ -7557,10 +7552,9 @@ mod tests {
         // A transaction registered again stays; one that is not is swept.
         let fresh = Transaction::new::<crate::operations::get::GetMsg>();
         tracker.add_transaction(other, fresh);
-        for _ in 0..(10 * 60 / 5) {
-            tokio::time::advance(Duration::from_secs(5)).await;
-            tokio::task::yield_now().await;
-        }
+        // Past the retention for the first entries (with a sweep after it),
+        // well inside it for `fresh`.
+        run_gc_for(Duration::from_secs(180)).await;
         assert!(
             !tracker.has_live_connection(peer),
             "never-completed transactions must not pin a peer forever"
