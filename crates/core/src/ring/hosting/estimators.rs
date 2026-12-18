@@ -169,7 +169,7 @@ fn fit_single_channel_mom(obs: &[(f64, f64)], default_alpha: f64, default_beta: 
         sum_t += t;
         sum_t2 += t * t;
     }
-    if sum_t <= 0.0 || sum_t2 <= 0.0 || sum_y <= 0.0 {
+    if sum_t <= 0.0 || sum_t2 <= 0.0 || sum_y <= 1e-12 {
         return (default_alpha, default_beta);
     }
     let mu_hat = sum_y / sum_t;
@@ -189,10 +189,18 @@ fn fit_single_channel_mom(obs: &[(f64, f64)], default_alpha: f64, default_beta: 
     } else {
         default_alpha
     };
-    let raw_beta = (raw_alpha / mu_hat).clamp(MIN_PRIOR_BETA_SECS, MAX_PRIOR_BETA_SECS);
-    // Reconcile raw_alpha when raw_beta hits either bound so raw_alpha / raw_beta
-    // preserves mu_hat whenever feasible instead of inflating cold_start_rate_per_sec.
-    let raw_alpha = (mu_hat * raw_beta).clamp(MIN_PRIOR_ALPHA, MAX_PRIOR_ALPHA);
+    let unclamped_beta = raw_alpha / mu_hat;
+    let raw_beta = unclamped_beta.clamp(MIN_PRIOR_BETA_SECS, MAX_PRIOR_BETA_SECS);
+    // Scale raw_alpha down when raw_beta hits MAX_PRIOR_BETA_SECS (quiet caches)
+    // so raw_alpha / raw_beta preserves mu_hat down to MIN_PRIOR_ALPHA / MAX_PRIOR_BETA_SECS.
+    // Never scale raw_alpha upward when raw_beta hits MIN_PRIOR_BETA_SECS: heavy-tailed
+    // hot-key outliers have low raw_alpha and high mu_hat, and raising raw_alpha toward
+    // MAX_PRIOR_ALPHA would impute hot-key demand to every cold offer.
+    let raw_alpha = if unclamped_beta > MAX_PRIOR_BETA_SECS {
+        (mu_hat * raw_beta).clamp(MIN_PRIOR_ALPHA, raw_alpha)
+    } else {
+        raw_alpha
+    };
 
     let w = (n as f64) / (n as f64 + MOM_PRIOR_SHRINKAGE_CONTRACTS);
     let alpha = ((1.0 - w) * default_alpha + w * raw_alpha).clamp(MIN_PRIOR_ALPHA, MAX_PRIOR_ALPHA);
@@ -243,6 +251,22 @@ impl ReadRateState {
             discounted_client_reads: 0.5 * decayed_reads,
             discounted_transit_reads: 0.5 * decayed_reads,
             discounted_exposure_secs: exposure,
+        }
+    }
+
+    /// Decay counts and existing exposure by `dt` without adding new exposure
+    /// (used while a contract is subscribed so subscribed time does not inflate
+    /// zero-read Tier-0 exposure).
+    pub fn decayed_existing(&self, dt: Duration) -> Self {
+        let dt_secs = dt.as_secs_f64();
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return *self;
+        }
+        let w = (-READ_RATE_DECAY_PER_SEC * dt_secs).exp();
+        Self {
+            discounted_client_reads: self.discounted_client_reads * w,
+            discounted_transit_reads: self.discounted_transit_reads * w,
+            discounted_exposure_secs: self.discounted_exposure_secs * w,
         }
     }
 
@@ -385,6 +409,9 @@ impl AltRetrievabilityEstimator {
     /// Expected retrievability loss `1 - P_alt(d)` if this node drops the contract.
     #[inline]
     pub fn loss_weight(&self, distance: f64) -> f64 {
+        const OUTER_BLEND_START_DIST: f64 = DISTANCE_BUCKET_UPPER_BOUNDS[3]; // 0.06
+        const OUTER_PRIOR_FLOOR_MAX_WEIGHT: f64 = 0.25;
+
         let d = if distance.is_finite() {
             distance.clamp(0.0, 0.5)
         } else {
@@ -393,12 +420,14 @@ impl AltRetrievabilityEstimator {
         let p_local = self.predict(d);
         // Outer-ring (`d > 0.06`) `!was_hosted` forwarded-GET misses often reflect
         // unroutable or nonexistent keys rather than local sole-copy risk, which can
-        // pull monotone PAV into a flat plateau across `[0.06, 0.50]`. Smoothly blend
-        // in the cold-start prior's distance-increasing floor outside `0.06` so
-        // `loss_weight(d)` remains strictly decreasing with ring distance.
-        let outer_t = ((d - 0.06) / (0.5 - 0.06)).clamp(0.0, 1.0);
-        let p_eff = ((1.0 - outer_t) * p_local
-            + outer_t * p_local.max(cold_start_alt_retrievability(d)))
+        // pull monotone PAV into a flat plateau across `[0.06, 0.50]`. Gently blend
+        // in up to 25% of the cold-start prior floor outside `0.06` so `loss_weight(d)`
+        // remains monotone non-increasing (and strictly decreasing where the prior
+        // exceeds `p_local`) without overriding strong empirical demand signals.
+        let outer_weight = OUTER_PRIOR_FLOOR_MAX_WEIGHT
+            * ((d - OUTER_BLEND_START_DIST) / (0.5 - OUTER_BLEND_START_DIST)).clamp(0.0, 1.0);
+        let p_eff = ((1.0 - outer_weight) * p_local
+            + outer_weight * p_local.max(cold_start_alt_retrievability(d)))
         .clamp(MIN_ALT_RETRIEVABILITY_PROB, MAX_ALT_RETRIEVABILITY_PROB);
         (1.0 - p_eff).clamp(
             1.0 - MAX_ALT_RETRIEVABILITY_PROB,
@@ -723,12 +752,68 @@ mod tests {
             "inner loss_weight must exceed mid-ring loss_weight"
         );
         assert!(
+            est.brier_skill().is_none_or(|s| s >= 0.0),
+            "test fixture must keep non-negative skill so PAV curve is active: {:?}",
+            est.brier_skill()
+        );
+        assert!(
+            (est.loss_weight(0.03) - (1.0 - est.predict(0.03))).abs() < 1e-12,
+            "d <= 0.06 must match 1 - predict(d) unchanged"
+        );
+        assert!(
             est.loss_weight(0.08) > est.loss_weight(0.28)
                 && est.loss_weight(0.28) > est.loss_weight(0.45),
             "outer-ring misses must not flatten loss_weight across [0.06, 0.50]: lw(0.08)={:.4}, lw(0.28)={:.4}, lw(0.45)={:.4}",
             est.loss_weight(0.08),
             est.loss_weight(0.28),
             est.loss_weight(0.45),
+        );
+        assert!(
+            est.loss_weight(0.45) > 0.40,
+            "outer floor blend must preserve empirical demand signal instead of crushing far loss_weight: lw(0.45)={:.4}",
+            est.loss_weight(0.45)
+        );
+    }
+
+    #[test]
+    fn fit_online_mom_does_not_inflate_cold_rate_under_hot_key_outliers() {
+        // 8192 Tier-0 contracts at hour 12: 8176 quiet (0 post-admission reads)
+        // and 16 hot outliers with 1024 transit reads in hour 1 (decayed ~920 at hour 12).
+        // Clamping raw_beta up to MIN_PRIOR_BETA_SECS (24h) must NOT raise raw_alpha
+        // above the heavy-tailed MoM shape, otherwise cold offers would beat 12h 1-read incumbents.
+        let dt_11h = Duration::from_secs(11 * 3600);
+        let dt_12h = Duration::from_secs(12 * 3600);
+        let mut quiet = ReadRateState::new();
+        quiet.observe(dt_12h, false, false);
+        let mut hot = ReadRateState::new();
+        for _ in 0..1024 {
+            hot.observe(Duration::from_secs(3), false, true);
+        }
+        let hot = hot.decayed(dt_11h);
+
+        let samples = (0..8176)
+            .map(|_| (0.0, 0.0, quiet.discounted_exposure_secs))
+            .chain((0..16).map(|_| {
+                (
+                    0.0,
+                    hot.discounted_transit_reads,
+                    hot.discounted_exposure_secs,
+                )
+            }));
+        let fitted = ReadRatePriors::fit_online_mom(samples);
+        assert!(
+            fitted.transit_beta_secs >= MIN_PRIOR_BETA_SECS - 1e-6,
+            "transit_beta_secs must respect 24h minimum floor: {}",
+            fitted.transit_beta_secs
+        );
+
+        let cold_rate = ReadRateState::cold_start_rate_per_sec(&fitted);
+        let mut incumbent = ReadRateState::new();
+        incumbent.observe(Duration::ZERO, false, true);
+        let incumbent_12h = incumbent.expected_read_rate_per_sec(dt_12h, &fitted);
+        assert!(
+            cold_rate < incumbent_12h,
+            "hot-key outliers must not raise cold_rate ({cold_rate:.3e}) above 12h 1-read incumbent ({incumbent_12h:.3e}); priors={fitted:?}"
         );
     }
 }
