@@ -1465,6 +1465,8 @@ mod tests {
     #[cfg(unix)]
     fn pre_pr_macos_wrapper_does_not_pkill_on_new_port_in_use_stderr() {
         let port_in_use = super::super::super::auto_update::EXIT_CODE_PORT_IN_USE;
+        let already_up_to_date = crate::commands::update::EXIT_CODE_ALREADY_UP_TO_DATE;
+        let post_var = super::super::super::rollback::POST_STOP_EXIT_CODE_ENV_VAR;
         let fake = format!(
             "#!/bin/sh\n\
              if [ \"$1\" = network ]; then\n\
@@ -1472,8 +1474,11 @@ mod tests {
                  echo 'Error: Port 7509 (127.0.0.1:7509) is occupied by another process (nginx, PID 42). Stop that process or start Freenet on a different port with --ws-api-port.' >&2\n\
                  exit {port_in_use}\n\
              elif [ \"$1\" = update ]; then\n\
-                 echo update >> \"$TEST_UPDATES_LOG\"\n\
-                 exit 1\n\
+                 echo \"update:${{{post_var}:-unset}}\" >> \"$TEST_UPDATES_LOG\"\n\
+                 if [ \"${{{post_var}:-}}\" = \"{port_in_use}\" ]; then\n\
+                     exit {already_up_to_date}\n\
+                 fi\n\
+                 exit 0\n\
              fi\n\
              exit 0\n"
         );
@@ -1500,6 +1505,10 @@ mod tests {
         assert!(
             !events.contains("killing stale freenet process"),
             "older wrapper must NOT pkill freenet on new PortInUseError stderr: {events}"
+        );
+        assert!(
+            !events.contains("Post-crash update/rollback applied"),
+            "older wrapper must NOT treat exit-47 post-stop update skip (EXIT_CODE_ALREADY_UP_TO_DATE) as an applied update: {events}"
         );
     }
 }

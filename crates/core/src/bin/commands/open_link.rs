@@ -432,16 +432,14 @@ pub(crate) fn build_version_probe_request(host: impl std::fmt::Display) -> Strin
     )
 }
 
-/// Parse a `Content-Length` header value from raw HTTP response headers.
-pub(crate) fn parse_http_content_length(head: &str) -> Option<usize> {
-    head.lines().skip(1).find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        if name.trim().eq_ignore_ascii_case("content-length") {
-            value.trim().parse::<usize>().ok()
-        } else {
-            None
-        }
-    })
+/// Framing mode declared by an HTTP/1.x response header block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HttpBodyFraming {
+    Chunked,
+    ContentLength(usize),
+    CloseDelimited,
+    /// Malformed or conflicting `Content-Length` header(s).
+    Invalid,
 }
 
 /// Whether raw HTTP response headers declare `Transfer-Encoding: chunked`.
@@ -456,8 +454,47 @@ pub(crate) fn is_http_chunked(head: &str) -> bool {
     })
 }
 
+/// Determine the response body framing from raw HTTP headers.
+///
+/// Distinguishes valid `Content-Length`, `Transfer-Encoding: chunked`,
+/// close-delimited responses (no framing header), and invalid/conflicting
+/// `Content-Length` headers so malformed values are never silently treated as
+/// close-delimited.
+pub(crate) fn http_body_framing(head: &str) -> HttpBodyFraming {
+    if is_http_chunked(head) {
+        return HttpBodyFraming::Chunked;
+    }
+    let mut parsed_len: Option<usize> = None;
+    for line in head.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        for part in value.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return HttpBodyFraming::Invalid;
+            }
+            let Ok(len) = trimmed.parse::<usize>() else {
+                return HttpBodyFraming::Invalid;
+            };
+            match parsed_len {
+                None => parsed_len = Some(len),
+                Some(prev) if prev == len => {}
+                Some(_) => return HttpBodyFraming::Invalid,
+            }
+        }
+    }
+    match parsed_len {
+        Some(len) => HttpBodyFraming::ContentLength(len),
+        None => HttpBodyFraming::CloseDelimited,
+    }
+}
+
 /// Decode a complete HTTP/1.1 chunked response body. Returns `None` if the
-/// chunk framing is incomplete or malformed.
+/// chunk framing is incomplete, overflows `usize`, or is malformed.
 pub(crate) fn decode_complete_chunked_body(mut rest: &str) -> Option<String> {
     let mut out = String::new();
     loop {
@@ -470,59 +507,112 @@ pub(crate) fn decode_complete_chunked_body(mut rest: &str) -> Option<String> {
             }
             return None;
         }
-        if after_size.len() < size + 2 {
+        let next_offset = size.checked_add(2)?;
+        if after_size.len() < next_offset {
             return None;
         }
         let chunk = after_size.get(..size)?;
-        if !after_size[size..].starts_with("\r\n") {
+        if after_size.get(size..next_offset) != Some("\r\n") {
             return None;
         }
         out.push_str(chunk);
-        rest = &after_size[size + 2..];
+        rest = after_size.get(next_offset..)?;
     }
 }
 
 /// Extract the complete decoded body of a raw HTTP response if its framing
-/// (`Content-Length` or `Transfer-Encoding: chunked`) is complete. Returns
-/// `None` if the framed body is truncated or incomplete.
-pub(crate) fn complete_http_body<'a>(
+/// (`Content-Length`, `Transfer-Encoding: chunked`, or close-delimited at EOF)
+/// is complete. Returns `None` if the framed body is incomplete, invalid, or
+/// close-delimited without `eof == true`.
+pub(crate) fn complete_http_body_with_eof<'a>(
     head: &str,
     body: &'a str,
+    eof: bool,
 ) -> Option<std::borrow::Cow<'a, str>> {
-    if is_http_chunked(head) {
-        return decode_complete_chunked_body(body).map(std::borrow::Cow::Owned);
-    }
-    if let Some(expected_len) = parse_http_content_length(head) {
-        if body.len() < expected_len {
-            return None;
+    match http_body_framing(head) {
+        HttpBodyFraming::Chunked => decode_complete_chunked_body(body).map(std::borrow::Cow::Owned),
+        HttpBodyFraming::ContentLength(expected_len) => {
+            if body.len() < expected_len {
+                return None;
+            }
+            Some(std::borrow::Cow::Borrowed(body.get(..expected_len)?))
         }
-        return Some(std::borrow::Cow::Borrowed(body.get(..expected_len)?));
+        HttpBodyFraming::CloseDelimited => {
+            if eof {
+                Some(std::borrow::Cow::Borrowed(body))
+            } else {
+                None
+            }
+        }
+        HttpBodyFraming::Invalid => None,
     }
-    Some(std::borrow::Cow::Borrowed(body))
 }
 
-/// Pure check of a raw HTTP response to `GET /v1/version`.
-///
-/// Shared by `open_link` and startup port-conflict classification (`bin/freenet.rs`)
-/// so both agree on what counts as a live Freenet client API response.
-pub(crate) fn looks_like_freenet_version_response(response: &str) -> bool {
+/// Strength of a `/v1/version` HTTP response match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FreenetVersionMatch {
+    /// HTTP 200 with a complete `{"version": "<non-empty>"}` JSON body AND
+    /// the product-specific `x-freenet-node: true` response header.
+    Verified,
+    /// HTTP 200 with a complete `{"version": "<non-empty>"}` JSON body,
+    /// without `x-freenet-node: true` (older Freenet builds prior to the
+    /// identity header, or an unrelated server with a generic `/v1/version`).
+    Legacy,
+    /// Not a complete Freenet `/v1/version` response.
+    NoMatch,
+}
+
+fn has_freenet_node_header(head: &str) -> bool {
+    head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim()
+                .eq_ignore_ascii_case(freenet::server::FREENET_NODE_HEADER)
+                && value.trim().eq_ignore_ascii_case("true")
+        })
+    })
+}
+
+/// Classify a raw HTTP response to `GET /v1/version`, distinguishing a
+/// product-verified Freenet response (`x-freenet-node: true`) from a legacy
+/// `{"version": "..."}` response (older Freenet nodes).
+pub(crate) fn classify_freenet_version_response(response: &str, eof: bool) -> FreenetVersionMatch {
     let Some((head, body)) = response.split_once("\r\n\r\n") else {
-        return false;
+        return FreenetVersionMatch::NoMatch;
     };
     let status_ok = head.lines().next().is_some_and(|l| {
         let mut parts = l.split_whitespace();
         matches!(parts.next(), Some("HTTP/1.1" | "HTTP/1.0")) && parts.next() == Some("200")
     });
     if !status_ok {
-        return false;
+        return FreenetVersionMatch::NoMatch;
     }
-    let Some(complete_body) = complete_http_body(head, body) else {
-        return false;
+    let Some(complete_body) = complete_http_body_with_eof(head, body, eof) else {
+        return FreenetVersionMatch::NoMatch;
     };
-    serde_json::from_str::<serde_json::Value>(complete_body.trim())
+    let has_version = serde_json::from_str::<serde_json::Value>(complete_body.trim())
         .ok()
         .and_then(|v| v.get("version")?.as_str().map(str::to_owned))
-        .is_some_and(|v| !v.is_empty())
+        .is_some_and(|v| !v.is_empty());
+    if !has_version {
+        return FreenetVersionMatch::NoMatch;
+    }
+    if has_freenet_node_header(head) {
+        FreenetVersionMatch::Verified
+    } else {
+        FreenetVersionMatch::Legacy
+    }
+}
+
+/// Pure check of a raw HTTP response to `GET /v1/version` (assuming the read
+/// reached EOF or complete framing).
+///
+/// Shared by `open_link` and startup port-conflict classification (`bin/freenet.rs`)
+/// so both agree on what counts as a live Freenet client API response.
+pub(crate) fn looks_like_freenet_version_response(response: &str) -> bool {
+    !matches!(
+        classify_freenet_version_response(response, true),
+        FreenetVersionMatch::NoMatch
+    )
 }
 
 // ── Opening things ──────────────────────────────────────────────────────────
@@ -1293,6 +1383,43 @@ mod tests {
         assert!(!looks_like_freenet_version_response(
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n15\r\n{\"version\":\"0.2.139\"}\r\n"
         ));
+        // Hostile / huge chunk sizes must return None without overflowing `size + 2`.
+        assert_eq!(
+            decode_complete_chunked_body("FFFFFFFFFFFFFFFF\r\nfoo\r\n"),
+            None
+        );
+        assert_eq!(
+            decode_complete_chunked_body("FFFFFFFFFFFFFFFE\r\nfoo\r\n"),
+            None
+        );
+        assert_eq!(decode_complete_chunked_body("nothex\r\nfoo\r\n"), None);
+        // Invalid or conflicting Content-Length must be classified as Invalid, not CloseDelimited.
+        assert_eq!(
+            http_body_framing("HTTP/1.1 200 OK\r\nContent-Length: nope"),
+            HttpBodyFraming::Invalid
+        );
+        assert_eq!(
+            http_body_framing("HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Length: 20"),
+            HttpBodyFraming::Invalid
+        );
+        assert!(!looks_like_freenet_version_response(
+            "HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n{\"version\":\"0.2.139\"}"
+        ));
+        // Close-delimited responses are only complete at EOF (never accept a JSON prefix mid-stream).
+        assert_eq!(
+            classify_freenet_version_response(ok, false),
+            FreenetVersionMatch::NoMatch
+        );
+        assert_eq!(
+            classify_freenet_version_response(ok, true),
+            FreenetVersionMatch::Legacy
+        );
+        // Product-specific identity header upgrades match to Verified even mid-stream when framed.
+        let verified = "HTTP/1.1 200 OK\r\nx-freenet-node: true\r\nContent-Length: 21\r\n\r\n{\"version\":\"0.2.139\"}";
+        assert_eq!(
+            classify_freenet_version_response(verified, false),
+            FreenetVersionMatch::Verified
+        );
     }
 
     /// The macOS in-app handler waits for a node LaunchServices just started:

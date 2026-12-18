@@ -1852,16 +1852,22 @@ enum PortOccupant {
 /// Outcome of the startup `GET /v1/version` probe against an occupied port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HttpProbeResult {
-    /// Answered with a valid complete Freenet `/v1/version` JSON payload.
-    Freenet,
+    /// Answered with a valid complete `/v1/version` JSON payload AND the
+    /// product-specific `x-freenet-node: true` header.
+    FreenetVerified,
+    /// Answered with a valid complete `{"version": "<non-empty>"}` JSON payload
+    /// without `x-freenet-node: true` (older Freenet builds prior to the
+    /// identity header, or an unrelated server with a generic `/v1/version`).
+    FreenetLegacy,
     /// Sent positive complete non-Freenet bytes (e.g. another HTTP server,
-    /// SSH/Redis/Postgres banner, or TLS alert).
+    /// >8 KiB response, invalid framing, SSH/Redis/Postgres banner, or TLS alert).
     NonFreenet,
     /// The peer actively refused the probe connection (listener exited in the
-    /// window between the initial connect check and this probe).
+    /// window between the initial connect check and this probe, OR a wildcard
+    /// fallback probed loopback while the listener is on another IP).
     ConnectionRefused,
     /// Timed out, errored mid-stream, received 0 bytes, returned incomplete
-    /// headers/body, or got a 5xx response from an overloaded server.
+    /// headers/body, or got a 408/429/5xx response from an overloaded server.
     Inconclusive,
 }
 
@@ -2115,55 +2121,86 @@ fn probe_http_occupant_with_timeout(
 
     let mut response = Vec::new();
     let mut chunk = [0u8; 1024];
-    let mut truncated = false;
+    let mut saw_eof = false;
+    let mut timed_out = false;
     while response.len() < HTTP_PROBE_MAX_BYTES {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            truncated = true;
+            timed_out = true;
             break;
         };
         if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
-            truncated = true;
+            timed_out = true;
             break;
         }
         let max_read = chunk.len().min(HTTP_PROBE_MAX_BYTES - response.len());
         match stream.read(&mut chunk[..max_read]) {
-            Ok(0) => break,
+            Ok(0) => {
+                saw_eof = true;
+                break;
+            }
             Ok(n) => {
                 response.extend_from_slice(&chunk[..n]);
-                if commands::open_link::looks_like_freenet_version_response(
-                    &String::from_utf8_lossy(&response),
+                // Classify immediately as soon as we have a complete framed
+                // response (or clear non-HTTP bytes), without waiting for
+                // keep-alive EOF or the 1500 ms deadline. Close-delimited
+                // HTTP 200 responses have `saw_eof == false` here so we wait
+                // for EOF rather than accepting a JSON prefix mid-stream.
+                let partial = classify_http_probe_response(&response, false, false);
+                if matches!(
+                    partial,
+                    HttpProbeResult::FreenetVerified
+                        | HttpProbeResult::FreenetLegacy
+                        | HttpProbeResult::NonFreenet
                 ) {
-                    return HttpProbeResult::Freenet;
+                    return partial;
                 }
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(_) => {
-                truncated = true;
+                timed_out = true;
                 break;
             }
         }
     }
 
-    classify_http_probe_response(&response, truncated)
+    let hit_cap = !saw_eof && !timed_out && response.len() >= HTTP_PROBE_MAX_BYTES;
+    classify_http_probe_response(&response, saw_eof, hit_cap)
 }
 
 /// Pure classifier for raw bytes returned by a `GET /v1/version` probe.
 ///
-/// Only positive complete non-Freenet evidence yields [`HttpProbeResult::NonFreenet`]:
-/// incomplete HTTP headers, 5xx responses from an overloaded server, or any
-/// incomplete/truncated `200` body (timeout, read error, or premature EOF before
-/// `Content-Length` / chunked terminator) stay [`HttpProbeResult::Inconclusive`].
-fn classify_http_probe_response(response: &[u8], truncated: bool) -> HttpProbeResult {
+/// Tracks EOF (`saw_eof`) and the 8 KiB read cap (`hit_cap`) separately so:
+/// - Complete framed responses (`Content-Length` or `Transfer-Encoding: chunked`)
+///   and non-200/non-HTTP responses classify immediately without waiting for EOF.
+/// - Close-delimited HTTP 200 responses are only considered complete once
+///   `saw_eof` is true (never accepting a JSON prefix before EOF).
+/// - Invalid/conflicting `Content-Length` headers and responses hitting the
+///   8 KiB cap without matching Freenet's ~150-byte `/v1/version` reply
+///   classify positively as [`HttpProbeResult::NonFreenet`].
+/// - Incomplete HTTP headers/bodies before EOF/cap and `408`/`429`/`5xx`
+///   responses stay [`HttpProbeResult::Inconclusive`].
+fn classify_http_probe_response(response: &[u8], saw_eof: bool, hit_cap: bool) -> HttpProbeResult {
+    use commands::open_link::{
+        FreenetVersionMatch, HttpBodyFraming, classify_freenet_version_response,
+        complete_http_body_with_eof, http_body_framing,
+    };
+
     if response.is_empty() {
         return HttpProbeResult::Inconclusive;
     }
     let text = String::from_utf8_lossy(response);
-    if commands::open_link::looks_like_freenet_version_response(&text) {
-        return HttpProbeResult::Freenet;
+    match classify_freenet_version_response(&text, saw_eof) {
+        FreenetVersionMatch::Verified => return HttpProbeResult::FreenetVerified,
+        FreenetVersionMatch::Legacy => return HttpProbeResult::FreenetLegacy,
+        FreenetVersionMatch::NoMatch => {}
     }
     if text.starts_with("HTTP/") {
         let Some((head, body)) = text.split_once("\r\n\r\n") else {
-            return HttpProbeResult::Inconclusive;
+            return if hit_cap {
+                HttpProbeResult::NonFreenet
+            } else {
+                HttpProbeResult::Inconclusive
+            };
         };
         let status_code = head
             .lines()
@@ -2171,16 +2208,21 @@ fn classify_http_probe_response(response: &[u8], truncated: bool) -> HttpProbeRe
             .and_then(|line| line.split_whitespace().nth(1))
             .and_then(|code| code.parse::<u16>().ok());
         return match status_code {
-            Some(500..=599) => HttpProbeResult::Inconclusive,
-            Some(200)
-                if truncated || commands::open_link::complete_http_body(head, body).is_none() =>
-            {
-                HttpProbeResult::Inconclusive
+            Some(408 | 429 | 500..=599) => HttpProbeResult::Inconclusive,
+            Some(200) => {
+                if hit_cap
+                    || http_body_framing(head) == HttpBodyFraming::Invalid
+                    || complete_http_body_with_eof(head, body, saw_eof).is_some()
+                {
+                    HttpProbeResult::NonFreenet
+                } else {
+                    HttpProbeResult::Inconclusive
+                }
             }
             _ => HttpProbeResult::NonFreenet,
         };
     }
-    if truncated && "HTTP/".starts_with(text.as_ref()) {
+    if !saw_eof && !hit_cap && "HTTP/".starts_with(text.as_ref()) {
         return HttpProbeResult::Inconclusive;
     }
     HttpProbeResult::NonFreenet
@@ -2189,16 +2231,31 @@ fn classify_http_probe_response(response: &[u8], truncated: bool) -> HttpProbeRe
 /// Pure occupant classifier combining the HTTP probe result with optional
 /// `/proc/<pid>/comm` metadata. Only positive evidence yields
 /// [`PortOccupant::Other`].
+///
+/// `probe_reaches_conflict` is `true` when the probed socket address is the
+/// actual conflicting listener's address (or a non-wildcard address), and
+/// `false` when a wildcard bind (`0.0.0.0` / `::`) had to fall back to probing
+/// loopback without knowing the listener's concrete IP. When `false`, a
+/// `ConnectionRefused` on loopback does NOT mean the conflicting listener
+/// vanished, so it is treated as `Inconclusive` and never discards a resolved
+/// PID/process name.
 fn classify_occupant_from_signals(
     http: HttpProbeResult,
     pid: Option<u32>,
     self_pid: u32,
     process_name: Option<String>,
+    probe_reaches_conflict: bool,
 ) -> PortOccupant {
-    if http == HttpProbeResult::ConnectionRefused {
+    let effective_http = if http == HttpProbeResult::ConnectionRefused && !probe_reaches_conflict {
+        HttpProbeResult::Inconclusive
+    } else {
+        http
+    };
+
+    if effective_http == HttpProbeResult::ConnectionRefused {
         return PortOccupant::Gone;
     }
-    if http == HttpProbeResult::Freenet {
+    if effective_http == HttpProbeResult::FreenetVerified {
         return PortOccupant::Freenet;
     }
     // Positive process-name identity for another live `freenet` process beats
@@ -2207,8 +2264,20 @@ fn classify_occupant_from_signals(
     if matches!((pid, process_name.as_deref()), (Some(p), Some("freenet")) if p != self_pid) {
         return PortOccupant::Freenet;
     }
-    match http {
-        HttpProbeResult::Freenet => PortOccupant::Freenet,
+    match effective_http {
+        HttpProbeResult::FreenetVerified => PortOccupant::Freenet,
+        HttpProbeResult::FreenetLegacy => {
+            // A generic `{"version": "..."}` reply without `x-freenet-node: true`
+            // may be an older Freenet release (conservative fallback -> Freenet
+            // when no contradicting process name is available), OR an unrelated
+            // server on Linux whose `/proc/<pid>/comm` proves it is not `freenet`.
+            match (pid, process_name) {
+                (Some(p), Some(name)) if p != self_pid => PortOccupant::Other {
+                    process_name: Some(name),
+                },
+                _ => PortOccupant::Freenet,
+            }
+        }
         HttpProbeResult::ConnectionRefused => PortOccupant::Gone,
         HttpProbeResult::NonFreenet => PortOccupant::Other { process_name },
         HttpProbeResult::Inconclusive => match (pid, process_name) {
@@ -2223,13 +2292,27 @@ fn classify_occupant_from_signals(
 /// Classify the live process answering on `addr` using positive evidence from
 /// `GET /v1/version` and (on Linux) `/proc/<pid>/comm`.
 fn classify_port_occupant(addr: std::net::SocketAddr, pid: Option<u32>) -> PortOccupant {
+    classify_port_occupant_with_reachability(addr, pid, true)
+}
+
+fn classify_port_occupant_with_reachability(
+    addr: std::net::SocketAddr,
+    pid: Option<u32>,
+    probe_reaches_conflict: bool,
+) -> PortOccupant {
     let http = probe_http_occupant(addr);
-    let process_name = if http == HttpProbeResult::Freenet {
+    let process_name = if http == HttpProbeResult::FreenetVerified {
         None
     } else {
         pid.and_then(pid_process_name)
     };
-    classify_occupant_from_signals(http, pid, std::process::id(), process_name)
+    classify_occupant_from_signals(
+        http,
+        pid,
+        std::process::id(),
+        process_name,
+        probe_reaches_conflict,
+    )
 }
 
 fn wildcard_to_loopback(addr: std::net::SocketAddr) -> std::net::SocketAddr {
@@ -2342,7 +2425,7 @@ fn check_for_existing_process_with(
             // immediately only for a PID we can still see in `/proc`, and
             // everything else falls through to the retry.
             Some(pid) if pid_is_alive(pid) => match classify_occupant(occupied_addr, Some(pid)) {
-                PortOccupant::Freenet | PortOccupant::Unknown => {
+                PortOccupant::Freenet => {
                     tracing::warn!(
                         port = port,
                         addr = %occupied_addr,
@@ -2350,6 +2433,18 @@ fn check_for_existing_process_with(
                         "Another freenet process (PID {pid}) is already listening on port {port}. \
                          If freenet is installed as a service, use 'freenet service stop' before \
                          running manually. Otherwise use 'kill {pid}' to stop it."
+                    );
+                    return Err(AlreadyRunningError.into());
+                }
+                PortOccupant::Unknown => {
+                    tracing::warn!(
+                        port = port,
+                        addr = %occupied_addr,
+                        pid = pid,
+                        "Port {port} is occupied by an unidentified process (PID {pid}); \
+                         conservatively assuming another freenet instance is running. \
+                         If freenet is installed as a service, use 'freenet service stop' before \
+                         running manually, or use --ws-api-port to pick a different port."
                     );
                     return Err(AlreadyRunningError.into());
                 }
@@ -2437,13 +2532,24 @@ fn check_for_existing_process_with(
         return Ok(());
     };
     match classify_occupant(occupied_addr, None) {
-        PortOccupant::Freenet | PortOccupant::Unknown => {
+        PortOccupant::Freenet => {
             tracing::warn!(
                 port = port,
                 addr = %occupied_addr,
                 "Port {port} is still occupied by another freenet instance after {max_attempts} attempts. \
                  If freenet is installed as a service, use 'freenet service stop' before \
                  running manually."
+            );
+            Err(AlreadyRunningError.into())
+        }
+        PortOccupant::Unknown => {
+            tracing::warn!(
+                port = port,
+                addr = %occupied_addr,
+                "Port {port} is still occupied by an unidentified process after {max_attempts} attempts; \
+                 conservatively assuming another freenet instance is running. \
+                 If freenet is installed as a service, use 'freenet service stop' before \
+                 running manually, or use --ws-api-port to pick a different port."
             );
             Err(AlreadyRunningError.into())
         }
@@ -2518,94 +2624,151 @@ fn proc_hex_ipv6(ip: std::net::Ipv6Addr) -> String {
 /// for that family, plus IPv6 dual-stack wildcard / IPv4-mapped fallback for an
 /// IPv4 target). Returns `None` if we cannot determine it (non-Linux, different
 /// UID, or OOM-kill corpse window).
-fn find_process_on_addr(addr: std::net::SocketAddr) -> Option<u32> {
+#[cfg(target_os = "linux")]
+fn parse_proc_hex_ip(ip_hex: &str) -> Option<std::net::IpAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    match ip_hex.len() {
+        8 => {
+            let word = u32::from_str_radix(ip_hex, 16).ok()?;
+            Some(IpAddr::V4(Ipv4Addr::from(word.to_ne_bytes())))
+        }
+        32 => {
+            let w0 = u32::from_str_radix(ip_hex.get(0..8)?, 16)
+                .ok()?
+                .to_ne_bytes();
+            let w1 = u32::from_str_radix(ip_hex.get(8..16)?, 16)
+                .ok()?
+                .to_ne_bytes();
+            let w2 = u32::from_str_radix(ip_hex.get(16..24)?, 16)
+                .ok()?
+                .to_ne_bytes();
+            let w3 = u32::from_str_radix(ip_hex.get(24..32)?, 16)
+                .ok()?
+                .to_ne_bytes();
+            let mut octets = [0u8; 16];
+            octets[0..4].copy_from_slice(&w0);
+            octets[4..8].copy_from_slice(&w1);
+            octets[8..12].copy_from_slice(&w2);
+            octets[12..16].copy_from_slice(&w3);
+            let v6 = Ipv6Addr::from(octets);
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                Some(IpAddr::V4(v4))
+            } else {
+                Some(IpAddr::V6(v6))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Find the listening socket colliding with `addr`, returning `(pid, actual_local_addr)`.
+///
+/// On Linux `/proc/net/tcp{,6}` is world-readable, so `actual_local_addr` can be
+/// recovered even when the owning process runs under another UID (where `pid` is
+/// `None`). Knowing the exact bound IP lets a wildcard bind conflict (`0.0.0.0`
+/// or `::`) probe the real listener (e.g. `127.0.0.2:port`) instead of getting
+/// `ConnectionRefused` on `127.0.0.1:port`.
+fn find_listener_on_addr(
+    addr: std::net::SocketAddr,
+) -> (Option<u32>, Option<std::net::SocketAddr>) {
     #[cfg(target_os = "linux")]
     {
         use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
         let port_hex = format!("{:04X}", addr.port());
-        let target_inode = match addr {
+        let found = match addr {
             SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
                 // A wildcard IPv4 bind (`0.0.0.0:port`) conflicts with a listener
                 // on ANY IPv4 address for that port (e.g. `127.0.0.2:port`), or
                 // a dual-stack IPv6 wildcard (`::`) listener.
-                find_listening_inode_for_addr("/proc/net/tcp", &port_hex, &[]).or_else(|| {
+                find_listening_socket_for_addr("/proc/net/tcp", &port_hex, &[]).or_else(|| {
                     let any_v6 = proc_hex_ipv6(Ipv6Addr::UNSPECIFIED);
-                    find_listening_inode_for_addr("/proc/net/tcp6", &port_hex, &[&any_v6])
-                })?
+                    find_listening_socket_for_addr("/proc/net/tcp6", &port_hex, &[&any_v6])
+                })
             }
             SocketAddr::V4(v4) => {
                 let exact = proc_hex_ipv4(*v4.ip());
                 let any_v4 = proc_hex_ipv4(Ipv4Addr::UNSPECIFIED);
-                find_listening_inode_for_addr("/proc/net/tcp", &port_hex, &[&exact, &any_v4])
+                find_listening_socket_for_addr("/proc/net/tcp", &port_hex, &[&exact, &any_v4])
                     .or_else(|| {
                         // A Linux dual-stack IPv6 socket (`::` with IPV6_V6ONLY=0,
                         // or IPv4-mapped `::ffff:x.x.x.x`) accepts IPv4 connects
                         // even though it appears only in `/proc/net/tcp6`.
                         let any_v6 = proc_hex_ipv6(Ipv6Addr::UNSPECIFIED);
                         let mapped = proc_hex_ipv6(v4.ip().to_ipv6_mapped());
-                        find_listening_inode_for_addr(
+                        find_listening_socket_for_addr(
                             "/proc/net/tcp6",
                             &port_hex,
                             &[&any_v6, &mapped],
                         )
-                    })?
+                    })
             }
             SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
                 // A wildcard IPv6 bind (`[::]:port`) conflicts with a listener on
                 // ANY IPv6 address for that port.
-                find_listening_inode_for_addr("/proc/net/tcp6", &port_hex, &[])?
+                find_listening_socket_for_addr("/proc/net/tcp6", &port_hex, &[])
             }
             SocketAddr::V6(v6) => {
                 let exact = proc_hex_ipv6(*v6.ip());
                 let any_v6 = proc_hex_ipv6(Ipv6Addr::UNSPECIFIED);
-                find_listening_inode_for_addr("/proc/net/tcp6", &port_hex, &[&exact, &any_v6])?
+                find_listening_socket_for_addr("/proc/net/tcp6", &port_hex, &[&exact, &any_v6])
             }
         };
 
+        let Some((target_inode, local_ip)) = found else {
+            return (None, None);
+        };
+        let local_addr = local_ip.map(|ip| SocketAddr::from((ip, addr.port())));
+
         // Scan /proc/*/fd/ to find which process owns this inode
         let expected_link = format!("socket:[{target_inode}]");
-        let proc_dir = std::fs::read_dir("/proc").ok()?;
-        for entry in proc_dir.filter_map(|e| e.ok()) {
-            let pid_str = entry.file_name();
-            let pid_str = pid_str.to_string_lossy();
-            if !pid_str.chars().all(|c| c.is_ascii_digit()) {
-                continue;
-            }
-            let fd_dir = format!("/proc/{pid_str}/fd");
-            if let Ok(fds) = std::fs::read_dir(&fd_dir) {
-                for fd in fds.filter_map(|e| e.ok()) {
-                    if let Ok(link) = std::fs::read_link(fd.path()) {
-                        if link.to_string_lossy() == expected_link {
-                            return pid_str.parse().ok();
+        let pid = std::fs::read_dir("/proc").ok().and_then(|proc_dir| {
+            for entry in proc_dir.filter_map(|e| e.ok()) {
+                let pid_str = entry.file_name();
+                let pid_str = pid_str.to_string_lossy();
+                if !pid_str.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                let fd_dir = format!("/proc/{pid_str}/fd");
+                if let Ok(fds) = std::fs::read_dir(&fd_dir) {
+                    for fd in fds.filter_map(|e| e.ok()) {
+                        if let Ok(link) = std::fs::read_link(fd.path()) {
+                            if link.to_string_lossy() == expected_link {
+                                return pid_str.parse().ok();
+                            }
                         }
                     }
                 }
             }
-        }
-        None
+            None
+        });
+        (pid, local_addr)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = addr;
-        None
+        (None, None)
     }
 }
 
+fn find_process_on_addr(addr: std::net::SocketAddr) -> Option<u32> {
+    find_listener_on_addr(addr).0
+}
+
 /// Search a `/proc/net/tcp{,6}` file for a LISTEN socket on `port_hex` whose
-/// local IP hex matches one of `allowed_ips`.
+/// local IP hex matches one of `allowed_ips`, returning `(inode, local_ip)`.
 #[cfg(target_os = "linux")]
-fn find_listening_inode_for_addr(
+fn find_listening_socket_for_addr(
     proc_path: &str,
     port_hex: &str,
     allowed_ips: &[&str],
-) -> Option<String> {
+) -> Option<(String, Option<std::net::IpAddr>)> {
     let contents = std::fs::read_to_string(proc_path).ok()?;
-    parse_listening_inode_for_addr(&contents, port_hex, allowed_ips)
+    parse_listening_socket_for_addr(&contents, port_hex, allowed_ips)
 }
 
 /// Parse `/proc/net/tcp{,6}` content for a LISTEN socket on `port_hex` bound to
-/// one of `allowed_ips`.
+/// one of `allowed_ips`, returning `(inode, parsed_local_ip)`.
 ///
 /// The format has a header line followed by socket entries. Each entry has
 /// whitespace-separated fields:
@@ -2614,11 +2777,11 @@ fn find_listening_inode_for_addr(
 ///
 /// State 0A = TCP_LISTEN. The local_address format is hex_ip:hex_port.
 #[cfg(target_os = "linux")]
-fn parse_listening_inode_for_addr(
+fn parse_listening_socket_for_addr(
     contents: &str,
     port_hex: &str,
     allowed_ips: &[&str],
-) -> Option<String> {
+) -> Option<(String, Option<std::net::IpAddr>)> {
     for line in contents.lines().skip(1) {
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() < 10 {
@@ -2629,12 +2792,21 @@ fn parse_listening_inode_for_addr(
                 if entry_port_hex == port_hex
                     && (allowed_ips.is_empty() || allowed_ips.contains(&ip_hex))
                 {
-                    return Some(fields[9].to_string());
+                    return Some((fields[9].to_string(), parse_proc_hex_ip(ip_hex)));
                 }
             }
         }
     }
     None
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn parse_listening_inode_for_addr(
+    contents: &str,
+    port_hex: &str,
+    allowed_ips: &[&str],
+) -> Option<String> {
+    parse_listening_socket_for_addr(contents, port_hex, allowed_ips).map(|(inode, _)| inode)
 }
 
 /// Format the two-line stdout emitted by `freenet --version`.
@@ -3187,9 +3359,21 @@ fn main() {
             }
             if let Some(conflict) = ClientApiPortInUse::find_in_chain(&e) {
                 let conflict_addr = conflict.addr();
-                let pid = find_process_on_addr(conflict_addr);
-                let probe_addr = wildcard_to_loopback(conflict_addr);
-                let occupant = classify_port_occupant(probe_addr, pid);
+                let (pid, listener_addr) = find_listener_on_addr(conflict_addr);
+                let probe_addr = listener_addr
+                    .map(wildcard_to_loopback)
+                    .unwrap_or_else(|| wildcard_to_loopback(conflict_addr));
+                // If a wildcard bind (`0.0.0.0` / `::`) fell back to probing
+                // loopback without knowing the conflicting socket's concrete
+                // IP, a `ConnectionRefused` on loopback does not prove the
+                // conflicting listener vanished.
+                let probe_reaches_conflict =
+                    listener_addr.is_some() || !conflict_addr.ip().is_unspecified();
+                let occupant = classify_port_occupant_with_reachability(
+                    probe_addr,
+                    pid,
+                    probe_reaches_conflict,
+                );
                 let (code, msg) = classify_bind_conflict_exit(
                     occupant,
                     conflict_addr,
@@ -5063,12 +5247,54 @@ mod tests {
         use super::{HttpProbeResult, PortOccupant, classify_occupant_from_signals};
 
         let self_pid = 1000;
+        // Verified Freenet header -> Freenet even without PID or under renamed binary
         assert_eq!(
-            classify_occupant_from_signals(HttpProbeResult::Freenet, None, self_pid, None),
+            classify_occupant_from_signals(
+                HttpProbeResult::FreenetVerified,
+                Some(2000),
+                self_pid,
+                Some("freenet-custom".to_string()),
+                true,
+            ),
             PortOccupant::Freenet
         );
+        // Legacy `/v1/version` (no x-freenet-node header) + no PID -> conservative Freenet fallback
         assert_eq!(
-            classify_occupant_from_signals(HttpProbeResult::NonFreenet, None, self_pid, None,),
+            classify_occupant_from_signals(
+                HttpProbeResult::FreenetLegacy,
+                None,
+                self_pid,
+                None,
+                true,
+            ),
+            PortOccupant::Freenet
+        );
+        // Legacy `/v1/version` + Linux `freenet` comm -> Freenet
+        assert_eq!(
+            classify_occupant_from_signals(
+                HttpProbeResult::FreenetLegacy,
+                Some(2000),
+                self_pid,
+                Some("freenet".to_string()),
+                true,
+            ),
+            PortOccupant::Freenet
+        );
+        // Legacy `/v1/version` + Linux non-freenet comm (unrelated app serving {"version":"1.0"}) -> Other
+        assert_eq!(
+            classify_occupant_from_signals(
+                HttpProbeResult::FreenetLegacy,
+                Some(2000),
+                self_pid,
+                Some("python3".to_string()),
+                true,
+            ),
+            PortOccupant::Other {
+                process_name: Some("python3".to_string())
+            }
+        );
+        assert_eq!(
+            classify_occupant_from_signals(HttpProbeResult::NonFreenet, None, self_pid, None, true),
             PortOccupant::Other { process_name: None }
         );
         assert_eq!(
@@ -5077,6 +5303,7 @@ mod tests {
                 Some(2000),
                 self_pid,
                 Some("nginx".to_string()),
+                true,
             ),
             PortOccupant::Other {
                 process_name: Some("nginx".to_string())
@@ -5089,6 +5316,7 @@ mod tests {
                 Some(2000),
                 self_pid,
                 Some("freenet".to_string()),
+                true,
             ),
             PortOccupant::Freenet
         );
@@ -5099,6 +5327,7 @@ mod tests {
                 Some(2000),
                 self_pid,
                 Some("python3".to_string()),
+                true,
             ),
             PortOccupant::Other {
                 process_name: Some("python3".to_string())
@@ -5106,7 +5335,13 @@ mod tests {
         );
         // Inconclusive HTTP + no PID (macOS/Windows/different UID) -> Unknown (safe exit 43 fallback)
         assert_eq!(
-            classify_occupant_from_signals(HttpProbeResult::Inconclusive, None, self_pid, None),
+            classify_occupant_from_signals(
+                HttpProbeResult::Inconclusive,
+                None,
+                self_pid,
+                None,
+                true,
+            ),
             PortOccupant::Unknown
         );
         // Inconclusive HTTP + PID with unreadable comm -> Unknown
@@ -5116,6 +5351,7 @@ mod tests {
                 Some(2000),
                 self_pid,
                 None,
+                true,
             ),
             PortOccupant::Unknown
         );
@@ -5126,8 +5362,44 @@ mod tests {
                 Some(self_pid),
                 self_pid,
                 Some("freenet-test".to_string()),
+                true,
             ),
             PortOccupant::Unknown
+        );
+        // Wildcard fallback (probe_reaches_conflict = false): loopback ConnectionRefused
+        // must NOT discard a resolved non-freenet PID or misclassify as Gone.
+        assert_eq!(
+            classify_occupant_from_signals(
+                HttpProbeResult::ConnectionRefused,
+                Some(2000),
+                self_pid,
+                Some("nginx".to_string()),
+                false,
+            ),
+            PortOccupant::Other {
+                process_name: Some("nginx".to_string())
+            }
+        );
+        assert_eq!(
+            classify_occupant_from_signals(
+                HttpProbeResult::ConnectionRefused,
+                None,
+                self_pid,
+                None,
+                false,
+            ),
+            PortOccupant::Unknown
+        );
+        // Exact probe address (probe_reaches_conflict = true): ConnectionRefused -> Gone
+        assert_eq!(
+            classify_occupant_from_signals(
+                HttpProbeResult::ConnectionRefused,
+                Some(2000),
+                self_pid,
+                Some("nginx".to_string()),
+                true,
+            ),
+            PortOccupant::Gone
         );
     }
 
@@ -5142,6 +5414,7 @@ mod tests {
                 Some(2000),
                 self_pid,
                 Some("freenet".to_string()),
+                true,
             ),
             PortOccupant::Freenet,
             "live freenet process must classify as Freenet even on non-version HTTP reply"
@@ -5152,45 +5425,104 @@ mod tests {
     fn classify_http_probe_response_handles_partial_and_5xx_conservatively() {
         use super::{HttpProbeResult, classify_http_probe_response};
 
-        // Valid Freenet response -> Freenet
+        // Verified Freenet response (with x-freenet-node: true) -> FreenetVerified even before EOF
+        assert_eq!(
+            classify_http_probe_response(
+                b"HTTP/1.1 200 OK\r\nx-freenet-node: true\r\nContent-Length: 21\r\n\r\n{\"version\":\"0.2.178\"}",
+                false,
+                false,
+            ),
+            HttpProbeResult::FreenetVerified
+        );
+        // Legacy close-delimited Freenet response -> Inconclusive mid-stream, FreenetLegacy at EOF
         assert_eq!(
             classify_http_probe_response(
                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"version\":\"0.2.178\"}",
-                false
+                false,
+                false,
             ),
-            HttpProbeResult::Freenet
+            HttpProbeResult::Inconclusive
+        );
+        assert_eq!(
+            classify_http_probe_response(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"version\":\"0.2.178\"}",
+                true,
+                false,
+            ),
+            HttpProbeResult::FreenetLegacy
+        );
+        // Close-delimited JSON prefix followed by trailing non-JSON at EOF -> NonFreenet
+        assert_eq!(
+            classify_http_probe_response(
+                b"HTTP/1.1 200 OK\r\n\r\n{\"version\":\"0.2.178\"}trailing",
+                true,
+                false,
+            ),
+            HttpProbeResult::NonFreenet
+        );
+        // Complete framed non-Freenet 200 -> NonFreenet immediately even before EOF (keep-alive)
+        assert_eq!(
+            classify_http_probe_response(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n<html>hi</html>",
+                false,
+                false,
+            ),
+            HttpProbeResult::NonFreenet
+        );
+        // Large (>8 KiB) non-Freenet 200 response that hit read cap -> NonFreenet (not Inconclusive)
+        let mut big = b"HTTP/1.1 200 OK\r\nContent-Length: 20000\r\n\r\n".to_vec();
+        big.resize(super::HTTP_PROBE_MAX_BYTES, b'a');
+        assert_eq!(
+            classify_http_probe_response(&big, false, true),
+            HttpProbeResult::NonFreenet
+        );
+        // Invalid Content-Length -> NonFreenet (not silently treated as close-delimited)
+        assert_eq!(
+            classify_http_probe_response(
+                b"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n{\"version\":\"0.2.178\"}",
+                true,
+                false,
+            ),
+            HttpProbeResult::NonFreenet
         );
         // Incomplete HTTP headers (no \r\n\r\n) -> Inconclusive
         assert_eq!(
             classify_http_probe_response(
                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json",
-                true
+                false,
+                false,
             ),
             HttpProbeResult::Inconclusive
         );
-        // 200 OK body truncated by deadline -> Inconclusive
+        // 200 OK body truncated before EOF -> Inconclusive
         assert_eq!(
-            classify_http_probe_response(b"HTTP/1.1 200 OK\r\n\r\n{\"ver", true),
+            classify_http_probe_response(b"HTTP/1.1 200 OK\r\n\r\n{\"ver", false, false),
             HttpProbeResult::Inconclusive
         );
-        // 503 Service Unavailable -> Inconclusive (overloaded server)
-        assert_eq!(
-            classify_http_probe_response(b"HTTP/1.1 503 Service Unavailable\r\n\r\nbusy", false),
-            HttpProbeResult::Inconclusive
-        );
+        // 503 / 429 / 408 -> Inconclusive (overloaded/transient server)
+        for resp in [
+            &b"HTTP/1.1 503 Service Unavailable\r\n\r\nbusy"[..],
+            &b"HTTP/1.1 429 Too Many Requests\r\n\r\nslow down"[..],
+            &b"HTTP/1.1 408 Request Timeout\r\n\r\ntimeout"[..],
+        ] {
+            assert_eq!(
+                classify_http_probe_response(resp, true, false),
+                HttpProbeResult::Inconclusive
+            );
+        }
         // Complete 404 from another HTTP service -> NonFreenet
         assert_eq!(
-            classify_http_probe_response(b"HTTP/1.1 404 Not Found\r\n\r\nnot found", false),
+            classify_http_probe_response(b"HTTP/1.1 404 Not Found\r\n\r\nnot found", false, false),
             HttpProbeResult::NonFreenet
         );
         // Non-HTTP banner -> NonFreenet
         assert_eq!(
-            classify_http_probe_response(b"SSH-2.0-OpenSSH_9.6\r\n", false),
+            classify_http_probe_response(b"SSH-2.0-OpenSSH_9.6\r\n", false, false),
             HttpProbeResult::NonFreenet
         );
-        // Partial "HT" cut off by deadline -> Inconclusive
+        // Partial "HT" before EOF -> Inconclusive
         assert_eq!(
-            classify_http_probe_response(b"HT", true),
+            classify_http_probe_response(b"HT", false, false),
             HttpProbeResult::Inconclusive
         );
     }
@@ -5321,7 +5653,8 @@ mod tests {
         assert_eq!(
             classify_http_probe_response(
                 b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{\"ver",
-                false
+                true,
+                false,
             ),
             HttpProbeResult::Inconclusive
         );
@@ -5329,12 +5662,13 @@ mod tests {
         assert_eq!(
             classify_http_probe_response(
                 b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n15\r\n{\"version\":\"0.2.178\"}\r\n",
-                false
+                true,
+                false,
             ),
             HttpProbeResult::Inconclusive
         );
 
-        // 3. Split body across two TCP writes -> Freenet
+        // 3. Split body across two TCP writes -> FreenetLegacy (no identity header)
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = std::thread::spawn(move || {
@@ -5356,9 +5690,41 @@ mod tests {
         });
         assert_eq!(
             probe_http_occupant_with_timeout(addr, Duration::from_secs(2)),
-            HttpProbeResult::Freenet
+            HttpProbeResult::FreenetLegacy
         );
         srv.join().unwrap();
+
+        // 3b. Keep-alive non-Freenet 200 with Content-Length classifies immediately
+        // without waiting for EOF or the overall deadline.
+        let ka_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let ka_addr = ka_listener.local_addr().unwrap();
+        let ka_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ka_done_srv = std::sync::Arc::clone(&ka_done);
+        let ka_srv = std::thread::spawn(move || {
+            let (mut s, _) = ka_listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            drop(s.read(&mut req));
+            let body = "<html>hello</html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            drop(s.write_all(resp.as_bytes()));
+            drop(s.flush());
+            while !ka_done_srv.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let ka_start = std::time::Instant::now();
+        let ka_res = probe_http_occupant_with_timeout(ka_addr, Duration::from_secs(2));
+        let ka_elapsed = ka_start.elapsed();
+        ka_done.store(true, std::sync::atomic::Ordering::Relaxed);
+        ka_srv.join().unwrap();
+        assert_eq!(ka_res, HttpProbeResult::NonFreenet);
+        assert!(
+            ka_elapsed < Duration::from_secs(1),
+            "keep-alive framed non-Freenet 200 must classify immediately, took {ka_elapsed:?}"
+        );
 
         // 4. Closed port -> ConnectionRefused (so preflight knows occupant vanished)
         let closed_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -5382,6 +5748,7 @@ mod tests {
         let stop_srv = std::sync::Arc::clone(&stop);
         let srv = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
+                drop(stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n"));
                 while !stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
                     if stream.write_all(b"X").is_err() {
                         break;
@@ -5400,8 +5767,8 @@ mod tests {
 
         assert_eq!(
             result,
-            super::HttpProbeResult::NonFreenet,
-            "trickling non-HTTP bytes should classify as NonFreenet"
+            super::HttpProbeResult::Inconclusive,
+            "incomplete trickling 200 response must stay Inconclusive at deadline"
         );
         assert!(
             elapsed < Duration::from_millis(1000),
@@ -5440,10 +5807,37 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 result,
-                super::HttpProbeResult::Freenet,
-                "probe_http_occupant must recognize real Freenet client API on {addr}"
+                super::HttpProbeResult::FreenetVerified,
+                "probe_http_occupant must recognize real Freenet client API with verified header on {addr}"
             );
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn parse_proc_hex_ip_round_trips_ipv4_and_ipv6_and_wildcard_finds_specific_addr() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+
+        let v4 = Ipv4Addr::new(127, 0, 0, 2);
+        let v4_hex = super::proc_hex_ipv4(v4);
+        assert_eq!(super::parse_proc_hex_ip(&v4_hex), Some(IpAddr::V4(v4)));
+
+        let v6 = Ipv6Addr::LOCALHOST;
+        let v6_hex = super::proc_hex_ipv6(v6);
+        assert_eq!(super::parse_proc_hex_ip(&v6_hex), Some(IpAddr::V6(v6)));
+
+        let mapped_hex = super::proc_hex_ipv6(v4.to_ipv6_mapped());
+        assert_eq!(super::parse_proc_hex_ip(&mapped_hex), Some(IpAddr::V4(v4)));
+
+        // Bind a real socket on 127.0.0.2:0 and query with wildcard 0.0.0.0:port:
+        // find_listener_on_addr must recover both our PID and the concrete 127.0.0.2 addr.
+        let holder = TcpListener::bind((v4, 0)).unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let (pid, actual_addr) =
+            super::find_listener_on_addr(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)));
+        assert_eq!(pid, Some(std::process::id()));
+        assert_eq!(actual_addr, Some(SocketAddr::from((v4, port))));
+        drop(holder);
     }
 
     /// Guard for tests that temporarily change `umask(2)`. Serializes all

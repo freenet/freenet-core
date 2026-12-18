@@ -504,6 +504,47 @@ else
     ok "exit 47 triggers a retry on a fresh port and passes Gate A when attempt 2 succeeds"
 fi
 
+# Mixed failure causes: attempt 1 hits exit 47 port collision, attempt 2 produces
+# no verdict (e.g. GitHub unreachable). The exhausted summary must report mixed
+# causes rather than blaming all attempts on port collisions.
+FAKE_47_MIXED="$TMPROOT/fake-port-in-use-47-mixed"
+MIXED_COUNT_LOG="$TMPROOT/mixed-47-count.log"
+cat > "$FAKE_47_MIXED" <<FAKE47MIX
+#!/usr/bin/env bash
+if [ "\${1:-}" = "--version" ]; then
+    echo "Freenet version: 0.2.122 (deadbeefcafe)"
+    exit 0
+fi
+logdir=""
+while [ \$# -gt 0 ]; do
+    case "\$1" in
+        --log-dir) logdir="\$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "\$logdir"
+echo "x" >> "$MIXED_COUNT_LOG"
+count=\$(wc -l < "$MIXED_COUNT_LOG" | tr -d ' ')
+if [ "\$count" -eq 1 ]; then
+    exit 47
+fi
+# Attempt 2: starts and logs check, never logs outcome (GitHub unreachable)
+echo "2026-08-08T02:00:01.000000Z  $CHECK_LINE" >> "\$logdir/freenet.2026-08-08-02.log"
+exit 0
+FAKE47MIX
+chmod +x "$FAKE_47_MIXED"
+MIXED47_RC=0
+MIXED47_OUT="$(CANARY_ATTEMPTS=2 CANARY_RETRY_SLEEP=0 cmd_preflight "$FAKE_47_MIXED" 2>&1)" || MIXED47_RC=$?
+if [ "$MIXED47_RC" -eq 0 ]; then
+    bad "cmd_preflight unexpectedly succeeded on mixed exit-47 + no-verdict fixture"
+elif [[ "$MIXED47_OUT" == *"because of port collisions"* ]]; then
+    bad "cmd_preflight blamed ALL attempts on port collisions for mixed failure: $MIXED47_OUT"
+elif [[ "$MIXED47_OUT" != *"1 hit port collisions"* ]]; then
+    bad "cmd_preflight did not report partial port-collision count on mixed failure: $MIXED47_OUT"
+else
+    ok "mixed port-collision + other failure reports partial collision count accurately"
+fi
+
 # ---------------------------------------------------------------------------
 # 8. A BLOCKING gate must leave the node's own output behind.
 #

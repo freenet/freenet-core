@@ -1832,7 +1832,7 @@ cmd_preflight() {
   # unreachable, or the check never logged an outcome" just because a later
   # attempt was. It never makes the gate greener -- every path below is still a
   # blocked release.
-  local attempt rc saw_fatal_abort=0 saw_port_collision=0
+  local attempt rc saw_fatal_abort=0 port_collision_attempts=0
   for attempt in $(seq 1 "$CANARY_ATTEMPTS"); do
     log "--- attempt $attempt/$CANARY_ATTEMPTS ---"
     # Wipe the WHOLE tree, not just the logs. The node persists its GitHub
@@ -1860,7 +1860,7 @@ cmd_preflight() {
     # next attempt would have succeeded. This is precisely what rc=2 is for.
     if [ "$NODE_EXIT" = "$EXIT_CODE_ALREADY_RUNNING" ] || [ "$NODE_EXIT" = "$EXIT_CODE_PORT_IN_USE" ]; then
       note "INDETERMINATE: the node exited $NODE_EXIT (another process already holds ports $CANARY_NETWORK_PORT/$CANARY_WS_PORT). This is a port collision on this host -- another canary run, a local node, or another service -- not an auto-update fault. Retrying on a fresh port."
-      saw_port_collision=1
+      port_collision_attempts=$((port_collision_attempts + 1))
       rc=2
     else
       assert_detection_healthy "$work/logs"
@@ -1972,8 +1972,12 @@ cmd_preflight() {
     fail "the shipping binary's update check produced no verdict in $CANARY_ATTEMPTS attempts, and on at least one of them the node exited 42 after a CRITICAL fatal abort (network event listener exited, or redb poisoned -- see the node output above). That is NOT the update-requested exit and NOT an auto-update fault: 42 is also FATAL_LISTENER_EXIT_CODE (crates/core/src/node/p2p_impl.rs), and the canary does not opt into the distinct code 45. Nothing was learned about the updater, so this is an UNVERIFIED result rather than a detected bug: re-run this job, and if it recurs look at why the node's listener or storage is dying on this runner. Do NOT un-draft the release by hand -- an unverified gate is not a passed gate."
     return 1
   fi
-  if [ "$saw_port_collision" -eq 1 ]; then
+  if [ "$port_collision_attempts" -eq "$CANARY_ATTEMPTS" ]; then
     fail "the shipping binary's update check produced no verdict in $CANARY_ATTEMPTS attempts because of port collisions (exit $EXIT_CODE_ALREADY_RUNNING or $EXIT_CODE_PORT_IN_USE -- see the node output above). That is a host/runner port conflict, not an auto-update fault. Nothing was learned about the updater, so this is an UNVERIFIED result: re-run this job once the colliding process is gone. Do NOT un-draft the release by hand -- an unverified gate is not a passed gate."
+    return 1
+  fi
+  if [ "$port_collision_attempts" -gt 0 ]; then
+    fail "the shipping binary's update check produced no verdict in $CANARY_ATTEMPTS attempts ($port_collision_attempts hit port collisions with exit $EXIT_CODE_ALREADY_RUNNING or $EXIT_CODE_PORT_IN_USE; the remaining attempts produced no verdict -- see the node output above). Nothing was learned about the updater, so this is an UNVERIFIED result rather than a detected bug: re-run this job. Do NOT un-draft the release by hand -- an unverified gate is not a passed gate."
     return 1
   fi
   fail "the shipping binary's update check produced no verdict in $CANARY_ATTEMPTS attempts -- GitHub unreachable, or the check never logged an outcome. Cannot confirm its updater works. This is an UNVERIFIED result, not a detected bug: re-run this job. Do NOT un-draft the release by hand to work around it -- an unverified gate is not a passed gate."

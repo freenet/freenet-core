@@ -1641,7 +1641,7 @@ TimeoutStopSec=45
 
 # Auto-update / crash-loop rollback / boot-crash self-heal: run `freenet update`
 # before systemd restarts the service on ANY non-graceful exit — every
-# $EXIT_STATUS except 0 (graceful) and 43 (another instance already running).
+# $EXIT_STATUS except 0 (graceful), 43 (another instance), and 47 (port in use).
 # That covers the voluntary update-needed exit 42, the fast-crash code 45
 # (#4551), AND the crash codes the listener watchdog never produces: panics
 # (101), SIGABRT/SIGKILL/SIGSEGV (134/137/139, which systemd may pass as signal
@@ -1721,11 +1721,13 @@ ExecStopPost=-/bin/sh -c 'case "$$SERVICE_RESULT $$EXIT_CODE" in "success killed
 # newer release fixes. (44 is the internal bundle-update-staged code, never
 # emitted by `freenet network`.)
 SuccessExitStatus=42 43
-# Exit code 43 = another Freenet instance is already running on the port.
-# Exit code 47 = another (non-Freenet) process holds the client API port.
-# Do NOT restart on either; 43 is in SuccessExitStatus above, while 47 stays
-# out so systemd surfaces the port conflict as a failed unit.
-RestartPreventExitStatus=43 47
+# Exit code 43 = another Freenet instance is already running on the port (stand down).
+# Exit code 47 = another (non-Freenet) process holds the client API port: kept
+# out of SuccessExitStatus (so conflicts surface as non-success) and skipped by
+# ExecStopPost above (no update/rollback), while NOT listed here so systemd's
+# RestartSec/RestartMaxDelaySec backoff lets the node recover automatically if
+# a transient port holder exits (consistent with macOS, Windows, Nix, Docker).
+RestartPreventExitStatus=43
 
 # Logging
 # - The node's tracing layer writes its own size-capped, hourly-rotated
@@ -1870,7 +1872,7 @@ TimeoutStopSec=45
 
 # Auto-update / crash-loop rollback / boot-crash self-heal: run `freenet update`
 # before systemd restarts the service on ANY non-graceful exit — every
-# $EXIT_STATUS except 0 (graceful) and 43 (another instance already running).
+# $EXIT_STATUS except 0 (graceful), 43 (another instance), and 47 (port in use).
 # That covers the voluntary update-needed exit 42, the fast-crash code 45
 # (#4551), AND the crash codes the listener watchdog never produces: panics
 # (101), SIGABRT/SIGKILL/SIGSEGV (134/137/139, which systemd may pass as signal
@@ -1950,11 +1952,13 @@ ExecStopPost=-/bin/sh -c 'case "$$SERVICE_RESULT $$EXIT_CODE" in "success killed
 # newer release fixes. (44 is the internal bundle-update-staged code, never
 # emitted by `freenet network`.)
 SuccessExitStatus=42 43
-# Exit code 43 = another Freenet instance is already running on the port.
-# Exit code 47 = another (non-Freenet) process holds the client API port.
-# Do NOT restart on either; 43 is in SuccessExitStatus above, while 47 stays
-# out so systemd surfaces the port conflict as a failed unit.
-RestartPreventExitStatus=43 47
+# Exit code 43 = another Freenet instance is already running on the port (stand down).
+# Exit code 47 = another (non-Freenet) process holds the client API port: kept
+# out of SuccessExitStatus (so conflicts surface as non-success) and skipped by
+# ExecStopPost above (no update/rollback), while NOT listed here so systemd's
+# RestartSec/RestartMaxDelaySec backoff lets the node recover automatically if
+# a transient port holder exits (consistent with macOS, Windows, Nix, Docker).
+RestartPreventExitStatus=43
 
 # Logging
 # - The node's tracing layer writes its own size-capped, hourly-rotated

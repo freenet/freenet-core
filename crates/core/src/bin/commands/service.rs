@@ -1889,7 +1889,7 @@ mod tests {
             service_content.contains("case \"$$EXIT_STATUS\" in 0|43|47) ;; *)")
                 && service_content.contains("update --quiet"),
             "ExecStopPost must run `freenet update` for any non-graceful exit via a \
-             case that skips 0 and 43 (#4073 broadened crash coverage; #4551). Since \
+             case that skips 0, 43, and 47 (#4073 broadened crash coverage; #4551). Since \
              #5227 a deliberate stop is skipped as well, by a separate \
              $SERVICE_RESULT guard ahead of this case — see \
              service::linux::tests::exec_stop_post_counts_crashes_and_skips_deliberate_stops"
@@ -1916,7 +1916,8 @@ mod tests {
         assert!(service_content.contains("SuccessExitStatus=42 43"));
 
         // Verify exit code 43 prevents restart (another instance already running)
-        assert!(service_content.contains("RestartPreventExitStatus=43 47"));
+        assert!(service_content.contains("RestartPreventExitStatus=43\n"));
+        assert!(!service_content.contains("RestartPreventExitStatus=43 47"));
         assert!(!service_content.contains("SuccessExitStatus=42 43 47"));
 
         // Regression for #3967: orphan self-heal pre-flight. Because
@@ -1998,7 +1999,7 @@ mod tests {
             service_content.contains("case \"$$EXIT_STATUS\" in 0|43|47) ;; *)")
                 && service_content.contains("update --quiet"),
             "ExecStopPost must run `freenet update` for any non-graceful exit via a \
-             case that skips 0 and 43 (#4073 broadened crash coverage; #4551). Since \
+             case that skips 0, 43, and 47 (#4073 broadened crash coverage; #4551). Since \
              #5227 a deliberate stop is skipped as well, by a separate \
              $SERVICE_RESULT guard ahead of this case — see \
              service::linux::tests::exec_stop_post_counts_crashes_and_skips_deliberate_stops"
@@ -2022,7 +2023,8 @@ mod tests {
         assert!(service_content.contains("SuccessExitStatus=42 43"));
 
         // Verify exit code 43 prevents restart (another instance already running)
-        assert!(service_content.contains("RestartPreventExitStatus=43 47"));
+        assert!(service_content.contains("RestartPreventExitStatus=43\n"));
+        assert!(!service_content.contains("RestartPreventExitStatus=43 47"));
         assert!(!service_content.contains("SuccessExitStatus=42 43 47"));
 
         // Regression for #3967: orphan self-heal pre-flight (system unit).

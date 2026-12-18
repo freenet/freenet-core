@@ -274,6 +274,15 @@ pub(crate) enum PostStopOutcome {
     /// Not a probation crash (clean/voluntary stop, no probation, or a stale
     /// marker): the caller should run the normal update flow.
     Proceed,
+    /// The node exited with [`super::auto_update::EXIT_CODE_PORT_IN_USE`] (47),
+    /// meaning another (non-Freenet) program holds the client API port.
+    ///
+    /// Neither probation crash accounting nor a normal network update check
+    /// should run: previously deployed supervisors that do not yet skip 47 in
+    /// their post-stop hook still invoke `FREENET_POST_STOP_EXIT_CODE=47 freenet update`
+    /// after self-updating into a binary that emits 47, so `freenet update`
+    /// itself must bail out cleanly without hitting GitHub or reinstalling.
+    PortInUse,
     /// A probation crash was recorded but the rollback threshold is not yet
     /// reached. The caller must NOT perform a normal update this cycle; the
     /// supervisor will restart the same (probationary) binary.
@@ -2110,7 +2119,7 @@ pub fn record_running_node(version: &str) {
 ///
 /// Any record already present is removed BEFORE the new one is written. It
 /// cannot be this process's own, and a record that a clean stop left behind
-/// (the unit's `ExecStopPost` skips statuses 0 and 43 and an operator stop,
+/// (the unit's `ExecStopPost` skips statuses 0, 43, and 47 and an operator stop,
 /// so nothing consumes it) must not outlive a start. Removing it first means
 /// that when the write fails, which a full disk does while an unlink still
 /// succeeds, the post-stop run finds no record and counts the crash, rather
@@ -2195,6 +2204,10 @@ pub(crate) fn take_running_node_record_at(
 /// of the binary now on disk, which is the stopped process's binary unless an
 /// install replaced it while that process ran (#6700). No network call is
 /// made, so the crash count is recorded even when GitHub is unreachable.
+fn is_port_in_use_status(status: &str) -> bool {
+    status.trim() == super::auto_update::EXIT_CODE_PORT_IN_USE.to_string()
+}
+
 pub(crate) fn handle_post_stop(status: &str, current_version: &str) -> PostStopOutcome {
     match state_dir() {
         Some(dir) => handle_post_stop_with(
@@ -2203,7 +2216,13 @@ pub(crate) fn handle_post_stop(status: &str, current_version: &str) -> PostStopO
             status,
             current_version,
         ),
-        None => PostStopOutcome::Proceed,
+        None => {
+            if is_port_in_use_status(status) {
+                PostStopOutcome::PortInUse
+            } else {
+                PostStopOutcome::Proceed
+            }
+        }
     }
 }
 
@@ -2247,7 +2266,11 @@ pub(crate) fn handle_post_stop_at(
         // it would need an output channel this process does not have — see #5244.
         if state.new_version != current_version || probation_expired(state, now) {
             let _retried_next_stop = remove_probation_at(dir);
-            return PostStopOutcome::Proceed;
+            return if is_port_in_use_status(status) {
+                PostStopOutcome::PortInUse
+            } else {
+                PostStopOutcome::Proceed
+            };
         }
         // An install time implausibly far ahead of the clock (a corrupt value,
         // or a clock reset by more than a day) is re-stamped to now, keeping the
@@ -2258,6 +2281,13 @@ pub(crate) fn handle_post_stop_at(
             state.installed_at_unix = now;
             let _retried_next_stop = write_probation_at(dir, state);
         }
+    }
+
+    // Port occupied by another program (exit 47): never a crash and never a
+    // reason to hit GitHub or reinstall, even when invoked by a pre-PR
+    // supervisor that does not yet skip 47 in its post-stop hook.
+    if is_port_in_use_status(status) {
+        return PostStopOutcome::PortInUse;
     }
 
     // A clean or voluntary-update stop is never a crash: run the normal flow
@@ -3784,6 +3814,29 @@ pub(crate) mod tests {
             );
             assert_eq!(read_probation_at(dir).unwrap().crash_count, 0);
         }
+        // Exit 47 is also not a crash, AND instructs `freenet update` to skip
+        // normal update checks (for pre-PR supervisors that still invoke
+        // `FREENET_POST_STOP_EXIT_CODE=47 freenet update`).
+        for s in ["47", " 47 "] {
+            assert_eq!(
+                handle_post_stop_at(dir, s, "0.2.84", None),
+                PostStopOutcome::PortInUse
+            );
+            assert_eq!(read_probation_at(dir).unwrap().crash_count, 0);
+        }
+        // Without a probation marker (or with a stale marker), exit 47 still
+        // returns PortInUse so pre-PR supervisors never trigger a network update.
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            handle_post_stop_at(empty.path(), "47", "0.2.84", None),
+            PostStopOutcome::PortInUse
+        );
+        // Stale marker is cleaned up while still returning PortInUse.
+        assert_eq!(
+            handle_post_stop_at(dir, "47", "0.2.99", None),
+            PostStopOutcome::PortInUse
+        );
+        assert!(read_probation_at(dir).is_none());
     }
 
     #[test]

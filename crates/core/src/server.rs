@@ -41,7 +41,7 @@ use crate::{
 pub use app_packaging::{MAX_DECOMPRESSED_STREAM_BYTES, MAX_XZ_DECODER_MEM_BYTES, WebApp};
 
 // Export types needed for integration testing
-pub use client_api::{OriginContract, OriginContractMap};
+pub use client_api::{FREENET_NODE_HEADER, OriginContract, OriginContractMap};
 
 /// API version for websocket and HTTP client API **routing**.
 ///
@@ -281,14 +281,15 @@ fn wrap_port_conflict(e: std::io::Error, socket: SocketAddr) -> std::io::Error {
     }
     let kind = e.kind();
     let message = if kind == std::io::ErrorKind::PermissionDenied {
+        let family = if socket.is_ipv6() { "ipv6" } else { "ipv4" };
         format!(
-            "Port {} ({}) cannot be bound (permission denied).              On Windows this can mean another process holds it exclusively or the port is in a              Hyper-V/WinNAT excluded range (check `netsh int ipv4 show excludedportrange protocol=tcp`).              Stop that process or specify a different port with --ws-api-port.",
+            "Port {} ({}) cannot be bound (permission denied). On Windows this can mean another process holds it exclusively or the port is in a Hyper-V/WinNAT excluded range (check `netsh int {family} show excludedportrange protocol=tcp`). Stop that process or specify a different port with --ws-api-port.",
             socket.port(),
             socket
         )
     } else {
         format!(
-            "Port {} ({}) is already in use. Another process (or another freenet instance) may be using it.              Stop that process or specify a different port with --ws-api-port.",
+            "Port {} ({}) is already in use. Another process (or another freenet instance) may be using it. Stop that process or specify a different port with --ws-api-port.",
             socket.port(),
             socket
         )
@@ -1956,16 +1957,19 @@ mod tests {
     async fn serve_dual_stack_fails_fatally_on_companion_addr_in_use() {
         use axum::{Router, routing::get};
 
-        // Hold an IPv4 loopback port with an unrelated listener, simulating
-        // another service occupying 127.0.0.1:7509 while [::1]:7509 is free.
-        let ipv4_holder = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = ipv4_holder.local_addr().unwrap().port();
-
-        // Confirm [::1]:port is currently free so the primary bind succeeds
-        // and only the companion bind hits AddrInUse.
-        let v6_check = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, port))
-            .expect("IPv6 loopback port should be free for this test");
-        drop(v6_check);
+        // Hold an IPv4 loopback port with an unrelated listener whose port
+        // number is free on IPv6 loopback, simulating another service occupying
+        // 127.0.0.1:7509 while [::1]:7509 is free. Retry a few times in case a
+        // parallel test happens to hold the same ephemeral port on [::1].
+        let (ipv4_holder, port) = (0..16)
+            .find_map(|_| {
+                let holder = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+                let p = holder.local_addr().ok()?.port();
+                let v6_check = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, p)).ok()?;
+                drop(v6_check);
+                Some((holder, p))
+            })
+            .expect("should find an ephemeral port free on IPv6 loopback");
 
         let primary = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
         let router = Router::new().route("/", get(|| async { "ok" }));
@@ -2002,12 +2006,15 @@ mod tests {
     async fn serve_dual_stack_fails_fatally_on_ipv6_companion_addr_in_use() {
         use axum::{Router, routing::get};
 
-        let ipv6_holder = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
-        let port = ipv6_holder.local_addr().unwrap().port();
-
-        let v4_check = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-            .expect("IPv4 loopback port should be free for this test");
-        drop(v4_check);
+        let (ipv6_holder, port) = (0..16)
+            .find_map(|_| {
+                let holder = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).ok()?;
+                let p = holder.local_addr().ok()?.port();
+                let v4_check = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, p)).ok()?;
+                drop(v4_check);
+                Some((holder, p))
+            })
+            .expect("should find an ephemeral port free on IPv4 loopback");
 
         let primary = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let router = Router::new().route("/", get(|| async { "ok" }));
@@ -2302,5 +2309,38 @@ mod tests {
         let extreme_handle = spawn_token_cleanup_task(map, 60, u64::MAX);
         tokio::task::yield_now().await;
         extreme_handle.abort();
+    }
+
+    #[test]
+    fn wrap_port_conflict_formats_clean_single_spaced_messages() {
+        let addr_v4: SocketAddr = "127.0.0.1:7509".parse().unwrap();
+        let addr_v6: SocketAddr = "[::1]:7509".parse().unwrap();
+
+        let in_use = wrap_port_conflict(
+            std::io::Error::new(std::io::ErrorKind::AddrInUse, "in use"),
+            addr_v4,
+        );
+        let in_use_msg = in_use.to_string();
+        assert!(
+            !in_use_msg.contains("  "),
+            "AddrInUse message must not contain runs of spaces: {in_use_msg:?}"
+        );
+        assert!(in_use_msg.contains("--ws-api-port"));
+
+        #[cfg(windows)]
+        {
+            let denied = wrap_port_conflict(
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+                addr_v6,
+            );
+            let denied_msg = denied.to_string();
+            assert!(
+                !denied_msg.contains("  "),
+                "PermissionDenied message must not contain runs of spaces: {denied_msg:?}"
+            );
+            assert!(denied_msg.contains("netsh int ipv6 show excludedportrange"));
+        }
+        #[cfg(not(windows))]
+        let _ = addr_v6;
     }
 }

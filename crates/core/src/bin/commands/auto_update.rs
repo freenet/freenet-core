@@ -88,9 +88,10 @@ pub const EXIT_CODE_UPDATE_TASK_ENDED: i32 = 46;
 /// - `rollback::classify_stop` treats 47 as `NotCrash` so an external program
 ///   holding the port during post-update probation never rolls back and pins a
 ///   good Freenet release.
-/// - systemd skips `ExecStopPost` (`0|43|47`), prevents restart loops
-///   (`RestartPreventExitStatus=43 47`), and keeps 47 out of
-///   `SuccessExitStatus` so the failure stays visible in `systemctl status`.
+/// - systemd skips `ExecStopPost` (`0|43|47`), keeps 47 out of
+///   `SuccessExitStatus` (so conflicts surface as non-success), and leaves 47
+///   out of `RestartPreventExitStatus` so systemd backs off and recovers once
+///   a transient port holder exits (matching macOS, Windows, Nix, and Docker).
 /// - The macOS launchd script and the in-process wrapper never run
 ///   `pkill` / `kill_stale_freenet_processes` or `freenet update` on 47; they
 ///   back off with a message pointing at the conflicting non-Freenet program.

@@ -313,7 +313,7 @@ check "the backoff ceiling is jittered as well" \
 check "restart_delay never exceeds the maximum" 300 "$(restart_delay 40)"
 
 # ---------------------------------------------------------------------------
-# The 0|43 skip set must match the systemd unit's ExecStopPost. Getting this
+# The 0|43|47 skip set must match the systemd unit's ExecStopPost. Getting this
 # wrong means either updating on a clean shutdown (pointless work on every
 # stop) or, far worse, NOT updating on a crash, which removes the self-heal
 # path that lets a later fixed release rescue a wedged node.

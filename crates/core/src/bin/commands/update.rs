@@ -606,6 +606,17 @@ impl UpdateCommand {
                     // Not a probation crash (clean/voluntary stop, no probation,
                     // or a stale marker): fall through to the normal update flow.
                 }
+                rollback::PostStopOutcome::PortInUse => {
+                    stderr_line!(
+                        "Freenet {current_version}: node exited with code {status} (client API port occupied by another process); skipping post-stop update check."
+                    );
+                    tracing::info!(
+                        version = current_version,
+                        node_stop_status = %status,
+                        "Skipping post-stop update after port-in-use exit"
+                    );
+                    std::process::exit(EXIT_CODE_ALREADY_UP_TO_DATE);
+                }
                 rollback::PostStopOutcome::NotChargedToProbation {
                     stopped_version,
                     probation_version,
