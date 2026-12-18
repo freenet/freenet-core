@@ -317,7 +317,7 @@ counter. The lockout message printed by the node names the directory it is
 using. A manual update replaces the binary but not the running process, so
 restart the service afterwards (`sudo systemctl restart freenet-node`).
 
-Do **not** add `SuccessExitStatus=42 43` or `RestartPreventExitStatus=43 47` here:
+Do **not** add `SuccessExitStatus=42 43` or `RestartPreventExitStatus=43` here:
 those belong to a unit supervising `freenet network` directly. `freenet-node`
 absorbs 42 and 43 (exiting 0 on 43) and exits 47 directly without running
 `freenet update` so systemd retries on `RestartSec=30` once the port clears.

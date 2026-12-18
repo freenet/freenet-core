@@ -1794,7 +1794,8 @@ struct AlreadyRunningError;
 /// `EXIT_CODE_ALREADY_RUNNING` (43) or generic crash (1): interactive users get
 /// a non-zero exit with an actionable `--ws-api-port` message, while rollback
 /// and service supervisors treat 47 as a non-crash external port conflict
-/// (never rolling back, never running `pkill`, and never looping on restart).
+/// (never rolling back, never running `pkill`, and backing off rather than
+/// tight-looping or triggering post-stop updates).
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 struct PortInUseError {

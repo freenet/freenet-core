@@ -23,9 +23,10 @@
 #   RestartSec=10 .. RestartMaxDelaySec=300
 #                                     -> restart_delay(), growing backoff
 #   SuccessExitStatus=42 43           -> 42 and 43 are not failures
-#   RestartPreventExitStatus=43 47    -> exits 43 and 47 stop the entrypoint
-#                                       rather than looping internally (Docker's
-#                                       `restart: unless-stopped` still retries)
+#   RestartPreventExitStatus=43       -> exit 43 (and exit 47, which systemd
+#                                       retries up to StartLimitBurst) stop the
+#                                       entrypoint rather than looping internally
+#                                       (Docker's `restart: unless-stopped` retries)
 #   ExecStopPost=... case 0|43|47) ;; *) freenet update --quiet
 #                                     -> update_after_exit(), same 0|43|47 skip set
 #   Environment=FREENET_SUPERVISED=1  -> exported before running the node

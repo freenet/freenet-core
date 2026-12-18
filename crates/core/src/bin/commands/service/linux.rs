@@ -1724,9 +1724,10 @@ SuccessExitStatus=42 43
 # Exit code 43 = another Freenet instance is already running on the port (stand down).
 # Exit code 47 = another (non-Freenet) process holds the client API port: kept
 # out of SuccessExitStatus (so conflicts surface as non-success) and skipped by
-# ExecStopPost above (no update/rollback), while NOT listed here so systemd's
-# RestartSec/RestartMaxDelaySec backoff lets the node recover automatically if
-# a transient port holder exits (consistent with macOS, Windows, Nix, Docker).
+# ExecStopPost above (no update/rollback). Left out of RestartPreventExitStatus
+# so a brief transient port holder gets ~5 retries under StartLimitBurst=5 /
+# StartLimitIntervalSec=120 (~1-2 min) before systemd stops the unit in failed
+# state cleanly without triggering rollback (recover with `systemctl reset-failed`).
 RestartPreventExitStatus=43
 
 # Logging
@@ -1955,9 +1956,10 @@ SuccessExitStatus=42 43
 # Exit code 43 = another Freenet instance is already running on the port (stand down).
 # Exit code 47 = another (non-Freenet) process holds the client API port: kept
 # out of SuccessExitStatus (so conflicts surface as non-success) and skipped by
-# ExecStopPost above (no update/rollback), while NOT listed here so systemd's
-# RestartSec/RestartMaxDelaySec backoff lets the node recover automatically if
-# a transient port holder exits (consistent with macOS, Windows, Nix, Docker).
+# ExecStopPost above (no update/rollback). Left out of RestartPreventExitStatus
+# so a brief transient port holder gets ~5 retries under StartLimitBurst=5 /
+# StartLimitIntervalSec=120 (~1-2 min) before systemd stops the unit in failed
+# state cleanly without triggering rollback (recover with `systemctl reset-failed`).
 RestartPreventExitStatus=43
 
 # Logging

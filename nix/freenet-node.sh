@@ -55,12 +55,12 @@
 #                                       46 (the update task died, #5974) is
 #                                       counted, as in the unit; only the
 #                                       rollback treats it as not a crash.
-#   RestartPreventExitStatus=43 47    -> exit 43 returns 0 and exit 47 returns
-#                                       47 immediately without looping inside
-#                                       the wrapper (`nix/module.nix` uses
-#                                       `Restart=always` / `RestartSec=30` so
-#                                       systemd retries on a 30s cadence once
-#                                       the port holder clears).
+#   RestartPreventExitStatus=43       -> exit 43 returns 0 immediately without
+#                                       looping; exit 47 also returns 47
+#                                       immediately so `nix/module.nix`
+#                                       (`Restart=always` / `RestartSec=30`)
+#                                       retries on a 30s cadence once the port
+#                                       holder clears.
 #   ExecStopPost=... update --quiet   -> `run_updater`, for every exit except
 #                                       0, 43, and 47.
 #   StartLimitBurst / IntervalSec     -> `count_failure`.

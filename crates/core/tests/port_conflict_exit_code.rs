@@ -13,19 +13,79 @@
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, Ipv6Addr, TcpListener},
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const EXIT_CODE_PORT_IN_USE: i32 = 47;
 const EXIT_CODE_ALREADY_UP_TO_DATE: i32 = 2;
+const CHILD_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn freenet_bin() -> &'static str {
     env!("CARGO_BIN_EXE_freenet")
+}
+
+/// Spawn `cmd` with piped stdout/stderr and wait up to `timeout` for it to exit.
+/// If a regression makes `freenet` stay running instead of failing fast, this
+/// kills the child and panics promptly instead of hanging until nextest timeout.
+fn run_with_timeout(cmd: &mut Command, timeout: Duration, label: &str) -> Output {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("failed to spawn {label}: {e}"));
+
+    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        drop(stdout_pipe.read_to_end(&mut buf));
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        drop(stderr_pipe.read_to_end(&mut buf));
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    drop(child.kill());
+                    drop(child.wait());
+                    let stdout = stdout_reader.join().unwrap_or_default();
+                    let stderr = stderr_reader.join().unwrap_or_default();
+                    panic!(
+                        "{label} did not exit within {timeout:?} (killed to avoid hang).\nstdout:\n{}\nstderr:\n{}",
+                        String::from_utf8_lossy(&stdout),
+                        String::from_utf8_lossy(&stderr),
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                drop(child.kill());
+                drop(child.wait());
+                panic!("try_wait failed for {label}: {e}");
+            }
+        }
+    };
+
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
 }
 
 /// Spawn a minimal HTTP 404 responder on `listener` that accepts connections
@@ -76,25 +136,24 @@ fn local_mode_companion_ipv4_conflict_exits_47() {
     let srv = spawn_http_404_listener(holder, Arc::clone(&stop));
 
     let tmp = tempfile::tempdir().unwrap();
-    let out = Command::new(freenet_bin())
-        .args([
-            "local",
-            "--ws-api-port",
-            &port.to_string(),
-            "--config-dir",
-            tmp.path().to_str().unwrap(),
-            "--data-dir",
-            tmp.path().to_str().unwrap(),
-            "--log-dir",
-            tmp.path().to_str().unwrap(),
-        ])
-        .env("HOME", tmp.path())
-        .env("XDG_CONFIG_HOME", tmp.path())
-        .env("XDG_DATA_HOME", tmp.path())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("failed to run freenet local");
+    let mut cmd = Command::new(freenet_bin());
+    cmd.args([
+        "local",
+        "--ws-api-port",
+        &port.to_string(),
+        "--config-dir",
+        tmp.path().to_str().unwrap(),
+        "--data-dir",
+        tmp.path().to_str().unwrap(),
+        "--log-dir",
+        tmp.path().to_str().unwrap(),
+    ])
+    .env("HOME", tmp.path())
+    .env("XDG_CONFIG_HOME", tmp.path())
+    .env("XDG_DATA_HOME", tmp.path())
+    .env_remove("STATE_DIRECTORY");
+
+    let out = run_with_timeout(&mut cmd, CHILD_EXIT_TIMEOUT, "freenet local");
 
     stop.store(true, Ordering::Relaxed);
     srv.join().unwrap();
@@ -138,27 +197,30 @@ fn wildcard_bind_conflict_against_specific_ip_exits_47() {
     let srv = spawn_http_404_listener(holder, Arc::clone(&stop));
 
     let tmp = tempfile::tempdir().unwrap();
-    let out = Command::new(freenet_bin())
-        .args([
-            "local",
-            "--ws-api-address",
-            "0.0.0.0",
-            "--ws-api-port",
-            &port.to_string(),
-            "--config-dir",
-            tmp.path().to_str().unwrap(),
-            "--data-dir",
-            tmp.path().to_str().unwrap(),
-            "--log-dir",
-            tmp.path().to_str().unwrap(),
-        ])
-        .env("HOME", tmp.path())
-        .env("XDG_CONFIG_HOME", tmp.path())
-        .env("XDG_DATA_HOME", tmp.path())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("failed to run freenet local with wildcard bind");
+    let mut cmd = Command::new(freenet_bin());
+    cmd.args([
+        "local",
+        "--ws-api-address",
+        "0.0.0.0",
+        "--ws-api-port",
+        &port.to_string(),
+        "--config-dir",
+        tmp.path().to_str().unwrap(),
+        "--data-dir",
+        tmp.path().to_str().unwrap(),
+        "--log-dir",
+        tmp.path().to_str().unwrap(),
+    ])
+    .env("HOME", tmp.path())
+    .env("XDG_CONFIG_HOME", tmp.path())
+    .env("XDG_DATA_HOME", tmp.path())
+    .env_remove("STATE_DIRECTORY");
+
+    let out = run_with_timeout(
+        &mut cmd,
+        CHILD_EXIT_TIMEOUT,
+        "freenet local (wildcard bind)",
+    );
 
     stop.store(true, Ordering::Relaxed);
     srv.join().unwrap();
@@ -186,8 +248,8 @@ fn wildcard_bind_conflict_against_specific_ip_exits_47() {
 #[test]
 fn post_stop_update_skips_network_on_exit_47() {
     let tmp = tempfile::tempdir().unwrap();
-    let out = Command::new(freenet_bin())
-        .args(["update", "--quiet"])
+    let mut cmd = Command::new(freenet_bin());
+    cmd.args(["update", "--quiet"])
         .env(
             "FREENET_POST_STOP_EXIT_CODE",
             EXIT_CODE_PORT_IN_USE.to_string(),
@@ -195,13 +257,12 @@ fn post_stop_update_skips_network_on_exit_47() {
         .env("HOME", tmp.path())
         .env("XDG_CONFIG_HOME", tmp.path())
         .env("XDG_DATA_HOME", tmp.path())
+        .env_remove("STATE_DIRECTORY")
         // Point proxy at an unreachable local port so any attempted network call would fail fast.
         .env("HTTPS_PROXY", "http://127.0.0.1:1")
-        .env("HTTP_PROXY", "http://127.0.0.1:1")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("failed to run freenet update");
+        .env("HTTP_PROXY", "http://127.0.0.1:1");
+
+    let out = run_with_timeout(&mut cmd, CHILD_EXIT_TIMEOUT, "freenet update --quiet");
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(

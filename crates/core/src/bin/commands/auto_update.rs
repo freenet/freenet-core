@@ -90,8 +90,9 @@ pub const EXIT_CODE_UPDATE_TASK_ENDED: i32 = 46;
 ///   good Freenet release.
 /// - systemd skips `ExecStopPost` (`0|43|47`), keeps 47 out of
 ///   `SuccessExitStatus` (so conflicts surface as non-success), and leaves 47
-///   out of `RestartPreventExitStatus` so systemd backs off and recovers once
-///   a transient port holder exits (matching macOS, Windows, Nix, and Docker).
+///   out of `RestartPreventExitStatus` so a brief transient port holder gets
+///   ~5 retries under `StartLimitBurst=5` / `StartLimitIntervalSec=120` (~1-2 min)
+///   before stopping cleanly without triggering rollback.
 /// - The macOS launchd script and the in-process wrapper never run
 ///   `pkill` / `kill_stale_freenet_processes` or `freenet update` on 47; they
 ///   back off with a message pointing at the conflicting non-Freenet program.

@@ -916,6 +916,8 @@ gate_b_case "an indeterminate IS retried, then exits 75" 75 2 no \
     "0:FETCH_FAIL" "0:FETCH_FAIL"
 gate_b_case "a port collision exits 75 without a network probe" 75 2 yes \
     "every attempt hit a port collision on this host" "43:" "43:"
+gate_b_case "a non-Freenet port collision (47) exits 75 without a network probe" 75 2 yes \
+    "every attempt hit a port collision on this host" "47:" "47:"
 # The corroboration: the same node-side symptom, opposite runner state.
 # The COUNT is asserted, not just the phrase. The message used to say "on all
 # $CANARY_ATTEMPTS attempts" unconditionally, which sticky-by-strength made
@@ -938,6 +940,9 @@ gate_b_case "unexplained THEN environmental stays loud (the latch)" 1 2 no \
 gate_b_case "environmental THEN unexplained stays loud (the latch)" 1 2 no \
     "at least one attempt started the update check and never logged an outcome" \
     "43:" "0:PENDING"
+gate_b_case "non-Freenet port collision (47) THEN unexplained stays loud (the latch)" 1 2 no \
+    "at least one attempt started the update check and never logged an outcome" \
+    "47:" "0:PENDING"
 
 # STICKY BY STRENGTH, one tier down: `github` must never be downgraded to
 # `ports`. Both orderings, because they disagreed. The second was the live bug:

@@ -73,7 +73,7 @@ protects upgrades FROM a version that writes it; a missing, unknown,
 overwritten or unconsumable record counts the crash as before; and it is a
 hint, never authoritative: never use it to add a count, roll back, or decide
 anything else. Unlike the opt-out record it IS written by a start that later
-loses with exit 43 or 47 (it is written first so an early crash still finds one); exit 47 is deliberately excluded from systemd `SuccessExitStatus` (so conflicts surface as non-success) and skipped by `ExecStopPost` (so it never runs `freenet update` or triggers rollback);
+loses with exit 43 or 47 (it is written first so an early crash still finds one); exit 47 is deliberately excluded from systemd `SuccessExitStatus` (so conflicts surface as non-success, bounded by `StartLimitBurst=5`/`StartLimitIntervalSec=120` over ~1-2 min) and skipped by `ExecStopPost` (so it never runs `freenet update` or triggers rollback);
 that only drops the protection for the running instance, which then counts.
 
 There are THREE ways the gate is controlled, not two. The third is BUILD-TIME
