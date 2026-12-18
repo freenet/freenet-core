@@ -23,10 +23,11 @@
 #   RestartSec=10 .. RestartMaxDelaySec=300
 #                                     -> restart_delay(), growing backoff
 #   SuccessExitStatus=42 43           -> 42 and 43 are not failures
-#   RestartPreventExitStatus=43       -> exit 43 (and exit 47, which systemd
-#                                       retries up to StartLimitBurst) stop the
-#                                       entrypoint rather than looping internally
-#                                       (Docker's `restart: unless-stopped` retries)
+#   RestartPreventExitStatus=43       -> exit 43 stops the entrypoint rather
+#                                       than looping internally; exit 47 also
+#                                       exits immediately without running the
+#                                       updater (Docker's `restart: unless-stopped`
+#                                       retries the container)
 #   ExecStopPost=... case 0|43|47) ;; *) freenet update --quiet
 #                                     -> update_after_exit(), same 0|43|47 skip set
 #   Environment=FREENET_SUPERVISED=1  -> exported before running the node
@@ -341,7 +342,7 @@ export FREENET_SUPERVISED=1
 # that this supervisor keeps 45 out of its success set (so it counts toward the
 # crash backoff) and still runs `freenet update` on 42 OR 45. Both hold here:
 # 45 falls through to the default arm below, which counts a failure, and
-# update_after_exit runs for every code outside {0, 43}. Do not set this in a
+# update_after_exit runs for every code outside {0, 43, 47}. Do not set this in a
 # supervisor that does not honour both halves; the node deliberately keeps
 # emitting 42 when it cannot confirm the supervisor understands 45.
 export FREENET_SYSTEMD_FAST_CRASH=1
@@ -473,10 +474,11 @@ while :; do
             exit 43
             ;;
         47)
-            # Mirrors systemd RestartPreventExitStatus=47: another (non-Freenet)
-            # process holds the client API port, so skip `freenet update` and
-            # exit 47 (under compose `restart: unless-stopped`, Docker retries
-            # the container without running the updater).
+            # Another (non-Freenet) process holds the client API port: skip
+            # `freenet update` (matching systemd's ExecStopPost 0|43|47 skip)
+            # and exit 47 so the container stops instead of looping internally
+            # (under compose `restart: unless-stopped`, Docker retries the
+            # container without running the updater).
             log "client API port is held by another process (exit 47); stopping"
             exit 47
             ;;
