@@ -1814,9 +1814,14 @@ impl PortInUseError {
             (Some(name), None) => format!(" ({name})"),
             (None, None) => String::new(),
         };
+        // Deliberately say "occupied by another process" rather than "already in use":
+        // deployed pre-PR macOS launchd wrappers keep running their in-memory shell
+        // loop after self-update and grep stderr for "already in use" to trigger
+        // `pkill -f "freenet network"`. Avoiding that phrase prevents an updated
+        // binary exiting 47 from causing an older wrapper to kill unrelated nodes.
         Self {
             message: format!(
-                "Port {port} ({addr}) is already in use by another process{owner}. \
+                "Port {port} ({addr}) is occupied by another process{owner}. \
                  Stop that process or start Freenet on a different port with --ws-api-port."
             ),
         }
@@ -1836,6 +1841,9 @@ enum PortOccupant {
     Freenet,
     /// Positively identified non-Freenet program holding the port.
     Other { process_name: Option<String> },
+    /// The listener closed between the initial TCP probe and the HTTP probe,
+    /// so the port is now free (retry or proceed to bind rather than exiting).
+    Gone,
     /// Occupant could not be positively identified (e.g. probe timed out with
     /// no readable PID); conservatively handled like an existing Freenet node.
     Unknown,
@@ -1844,12 +1852,16 @@ enum PortOccupant {
 /// Outcome of the startup `GET /v1/version` probe against an occupied port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HttpProbeResult {
-    /// Answered with a valid Freenet `/v1/version` JSON payload.
+    /// Answered with a valid complete Freenet `/v1/version` JSON payload.
     Freenet,
-    /// Sent bytes that are not a Freenet `/v1/version` response (e.g. another
-    /// HTTP server, SSH/Redis/Postgres banner, or TLS alert).
+    /// Sent positive complete non-Freenet bytes (e.g. another HTTP server,
+    /// SSH/Redis/Postgres banner, or TLS alert).
     NonFreenet,
-    /// Could not connect or received 0 bytes before the overall deadline.
+    /// The peer actively refused the probe connection (listener exited in the
+    /// window between the initial connect check and this probe).
+    ConnectionRefused,
+    /// Timed out, errored mid-stream, received 0 bytes, returned incomplete
+    /// headers/body, or got a 5xx response from an overloaded server.
     Inconclusive,
 }
 
@@ -2077,8 +2089,17 @@ fn probe_http_occupant_with_timeout(
     use std::time::Instant;
 
     let deadline = Instant::now() + timeout;
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
-        return HttpProbeResult::Inconclusive;
+    let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
+        Ok(s) => s,
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ConnectionRefused | ErrorKind::AddrNotAvailable
+            ) =>
+        {
+            return HttpProbeResult::ConnectionRefused;
+        }
+        Err(_) => return HttpProbeResult::Inconclusive,
     };
     let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
         return HttpProbeResult::Inconclusive;
@@ -2094,14 +2115,14 @@ fn probe_http_occupant_with_timeout(
 
     let mut response = Vec::new();
     let mut chunk = [0u8; 1024];
-    let mut hit_deadline = false;
+    let mut truncated = false;
     while response.len() < HTTP_PROBE_MAX_BYTES {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            hit_deadline = true;
+            truncated = true;
             break;
         };
         if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
-            hit_deadline = true;
+            truncated = true;
             break;
         }
         let max_read = chunk.len().min(HTTP_PROBE_MAX_BYTES - response.len());
@@ -2116,23 +2137,23 @@ fn probe_http_occupant_with_timeout(
                 }
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-                hit_deadline = true;
+            Err(_) => {
+                truncated = true;
                 break;
             }
-            Err(_) => break,
         }
     }
 
-    classify_http_probe_response(&response, hit_deadline)
+    classify_http_probe_response(&response, truncated)
 }
 
 /// Pure classifier for raw bytes returned by a `GET /v1/version` probe.
 ///
-/// Only positive non-Freenet evidence yields [`HttpProbeResult::NonFreenet`]:
-/// incomplete HTTP headers, 5xx responses from an overloaded server, or a
-/// deadline-truncated `200` body stay [`HttpProbeResult::Inconclusive`].
-fn classify_http_probe_response(response: &[u8], hit_deadline: bool) -> HttpProbeResult {
+/// Only positive complete non-Freenet evidence yields [`HttpProbeResult::NonFreenet`]:
+/// incomplete HTTP headers, 5xx responses from an overloaded server, or any
+/// incomplete/truncated `200` body (timeout, read error, or premature EOF before
+/// `Content-Length` / chunked terminator) stay [`HttpProbeResult::Inconclusive`].
+fn classify_http_probe_response(response: &[u8], truncated: bool) -> HttpProbeResult {
     if response.is_empty() {
         return HttpProbeResult::Inconclusive;
     }
@@ -2141,7 +2162,7 @@ fn classify_http_probe_response(response: &[u8], hit_deadline: bool) -> HttpProb
         return HttpProbeResult::Freenet;
     }
     if text.starts_with("HTTP/") {
-        let Some((head, _body)) = text.split_once("\r\n\r\n") else {
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
             return HttpProbeResult::Inconclusive;
         };
         let status_code = head
@@ -2151,11 +2172,15 @@ fn classify_http_probe_response(response: &[u8], hit_deadline: bool) -> HttpProb
             .and_then(|code| code.parse::<u16>().ok());
         return match status_code {
             Some(500..=599) => HttpProbeResult::Inconclusive,
-            Some(200) if hit_deadline => HttpProbeResult::Inconclusive,
+            Some(200)
+                if truncated || commands::open_link::complete_http_body(head, body).is_none() =>
+            {
+                HttpProbeResult::Inconclusive
+            }
             _ => HttpProbeResult::NonFreenet,
         };
     }
-    if hit_deadline && "HTTP/".starts_with(text.as_ref()) {
+    if truncated && "HTTP/".starts_with(text.as_ref()) {
         return HttpProbeResult::Inconclusive;
     }
     HttpProbeResult::NonFreenet
@@ -2170,6 +2195,9 @@ fn classify_occupant_from_signals(
     self_pid: u32,
     process_name: Option<String>,
 ) -> PortOccupant {
+    if http == HttpProbeResult::ConnectionRefused {
+        return PortOccupant::Gone;
+    }
     if http == HttpProbeResult::Freenet {
         return PortOccupant::Freenet;
     }
@@ -2181,6 +2209,7 @@ fn classify_occupant_from_signals(
     }
     match http {
         HttpProbeResult::Freenet => PortOccupant::Freenet,
+        HttpProbeResult::ConnectionRefused => PortOccupant::Gone,
         HttpProbeResult::NonFreenet => PortOccupant::Other { process_name },
         HttpProbeResult::Inconclusive => match (pid, process_name) {
             (Some(p), Some(name)) if p != self_pid => PortOccupant::Other {
@@ -2226,23 +2255,36 @@ fn wildcard_to_loopback(addr: std::net::SocketAddr) -> std::net::SocketAddr {
 fn classify_bind_conflict_exit(
     occupant: PortOccupant,
     conflict_addr: std::net::SocketAddr,
+    error_kind: std::io::ErrorKind,
     pid: Option<u32>,
     err: &anyhow::Error,
 ) -> (i32, String) {
     match occupant {
         PortOccupant::Freenet => (
             EXIT_CODE_ALREADY_RUNNING,
-            "Another freenet instance is already running.              Exiting without error to avoid restart loop."
+            "Another freenet instance is already running. Exiting without error to avoid restart loop."
                 .to_string(),
         ),
         PortOccupant::Other { process_name } => {
-            let port_err = PortInUseError::new(conflict_addr.port(), conflict_addr, pid, process_name);
+            let port_err =
+                PortInUseError::new(conflict_addr.port(), conflict_addr, pid, process_name);
             (
                 commands::auto_update::EXIT_CODE_PORT_IN_USE,
                 format!("Error: {port_err}"),
             )
         }
-        PortOccupant::Unknown => (1, format!("Error: {err}")),
+        PortOccupant::Unknown | PortOccupant::Gone
+            if error_kind == std::io::ErrorKind::PermissionDenied =>
+        {
+            // OS/host port restriction (e.g. Windows WSAEACCES Hyper-V/WinNAT
+            // excluded port range) has no listener to probe, and is never a
+            // release crash that probation rollback can fix.
+            (
+                commands::auto_update::EXIT_CODE_PORT_IN_USE,
+                format!("Error: {err:#}"),
+            )
+        }
+        PortOccupant::Unknown | PortOccupant::Gone => (1, format!("Error: {err:#}")),
     }
 }
 
@@ -2315,6 +2357,16 @@ fn check_for_existing_process_with(
                     let err = PortInUseError::new(port, occupied_addr, Some(pid), process_name);
                     tracing::warn!(port = port, addr = %occupied_addr, pid = pid, "{err}");
                     return Err(err.into());
+                }
+                PortOccupant::Gone => {
+                    tracing::debug!(
+                        port = port,
+                        addr = %occupied_addr,
+                        pid = pid,
+                        attempt = attempt,
+                        max_attempts = max_attempts,
+                        "Listener closed during HTTP probe; retrying"
+                    );
                 }
             },
             Some(pid) => {
@@ -2400,6 +2452,14 @@ fn check_for_existing_process_with(
             tracing::warn!(port = port, addr = %occupied_addr, "{err}");
             Err(err.into())
         }
+        PortOccupant::Gone => {
+            tracing::debug!(
+                port = port,
+                addr = %occupied_addr,
+                "Listener closed during final HTTP probe; proceeding to bind"
+            );
+            Ok(())
+        }
     }
 }
 
@@ -2465,6 +2525,15 @@ fn find_process_on_addr(addr: std::net::SocketAddr) -> Option<u32> {
 
         let port_hex = format!("{:04X}", addr.port());
         let target_inode = match addr {
+            SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+                // A wildcard IPv4 bind (`0.0.0.0:port`) conflicts with a listener
+                // on ANY IPv4 address for that port (e.g. `127.0.0.2:port`), or
+                // a dual-stack IPv6 wildcard (`::`) listener.
+                find_listening_inode_for_addr("/proc/net/tcp", &port_hex, &[]).or_else(|| {
+                    let any_v6 = proc_hex_ipv6(Ipv6Addr::UNSPECIFIED);
+                    find_listening_inode_for_addr("/proc/net/tcp6", &port_hex, &[&any_v6])
+                })?
+            }
             SocketAddr::V4(v4) => {
                 let exact = proc_hex_ipv4(*v4.ip());
                 let any_v4 = proc_hex_ipv4(Ipv4Addr::UNSPECIFIED);
@@ -2481,6 +2550,11 @@ fn find_process_on_addr(addr: std::net::SocketAddr) -> Option<u32> {
                             &[&any_v6, &mapped],
                         )
                     })?
+            }
+            SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+                // A wildcard IPv6 bind (`[::]:port`) conflicts with a listener on
+                // ANY IPv6 address for that port.
+                find_listening_inode_for_addr("/proc/net/tcp6", &port_hex, &[])?
             }
             SocketAddr::V6(v6) => {
                 let exact = proc_hex_ipv6(*v6.ip());
@@ -2552,7 +2626,9 @@ fn parse_listening_inode_for_addr(
         }
         if fields[3] == "0A" {
             if let Some((ip_hex, entry_port_hex)) = fields[1].rsplit_once(':') {
-                if entry_port_hex == port_hex && allowed_ips.contains(&ip_hex) {
+                if entry_port_hex == port_hex
+                    && (allowed_ips.is_empty() || allowed_ips.contains(&ip_hex))
+                {
                     return Some(fields[9].to_string());
                 }
             }
@@ -3111,10 +3187,16 @@ fn main() {
             }
             if let Some(conflict) = ClientApiPortInUse::find_in_chain(&e) {
                 let conflict_addr = conflict.addr();
+                let pid = find_process_on_addr(conflict_addr);
                 let probe_addr = wildcard_to_loopback(conflict_addr);
-                let pid = find_process_on_addr(probe_addr);
                 let occupant = classify_port_occupant(probe_addr, pid);
-                let (code, msg) = classify_bind_conflict_exit(occupant, conflict_addr, pid, &e);
+                let (code, msg) = classify_bind_conflict_exit(
+                    occupant,
+                    conflict_addr,
+                    conflict.error_kind(),
+                    pid,
+                    &e,
+                );
                 eprintln!("{msg}");
                 std::process::exit(code);
             }
@@ -4379,6 +4461,17 @@ mod tests {
             parse_listening_inode_for_addr(&content, "1F90", &[&loopback_hex, &any_hex]),
             None
         );
+        // Wildcard bind (empty allowed_ips) matches a listener on any IPv4 (e.g. 127.0.0.2)
+        let non_loopback = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0200007F:1D55 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 99887 1 0000000000000000 100 0 0 10 0\n";
+        assert_eq!(
+            parse_listening_inode_for_addr(non_loopback, "1D55", &[&loopback_hex, &any_hex]),
+            None
+        );
+        assert_eq!(
+            parse_listening_inode_for_addr(non_loopback, "1D55", &[]),
+            Some("99887".to_string())
+        );
     }
 
     #[test]
@@ -4517,8 +4610,12 @@ mod tests {
         );
         assert!(msg.contains("PID 77"), "should include PID: {msg}");
         assert!(
-            msg.contains("already in use"),
-            "should include 'already in use': {msg}"
+            msg.contains("occupied by another process"),
+            "should describe port occupation: {msg}"
+        );
+        assert!(
+            !msg.contains("already in use"),
+            "PortInUseError must omit 'already in use' so pre-PR macOS wrappers never pkill: {msg}"
         );
         assert!(
             msg.contains("--ws-api-port"),
@@ -4808,8 +4905,12 @@ mod tests {
         );
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("already in use"),
-            "error must include 'already in use' (also expected by service wrapper): {msg}"
+            msg.contains("occupied by another process"),
+            "error must describe port occupation: {msg}"
+        );
+        assert!(
+            !msg.contains("already in use"),
+            "PortInUseError must omit 'already in use' so pre-PR macOS wrappers never pkill: {msg}"
         );
         assert!(
             msg.contains("--ws-api-port"),
@@ -5100,12 +5201,24 @@ mod tests {
             EXIT_CODE_ALREADY_RUNNING, PortOccupant, classify_bind_conflict_exit,
             commands::auto_update::EXIT_CODE_PORT_IN_USE,
         };
+        use std::io::ErrorKind;
         use std::net::{Ipv4Addr, SocketAddr};
 
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 7509));
-        let err = anyhow::anyhow!("Port 7509 (127.0.0.1:7509) is already in use.");
+        // Wrap with outer context just as run_network() does so we verify the
+        // full cause chain is printed instead of only the outer context line.
+        let inner = anyhow::anyhow!(
+            "Port 7509 (127.0.0.1:7509) is already in use. Stop that process or specify --ws-api-port."
+        );
+        let err = inner.context("failed to start HTTP/WebSocket client API");
 
-        let (code, msg) = classify_bind_conflict_exit(PortOccupant::Freenet, addr, Some(42), &err);
+        let (code, msg) = classify_bind_conflict_exit(
+            PortOccupant::Freenet,
+            addr,
+            ErrorKind::AddrInUse,
+            Some(42),
+            &err,
+        );
         assert_eq!(code, EXIT_CODE_ALREADY_RUNNING);
         assert!(msg.contains("already running"));
 
@@ -5114,15 +5227,147 @@ mod tests {
                 process_name: Some("nginx".to_string()),
             },
             addr,
+            ErrorKind::AddrInUse,
             Some(99),
             &err,
         );
         assert_eq!(code, EXIT_CODE_PORT_IN_USE);
         assert!(msg.contains("nginx") && msg.contains("--ws-api-port"));
+        assert!(
+            !msg.contains("already in use"),
+            "exit 47 message must avoid 'already in use' for pre-PR macOS wrapper safety: {msg}"
+        );
 
-        let (code, msg) = classify_bind_conflict_exit(PortOccupant::Unknown, addr, None, &err);
+        let (code, msg) = classify_bind_conflict_exit(
+            PortOccupant::Unknown,
+            addr,
+            ErrorKind::AddrInUse,
+            None,
+            &err,
+        );
         assert_eq!(code, 1);
-        assert!(msg.contains("already in use"));
+        assert!(
+            msg.contains("already in use") && msg.contains("--ws-api-port"),
+            "unknown exit-1 branch must print full cause chain (not just outer context): {msg}"
+        );
+
+        // Windows WSAEACCES (PermissionDenied) has no listener to probe but is
+        // an OS/host port restriction, so it must exit 47 instead of charging
+        // release probation as exit 1.
+        let perm_err = anyhow::anyhow!(
+            "Port 7509 (127.0.0.1:7509) cannot be bound (permission denied). Check excludedportrange or --ws-api-port."
+        )
+        .context("failed to start HTTP/WebSocket client API");
+        let (code, msg) = classify_bind_conflict_exit(
+            PortOccupant::Unknown,
+            addr,
+            ErrorKind::PermissionDenied,
+            None,
+            &perm_err,
+        );
+        assert_eq!(code, EXIT_CODE_PORT_IN_USE);
+        assert!(msg.contains("excludedportrange") && msg.contains("--ws-api-port"));
+    }
+
+    #[test]
+    fn check_for_existing_process_with_proceeds_when_listener_vanishes_during_probe() {
+        use super::{PortOccupant, check_for_existing_process_with};
+        use std::net::{Ipv4Addr, SocketAddr};
+        use std::time::Duration;
+
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 7509));
+        // Live-PID fast-fail arm: listener vanishes during HTTP probe -> retries
+        // and succeeds once port is free on attempt 2.
+        let mut attempts = 0u32;
+        check_for_existing_process_with(
+            7509,
+            3,
+            Duration::ZERO,
+            || {
+                attempts += 1;
+                (attempts == 1).then_some(addr)
+            },
+            |_addr| Some(4242),
+            |_pid| true,
+            |_addr, _pid| PortOccupant::Gone,
+        )
+        .expect("vanished listener during live-PID probe must retry and succeed");
+        assert_eq!(attempts, 2);
+
+        // Final-attempt None-PID arm: listener vanishes during final HTTP probe ->
+        // proceeds to real bind instead of exiting 43 on a now-free port.
+        check_for_existing_process_with(
+            7509,
+            2,
+            Duration::ZERO,
+            || Some(addr),
+            |_addr| None,
+            |_pid| true,
+            |_addr, _pid| PortOccupant::Gone,
+        )
+        .expect("vanished listener during final probe must proceed to bind");
+    }
+
+    #[test]
+    fn probe_http_occupant_handles_split_body_premature_eof_and_refused() {
+        use super::{
+            HttpProbeResult, classify_http_probe_response, probe_http_occupant_with_timeout,
+        };
+        use std::io::{Read, Write};
+        use std::net::{Ipv4Addr, TcpListener};
+        use std::time::Duration;
+
+        // 1. Premature EOF on Content-Length 200 (not timeout) -> Inconclusive
+        assert_eq!(
+            classify_http_probe_response(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{\"ver",
+                false
+            ),
+            HttpProbeResult::Inconclusive
+        );
+        // 2. Premature EOF on chunked 200 without 0-chunk -> Inconclusive
+        assert_eq!(
+            classify_http_probe_response(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n15\r\n{\"version\":\"0.2.178\"}\r\n",
+                false
+            ),
+            HttpProbeResult::Inconclusive
+        );
+
+        // 3. Split body across two TCP writes -> Freenet
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let n = s.read(&mut req).unwrap();
+            assert!(n > 0);
+            let body = r#"{"version":"0.2.178"}"#;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            s.write_all(header.as_bytes()).unwrap();
+            s.write_all(&body.as_bytes()[..10]).unwrap();
+            s.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(25));
+            s.write_all(&body.as_bytes()[10..]).unwrap();
+            s.flush().unwrap();
+        });
+        assert_eq!(
+            probe_http_occupant_with_timeout(addr, Duration::from_secs(2)),
+            HttpProbeResult::Freenet
+        );
+        srv.join().unwrap();
+
+        // 4. Closed port -> ConnectionRefused (so preflight knows occupant vanished)
+        let closed_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        assert_eq!(
+            probe_http_occupant_with_timeout(closed_addr, Duration::from_millis(500)),
+            HttpProbeResult::ConnectionRefused
+        );
     }
 
     #[test]

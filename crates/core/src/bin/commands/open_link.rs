@@ -432,6 +432,75 @@ pub(crate) fn build_version_probe_request(host: impl std::fmt::Display) -> Strin
     )
 }
 
+/// Parse a `Content-Length` header value from raw HTTP response headers.
+pub(crate) fn parse_http_content_length(head: &str) -> Option<usize> {
+    head.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            value.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    })
+}
+
+/// Whether raw HTTP response headers declare `Transfer-Encoding: chunked`.
+pub(crate) fn is_http_chunked(head: &str) -> bool {
+    head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+        })
+    })
+}
+
+/// Decode a complete HTTP/1.1 chunked response body. Returns `None` if the
+/// chunk framing is incomplete or malformed.
+pub(crate) fn decode_complete_chunked_body(mut rest: &str) -> Option<String> {
+    let mut out = String::new();
+    loop {
+        let (size_line, after_size) = rest.split_once("\r\n")?;
+        let size_hex = size_line.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        if size == 0 {
+            if after_size.starts_with("\r\n") || after_size.contains("\r\n\r\n") {
+                return Some(out);
+            }
+            return None;
+        }
+        if after_size.len() < size + 2 {
+            return None;
+        }
+        let chunk = after_size.get(..size)?;
+        if !after_size[size..].starts_with("\r\n") {
+            return None;
+        }
+        out.push_str(chunk);
+        rest = &after_size[size + 2..];
+    }
+}
+
+/// Extract the complete decoded body of a raw HTTP response if its framing
+/// (`Content-Length` or `Transfer-Encoding: chunked`) is complete. Returns
+/// `None` if the framed body is truncated or incomplete.
+pub(crate) fn complete_http_body<'a>(
+    head: &str,
+    body: &'a str,
+) -> Option<std::borrow::Cow<'a, str>> {
+    if is_http_chunked(head) {
+        return decode_complete_chunked_body(body).map(std::borrow::Cow::Owned);
+    }
+    if let Some(expected_len) = parse_http_content_length(head) {
+        if body.len() < expected_len {
+            return None;
+        }
+        return Some(std::borrow::Cow::Borrowed(body.get(..expected_len)?));
+    }
+    Some(std::borrow::Cow::Borrowed(body))
+}
+
 /// Pure check of a raw HTTP response to `GET /v1/version`.
 ///
 /// Shared by `open_link` and startup port-conflict classification (`bin/freenet.rs`)
@@ -440,15 +509,20 @@ pub(crate) fn looks_like_freenet_version_response(response: &str) -> bool {
     let Some((head, body)) = response.split_once("\r\n\r\n") else {
         return false;
     };
-    let status_ok = head
-        .lines()
-        .next()
-        .is_some_and(|l| l.starts_with("HTTP/1.1 200") || l.starts_with("HTTP/1.0 200"));
-    status_ok
-        && serde_json::from_str::<serde_json::Value>(body.trim())
-            .ok()
-            .and_then(|v| v.get("version")?.as_str().map(str::to_owned))
-            .is_some_and(|v| !v.is_empty())
+    let status_ok = head.lines().next().is_some_and(|l| {
+        let mut parts = l.split_whitespace();
+        matches!(parts.next(), Some("HTTP/1.1" | "HTTP/1.0")) && parts.next() == Some("200")
+    });
+    if !status_ok {
+        return false;
+    }
+    let Some(complete_body) = complete_http_body(head, body) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(complete_body.trim())
+        .ok()
+        .and_then(|v| v.get("version")?.as_str().map(str::to_owned))
+        .is_some_and(|v| !v.is_empty())
 }
 
 // ── Opening things ──────────────────────────────────────────────────────────
@@ -1203,6 +1277,22 @@ mod tests {
             "HTTP/1.1 200 OK\r\n\r\n{\"version\":\"\"}"
         ));
         assert!(!looks_like_freenet_version_response("garbage"));
+        // Reject non-200 status codes that merely start with "200"
+        assert!(!looks_like_freenet_version_response(
+            "HTTP/1.1 2000 Weird\r\n\r\n{\"version\":\"0.2.139\"}"
+        ));
+        // Reject incomplete Content-Length body even if prefix parses as JSON
+        assert!(!looks_like_freenet_version_response(
+            "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{\"version\":\"0.2.139\"}"
+        ));
+        // Accept complete chunked transfer encoding
+        assert!(looks_like_freenet_version_response(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n15\r\n{\"version\":\"0.2.139\"}\r\n0\r\n\r\n"
+        ));
+        // Reject incomplete chunked body (missing terminating 0-chunk)
+        assert!(!looks_like_freenet_version_response(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n15\r\n{\"version\":\"0.2.139\"}\r\n"
+        ));
     }
 
     /// The macOS in-app handler waits for a node LaunchServices just started:

@@ -429,14 +429,16 @@ if [ "${1:-}" = "--version" ]; then
     exit 0
 fi
 logdir=""
+ws_port=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --log-dir) logdir="$2"; shift 2 ;;
+        --ws-api-port) ws_port="$2"; shift 2 ;;
         *) shift ;;
     esac
 done
 mkdir -p "$logdir"
-echo "2026-08-08T02:00:00.000000Z  ERROR freenet: Port 7509 is already in use by another process" \
+echo "2026-08-08T02:00:00.000000Z  ERROR freenet: Port ${ws_port:-7509} is occupied by another process" \
     >> "$logdir/freenet.2026-08-08-02.log"
 exit 47
 FAKE47
@@ -446,8 +448,60 @@ if [[ "$COLLIDE47_OUT" != *"port collision"* ]]; then
     bad "cmd_preflight did not diagnose exit 47 as a port collision; got: $COLLIDE47_OUT"
 elif [[ "$COLLIDE47_OUT" == *"the startup update check never ran"* ]]; then
     bad "cmd_preflight reports exit 47 as 'the startup update check never ran'"
+elif [[ "$COLLIDE47_OUT" == *"GitHub unreachable"* ]]; then
+    bad "cmd_preflight exhausted-retry summary blamed GitHub instead of port collisions; got: $COLLIDE47_OUT"
+elif [[ "$COLLIDE47_OUT" != *"because of port collisions"* ]]; then
+    bad "cmd_preflight exhausted-retry summary did not preserve port collision diagnosis; got: $COLLIDE47_OUT"
 else
-    ok "exit 47 is diagnosed as a port collision, not as an auto-update fault"
+    ok "exit 47 is diagnosed as a port collision (including exhausted-retry summary)"
+fi
+
+# Retry recovery: attempt 1 exits 47 on port N; attempt 2 gets port N+1 and succeeds.
+FAKE_47_RECOVER="$TMPROOT/fake-port-in-use-47-recover"
+RECOVER_PORTS_LOG="$TMPROOT/recover-47-ports.log"
+cat > "$FAKE_47_RECOVER" <<FAKE47REC
+#!/usr/bin/env bash
+if [ "\${1:-}" = "--version" ]; then
+    echo "Freenet version: 0.2.122 (deadbeefcafe)"
+    exit 0
+fi
+logdir=""
+ws_port=""
+while [ \$# -gt 0 ]; do
+    case "\$1" in
+        --log-dir) logdir="\$2"; shift 2 ;;
+        --ws-api-port) ws_port="\$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "\$logdir"
+echo "\$ws_port" >> "$RECOVER_PORTS_LOG"
+count=\$(wc -l < "$RECOVER_PORTS_LOG" | tr -d ' ')
+if [ "\$count" -eq 1 ]; then
+    echo "2026-08-08T02:00:00.000000Z  ERROR freenet: Port \$ws_port is occupied by another process" \
+        >> "\$logdir/freenet.2026-08-08-02.log"
+    exit 47
+fi
+printf '2026-08-08T02:00:01.000000Z  %s\n2026-08-08T02:00:02.000000Z  %s\n2026-08-08T02:00:03.000000Z  %s\n' \
+    "$CHECK_LINE" "$LATEST_SEEN_LINE" "$COMPLETE_LINE" \
+    >> "\$logdir/freenet.2026-08-08-02.log"
+trap 'exit 143' TERM
+while true; do sleep 1; done
+FAKE47REC
+chmod +x "$FAKE_47_RECOVER"
+RECOVER47_RC=0
+RECOVER47_OUT="$(CANARY_ATTEMPTS=2 CANARY_RETRY_SLEEP=0 cmd_preflight "$FAKE_47_RECOVER" 2>&1)" || RECOVER47_RC=$?
+RECOVER_STARTS="$(wc -l < "$RECOVER_PORTS_LOG" | tr -d ' ')"
+RECOVER_PORT_1="$(sed -n '1p' "$RECOVER_PORTS_LOG")"
+RECOVER_PORT_2="$(sed -n '2p' "$RECOVER_PORTS_LOG")"
+if [ "$RECOVER47_RC" -ne 0 ]; then
+    bad "cmd_preflight did not recover after transient exit 47 (rc=$RECOVER47_RC): $RECOVER47_OUT"
+elif [ "$RECOVER_STARTS" -ne 2 ]; then
+    bad "cmd_preflight expected 2 starts for transient exit 47 recovery, got $RECOVER_STARTS"
+elif [ -z "$RECOVER_PORT_1" ] || [ -z "$RECOVER_PORT_2" ] || [ "$RECOVER_PORT_1" = "$RECOVER_PORT_2" ]; then
+    bad "cmd_preflight retry did not rotate ws port: p1=$RECOVER_PORT_1 p2=$RECOVER_PORT_2"
+else
+    ok "exit 47 triggers a retry on a fresh port and passes Gate A when attempt 2 succeeds"
 fi
 
 # ---------------------------------------------------------------------------

@@ -1453,4 +1453,53 @@ mod tests {
             "wrapper must log give-up event: {events}"
         );
     }
+
+    /// Regression test for live self-updates: an already-running pre-PR launchd
+    /// wrapper script keeps executing its old in-memory loop (without the
+    /// `elif [ $EXIT_CODE -eq 47 ]` arm) until launchd restarts it. Its generic
+    /// `else` arm greps stderr for `"already in use"` and runs `pkill -f`.
+    /// Verify that a new child's exit-47 stderr (`PortInUseError`, which says
+    /// `"occupied by another process"`) does NOT trigger `pkill` in an older
+    /// wrapper loop.
+    #[test]
+    #[cfg(unix)]
+    fn pre_pr_macos_wrapper_does_not_pkill_on_new_port_in_use_stderr() {
+        let port_in_use = super::super::super::auto_update::EXIT_CODE_PORT_IN_USE;
+        let fake = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = network ]; then\n\
+                 echo run >> \"$TEST_RUNS_LOG\"\n\
+                 echo 'Error: Port 7509 (127.0.0.1:7509) is occupied by another process (nginx, PID 42). Stop that process or start Freenet on a different port with --ws-api-port.' >&2\n\
+                 exit {port_in_use}\n\
+             elif [ \"$1\" = update ]; then\n\
+                 echo update >> \"$TEST_UPDATES_LOG\"\n\
+                 exit 1\n\
+             fi\n\
+             exit 0\n"
+        );
+        let h = WrapperHarness::new(&fake, 1);
+        // Strip the new `elif [ $EXIT_CODE -eq 47 ]` arm from the generated
+        // wrapper script to simulate an older already-running launchd wrapper.
+        let script = std::fs::read_to_string(&h.wrapper_path).unwrap();
+        let start = script
+            .find(&format!("    elif [ $EXIT_CODE -eq {port_in_use} ]; then"))
+            .expect("generated wrapper must contain exit-47 arm");
+        let end = script[start..]
+            .find("    elif [ $EXIT_CODE -eq 0 ]; then")
+            .map(|rel| start + rel)
+            .expect("generated wrapper must contain exit-0 arm");
+        let old_script = format!("{}{}", &script[..start], &script[end..]);
+        std::fs::write(&h.wrapper_path, old_script).unwrap();
+
+        let status = h.run();
+        assert!(
+            status.success(),
+            "older wrapper gives up after max failures"
+        );
+        let events = h.events();
+        assert!(
+            !events.contains("killing stale freenet process"),
+            "older wrapper must NOT pkill freenet on new PortInUseError stderr: {events}"
+        );
+    }
 }

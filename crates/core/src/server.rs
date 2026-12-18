@@ -214,6 +214,7 @@ impl std::fmt::Debug for HostCallbackResult {
 #[error("{message}")]
 pub struct ClientApiPortInUse {
     addr: SocketAddr,
+    error_kind: std::io::ErrorKind,
     message: String,
 }
 
@@ -221,6 +222,12 @@ impl ClientApiPortInUse {
     /// The socket address whose bind/listen failed with a port conflict.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Underlying `std::io::ErrorKind` (`AddrInUse`, or `PermissionDenied` for
+    /// Windows `WSAEACCES` / excluded port ranges).
+    pub fn error_kind(&self) -> std::io::ErrorKind {
+        self.error_kind
     }
 
     /// Returns the first [`ClientApiPortInUse`] in `err`'s cause chain, whether
@@ -272,20 +279,26 @@ fn wrap_port_conflict(e: std::io::Error, socket: SocketAddr) -> std::io::Error {
     if !is_port_conflict_io_error(&e) {
         return e;
     }
-    let hint = if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied {
-        " On Windows this can also mean the port is in a Hyper-V/WinNAT excluded range          (check `netsh int ipv4 show excludedportrange protocol=tcp`)."
+    let kind = e.kind();
+    let message = if kind == std::io::ErrorKind::PermissionDenied {
+        format!(
+            "Port {} ({}) cannot be bound (permission denied).              On Windows this can mean another process holds it exclusively or the port is in a              Hyper-V/WinNAT excluded range (check `netsh int ipv4 show excludedportrange protocol=tcp`).              Stop that process or specify a different port with --ws-api-port.",
+            socket.port(),
+            socket
+        )
     } else {
-        ""
+        format!(
+            "Port {} ({}) is already in use. Another process (or another freenet instance) may be using it.              Stop that process or specify a different port with --ws-api-port.",
+            socket.port(),
+            socket
+        )
     };
     std::io::Error::new(
-        e.kind(),
+        kind,
         ClientApiPortInUse {
             addr: socket,
-            message: format!(
-                "Port {} ({}) is already in use. Another process (or another freenet instance) may be using it.                  Stop that process or specify a different port with --ws-api-port.{hint}",
-                socket.port(),
-                socket
-            ),
+            error_kind: kind,
+            message,
         },
     )
 }
