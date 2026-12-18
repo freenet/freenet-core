@@ -190,13 +190,14 @@ Set `RUST_LOG` to change verbosity, for example `RUST_LOG=info,freenet=debug`.
 ## Restart behaviour
 
 `restart: unless-stopped` means Docker restarts the container on any exit,
-including the two the entrypoint treats as terminal: a clean shutdown, and exit
-43 ("another Freenet instance is already running"). On a systemd install those
-stop the service; here Docker starts it again. Exit 43 in particular usually
-means something else already holds the port, most often a native Freenet
-install on the same host under `network_mode: host`, and the container will
-retry rather than stay down. Check `docker logs` if a container keeps
-restarting, and stop the other node or change `NETWORK_PORT` and `WS_API_PORT`.
+including the three the entrypoint treats as terminal (skipping `freenet update`):
+a clean shutdown (0), exit 43 ("another Freenet instance is already running"),
+and exit 47 ("client API port is held by a non-Freenet process"). On a systemd
+install those stop the service; here Docker starts it again. Exits 43 and 47
+usually mean another Freenet install or local service already holds the port
+under `network_mode: host`, and the container will retry rather than stay down.
+Check `docker logs` if a container keeps restarting, and stop the conflicting
+process or change `NETWORK_PORT` and `WS_API_PORT`.
 
 ## Users and permissions
 

@@ -287,10 +287,13 @@ RELEASE_BASE='https://github.com/freenet/freenet-core/releases/download'
 # make the corroboration compare different things.
 RELEASES_LATEST_URL='https://github.com/freenet/freenet-core/releases/latest'
 
-# The node's exit code for "another instance already holds my WS port"
-# (EXIT_CODE_ALREADY_RUNNING in crates/core/src/bin/freenet.rs). Environmental,
-# not an updater fault -- see where it is classified in the gate commands.
+# The node's exit codes for "WS API port already occupied"
+# (EXIT_CODE_ALREADY_RUNNING in crates/core/src/bin/freenet.rs,
+# EXIT_CODE_PORT_IN_USE in crates/core/src/bin/commands/auto_update.rs).
+# Both are environmental, not updater faults -- see where they are classified
+# in the gate commands.
 EXIT_CODE_ALREADY_RUNNING=43
+EXIT_CODE_PORT_IN_USE=47
 
 # `freenet update`'s exit code for "nothing installed, already up to date"
 # (EXIT_CODE_ALREADY_UP_TO_DATE in crates/core/src/bin/commands/update.rs).
@@ -1855,8 +1858,8 @@ cmd_preflight() {
     # Returning 2 (environmental) rather than 1 is the load-bearing half: rc=1
     # skips the retry loop, and the ports are redrawn every attempt, so the very
     # next attempt would have succeeded. This is precisely what rc=2 is for.
-    if [ "$NODE_EXIT" = "$EXIT_CODE_ALREADY_RUNNING" ]; then
-      note "INDETERMINATE: the node exited $EXIT_CODE_ALREADY_RUNNING (another instance already holds ports $CANARY_NETWORK_PORT/$CANARY_WS_PORT). This is a port collision on this host -- another canary run, or a local node -- not an auto-update fault. Retrying on a fresh port."
+    if [ "$NODE_EXIT" = "$EXIT_CODE_ALREADY_RUNNING" ] || [ "$NODE_EXIT" = "$EXIT_CODE_PORT_IN_USE" ]; then
+      note "INDETERMINATE: the node exited $NODE_EXIT (another process already holds ports $CANARY_NETWORK_PORT/$CANARY_WS_PORT). This is a port collision on this host -- another canary run, a local node, or another service -- not an auto-update fault. Retrying on a fresh port."
       rc=2
     else
       assert_detection_healthy "$work/logs"
@@ -2123,8 +2126,8 @@ cmd_selfupdate() {
       # collision without an update-check line reads as "the startup update check
       # never ran" -- an auto-update fault reported for another process holding a
       # port.
-      if [ "$NODE_EXIT" = "$EXIT_CODE_ALREADY_RUNNING" ]; then
-        note "INDETERMINATE: the node exited $EXIT_CODE_ALREADY_RUNNING (another instance already holds ports $CANARY_NETWORK_PORT/$CANARY_WS_PORT). A port collision on this host -- another canary run, or a local node -- not an auto-update fault."
+      if [ "$NODE_EXIT" = "$EXIT_CODE_ALREADY_RUNNING" ] || [ "$NODE_EXIT" = "$EXIT_CODE_PORT_IN_USE" ]; then
+        note "INDETERMINATE: the node exited $NODE_EXIT (another process already holds ports $CANARY_NETWORK_PORT/$CANARY_WS_PORT). A port collision on this host -- another canary run, a local node, or another service -- not an auto-update fault."
         rc=2
         attempt_cause=ports
       else

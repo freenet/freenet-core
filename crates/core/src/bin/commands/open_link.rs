@@ -411,10 +411,7 @@ fn freenet_answers_on(port: u16) -> bool {
     {
         return false;
     }
-    let request = format!(
-        "GET /v1/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\n\
-         Connection: close\r\n\r\n"
-    );
+    let request = build_version_probe_request(addr);
     if stream.write_all(request.as_bytes()).is_err() {
         return false;
     }
@@ -422,6 +419,17 @@ fn freenet_answers_on(port: u16) -> bool {
     // The node's reply is ~150 bytes; cap what a stranger can make us read.
     drop(stream.take(8192).read_to_end(&mut response));
     looks_like_freenet_version_response(&String::from_utf8_lossy(&response))
+}
+
+/// Build the raw HTTP/1.1 `GET /v1/version` probe request for `host`.
+///
+/// Shared between `open_link` and startup port-conflict classification
+/// (`bin/freenet.rs`) so both emit the exact same RFC-valid request bytes
+/// without risk of whitespace or header drift.
+pub(crate) fn build_version_probe_request(host: impl std::fmt::Display) -> String {
+    format!(
+        "GET /v1/version HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    )
 }
 
 /// Pure check of a raw HTTP response to `GET /v1/version`.

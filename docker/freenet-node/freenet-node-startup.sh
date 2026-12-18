@@ -23,9 +23,11 @@
 #   RestartSec=10 .. RestartMaxDelaySec=300
 #                                     -> restart_delay(), growing backoff
 #   SuccessExitStatus=42 43           -> 42 and 43 are not failures
-#   RestartPreventExitStatus=43       -> exit 43 stops rather than restarts
-#   ExecStopPost=... case 0|43) ;; *) freenet update --quiet
-#                                     -> update_after_exit(), same 0|43 skip set
+#   RestartPreventExitStatus=43 47    -> exits 43 and 47 stop the entrypoint
+#                                       rather than looping internally (Docker's
+#                                       `restart: unless-stopped` still retries)
+#   ExecStopPost=... case 0|43|47) ;; *) freenet update --quiet
+#                                     -> update_after_exit(), same 0|43|47 skip set
 #   Environment=FREENET_SUPERVISED=1  -> exported before running the node
 #
 # The exit status is forwarded to `freenet update` in
@@ -470,8 +472,10 @@ while :; do
             exit 43
             ;;
         47)
-            # RestartPreventExitStatus=47. Another (non-Freenet) process holds
-            # the client API port, so restarting or updating cannot fix it.
+            # Mirrors systemd RestartPreventExitStatus=47: another (non-Freenet)
+            # process holds the client API port, so skip `freenet update` and
+            # exit 47 (under compose `restart: unless-stopped`, Docker retries
+            # the container without running the updater).
             log "client API port is held by another process (exit 47); stopping"
             exit 47
             ;;

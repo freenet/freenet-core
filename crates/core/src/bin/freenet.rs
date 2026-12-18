@@ -2087,20 +2087,21 @@ fn probe_http_occupant_with_timeout(
         return HttpProbeResult::Inconclusive;
     }
 
-    let req = format!(
-        "GET /v1/version HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\n         Connection: close\r\n\r\n"
-    );
+    let req = commands::open_link::build_version_probe_request(addr);
     if stream.write_all(req.as_bytes()).is_err() {
         return HttpProbeResult::Inconclusive;
     }
 
     let mut response = Vec::new();
     let mut chunk = [0u8; 1024];
+    let mut hit_deadline = false;
     while response.len() < HTTP_PROBE_MAX_BYTES {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            hit_deadline = true;
             break;
         };
         if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
+            hit_deadline = true;
             break;
         }
         let max_read = chunk.len().min(HTTP_PROBE_MAX_BYTES - response.len());
@@ -2115,19 +2116,49 @@ fn probe_http_occupant_with_timeout(
                 }
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                hit_deadline = true;
+                break;
+            }
             Err(_) => break,
         }
     }
 
+    classify_http_probe_response(&response, hit_deadline)
+}
+
+/// Pure classifier for raw bytes returned by a `GET /v1/version` probe.
+///
+/// Only positive non-Freenet evidence yields [`HttpProbeResult::NonFreenet`]:
+/// incomplete HTTP headers, 5xx responses from an overloaded server, or a
+/// deadline-truncated `200` body stay [`HttpProbeResult::Inconclusive`].
+fn classify_http_probe_response(response: &[u8], hit_deadline: bool) -> HttpProbeResult {
     if response.is_empty() {
-        HttpProbeResult::Inconclusive
-    } else if commands::open_link::looks_like_freenet_version_response(&String::from_utf8_lossy(
-        &response,
-    )) {
-        HttpProbeResult::Freenet
-    } else {
-        HttpProbeResult::NonFreenet
+        return HttpProbeResult::Inconclusive;
     }
+    let text = String::from_utf8_lossy(response);
+    if commands::open_link::looks_like_freenet_version_response(&text) {
+        return HttpProbeResult::Freenet;
+    }
+    if text.starts_with("HTTP/") {
+        let Some((head, _body)) = text.split_once("\r\n\r\n") else {
+            return HttpProbeResult::Inconclusive;
+        };
+        let status_code = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok());
+        return match status_code {
+            Some(500..=599) => HttpProbeResult::Inconclusive,
+            Some(200) if hit_deadline => HttpProbeResult::Inconclusive,
+            _ => HttpProbeResult::NonFreenet,
+        };
+    }
+    if hit_deadline && "HTTP/".starts_with(text.as_ref()) {
+        return HttpProbeResult::Inconclusive;
+    }
+    HttpProbeResult::NonFreenet
 }
 
 /// Pure occupant classifier combining the HTTP probe result with optional
@@ -2139,11 +2170,19 @@ fn classify_occupant_from_signals(
     self_pid: u32,
     process_name: Option<String>,
 ) -> PortOccupant {
+    if http == HttpProbeResult::Freenet {
+        return PortOccupant::Freenet;
+    }
+    // Positive process-name identity for another live `freenet` process beats
+    // a non-version HTTP reply (e.g. older build without `/v1/version`, host
+    // filter rejection, or a transient error under load).
+    if matches!((pid, process_name.as_deref()), (Some(p), Some("freenet")) if p != self_pid) {
+        return PortOccupant::Freenet;
+    }
     match http {
         HttpProbeResult::Freenet => PortOccupant::Freenet,
         HttpProbeResult::NonFreenet => PortOccupant::Other { process_name },
         HttpProbeResult::Inconclusive => match (pid, process_name) {
-            (Some(p), Some(name)) if p != self_pid && name == "freenet" => PortOccupant::Freenet,
             (Some(p), Some(name)) if p != self_pid => PortOccupant::Other {
                 process_name: Some(name),
             },
@@ -2162,6 +2201,49 @@ fn classify_port_occupant(addr: std::net::SocketAddr, pid: Option<u32>) -> PortO
         pid.and_then(pid_process_name)
     };
     classify_occupant_from_signals(http, pid, std::process::id(), process_name)
+}
+
+fn wildcard_to_loopback(addr: std::net::SocketAddr) -> std::net::SocketAddr {
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
+            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, addr.port()))
+        }
+        std::net::IpAddr::V6(v6) if v6.is_unspecified() => {
+            std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, addr.port()))
+        }
+        std::net::IpAddr::V4(_) | std::net::IpAddr::V6(_) => addr,
+    }
+}
+
+/// Map a bind-time [`ClientApiPortInUse`] conflict and its live-occupant
+/// classification to `(exit_code, stderr_message)`:
+/// - `Freenet` -> `EXIT_CODE_ALREADY_RUNNING` (43), so a preflight/bind race
+///   between two Freenet nodes stands down cleanly.
+/// - `Other` -> `EXIT_CODE_PORT_IN_USE` (47), with non-Freenet guidance.
+/// - `Unknown` -> `1`, preserving systemd probation/rollback (e.g. a buggy
+///   release double-binding its own port) and wrapper stale-orphan recovery
+///   (#3967) while still printing the `--ws-api-port` conflict message.
+fn classify_bind_conflict_exit(
+    occupant: PortOccupant,
+    conflict_addr: std::net::SocketAddr,
+    pid: Option<u32>,
+    err: &anyhow::Error,
+) -> (i32, String) {
+    match occupant {
+        PortOccupant::Freenet => (
+            EXIT_CODE_ALREADY_RUNNING,
+            "Another freenet instance is already running.              Exiting without error to avoid restart loop."
+                .to_string(),
+        ),
+        PortOccupant::Other { process_name } => {
+            let port_err = PortInUseError::new(conflict_addr.port(), conflict_addr, pid, process_name);
+            (
+                commands::auto_update::EXIT_CODE_PORT_IN_USE,
+                format!("Error: {port_err}"),
+            )
+        }
+        PortOccupant::Unknown => (1, format!("Error: {err}")),
+    }
 }
 
 fn check_for_existing_process(config: &Config) -> anyhow::Result<()> {
@@ -3023,9 +3105,18 @@ fn main() {
                 );
                 std::process::exit(EXIT_CODE_ALREADY_RUNNING);
             }
-            if e.downcast_ref::<PortInUseError>().is_some() || ClientApiPortInUse::is_in_chain(&e) {
+            if e.downcast_ref::<PortInUseError>().is_some() {
                 eprintln!("Error: {e}");
                 std::process::exit(commands::auto_update::EXIT_CODE_PORT_IN_USE);
+            }
+            if let Some(conflict) = ClientApiPortInUse::find_in_chain(&e) {
+                let conflict_addr = conflict.addr();
+                let probe_addr = wildcard_to_loopback(conflict_addr);
+                let pid = find_process_on_addr(probe_addr);
+                let occupant = classify_port_occupant(probe_addr, pid);
+                let (code, msg) = classify_bind_conflict_exit(occupant, conflict_addr, pid, &e);
+                eprintln!("{msg}");
+                std::process::exit(code);
             }
             // The update-check task died (#5974): a code of its own, so that
             // supervisors restart the node while the post-update rollback does
@@ -4940,6 +5031,101 @@ mod tests {
     }
 
     #[test]
+    fn classify_occupant_from_signals_freenet_comm_beats_non_freenet_http() {
+        use super::{HttpProbeResult, PortOccupant, classify_occupant_from_signals};
+
+        let self_pid = 1000;
+        assert_eq!(
+            classify_occupant_from_signals(
+                HttpProbeResult::NonFreenet,
+                Some(2000),
+                self_pid,
+                Some("freenet".to_string()),
+            ),
+            PortOccupant::Freenet,
+            "live freenet process must classify as Freenet even on non-version HTTP reply"
+        );
+    }
+
+    #[test]
+    fn classify_http_probe_response_handles_partial_and_5xx_conservatively() {
+        use super::{HttpProbeResult, classify_http_probe_response};
+
+        // Valid Freenet response -> Freenet
+        assert_eq!(
+            classify_http_probe_response(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"version\":\"0.2.178\"}",
+                false
+            ),
+            HttpProbeResult::Freenet
+        );
+        // Incomplete HTTP headers (no \r\n\r\n) -> Inconclusive
+        assert_eq!(
+            classify_http_probe_response(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json",
+                true
+            ),
+            HttpProbeResult::Inconclusive
+        );
+        // 200 OK body truncated by deadline -> Inconclusive
+        assert_eq!(
+            classify_http_probe_response(b"HTTP/1.1 200 OK\r\n\r\n{\"ver", true),
+            HttpProbeResult::Inconclusive
+        );
+        // 503 Service Unavailable -> Inconclusive (overloaded server)
+        assert_eq!(
+            classify_http_probe_response(b"HTTP/1.1 503 Service Unavailable\r\n\r\nbusy", false),
+            HttpProbeResult::Inconclusive
+        );
+        // Complete 404 from another HTTP service -> NonFreenet
+        assert_eq!(
+            classify_http_probe_response(b"HTTP/1.1 404 Not Found\r\n\r\nnot found", false),
+            HttpProbeResult::NonFreenet
+        );
+        // Non-HTTP banner -> NonFreenet
+        assert_eq!(
+            classify_http_probe_response(b"SSH-2.0-OpenSSH_9.6\r\n", false),
+            HttpProbeResult::NonFreenet
+        );
+        // Partial "HT" cut off by deadline -> Inconclusive
+        assert_eq!(
+            classify_http_probe_response(b"HT", true),
+            HttpProbeResult::Inconclusive
+        );
+    }
+
+    #[test]
+    fn classify_bind_conflict_exit_maps_freenet_other_and_unknown() {
+        use super::{
+            EXIT_CODE_ALREADY_RUNNING, PortOccupant, classify_bind_conflict_exit,
+            commands::auto_update::EXIT_CODE_PORT_IN_USE,
+        };
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 7509));
+        let err = anyhow::anyhow!("Port 7509 (127.0.0.1:7509) is already in use.");
+
+        let (code, msg) = classify_bind_conflict_exit(PortOccupant::Freenet, addr, Some(42), &err);
+        assert_eq!(code, EXIT_CODE_ALREADY_RUNNING);
+        assert!(msg.contains("already running"));
+
+        let (code, msg) = classify_bind_conflict_exit(
+            PortOccupant::Other {
+                process_name: Some("nginx".to_string()),
+            },
+            addr,
+            Some(99),
+            &err,
+        );
+        assert_eq!(code, EXIT_CODE_PORT_IN_USE);
+        assert!(msg.contains("nginx") && msg.contains("--ws-api-port"));
+
+        let (code, msg) = classify_bind_conflict_exit(PortOccupant::Unknown, addr, None, &err);
+        assert_eq!(code, 1);
+        assert!(msg.contains("already in use"));
+    }
+
+    #[test]
     fn probe_http_occupant_enforces_overall_deadline_against_trickle_listener() {
         use std::io::Write;
         use std::net::{Ipv4Addr, TcpListener};
@@ -4976,6 +5162,43 @@ mod tests {
             elapsed < Duration::from_millis(1000),
             "overall deadline must bound trickle reads, took {elapsed:?}"
         );
+    }
+
+    /// Regression test: `probe_http_occupant` must send an RFC-valid HTTP/1.1
+    /// request that the real hyper/axum client API server accepts with 200 OK
+    /// on both IPv4 and IPv6 loopback (not 400 Bad Request from obs-fold or
+    /// host-header rejection).
+    #[tokio::test]
+    async fn probe_http_occupant_recognizes_real_freenet_client_api_server() {
+        use freenet::config::WebsocketApiConfig;
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+
+        let probe = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let cfg = WebsocketApiConfig {
+            address: IpAddr::V6(Ipv6Addr::LOCALHOST),
+            port,
+            ..Default::default()
+        };
+        let _server = freenet::server::serve_client_api_for_test(cfg)
+            .await
+            .expect("real client API server should start on ephemeral port");
+
+        for addr in [
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+        ] {
+            let result = tokio::task::spawn_blocking(move || super::probe_http_occupant(addr))
+                .await
+                .unwrap();
+            assert_eq!(
+                result,
+                super::HttpProbeResult::Freenet,
+                "probe_http_occupant must recognize real Freenet client API on {addr}"
+            );
+        }
     }
 
     /// Guard for tests that temporarily change `umask(2)`. Serializes all

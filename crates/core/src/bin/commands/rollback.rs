@@ -37,6 +37,7 @@
 //!
 //! It deliberately does NOT count as a crash:
 //!   * exit 0 (graceful shutdown), 43 (another instance already running),
+//!     47 (`EXIT_CODE_PORT_IN_USE`: client API port held by a non-Freenet process),
 //!   * exit 46 (`EXIT_CODE_UPDATE_TASK_ENDED`): the update-check task
 //!     panicked (#5974). A panic there can be caused by the environment, such
 //!     as a malformed GitHub response or a corrupt state file read before the

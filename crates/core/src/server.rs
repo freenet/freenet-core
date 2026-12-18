@@ -202,56 +202,58 @@ impl std::fmt::Debug for HostCallbackResult {
     }
 }
 
-/// For a wildcard or loopback bind address, returns the equivalent address in
-/// the other IP family so the client API can be served on a second, explicit
-/// socket and thus be reachable over both IPv4 and IPv6.
-///
-/// This is what makes `http://127.0.0.1:7509/` AND `http://[::1]:7509/` (and
-/// `localhost`, which resolves to either) work on every OS. A single IPv6
-/// socket is not enough: IPv4-mapped acceptance (`IPV6_V6ONLY=false`) applies
-/// only to the `::` wildcard — never to a specific address like `::1` — and is
-/// unreliable on Windows even for `::`, so the literal IPv4 loopback is refused
-/// there. See issue #4330.
-///
-/// Returns `None` for any specific (non-wildcard, non-loopback) address: an
-/// operator who binds the API to a particular interface IP gets exactly that
-/// one socket, with no companion in the other family.
-/// Typed error attached as the inner source of an `io::Error` when binding the
-/// HTTP/WebSocket client API fails because the port is already occupied (on
-/// either the primary or dual-stack companion address).
+/// Typed error attached as the inner source of an `io::Error` when binding or
+/// listening on the HTTP/WebSocket client API fails because the port is
+/// already occupied (on either the primary or dual-stack companion address).
 ///
 /// `bin/freenet.rs` inspects `anyhow::Error::chain()` for this marker so a
-/// bind conflict that slipped past the preflight probe still exits with
-/// `EXIT_CODE_PORT_IN_USE` (47) instead of a generic crash (1).
+/// bind conflict can classify the live occupant on [`ClientApiPortInUse::addr`]
+/// and choose the matching exit code (`EXIT_CODE_ALREADY_RUNNING`,
+/// `EXIT_CODE_PORT_IN_USE`, or generic exit 1).
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct ClientApiPortInUse {
+    addr: SocketAddr,
     message: String,
 }
 
 impl ClientApiPortInUse {
-    /// Returns `true` if `err` (or any cause in its `anyhow::Error::chain()`)
-    /// is a [`ClientApiPortInUse`] directly or wrapped inside a `std::io::Error`
-    /// payload (`std::io::Error::source()` delegates past its custom inner error,
-    /// so a plain `downcast_ref::<ClientApiPortInUse>()` on `chain()` misses it).
-    pub fn is_in_chain(err: &anyhow::Error) -> bool {
-        err.chain().any(|cause| {
-            cause.downcast_ref::<Self>().is_some()
-                || cause
+    /// The socket address whose bind/listen failed with a port conflict.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Returns the first [`ClientApiPortInUse`] in `err`'s cause chain, whether
+    /// present directly or wrapped as a custom `std::io::Error` payload
+    /// (`std::io::Error::source()` delegates past its custom inner error, so a
+    /// plain `downcast_ref::<ClientApiPortInUse>()` on `chain()` misses it).
+    pub fn find_in_chain(err: &anyhow::Error) -> Option<&Self> {
+        err.chain().find_map(|cause| {
+            cause.downcast_ref::<Self>().or_else(|| {
+                cause
                     .downcast_ref::<std::io::Error>()
                     .and_then(std::io::Error::get_ref)
-                    .is_some_and(|inner| inner.downcast_ref::<Self>().is_some())
+                    .and_then(|inner| inner.downcast_ref::<Self>())
+            })
         })
+    }
+
+    /// Returns `true` if `err` (or any cause in its `anyhow::Error::chain()`)
+    /// carries a [`ClientApiPortInUse`] marker.
+    pub fn is_in_chain(err: &anyhow::Error) -> bool {
+        Self::find_in_chain(err).is_some()
     }
 }
 
-/// Whether a `bind()` error indicates the client API port is already occupied
-/// by another listener rather than an unsupported/unavailable address family.
+/// Whether a `bind()` or `listen()` error indicates the client API port is
+/// already occupied by another listener rather than an unsupported/unavailable
+/// address family.
 ///
 /// On Windows, `WSAEACCES` (`ErrorKind::PermissionDenied`) is returned when
 /// another process holds the port with `SO_EXCLUSIVEADDRUSE` or when the port
-/// falls in an excluded port range, so it is treated as a bind conflict there.
-/// On Unix, `EACCES` on a low port is a privilege error, not a port conflict.
+/// falls in a Hyper-V / WinNAT excluded port range, so it is treated as a bind
+/// conflict there. On Unix, `EACCES` on a low port is a privilege error, not a
+/// port conflict.
 fn is_port_conflict_io_error(e: &std::io::Error) -> bool {
     #[cfg(windows)]
     {
@@ -266,6 +268,42 @@ fn is_port_conflict_io_error(e: &std::io::Error) -> bool {
     }
 }
 
+fn wrap_port_conflict(e: std::io::Error, socket: SocketAddr) -> std::io::Error {
+    if !is_port_conflict_io_error(&e) {
+        return e;
+    }
+    let hint = if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied {
+        " On Windows this can also mean the port is in a Hyper-V/WinNAT excluded range          (check `netsh int ipv4 show excludedportrange protocol=tcp`)."
+    } else {
+        ""
+    };
+    std::io::Error::new(
+        e.kind(),
+        ClientApiPortInUse {
+            addr: socket,
+            message: format!(
+                "Port {} ({}) is already in use. Another process (or another freenet instance) may be using it.                  Stop that process or specify a different port with --ws-api-port.{hint}",
+                socket.port(),
+                socket
+            ),
+        },
+    )
+}
+
+/// For a wildcard or loopback bind address, returns the equivalent address in
+/// the other IP family so the client API can be served on a second, explicit
+/// socket and thus be reachable over both IPv4 and IPv6.
+///
+/// This is what makes `http://127.0.0.1:7509/` AND `http://[::1]:7509/` (and
+/// `localhost`, which resolves to either) work on every OS. A single IPv6
+/// socket is not enough: IPv4-mapped acceptance (`IPV6_V6ONLY=false`) applies
+/// only to the `::` wildcard (never to a specific address like `::1`) and is
+/// unreliable on Windows even for `::`, so the literal IPv4 loopback is refused
+/// there. See issue #4330.
+///
+/// Returns `None` for any specific (non-wildcard, non-loopback) address: an
+/// operator who binds the API to a particular interface IP gets exactly that
+/// one socket, with no companion in the other family.
 pub fn companion_bind_addr(addr: IpAddr) -> Option<IpAddr> {
     match addr {
         IpAddr::V6(v6) if v6 == Ipv6Addr::UNSPECIFIED => Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
@@ -326,24 +364,10 @@ fn bind_tcp_listener(
                 #[cfg(unix)]
                 sock.set_reuse_address(true)?;
                 sock.set_nonblocking(true)?;
-                sock.bind(&socket.into()).map_err(|e| {
-                    if is_port_conflict_io_error(&e) {
-                        std::io::Error::new(
-                            e.kind(),
-                            ClientApiPortInUse {
-                                message: format!(
-                                    "Port {} ({}) is already in use. Another process (or another freenet instance) may be using it. \
-                                     Stop that process or specify a different port with --ws-api-port.",
-                                    socket.port(),
-                                    socket
-                                ),
-                            },
-                        )
-                    } else {
-                        e
-                    }
-                })?;
-                sock.listen(128)?;
+                sock.bind(&socket.into())
+                    .map_err(|e| wrap_port_conflict(e, socket))?;
+                sock.listen(128)
+                    .map_err(|e| wrap_port_conflict(e, socket))?;
                 std::net::TcpListener::from(sock)
             };
             tokio::net::TcpListener::from_std(std_listener)
@@ -1874,7 +1898,7 @@ mod tests {
         }
 
         // Grab an OS-assigned port on the IPv6 loopback, then reuse it for the
-        // dual-family bind (serve_with_listener sets SO_REUSEADDR).
+        // dual-family bind (bind_tcp_listener sets SO_REUSEADDR on Unix).
         let probe = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         let port = probe.local_addr().unwrap().port();
         drop(probe);
@@ -1997,6 +2021,52 @@ mod tests {
             rebound.err()
         );
         drop(ipv6_holder);
+    }
+
+    /// Primary-address and companion-address bind conflicts must carry
+    /// `ClientApiPortInUse` with the exact conflicting address and propagate
+    /// cleanly through `serve_client_api_in` into `anyhow::Error`.
+    #[tokio::test]
+    async fn serve_client_api_in_preserves_client_api_port_in_use_on_primary_and_companion() {
+        // 1. Primary bind conflict on 127.0.0.1:<port>
+        let primary_holder = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let primary_addr = primary_holder.local_addr().unwrap();
+        let primary_cfg = WebsocketApiConfig {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: primary_addr.port(),
+            ..Default::default()
+        };
+        let primary_err: anyhow::Error = serve_client_api_in(primary_cfg)
+            .await
+            .err()
+            .expect("primary AddrInUse must fail serve_client_api_in")
+            .into();
+        let found_primary = ClientApiPortInUse::find_in_chain(&primary_err)
+            .expect("primary bind conflict must preserve ClientApiPortInUse through anyhow");
+        assert_eq!(found_primary.addr(), primary_addr);
+        drop(primary_holder);
+
+        // 2. Companion bind conflict: primary [::1]:<port> free, companion 127.0.0.1:<port> held
+        let companion_holder = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let companion_addr = companion_holder.local_addr().unwrap();
+        let v6_check = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, companion_addr.port()))
+            .expect("IPv6 loopback port should be free for this test");
+        drop(v6_check);
+
+        let companion_cfg = WebsocketApiConfig {
+            address: IpAddr::V6(Ipv6Addr::LOCALHOST),
+            port: companion_addr.port(),
+            ..Default::default()
+        };
+        let companion_err: anyhow::Error = serve_client_api_in(companion_cfg)
+            .await
+            .err()
+            .expect("companion AddrInUse must fail serve_client_api_in")
+            .into();
+        let found_companion = ClientApiPortInUse::find_in_chain(&companion_err)
+            .expect("companion bind conflict must preserve ClientApiPortInUse through anyhow");
+        assert_eq!(found_companion.addr(), companion_addr);
+        drop(companion_holder);
     }
 
     #[test]

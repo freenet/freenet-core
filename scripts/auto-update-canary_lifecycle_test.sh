@@ -421,6 +421,35 @@ else
     ok "exit 43 is diagnosed as a port collision, not as an auto-update fault"
 fi
 
+FAKE_47="$TMPROOT/fake-port-in-use-47"
+cat > "$FAKE_47" <<'FAKE47'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+    echo "Freenet version: 0.2.122 (deadbeefcafe)"
+    exit 0
+fi
+logdir=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --log-dir) logdir="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$logdir"
+echo "2026-08-08T02:00:00.000000Z  ERROR freenet: Port 7509 is already in use by another process" \
+    >> "$logdir/freenet.2026-08-08-02.log"
+exit 47
+FAKE47
+chmod +x "$FAKE_47"
+COLLIDE47_OUT="$(cmd_preflight "$FAKE_47" 2>&1)"
+if [[ "$COLLIDE47_OUT" != *"port collision"* ]]; then
+    bad "cmd_preflight did not diagnose exit 47 as a port collision; got: $COLLIDE47_OUT"
+elif [[ "$COLLIDE47_OUT" == *"the startup update check never ran"* ]]; then
+    bad "cmd_preflight reports exit 47 as 'the startup update check never ran'"
+else
+    ok "exit 47 is diagnosed as a port collision, not as an auto-update fault"
+fi
+
 # ---------------------------------------------------------------------------
 # 8. A BLOCKING gate must leave the node's own output behind.
 #
