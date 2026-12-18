@@ -675,6 +675,9 @@ pub struct HostedContract {
     pub read_rate_updated_at: Instant,
     /// Timestamp when `tier0_post_admission_rate` was last decayed/updated.
     pub tier0_rate_updated_at: Instant,
+    /// Whether this entry was subscribed (`Tier 1/2`) during `[tier0_rate_updated_at, now]`,
+    /// so elapsed intervals are attributed to the tier actually occupied.
+    pub tier0_was_subscribed: bool,
     /// Last time this contract was accessed (GET/PUT/SUBSCRIBE).
     pub last_accessed: Instant,
     /// Monotonic access sequence used as deterministic tiebreak on equal net score.
@@ -719,6 +722,32 @@ impl HostedContract {
             now.saturating_duration_since(at)
                 .saturating_add(self.persisted_idle_overflow)
         })
+    }
+
+    /// Advance `tier0_post_admission_rate` across `[self.tier0_rate_updated_at, now]`
+    /// using `self.tier0_was_subscribed` (the tier held during that elapsed interval),
+    /// apply any read at `now` only if `!is_subscribed_now`, and record the new tier.
+    pub(crate) fn advance_tier0_rate(
+        &mut self,
+        now: Instant,
+        is_subscribed_now: bool,
+        client_read: bool,
+        transit_read: bool,
+    ) {
+        let dt = now.saturating_duration_since(self.tier0_rate_updated_at);
+        if self.tier0_was_subscribed {
+            self.tier0_post_admission_rate = self.tier0_post_admission_rate.decayed_existing(dt);
+            if !is_subscribed_now && (client_read || transit_read) {
+                self.tier0_post_admission_rate
+                    .observe(Duration::ZERO, client_read, transit_read);
+            }
+        } else {
+            let c = !is_subscribed_now && client_read;
+            let t = !is_subscribed_now && transit_read;
+            self.tier0_post_admission_rate.observe(dt, c, t);
+        }
+        self.tier0_rate_updated_at = now;
+        self.tier0_was_subscribed = is_subscribed_now;
     }
 }
 
@@ -1359,26 +1388,14 @@ impl<T: TimeSource> HostingCache<T> {
                 existing.size_bytes = size_bytes;
             }
             let (c_subs, d_subs) = subscriber_counts(&key);
-            let is_tier0 =
-                SubscriptionTier::from_counts(c_subs, d_subs) == SubscriptionTier::Unsubscribed;
+            let is_subscribed_now =
+                SubscriptionTier::from_counts(c_subs, d_subs) != SubscriptionTier::Unsubscribed;
             let dt = now.saturating_duration_since(existing.read_rate_updated_at);
             existing
                 .read_rate
                 .observe(dt, is_client_read, is_transit_read);
             existing.read_rate_updated_at = now;
-            let tier0_dt = now.saturating_duration_since(existing.tier0_rate_updated_at);
-            if is_tier0 {
-                existing.tier0_post_admission_rate.observe(
-                    tier0_dt,
-                    is_client_read,
-                    is_transit_read,
-                );
-            } else {
-                existing.tier0_post_admission_rate = existing
-                    .tier0_post_admission_rate
-                    .decayed_existing(tier0_dt);
-            }
-            existing.tier0_rate_updated_at = now;
+            existing.advance_tier0_rate(now, is_subscribed_now, is_client_read, is_transit_read);
             existing.last_accessed = now;
             existing.persisted_idle_overflow = Duration::ZERO;
             existing.last_persisted_access = Some(now);
@@ -1431,6 +1448,9 @@ impl<T: TimeSource> HostingCache<T> {
                 self.post_eviction_costs.lookup_decayed(key.id(), now);
             let initial_cost_rates = [prev_cpu, prev_bw, prev_msgs];
 
+            let (c_subs_new, d_subs_new) = subscriber_counts(&key);
+            let is_subscribed_new = SubscriptionTier::from_counts(c_subs_new, d_subs_new)
+                != SubscriptionTier::Unsubscribed;
             let mut read_rate = ReadRateState::new();
             read_rate.observe(Duration::ZERO, is_client_read, is_transit_read);
             let contract = HostedContract {
@@ -1441,6 +1461,7 @@ impl<T: TimeSource> HostingCache<T> {
                 tier0_post_admission_rate: ReadRateState::new(),
                 read_rate_updated_at: now,
                 tier0_rate_updated_at: now,
+                tier0_was_subscribed: is_subscribed_new,
                 last_accessed: now,
                 recency_seq: if resets_recency { seq } else { 0 },
                 last_genuine_access: resets_recency.then_some(now),
@@ -1547,23 +1568,21 @@ impl<T: TimeSource> HostingCache<T> {
         // using post-admission reads: subscribed contracts are pinned and carry
         // subscriber-driven traffic, while initial admission reads at t=0 would
         // otherwise drive cold_lambda ~= 1 / mean_age and cause 1-for-1 Tier-0 churn.
-        self.read_rate_priors = ReadRatePriors::fit_online_mom(
-            self.contracts
-                .iter()
-                .filter(|(key, _)| {
-                    let (c, d) = subscriber_counts(key);
-                    SubscriptionTier::from_counts(c, d) == SubscriptionTier::Unsubscribed
-                })
-                .map(|(_, e)| {
-                    let dt = now.saturating_duration_since(e.tier0_rate_updated_at);
-                    let s = e.tier0_post_admission_rate.decayed(dt);
-                    (
-                        s.discounted_client_reads,
-                        s.discounted_transit_reads,
-                        s.discounted_exposure_secs,
-                    )
-                }),
-        );
+        // Advance every entry's Tier-0 post-admission rate to `now` according to
+        // the tier it occupied since `tier0_rate_updated_at`, then fit MoM priors
+        // over currently Tier-0 entries only.
+        self.read_rate_priors =
+            ReadRatePriors::fit_online_mom(self.contracts.iter_mut().filter_map(|(key, e)| {
+                let (c, d) = subscriber_counts(key);
+                let is_subscribed_now =
+                    SubscriptionTier::from_counts(c, d) != SubscriptionTier::Unsubscribed;
+                e.advance_tier0_rate(now, is_subscribed_now, false, false);
+                (!is_subscribed_now).then_some((
+                    e.tier0_post_admission_rate.discounted_client_reads,
+                    e.tier0_post_admission_rate.discounted_transit_reads,
+                    e.tier0_post_admission_rate.discounted_exposure_secs,
+                ))
+            }));
 
         self.post_eviction_costs
             .prune_older_than(now, Duration::from_secs(30 * 24 * 3600));
@@ -1595,7 +1614,9 @@ impl<T: TimeSource> HostingCache<T> {
 
     /// Clear any abandonment marker when a contract re-enters active subscription.
     pub(crate) fn clear_abandonment(&mut self, key: &ContractKey) {
+        let now = self.time_source.now();
         if let Some(existing) = self.contracts.get_mut(key) {
+            existing.advance_tier0_rate(now, true, false, false);
             existing.abandoned_at = None;
             existing.persisted_idle_overflow = Duration::ZERO;
         }
@@ -1649,35 +1670,28 @@ impl<T: TimeSource> HostingCache<T> {
     /// Touch a contract when served to a local client from local hosted state.
     #[cfg(test)]
     pub fn touch(&mut self, key: &ContractKey) {
-        self.touch_internal(key, None);
+        let was_sub = self
+            .contracts
+            .get(key)
+            .is_some_and(|e| e.tier0_was_subscribed);
+        self.touch_with_tier(key, || was_sub);
     }
 
-    /// Touch a contract when served to a local client, advancing Tier-0
-    /// post-admission rate stats according to whether the contract is currently Tier 0.
-    pub(crate) fn touch_with_tier(&mut self, key: &ContractKey, is_tier0: bool) {
-        self.touch_internal(key, Some(is_tier0));
-    }
-
-    fn touch_internal(&mut self, key: &ContractKey, is_tier0: Option<bool>) {
+    /// Touch a contract when served to a local client, evaluating `is_subscribed`
+    /// under the hosting cache lock and advancing Tier-0 post-admission rate stats.
+    pub(crate) fn touch_with_tier(
+        &mut self,
+        key: &ContractKey,
+        is_subscribed: impl FnOnce() -> bool,
+    ) {
         let seq = self.next_seq();
         let now = self.time_source.now();
         if let Some(existing) = self.contracts.get_mut(key) {
+            let is_subscribed_now = is_subscribed();
             let dt = now.saturating_duration_since(existing.read_rate_updated_at);
             existing.read_rate.observe(dt, true, false);
             existing.read_rate_updated_at = now;
-            if let Some(tier0) = is_tier0 {
-                let tier0_dt = now.saturating_duration_since(existing.tier0_rate_updated_at);
-                if tier0 {
-                    existing
-                        .tier0_post_admission_rate
-                        .observe(tier0_dt, true, false);
-                } else {
-                    existing.tier0_post_admission_rate = existing
-                        .tier0_post_admission_rate
-                        .decayed_existing(tier0_dt);
-                }
-                existing.tier0_rate_updated_at = now;
-            }
+            existing.advance_tier0_rate(now, is_subscribed_now, true, false);
             existing.last_accessed = now;
             existing.persisted_idle_overflow = Duration::ZERO;
             existing.recency_seq = seq;
@@ -1692,15 +1706,18 @@ impl<T: TimeSource> HostingCache<T> {
     /// Mark `key` as abandoned when its last subscriber leaves and reset its
     /// recency tiebreak sequence without fabricating a fake `last_genuine_access`.
     pub fn record_abandonment(&mut self, key: &ContractKey) {
-        let is_termination = self
-            .contracts
-            .get(key)
-            .is_some_and(|e| e.abandoned_at.is_none());
-        if !is_termination {
+        let now = self.time_source.now();
+        let needs_abandon = {
+            let Some(existing) = self.contracts.get_mut(key) else {
+                return;
+            };
+            existing.advance_tier0_rate(now, false, false, false);
+            existing.abandoned_at.is_none()
+        };
+        if !needs_abandon {
             return;
         }
         let seq = self.next_seq();
-        let now = self.time_source.now();
         if let Some(existing) = self.contracts.get_mut(key) {
             existing.abandoned_at = Some(now);
             existing.persisted_idle_overflow = Duration::ZERO;
@@ -2004,6 +2021,7 @@ impl<T: TimeSource> HostingCache<T> {
             tier0_post_admission_rate: ReadRateState::new(),
             read_rate_updated_at: now,
             tier0_rate_updated_at: now,
+            tier0_was_subscribed: false,
             last_accessed,
             recency_seq: 0,
             last_genuine_access: match access_type {
@@ -3352,6 +3370,7 @@ mod tests {
         );
         time.advance_time(Duration::from_secs(12 * 3600));
         let entry = cache.contracts.get(&live_key).expect("live entry");
+        assert_eq!(entry.tier0_rate_updated_at, entry.read_rate_updated_at);
         let decayed = entry
             .tier0_post_admission_rate
             .decayed(Duration::from_secs(12 * 3600));
@@ -3371,5 +3390,139 @@ mod tests {
         );
         let restored = cache.contracts.get(&restored_key).expect("restored entry");
         assert_eq!(restored.tier0_post_admission_rate, ReadRateState::new());
+    }
+
+    #[test]
+    fn tier0_rate_accounts_exposure_to_interval_tier_across_subscription_transitions() {
+        let (mut cache, time) = make_cache(100_000_000);
+        let k = make_key_u16(77);
+
+        // 1. Admit as Tier 0 at t=0, then observe 2h Tier-0 exposure and 1 transit read.
+        cache.record_access_with_policy(
+            k,
+            100,
+            AccessType::Get,
+            1,
+            HostingCause::TransitGet,
+            DemandOrigin::TransitGet,
+            AdmissionPolicy::Unconditional,
+            None,
+            |_| (0, 0),
+        );
+        let dt_2h = Duration::from_secs(2 * 3600);
+        time.advance_time(dt_2h);
+        cache.record_access_with_policy(
+            k,
+            100,
+            AccessType::Get,
+            1,
+            HostingCause::TransitGet,
+            DemandOrigin::TransitGet,
+            AdmissionPolicy::Unconditional,
+            None,
+            |_| (0, 0),
+        );
+
+        let mut expected = ReadRateState::new();
+        expected.observe(dt_2h, false, true);
+        let entry = cache.contracts.get(&k).expect("entry");
+        assert!(
+            (entry.tier0_post_admission_rate.discounted_transit_reads
+                - expected.discounted_transit_reads)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (entry.tier0_post_admission_rate.discounted_exposure_secs
+                - expected.discounted_exposure_secs)
+                .abs()
+                < 1e-9
+        );
+
+        // 2. Stay Tier-0 for another 12h, then subscribe (`clear_abandonment`):
+        // the 12h Tier-0 exposure MUST be preserved rather than discarded.
+        let dt_12h = Duration::from_secs(12 * 3600);
+        time.advance_time(dt_12h);
+        cache.clear_abandonment(&k);
+        expected.observe(dt_12h, false, false);
+        let entry = cache.contracts.get(&k).expect("entry");
+        assert!(entry.tier0_was_subscribed);
+        assert_eq!(entry.tier0_rate_updated_at, time.now());
+        assert!(
+            (entry.tier0_post_admission_rate.discounted_exposure_secs
+                - expected.discounted_exposure_secs)
+                .abs()
+                < 1e-9
+        );
+
+        // 3. While subscribed for 4 days, `touch_with_tier` and `sweep_unified`
+        // must decay existing Tier-0 stats without adding subscribed exposure or reads.
+        let dt_2d = Duration::from_secs(2 * 24 * 3600);
+        time.advance_time(dt_2d);
+        cache.touch_with_tier(&k, || true);
+        expected = expected.decayed_existing(dt_2d);
+
+        time.advance_time(dt_2d);
+        let _ = cache.sweep_unified(|_| (1, 0), &ContractCostSnapshot::default(), None);
+        expected = expected.decayed_existing(dt_2d);
+        let entry = cache.contracts.get(&k).expect("entry");
+        assert_eq!(entry.tier0_rate_updated_at, time.now());
+        assert!((entry.tier0_post_admission_rate.discounted_client_reads - 0.0).abs() < 1e-12);
+        assert!(
+            (entry.tier0_post_admission_rate.discounted_transit_reads
+                - expected.discounted_transit_reads)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (entry.tier0_post_admission_rate.discounted_exposure_secs
+                - expected.discounted_exposure_secs)
+                .abs()
+                < 1e-9
+        );
+
+        // 4. Stay subscribed 1 more day, then unsubscribe (`record_abandonment`):
+        // that 1 subscribed day must NOT be added as Tier-0 exposure.
+        let dt_1d = Duration::from_secs(24 * 3600);
+        time.advance_time(dt_1d);
+        cache.record_abandonment(&k);
+        expected = expected.decayed_existing(dt_1d);
+        let entry = cache.contracts.get(&k).expect("entry");
+        assert!(!entry.tier0_was_subscribed);
+        assert_eq!(entry.tier0_rate_updated_at, time.now());
+        assert!(
+            (entry.tier0_post_admission_rate.discounted_exposure_secs
+                - expected.discounted_exposure_secs)
+                .abs()
+                < 1e-9
+        );
+
+        // 5. Advance 6h back in Tier-0, exercise `touch_with_tier(..., || false)` directly,
+        // then run `sweep_unified` and verify exact timestamp and exposure/read state.
+        let dt_6h = Duration::from_secs(6 * 3600);
+        time.advance_time(dt_6h);
+        cache.touch_with_tier(&k, || false);
+        expected.observe(dt_6h, true, false);
+        let _ = cache.sweep_unified(|_| (0, 0), &ContractCostSnapshot::default(), None);
+        let entry = cache.contracts.get(&k).expect("entry");
+        assert_eq!(entry.tier0_rate_updated_at, time.now());
+        assert!(
+            (entry.tier0_post_admission_rate.discounted_client_reads
+                - expected.discounted_client_reads)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (entry.tier0_post_admission_rate.discounted_transit_reads
+                - expected.discounted_transit_reads)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (entry.tier0_post_admission_rate.discounted_exposure_secs
+                - expected.discounted_exposure_secs)
+                .abs()
+                < 1e-9
+        );
     }
 }

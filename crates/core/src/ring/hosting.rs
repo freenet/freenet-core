@@ -4605,12 +4605,13 @@ impl HostingManager {
     ///
     /// Called when a user GET serves a hosted contract from local cache.
     pub fn touch_hosting(&self, key: &ContractKey) {
-        let (c_subs, d_subs) = self.local_and_downstream_counts(key);
-        let is_tier0 = decision::SubscriptionTier::from_counts(c_subs, d_subs)
-            == decision::SubscriptionTier::Unsubscribed;
         let persist_due = {
             let mut cache = self.hosting_cache.write();
-            cache.touch_with_tier(key, is_tier0);
+            cache.touch_with_tier(key, || {
+                let (c_subs, d_subs) = self.local_and_downstream_counts(key);
+                decision::SubscriptionTier::from_counts(c_subs, d_subs)
+                    != decision::SubscriptionTier::Unsubscribed
+            });
             cache.take_access_persist_due(key, METADATA_ACCESS_PERSIST_INTERVAL)
         };
         // Debounced redb persistence of genuine local-cache GET timestamps so
