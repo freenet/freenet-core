@@ -997,12 +997,13 @@ pub(super) fn home_dir_for_user(username: &str) -> std::path::PathBuf {
 }
 
 /// Resolve whether to use system or user mode.
-/// If `--system` is passed, use system mode. Otherwise auto-detect based on
-/// which service file exists, defaulting to user mode.
+/// If `--system` is passed, use system mode. On a runit host the service is
+/// always system-wide (#5125). Otherwise auto-detect based on which service
+/// file exists, defaulting to user mode.
 #[cfg(target_os = "linux")]
 pub(crate) fn use_system_mode(system_flag: bool) -> bool {
     // Auto-detect: if only system service exists, use system mode
-    system_flag || (has_system_service() && !has_user_service())
+    system_flag || runit_host().is_some() || (has_system_service() && !has_user_service())
 }
 
 /// Run a systemctl command, using --user or not based on system mode.
@@ -2113,6 +2114,14 @@ fn resolve_system_service_username(unit_path: &Path, sudo_user: Option<&str>) ->
 /// that user's `freenet://` handler without touching `/root`.
 #[cfg(target_os = "linux")]
 pub(crate) fn system_service_user_account() -> Option<(u32, u32, std::path::PathBuf)> {
+    // A runit service names its account in its `run` script (#5125).
+    if let Some(user) = runit_host().and_then(|layout| super::runit::service_user(&layout)) {
+        if validate_service_username(&user).is_ok() {
+            if let Some(account) = lookup_passwd_entry(&user) {
+                return Some(account);
+            }
+        }
+    }
     let sudo_user = std::env::var("SUDO_USER").ok();
     let username =
         resolve_system_service_username(Path::new(SYSTEM_SERVICE_PATH), sudo_user.as_deref())?;
@@ -2157,20 +2166,6 @@ impl UninstallTarget {
 /// the target and whether a service was removed.
 #[cfg(target_os = "linux")]
 pub(crate) fn resolve_and_remove_service(system: bool) -> Result<(UninstallTarget, bool)> {
-    // A runit service is always system-wide, and its `run` script (deleted by
-    // the removal, so read first) names the account.
-    if let Some(layout) = runit_host() {
-        return resolve_and_remove_service_with(
-            system,
-            |_| true,
-            || {
-                super::runit::service_user(&layout)
-                    .and_then(|u| lookup_passwd_entry(&u))
-                    .or_else(system_service_user_account)
-            },
-            stop_and_remove_service,
-        );
-    }
     resolve_and_remove_service_with(
         system,
         use_system_mode,

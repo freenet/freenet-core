@@ -2282,6 +2282,7 @@ runit_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" SVC_LOG="$NOSD_LOG" FAKE
     os="linux"
     systemd_running() { return 1; }
     detect_init_system() { echo runit; }
+    has_runit_service() { return 1; }
     is_root() { return 1; }
     sudo_noninteractive_ok() { return 0; }
     has_system_unit() { return 1; }
@@ -2304,6 +2305,29 @@ case "$runit_out" in
     *"while :; do"*|*"issues/5125"*) fail "setup_service (runit): no hand-run loop or tracking issue" "got: $runit_out" ;;
     *) pass "setup_service (runit): no hand-run loop or tracking issue" ;;
 esac
+
+# Re-running the installer on a runit host whose service is already installed
+# (an upgrade) must not claim the node is unsupervised; it says how to restart
+# onto the new version instead.
+# shellcheck disable=SC2016
+runit_up_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '
+    . "$INSTALL"
+    has_runit_service() { return 0; }
+    warn_no_systemd /opt/fn/freenet runit
+' 2>&1)
+case "$runit_up_out" in
+    *"NOT running"*|*"service install"*) fail "warn_no_systemd (runit, installed): no install advice" "got: $runit_up_out" ;;
+    *"sudo /opt/fn/freenet service restart"*) pass "warn_no_systemd (runit, installed): says how to restart" ;;
+    *) fail "warn_no_systemd (runit, installed): says how to restart" "got: $runit_up_out" ;;
+esac
+RUNIT_SVC_ROOT=$(make_init_root runit-svc f:etc/sv/freenet/run)
+ARTIX_SVC_ROOT=$(make_init_root artix-svc f:etc/runit/sv/freenet/run)
+NO_SVC_ROOT=$(make_init_root runit-nosvc d:etc/sv/other)
+for case_root in "$RUNIT_SVC_ROOT:yes" "$ARTIX_SVC_ROOT:yes" "$NO_SVC_ROOT:no"; do
+    # shellcheck disable=SC2016
+    got=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; if has_runit_service "$1"; then echo yes; else echo no; fi' _ "${case_root%:*}")
+    check_eq "has_runit_service: ${case_root%:*}" "${case_root##*:}" "$got"
+done
 
 # The printed loop is real shell that users paste, so run it. A fake binary
 # exits 42 (update needed), then 1 (crash), then 43 (another node holds the

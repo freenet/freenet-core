@@ -11,8 +11,10 @@
 //!   counterpart of the unit's `ExecStopPost`: every exit except 0, 43, 47 and
 //!   a stop signal runs `freenet update` with the stop status in
 //!   `FREENET_POST_STOP_EXIT_CODE`, so the 42 update exit is applied and
-//!   crash-loop rollback (#4073) still counts crashes. It also carries the
-//!   restart backoff and the give-up cap that systemd's `RestartSec` /
+//!   crash-loop rollback (#4073) still counts crashes. Like the unit, and
+//!   unlike the macOS and Windows run wrapper's `crash_update_due` schedule,
+//!   it runs the updater after every such exit. It also carries the restart
+//!   backoff and the give-up cap that systemd's `RestartSec` /
 //!   `RestartMaxDelaySec` and `StartLimit*` provide, following the macOS
 //!   launchd wrapper (`generate_wrapper_script`, service/macos.rs).
 //! * `log/run` sends the node's stdout/stderr and `finish`'s messages to
@@ -30,10 +32,20 @@
 //!   `RestartPreventExitStatus=43` does.
 //! * No `MemoryMax` / `CPUQuota`: runit has no cgroup limits, and `chpst -m`
 //!   limits address space, which a Rust node with large virtual mappings would
-//!   trip long before it used real memory. Only the open-file limit is set.
+//!   trip long before it used real memory. Only the open-file limit is set,
+//!   to the unit's `LimitNOFILE=65536`.
 //! * `freenet update` does not rewrite these files the way it refreshes the
 //!   systemd unit (#4287). Re-running `freenet service install --system`
 //!   rewrites them.
+//! * An exit while a stop is pending (`sv down`) skips the updater, so a crash
+//!   racing an operator's stop is not counted. The unit's `ExecStopPost` still
+//!   runs then; here it would hold up the stop for as long as the update takes.
+//! * `chpst -u` drops the account's supplementary groups; systemd's `User=`
+//!   keeps them.
+//!
+//! Tested on Void Linux (runsvdir with `/var/service`). The Artix
+//! (`/run/runit/service`, `/etc/runit/sv`) and Debian (`/etc/service`) layouts
+//! follow their distributions' documentation but have not been run.
 
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -120,10 +132,14 @@ exec 2>&1
 # Start time of this run, read by ./finish to tell a fast crash from a
 # healthy run.
 mkdir -p @STATE@ && date +%s >@STATE@/started
+# The unit's LimitNOFILE=65536. As root, before dropping to the service user:
+# `chpst -o` could only raise the soft limit, up to runsvdir's hard limit
+# (often 4096).
+ulimit -n 65536 2>/dev/null || :
 # FREENET_SUPERVISED: a supervisor applies the update exit 42 (#4580).
 # @FAST_CRASH@: ./finish handles the fast-crash exit 45 (#4551), as the
 # systemd unit and the macOS wrapper do.
-exec chpst -u "$SERVICE_USER" -o 65536 env HOME=@HOME@ USER="$SERVICE_USER" \
+exec chpst -u "$SERVICE_USER" env HOME=@HOME@ USER="$SERVICE_USER" \
     LOGNAME="$SERVICE_USER" @SUPERVISED@=1 @FAST_CRASH@=1 @BINARY@ network
 "#;
 
@@ -166,6 +182,9 @@ const FINISH_TEMPLATE: &str = r#"#!/bin/sh
 #   $2 = that signal's number
 # The counterpart of the systemd unit's ExecStopPost, Restart* and StartLimit*
 # settings (#5125); see service/runit.rs for the reasoning.
+# runsv sends only stdout to the log service. The updater reports failures,
+# rollbacks and crash counts on stderr, so send that there too.
+exec 2>&1
 STATE=@STATE@
 MAX_BACKOFF=300
 # Give up (sv down) after this many failures in a row, so a node that can
@@ -212,11 +231,11 @@ save() {
 fail() {
     failures=$((failures + 1))
     if [ "$failures" -ge "$MAX_CONSECUTIVE_FAILURES" ]; then
-        log "giving up after $failures failures in a row; fix the cause, then run: sv up freenet"
+        log "giving up after $failures failures in a row; fix the cause, then run: sudo freenet service start"
         failures=0
         backoff=10
         save
-        sv down .
+        sv down . || log "sv down failed"
         exit 0
     fi
     log "$1; failure $failures in a row, restarting in ${backoff}s"
@@ -228,11 +247,16 @@ fail() {
 }
 
 # Apply an update or a rollback as the service account, with the stop status
-# the post-stop logic in `freenet update` classifies (#4073).
+# the post-stop logic in `freenet update` classifies (#4073). Bounded, with a
+# KILL if TERM is ignored, where this host's timeout(1) supports -k.
 run_update() {
     t=
-    command -v timeout >/dev/null 2>&1 && t="timeout $UPDATER_TIMEOUT_SECS"
-    # shellcheck disable=SC2086  # $t is empty or two words
+    if timeout -k 1 5 true >/dev/null 2>&1; then
+        t="timeout -k 10 $UPDATER_TIMEOUT_SECS"
+    elif command -v timeout >/dev/null 2>&1; then
+        t="timeout $UPDATER_TIMEOUT_SECS"
+    fi
+    # shellcheck disable=SC2086  # $t is empty or several words
     $t chpst -u @USER@ env HOME=@HOME@ USER=@USER@ LOGNAME=@USER@ \
         @POST_STOP@="$status" @BINARY@ update --quiet
 }
@@ -246,6 +270,9 @@ fi
 mkdir -p "$STATE"
 now=$(date +%s)
 started=$(cat "$STATE/started" 2>/dev/null)
+# Consumed: if runsv cannot even start ./run, a stale start time must not make
+# every failure look like the end of a long healthy run.
+rm -f "$STATE/started"
 failures=$(cat "$STATE/failures" 2>/dev/null)
 backoff=$(cat "$STATE/backoff" 2>/dev/null)
 case "$started" in ''|*[!0-9]*) started=$now ;; esac
@@ -259,6 +286,9 @@ fi
 
 sig=${2:-0}
 case "$sig" in ''|*[!0-9]*) sig=0 ;; esac
+# $2 is the low byte of the wait status, which has the core-dump bit (128)
+# set when the signal dumped core.
+sig=$((sig & 127))
 if [ "$1" = "-1" ]; then
     case "$sig" in
         # HUP, INT, PIPE or TERM before the node installed its own handler: a
@@ -283,8 +313,9 @@ case "$status" in
     43)
         # Another Freenet node already holds the port: stand down, as the
         # unit's RestartPreventExitStatus=43 does.
-        log "another Freenet node is already running; stopping this service (start it again with: sv up freenet)"
-        sv down .
+        log "another Freenet node is already running; stopping this service (start it again with: sudo freenet service start)"
+        # If sv fails, wait rather than letting runsv restart at once.
+        sv down . || pause 10
         exit 0
         ;;
     @PORT_IN_USE@)
@@ -369,21 +400,49 @@ fn create_dir_0755(dir: &Path) -> Result<()> {
         .with_context(|| format!("Failed to set permissions on {}", dir.display()))
 }
 
+/// Replace `path` with an executable script holding `content`. Written to a
+/// temporary file and renamed into place: a `finish` that is still running
+/// (backing off, or waiting for the updater) is a shell reading its script as
+/// it goes, and rewriting that file in place could make it run a mix of old
+/// and new text. After the rename it keeps reading the old inode.
+fn replace_script(path: &Path, content: &str) -> Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".new");
+    let tmp = PathBuf::from(tmp);
+    super::linux::write_regular_file_nofollow(&tmp, content.as_bytes(), Some(SCRIPT_MODE))
+        .with_context(|| format!("Failed to write {}", tmp.display()))?;
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("Failed to move {} to {}", tmp.display(), path.display()))
+}
+
+fn is_root() -> bool {
+    // SAFETY: `geteuid(2)` is always safe and touches no memory.
+    unsafe { libc::geteuid() == 0 }
+}
+
 fn sudo_hint(action: &str) -> String {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("freenet"));
     format!("sudo {} service {action} --system", exe.display())
 }
 
-/// Install, or rewrite, the runit service and enable it.
-pub(crate) fn install(layout: &RunitLayout) -> Result<()> {
-    // SAFETY: `geteuid(2)` is always safe and touches no memory.
-    if unsafe { libc::geteuid() } != 0 {
-        bail!(
-            "This system uses runit, whose services are system-wide, so installing \
-             the Freenet service needs root. Run:\n  {}",
-            sudo_hint("install")
-        );
-    }
+/// What [`install_files`] did.
+#[derive(Debug)]
+struct Installed {
+    /// The enable link in runsvdir's scan directory.
+    link: PathBuf,
+    /// The service files already existed and were rewritten.
+    rewritten: bool,
+}
+
+/// Write the service files and create the enable link. Split from [`install`],
+/// which adds the root check, the account lookup and the messages, so it can
+/// be tested against a temporary tree.
+fn install_files(
+    layout: &RunitLayout,
+    exe: &Path,
+    username: &str,
+    home: &Path,
+) -> Result<Installed> {
     let Some(link) = layout.enable_link() else {
         bail!(
             "This system uses runit, but none of the runsvdir service directories \
@@ -395,34 +454,11 @@ pub(crate) fn install(layout: &RunitLayout) -> Result<()> {
                 .join(", ")
         );
     };
-    let exe = std::env::current_exe().context("Failed to get current executable path")?;
-    let (username, uid, gid, home) = super::linux::resolve_system_service_account()?;
-    let log_dir = super::linux::prepare_system_log_dir(&home, uid, gid)?;
-
     let dir = &layout.service_dir;
-    let was_installed = layout.installed();
-    create_dir_0755(dir)?;
-    create_dir_0755(&dir.join("log"))?;
-    // Written before the enable link, so runsv never sees a half-written
-    // service.
-    let files = [
-        (
-            dir.join("finish"),
-            generate_finish_script(&exe, &username, &home, STATE_DIR),
-        ),
-        (dir.join("log/run"), generate_log_run_script()),
-        (
-            dir.join("run"),
-            generate_run_script(&exe, &username, &home, STATE_DIR),
-        ),
-    ];
-    for (path, content) in &files {
-        super::linux::write_regular_file_nofollow(path, content.as_bytes(), Some(SCRIPT_MODE))
-            .with_context(|| format!("Failed to write {}", path.display()))?;
-    }
-
-    match std::fs::read_link(&link) {
-        Ok(target) if target == *dir => {}
+    // Refuse before writing anything if the link name is taken by something
+    // else, so a failed install leaves no half-made service behind.
+    let ours = match std::fs::read_link(&link) {
+        Ok(target) if target == *dir => true,
         Ok(target) => bail!(
             "{} already points to {}, not {}. Remove it, then install again.",
             link.display(),
@@ -434,36 +470,114 @@ pub(crate) fn install(layout: &RunitLayout) -> Result<()> {
             link.display(),
             dir.display()
         ),
-        Err(_) => std::os::unix::fs::symlink(dir, &link)
-            .with_context(|| format!("Failed to enable the service: link {}", link.display()))?,
+        Err(_) => false,
+    };
+    let rewritten = layout.installed();
+    create_dir_0755(dir)?;
+    create_dir_0755(&dir.join("log"))?;
+    // `run` last, and all of them before the enable link, so runsv never
+    // starts a service whose `finish` or log service is missing.
+    replace_script(
+        &dir.join("finish"),
+        &generate_finish_script(exe, username, home, STATE_DIR),
+    )?;
+    replace_script(&dir.join("log/run"), &generate_log_run_script())?;
+    replace_script(
+        &dir.join("run"),
+        &generate_run_script(exe, username, home, STATE_DIR),
+    )?;
+    if !ours {
+        std::os::unix::fs::symlink(dir, &link)
+            .with_context(|| format!("Failed to enable the service: link {}", link.display()))?;
     }
+    Ok(Installed { link, rewritten })
+}
+
+/// Install, or rewrite, the runit service and enable it.
+pub(crate) fn install(layout: &RunitLayout) -> Result<()> {
+    if !is_root() {
+        bail!(
+            "This system uses runit, whose services are system-wide, so installing \
+             the Freenet service needs root. Run:\n  {}",
+            sudo_hint("install")
+        );
+    }
+    let exe = std::env::current_exe().context("Failed to get current executable path")?;
+    let (username, uid, gid, home) = super::linux::resolve_system_service_account()?;
+    let log_dir = super::linux::prepare_system_log_dir(&home, uid, gid)?;
+    let installed = install_files(layout, &exe, &username, &home)?;
+    let dir = &layout.service_dir;
 
     println!("Freenet runit service installed: {}", dir.display());
     println!("  Service runs as user: {username}");
-    println!("  Enabled by: {} -> {}", link.display(), dir.display());
-    println!();
-    if was_installed {
-        println!("The service files were rewritten. To restart the node with them:");
-        println!("  sudo sv restart {}", dir.display());
-    } else {
-        println!("runit starts the service within a few seconds, and on every boot.");
-    }
+    println!(
+        "  Enabled by: {} -> {}",
+        installed.link.display(),
+        dir.display()
+    );
     println!("Node logs: {}", log_dir.display());
     println!("Service output and restarts: {SVLOGD_DIR}/current");
+    println!();
+
+    // The scan directory is the first of several conventional locations that
+    // exists; make sure a runsvdir actually scans it. runsvdir looks every five
+    // seconds.
+    let mut picked_up = false;
+    for _ in 0..16 {
+        if supervised(SV, dir) {
+            picked_up = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    if !picked_up {
+        eprintln!(
+            "Warning: runit has not started supervising {} after 8 seconds. Check that \
+             runsvdir scans {} (see `ps ax | grep runsvdir`).",
+            dir.display(),
+            installed
+                .link
+                .parent()
+                .map_or_else(String::new, |p| p.display().to_string())
+        );
+    } else if installed.rewritten {
+        println!("The service files were rewritten. To restart the node with them:");
+        println!("  {}", sudo_hint("restart"));
+    } else {
+        println!("runit started the service, and starts it on every boot.");
+    }
+    // A scan directory that resolves into /run (a tmpfs) loses the enable link
+    // at reboot. Void and Artix point theirs at /etc/runit/runsvdir/<level>.
+    if let Some(real) = installed.link.parent().and_then(|p| p.canonicalize().ok()) {
+        if real.starts_with("/run") {
+            eprintln!(
+                "Warning: {} is under /run, so the enable link may not survive a \
+                 reboot. Link {} from your runlevel directory (usually \
+                 /etc/runit/runsvdir/default) as well.",
+                real.display(),
+                dir.display()
+            );
+        }
+    }
     Ok(())
 }
 
-fn sv(args: &[&str], dir: &Path) -> Result<std::process::ExitStatus> {
-    std::process::Command::new("sv")
+/// runit's service control tool. A parameter of the functions that run it, so
+/// tests can pass a fake.
+const SV: &str = "sv";
+
+fn sv(sv_cmd: &str, args: &[&str], dir: &Path) -> Result<std::process::ExitStatus> {
+    std::process::Command::new(sv_cmd)
         .args(args)
         .arg(dir)
+        .stdin(std::process::Stdio::null())
         .status()
         .context("Failed to run sv (runit's service control tool)")
 }
 
-/// Whether a runsv still supervises `dir`, asked without printing anything.
-fn supervised(dir: &Path) -> bool {
-    std::process::Command::new("sv")
+/// Whether a runsv supervises `dir`, asked without printing anything.
+fn supervised(sv_cmd: &str, dir: &Path) -> bool {
+    std::process::Command::new(sv_cmd)
         .arg("status")
         .arg(dir)
         .stdin(std::process::Stdio::null())
@@ -486,31 +600,50 @@ fn require_installed(layout: &RunitLayout) -> Result<()> {
 
 fn sv_checked(args: &[&str], layout: &RunitLayout, action: &str) -> Result<()> {
     require_installed(layout)?;
-    if !sv(args, &layout.service_dir)?.success() {
+    if sv(SV, args, &layout.service_dir)?.success() {
+        return Ok(());
+    }
+    if !is_root() {
         bail!(
-            "Failed to {action}. runit's sv needs root; try:\n  {}",
+            "Failed to {action} the service. runit's sv needs root; try:\n  {}",
             sudo_hint(action)
         );
     }
-    Ok(())
+    bail!(
+        "The service did not {action} within {SV_WAIT_SECS} seconds. The node may still be \
+         shutting down or applying an update; check `sv status {}` and {SVLOGD_DIR}/current.",
+        layout.service_dir.display()
+    )
 }
 
 pub(crate) fn start(layout: &RunitLayout) -> Result<()> {
-    sv_checked(&["up"], layout, "start")
+    sv_checked(&["-w", SV_WAIT_SECS, "start"], layout, "start")
 }
 
+/// Stop the node, killing it if it has not stopped after [`SV_WAIT_SECS`], as
+/// the systemd unit's `TimeoutStopSec` does. A stop request also ends any
+/// restart backoff `finish` is sleeping through.
 pub(crate) fn stop(layout: &RunitLayout) -> Result<()> {
-    sv_checked(&["-w", SV_WAIT_SECS, "stop"], layout, "stop")
+    sv_checked(&["-w", SV_WAIT_SECS, "force-stop"], layout, "stop")
 }
 
+/// Stop, then start. `sv restart` would sit out a restart backoff of up to
+/// five minutes in `finish`; a stop ends it at once.
 pub(crate) fn restart(layout: &RunitLayout) -> Result<()> {
-    sv_checked(&["-w", SV_WAIT_SECS, "restart"], layout, "restart")
+    stop(layout)?;
+    sv_checked(&["-w", SV_WAIT_SECS, "start"], layout, "restart")
 }
 
 /// Print `sv status` and exit with its status, like the systemd path does.
 pub(crate) fn status(layout: &RunitLayout) -> Result<()> {
     require_installed(layout)?;
-    let status = sv(&["status"], &layout.service_dir)?;
+    let status = sv(SV, &["status"], &layout.service_dir)?;
+    if !status.success() && !is_root() {
+        eprintln!(
+            "runit's sv needs root to read the service status; try:\n  {}",
+            sudo_hint("status")
+        );
+    }
     std::process::exit(status.code().unwrap_or(1));
 }
 
@@ -524,12 +657,16 @@ pub(crate) fn service_user(layout: &RunitLayout) -> Option<String> {
 /// Stop, disable and delete the service. Returns false if it was not
 /// installed.
 pub(crate) fn remove(layout: &RunitLayout) -> Result<bool> {
+    remove_with(layout, SV)
+}
+
+fn remove_with(layout: &RunitLayout, sv_cmd: &str) -> Result<bool> {
     let dir = &layout.service_dir;
     if !layout.installed() {
         return Ok(false);
     }
     // Best effort: it may already be stopped.
-    drop(sv(&["-w", SV_WAIT_SECS, "stop"], dir));
+    drop(sv(sv_cmd, &["-w", SV_WAIT_SECS, "force-stop"], dir));
     if let Some(link) = layout.enable_link() {
         if std::fs::read_link(&link).is_ok_and(|t| t == *dir) {
             std::fs::remove_file(&link)
@@ -541,7 +678,7 @@ pub(crate) fn remove(layout: &RunitLayout) -> Result<bool> {
     // live runsv would leave it failing, so wait for both to exit.
     let mut gone = false;
     for _ in 0..30 {
-        if !supervised(dir) && !supervised(&dir.join("log")) {
+        if !supervised(sv_cmd, dir) && !supervised(sv_cmd, &dir.join("log")) {
             gone = true;
             break;
         }
@@ -686,6 +823,7 @@ mod tests {
                     format!(
                         "echo \"freenet $* status=$FREENET_POST_STOP_EXIT_CODE \
                          home=$HOME user=$USER\" >>'{log}'\n\
+                         [ \"$1\" = update ] && echo updater-stderr >&2\n\
                          exit \"${{FAKE_UPDATE_RC:-0}}\"\n"
                     ),
                 ),
@@ -803,13 +941,19 @@ mod tests {
         let script =
             generate_run_script(&rig.binary(), "alice", home, &rig.state().to_string_lossy());
         assert!(script.starts_with("#!/bin/sh\n"));
+        // The open-file limit is raised as root, before chpst drops to the
+        // service user, who could not raise the hard limit.
+        let ulimit = script
+            .find("ulimit -n 65536")
+            .expect("run raises the fd limit");
+        assert!(ulimit < script.find("exec chpst").unwrap());
         let status = rig.command(&script).status().unwrap();
         assert!(status.success());
         let log = rig.take_log();
         assert_eq!(
             log.lines().next().unwrap(),
             format!(
-                "chpst -u alice -o 65536 env HOME=/home/al ice USER=alice LOGNAME=alice \
+                "chpst -u alice env HOME=/home/al ice USER=alice LOGNAME=alice \
                  FREENET_SUPERVISED=1 FREENET_SYSTEMD_FAST_CRASH=1 {} network",
                 rig.binary().display()
             )
@@ -899,6 +1043,10 @@ mod tests {
             ("-1", "9", "137"),
             ("-1", "11", "139"),
             ("-1", "6", "134"),
+            // runsv passes the low byte of the wait status, which carries the
+            // core-dump bit (128) when the signal dumped core.
+            ("-1", "139", "139"),
+            ("-1", "134", "134"),
             ("101", "0", "101"),
             ("45", "0", "45"),
             ("1", "0", "1"),
@@ -1000,5 +1148,241 @@ mod tests {
         .unwrap();
         let out = rig.finish("101", "0", 1);
         assert_eq!(sleeps(&out), 3, "{out}");
+    }
+
+    #[test]
+    fn finish_sends_updater_stderr_to_the_log() {
+        // runsv pipes only stdout to the log service; the updater reports
+        // failures and rollbacks on stderr.
+        let rig = Rig::new();
+        let script = generate_finish_script(
+            &rig.binary(),
+            "alice",
+            Path::new("/home/alice"),
+            &rig.state().to_string_lossy(),
+        );
+        let out = rig.command(&script).args(["101", "0"]).output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("updater-stderr"),
+            "{out:?}"
+        );
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("updater-stderr"));
+    }
+
+    #[test]
+    fn finish_consumes_the_start_time() {
+        let rig = Rig::new();
+        rig.started(400);
+        rig.finish("101", "0", 1);
+        assert_eq!(rig.get("started"), "");
+        // A second exit with no fresh start time is a fast failure, not
+        // another long healthy run that would clear the streak.
+        rig.finish("101", "0", 1);
+        assert_eq!(rig.get("failures"), "2");
+    }
+
+    #[test]
+    fn finish_exit_42_routine_threshold_is_60_seconds() {
+        let rig = Rig::new();
+        rig.started(59);
+        rig.finish("42", "0", 2);
+        assert_eq!(rig.get("failures"), "1", "59s is still a fast exit");
+        let rig = Rig::new();
+        rig.started(60);
+        rig.finish("42", "0", 2);
+        assert_eq!(rig.get("failures"), "0", "60s is a routine update check");
+    }
+
+    #[test]
+    fn finish_nothing_to_update_after_a_crash_still_counts() {
+        // Only exit 42 gets the "nothing to update" pass; a crash whose
+        // updater found nothing to do is still a failure.
+        let rig = Rig::new();
+        rig.started(100);
+        rig.finish("101", "0", 2);
+        assert_eq!(rig.get("failures"), "1");
+    }
+
+    #[test]
+    fn finish_healthy_threshold_is_300_seconds() {
+        let rig = Rig::new();
+        rig.started(299);
+        rig.set("failures", "3");
+        rig.finish("101", "0", 1);
+        assert_eq!(rig.get("failures"), "4", "299s does not clear the streak");
+        let rig = Rig::new();
+        rig.started(300);
+        rig.set("failures", "3");
+        rig.finish("101", "0", 1);
+        assert_eq!(rig.get("failures"), "1", "300s clears the streak");
+    }
+
+    #[test]
+    fn finish_does_not_give_up_below_the_cap() {
+        let rig = Rig::new();
+        rig.started(1);
+        rig.set("failures", "48");
+        let log = rig.finish("101", "0", 1);
+        assert!(!log.contains("sv down"), "{log}");
+        assert_eq!(rig.get("failures"), "49");
+    }
+
+    #[test]
+    fn finish_exit_47_counts_even_after_a_healthy_run() {
+        let rig = Rig::new();
+        rig.started(400);
+        rig.finish("47", "0", 0);
+        assert_eq!(rig.get("failures"), "1");
+    }
+
+    #[test]
+    fn finish_treats_corrupt_state_as_fresh() {
+        let rig = Rig::new();
+        rig.set("started", "abc");
+        rig.set("failures", "x1");
+        rig.set("backoff", "");
+        let log = rig.finish("101", "0", 1);
+        assert_eq!(rig.get("failures"), "1");
+        assert_eq!(sleeps(&log), 10);
+    }
+
+    fn test_layout(root: &Path, scan: bool) -> RunitLayout {
+        mkdirs(root, &["etc/sv"]);
+        if scan {
+            mkdirs(root, &["var/service"]);
+        }
+        RunitLayout {
+            service_dir: root.join("etc/sv/freenet"),
+            scan_dir: scan.then(|| root.join("var/service")),
+        }
+    }
+
+    fn install_test_files(layout: &RunitLayout) -> Result<Installed> {
+        install_files(
+            layout,
+            Path::new("/home/alice/.local/bin/freenet"),
+            "alice",
+            Path::new("/home/alice"),
+        )
+    }
+
+    #[test]
+    fn install_files_writes_executable_scripts_then_links() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = test_layout(root.path(), true);
+        let installed = install_test_files(&layout).unwrap();
+        assert!(!installed.rewritten);
+        let dir = &layout.service_dir;
+        for f in ["run", "finish", "log/run"] {
+            let mode = std::fs::metadata(dir.join(f)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755, "{f}");
+            assert!(
+                !dir.join(format!("{f}.new")).exists(),
+                "{f}.new left behind"
+            );
+        }
+        for d in [dir.clone(), dir.join("log")] {
+            let mode = std::fs::metadata(&d).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755, "{}", d.display());
+        }
+        assert_eq!(installed.link, root.path().join("var/service/freenet"));
+        assert_eq!(std::fs::read_link(&installed.link).unwrap(), *dir);
+        assert_eq!(service_user(&layout).as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn install_files_again_rewrites_and_keeps_the_link() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = test_layout(root.path(), true);
+        install_test_files(&layout).unwrap();
+        std::fs::write(layout.service_dir.join("run"), "stale").unwrap();
+        let installed = install_test_files(&layout).unwrap();
+        assert!(installed.rewritten);
+        assert!(
+            std::fs::read_to_string(layout.service_dir.join("run"))
+                .unwrap()
+                .starts_with("#!/bin/sh")
+        );
+        assert_eq!(
+            std::fs::read_link(&installed.link).unwrap(),
+            layout.service_dir
+        );
+    }
+
+    #[test]
+    fn install_files_refuses_a_taken_link_name_before_writing() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = test_layout(root.path(), true);
+        let link = root.path().join("var/service/freenet");
+        std::os::unix::fs::symlink("/elsewhere", &link).unwrap();
+        let err = install_test_files(&layout).unwrap_err().to_string();
+        assert!(err.contains("already points to /elsewhere"), "{err}");
+        assert!(!layout.service_dir.exists(), "nothing written");
+
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, "").unwrap();
+        let err = install_test_files(&layout).unwrap_err().to_string();
+        assert!(err.contains("is not a link"), "{err}");
+        assert!(!layout.service_dir.exists(), "nothing written");
+    }
+
+    #[test]
+    fn install_files_without_scan_dir_fails_cleanly() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = test_layout(root.path(), false);
+        let err = install_test_files(&layout).unwrap_err().to_string();
+        assert!(err.contains("/var/service"), "{err}");
+        assert!(!layout.service_dir.exists());
+    }
+
+    /// A fake `sv` for [`remove_with`]: logs its arguments, and `status`
+    /// fails as it does once no runsv supervises the directory.
+    fn unsupervised_sv(dir: &Path) -> String {
+        let path = dir.join("sv");
+        let log = dir.join("sv.log");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\necho \"$*\" >>'{}'\n[ \"$1\" = status ] && exit 1\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn remove_stops_unlinks_and_deletes() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = test_layout(root.path(), true);
+        let installed = install_test_files(&layout).unwrap();
+        let sv = unsupervised_sv(root.path());
+        assert!(remove_with(&layout, &sv).unwrap());
+        assert!(installed.link.symlink_metadata().is_err(), "link removed");
+        assert!(!layout.service_dir.exists(), "service dir removed");
+        let log = std::fs::read_to_string(root.path().join("sv.log")).unwrap();
+        assert!(
+            log.lines().next().unwrap().starts_with("-w 60 force-stop "),
+            "{log}"
+        );
+        // Not installed any more.
+        assert!(!remove_with(&layout, &sv).unwrap());
+    }
+
+    #[test]
+    fn remove_leaves_a_foreign_link_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = RunitLayout {
+            service_dir: root.path().join("etc/sv/freenet"),
+            scan_dir: Some(root.path().join("var/service")),
+        };
+        mkdirs(root.path(), &["etc/sv/freenet", "var/service"]);
+        std::fs::write(layout.service_dir.join("run"), "#!/bin/sh\n").unwrap();
+        let link = root.path().join("var/service/freenet");
+        std::os::unix::fs::symlink("/elsewhere", &link).unwrap();
+        let sv = unsupervised_sv(root.path());
+        assert!(remove_with(&layout, &sv).unwrap());
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("/elsewhere"));
     }
 }

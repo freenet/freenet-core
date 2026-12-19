@@ -1013,6 +1013,13 @@ detect_init_system() {
     fi
 }
 
+# True if `freenet service install --system` already wrote a runit service
+# (Void and Debian keep it in /etc/sv, Artix in /etc/runit/sv).
+#   $1 = filesystem root (optional; tests pass a fake tree)
+has_runit_service() {
+    [ -f "${1:-}/etc/sv/freenet/run" ] || [ -f "${1:-}/etc/runit/sv/freenet/run" ]
+}
+
 # Explain, on a Linux host without systemd, why no service was set up and how
 # to keep the node running and updating (#5125). On runit that is
 # `sudo freenet service install --system`, which writes a runit service; the
@@ -1049,6 +1056,14 @@ warn_no_systemd() {
             warn "and does not restart on its own."
             ;;
         runit)
+            if has_runit_service ""; then
+                # An upgrade: the service already runs the binary just
+                # replaced, but the running node is still the old version.
+                echo "The Freenet runit service is installed. To run the new version now:"
+                printf '  sudo %s service restart\n' "$1"
+                echo ""
+                return 0
+            fi
             warn "This system uses runit, not systemd, so the installer did not set up"
             warn "a service. Freenet is installed but NOT running under a service"
             warn "manager. A node started by hand exits when a new release is out"
