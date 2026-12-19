@@ -572,8 +572,8 @@ fn run_wrapper(version: &str) -> Result<()> {
 }
 
 /// Public wrapper for use by the `uninstall` command.
-pub fn purge_data(system_mode: bool) -> Result<()> {
-    purge::purge_data(system_mode)
+pub fn purge_data(system_mode: bool, service_home: Option<&std::path::Path>) -> Result<()> {
+    purge::purge_data(system_mode, service_home)
 }
 
 // Re-exports for the `update` command and other callers outside this module.
@@ -3985,6 +3985,42 @@ echo "RC=$?"
                 leaf.display(),
             );
         }
+    }
+
+    /// Regression: `sudo freenet uninstall --purge` without `--system`, on a
+    /// system-service install, purged root's data dirs instead of the service
+    /// user's. Both uninstall paths decided system mode before removing the
+    /// unit, then purged with the raw `--system` flag (top-level `uninstall`)
+    /// or re-ran auto-detection after the unit was gone (`service uninstall`),
+    /// so the purge saw user mode and fell through to the invoking user's
+    /// `ProjectDirs`. Callers now pass the pre-removal mode and the service
+    /// user's home from the unit; this pins how that resolves.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_linux_purge_home_prefers_service_user_home_in_system_mode() {
+        let alice = PathBuf::from("/home/alice");
+        let bob = PathBuf::from("/home/bob");
+
+        // System mode with the unit's service user: that user's home wins,
+        // even over SUDO_USER (the unit's `User=` is what the node ran as).
+        assert_eq!(
+            linux_purge_home(true, Some(&alice), || Some(bob.clone())),
+            Some(alice.clone()),
+        );
+        // System mode, unit gave no user: fall back to SUDO_USER's home.
+        assert_eq!(
+            linux_purge_home(true, None, || Some(bob.clone())),
+            Some(bob.clone()),
+        );
+        // System mode with nothing resolvable: invoking user's ProjectDirs.
+        assert_eq!(linux_purge_home(true, None, || None), None);
+        // User mode never redirects, and never consults SUDO_USER.
+        assert_eq!(
+            linux_purge_home(false, Some(&alice), || panic!(
+                "user-mode purge must not resolve SUDO_USER"
+            )),
+            None,
+        );
     }
 
     // ── Wrapper backoff state machine tests ──

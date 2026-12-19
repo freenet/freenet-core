@@ -249,25 +249,28 @@ pub(super) fn remove_dir_if_empty(path: &Path) {
 }
 
 /// Public wrapper for use by the `uninstall` command.
-pub fn purge_data(system_mode: bool) -> Result<()> {
-    purge_data_dirs(system_mode)
+pub fn purge_data(system_mode: bool, service_home: Option<&Path>) -> Result<()> {
+    purge_data_dirs(system_mode, service_home)
 }
 
 /// Remove Freenet data, config, cache, and log directories.
 ///
-/// When `system_mode` is true on Linux, resolves directories for the service
-/// user (via SUDO_USER) rather than root's home directory.
-pub(super) fn purge_data_dirs(#[allow(unused_variables)] system_mode: bool) -> Result<()> {
-    // On Linux with --system, the service runs as the SUDO_USER, not root.
-    // We need to resolve that user's directories, not root's.
+/// When `system_mode` is true on Linux, purges the service user's directories
+/// rather than the invoking user's (root's, under `sudo`). `service_home` is
+/// that user's home as resolved from the system unit's `User=` BEFORE the unit
+/// was removed; callers must pass the system mode they decided before removal
+/// too, because auto-detection reads the unit file and so reports user mode
+/// once it is gone. Without a `service_home`, falls back to `SUDO_USER`.
+pub(super) fn purge_data_dirs(
+    #[allow(unused_variables)] system_mode: bool,
+    #[allow(unused_variables)] service_home: Option<&Path>,
+) -> Result<()> {
     #[cfg(target_os = "linux")]
-    let home_override: Option<std::path::PathBuf> = if system_mode {
+    let home_override = linux_purge_home(system_mode, service_home, || {
         std::env::var("SUDO_USER")
             .ok()
             .map(|u| home_dir_for_user(&u))
-    } else {
-        None
-    };
+    });
     #[cfg(not(target_os = "linux"))]
     let home_override: Option<std::path::PathBuf> = None;
 
@@ -284,6 +287,22 @@ pub(super) fn purge_data_dirs(#[allow(unused_variables)] system_mode: bool) -> R
     }
 
     Ok(())
+}
+
+/// Home directory whose XDG dirs a Linux purge must target, or `None` to purge
+/// the invoking user's own `ProjectDirs`. In system mode the service user's
+/// home from the unit wins, then the `SUDO_USER` fallback. Pure so the
+/// decision is testable without touching process env or a real unit file.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn linux_purge_home(
+    system_mode: bool,
+    service_home: Option<&Path>,
+    sudo_user_home: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if !system_mode {
+        return None;
+    }
+    service_home.map(Path::to_path_buf).or_else(sudo_user_home)
 }
 
 /// XDG leaf directories that `--system` mode must purge for the service user.

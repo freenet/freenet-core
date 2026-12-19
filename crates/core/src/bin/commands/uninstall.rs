@@ -42,15 +42,23 @@ impl UninstallCommand {
             super::url_handler::unregister_for_uninstall();
         } else {
             #[cfg(target_os = "linux")]
-            if let Some((uid, gid, home)) = system_account {
-                super::url_handler::unregister_for_system_uninstall(uid, gid, &home);
+            if let Some((uid, gid, home)) = &system_account {
+                super::url_handler::unregister_for_system_uninstall(*uid, *gid, home);
             }
         }
 
         // Step 2: Determine whether to purge data
         let do_purge = super::service::should_purge(self.purge, self.keep_data)?;
         if do_purge {
-            super::service::purge_data(self.system)?;
+            // Pass the mode resolved before the unit was removed (not the raw
+            // `--system` flag) and the service user's home, so an
+            // auto-detected `sudo freenet uninstall` purges the service user's
+            // data rather than root's.
+            #[cfg(target_os = "linux")]
+            let service_home = system_account.as_ref().map(|(_, _, home)| home.as_path());
+            #[cfg(not(target_os = "linux"))]
+            let service_home = None;
+            super::service::purge_data(system_mode, service_home)?;
             println!("All Freenet data, config, and logs removed.");
         }
 

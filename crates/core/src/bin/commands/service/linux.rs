@@ -2101,13 +2101,16 @@ pub(super) fn uninstall_service(system: bool, purge: bool, keep_data: bool) -> R
 
     if user_mode {
         super::super::url_handler::unregister_for_uninstall();
-    } else if let Some((uid, gid, home)) = system_account {
-        super::super::url_handler::unregister_for_system_uninstall(uid, gid, &home);
+    } else if let Some((uid, gid, home)) = &system_account {
+        super::super::url_handler::unregister_for_system_uninstall(*uid, *gid, home);
     }
 
     if super::purge::should_purge(purge, keep_data)? {
-        let system_mode = use_system_mode(system);
-        super::purge::purge_data_dirs(system_mode)?;
+        // Use the mode and service user decided above: `use_system_mode`
+        // re-run now would see no unit file and pick user mode, purging the
+        // invoking user's (root's, under sudo) directories instead.
+        let service_home = system_account.as_ref().map(|(_, _, home)| home.as_path());
+        super::purge::purge_data_dirs(!user_mode, service_home)?;
         println!("All Freenet data, config, and logs removed.");
     }
 
