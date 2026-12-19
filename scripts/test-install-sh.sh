@@ -1380,8 +1380,8 @@ check_eq "print_service_running: marks the node as running" "1" "$running_flag"
 main_body=$(sed -n '/^main() {/,/^}/p' "$INSTALL")
 # shellcheck disable=SC2016
 case "$main_body" in
-    *'print_closing_hints "$install_dir" "$freenet_running"'*) pass "main: prints closing hints via print_closing_hints" ;;
-    *) fail "main: prints closing hints via print_closing_hints" "main() does not call print_closing_hints with the running flag" ;;
+    *'print_closing_hints "$install_dir" "$freenet_running" "$loop_hint_shown"'*) pass "main: prints closing hints via print_closing_hints" ;;
+    *) fail "main: prints closing hints via print_closing_hints" "main() does not call print_closing_hints with the running and loop-hint flags" ;;
 esac
 # main() starts from "not running"; only print_service_running may set it.
 case "$main_body" in
@@ -2038,7 +2038,9 @@ check_eq "detect_init_system: OpenRC (Alpine) wins over its inittab" "openrc" \
 check_eq "detect_init_system: s6" "s6" \
     "$(detect_init_in "$(make_init_root s6 d:run/s6-rc)")"
 check_eq "detect_init_system: dinit" "dinit" \
-    "$(detect_init_in "$(make_init_root dinit d:etc/dinit.d)")"
+    "$(detect_init_in "$(make_init_root dinit f:run/dinitctl)")"
+check_eq "detect_init_system: dinit package installed but not running is not dinit" "sysvinit" \
+    "$(detect_init_in "$(make_init_root dinit-pkg d:etc/dinit.d f:etc/inittab)")"
 check_eq "detect_init_system: sysvinit (Devuan)" "sysvinit" \
     "$(detect_init_in "$(make_init_root sysv f:etc/inittab)")"
 check_eq "detect_init_system: nothing recognisable is unknown" "unknown" \
@@ -2090,7 +2092,7 @@ case "$nosd_out" in
     *) fail "setup_service (no systemd): names the detected init system" "got: $nosd_out" ;;
 esac
 case "$nosd_out" in
-    *"FREENET_SUPERVISED=1 $FAKE_SVC_BIN network; s=\$?"*"0|43) break"*"FREENET_POST_STOP_EXIT_CODE=\$s $FAKE_SVC_BIN update --quiet"*) pass "setup_service (no systemd): shows how to run and update the node by hand" ;;
+    *"FREENET_SUPERVISED=1 $FAKE_SVC_BIN network; s=\$?"*"0|43|47) break"*"FREENET_POST_STOP_EXIT_CODE=\$s $FAKE_SVC_BIN update --quiet"*) pass "setup_service (no systemd): shows how to run and update the node by hand" ;;
     *) fail "setup_service (no systemd): shows how to run and update the node by hand" "got: $nosd_out" ;;
 esac
 case "$nosd_out" in
@@ -2125,15 +2127,16 @@ loop_src=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; warn
 sh -c 'sleep() { :; }; eval "$1"' _ "$loop_src"
 expected=$(printf 'network sup=1\nupdate post=42 update --quiet\nnetwork sup=1\nupdate post=1 update --quiet\nnetwork sup=1')
 check_eq "warn_no_systemd: printed loop updates with the stop status and stops on 43" "$expected" "$(cat "$TEST_TMP/loop bin/log")"
-# A clean exit 0 stops the loop without updating, as the unit skips the
-# updater for 0. A signal that hit only the node (143) is a stop like any
+# A clean exit 0, or 47 (a non-Freenet process holds the client API port),
+# stops the loop without updating, as the unit's ExecStopPost skips the
+# updater for 0|43|47. A signal that hit only the node (143) is a stop like any
 # other: update and restart, as the unit and nix/freenet-node.sh do.
-for first in 0 143; do
+for first in 0 47 143; do
     rm -f "$TEST_TMP/loop bin/log" "$TEST_TMP/loop bin/n"
     # shellcheck disable=SC2016
     LOOP_FIRST_EXIT=$first sh -c 'sleep() { :; }; eval "$1"' _ "$loop_src"
     case "$first" in
-        0) expected='network sup=1' ;;
+        0|47) expected='network sup=1' ;;
         *) expected=$(printf 'network sup=1\nupdate post=143 update --quiet\nnetwork sup=1\nupdate post=1 update --quiet\nnetwork sup=1') ;;
     esac
     check_eq "warn_no_systemd: printed loop on first exit $first" "$expected" "$(cat "$TEST_TMP/loop bin/log")"
@@ -2154,7 +2157,7 @@ esac
 # shellcheck disable=SC2016
 sd_nopath_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; warn_no_systemd /x/freenet systemd' 2>&1)
 case "$sd_nopath_out" in
-    *"does not use systemd"*|*"issues/5125"*) fail "warn_no_systemd (systemd, no systemctl): blames PATH, not the init system" "got: $sd_nopath_out" ;;
+    *"does not use systemd"*|*"supports only systemd"*|*"issues/5125"*) fail "warn_no_systemd (systemd, no systemctl): blames PATH, not the init system" "got: $sd_nopath_out" ;;
     *"'systemctl' was not found on PATH"*) pass "warn_no_systemd (systemd, no systemctl): blames PATH, not the init system" ;;
     *) fail "warn_no_systemd (systemd, no systemctl): blames PATH, not the init system" "got: $sd_nopath_out" ;;
 esac

@@ -981,9 +981,9 @@ systemd_running() {
 #   $1 = filesystem root (optional; tests pass a fake tree)
 # Echoes systemd, runit, openrc, s6, dinit, sysvinit, or unknown. Only paths
 # are probed, never commands, so nothing here can print to stdout except the
-# answer. Only runtime markers under /run count for runit, OpenRC and s6:
-# their /etc directories also exist where the package is merely installed
-# (Debian, Devuan, Artix). OpenRC (Alpine, Gentoo, Devuan's option) can sit on
+# answer. Only runtime markers under /run count for runit, OpenRC, s6 and
+# dinit: their /etc directories also exist where the package is merely
+# installed (Debian, Devuan, Artix). OpenRC (Alpine, Gentoo, Devuan's option) can sit on
 # top of a sysvinit-style /etc/inittab, so inittab is the last guess.
 detect_init_system() {
     r=${1:-}
@@ -995,7 +995,7 @@ detect_init_system() {
         echo "openrc"
     elif [ -d "$r/run/s6-rc" ] || [ -d "$r/run/s6" ]; then
         echo "s6"
-    elif [ -e "$r/run/dinitctl" ] || [ -d "$r/etc/dinit.d" ]; then
+    elif [ -e "$r/run/dinitctl" ]; then
         echo "dinit"
     elif [ -f "$r/etc/inittab" ]; then
         echo "sysvinit"
@@ -1009,12 +1009,15 @@ detect_init_system() {
 #   $1 = installed binary, $2 = detected init system (detect_init_system)
 # The printed loop follows the same contract as the systemd unit and
 # nix/freenet-node.sh: FREENET_SUPERVISED=1 tells the node a supervisor will
-# apply its update (#4580); exit 0 or 43 (another node already holds the
-# port) stops; any other exit, including a signal that hit only the node, runs
+# apply its update (#4580); exit 0, 43 (another node already holds the port)
+# or 47 (a non-Freenet process holds the client API port) stops without
+# updating, the unit's ExecStopPost skip set; any other exit, including a signal that hit only the node, runs
 # `freenet update` with the stop status in FREENET_POST_STOP_EXIT_CODE so
 # crash-loop rollback still works. Ctrl-C at the terminal ends the whole loop.
 # Unlike the unit it has no growing restart delay or start limit: it is a
-# stopgap until #5125 adds real service support.
+# stopgap until #5125 adds real service support. It is meant for a terminal
+# multiplexer, not a runit/s6/OpenRC service: those signal the shell running
+# the loop, not the node, so stopping the service would orphan the node.
 # printf, not echo, for lines carrying the path: dash's echo expands
 # backslashes.
 warn_no_systemd() {
@@ -1027,6 +1030,9 @@ warn_no_systemd() {
             warn "systemd is running but 'systemctl' was not found on PATH, so the"
             warn "Freenet service could not be set up. Re-run the installer from a"
             warn "normal login shell to get an auto-updating service."
+            warn "Until then Freenet is installed but NOT running under a service"
+            warn "manager. A node started by hand exits when a new release is out"
+            warn "and does not restart on its own."
             ;;
         unknown)
             warn "This system does not use systemd, and the installer could not tell"
@@ -1036,16 +1042,19 @@ warn_no_systemd() {
             warn "This system does not use systemd (init system looks like: $2)."
             ;;
     esac
-    warn "Freenet's service setup supports only systemd on Linux, so Freenet is"
-    warn "installed but NOT running under a service manager. A node started by"
-    warn "hand exits when a new release is out and does not restart on its own."
+    if [ "$2" != "systemd" ]; then
+        warn "Freenet's service setup supports only systemd on Linux, so Freenet is"
+        warn "installed but NOT running under a service manager. A node started by"
+        warn "hand exits when a new release is out and does not restart on its own."
+    fi
     echo ""
-    echo "To keep it running and updating, run it in this loop (for example in"
-    echo "tmux or screen, or from your init system or process supervisor):"
+    echo "To keep it running and updating, run this loop in a terminal that"
+    echo "stays open, such as a tmux or screen session (not as an init script:"
+    echo "stopping that would stop the loop but leave the node running):"
     echo "  while :; do"
     printf '    FREENET_SUPERVISED=1 %s network; s=$?\n' "$cmd"
     # shellcheck disable=SC2016  # $s is for the user's shell, not ours
-    echo '    case $s in 0|43) break ;; esac'
+    echo '    case $s in 0|43|47) break ;; esac'
     # shellcheck disable=SC2016  # $s is for the user's shell, not ours
     printf '    FREENET_POST_STOP_EXIT_CODE=$s %s update --quiet\n' "$cmd"
     echo "    sleep 10"
