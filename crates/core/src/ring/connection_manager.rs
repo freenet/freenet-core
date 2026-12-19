@@ -931,9 +931,12 @@ pub(crate) struct ConnectionManager {
     /// one joiner is evicted.
     #[cfg(test)]
     transient_evictions_by_victim: Arc<DashMap<SocketAddr, u64>>,
-    /// Direct connections refused because the node was at `max_connections`
-    /// (no lattice exemption), for tests that must tell a saturated ring
-    /// from one with room (#6744).
+    /// `should_accept` refusals made because open connections, pending
+    /// reservations and the candidate together reach `max_connections` (and
+    /// no lattice exemption admitted it), for tests that must tell a
+    /// saturated ring from one with room (#6744). Other gates that refuse
+    /// near the cap (the first-hop fallback ceiling, promotion at the cap) are
+    /// not counted.
     #[cfg(test)]
     refused_at_max_connections: Arc<AtomicU64>,
     /// Transient entries in registration order, as `(addr, generation)`;
@@ -3066,7 +3069,7 @@ impl ConnectionManager {
         self.transient_evictions.load(Ordering::Relaxed)
     }
 
-    /// Direct connections this node refused at `max_connections`.
+    /// See the `refused_at_max_connections` field.
     #[cfg(test)]
     pub fn refused_at_max_connections(&self) -> u64 {
         self.refused_at_max_connections.load(Ordering::Relaxed)
