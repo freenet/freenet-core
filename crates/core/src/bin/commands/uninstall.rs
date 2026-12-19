@@ -20,37 +20,37 @@ pub struct UninstallCommand {
 impl UninstallCommand {
     pub fn run(&self) -> Result<()> {
         // Step 1: Uninstall the service if installed (reuses service.rs logic).
-        // Resolve system mode and the service user BEFORE deleting the unit
-        // file so both `freenet uninstall --system` and auto-detected
-        // `sudo freenet uninstall` clean up the service user's `freenet://`
-        // handler cleanly instead of touching `/root`.
+        // On Linux the target (system mode, service user) is resolved BEFORE
+        // the unit file is deleted (auto-detection reads it), so both
+        // `freenet uninstall --system` and auto-detected `sudo freenet
+        // uninstall` clean up the service user's `freenet://` handler, and
+        // purge (step 2) the service user's data, instead of touching `/root`.
         #[cfg(target_os = "linux")]
-        let system_mode = super::service::use_system_mode(self.system);
+        let (target, service_removed) = super::service::resolve_and_remove_service(self.system)?;
         #[cfg(not(target_os = "linux"))]
-        let system_mode = self.system;
-        #[cfg(target_os = "linux")]
-        let system_account = if system_mode {
-            super::service::system_service_user_account()
-        } else {
-            None
-        };
         let service_removed = super::service::stop_and_remove_service(self.system)?;
         if service_removed {
             println!("Freenet service removed.");
         }
-        if !system_mode {
+        #[cfg(target_os = "linux")]
+        if !target.system_mode {
             super::url_handler::unregister_for_uninstall();
-        } else {
-            #[cfg(target_os = "linux")]
-            if let Some((uid, gid, home)) = system_account {
-                super::url_handler::unregister_for_system_uninstall(uid, gid, &home);
-            }
+        } else if let Some((uid, gid, home)) = &target.system_account {
+            super::url_handler::unregister_for_system_uninstall(*uid, *gid, home);
+        }
+        #[cfg(not(target_os = "linux"))]
+        if !self.system {
+            super::url_handler::unregister_for_uninstall();
         }
 
         // Step 2: Determine whether to purge data
         let do_purge = super::service::should_purge(self.purge, self.keep_data)?;
         if do_purge {
-            super::service::purge_data(self.system)?;
+            #[cfg(target_os = "linux")]
+            let home_override = target.purge_home();
+            #[cfg(not(target_os = "linux"))]
+            let home_override: Option<std::path::PathBuf> = None;
+            super::service::purge_data(home_override.as_deref())?;
             println!("All Freenet data, config, and logs removed.");
         }
 

@@ -2010,7 +2010,7 @@ WantedBy=multi-user.target
 /// Stop, disable, and remove the Freenet service file. Does not purge data.
 /// Returns true if a service was found and removed.
 #[cfg(target_os = "linux")]
-pub fn stop_and_remove_service(system: bool) -> Result<bool> {
+fn stop_and_remove_service(system: bool) -> Result<bool> {
     use std::fs;
 
     let system_mode = use_system_mode(system);
@@ -2085,29 +2085,87 @@ pub(crate) fn system_service_user_account() -> Option<(u32, u32, std::path::Path
     lookup_passwd_entry(&username)
 }
 
+/// What a Linux uninstall acts on, decided while the unit file still existed.
+///
+/// Both auto-detection (`use_system_mode`) and the service user (`User=` in
+/// the system unit) are read from the unit file, which removal deletes. A
+/// caller that re-derives either after removal sees user mode and purges the
+/// invoking user's directories, root's under `sudo`, instead of the service
+/// user's. Get one only from [`resolve_and_remove_service`], which fixes that
+/// order.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UninstallTarget {
+    pub(crate) system_mode: bool,
+    pub(crate) system_account: Option<(u32, u32, std::path::PathBuf)>,
+}
+
+#[cfg(target_os = "linux")]
+impl UninstallTarget {
+    /// Home whose XDG dirs a purge must remove, or `None` for the invoking
+    /// user's own `ProjectDirs`. See `purge::linux_purge_home`.
+    pub(crate) fn purge_home(&self) -> Option<std::path::PathBuf> {
+        super::purge::linux_purge_home(
+            self.system_mode,
+            self.system_account
+                .as_ref()
+                .map(|(_, _, home)| home.as_path()),
+            || {
+                std::env::var("SUDO_USER")
+                    .ok()
+                    .map(|u| home_dir_for_user(&u))
+            },
+        )
+    }
+}
+
+/// Resolve the [`UninstallTarget`], then stop and remove the service. Returns
+/// the target and whether a service was removed.
+#[cfg(target_os = "linux")]
+pub(crate) fn resolve_and_remove_service(system: bool) -> Result<(UninstallTarget, bool)> {
+    resolve_and_remove_service_with(
+        system,
+        use_system_mode,
+        system_service_user_account,
+        stop_and_remove_service,
+    )
+}
+
+/// [`resolve_and_remove_service`] with its unit-file reads and the removal
+/// injected, so the resolve-before-remove order is testable.
+#[cfg(target_os = "linux")]
+fn resolve_and_remove_service_with(
+    system: bool,
+    detect_system_mode: impl FnOnce(bool) -> bool,
+    service_account: impl FnOnce() -> Option<(u32, u32, std::path::PathBuf)>,
+    remove_service: impl FnOnce(bool) -> Result<bool>,
+) -> Result<(UninstallTarget, bool)> {
+    let system_mode = detect_system_mode(system);
+    let system_account = if system_mode { service_account() } else { None };
+    let removed = remove_service(system)?;
+    Ok((
+        UninstallTarget {
+            system_mode,
+            system_account,
+        },
+        removed,
+    ))
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn uninstall_service(system: bool, purge: bool, keep_data: bool) -> Result<()> {
-    // Decided before removal: afterwards the unit file is gone, so neither
-    // auto-detection nor reading `User=` from the system unit would work.
-    let user_mode = !use_system_mode(system);
-    let system_account = if user_mode {
-        None
-    } else {
-        system_service_user_account()
-    };
-    stop_and_remove_service(system)?;
+    let (target, _removed) = resolve_and_remove_service(system)?;
 
     println!("Freenet service uninstalled.");
 
-    if user_mode {
+    if !target.system_mode {
         super::super::url_handler::unregister_for_uninstall();
-    } else if let Some((uid, gid, home)) = system_account {
-        super::super::url_handler::unregister_for_system_uninstall(uid, gid, &home);
+    } else if let Some((uid, gid, home)) = &target.system_account {
+        super::super::url_handler::unregister_for_system_uninstall(*uid, *gid, home);
     }
 
     if super::purge::should_purge(purge, keep_data)? {
-        let system_mode = use_system_mode(system);
-        super::purge::purge_data_dirs(system_mode)?;
+        super::purge::purge_data_dirs(target.purge_home().as_deref())?;
         println!("All Freenet data, config, and logs removed.");
     }
 
@@ -2175,11 +2233,102 @@ pub(super) fn service_logs(error_only: bool) -> Result<()> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{
-        LingerAction, generate_system_service_file, generate_system_service_file_with_memory_max,
-        generate_user_service_file, generate_user_service_file_with_memory_max, linger_action,
-        parse_mem_total_bytes, parse_unit_user, resolve_system_service_username, unit_memory_max,
+        LingerAction, UninstallTarget, generate_system_service_file,
+        generate_system_service_file_with_memory_max, generate_user_service_file,
+        generate_user_service_file_with_memory_max, linger_action, parse_mem_total_bytes,
+        parse_unit_user, resolve_and_remove_service_with, resolve_system_service_username,
+        unit_memory_max,
     };
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+
+    /// Regression: `sudo freenet uninstall --purge` (and `sudo freenet service
+    /// uninstall --purge`) without `--system`, on a system-service install,
+    /// purged root's data dirs instead of the service user's. Both paths let
+    /// the purge decide its mode after the unit file was removed, when
+    /// auto-detection reports user mode. The target must be resolved while the
+    /// unit still exists and must survive its removal.
+    #[test]
+    fn resolve_and_remove_service_decides_before_removing_unit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let unit = tmp.path().join("freenet.service");
+        std::fs::write(&unit, "[Service]\nUser=alice\n").unwrap();
+        let alice = PathBuf::from("/home/alice");
+
+        // Auto-detection as `use_system_mode` does it: system mode iff the
+        // system unit exists (no user unit here) or `--system` was passed.
+        let (target, removed) = resolve_and_remove_service_with(
+            false,
+            |flag| flag || unit.exists(),
+            // Like `system_service_user_account`, readable only while the
+            // unit exists, so a lookup moved after removal yields `None`.
+            || unit.exists().then(|| (1000, 1000, alice.clone())),
+            |_| {
+                std::fs::remove_file(&unit)?;
+                Ok(true)
+            },
+        )
+        .unwrap();
+
+        assert!(removed);
+        assert!(!unit.exists(), "removal must still happen");
+        assert_eq!(
+            target,
+            UninstallTarget {
+                system_mode: true,
+                system_account: Some((1000, 1000, alice.clone())),
+            },
+            "mode and service user must be decided while the unit exists",
+        );
+        assert_eq!(target.purge_home(), Some(alice));
+    }
+
+    /// `--system` with no unit on disk: system mode is kept even though the
+    /// service user cannot be read (so `purge_home` will fall back to
+    /// `SUDO_USER`, not asserted here because it reads the environment); and
+    /// a failed removal is propagated, so the caller never reaches the purge.
+    #[test]
+    fn resolve_and_remove_service_explicit_system_and_removal_error() {
+        let (target, _) =
+            resolve_and_remove_service_with(true, |flag| flag, || None, |_| Ok(false)).unwrap();
+        assert_eq!(
+            target,
+            UninstallTarget {
+                system_mode: true,
+                system_account: None,
+            }
+        );
+
+        let err = resolve_and_remove_service_with(
+            true,
+            |flag| flag,
+            || None,
+            |_| Err(anyhow::anyhow!("Failed to remove service file")),
+        );
+        assert!(err.is_err(), "a removal failure must be returned");
+    }
+
+    /// With no system unit, the target is user mode, the service user is
+    /// never looked up, and the purge falls through to the invoking user's
+    /// own `ProjectDirs`.
+    #[test]
+    fn resolve_and_remove_service_user_mode_purges_own_dirs() {
+        let (target, removed) = resolve_and_remove_service_with(
+            false,
+            |flag| flag,
+            || panic!("user mode must not resolve the system service user"),
+            |_| Ok(false),
+        )
+        .unwrap();
+        assert!(!removed);
+        assert_eq!(
+            target,
+            UninstallTarget {
+                system_mode: false,
+                system_account: None,
+            }
+        );
+        assert_eq!(target.purge_home(), None);
+    }
 
     #[test]
     fn parse_unit_user_extracts_generated_system_user() {

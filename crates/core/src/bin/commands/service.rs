@@ -572,8 +572,8 @@ fn run_wrapper(version: &str) -> Result<()> {
 }
 
 /// Public wrapper for use by the `uninstall` command.
-pub fn purge_data(system_mode: bool) -> Result<()> {
-    purge::purge_data(system_mode)
+pub fn purge_data(home_override: Option<&std::path::Path>) -> Result<()> {
+    purge::purge_data(home_override)
 }
 
 // Re-exports for the `update` command and other callers outside this module.
@@ -586,11 +586,9 @@ pub use linux::generate_system_service_file;
 #[cfg(target_os = "linux")]
 pub use linux::generate_user_service_file;
 #[cfg(target_os = "linux")]
-pub use linux::stop_and_remove_service;
-#[cfg(target_os = "linux")]
 pub(crate) use linux::{
     SYSTEM_UNIT_FILE_MODE, copy_regular_file_nofollow, ensure_regular_file_readable_for_euid,
-    system_service_user_account, use_system_mode, write_regular_file_nofollow,
+    resolve_and_remove_service, write_regular_file_nofollow,
 };
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use linux::{
@@ -3985,6 +3983,38 @@ echo "RC=$?"
                 leaf.display(),
             );
         }
+    }
+
+    /// Pins which home a Linux purge targets once the uninstall target is
+    /// resolved. The resolve-before-remove wiring that feeds it is covered by
+    /// `resolve_and_remove_service_decides_before_removing_unit` in
+    /// `service/linux.rs`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_linux_purge_home_prefers_service_user_home_in_system_mode() {
+        let alice = PathBuf::from("/home/alice");
+        let bob = PathBuf::from("/home/bob");
+
+        // System mode with the unit's service user: that user's home wins,
+        // even over SUDO_USER (the unit's `User=` is what the node ran as).
+        assert_eq!(
+            linux_purge_home(true, Some(&alice), || Some(bob.clone())),
+            Some(alice.clone()),
+        );
+        // System mode, unit gave no user: fall back to SUDO_USER's home.
+        assert_eq!(
+            linux_purge_home(true, None, || Some(bob.clone())),
+            Some(bob.clone()),
+        );
+        // System mode with nothing resolvable: invoking user's ProjectDirs.
+        assert_eq!(linux_purge_home(true, None, || None), None);
+        // User mode never redirects, and never consults SUDO_USER.
+        assert_eq!(
+            linux_purge_home(false, Some(&alice), || panic!(
+                "user-mode purge must not resolve SUDO_USER"
+            )),
+            None,
+        );
     }
 
     // ── Wrapper backoff state machine tests ──
