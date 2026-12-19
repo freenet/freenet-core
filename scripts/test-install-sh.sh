@@ -2090,7 +2090,7 @@ case "$nosd_out" in
     *) fail "setup_service (no systemd): names the detected init system" "got: $nosd_out" ;;
 esac
 case "$nosd_out" in
-    *"FREENET_SUPERVISED=1 $FAKE_SVC_BIN network; s=\$?"*"0|43|130|143) break"*"FREENET_POST_STOP_EXIT_CODE=\$s $FAKE_SVC_BIN update --quiet"*) pass "setup_service (no systemd): shows how to run and update the node by hand" ;;
+    *"FREENET_SUPERVISED=1 $FAKE_SVC_BIN network; s=\$?"*"0|43) break"*"FREENET_POST_STOP_EXIT_CODE=\$s $FAKE_SVC_BIN update --quiet"*) pass "setup_service (no systemd): shows how to run and update the node by hand" ;;
     *) fail "setup_service (no systemd): shows how to run and update the node by hand" "got: $nosd_out" ;;
 esac
 case "$nosd_out" in
@@ -2111,7 +2111,9 @@ if [ "$1" = network ]; then
     n=$(( $(cat "$d/n" 2>/dev/null || echo 0) + 1 ))
     echo "$n" > "$d/n"
     echo "network sup=${FREENET_SUPERVISED:-}" >> "$d/log"
-    case "$n" in 1) exit 42 ;; 2) exit 1 ;; *) exit 43 ;; esac
+    # From the 4th call exit 0 as well, so a loop that stops honouring 43
+    # fails this test (an extra network line) instead of hanging it.
+    case "$n" in 1) exit "${LOOP_FIRST_EXIT:-42}" ;; 2) exit 1 ;; 3) exit 43 ;; *) exit 0 ;; esac
 fi
 echo "update post=${FREENET_POST_STOP_EXIT_CODE:-} $*" >> "$d/log"
 EOF
@@ -2123,6 +2125,29 @@ loop_src=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; warn
 sh -c 'sleep() { :; }; eval "$1"' _ "$loop_src"
 expected=$(printf 'network sup=1\nupdate post=42 update --quiet\nnetwork sup=1\nupdate post=1 update --quiet\nnetwork sup=1')
 check_eq "warn_no_systemd: printed loop updates with the stop status and stops on 43" "$expected" "$(cat "$TEST_TMP/loop bin/log")"
+# A clean exit 0 stops the loop without updating, as the unit skips the
+# updater for 0. A signal that hit only the node (143) is a stop like any
+# other: update and restart, as the unit and nix/freenet-node.sh do.
+for first in 0 143; do
+    rm -f "$TEST_TMP/loop bin/log" "$TEST_TMP/loop bin/n"
+    # shellcheck disable=SC2016
+    LOOP_FIRST_EXIT=$first sh -c 'sleep() { :; }; eval "$1"' _ "$loop_src"
+    case "$first" in
+        0) expected='network sup=1' ;;
+        *) expected=$(printf 'network sup=1\nupdate post=143 update --quiet\nnetwork sup=1\nupdate post=1 update --quiet\nnetwork sup=1') ;;
+    esac
+    check_eq "warn_no_systemd: printed loop on first exit $first" "$expected" "$(cat "$TEST_TMP/loop bin/log")"
+done
+
+# After warn_no_systemd the closing hints must not offer a bare
+# `freenet network`, which would contradict the loop just printed.
+# shellcheck disable=SC2016
+hint_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; check_path() { return 0; }; print_closing_hints /opt/fn 0 1' 2>&1)
+case "$hint_out" in
+    *"freenet network"*|*"run Freenet manually"*) fail "print_closing_hints: no bare manual run after the no-systemd loop" "got: $hint_out" ;;
+    *"127.0.0.1:7509"*) pass "print_closing_hints: no bare manual run after the no-systemd loop" ;;
+    *) fail "print_closing_hints: no bare manual run after the no-systemd loop" "got: $hint_out" ;;
+esac
 
 # systemd booted but systemctl missing from PATH: supported, so say PATH, not
 # "does not use systemd", and do not point at the non-systemd issue.
@@ -2143,6 +2168,8 @@ esac
 
 # main() must decide this BEFORE asking "Set up ... background service? [Y/n]":
 # offering a service the installer cannot create, then failing, is the bug.
+# It must also come before the FREENET_NO_SERVICE branch, whose advice
+# (`service install`) cannot work without systemd.
 # Source check (main() downloads), bounded to main's body.
 nosd_main_body=$(awk '/^main\(\) \{/ { f = 1 } f { print } f && /^\}/ { exit }' "$INSTALL")
 nosd_before_prompt=${nosd_main_body%%Set up Freenet to run as an auto-updating*}
@@ -2151,7 +2178,7 @@ if [ "$nosd_before_prompt" = "$nosd_main_body" ]; then
 else
     # shellcheck disable=SC2016
     case "$nosd_before_prompt" in
-        *'elif [ "$os" = "linux" ] && ! systemd_running ""; then'*'warn_no_systemd "$install_dir/freenet"'*) pass "main: checks for systemd before the service prompt" ;;
+        *'if [ "$os" = "linux" ] && ! systemd_running ""; then'*'warn_no_systemd "$install_dir/freenet"'*'elif [ "${FREENET_NO_SERVICE:-0}" = "1" ]'*) pass "main: checks for systemd before the service prompt" ;;
         *) fail "main: checks for systemd before the service prompt" "no systemd_running/warn_no_systemd guard ahead of the prompt" ;;
     esac
 fi

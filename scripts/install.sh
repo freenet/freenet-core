@@ -1010,9 +1010,11 @@ detect_init_system() {
 # The printed loop follows the same contract as the systemd unit and
 # nix/freenet-node.sh: FREENET_SUPERVISED=1 tells the node a supervisor will
 # apply its update (#4580); exit 0 or 43 (another node already holds the
-# port) stops; any other exit runs `freenet update` with the stop status in
-# FREENET_POST_STOP_EXIT_CODE so crash-loop rollback still works. 130/143
-# (Ctrl-C, kill) also stop, so a hand-run loop can be ended normally.
+# port) stops; any other exit, including a signal that hit only the node, runs
+# `freenet update` with the stop status in FREENET_POST_STOP_EXIT_CODE so
+# crash-loop rollback still works. Ctrl-C at the terminal ends the whole loop.
+# Unlike the unit it has no growing restart delay or start limit: it is a
+# stopgap until #5125 adds real service support.
 # printf, not echo, for lines carrying the path: dash's echo expands
 # backslashes.
 warn_no_systemd() {
@@ -1043,7 +1045,7 @@ warn_no_systemd() {
     echo "  while :; do"
     printf '    FREENET_SUPERVISED=1 %s network; s=$?\n' "$cmd"
     # shellcheck disable=SC2016  # $s is for the user's shell, not ours
-    echo '    case $s in 0|43|130|143) break ;; esac'
+    echo '    case $s in 0|43) break ;; esac'
     # shellcheck disable=SC2016  # $s is for the user's shell, not ours
     printf '    FREENET_POST_STOP_EXIT_CODE=$s %s update --quiet\n' "$cmd"
     echo "    sleep 10"
@@ -1147,6 +1149,10 @@ print_closing_hints() {
     if [ "${2:-0}" = "1" ]; then
         success "Freenet service started. Open http://127.0.0.1:7509/ to see your dashboard."
         echo "  (The dashboard can take a few seconds to come up.)"
+    elif [ "${3:-0}" = "1" ]; then
+        # warn_no_systemd just printed the restart loop; a bare
+        # `freenet network` here would contradict it (#5125).
+        echo "Once running, open http://127.0.0.1:7509/ to view your Freenet dashboard."
     else
         echo "To run Freenet manually instead:"
         printf '  %s network\n' "$freenet_bin"
@@ -1797,14 +1803,19 @@ main() {
     # stdin like `printf 'n\n' | sh install.sh` still reaches the service prompt.
     configure_telemetry "$install_dir/freenet" "$answer_src" "$has_tty"
 
-    if [ "${FREENET_NO_SERVICE:-0}" = "1" ]; then
-        info "FREENET_NO_SERVICE is set: installing without a service."
-        warn_unsupervised "$install_dir/freenet"
-    elif [ "$os" = "linux" ] && ! systemd_running ""; then
+    # Set to 1 when warn_no_systemd printed the hand-run loop.
+    loop_hint_shown=0
+    if [ "$os" = "linux" ] && ! systemd_running ""; then
         # Void (runit), Alpine (OpenRC), Devuan (sysvinit) and similar: the
         # service setup supports only systemd, so do not offer a service that
         # can only fail. Say what was detected and how to run by hand (#5125).
+        # First, so FREENET_NO_SERVICE=1 here also gets this advice rather
+        # than warn_unsupervised's `service install` commands, which would fail.
         warn_no_systemd "$install_dir/freenet" "$(detect_init_system "")"
+        loop_hint_shown=1
+    elif [ "${FREENET_NO_SERVICE:-0}" = "1" ]; then
+        info "FREENET_NO_SERVICE is set: installing without a service."
+        warn_unsupervised "$install_dir/freenet"
     else
         echo ""
         decline=0
@@ -1834,7 +1845,7 @@ main() {
         fi
     fi
 
-    print_closing_hints "$install_dir" "$freenet_running"
+    print_closing_hints "$install_dir" "$freenet_running" "$loop_hint_shown"
     echo ""
     echo "For more information, visit: https://freenet.org"
 }
