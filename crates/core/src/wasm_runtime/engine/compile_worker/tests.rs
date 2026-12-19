@@ -1548,17 +1548,27 @@ mod process {
     /// jemalloc, a pool thread starting after `RLIMIT_DATA` is installed sets
     /// up its own allocator state, and when that `mmap` fails jemalloc
     /// dereferences NULL: the worker dies with `SIGSEGV` and no stderr, so a
-    /// four-thread worker under a cap near its startup footprint is `Crashed`
-    /// whatever the module (also with the node's `narenas:4`). Measured on an 8-core host at 88075dc2d, 3 runs per
-    /// cell: with four threads, jemalloc crashed at 24, 28 and 32 MiB and glibc
-    /// never did; with one thread neither ever crashed, the small module was
-    /// accepted from 24 MiB (jemalloc) and 16 MiB (glibc), and the delegate was
-    /// `OverMemory` up to 48 MiB (jemalloc) and 36 MiB (glibc, accepted from 40).
-    /// 32 MiB sits 8 MiB from both edges.
+    /// four-thread worker under a cap just above its startup footprint is
+    /// `Crashed` whatever the module (also with the node's `narenas:4`).
+    /// Measured on an 8-core host at 88075dc2d, 3 runs per cell: with four
+    /// threads, jemalloc crashed at 24, 28 and 32 MiB and glibc never did;
+    /// with one thread neither ever crashed, the small module was accepted
+    /// from 24 MiB (jemalloc) and 16 MiB (glibc), and the delegate was
+    /// `OverMemory` up to 48 MiB (jemalloc) and 36 MiB (glibc, accepted at 40;
+    /// 40 to 44 MiB on the 16-core host above). 32 MiB sits 8 MiB above the
+    /// jemalloc start and 4 to 8 MiB below the glibc need.
+    ///
+    /// What this gives up: a real compile running out of memory across
+    /// several pool threads (the #6757 glibc TLS-destructor abort) is no
+    /// longer exercised here. It was only ever reached when the scheduler ran
+    /// several threads at once, and its classification stays pinned by the
+    /// stderr table in `supervisor::tests` and by the four-thread `burst` fault.
     ///
     /// The production worker is the node binary, on jemalloc with its own
-    /// `malloc_conf`, under data caps of at least 624 MiB, so its pool has long
-    /// started before such a cap can bind.
+    /// `malloc_conf`. Its pool also starts under the cap, but the cap is at
+    /// least 624 MiB, far above the cost of starting a thread, and
+    /// `tests/compile_worker_binary.rs` runs that binary on the delegate at
+    /// the production caps.
     #[test]
     fn the_bundled_chat_delegate_under_a_tight_data_cap_is_over_memory_not_a_crash() {
         const CAP: u64 = 32 * MIB;
