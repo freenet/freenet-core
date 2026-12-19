@@ -1,8 +1,9 @@
 //! What a QUIC path delivers reaches the connection's `recv` as UDP's messages
 //! do (#5940 e5b-4). A real path on `VirtualTime`, built on the connection's
 //! budget and channels, with a raw test peer on the other end, so a test can send
-//! what a node would not. The connection itself runs on `RealTime`, which barely moves
-//! here, so its idle timers do not fire and an age limit is not reached.
+//! what a node would not. The connection itself runs on `RealTime` with tokio's clock
+//! paused ([`frozen_single`]), so it does not move: its idle timers do not fire and
+//! an age limit is not reached.
 
 use std::time::Duration;
 
@@ -92,14 +93,25 @@ impl DataPath {
     }
 }
 
+/// Claim a stream that is already registered. `claim_or_wait`'s own limit
+/// runs on tokio's clock, which is frozen under this rig ([`frozen_single`]),
+/// so the wait is bounded in turns instead, as [`Rig::recv_soon`] does.
 async fn claim(
     rig: (&Arc<OrphanStreamRegistry>, SocketAddr),
     id: StreamId,
 ) -> crate::transport::IncomingStream {
-    rig.0
-        .claim_or_wait(rig.1, id, Duration::from_secs(1))
-        .await
-        .expect("the stream was registered")
+    let turns = async {
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        claimed = rig.0.claim_or_wait(rig.1, id, Duration::from_secs(1)) => {
+            claimed.expect("the stream was registered")
+        }
+        () = turns => panic!("the stream was not registered"),
+    }
 }
 
 fn run<F, Fut>(network: &'static str, limits: QuicPathLimits, test: F)
@@ -108,7 +120,7 @@ where
     Fut: Future<Output = ()> + Send + 'static,
 {
     run_bounded(move || async move {
-        let mut e = single(CAPABLE);
+        let mut e = frozen_single();
         let (data, inbox) = data_channels();
         e.conn.attach_quic_inbox(inbox);
         let registry = Arc::new(OrphanStreamRegistry::new());
@@ -141,6 +153,10 @@ fn a_short_and_a_stream_on_a_path_arrive_as_the_udp_ones_do() {
                 )
             };
             let before = clocks(&rig.e);
+            // Tokio's clock is paused under this rig, so move it: a delivery
+            // that stamped a UDP clock now would then change it.
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert!(rig.e.clock.now_nanos() > before.0.max(before.1));
             rig.path.send_short(b"hello").await;
             assert_eq!(rig.e.conn.recv().await.unwrap(), b"hello");
             assert_eq!(rig.budget(), (0, 0), "released at once");
@@ -692,14 +708,42 @@ fn quic_pre_announcement_budget_refusal_wakes_claim_waiter_with_refused() {
                 1,
                 "premise: QUIC path refused the stream on budget"
             );
-            let res = tokio::time::timeout(Duration::from_secs(1), waiter)
-                .await
-                .expect("waiter must wake immediately on QUIC budget refusal, not stall 60s")
-                .expect("waiter task join");
+            // Bounded in turns: tokio's clock is frozen under this rig, so a
+            // tokio timeout here could never fire.
+            let turns = async {
+                for _ in 0..64 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            let mut waiter = waiter;
+            let res = tokio::select! {
+                biased;
+                joined = &mut waiter => joined.expect("waiter task join"),
+                () = turns => {
+                    panic!("waiter must wake immediately on QUIC budget refusal, not stall 60s")
+                }
+            };
             assert!(
                 matches!(res, Err(OrphanStreamError::Refused)),
                 "QUIC pre-announcement budget refusal must wake waiter with Refused, got {res:?}"
             );
+        },
+    );
+}
+
+/// The connection's `RealTime` does not move under this rig (#6804): a stall
+/// of the test thread, here a blocking sleep, passes no time on it, so none of
+/// its timers (retransmission, acks, idle) can come due because the machine
+/// is loaded.
+#[test]
+fn the_connections_clock_does_not_move_when_the_test_thread_stalls() {
+    run(
+        "quic-data-frozen-clock",
+        QuicPathLimits::DEFAULT,
+        |rig| async move {
+            let before = rig.e.clock.now_nanos();
+            std::thread::sleep(Duration::from_millis(20));
+            assert_eq!(rig.e.clock.now_nanos(), before);
         },
     );
 }

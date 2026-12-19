@@ -1,8 +1,9 @@
 //! A connection's data on a QUIC path, and what goes on UDP when the path cannot
 //! take it (#5940 e5b-6). A real path on `VirtualTime` and a real connection, with
 //! the route the session would hand it. The peer is a path of its own, read
-//! directly, and UDP is the connection's wire. The connection runs on `RealTime`,
-//! which barely moves here, so only the path's deadlines come due.
+//! directly, and UDP is the connection's wire. The connection runs on `RealTime`
+//! with tokio's clock paused ([`frozen_single`]), so it does not move and only the
+//! path's deadlines come due.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -176,7 +177,7 @@ fn run_with<F, Fut>(
     Fut: Future<Output = ()> + Send + 'static,
 {
     run_bounded(move || async move {
-        let mut e = single(CAPABLE);
+        let mut e = frozen_single();
         let (data, inbox) = data_channels();
         e.conn.attach_quic_inbox(inbox);
         let path = data_path_to(
@@ -1512,7 +1513,7 @@ fn a_session_in_shadow_sends_everything_on_udp() {
     use crate::transport::quic::upgrade::driver::tests::shadow_path;
     crate::transport::quic::upgrade::driver::tests::run_bounded(|| async move {
         let shadow = shadow_path("quic-send-inert").await;
-        let mut e = single(CAPABLE);
+        let mut e = frozen_single();
         let path = Arc::clone(&shadow.path);
         let time = shadow.time.clone();
         let test = async move {
@@ -1537,7 +1538,8 @@ fn a_session_in_shadow_sends_everything_on_udp() {
                     None,
                 )
                 .await;
-            // The UDP stream tasks run on the connection's clock, which is real.
+            // The UDP stream tasks run on the connection's clock, which is
+            // paused here: they need turns, not time.
             for _ in 0..200 {
                 tokio::task::yield_now().await;
             }
@@ -2847,6 +2849,23 @@ fn stream_zstd_delivers_on_quic_and_falls_back_uncompressed_to_udp() {
                     "stalled QUIC path must not receive the stream"
                 );
             }
+        },
+    );
+}
+
+/// The connection's `RealTime` does not move under this rig (#6804): a stall
+/// of the test thread, here a blocking sleep, passes no time on it, so none of
+/// its timers (retransmission, acks, idle) can come due because the machine
+/// is loaded.
+#[test]
+fn the_connections_clock_does_not_move_when_the_test_thread_stalls() {
+    run(
+        "quic-send-frozen-clock",
+        QuicPathLimits::DEFAULT,
+        |rig| async move {
+            let before = rig.e.clock.now_nanos();
+            std::thread::sleep(Duration::from_millis(20));
+            assert_eq!(rig.e.clock.now_nanos(), before);
         },
     );
 }

@@ -2,7 +2,10 @@
 //! cancellation-safe `recv()` timers (#5795).
 //!
 //! All tests run on a paused tokio clock with `RealTime`, so the keepalive
-//! task is live (as in production) and timing is deterministic.
+//! task is live (as in production) and timing is deterministic. The
+//! `quic_send` and `quic_data` rigs pause it too ([`frozen_single`]), but
+//! there nothing advances it: a tokio timer or timeout in those tests never
+//! fires, so they bound waits in turns or on the path's `VirtualTime`.
 
 use aes_gcm::KeyInit;
 use bytes::Bytes;
@@ -189,6 +192,27 @@ fn addr(port: u16) -> SocketAddr {
 /// A single connection end facing a remote of the given version.
 fn single(remote_version: Option<(u8, u8, u16)>) -> End {
     end(addr(1), addr(2), random_key(), random_key(), remote_version)
+}
+
+/// A capable connection end for a test that drives a QUIC path on
+/// `VirtualTime` (`quic_send`, `quic_data`), with tokio's clock paused first.
+///
+/// The end runs on `RealTime`, which reads tokio's clock. Those tests run on
+/// a real-clock runtime (`run_bounded`) and count on `RealTime` not moving,
+/// so that only the path's virtual deadlines come due. On the real clock a
+/// stall of the test thread longer than the UDP retransmission timeout (a
+/// loaded machine) let the end resend unacknowledged fragments, and a test
+/// counting the bytes UDP carried saw them twice (#6804). Paused, the clock
+/// only moves when the runtime has nothing to run, which `drive`'s loop never
+/// allows. Call it inside the runtime, once per test.
+///
+/// The flip side: no tokio timer or timeout fires in such a test (a
+/// `tokio::time::timeout`, `claim_or_wait`'s limit, a `RealTime` sleep).
+/// Bound a wait in turns or on the path's `VirtualTime` instead, or a
+/// regression hangs until `bounded`'s real-time watchdog.
+fn frozen_single() -> End {
+    tokio::time::pause();
+    single(CAPABLE)
 }
 
 const CAPABLE: Option<(u8, u8, u16)> = Some(UNTRACKED_ACK_NOOP_MIN_VERSION);
