@@ -572,8 +572,8 @@ fn run_wrapper(version: &str) -> Result<()> {
 }
 
 /// Public wrapper for use by the `uninstall` command.
-pub fn purge_data(system_mode: bool, service_home: Option<&std::path::Path>) -> Result<()> {
-    purge::purge_data(system_mode, service_home)
+pub fn purge_data(home_override: Option<&std::path::Path>) -> Result<()> {
+    purge::purge_data(home_override)
 }
 
 // Re-exports for the `update` command and other callers outside this module.
@@ -586,11 +586,9 @@ pub use linux::generate_system_service_file;
 #[cfg(target_os = "linux")]
 pub use linux::generate_user_service_file;
 #[cfg(target_os = "linux")]
-pub use linux::stop_and_remove_service;
-#[cfg(target_os = "linux")]
 pub(crate) use linux::{
     SYSTEM_UNIT_FILE_MODE, copy_regular_file_nofollow, ensure_regular_file_readable_for_euid,
-    system_service_user_account, use_system_mode, write_regular_file_nofollow,
+    resolve_and_remove_service, write_regular_file_nofollow,
 };
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use linux::{
@@ -3987,15 +3985,10 @@ echo "RC=$?"
         }
     }
 
-    /// Pins which home a Linux purge targets once the caller has decided the
-    /// mode. Context: `sudo freenet uninstall --purge` without `--system`, on a
-    /// system-service install, purged root's data dirs instead of the service
-    /// user's, because both uninstall paths purged with a mode that no longer
-    /// saw the (already removed) unit. That wiring lives in the callers
-    /// (`UninstallCommand::run`, linux `uninstall_service`), which read
-    /// `/etc/systemd/system` and so are not unit-testable here; it was checked
-    /// end to end in a container (see the PR). This test covers only the
-    /// resolution order the callers rely on.
+    /// Pins which home a Linux purge targets once the uninstall target is
+    /// resolved. The resolve-before-remove wiring that feeds it is covered by
+    /// `resolve_and_remove_service_decides_before_removing_unit` in
+    /// `service/linux.rs`.
     #[cfg(target_os = "linux")]
     #[test]
     fn test_linux_purge_home_prefers_service_user_home_in_system_mode() {

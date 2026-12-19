@@ -125,7 +125,7 @@ pub(super) fn uninstall_service(system: bool, purge: bool, keep_data: bool) -> R
     super::super::url_handler::unregister_for_uninstall();
 
     if super::purge::should_purge(purge, keep_data)? {
-        super::purge::purge_data_dirs(false, None)?;
+        super::purge::purge_data_dirs(None)?;
         println!("All Freenet data, config, and logs removed.");
     }
 

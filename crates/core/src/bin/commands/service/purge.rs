@@ -3,8 +3,6 @@ use directories::ProjectDirs;
 use freenet::tracing::tracer::get_log_dir;
 use std::path::{Path, PathBuf};
 
-#[cfg(target_os = "linux")]
-use super::linux::home_dir_for_user;
 #[cfg(unix)]
 use super::wrapper::log_wrapper_event;
 
@@ -249,35 +247,22 @@ pub(super) fn remove_dir_if_empty(path: &Path) {
 }
 
 /// Public wrapper for use by the `uninstall` command.
-pub fn purge_data(system_mode: bool, service_home: Option<&Path>) -> Result<()> {
-    purge_data_dirs(system_mode, service_home)
+pub fn purge_data(home_override: Option<&Path>) -> Result<()> {
+    purge_data_dirs(home_override)
 }
 
 /// Remove Freenet data, config, cache, and log directories.
 ///
-/// When `system_mode` is true on Linux, purges the service user's directories
-/// rather than the invoking user's (root's, under `sudo`). `service_home` is
-/// that user's home as resolved from the system unit's `User=` BEFORE the unit
-/// was removed; callers must pass the system mode they decided before removal
-/// too, because auto-detection reads the unit file and so reports user mode
-/// once it is gone. Without a `service_home`, falls back to `SUDO_USER`.
-pub(super) fn purge_data_dirs(
-    #[allow(unused_variables)] system_mode: bool,
-    #[allow(unused_variables)] service_home: Option<&Path>,
-) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    let home_override = linux_purge_home(system_mode, service_home, || {
-        std::env::var("SUDO_USER")
-            .ok()
-            .map(|u| home_dir_for_user(&u))
-    });
-    #[cfg(not(target_os = "linux"))]
-    let home_override: Option<std::path::PathBuf> = None;
-
+/// `home_override` is the Linux system-service user's home, whose XDG dirs are
+/// removed instead of the invoking user's (root's, under `sudo`). Linux callers
+/// get it from `UninstallTarget::purge_home`, resolved before the unit file was
+/// removed; `None` (always, off Linux) purges the invoking user's
+/// `ProjectDirs`.
+pub(super) fn purge_data_dirs(home_override: Option<&Path>) -> Result<()> {
     // If we have a home override (system mode on Linux), purge the service
     // user's XDG dirs via the manually-constructed paths. Otherwise use
     // ProjectDirs, which resolves from the current user.
-    if let Some(ref home) = home_override {
+    if let Some(home) = home_override {
         for (label, dir) in linux_system_purge_dirs(home) {
             remove_if_exists(label, &dir)?;
         }
