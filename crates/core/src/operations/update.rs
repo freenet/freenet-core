@@ -407,19 +407,6 @@ impl OpManager {
         })
     }
 
-    /// Shorten the auto-fetch cooldown for `key` so it ends
-    /// [`ORIGINATOR_REFETCH_FLOOR_MS`] from now, if the slot is still the one
-    /// taken at `claimed_at_ms` (#5809). Called after an originator fetch
-    /// delivered the contract AND the client's update applied: the 5-minute
-    /// cooldown throttles a contract this node cannot get, and this one it
-    /// got. The floor keeps a minimum gap between fetches of one contract, so
-    /// a gateway that keeps evicting it costs at most one fetch (and one
-    /// hosting admission) per floor, not one per client UPDATE. A slot
-    /// re-taken since (a later claim after expiry) is left alone.
-    ///
-    /// Stamps are milliseconds, so two claims in the same millisecond would
-    /// match; a claim can only re-take the slot after the cooldown has run,
-    /// which a stamp from the same millisecond cannot have.
     /// Settle the cooldown of an originator fetch once the client's update has
     /// been re-applied (#5809). Only an applied update shortens it to the
     /// floor; a failed re-apply (the copy was evicted again first) keeps the
@@ -436,6 +423,19 @@ impl OpManager {
         }
     }
 
+    /// Shorten the auto-fetch cooldown for `key` so it ends
+    /// [`ORIGINATOR_REFETCH_FLOOR_MS`] from now, if the slot is still the one
+    /// taken at `claimed_at_ms` (#5809). Called after an originator fetch
+    /// delivered the contract AND the client's update applied: the 5-minute
+    /// cooldown throttles a contract this node cannot get, and this one it
+    /// got. The floor keeps a minimum gap between fetches of one contract, so
+    /// a gateway that keeps evicting it costs at most one fetch (and one
+    /// hosting admission) per floor, not one per client UPDATE. A slot
+    /// re-taken since (a later claim after expiry) is left alone.
+    ///
+    /// Stamps are milliseconds, so two claims in the same millisecond would
+    /// match; a claim can only re-take the slot after the cooldown has run,
+    /// which a stamp from the same millisecond cannot have.
     pub(crate) fn shorten_auto_fetch_cooldown(&self, key: &ContractKey, claimed_at_ms: u64) {
         let now_ms = crate::config::GlobalSimulationTime::read_time_ms();
         // A stamp at this value makes the slot expire ORIGINATOR_REFETCH_FLOOR_MS from now.

@@ -9857,12 +9857,14 @@ mod tests {
             "finish_originator_fetch must get the key, the claim stamp and whether \
              the re-apply succeeded: {args}"
         );
-        let forwarded = ok_arm
-            .rfind("reapplied")
-            .expect("the re-applied result is the arm's value");
         assert!(
-            shorten < forwarded,
-            "a re-applied result must flow into the normal forward path"
+            !args.contains("!reapplied"),
+            "only a successful re-apply may shorten the cooldown: {args}"
+        );
+        let after_call = &ok_arm[shorten + args.len() + 2..];
+        assert!(
+            after_call.trim_start().starts_with("reapplied\n"),
+            "a re-applied result must flow into the normal forward path: {after_call}"
         );
         assert!(
             !arm_body.contains("op_manager.try_auto_fetch_contract("),
