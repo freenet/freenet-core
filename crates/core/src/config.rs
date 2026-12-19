@@ -1063,7 +1063,7 @@ impl ConfigArgs {
             let (config, data, is_temp_dir) = {
                 match ConfigPathsArgs::default_dirs(self.id.as_deref())? {
                     Either::Left(defaults) => (
-                        defaults.config_local_dir().to_path_buf(),
+                        default_config_dir_for(&defaults),
                         defaults.data_local_dir().to_path_buf(),
                         false,
                     ),
@@ -2488,6 +2488,43 @@ fn read_pending_telemetry_preference(config_dir: &Path) -> Option<(bool, bool)> 
         .and_then(toml::Value::as_bool)
         .unwrap_or(false);
     Some((enabled, prompted))
+}
+
+/// Default directory of the node's `config.toml` when no `--config-dir` is
+/// given: `ProjectDirs::config_local_dir`. On Windows that is Local AppData
+/// (`%LOCALAPPDATA%\The Freenet Project Inc\Freenet\config`), not the
+/// Roaming `config_dir`; on Linux and macOS the two are the same directory.
+/// Shared by the node (`ConfigArgs::build`) and `ConfigPathsArgs::build` so
+/// the CLI and the node cannot disagree about where config lives.
+pub fn default_config_dir_for(dirs: &ProjectDirs) -> PathBuf {
+    dirs.config_local_dir().to_path_buf()
+}
+
+/// The Roaming config directory that CLI commands (`service disable`,
+/// `set-telemetry-preference`, ...) wrote to on Windows before they were
+/// aligned with the node, if `config_dir` is the default config directory and
+/// the Roaming one differs from it. Only for reading or clearing files an
+/// older CLI left there; the node never reads it.
+pub fn legacy_cli_config_dir(config_dir: &Path) -> Option<PathBuf> {
+    let dirs = ProjectDirs::from(QUALIFIER, ORGANIZATION, APPLICATION)?;
+    legacy_cli_config_dir_from(config_dir, dirs.config_local_dir(), dirs.config_dir())
+}
+
+/// [`legacy_cli_config_dir`] with the two default directories passed in.
+pub fn legacy_cli_config_dir_from(
+    config_dir: &Path,
+    default_local: &Path,
+    legacy_roaming: &Path,
+) -> Option<PathBuf> {
+    (config_dir == default_local && legacy_roaming != default_local)
+        .then(|| legacy_roaming.to_path_buf())
+}
+
+/// [`is_telemetry_prompted`] in `config_dir`, or else in `legacy_dir` (see
+/// [`legacy_cli_config_dir`]), so an answer an older CLI saved in Roaming
+/// AppData on Windows still counts and the installer does not ask again.
+pub fn is_telemetry_prompted_with_legacy(config_dir: &Path, legacy_dir: Option<&Path>) -> bool {
+    is_telemetry_prompted(config_dir) || legacy_dir.is_some_and(is_telemetry_prompted)
 }
 
 /// Return whether the user has already answered or dismissed the telemetry
@@ -7240,7 +7277,14 @@ impl ConfigPathsArgs {
                 let Either::Left(defaults) = default_dirs else {
                     unreachable!("default_dirs should return Left if config_dir is None and id is not set for temp dir")
                 };
-                Ok(defaults.config_dir().to_path_buf())
+                // The directory the node itself reads and writes config.toml
+                // in (`ConfigArgs::build`). This path is taken by CLI commands
+                // with no `--config-dir`: `service status/disable/enable`,
+                // `service report` and `set-telemetry-preference`. They used
+                // `config_dir()`, which on Windows is Roaming AppData, so a
+                // disable marker or telemetry choice landed where the node
+                // never looks. Identical on Linux and macOS.
+                Ok(default_config_dir_for(&defaults))
             })?;
 
         let log_dir = self.log_dir.or_else(get_log_dir);

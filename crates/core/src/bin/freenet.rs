@@ -3126,7 +3126,8 @@ fn freenet_main() -> anyhow::Result<()> {
                     .config_dir(),
             };
             if check_prompted {
-                if freenet::config::is_telemetry_prompted(&dir) {
+                let legacy = freenet::config::legacy_cli_config_dir(&dir);
+                if freenet::config::is_telemetry_prompted_with_legacy(&dir, legacy.as_deref()) {
                     return Ok(());
                 }
                 std::process::exit(1);
