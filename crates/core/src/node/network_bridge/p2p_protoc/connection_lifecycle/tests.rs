@@ -6248,6 +6248,10 @@ struct OneAddressJoin {
     evicted_by_all: u64,
     /// The most evictions any one joiner took at the gateway.
     most_evictions_of_one_joiner: u64,
+    /// Direct connections refused at `max_connections`, summed over the
+    /// non-gateway nodes: relays turning away a late joiner's CONNECT because
+    /// their ring is full, the saturated shape's own signature.
+    refused_at_max_by_peers: u64,
     /// Virtual time until every node had a ring connection, if it happened.
     joined_after: Option<Duration>,
     /// Nodes with no ring connection at the end.
@@ -6335,6 +6339,12 @@ fn join_behind_one_address(
             .map(|ring| ring.connection_manager.transient_evictions())
             .sum(),
         most_evictions_of_one_joiner: cm.max_transient_evictions_of_one_victim(),
+        refused_at_max_by_peers: result
+            .node_rings
+            .iter()
+            .filter(|(label, _)| !label.is_gateway())
+            .map(|(_, ring)| ring.connection_manager.refused_at_max_connections())
+            .sum(),
         joined_after: result
             .join_convergence
             .as_ref()
@@ -8475,6 +8485,21 @@ fn join_time_budget(nodes: usize, budget: usize) -> Duration {
 /// runs. Measured on main d2b157cea with the gateway version probe at its
 /// production interval (#6626), each test under its own network name as it
 /// runs now.
+/// The fewest CONNECTs the non-gateway peers must refuse at
+/// `max_connections` for a run to count as the saturated shape (#6744).
+///
+/// Join time and evictions do not tell the shapes apart over UDP (the gateway
+/// paces one address group through its restart ramp, and unsaturated runs
+/// evict too), but refusals at the cap do. Measured on main 88075dc2d in the
+/// CI unit build, summed over the 24 joiners until every node joined: at
+/// max_connections 10, seeds 1 to 5 refused 5,806 to 14,732 over UDP gateway
+/// joins and 4,931 to 8,790 over native ones; at max_connections 20 (room for
+/// everyone) the same seeds refused 137 to 221 over UDP in 60 to 70 s, and
+/// 78 to 155 natively in 10 s. 1,000 sits about five times from each side.
+/// `udp_gateway_joins_with_room_stay_below_the_saturation_refusal_floor` pins
+/// the unsaturated side.
+const SATURATION_REFUSALS_AT_MAX: u64 = 1_000;
+
 fn joiners_behind_one_address_recover_from_saturation(
     name: &'static str,
     seeds: &[u64],
@@ -8490,6 +8515,13 @@ fn joiners_behind_one_address_recover_from_saturation(
             assert!(
                 run.evicted > 0,
                 "[{name} seed {seed}] the gateway's transient budget was never reached (no eviction)"
+            );
+            assert!(
+                run.refused_at_max_by_peers >= SATURATION_REFUSALS_AT_MAX,
+                "[{name} seed {seed}] premise: relays at max_connections refuse late joiners' \
+                 CONNECTs, but the peers refused only {} (floor {SATURATION_REFUSALS_AT_MAX}); \
+                 this is not the saturated shape",
+                run.refused_at_max_by_peers
             );
             let Some(joined_after) = run.joined_after else {
                 panic!(
@@ -8596,8 +8628,10 @@ saturation_native_test! {
 /// During the restart ramp the gateway caps each address group at half of
 /// each ramp window, so joiners behind one address are paced and saturation
 /// no longer shows as a slower join. The test does not assert a join time
-/// beyond the budget; what keeps a run from being vacuous is that every seed
-/// must evict (`evicted > 0`, checked per run).
+/// beyond the budget. What keeps a run from being vacuous is the saturation
+/// signal itself: every seed must evict (`evicted > 0`) and its relays must
+/// refuse at least [`SATURATION_REFUSALS_AT_MAX`] CONNECTs at
+/// `max_connections` (#6744).
 #[test]
 fn joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins() {
     joiners_behind_one_address_recover_from_saturation(
@@ -8608,6 +8642,36 @@ fn joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins() {
         Some(20),
         4,
     );
+}
+
+/// The control for [`SATURATION_REFUSALS_AT_MAX`]: the same UDP gateway joins
+/// with room for every peer (max_connections 20) stay below the floor, so the
+/// floor separates the saturated shape from one that merely evicts.
+#[test]
+fn udp_gateway_joins_with_room_stay_below_the_saturation_refusal_floor() {
+    for seed in 1..=5 {
+        let run = join_behind_one_address(
+            "one-address-room-udp-gw",
+            seed,
+            24,
+            8,
+            20,
+            true,
+            join_time_budget(24, 8),
+        );
+        assert!(
+            run.joined_after.is_some(),
+            "[seed {seed}] not every node joined; never joined by the end: {:?}",
+            run.unconnected
+        );
+        assert!(
+            run.refused_at_max_by_peers < SATURATION_REFUSALS_AT_MAX,
+            "[seed {seed}] with room for every peer the relays refused {} CONNECTs at \
+             max_connections (floor {SATURATION_REFUSALS_AT_MAX}); the floor no longer \
+             separates the saturated shape",
+            run.refused_at_max_by_peers
+        );
+    }
 }
 
 /// Native gateway joins with a short gateway version probe interval (10 s)
