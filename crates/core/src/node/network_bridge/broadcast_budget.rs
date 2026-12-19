@@ -28,11 +28,14 @@
 //!   the leg's real wire bytes in full, so an oversize leg closes the fast
 //!   path until repaid; anything beyond `SMALL_LEG_BYTES` (a larger state
 //!   substituted at send time, a large summary) is also charged to the main
-//!   bucket so it is paced like any large leg. Over any window of `t` seconds a contract
-//!   therefore sends at most `burst + rate x t` bytes this way plus one leg,
-//!   the same one-leg overshoot the main bucket already allows. A leg within
-//!   `SMALL_LEG_BYTES` on the wire never touches the main bucket, so large
-//!   legs are paced exactly as before.
+//!   bucket so it is paced like any large leg. Over any window of `t`
+//!   seconds a contract therefore sends at most `burst + rate x t` bytes this
+//!   way plus one leg. That leg is normally small, but a state written after
+//!   admission and substituted at send time can make it a full state: it is
+//!   charged after the fact, and both clamps sit at `-MAX_DEBT_BYTES`, so
+//!   this can happen once per repayment of the allowance (up to about 28 h
+//!   for a maximum-size state). A leg within `SMALL_LEG_BYTES` on the wire
+//!   never touches the main bucket, so large legs are paced exactly as before.
 //!   Without it, a tombstone queued behind one 5 MB leg on a 100 KB/s relay
 //!   waited out the whole debt, about 20 minutes.
 //! - When a contract has spent over half its burst (`tokens < burst / 2`) or
@@ -172,20 +175,24 @@ pub(crate) const SMALL_LEG_BYTES: usize = 4 * 1024;
 
 /// Burst of the per-contract small-leg allowance: sixteen maximum-size small
 /// legs, enough to fan a tombstone or a small state out to a relay's
-/// co-hosts at once even with a wide fan-out list on each leg. Negligible
-/// next to the main bucket's burst (at least 2 MiB).
+/// co-hosts at once even with a wide fan-out list on each leg. Small next to
+/// the main bucket's burst (at least `512 s x rate`: 256 KiB at the lowest
+/// rate, 2 MiB from the usual 4 KiB/s floor).
 pub(crate) const SMALL_LEG_BURST_BYTES: f64 = 64.0 * 1024.0;
 
 /// Refill rate of the per-contract small-leg allowance. This bounds what a
 /// contract that keeps itself in debt can send through the fast path: at
 /// most `SMALL_LEG_BURST_BYTES + SMALL_LEG_RATE_BYTES_PER_SEC x t` bytes over
 /// any window of `t` seconds (plus one leg), on top of its main-bucket
-/// pacing: an eighth of the usual 4 KiB/s floor, and at most double the rate
+/// pacing: an eighth of the usual 4 KiB/s floor, and equal to the main rate
 /// of a node capped so low that its per-contract rate sits at
-/// [`MIN_CONTRACT_BUDGET_BYTES_PER_SEC`]. The bound is per contract per node,
-/// like the main bucket: if every one of the `MAX_TRACKED` contracts were in
-/// debt and sending small states the aggregate could reach about 2 MiB/s,
-/// which the node's own egress cap still bounds.
+/// [`MIN_CONTRACT_BUDGET_BYTES_PER_SEC`] (so at most doubling that contract's
+/// combined rate). The bound is per contract per node, like the main bucket:
+/// if every one of the `MAX_TRACKED` contracts were in debt and sending small
+/// states the aggregate could reach about 2 MiB/s after a one-off 256 MiB of
+/// bursts (each contract must first spend its own main burst to get into
+/// debt), which the node's own egress cap still bounds. A contract that moves
+/// from the overflow bucket to its own bucket can use both allowances once.
 pub(crate) const SMALL_LEG_RATE_BYTES_PER_SEC: f64 = 512.0;
 
 /// Cap on the sleep duration returned to `drain_lane` for a paced contract.
