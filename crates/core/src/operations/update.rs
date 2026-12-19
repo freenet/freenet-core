@@ -301,6 +301,13 @@ pub(crate) struct UpdateExecution {
 /// transient routing failure.
 pub(crate) const CONTRACT_FETCH_COOLDOWN_MS: u64 = 300_000;
 
+/// The shortest gap between two originator fetches of one contract once a
+/// fetch has delivered it and the client's update applied (#5809, see
+/// [`OpManager::shorten_auto_fetch_cooldown`]). On gw1, 87 of the 88 client
+/// UPDATEs the full cooldown would have refused came more than 30 s after the
+/// previous fetch.
+pub(crate) const ORIGINATOR_REFETCH_FLOOR_MS: u64 = 30_000;
+
 /// An originator auto-fetch that was started (#5809): its outcome, and the
 /// time its cooldown slot was taken, so a fetch that delivers the contract
 /// can release the slot it holds.
@@ -398,20 +405,36 @@ impl OpManager {
         })
     }
 
-    /// Release the auto-fetch cooldown for `key` if it is still the one taken
-    /// at `claimed_at_ms` (#5809). Called after an originator fetch delivered
-    /// the contract: the cooldown throttles repeated fetches of a contract
-    /// this node cannot get, and this one it got. A slot re-taken since (a
-    /// later claim after expiry) is left alone.
-    pub(crate) fn release_auto_fetch_cooldown(&self, key: &ContractKey, claimed_at_ms: u64) {
-        self.pending_contract_fetches
-            .remove_if(key.id(), |_, taken_at| *taken_at == claimed_at_ms);
+    /// Shorten the auto-fetch cooldown for `key` so it ends
+    /// [`ORIGINATOR_REFETCH_FLOOR_MS`] from now, if the slot is still the one
+    /// taken at `claimed_at_ms` (#5809). Called after an originator fetch
+    /// delivered the contract AND the client's update applied: the 5-minute
+    /// cooldown throttles a contract this node cannot get, and this one it
+    /// got. The floor keeps a minimum gap between fetches of one contract, so
+    /// a gateway that keeps evicting it costs at most one fetch (and one
+    /// hosting admission) per floor, not one per client UPDATE. A slot
+    /// re-taken since (a later claim after expiry) is left alone.
+    ///
+    /// Stamps are milliseconds, so two claims in the same millisecond would
+    /// match; a claim can only re-take the slot after the cooldown has run,
+    /// which a stamp from the same millisecond cannot have.
+    pub(crate) fn shorten_auto_fetch_cooldown(&self, key: &ContractKey, claimed_at_ms: u64) {
+        let now_ms = crate::config::GlobalSimulationTime::read_time_ms();
+        // A stamp at this value makes the slot expire ORIGINATOR_REFETCH_FLOOR_MS from now.
+        let shortened =
+            now_ms.saturating_sub(CONTRACT_FETCH_COOLDOWN_MS - ORIGINATOR_REFETCH_FLOOR_MS);
+        if let Some(mut taken_at) = self.pending_contract_fetches.get_mut(key.id()) {
+            if *taken_at == claimed_at_ms {
+                // Never lengthen: a slot already closer to expiry keeps its stamp.
+                *taken_at = shortened.min(claimed_at_ms);
+            }
+        }
     }
 
     /// Gate, rate-limit and resolve the first hop for an auto-fetch. Returns
     /// the peer to fetch from when a fetch should start, having taken the
     /// contract's cooldown slot, with the time the slot was taken (for
-    /// [`release_auto_fetch_cooldown`](Self::release_auto_fetch_cooldown));
+    /// [`shorten_auto_fetch_cooldown`](Self::shorten_auto_fetch_cooldown));
     /// `None` when it should not.
     fn claim_auto_fetch(
         &self,
@@ -4568,45 +4591,54 @@ mod tests {
     }
 
     /// #5809: an originator fetch takes the shared cooldown like every other
-    /// auto-fetch, and releasing it with the stamp it was taken at frees the
-    /// slot, so the next client UPDATE after another eviction gets a fetch. A
-    /// release with any other stamp (a slot re-taken since) leaves it held.
+    /// auto-fetch. Once it has delivered and the update applied, the cooldown
+    /// is shortened to end `ORIGINATOR_REFETCH_FLOOR_MS` later, not removed:
+    /// the next client UPDATE after another eviction gets a fetch, but not
+    /// before the floor. A slot re-taken since (another stamp) is left alone.
     #[tokio::test]
-    async fn an_originator_fetch_that_delivered_releases_its_cooldown() {
+    async fn an_originator_fetch_that_delivered_shortens_its_cooldown_to_the_floor() {
+        use crate::config::GlobalSimulationTime;
+
+        const T0: u64 = 1_700_000_000_000;
+        GlobalSimulationTime::set_time_ms(T0);
         let (op_manager, _rx, _guard) = build_notification_test_node("originator_5809").await;
         let (_peer, addr) = connect_peer(&op_manager, 45_509, 0.4);
         let key = ContractKey::from_id_and_code(
             freenet_stdlib::prelude::ContractInstanceId::new([58u8; 32]),
             freenet_stdlib::prelude::CodeHash::new([9u8; 32]),
         );
+        let fetch_starts = |at_ms: u64| {
+            GlobalSimulationTime::set_time_ms(at_ms);
+            op_manager
+                .try_auto_fetch_contract_for_originator(&key, addr)
+                .is_some()
+        };
 
+        GlobalSimulationTime::set_time_ms(T0);
         let claim = op_manager
             .try_auto_fetch_contract_for_originator(&key, addr)
             .expect("the first originator fetch must start");
+        assert_eq!(claim.claimed_at_ms, T0);
+
+        // The fetch delivered 100 ms later. A stale stamp changes nothing.
+        GlobalSimulationTime::set_time_ms(T0 + 100);
+        op_manager.shorten_auto_fetch_cooldown(&key, claim.claimed_at_ms + 1);
         assert!(
-            op_manager
-                .try_auto_fetch_contract_for_originator(&key, addr)
-                .is_none(),
-            "a second fetch inside the cooldown must not start"
+            !fetch_starts(T0 + 100 + ORIGINATOR_REFETCH_FLOOR_MS),
+            "a shorten with another stamp must leave the full cooldown"
         );
 
-        op_manager.release_auto_fetch_cooldown(&key, claim.claimed_at_ms.wrapping_add(1));
+        GlobalSimulationTime::set_time_ms(T0 + 100);
+        op_manager.shorten_auto_fetch_cooldown(&key, claim.claimed_at_ms);
         assert!(
-            op_manager.pending_contract_fetches.contains_key(key.id()),
-            "a release with another stamp must leave the slot held"
-        );
-
-        op_manager.release_auto_fetch_cooldown(&key, claim.claimed_at_ms);
-        assert!(
-            !op_manager.pending_contract_fetches.contains_key(key.id()),
-            "the release must free the slot it was taken at"
+            !fetch_starts(T0 + 100 + ORIGINATOR_REFETCH_FLOOR_MS - 1),
+            "no second fetch before the floor"
         );
         assert!(
-            op_manager
-                .try_auto_fetch_contract_for_originator(&key, addr)
-                .is_some(),
-            "after the release the next client UPDATE gets a fetch"
+            fetch_starts(T0 + 100 + ORIGINATOR_REFETCH_FLOOR_MS),
+            "the next client UPDATE after the floor gets a fetch"
         );
+        GlobalSimulationTime::clear_time();
     }
 
     /// Connect a peer and return `(pub_key, addr)`.

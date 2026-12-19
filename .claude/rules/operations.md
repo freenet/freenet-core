@@ -42,7 +42,9 @@ Driver entry points:
 
 The shared retry-loop driver lives in `op_ctx.rs` (`RetryDriver` trait
 + `drive_retry_loop`). UPDATE is fire-and-forget (no retry loop, no
-upstream reply); GET/PUT/SUBSCRIBE share the retry driver. GET's
+upstream reply), except that a client UPDATE on a node missing the
+contract waits up to `ORIGINATOR_AUTO_FETCH_WAIT` for the originator
+auto-fetch and re-applies (#5809); GET/PUT/SUBSCRIBE share the retry driver. GET's
 client and sub-op drivers enter the loop via
 `get/op_ctx_task.rs::drive_get_with_assembly_retry`, which treats a
 post-terminal stream-assembly failure as a retryable attempt failure

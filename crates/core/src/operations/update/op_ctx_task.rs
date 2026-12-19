@@ -506,21 +506,27 @@ async fn drive_client_update(
                     let fetched = reapply_after_originator_fetch(
                         fetch,
                         ORIGINATOR_AUTO_FETCH_WAIT,
-                        // The fetch delivered the contract, so there is no
-                        // failing fetch left for the cooldown to throttle.
-                        // Release it, or the next client UPDATE after another
-                        // eviction inside the 5-minute window gets no fetch
-                        // (24% of the gw1 failures in the #5809 sample).
-                        || {
-                            if let Some(claimed_at_ms) = claimed_at_ms {
-                                op_manager.release_auto_fetch_cooldown(&key, claimed_at_ms);
-                            }
-                        },
                         apply_locally,
                     )
                     .await;
                     match originator_fetch_answer(fetched) {
-                        Ok(reapplied) => reapplied,
+                        Ok(reapplied) => {
+                            // The fetch delivered and the update applied, so
+                            // there is no failing fetch for the 5-minute
+                            // cooldown to throttle. Shorten it to the floor, or
+                            // the next client UPDATE after another eviction
+                            // inside the window gets no fetch (24% of the gw1
+                            // failures in the #5809 sample). Not on a failed
+                            // re-apply: a contract evicted again before it
+                            // applied keeps the full cooldown, so a retrying
+                            // client cannot drive a fetch/evict loop.
+                            if reapplied.is_ok() {
+                                if let Some(claimed_at_ms) = claimed_at_ms {
+                                    op_manager.shorten_auto_fetch_cooldown(&key, claimed_at_ms);
+                                }
+                            }
+                            reapplied
+                        }
                         Err(cause) => {
                             tracing::warn!(
                                 tx = %client_tx,
@@ -573,8 +579,8 @@ async fn drive_client_update(
                 // re-apply (evicted in between; a gateway at its hosting cap
                 // can evict a fresh Tier-0 copy within a second). Fetching
                 // again here could loop against the same eviction, so answer
-                // as before #5809; the cooldown was released, so the client's
-                // retry gets a fresh fetch.
+                // as before #5809. The cooldown keeps its full length here,
+                // which bounds a retrying client to one fetch per 5 minutes.
                 Err(err) if err.is_missing_contract_parameters() => {
                     tracing::warn!(
                         tx = %client_tx,
@@ -693,15 +699,16 @@ pub(crate) enum OriginatorFetch<T> {
 }
 
 /// Wait up to `wait` for the originator auto-fetch, and when it stored the
-/// contract, call `on_found` and then run the local apply once more. Both run
-/// only after a `Found` outcome, which `drive_sub_op_get` sends after
-/// re-reading the state from the local store.
+/// contract, run the local apply once more. The re-apply runs only after a
+/// `Found` outcome, which `drive_sub_op_get` sends after re-reading the state
+/// from the local store. A fetch still running at the bound is detached, not
+/// cancelled: it keeps priming the local store, its outcome is logged because
+/// nobody receives it, and its cooldown slot stays at the full length.
 pub(crate) async fn reapply_after_originator_fetch<T, Fut>(
     fetch: Option<
         tokio::sync::oneshot::Receiver<crate::operations::get::op_ctx_task::SubOpGetOutcome>,
     >,
     wait: Duration,
-    on_found: impl FnOnce(),
     reapply: impl FnOnce() -> Fut,
 ) -> OriginatorFetch<T>
 where
@@ -713,10 +720,7 @@ where
         return OriginatorFetch::NotStarted;
     };
     match tokio::time::timeout(wait, fetch).await {
-        Ok(Ok(SubOpGetOutcome::Found(_))) => {
-            on_found();
-            OriginatorFetch::Reapplied(reapply().await)
-        }
+        Ok(Ok(SubOpGetOutcome::Found(_))) => OriginatorFetch::Reapplied(reapply().await),
         Ok(Ok(SubOpGetOutcome::NotFound(cause))) => OriginatorFetch::NotFetched(cause),
         Ok(Ok(SubOpGetOutcome::Infra(err))) => OriginatorFetch::NotFetched(err.to_string()),
         Ok(Err(_closed)) => {
@@ -732,8 +736,8 @@ where
 pub(crate) fn originator_fetch_answer<T>(fetched: OriginatorFetch<T>) -> Result<T, String> {
     match fetched {
         OriginatorFetch::Reapplied(reapplied) => Ok(reapplied),
-        OriginatorFetch::NotStarted => Err("no fetch was started: one for this contract \
-             started in the last 5 minutes, or the target is no longer connected"
+        OriginatorFetch::NotStarted => Err("no fetch was started: another fetch of this \
+             contract is in flight or ran recently, or the target is no longer connected"
             .into()),
         OriginatorFetch::TimedOut => Err(format!(
             "the fetch did not finish within {} s",
@@ -9827,16 +9831,32 @@ mod tests {
             "the helper must get the started fetch and the same apply closure \
              the first attempt used: {call}"
         );
+        let answer = arm_body
+            .find("match originator_fetch_answer(fetched)")
+            .expect("the outcome must be mapped by originator_fetch_answer");
+        let ok_arm = &arm_body[answer..];
+        let ok_arm = &ok_arm[..ok_arm
+            .find("Err(cause) =>")
+            .expect("the answer has an Err(cause) arm")];
+        let gate = ok_arm
+            .find("if reapplied.is_ok() {")
+            .expect("the cooldown is shortened only when the re-apply succeeded");
+        let shorten = ok_arm
+            .find("op_manager.shorten_auto_fetch_cooldown(&key, claimed_at_ms);")
+            .expect(
+                "a fetch that delivered and applied must shorten its cooldown, or \
+                 the next UPDATE after another eviction gets no fetch",
+            );
         assert!(
-            call.contains("op_manager.release_auto_fetch_cooldown(&key, claimed_at_ms)"),
-            "a fetch that delivered the contract must release its cooldown, or \
-             the next UPDATE after another eviction gets no fetch: {call}"
+            gate < shorten,
+            "the shorten must sit inside the success gate"
         );
+        let forwarded = ok_arm
+            .rfind("reapplied")
+            .expect("the re-applied result is the arm's value");
         assert!(
-            arm_body.contains("match originator_fetch_answer(fetched)")
-                && arm_body.contains("Ok(reapplied) => reapplied"),
-            "the outcome must be mapped by originator_fetch_answer, and a \
-             re-applied result must flow into the normal forward path"
+            shorten < forwarded,
+            "a re-applied result must flow into the normal forward path"
         );
         assert!(
             !arm_body.contains("op_manager.try_auto_fetch_contract("),
@@ -9861,30 +9881,16 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         tx.send(found_outcome()).unwrap();
         let calls = std::sync::atomic::AtomicUsize::new(0);
-        let found_hooks = std::sync::atomic::AtomicUsize::new(0);
-        let outcome = reapply_after_originator_fetch(
-            Some(rx),
-            Duration::from_secs(1),
-            || {
-                assert_eq!(
-                    calls.load(std::sync::atomic::Ordering::Relaxed),
-                    0,
-                    "the cooldown is released before the re-apply"
-                );
-                found_hooks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            },
-            || async {
-                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                "applied"
-            },
-        )
+        let outcome = reapply_after_originator_fetch(Some(rx), Duration::from_secs(1), || async {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            "applied"
+        })
         .await;
         assert!(
             matches!(outcome, OriginatorFetch::Reapplied("applied")),
             "{outcome:?}"
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
-        assert_eq!(found_hooks.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     /// #5809: without a stored contract nothing is re-applied: no fetch
@@ -9895,23 +9901,16 @@ mod tests {
         use crate::operations::get::op_ctx_task::SubOpGetOutcome;
 
         let reapply = || async { panic!("must not re-apply without a stored contract") };
-        let not_found_hook = || panic!("must not release the cooldown without the contract");
 
         let none: OriginatorFetch<()> =
-            reapply_after_originator_fetch(None, Duration::from_secs(1), not_found_hook, reapply)
-                .await;
+            reapply_after_originator_fetch(None, Duration::from_secs(1), reapply).await;
         assert!(matches!(none, OriginatorFetch::NotStarted), "{none:?}");
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         tx.send(SubOpGetOutcome::NotFound("no holder".into()))
             .unwrap();
-        let not_found: OriginatorFetch<()> = reapply_after_originator_fetch(
-            Some(rx),
-            Duration::from_secs(1),
-            not_found_hook,
-            reapply,
-        )
-        .await;
+        let not_found: OriginatorFetch<()> =
+            reapply_after_originator_fetch(Some(rx), Duration::from_secs(1), reapply).await;
         assert!(
             matches!(&not_found, OriginatorFetch::NotFetched(cause) if cause == "no holder"),
             "{not_found:?}"
@@ -9920,24 +9919,14 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         tx.send(SubOpGetOutcome::Infra(OpError::UnexpectedOpState))
             .unwrap();
-        let infra: OriginatorFetch<()> = reapply_after_originator_fetch(
-            Some(rx),
-            Duration::from_secs(1),
-            not_found_hook,
-            reapply,
-        )
-        .await;
+        let infra: OriginatorFetch<()> =
+            reapply_after_originator_fetch(Some(rx), Duration::from_secs(1), reapply).await;
         assert!(matches!(infra, OriginatorFetch::NotFetched(_)), "{infra:?}");
 
         let (tx, rx) = tokio::sync::oneshot::channel::<SubOpGetOutcome>();
         drop(tx);
-        let dropped: OriginatorFetch<()> = reapply_after_originator_fetch(
-            Some(rx),
-            Duration::from_secs(1),
-            not_found_hook,
-            reapply,
-        )
-        .await;
+        let dropped: OriginatorFetch<()> =
+            reapply_after_originator_fetch(Some(rx), Duration::from_secs(1), reapply).await;
         assert!(
             matches!(dropped, OriginatorFetch::NotFetched(_)),
             "{dropped:?}"
@@ -9956,13 +9945,11 @@ mod tests {
                 .expect_err("the waiter gave up at the bound, so the send finds no receiver");
         });
         let started = tokio::time::Instant::now();
-        let outcome: OriginatorFetch<()> = reapply_after_originator_fetch(
-            Some(rx),
-            ORIGINATOR_AUTO_FETCH_WAIT,
-            || panic!("must not release the cooldown after the wait expired"),
-            || async { panic!("must not re-apply after the wait expired") },
-        )
-        .await;
+        let outcome: OriginatorFetch<()> =
+            reapply_after_originator_fetch(Some(rx), ORIGINATOR_AUTO_FETCH_WAIT, || async {
+                panic!("must not re-apply after the wait expired")
+            })
+            .await;
         assert!(matches!(outcome, OriginatorFetch::TimedOut), "{outcome:?}");
         assert_eq!(started.elapsed(), ORIGINATOR_AUTO_FETCH_WAIT);
         late.await.unwrap();
