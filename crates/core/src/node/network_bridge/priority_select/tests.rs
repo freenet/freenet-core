@@ -44,6 +44,57 @@ async fn woken_before<F: Future>(limit: Duration, fut: F) -> Result<F::Output, N
     Ok(out)
 }
 
+/// `woken_before` returns what a woken wait yields, and counts a result found
+/// only when the limit fires as not woken: the lost wakeup that plain
+/// `timeout` hands back as `Ok`.
+#[tokio::test(start_paused = true)]
+async fn woken_before_tells_a_wakeup_from_a_rescue_at_the_limit() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const LIMIT: Duration = Duration::from_millis(100);
+
+    // Woken: the send wakes the receiver at 50 ms.
+    let (tx, mut rx) = mpsc::channel::<u8>(1);
+    GlobalExecutor::spawn(async move {
+        sleep(Duration::from_millis(50)).await;
+        tx.send(1).await.unwrap();
+    });
+    assert_eq!(woken_before(LIMIT, rx.recv()).await.unwrap(), Some(1));
+
+    // Rescued: a value ready at 50 ms behind a future that never registers its
+    // waker, so only the limit's own timer polls it again.
+    let lost_waker = || {
+        let ready = Arc::new(AtomicBool::new(false));
+        GlobalExecutor::spawn({
+            let ready = ready.clone();
+            async move {
+                sleep(Duration::from_millis(50)).await;
+                ready.store(true, Ordering::SeqCst);
+            }
+        });
+        std::future::poll_fn(move |_cx| {
+            if ready.load(Ordering::SeqCst) {
+                Poll::Ready(7)
+            } else {
+                Poll::Pending
+            }
+        })
+    };
+    assert_eq!(
+        timeout(LIMIT, lost_waker()).await.ok(),
+        Some(7),
+        "premise: plain timeout returns the rescued value"
+    );
+    assert!(woken_before(LIMIT, lost_waker()).await.is_err());
+
+    // Nothing ever arrives.
+    assert!(
+        woken_before(LIMIT, std::future::pending::<()>())
+            .await
+            .is_err()
+    );
+}
+
 /// Mock HandshakeStream for testing that pends forever
 struct MockHandshakeStream;
 
