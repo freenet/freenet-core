@@ -42,6 +42,15 @@
 //!   runs then; here it would hold up the stop for as long as the update takes.
 //! * `chpst -u` drops the account's supplementary groups; systemd's `User=`
 //!   keeps them.
+//! * No `INVOCATION_ID`, so the #6700 record of which version stopped is not
+//!   written, and a crash after a manual update counts against the new
+//!   version, as under the macOS and Windows wrappers.
+//! * Void's shutdown (`sv force-stop` with a 7s wait) kills the node before
+//!   its 30s drain ends; `finish` sees the stop and counts nothing.
+//! * A failed update after exit 42 from a healthy node backs off but never
+//!   counts toward the give-up cap, as 42 never trips systemd's start limit.
+//! * `freenet uninstall --purge` finds the service user through `SUDO_USER`,
+//!   as for a systemd system service, so run it with sudo, not su or doas.
 //!
 //! Tested on Void Linux (runsvdir with `/var/service`). The Artix
 //! (`/run/runit/service`, `/etc/runit/sv`) and Debian (`/etc/service`) layouts
@@ -65,12 +74,11 @@ const SCAN_DIRS: &[&str] = &["var/service", "run/runit/service", "etc/service", 
 /// failures, current backoff). Under `/run` so a reboot starts it fresh.
 pub(crate) const STATE_DIR: &str = "/run/freenet-runit";
 
+/// runit's runtime directory, a tmpfs, where runsv keeps service state.
+const RUNIT_RUN_DIR: &str = "/run/runit";
+
 /// Where `log/run` keeps the svlogd log of the node's stdout and stderr.
 const SVLOGD_DIR: &str = "/var/log/freenet";
-
-/// How long `sv` waits for the node to stop: the node drains for up to 30s on
-/// TERM (`shutdown-drain-secs`), and the systemd unit allows 45s.
-const SV_WAIT_SECS: &str = "60";
 
 /// Where the runit service lives on this host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +95,7 @@ impl RunitLayout {
         self.scan_dir.as_ref().map(|d| d.join(SERVICE_NAME))
     }
 
-    fn installed(&self) -> bool {
+    pub(crate) fn installed(&self) -> bool {
         self.service_dir.join("run").is_file()
     }
 }
@@ -132,10 +140,14 @@ exec 2>&1
 # Start time of this run, read by ./finish to tell a fast crash from a
 # healthy run.
 mkdir -p @STATE@ && date +%s >@STATE@/started
-# The unit's LimitNOFILE=65536. As root, before dropping to the service user:
-# `chpst -o` could only raise the soft limit, up to runsvdir's hard limit
-# (often 4096).
-ulimit -n 65536 2>/dev/null || :
+# The unit's LimitNOFILE=65536, set as root before dropping to the service
+# user (raising the hard limit needs CAP_SYS_RESOURCE). Failing that, at
+# least the soft limit up to the hard one.
+# shellcheck disable=SC3045  # ulimit -n: dash, busybox ash and bash all have it
+ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -H -n)" 2>/dev/null || :
+# Like the systemd unit, which runs the node from /, not the root-owned
+# service directory.
+cd /
 # FREENET_SUPERVISED: a supervisor applies the update exit 42 (#4580).
 # @FAST_CRASH@: ./finish handles the fast-crash exit 45 (#4551), as the
 # systemd unit and the macOS wrapper do.
@@ -197,8 +209,12 @@ MAX_CONSECUTIVE_FAILURES=50
 MIN_FAST_CRASH_RUNTIME=60
 # A run at least this long clears the failure count and the backoff.
 MIN_HEALTHY_RUNTIME=300
+# A clean exit (or a stop signal) sooner than this is counted like a crash, so
+# a node that keeps exiting at once is capped, as systemd's StartLimitBurst
+# caps every start.
+MIN_CLEAN_RUNTIME=10
 # A hung `freenet update` would keep the node down; systemd bounds it too.
-UPDATER_TIMEOUT_SECS=600
+UPDATER_TIMEOUT_SECS=@UPDATER_TIMEOUT@
 
 log() {
     echo "freenet runit finish: $*"
@@ -227,6 +243,16 @@ save() {
     echo "$backoff" >"$STATE/backoff"
 }
 
+# Wait the current backoff, then double it (up to MAX_BACKOFF).
+back_off() {
+    log "$1; restarting in ${backoff}s"
+    wait_secs=$backoff
+    backoff=$((backoff * 2))
+    [ "$backoff" -gt "$MAX_BACKOFF" ] && backoff=$MAX_BACKOFF
+    save
+    pause "$wait_secs"
+}
+
 # Count a failure; stop the service at the cap, otherwise back off.
 fail() {
     failures=$((failures + 1))
@@ -238,12 +264,7 @@ fail() {
         sv down . || log "sv down failed"
         exit 0
     fi
-    log "$1; failure $failures in a row, restarting in ${backoff}s"
-    wait_secs=$backoff
-    backoff=$((backoff * 2))
-    [ "$backoff" -gt "$MAX_BACKOFF" ] && backoff=$MAX_BACKOFF
-    save
-    pause "$wait_secs"
+    back_off "$1; failure $failures in a row"
 }
 
 # Apply an update or a rollback as the service account, with the stop status
@@ -282,6 +303,8 @@ runtime=$((now - started))
 if [ "$runtime" -ge "$MIN_HEALTHY_RUNTIME" ]; then
     failures=0
     backoff=10
+    # Saved now: the clean-exit paths below leave without saving.
+    save
 fi
 
 sig=${2:-0}
@@ -295,6 +318,10 @@ if [ "$1" = "-1" ]; then
         # stop or `sv restart`, not a fault. The unit's "success killed" guard
         # (#5227); the node never reports a fault with these signals.
         1|2|13|15)
+            if [ "$runtime" -lt "$MIN_CLEAN_RUNTIME" ]; then
+                fail "node ended by signal $sig after ${runtime}s"
+                exit 0
+            fi
             log "node ended by signal $sig; restarting"
             exit 0
             ;;
@@ -308,6 +335,9 @@ fi
 case "$status" in
     0)
         # A clean exit; runsv restarts it, as the unit's Restart=always does.
+        if [ "$runtime" -lt "$MIN_CLEAN_RUNTIME" ]; then
+            fail "node exited cleanly after ${runtime}s"
+        fi
         exit 0
         ;;
     43)
@@ -348,20 +378,35 @@ if [ "$status" = 42 ] && [ "$update_rc" -eq @UP_TO_DATE@ ] \
     pause 2
     exit 0
 fi
+if [ "$status" = 42 ] && [ "$runtime" -ge "$MIN_FAST_CRASH_RUNTIME" ]; then
+    # The update failed (GitHub down, rate-limited, no asset for this
+    # platform) after a healthy run: keep running the current version and
+    # retry later, but never give up over it. Under systemd 42 is a success
+    # status and never trips the start limit either.
+    back_off "update after exit 42 failed (exit $update_rc); keeping the current version"
+    exit 0
+fi
 fail "exit $status, update exit $update_rc"
 exit 0
 "#;
 
-/// The service's `finish` script. `state_dir` is a parameter so tests can run
-/// the script against a temporary directory; installs use [`STATE_DIR`].
+/// How long `finish` lets `freenet update` run before stopping it. A hung
+/// updater would keep the node down; systemd bounds `ExecStopPost` too.
+const UPDATER_TIMEOUT_SECS: u32 = 600;
+
+/// The service's `finish` script. `state_dir` and `updater_timeout_secs` are
+/// parameters so tests can run the script against a temporary directory with
+/// a short timeout; installs use [`STATE_DIR`] and [`UPDATER_TIMEOUT_SECS`].
 pub(crate) fn generate_finish_script(
     binary: &Path,
     username: &str,
     home: &Path,
     state_dir: &str,
+    updater_timeout_secs: u32,
 ) -> String {
     FINISH_TEMPLATE
         .replace("@STATE@", &sh_quote(state_dir))
+        .replace("@UPDATER_TIMEOUT@", &updater_timeout_secs.to_string())
         .replace("@USER@", &sh_quote(username))
         .replace("@HOME@", &sh_quote(&home.to_string_lossy()))
         .replace("@BINARY@", &sh_quote(&binary.to_string_lossy()))
@@ -385,7 +430,7 @@ pub(crate) fn generate_log_run_script() -> String {
     format!(
         "#!/bin/sh\n\
          # Keeps the Freenet node's stdout/stderr and ./finish's messages (#5125).\n\
-         mkdir -p {SVLOGD_DIR}\n\
+         mkdir -p {SVLOGD_DIR} && chmod 750 {SVLOGD_DIR}\n\
          exec svlogd -tt {SVLOGD_DIR}\n"
     )
 }
@@ -411,6 +456,10 @@ fn replace_script(path: &Path, content: &str) -> Result<()> {
     let tmp = PathBuf::from(tmp);
     super::linux::write_regular_file_nofollow(&tmp, content.as_bytes(), Some(SCRIPT_MODE))
         .with_context(|| format!("Failed to write {}", tmp.display()))?;
+    // On disk before the rename, so a power cut cannot leave an empty script.
+    std::fs::File::open(&tmp)
+        .and_then(|f| f.sync_all())
+        .with_context(|| format!("Failed to sync {}", tmp.display()))?;
     std::fs::rename(&tmp, path)
         .with_context(|| format!("Failed to move {} to {}", tmp.display(), path.display()))
 }
@@ -475,11 +524,25 @@ fn install_files(
     let rewritten = layout.installed();
     create_dir_0755(dir)?;
     create_dir_0755(&dir.join("log"))?;
+    // runsv keeps its state and control fifos in `supervise/`. Void's own
+    // services point it into /run/runit (a tmpfs), so runsv still works on a
+    // read-only root and writes nothing to /etc on every state change; runsv
+    // creates the target directory.
+    for (parent, name) in [
+        (dir.clone(), "supervise.freenet"),
+        (dir.join("log"), "supervise.freenet-log"),
+    ] {
+        let supervise = parent.join("supervise");
+        if supervise.symlink_metadata().is_err() {
+            std::os::unix::fs::symlink(Path::new(RUNIT_RUN_DIR).join(name), &supervise)
+                .with_context(|| format!("Failed to create {}", supervise.display()))?;
+        }
+    }
     // `run` last, and all of them before the enable link, so runsv never
     // starts a service whose `finish` or log service is missing.
     replace_script(
         &dir.join("finish"),
-        &generate_finish_script(exe, username, home, STATE_DIR),
+        &generate_finish_script(exe, username, home, STATE_DIR, UPDATER_TIMEOUT_SECS),
     )?;
     replace_script(&dir.join("log/run"), &generate_log_run_script())?;
     replace_script(
@@ -587,6 +650,68 @@ fn supervised(sv_cmd: &str, dir: &Path) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// The service's state as `sv status` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SvState {
+    /// `run:` the node is running.
+    Run,
+    /// `down:` nothing is running.
+    Down,
+    /// `finish:` the node has exited and ./finish is running: backing off or
+    /// applying an update. runsv cannot signal it (runsv.c only signals
+    /// ./run), so stopping means waiting for it.
+    Finish,
+    /// Anything else, such as no runsv supervising the directory.
+    Unknown,
+}
+
+fn parse_sv_state(status: &str) -> SvState {
+    if status.starts_with("run:") {
+        SvState::Run
+    } else if status.starts_with("down:") {
+        SvState::Down
+    } else if status.starts_with("finish:") {
+        SvState::Finish
+    } else {
+        SvState::Unknown
+    }
+}
+
+fn sv_state(sv_cmd: &str, dir: &Path) -> SvState {
+    std::process::Command::new(sv_cmd)
+        .arg("status")
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_or(SvState::Unknown, |out| {
+            parse_sv_state(&String::from_utf8_lossy(&out.stdout))
+        })
+}
+
+/// How long the control commands wait, in polls of [`Waits::poll`].
+/// Parameters so tests run in milliseconds.
+struct Waits {
+    poll: std::time::Duration,
+    /// For the node to drain after TERM before it is killed, as the unit's
+    /// `TimeoutStopSec=45` does (the node drains for up to 30s).
+    stop: u32,
+    /// For a killed node to be reported down.
+    kill: u32,
+    /// For ./finish to complete: the updater's bound plus its KILL grace.
+    finish: u32,
+    /// For runsv to report the node running after `sv up`.
+    start: u32,
+}
+
+const WAITS: Waits = Waits {
+    poll: std::time::Duration::from_millis(500),
+    stop: 2 * 45,
+    kill: 2 * 10,
+    finish: 2 * (UPDATER_TIMEOUT_SECS + 30),
+    start: 2 * 10,
+};
+
 fn require_installed(layout: &RunitLayout) -> Result<()> {
     if layout.installed() {
         return Ok(());
@@ -598,40 +723,114 @@ fn require_installed(layout: &RunitLayout) -> Result<()> {
     )
 }
 
-fn sv_checked(args: &[&str], layout: &RunitLayout, action: &str) -> Result<()> {
-    require_installed(layout)?;
-    if sv(SV, args, &layout.service_dir)?.success() {
-        return Ok(());
-    }
+/// The error for an `sv` command that failed outright.
+fn sv_failed(layout: &RunitLayout, action: &str) -> anyhow::Error {
     if !is_root() {
-        bail!(
+        return anyhow::anyhow!(
             "Failed to {action} the service. runit's sv needs root; try:\n  {}",
             sudo_hint(action)
         );
     }
-    bail!(
-        "The service did not {action} within {SV_WAIT_SECS} seconds. The node may still be \
-         shutting down or applying an update; check `sv status {}` and {SVLOGD_DIR}/current.",
+    anyhow::anyhow!(
+        "Failed to {action} the service: runit is not supervising {}. runsvdir \
+         picks up a newly installed service within five seconds.",
         layout.service_dir.display()
     )
 }
 
+/// Ask for the service to stay down and wait until it is: the node gets TERM
+/// and, if it has not stopped after [`Waits::stop`], KILL. If ./finish is
+/// running, wait for it instead of killing anything: it ends a backoff at
+/// once when a stop is requested, and an update it is applying must not be
+/// orphaned next to a later node (runsv cannot signal ./finish, and marks the
+/// service down on `sv kill` while ./finish still runs).
+fn stop_with(layout: &RunitLayout, sv_cmd: &str, waits: &Waits) -> Result<()> {
+    require_installed(layout)?;
+    let dir = &layout.service_dir;
+    if !sv(sv_cmd, &["down"], dir)?.success() {
+        return Err(sv_failed(layout, "stop"));
+    }
+    let (mut run_polls, mut finish_polls) = (0, 0);
+    let mut killed = false;
+    let mut told_finish = false;
+    loop {
+        match sv_state(sv_cmd, dir) {
+            SvState::Down => return Ok(()),
+            SvState::Run => {
+                run_polls += 1;
+                if !killed && run_polls >= waits.stop {
+                    eprintln!("The node did not stop after TERM; killing it.");
+                    drop(sv(sv_cmd, &["kill"], dir));
+                    killed = true;
+                    run_polls = 0;
+                } else if killed && run_polls >= waits.kill {
+                    bail!(
+                        "The node is still running after KILL; check `sv status {}`.",
+                        dir.display()
+                    );
+                }
+            }
+            SvState::Finish => {
+                if !told_finish {
+                    println!(
+                        "Waiting for the service's finish script (it may be applying an update)..."
+                    );
+                    told_finish = true;
+                }
+                finish_polls += 1;
+                if finish_polls >= waits.finish {
+                    bail!(
+                        "The service's finish script is still running; check `sv status {}` \
+                         and {SVLOGD_DIR}/current.",
+                        dir.display()
+                    );
+                }
+            }
+            SvState::Unknown => return Err(sv_failed(layout, "stop")),
+        }
+        std::thread::sleep(waits.poll);
+    }
+}
+
+/// Start the service and wait until the node runs. A ./finish still running
+/// (a restart backoff of up to five minutes, or an update) is stopped first,
+/// so a start is not held up by a backoff, as `systemctl start` is not.
+fn start_with(layout: &RunitLayout, sv_cmd: &str, waits: &Waits) -> Result<()> {
+    require_installed(layout)?;
+    let dir = &layout.service_dir;
+    if sv_state(sv_cmd, dir) == SvState::Finish {
+        stop_with(layout, sv_cmd, waits)?;
+    }
+    if !sv(sv_cmd, &["up"], dir)?.success() {
+        return Err(sv_failed(layout, "start"));
+    }
+    for _ in 0..waits.start {
+        if sv_state(sv_cmd, dir) == SvState::Run {
+            return Ok(());
+        }
+        std::thread::sleep(waits.poll);
+    }
+    bail!(
+        "The node did not stay running after start; check `sv status {}` and {SVLOGD_DIR}/current.",
+        dir.display()
+    )
+}
+
+fn restart_with(layout: &RunitLayout, sv_cmd: &str, waits: &Waits) -> Result<()> {
+    stop_with(layout, sv_cmd, waits)?;
+    start_with(layout, sv_cmd, waits)
+}
+
 pub(crate) fn start(layout: &RunitLayout) -> Result<()> {
-    sv_checked(&["-w", SV_WAIT_SECS, "start"], layout, "start")
+    start_with(layout, SV, &WAITS)
 }
 
-/// Stop the node, killing it if it has not stopped after [`SV_WAIT_SECS`], as
-/// the systemd unit's `TimeoutStopSec` does. A stop request also ends any
-/// restart backoff `finish` is sleeping through.
 pub(crate) fn stop(layout: &RunitLayout) -> Result<()> {
-    sv_checked(&["-w", SV_WAIT_SECS, "force-stop"], layout, "stop")
+    stop_with(layout, SV, &WAITS)
 }
 
-/// Stop, then start. `sv restart` would sit out a restart backoff of up to
-/// five minutes in `finish`; a stop ends it at once.
 pub(crate) fn restart(layout: &RunitLayout) -> Result<()> {
-    stop(layout)?;
-    sv_checked(&["-w", SV_WAIT_SECS, "start"], layout, "restart")
+    restart_with(layout, SV, &WAITS)
 }
 
 /// Print `sv status` and exit with its status, like the systemd path does.
@@ -657,16 +856,24 @@ pub(crate) fn service_user(layout: &RunitLayout) -> Option<String> {
 /// Stop, disable and delete the service. Returns false if it was not
 /// installed.
 pub(crate) fn remove(layout: &RunitLayout) -> Result<bool> {
-    remove_with(layout, SV)
+    if layout.installed() && !is_root() {
+        bail!(
+            "Removing the Freenet runit service needs root; try:\n  {}",
+            sudo_hint("uninstall")
+        );
+    }
+    remove_with(layout, SV, &WAITS)
 }
 
-fn remove_with(layout: &RunitLayout, sv_cmd: &str) -> Result<bool> {
+fn remove_with(layout: &RunitLayout, sv_cmd: &str, waits: &Waits) -> Result<bool> {
     let dir = &layout.service_dir;
     if !layout.installed() {
         return Ok(false);
     }
-    // Best effort: it may already be stopped.
-    drop(sv(sv_cmd, &["-w", SV_WAIT_SECS, "force-stop"], dir));
+    // Best effort: it may already be stopped, or not supervised at all.
+    if let Err(e) = stop_with(layout, sv_cmd, waits) {
+        eprintln!("Note: {e}");
+    }
     if let Some(link) = layout.enable_link() {
         if std::fs::read_link(&link).is_ok_and(|t| t == *dir) {
             std::fs::remove_file(&link)
@@ -682,7 +889,7 @@ fn remove_with(layout: &RunitLayout, sv_cmd: &str) -> Result<bool> {
             gone = true;
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(waits.poll);
     }
     if !gone {
         bail!(
@@ -785,6 +992,9 @@ mod tests {
         assert_eq!(parse_service_user("#!/bin/sh\nexec true\n"), None);
     }
 
+    /// The fake clock's time, in seconds since the epoch.
+    const FAKE_NOW: u64 = 1_800_000_000;
+
     /// A fake PATH for running the generated scripts: `chpst` drops its
     /// `-u USER` (and `-o N`) and runs the rest, `sv` and `sleep` only log,
     /// and the fake `freenet` logs how it was called and exits with
@@ -818,12 +1028,22 @@ mod tests {
                     ),
                 ),
                 ("sleep", format!("echo \"sleep $*\" >>'{log}'\n")),
+                // A fixed clock for `date +%s`, so the runtime thresholds are
+                // exact and do not depend on a second ticking over mid-test.
+                (
+                    "date",
+                    "[ \"$1\" = +%s ] && [ -n \"$FAKE_NOW\" ] && { echo \"$FAKE_NOW\"; exit 0; }\n\
+                     exec /usr/bin/env PATH=/usr/bin:/bin date \"$@\"\n"
+                        .to_string(),
+                ),
                 (
                     "freenet",
                     format!(
                         "echo \"freenet $* status=$FREENET_POST_STOP_EXIT_CODE \
                          home=$HOME user=$USER\" >>'{log}'\n\
                          [ \"$1\" = update ] && echo updater-stderr >&2\n\
+                         [ \"$1\" = update ] && [ -n \"$FAKE_UPDATE_HANG\" ] && \
+                         exec /usr/bin/env PATH=/usr/bin:/bin sleep 30\n\
                          exit \"${{FAKE_UPDATE_RC:-0}}\"\n"
                     ),
                 ),
@@ -855,13 +1075,10 @@ mod tests {
                 .to_string()
         }
 
-        /// Mark the run as having started `secs_ago` seconds ago.
+        /// Mark the run as having started `secs_ago` seconds before the
+        /// fake clock's [`FAKE_NOW`].
         fn started(&self, secs_ago: u64) {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
-            self.set("started", &(now - secs_ago).to_string());
+            self.set("started", &(FAKE_NOW - secs_ago).to_string());
         }
 
         fn take_log(&self) -> String {
@@ -882,6 +1099,8 @@ mod tests {
                     format!("{}:/usr/bin:/bin", self.dir.path().join("bin").display()),
                 )
                 .env("FAKE_SV_STATUS", "finish: .: (pid 1) 0s")
+                .env("FAKE_NOW", FAKE_NOW.to_string())
+                .env_remove("FAKE_UPDATE_HANG")
                 .env_remove("FREENET_POST_STOP_EXIT_CODE");
             cmd
         }
@@ -897,6 +1116,7 @@ mod tests {
                 "alice",
                 Path::new("/home/alice"),
                 &self.state().to_string_lossy(),
+                600,
             );
             let status = self
                 .command(&script)
@@ -921,8 +1141,13 @@ mod tests {
     #[test]
     fn generated_scripts_parse_with_sh() {
         let run = generate_run_script(Path::new("/a b/freenet"), "alice", Path::new("/h"), "/s");
-        let finish =
-            generate_finish_script(Path::new("/a b/freenet"), "alice", Path::new("/h"), "/s");
+        let finish = generate_finish_script(
+            Path::new("/a b/freenet"),
+            "alice",
+            Path::new("/h"),
+            "/s",
+            600,
+        );
         for script in [run, finish, generate_log_run_script()] {
             let out = std::process::Command::new("sh")
                 .arg("-n")
@@ -972,6 +1197,7 @@ mod tests {
     fn finish_stop_signals_are_not_crashes() {
         for sig in ["1", "2", "13", "15"] {
             let rig = Rig::new();
+            rig.started(100);
             let log = rig.finish("-1", sig, 0);
             assert!(updates(&log).is_empty(), "signal {sig}: {log}");
             assert!(!log.contains("sv down"), "signal {sig}: {log}");
@@ -991,6 +1217,7 @@ mod tests {
     #[test]
     fn finish_clean_exit_restarts_without_update() {
         let rig = Rig::new();
+        rig.started(100);
         let log = rig.finish("0", "0", 0);
         assert!(updates(&log).is_empty(), "{log}");
         assert!(!log.contains("sv down"), "{log}");
@@ -1160,6 +1387,7 @@ mod tests {
             "alice",
             Path::new("/home/alice"),
             &rig.state().to_string_lossy(),
+            600,
         );
         let out = rig.command(&script).args(["101", "0"]).output().unwrap();
         assert!(
@@ -1286,6 +1514,15 @@ mod tests {
             assert_eq!(mode & 0o777, 0o755, "{}", d.display());
         }
         assert_eq!(installed.link, root.path().join("var/service/freenet"));
+        // runsv state goes to the tmpfs, as Void's own services do.
+        assert_eq!(
+            std::fs::read_link(dir.join("supervise")).unwrap(),
+            Path::new("/run/runit/supervise.freenet")
+        );
+        assert_eq!(
+            std::fs::read_link(dir.join("log/supervise")).unwrap(),
+            Path::new("/run/runit/supervise.freenet-log")
+        );
         assert_eq!(std::fs::read_link(&installed.link).unwrap(), *dir);
         assert_eq!(service_user(&layout).as_deref(), Some("alice"));
     }
@@ -1358,16 +1595,13 @@ mod tests {
         let layout = test_layout(root.path(), true);
         let installed = install_test_files(&layout).unwrap();
         let sv = unsupervised_sv(root.path());
-        assert!(remove_with(&layout, &sv).unwrap());
+        assert!(remove_with(&layout, &sv, &TEST_WAITS).unwrap());
         assert!(installed.link.symlink_metadata().is_err(), "link removed");
         assert!(!layout.service_dir.exists(), "service dir removed");
         let log = std::fs::read_to_string(root.path().join("sv.log")).unwrap();
-        assert!(
-            log.lines().next().unwrap().starts_with("-w 60 force-stop "),
-            "{log}"
-        );
+        assert!(log.lines().next().unwrap().starts_with("down "), "{log}");
         // Not installed any more.
-        assert!(!remove_with(&layout, &sv).unwrap());
+        assert!(!remove_with(&layout, &sv, &TEST_WAITS).unwrap());
     }
 
     #[test]
@@ -1382,7 +1616,237 @@ mod tests {
         let link = root.path().join("var/service/freenet");
         std::os::unix::fs::symlink("/elsewhere", &link).unwrap();
         let sv = unsupervised_sv(root.path());
-        assert!(remove_with(&layout, &sv).unwrap());
+        assert!(remove_with(&layout, &sv, &TEST_WAITS).unwrap());
         assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("/elsewhere"));
+    }
+
+    #[test]
+    fn finish_healthy_clean_exit_saves_the_reset() {
+        // The clean-exit paths leave without saving, so the reset after a
+        // long run must already be on disk, or the next fast crash would
+        // resume an old streak and give up at once.
+        let rig = Rig::new();
+        rig.started(400);
+        rig.set("failures", "49");
+        rig.set("backoff", "300");
+        rig.finish("0", "0", 0);
+        assert_eq!(rig.get("failures"), "0");
+        assert_eq!(rig.get("backoff"), "10");
+    }
+
+    #[test]
+    fn finish_fast_clean_exits_count_like_crashes() {
+        for (code, sig) in [("0", "0"), ("-1", "15")] {
+            let rig = Rig::new();
+            rig.started(9);
+            let log = rig.finish(code, sig, 0);
+            assert!(updates(&log).is_empty(), "{code} {sig}: {log}");
+            assert_eq!(rig.get("failures"), "1", "{code} {sig}");
+            assert_eq!(sleeps(&log), 10, "{code} {sig}");
+            let rig = Rig::new();
+            rig.started(10);
+            let log = rig.finish(code, sig, 0);
+            assert_eq!(rig.get("failures"), "", "{code} {sig}: 10s is not fast");
+            assert_eq!(sleeps(&log), 0, "{code} {sig}");
+        }
+    }
+
+    #[test]
+    fn finish_failed_update_after_a_healthy_42_never_counts() {
+        // GitHub down or rate-limited must not end supervision: back off,
+        // keep running the current version, retry.
+        let rig = Rig::new();
+        rig.started(100);
+        rig.set("failures", "49");
+        let log = rig.finish("42", "0", 1);
+        assert!(!log.contains("sv down"), "{log}");
+        assert_eq!(rig.get("failures"), "49");
+        assert_eq!(rig.get("backoff"), "20");
+        assert_eq!(sleeps(&log), 10);
+    }
+
+    #[test]
+    fn finish_bounds_a_hung_updater() {
+        let rig = Rig::new();
+        rig.started(1);
+        let script = generate_finish_script(
+            &rig.binary(),
+            "alice",
+            Path::new("/home/alice"),
+            &rig.state().to_string_lossy(),
+            1,
+        );
+        let begun = std::time::Instant::now();
+        let status = rig
+            .command(&script)
+            .args(["101", "0"])
+            .env("FAKE_UPDATE_HANG", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(
+            begun.elapsed() < std::time::Duration::from_secs(20),
+            "the updater was not stopped: {:?}",
+            begun.elapsed()
+        );
+        assert_eq!(rig.get("failures"), "1");
+    }
+
+    const TEST_WAITS: Waits = Waits {
+        poll: std::time::Duration::from_millis(1),
+        stop: 3,
+        kill: 3,
+        finish: 5,
+        start: 3,
+    };
+
+    /// A fake `sv` whose `status` answers come from `statuses` in order (the
+    /// last one repeats), and which logs every command.
+    fn queued_sv(dir: &Path, statuses: &[&str]) -> (String, PathBuf) {
+        let queue = dir.join("sv.queue");
+        let log = dir.join("sv.log");
+        std::fs::write(&queue, statuses.join("\n") + "\n").unwrap();
+        let path = dir.join("sv");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\necho \"$1\" >>'{log}'\n\
+                 if [ \"$1\" = status ]; then\n\
+                 first=$(head -n 1 '{q}')\n\
+                 [ \"$(wc -l <'{q}')\" -gt 1 ] && sed -i 1d '{q}'\n\
+                 echo \"$first\"\nexit 0\nfi\n\
+                 exit \"${{FAKE_SV_RC:-0}}\"\n",
+                log = log.display(),
+                q = queue.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (path.to_string_lossy().into_owned(), log)
+    }
+
+    fn installed_layout(root: &Path) -> RunitLayout {
+        let layout = test_layout(root, true);
+        install_test_files(&layout).unwrap();
+        layout
+    }
+
+    fn commands(log: &Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn parse_sv_state_reads_the_leading_word() {
+        assert_eq!(
+            parse_sv_state("run: /etc/sv/freenet: (pid 5) 3s"),
+            SvState::Run
+        );
+        assert_eq!(
+            parse_sv_state("down: freenet: 1s, normally up"),
+            SvState::Down
+        );
+        assert_eq!(
+            parse_sv_state("finish: freenet: (pid 7) 2s, want down"),
+            SvState::Finish
+        );
+        assert_eq!(
+            parse_sv_state("warning: freenet: unable to open supervise/ok"),
+            SvState::Unknown
+        );
+    }
+
+    #[test]
+    fn stop_waits_for_the_node_to_go_down() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = installed_layout(root.path());
+        let (sv, log) = queued_sv(root.path(), &["run: x", "down: x"]);
+        stop_with(&layout, &sv, &TEST_WAITS).unwrap();
+        assert_eq!(commands(&log), ["down", "status", "status"]);
+    }
+
+    #[test]
+    fn stop_kills_a_node_that_ignores_term() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = installed_layout(root.path());
+        let (sv, log) = queued_sv(root.path(), &["run: x", "run: x", "run: x", "down: x"]);
+        stop_with(&layout, &sv, &TEST_WAITS).unwrap();
+        assert_eq!(
+            commands(&log),
+            ["down", "status", "status", "status", "kill", "status"]
+        );
+    }
+
+    #[test]
+    fn stop_waits_for_finish_without_killing() {
+        // runsv cannot signal ./finish, and `sv kill` there would mark the
+        // service down while an update still runs.
+        let root = tempfile::tempdir().unwrap();
+        let layout = installed_layout(root.path());
+        let (sv, log) = queued_sv(
+            root.path(),
+            &[
+                "finish: x",
+                "finish: x",
+                "finish: x",
+                "finish: x",
+                "down: x",
+            ],
+        );
+        stop_with(&layout, &sv, &TEST_WAITS).unwrap();
+        assert!(
+            !commands(&log).contains(&"kill".to_string()),
+            "{:?}",
+            commands(&log)
+        );
+        // Past the bound it gives up rather than wait forever.
+        let (sv, _) = queued_sv(root.path(), &["finish: x"]);
+        assert!(stop_with(&layout, &sv, &TEST_WAITS).is_err());
+    }
+
+    #[test]
+    fn start_cuts_a_backoff_short() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = installed_layout(root.path());
+        let (sv, log) = queued_sv(root.path(), &["finish: x", "down: x", "run: x"]);
+        start_with(&layout, &sv, &TEST_WAITS).unwrap();
+        assert_eq!(commands(&log), ["status", "down", "status", "up", "status"]);
+    }
+
+    #[test]
+    fn restart_stops_then_starts() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = installed_layout(root.path());
+        let (sv, log) = queued_sv(root.path(), &["down: x", "down: x", "run: x"]);
+        restart_with(&layout, &sv, &TEST_WAITS).unwrap();
+        assert_eq!(commands(&log), ["down", "status", "status", "up", "status"]);
+    }
+
+    #[test]
+    fn control_commands_report_a_failed_sv_and_a_missing_service() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = test_layout(root.path(), true);
+        let (sv, _) = queued_sv(root.path(), &["run: x"]);
+        let err = start_with(&layout, &sv, &TEST_WAITS)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not installed"), "{err}");
+        install_test_files(&layout).unwrap();
+        // An sv that cannot reach runsv, as for a non-root user.
+        let fail = root.path().join("svfail");
+        std::fs::write(&fail, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fail, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fail = fail.to_string_lossy().into_owned();
+        assert!(stop_with(&layout, &fail, &TEST_WAITS).is_err());
+        assert!(start_with(&layout, &fail, &TEST_WAITS).is_err());
+        // A node that never comes up is reported, not announced as started.
+        let (sv, _) = queued_sv(root.path(), &["down: x"]);
+        let err = start_with(&layout, &sv, &TEST_WAITS)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("did not stay running"), "{err}");
     }
 }

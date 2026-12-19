@@ -1036,8 +1036,8 @@ has_runit_service() {
 # a signal the node does not catch (KILL gives 137), runs `freenet update` with the stop status in FREENET_POST_STOP_EXIT_CODE so
 # crash-loop rollback still works. Ctrl-C at the terminal ends the whole loop.
 # Unlike the unit it has no growing restart delay or start limit: it is a
-# stopgap until #5125 adds service support for that init system. It is meant for a terminal
-# multiplexer, not a runit/s6/OpenRC service: those signal the shell running
+# stopgap for OpenRC, s6, dinit, sysvinit and the rest until #5125 adds
+# service support for them. It is meant for a terminal multiplexer, not a runit/s6/OpenRC service: those signal the shell running
 # the loop, not the node, so stopping the service would orphan the node.
 # printf, not echo, for lines carrying the path: dash's echo expands
 # backslashes.
@@ -1083,7 +1083,7 @@ warn_no_systemd() {
             ;;
     esac
     if [ "$2" != "systemd" ]; then
-        warn "Freenet's service setup supports only systemd on Linux, so Freenet is"
+        warn "Freenet's service setup supports systemd and runit on Linux, so Freenet is"
         warn "installed but NOT running under a service manager. A node started by"
         warn "hand exits when a new release is out and does not restart on its own."
     fi
@@ -1885,8 +1885,9 @@ main() {
     loop_hint_shown=0
     if [ "$os" = "linux" ] && ! systemd_running ""; then
         # Void (runit), Alpine (OpenRC), Devuan (sysvinit) and similar: the
-        # service setup supports only systemd, so do not offer a service that
-        # can only fail. Say what was detected and how to run by hand (#5125).
+        # installer's service setup is systemd-only, so do not offer a service
+        # that can only fail. Say what was detected, and either the runit
+        # service command or how to run by hand (#5125).
         # First, so FREENET_NO_SERVICE=1 here also gets this advice rather
         # than warn_unsupervised's `service install` commands, which would fail.
         warn_no_systemd "$install_dir/freenet" "$(detect_init_system "")"

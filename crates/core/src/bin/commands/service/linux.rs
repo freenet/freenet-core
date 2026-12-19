@@ -997,13 +997,30 @@ pub(super) fn home_dir_for_user(username: &str) -> std::path::PathBuf {
 }
 
 /// Resolve whether to use system or user mode.
-/// If `--system` is passed, use system mode. On a runit host the service is
+/// If `--system` is passed, use system mode. An installed runit service is
 /// always system-wide (#5125). Otherwise auto-detect based on which service
 /// file exists, defaulting to user mode.
 #[cfg(target_os = "linux")]
 pub(crate) fn use_system_mode(system_flag: bool) -> bool {
+    system_mode_from(
+        system_flag,
+        runit_host().is_some_and(|layout| layout.installed()),
+        has_system_service(),
+        has_user_service(),
+    )
+}
+
+/// [`use_system_mode`]'s decision. Only an installed runit service counts: a
+/// runit host without one (a node run by hand) keeps the per-user cleanup.
+#[cfg(target_os = "linux")]
+fn system_mode_from(
+    system_flag: bool,
+    runit_service: bool,
+    has_system_unit: bool,
+    has_user_unit: bool,
+) -> bool {
     // Auto-detect: if only system service exists, use system mode
-    system_flag || runit_host().is_some() || (has_system_service() && !has_user_service())
+    system_flag || runit_service || (has_system_unit && !has_user_unit)
 }
 
 /// Run a systemctl command, using --user or not based on system mode.
@@ -2292,6 +2309,20 @@ pub(super) fn service_logs(error_only: bool) -> Result<()> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    #[test]
+    fn system_mode_from_counts_only_an_installed_runit_service() {
+        // The runit service is always system-wide (#5125)...
+        assert!(super::system_mode_from(false, true, false, false));
+        // ...but a runit host without it keeps the per-user default, so a
+        // hand-run node's uninstall still unregisters the user's handler.
+        assert!(!super::system_mode_from(false, false, false, false));
+        // The systemd rules are unchanged.
+        assert!(super::system_mode_from(true, false, false, false));
+        assert!(super::system_mode_from(false, false, true, false));
+        assert!(!super::system_mode_from(false, false, true, true));
+        assert!(!super::system_mode_from(false, false, false, true));
+    }
+
     use super::{
         LingerAction, UninstallTarget, generate_system_service_file,
         generate_system_service_file_with_memory_max, generate_user_service_file,
