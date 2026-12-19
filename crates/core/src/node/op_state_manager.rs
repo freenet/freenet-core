@@ -3447,7 +3447,9 @@ async fn garbage_cleanup_task(
                 // Absolute cutoff for under_progress ops: 5× normal TTL (5 minutes).
                 // Without this, operations stuck in under_progress are exempt from GC forever.
                 let absolute_cutoff: Reverse<Transaction> =
-                    Reverse(Transaction::ttl_transaction_with_multiplier(5));
+                    Reverse(Transaction::ttl_transaction_with_multiplier(
+                        crate::config::UNDER_PROGRESS_TTL_MULTIPLIER,
+                    ));
                 for Reverse(tx) in ttl_set.split_off(&older_than).into_iter() {
                     if ops.under_progress.contains(&tx) {
                         // Allow extended lifetime unless absolute timeout exceeded.
@@ -7481,8 +7483,8 @@ mod tests {
     /// (relayed UPDATE broadcasts, the gossip `Transaction::NULL`, a CONNECT
     /// whose driver ended elsewhere) stayed in the live transaction tracker
     /// until its peer disconnected, so a node with long-lived connections
-    /// leaked about one entry per relayed UPDATE (a 24h jemalloc profile of a
-    /// staging peer held 128 MiB here). The GC task must sweep entries that
+    /// leaked about one entry per relayed UPDATE (see #4565 and its PR for the
+    /// heap profile). The GC task must sweep entries that
     /// have not been registered again within the retention window, while
     /// leaving recent ones, and the `has_live_connection` signal they feed,
     /// in place.

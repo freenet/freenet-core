@@ -21,7 +21,8 @@ use crate::util::time_source::DynTimeSource;
 /// sweep they stayed until the peer disconnected, which on a long-lived
 /// connection is never.
 ///
-/// Ten minutes is twice the `5 * OPERATION_TTL` cutoff after which the GC task
+/// Ten minutes is twice the `UNDER_PROGRESS_TTL_MULTIPLIER * OPERATION_TTL`
+/// (5 minute) cutoff after which the GC task
 /// stops waiting for an op still in `under_progress`, so no driver that is
 /// still allowed to run loses its entry while it keeps sending.
 pub(crate) const LIVE_TX_RETENTION: Duration =
@@ -30,8 +31,10 @@ pub(crate) const LIVE_TX_RETENTION: Duration =
 // A swept entry is no longer returned as orphaned when its peer disconnects,
 // so the retention must outlast every driver still allowed to wait on a peer.
 const _: () = assert!(
-    LIVE_TX_RETENTION.as_secs() >= 2 * 5 * crate::config::OPERATION_TTL.as_secs(),
-    "LIVE_TX_RETENTION must stay well above the 5x OPERATION_TTL GC cutoff"
+    LIVE_TX_RETENTION.as_secs()
+        >= 2 * crate::config::UNDER_PROGRESS_TTL_MULTIPLIER
+            * crate::config::OPERATION_TTL.as_secs(),
+    "LIVE_TX_RETENTION must stay at least twice the under_progress GC cutoff"
 );
 
 /// After a sweep, a map whose table holds more than this many slots per
@@ -649,6 +652,10 @@ mod tests {
         assert!(!tracker.has_live_connection(peer));
         assert_eq!(tracker.len(), 0, "an emptied peer must lose its key");
         assert_eq!(tracker.swept_transactions_total(), 1);
+        // A swept transaction is no longer reported as orphaned when its
+        // peer later disconnects; the retention outlasts every driver that
+        // could still be waiting on it (see the assertion on the constant).
+        assert!(tracker.prune_transactions_from_peer(peer).is_empty());
 
         // A second sweep has nothing left and does not recount.
         assert_eq!(tracker.sweep_expired(), 0);
@@ -707,8 +714,8 @@ mod tests {
     }
 
     /// A sweep that empties a large map must give the table memory back:
-    /// a DashMap keeps its peak capacity otherwise, and the 96 MiB of the
-    /// #4565 profile was that table.
+    /// a DashMap keeps its peak capacity otherwise, and in the #4565 heap
+    /// profile most of the tracker's memory was this table.
     #[test]
     fn sweep_expired_shrinks_a_sparse_table() {
         let (tracker, clock) = tracker_with_mock_clock();
