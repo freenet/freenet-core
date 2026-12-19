@@ -1584,6 +1584,9 @@ run_setup_scenario() {
         . "$INSTALL"
         os="linux"
         selinux_active() { return 1; }
+        # These scenarios exercise the systemd paths; a host without systemd
+        # has its own tests below (#5125).
+        systemd_running() { return 0; }
         sudo() {
             printf "SUDO:%s\n" "$*" >> "$SVC_LOG"
             if [ "$1" = "-H" ] && [ "$2" = "-u" ]; then
@@ -1713,6 +1716,7 @@ start_fail_out=$(FAKE_START_FAIL=1 FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" S
     . "$INSTALL"
     os="linux"
     selinux_active() { return 1; }
+    systemd_running() { return 0; }
     is_root() { return 1; }
     sudo_noninteractive_ok() { return 1; }
     has_system_unit() { return 1; }
@@ -1740,6 +1744,7 @@ restart_fail_out=$(FAKE_START_FAIL=1 FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL"
     . "$INSTALL"
     os="linux"
     selinux_active() { return 1; }
+    systemd_running() { return 0; }
     is_root() { return 1; }
     sudo_noninteractive_ok() { return 0; }
     has_system_unit() { return 0; }
@@ -1774,6 +1779,7 @@ flag_after_setup() {
         . "$INSTALL"
         os="linux"
         selinux_active() { return 1; }
+        systemd_running() { return 0; }
         sudo() { if [ "${1:-}" = "--" ]; then shift; fi; "$@"; }
         '"$overrides"'
         freenet_running=0
@@ -1993,6 +1999,119 @@ piped_svc_answer=$(
     )
 )
 check_eq "piped n reaches service prompt untouched when has_tty=0" "n" "$piped_svc_answer"
+
+# ── Linux without systemd (Void/runit, Alpine/OpenRC, Devuan): #5125 ──────
+# `freenet service install` only knows systemd on Linux. Before this check the
+# installer offered a service anyway, the install failed, and the user got a
+# generic "Service installation failed" with nothing saying why. The installer
+# now detects the missing systemd up front, names the init system it found,
+# and shows how to run the node by hand.
+
+# Build a fake filesystem root containing the given marker paths.
+#   $1: root name, rest: "d:<path>" (directory) or "f:<path>" (file)
+make_init_root() {
+    r="$TEST_TMP/initroot-$1"
+    shift
+    mkdir -p "$r"
+    for m in "$@"; do
+        case "$m" in
+            d:*) mkdir -p "$r/${m#d:}" ;;
+            f:*) mkdir -p "$r/$(dirname "${m#f:}")"; : > "$r/${m#f:}" ;;
+        esac
+    done
+    printf '%s\n' "$r"
+}
+
+detect_init_in() {
+    # shellcheck disable=SC2016
+    FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; detect_init_system "$1"' _ "$1"
+}
+
+check_eq "detect_init_system: systemd" "systemd" \
+    "$(detect_init_in "$(make_init_root systemd d:run/systemd/system f:etc/inittab)")"
+check_eq "detect_init_system: runit (Void)" "runit" \
+    "$(detect_init_in "$(make_init_root runit d:run/runit d:etc/runit/runsvdir)")"
+check_eq "detect_init_system: runit from /etc/runit alone" "runit" \
+    "$(detect_init_in "$(make_init_root runit-etc d:etc/runit/runsvdir)")"
+check_eq "detect_init_system: OpenRC (Alpine) wins over its inittab" "openrc" \
+    "$(detect_init_in "$(make_init_root openrc d:run/openrc f:etc/inittab)")"
+check_eq "detect_init_system: s6" "s6" \
+    "$(detect_init_in "$(make_init_root s6 d:run/s6-rc)")"
+check_eq "detect_init_system: dinit" "dinit" \
+    "$(detect_init_in "$(make_init_root dinit d:etc/dinit.d)")"
+check_eq "detect_init_system: sysvinit (Devuan)" "sysvinit" \
+    "$(detect_init_in "$(make_init_root sysv f:etc/inittab)")"
+check_eq "detect_init_system: nothing recognisable is unknown" "unknown" \
+    "$(detect_init_in "$(make_init_root empty)")"
+
+# systemd_running needs BOTH systemctl and a booted systemd: a container or a
+# Devuan box can have systemctl installed without systemd as PID 1.
+systemd_running_in() {
+    # $1: fake root, $2: "1" if systemctl is on PATH
+    # shellcheck disable=SC2016
+    FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" HAVE_SYSTEMCTL="$2" sh -c '
+        . "$INSTALL"
+        has_cmd() { [ "$1" = systemctl ] && [ "$HAVE_SYSTEMCTL" = 1 ]; }
+        if systemd_running "$1"; then echo yes; else echo no; fi
+    ' _ "$1"
+}
+SD_ROOT=$(make_init_root sd-booted d:run/systemd/system)
+NOSD_ROOT=$(make_init_root sd-absent d:run/runit)
+check_eq "systemd_running: booted systemd with systemctl" "yes" "$(systemd_running_in "$SD_ROOT" 1)"
+check_eq "systemd_running: systemctl present but systemd not booted" "no" "$(systemd_running_in "$NOSD_ROOT" 1)"
+check_eq "systemd_running: booted marker but no systemctl" "no" "$(systemd_running_in "$SD_ROOT" 0)"
+
+# setup_service on a runit host: never calls `service install` (which can only
+# fail there), and prints the detected init system plus how to run by hand.
+NOSD_LOG="$TEST_TMP/nosd-calls.log"
+: > "$NOSD_LOG"
+# shellcheck disable=SC2016
+nosd_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" SVC_LOG="$NOSD_LOG" FAKE_SVC_BIN="$FAKE_SVC_BIN" sh -eu -c '
+    . "$INSTALL"
+    os="linux"
+    systemd_running() { return 1; }
+    detect_init_system() { echo runit; }
+    is_root() { return 1; }
+    sudo_noninteractive_ok() { return 0; }
+    has_system_unit() { return 1; }
+    has_user_unit() { return 1; }
+    has_cmd() { case "$1" in sudo) return 0 ;; *) return 1 ;; esac; }
+    sudo() { printf "SUDO:%s\n" "$*" >> "$SVC_LOG"; }
+    setup_service "$FAKE_SVC_BIN" 0 0 0
+    echo "RC:$?"
+' 2>&1)
+check_eq "setup_service (no systemd): runs no service or sudo command" "" "$(cat "$NOSD_LOG")"
+case "$nosd_out" in
+    *"RC:0"*) pass "setup_service (no systemd): returns success under set -eu" ;;
+    *) fail "setup_service (no systemd): returns success under set -eu" "got: $nosd_out" ;;
+esac
+case "$nosd_out" in
+    *"does not use systemd"*"runit"*) pass "setup_service (no systemd): names the detected init system" ;;
+    *) fail "setup_service (no systemd): names the detected init system" "got: $nosd_out" ;;
+esac
+case "$nosd_out" in
+    *"$FAKE_SVC_BIN network"*"$FAKE_SVC_BIN update --quiet"*) pass "setup_service (no systemd): shows how to run and update the node by hand" ;;
+    *) fail "setup_service (no systemd): shows how to run and update the node by hand" "got: $nosd_out" ;;
+esac
+case "$nosd_out" in
+    *"issues/5125"*) pass "setup_service (no systemd): links the tracking issue" ;;
+    *) fail "setup_service (no systemd): links the tracking issue" "got: $nosd_out" ;;
+esac
+
+# main() must decide this BEFORE asking "Set up ... background service? [Y/n]":
+# offering a service the installer cannot create, then failing, is the bug.
+# Source check (main() downloads), bounded to main's body.
+nosd_main_body=$(awk '/^main\(\) \{/ { f = 1 } f { print } f && /^\}/ { exit }' "$INSTALL")
+nosd_before_prompt=${nosd_main_body%%Set up Freenet to run as an auto-updating*}
+if [ "$nosd_before_prompt" = "$nosd_main_body" ]; then
+    fail "main: checks for systemd before the service prompt" "service prompt not found in main"
+else
+    # shellcheck disable=SC2016
+    case "$nosd_before_prompt" in
+        *'! systemd_running'*'warn_no_systemd'*) pass "main: checks for systemd before the service prompt" ;;
+        *) fail "main: checks for systemd before the service prompt" "no systemd_running/warn_no_systemd guard ahead of the prompt" ;;
+    esac
+fi
 
 echo
 if [ "$fails" -eq 0 ]; then

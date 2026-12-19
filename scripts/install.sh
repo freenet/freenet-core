@@ -15,7 +15,10 @@
 # most reliable on the servers/VPS that dominate the node population - and
 # otherwise installs a user service WITH lingering enabled (so it still runs
 # when nobody is logged in). It only leaves a node unsupervised when you
-# explicitly opt out.
+# explicitly opt out, or on a Linux system that does not run systemd (Void,
+# Alpine, Devuan, and others): the service setup supports only systemd there, so the
+# installer skips the service, names the init system it detected, and prints
+# how to run the node by hand (#5125).
 #
 # Options (via environment variables):
 #   FREENET_INSTALL_DIR  - Installation directory (default: ~/.local/bin)
@@ -962,6 +965,69 @@ warn_unsupervised() {
     echo ""
 }
 
+# True if systemd is the running init system AND systemctl is available.
+#   $1 = filesystem root (optional; tests pass a fake tree)
+# `/run/systemd/system` is the marker sd_booted(3) checks: it exists only when
+# systemd booted the machine. systemctl alone is not enough - a container, or a
+# Devuan box with the package installed, can have it without systemd as PID 1.
+# `freenet service install` supports only systemd on Linux (#5125), so
+# without both of these it can only fail.
+systemd_running() {
+    has_cmd systemctl && [ -d "${1:-}/run/systemd/system" ]
+}
+
+# Best-effort name of the running init system, shown to the user when systemd
+# is missing so the message (and any bug report) says what they actually run.
+#   $1 = filesystem root (optional; tests pass a fake tree)
+# Echoes systemd, runit, openrc, s6, dinit, sysvinit, or unknown. Only paths
+# are probed, never commands, so nothing here can print to stdout except the
+# answer. Order matters: OpenRC (Alpine, Gentoo, Devuan's option) and runit
+# (Void) can sit on top of a sysvinit-style /etc/inittab, so inittab is last.
+detect_init_system() {
+    r=${1:-}
+    if [ -d "$r/run/systemd/system" ]; then
+        echo "systemd"
+    elif [ -d "$r/run/runit" ] || [ -d "$r/etc/runit" ]; then
+        echo "runit"
+    elif [ -d "$r/run/openrc" ]; then
+        echo "openrc"
+    elif [ -d "$r/run/s6-rc" ] || [ -d "$r/run/s6" ]; then
+        echo "s6"
+    elif [ -e "$r/run/dinitctl" ] || [ -d "$r/etc/dinit.d" ]; then
+        echo "dinit"
+    elif [ -f "$r/etc/inittab" ]; then
+        echo "sysvinit"
+    else
+        echo "unknown"
+    fi
+}
+
+# Explain, on a Linux host without systemd, why no service was set up and how
+# to run the node by hand (#5125).
+#   $1 = installed binary, $2 = detected init system
+# The restart loop mirrors the systemd unit: exit 43 means another node
+# already holds the port, so stop; any other exit (42 = update needed, or a
+# crash) runs `freenet update` and starts the node again.
+warn_no_systemd() {
+    cmd=$(freenet_cmd "$1")
+    echo ""
+    warn "This system does not use systemd (detected init system: $2)."
+    warn "Freenet's service setup supports only systemd on Linux, so Freenet is"
+    warn "installed but NOT running under a service manager. A node run by hand"
+    warn "exits when a new release is out and does not restart on its own."
+    echo ""
+    echo "To run the node in the foreground:"
+    echo "  $cmd network"
+    echo ""
+    echo "To keep it running and updating, run it in a restart loop instead"
+    echo "(for example inside tmux or screen, or from your init system):"
+    echo "  while true; do $cmd network; [ \$? -eq 43 ] && break; $cmd update --quiet; sleep 10; done"
+    echo ""
+    echo "Service support for $2 is tracked at:"
+    echo "  https://github.com/freenet/freenet-core/issues/5125"
+    echo ""
+}
+
 # True if the Linux systemd freenet service ("system" or "user") is active.
 linux_service_is_active() {
     has_cmd systemctl || return 1
@@ -1186,7 +1252,14 @@ setup_service() {
         return
     fi
 
-    # Linux.
+    # Linux. `main` already checks this before offering a service; checking
+    # again here keeps every caller from running a `service install` that can
+    # only fail without systemd (#5125).
+    if ! systemd_running ""; then
+        warn_no_systemd "$bin" "$(detect_init_system "")"
+        return
+    fi
+
     had_system_unit=0
     if has_system_unit; then
         had_system_unit=1
@@ -1699,6 +1772,11 @@ main() {
     if [ "${FREENET_NO_SERVICE:-0}" = "1" ]; then
         info "FREENET_NO_SERVICE is set: installing without a service."
         warn_unsupervised "$install_dir/freenet"
+    elif [ "$os" = "linux" ] && ! systemd_running ""; then
+        # Void (runit), Alpine (OpenRC), Devuan (sysvinit) and similar: the
+        # service setup supports only systemd, so do not offer a service that
+        # can only fail. Say what was detected and how to run by hand (#5125).
+        warn_no_systemd "$install_dir/freenet" "$(detect_init_system "")"
     else
         echo ""
         decline=0
