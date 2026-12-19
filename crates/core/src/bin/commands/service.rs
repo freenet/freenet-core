@@ -3987,14 +3987,15 @@ echo "RC=$?"
         }
     }
 
-    /// Regression: `sudo freenet uninstall --purge` without `--system`, on a
+    /// Pins which home a Linux purge targets once the caller has decided the
+    /// mode. Context: `sudo freenet uninstall --purge` without `--system`, on a
     /// system-service install, purged root's data dirs instead of the service
-    /// user's. Both uninstall paths decided system mode before removing the
-    /// unit, then purged with the raw `--system` flag (top-level `uninstall`)
-    /// or re-ran auto-detection after the unit was gone (`service uninstall`),
-    /// so the purge saw user mode and fell through to the invoking user's
-    /// `ProjectDirs`. Callers now pass the pre-removal mode and the service
-    /// user's home from the unit; this pins how that resolves.
+    /// user's, because both uninstall paths purged with a mode that no longer
+    /// saw the (already removed) unit. That wiring lives in the callers
+    /// (`UninstallCommand::run`, linux `uninstall_service`), which read
+    /// `/etc/systemd/system` and so are not unit-testable here; it was checked
+    /// end to end in a container (see the PR). This test covers only the
+    /// resolution order the callers rely on.
     #[cfg(target_os = "linux")]
     #[test]
     fn test_linux_purge_home_prefers_service_user_home_in_system_mode() {

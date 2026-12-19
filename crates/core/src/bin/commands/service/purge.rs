@@ -291,7 +291,9 @@ pub(super) fn purge_data_dirs(
 
 /// Home directory whose XDG dirs a Linux purge must target, or `None` to purge
 /// the invoking user's own `ProjectDirs`. In system mode the service user's
-/// home from the unit wins, then the `SUDO_USER` fallback. Pure so the
+/// home from the unit wins, then the `SUDO_USER` fallback. (A unit with
+/// `User=root` yields no service home, since root is rejected as a service
+/// user, so it too falls back to `SUDO_USER`.) Pure so the
 /// decision is testable without touching process env or a real unit file.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn linux_purge_home(
