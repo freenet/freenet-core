@@ -630,12 +630,20 @@ pub(crate) fn install(layout: &RunitLayout) -> Result<()> {
     Ok(())
 }
 
-/// runit's service control tool. A parameter of the functions that run it, so
-/// tests can pass a fake.
-const SV: &str = "sv";
+/// runit's service control tool, as a program and leading arguments. A
+/// parameter of the functions that run it, so tests can pass a fake (run
+/// through `sh`, since executing a script the test process just wrote races
+/// other test threads' forks and can fail with ETXTBSY).
+const SV: &[&str] = &["sv"];
 
-fn sv(sv_cmd: &str, args: &[&str], dir: &Path) -> Result<std::process::ExitStatus> {
-    std::process::Command::new(sv_cmd)
+fn sv_command(sv_cmd: &[&str]) -> std::process::Command {
+    let mut cmd = std::process::Command::new(sv_cmd[0]);
+    cmd.args(&sv_cmd[1..]);
+    cmd
+}
+
+fn sv(sv_cmd: &[&str], args: &[&str], dir: &Path) -> Result<std::process::ExitStatus> {
+    sv_command(sv_cmd)
         .args(args)
         .arg(dir)
         .stdin(std::process::Stdio::null())
@@ -644,8 +652,8 @@ fn sv(sv_cmd: &str, args: &[&str], dir: &Path) -> Result<std::process::ExitStatu
 }
 
 /// Whether a runsv supervises `dir`, asked without printing anything.
-fn supervised(sv_cmd: &str, dir: &Path) -> bool {
-    std::process::Command::new(sv_cmd)
+fn supervised(sv_cmd: &[&str], dir: &Path) -> bool {
+    sv_command(sv_cmd)
         .arg("status")
         .arg(dir)
         .stdin(std::process::Stdio::null())
@@ -674,21 +682,24 @@ enum SvState {
 }
 
 fn parse_sv_state(status: &str) -> SvState {
-    if status.starts_with("run:") {
+    // `sv status` appends the log service after a `;` ("...; run: log: ...");
+    // only the main service's part counts.
+    let main = status.split(';').next().unwrap_or(status);
+    if main.starts_with("run:") {
         SvState::Run
-    } else if status.starts_with("down:") && status.contains("want up") {
+    } else if main.starts_with("down:") && main.contains("want up") {
         SvState::Starting
-    } else if status.starts_with("down:") {
+    } else if main.starts_with("down:") {
         SvState::Down
-    } else if status.starts_with("finish:") {
+    } else if main.starts_with("finish:") {
         SvState::Finish
     } else {
         SvState::Unknown
     }
 }
 
-fn sv_state(sv_cmd: &str, dir: &Path) -> SvState {
-    std::process::Command::new(sv_cmd)
+fn sv_state(sv_cmd: &[&str], dir: &Path) -> SvState {
+    sv_command(sv_cmd)
         .arg("status")
         .arg(dir)
         .stdin(std::process::Stdio::null())
@@ -754,13 +765,13 @@ fn sv_failed(layout: &RunitLayout, action: &str) -> anyhow::Error {
 /// once when a stop is requested, and an update it is applying must not be
 /// orphaned next to a later node (runsv cannot signal ./finish, and marks the
 /// service down on `sv kill` while ./finish still runs).
-fn stop_with(layout: &RunitLayout, sv_cmd: &str, waits: &Waits) -> Result<()> {
+fn stop_with(layout: &RunitLayout, sv_cmd: &[&str], waits: &Waits) -> Result<()> {
     require_installed(layout)?;
     let dir = &layout.service_dir;
     if !sv(sv_cmd, &["down"], dir)?.success() {
         return Err(sv_failed(layout, "stop"));
     }
-    let (mut run_polls, mut finish_polls) = (0, 0);
+    let (mut run_polls, mut finish_polls, mut starting_polls) = (0, 0, 0);
     let mut killed = false;
     let mut told_finish = false;
     loop {
@@ -796,7 +807,15 @@ fn stop_with(layout: &RunitLayout, sv_cmd: &str, waits: &Waits) -> Result<()> {
                     );
                 }
             }
-            SvState::Starting => {}
+            SvState::Starting => {
+                starting_polls += 1;
+                if starting_polls >= waits.start {
+                    bail!(
+                        "runit did not act on the stop request; check `sv status {}`.",
+                        dir.display()
+                    );
+                }
+            }
             SvState::Unknown => return Err(sv_failed(layout, "stop")),
         }
         std::thread::sleep(waits.poll);
@@ -806,7 +825,7 @@ fn stop_with(layout: &RunitLayout, sv_cmd: &str, waits: &Waits) -> Result<()> {
 /// Start the service and wait until the node runs. A ./finish still running
 /// (a restart backoff of up to five minutes, or an update) is stopped first,
 /// so a start is not held up by a backoff, as `systemctl start` is not.
-fn start_with(layout: &RunitLayout, sv_cmd: &str, waits: &Waits) -> Result<()> {
+fn start_with(layout: &RunitLayout, sv_cmd: &[&str], waits: &Waits) -> Result<()> {
     require_installed(layout)?;
     let dir = &layout.service_dir;
     if sv_state(sv_cmd, dir) == SvState::Finish {
@@ -827,7 +846,7 @@ fn start_with(layout: &RunitLayout, sv_cmd: &str, waits: &Waits) -> Result<()> {
     )
 }
 
-fn restart_with(layout: &RunitLayout, sv_cmd: &str, waits: &Waits) -> Result<()> {
+fn restart_with(layout: &RunitLayout, sv_cmd: &[&str], waits: &Waits) -> Result<()> {
     stop_with(layout, sv_cmd, waits)?;
     start_with(layout, sv_cmd, waits)
 }
@@ -876,7 +895,7 @@ pub(crate) fn remove(layout: &RunitLayout) -> Result<bool> {
     remove_with(layout, SV, &WAITS)
 }
 
-fn remove_with(layout: &RunitLayout, sv_cmd: &str, waits: &Waits) -> Result<bool> {
+fn remove_with(layout: &RunitLayout, sv_cmd: &[&str], waits: &Waits) -> Result<bool> {
     let dir = &layout.service_dir;
     if !layout.installed() {
         return Ok(false);
@@ -1589,9 +1608,18 @@ mod tests {
         assert!(!layout.service_dir.exists());
     }
 
+    /// A fake `sv` script, run as `sh <script>` (see [`SV`]).
+    struct SvFake(PathBuf);
+
+    impl SvFake {
+        fn cmd(&self) -> [&str; 2] {
+            ["sh", self.0.to_str().unwrap()]
+        }
+    }
+
     /// A fake `sv` for [`remove_with`]: logs its arguments, and `status`
     /// fails as it does once no runsv supervises the directory.
-    fn unsupervised_sv(dir: &Path) -> String {
+    fn unsupervised_sv(dir: &Path) -> SvFake {
         let path = dir.join("sv");
         let log = dir.join("sv.log");
         std::fs::write(
@@ -1603,7 +1631,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path.to_string_lossy().into_owned()
+        SvFake(path)
     }
 
     #[test]
@@ -1612,13 +1640,13 @@ mod tests {
         let layout = test_layout(root.path(), true);
         let installed = install_test_files(&layout).unwrap();
         let sv = unsupervised_sv(root.path());
-        assert!(remove_with(&layout, &sv, &TEST_WAITS).unwrap());
+        assert!(remove_with(&layout, &sv.cmd(), &TEST_WAITS).unwrap());
         assert!(installed.link.symlink_metadata().is_err(), "link removed");
         assert!(!layout.service_dir.exists(), "service dir removed");
         let log = std::fs::read_to_string(root.path().join("sv.log")).unwrap();
         assert!(log.lines().next().unwrap().starts_with("down "), "{log}");
         // Not installed any more.
-        assert!(!remove_with(&layout, &sv, &TEST_WAITS).unwrap());
+        assert!(!remove_with(&layout, &sv.cmd(), &TEST_WAITS).unwrap());
     }
 
     #[test]
@@ -1633,7 +1661,7 @@ mod tests {
         let link = root.path().join("var/service/freenet");
         std::os::unix::fs::symlink("/elsewhere", &link).unwrap();
         let sv = unsupervised_sv(root.path());
-        assert!(remove_with(&layout, &sv, &TEST_WAITS).unwrap());
+        assert!(remove_with(&layout, &sv.cmd(), &TEST_WAITS).unwrap());
         assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("/elsewhere"));
     }
 
@@ -1739,7 +1767,7 @@ mod tests {
 
     /// A fake `sv` whose `status` answers come from `statuses` in order (the
     /// last one repeats), and which logs every command.
-    fn queued_sv(dir: &Path, statuses: &[&str]) -> (String, PathBuf) {
+    fn queued_sv(dir: &Path, statuses: &[&str]) -> (SvFake, PathBuf) {
         let queue = dir.join("sv.queue");
         let log = dir.join("sv.log");
         std::fs::write(&queue, statuses.join("\n") + "\n").unwrap();
@@ -1759,7 +1787,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        (path.to_string_lossy().into_owned(), log)
+        (SvFake(path), log)
     }
 
     fn installed_layout(root: &Path) -> RunitLayout {
@@ -1801,7 +1829,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let layout = installed_layout(root.path());
         let (sv, log) = queued_sv(root.path(), &["run: x", "down: x"]);
-        stop_with(&layout, &sv, &TEST_WAITS).unwrap();
+        stop_with(&layout, &sv.cmd(), &TEST_WAITS).unwrap();
         assert_eq!(commands(&log), ["down", "status", "status"]);
     }
 
@@ -1810,7 +1838,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let layout = installed_layout(root.path());
         let (sv, log) = queued_sv(root.path(), &["run: x", "run: x", "run: x", "down: x"]);
-        stop_with(&layout, &sv, &TEST_WAITS).unwrap();
+        stop_with(&layout, &sv.cmd(), &TEST_WAITS).unwrap();
         assert_eq!(
             commands(&log),
             ["down", "status", "status", "status", "kill", "status"]
@@ -1833,7 +1861,7 @@ mod tests {
                 "down: x",
             ],
         );
-        stop_with(&layout, &sv, &TEST_WAITS).unwrap();
+        stop_with(&layout, &sv.cmd(), &TEST_WAITS).unwrap();
         assert!(
             !commands(&log).contains(&"kill".to_string()),
             "{:?}",
@@ -1841,7 +1869,7 @@ mod tests {
         );
         // Past the bound it gives up rather than wait forever.
         let (sv, _) = queued_sv(root.path(), &["finish: x"]);
-        assert!(stop_with(&layout, &sv, &TEST_WAITS).is_err());
+        assert!(stop_with(&layout, &sv.cmd(), &TEST_WAITS).is_err());
     }
 
     #[test]
@@ -1853,8 +1881,35 @@ mod tests {
             root.path(),
             &["down: x: 0s, normally up, want up", "run: x", "down: x: 1s"],
         );
-        stop_with(&layout, &sv, &TEST_WAITS).unwrap();
+        stop_with(&layout, &sv.cmd(), &TEST_WAITS).unwrap();
         assert_eq!(commands(&log), ["down", "status", "status", "status"]);
+    }
+
+    #[test]
+    fn parse_sv_state_ignores_the_log_service() {
+        assert_eq!(
+            parse_sv_state("down: freenet: 0s, normally up, want up; run: log: (pid 9) 3s"),
+            SvState::Starting
+        );
+        assert_eq!(
+            parse_sv_state("down: freenet: 3s, normally up; down: log: 0s, want up"),
+            SvState::Down
+        );
+        assert_eq!(
+            parse_sv_state("finish: freenet: (pid 7) 2s; run: log: (pid 9) 3s"),
+            SvState::Finish
+        );
+    }
+
+    #[test]
+    fn stop_gives_up_if_runit_never_acts() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = installed_layout(root.path());
+        let (sv, _) = queued_sv(root.path(), &["down: x: 0s, normally up, want up"]);
+        let err = stop_with(&layout, &sv.cmd(), &TEST_WAITS)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("did not act on the stop request"), "{err}");
     }
 
     #[test]
@@ -1862,13 +1917,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let layout = installed_layout(root.path());
         let (sv, log) = queued_sv(root.path(), &["run: x"]);
-        let err = stop_with(&layout, &sv, &TEST_WAITS)
+        let err = stop_with(&layout, &sv.cmd(), &TEST_WAITS)
             .unwrap_err()
             .to_string();
         assert!(err.contains("still running after KILL"), "{err}");
         assert_eq!(commands(&log).iter().filter(|c| *c == "kill").count(), 1);
         let (sv, _) = queued_sv(root.path(), &["warning: x: unable to open supervise/ok"]);
-        assert!(stop_with(&layout, &sv, &TEST_WAITS).is_err());
+        assert!(stop_with(&layout, &sv.cmd(), &TEST_WAITS).is_err());
     }
 
     #[test]
@@ -1876,7 +1931,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let layout = installed_layout(root.path());
         let (sv, log) = queued_sv(root.path(), &["finish: x", "down: x", "run: x"]);
-        start_with(&layout, &sv, &TEST_WAITS).unwrap();
+        start_with(&layout, &sv.cmd(), &TEST_WAITS).unwrap();
         assert_eq!(commands(&log), ["status", "down", "status", "up", "status"]);
     }
 
@@ -1885,7 +1940,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let layout = installed_layout(root.path());
         let (sv, log) = queued_sv(root.path(), &["down: x", "down: x", "run: x"]);
-        restart_with(&layout, &sv, &TEST_WAITS).unwrap();
+        restart_with(&layout, &sv.cmd(), &TEST_WAITS).unwrap();
         assert_eq!(commands(&log), ["down", "status", "status", "up", "status"]);
     }
 
@@ -1894,7 +1949,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let layout = test_layout(root.path(), true);
         let (sv, _) = queued_sv(root.path(), &["run: x"]);
-        let err = start_with(&layout, &sv, &TEST_WAITS)
+        let err = start_with(&layout, &sv.cmd(), &TEST_WAITS)
             .unwrap_err()
             .to_string();
         assert!(err.contains("not installed"), "{err}");
@@ -1903,12 +1958,12 @@ mod tests {
         let fail = root.path().join("svfail");
         std::fs::write(&fail, "#!/bin/sh\nexit 1\n").unwrap();
         std::fs::set_permissions(&fail, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let fail = fail.to_string_lossy().into_owned();
-        assert!(stop_with(&layout, &fail, &TEST_WAITS).is_err());
-        assert!(start_with(&layout, &fail, &TEST_WAITS).is_err());
+        let fail = SvFake(fail);
+        assert!(stop_with(&layout, &fail.cmd(), &TEST_WAITS).is_err());
+        assert!(start_with(&layout, &fail.cmd(), &TEST_WAITS).is_err());
         // A node that never comes up is reported, not announced as started.
         let (sv, _) = queued_sv(root.path(), &["down: x"]);
-        let err = start_with(&layout, &sv, &TEST_WAITS)
+        let err = start_with(&layout, &sv.cmd(), &TEST_WAITS)
             .unwrap_err()
             .to_string();
         assert!(err.contains("did not stay running"), "{err}");
