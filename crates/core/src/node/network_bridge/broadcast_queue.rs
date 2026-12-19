@@ -1297,8 +1297,10 @@ mod queue {
             let mut ready: Option<u64> = None;
             let mut newly_paced = Vec::new();
             // Maps a budget-blocked contract to the minimum `state_size` known
-            // to be blocked during this scan (`0` for `Deferred`, so every
-            // entry for that contract is skipped without re-hitting DashMap).
+            // to be blocked during this scan, so entries of that contract at
+            // least that size are skipped without re-hitting DashMap. A
+            // deferred large leg blocks only legs above `SMALL_LEG_BYTES`
+            // (smaller ones may take the #6841 fast path).
             let mut skipped_contracts: Option<HashMap<ContractInstanceId, usize>> = None;
             for (seq, key) in order {
                 if self.active.contains_key(key) {
@@ -4055,16 +4057,19 @@ mod queue {
             }
         }
 
-        /// #6695 / #6592: after a relay commits a maximum-size leg into `-50 MiB`
-        /// debt on a default 1 MB/s peer (20,000 B/s refill), a queued large-lane
-        /// update is deferred, superseded in place by an 8-byte tombstone (re-laned
-        /// to Small), and delivered via `drain_lane` once the debt clears at
-        /// ~2,621.44 s (~44 min) instead of stalling for ~3.6 h at the old 4 KiB/s.
-        /// FALSIFY: set `NODE_CAP_CONTRACT_RATE_SHARE` to `0.0001` and the
-        /// tombstone stays deferred past 2,630 s.
+        /// #6695 / #6592 / #6841: after a relay commits a maximum-size leg into
+        /// `-50 MiB` debt on a default 1 MB/s peer, a queued large-lane update is
+        /// deferred and then superseded in place by an 8-byte tombstone (re-laned
+        /// to Small). The tombstone takes the small-leg fast path and is
+        /// delivered at once; before #6841 it waited out the debt (~2,621 s at
+        /// 20,000 B/s). The superseded large update is never sent. (The
+        /// 20,000 B/s debt-clearing time itself is pinned by
+        /// `a_maximum_size_relay_debt_clears_in_the_expected_time`.)
+        /// FALSIFY: set `SMALL_LEG_BYTES` to 0 and the tombstone is not
+        /// delivered within 1 s.
         #[tokio::test(start_paused = true)]
         #[serial_test::serial(broadcast_queue_depth_gauge)]
-        async fn tombstone_supersedes_queued_large_update_and_delivers_after_50mib_debt_clears() {
+        async fn tombstone_supersedes_queued_large_update_and_skips_50mib_debt() {
             use crate::node::network_bridge::broadcast_budget::DEFAULT_CONTRACT_BURST_BYTES;
             use crate::transport::global_bandwidth::GlobalBandwidthManager;
 
@@ -4197,6 +4202,119 @@ mod queue {
             group.shutdown();
             w_large.await.expect("large worker stopped");
             w_small.await.expect("small worker stopped");
+        }
+
+        /// #6841: `pop_ready` must not let a deferred LARGE entry of a contract
+        /// block a SMALL entry of the same contract for another peer in the same
+        /// scan (the skip map blocks only sizes above `SMALL_LEG_BYTES`), while
+        /// the large entry stays paced until the debt clears. FALSIFY: store `0`
+        /// in the skip map for every `Deferred` (the pre-#6841 behaviour) and the
+        /// small leg is not delivered within 1 s.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn deferred_large_leg_does_not_block_small_leg_of_same_contract_to_other_peer() {
+            let spacing = test_spacing();
+            // 8 KiB burst at 4096 B/s: one 16 KiB leg leaves 8 KiB of debt (2 s).
+            let budget = Arc::new(BroadcastBudget::with_limits(
+                Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+                4096.0,
+                8192.0,
+            ));
+            let queue =
+                BroadcastQueue::with_spacing_and_budget(Arc::clone(&spacing), Arc::clone(&budget));
+            let group = LaneGroup {
+                small_pool: Arc::new(Semaphore::new(4)),
+                large_pool: Arc::new(Semaphore::new(2)),
+                upgrade_slots: Arc::new(Semaphore::new(super::super::MAX_PARKED_LANE_UPGRADES)),
+                small_notify: queue.small_notify.clone(),
+                large_notify: queue.large_notify.clone(),
+                spacing,
+                budget: Arc::clone(&budget),
+                propagation_sink: None,
+                max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
+            };
+            let c = contract(0x97);
+            let peer = |port: u16| {
+                PeerKeyLocation::new(
+                    crate::transport::TransportKeypair::new().public().clone(),
+                    std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                )
+            };
+            let (p0, pa, pb) = (peer(47697), peer(47698), peer(47699));
+            const BIG: usize = 16 * 1024;
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(PeerKeyLocation, usize)>();
+            let worker = tokio::spawn(drain_lane(
+                QueuedPayloadClass::Small,
+                queue.queue.clone(),
+                group.clone(),
+                move |entry: BroadcastEntry, scheduling: QueueScheduling| {
+                    let tx = tx.clone();
+                    async move {
+                        scheduling.budget_claim.commit_wire_bytes(entry.state_size);
+                        drop(tx.send((entry.target, entry.state_size)));
+                    }
+                },
+            ));
+
+            // Put the contract 8 KiB in debt.
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    c,
+                    p0.clone(),
+                    WrappedState::new(vec![1u8; BIG]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("first leg goes out on the full bucket")
+                .expect("channel open");
+            assert_eq!(first, (p0, BIG));
+            assert!(budget.is_deferred(c.id()));
+
+            // Large entry to peer A queued FIRST (older in scan order), then a
+            // small entry to peer B. Same contract, same lane.
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    c,
+                    pa.clone(),
+                    WrappedState::new(vec![2u8; BIG]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    c,
+                    pb.clone(),
+                    WrappedState::new(vec![0xffu8; 8]),
+                    super::super::no_fanout(),
+                )
+                .await;
+
+            let second = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("small leg must not be blocked by the deferred large leg")
+                .expect("channel open");
+            assert_eq!(second, (pb, 8));
+            assert!(
+                rx.try_recv().is_err(),
+                "large leg must still be paced while the contract is in debt"
+            );
+
+            // The large leg goes out once the 8 KiB debt clears (2 s, plus up to
+            // MAX_WAKE_POLL_INTERVAL for the lane's wake timer).
+            let third = tokio::time::timeout(Duration::from_secs(8), rx.recv())
+                .await
+                .expect("large leg must be delivered once the debt clears")
+                .expect("channel open");
+            assert_eq!(third, (pa, BIG));
+
+            group.shutdown();
+            worker.await.expect("worker stopped cleanly");
         }
 
         /// #6841 regression: a tiny update behind ONE 5 MB leg on a relay with
