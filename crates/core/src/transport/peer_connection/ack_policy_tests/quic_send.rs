@@ -1538,7 +1538,8 @@ fn a_session_in_shadow_sends_everything_on_udp() {
                     None,
                 )
                 .await;
-            // The UDP stream tasks run on the connection's clock, which is real.
+            // The UDP stream tasks run on the connection's clock, which is
+            // paused here: they need turns, not time.
             for _ in 0..200 {
                 tokio::task::yield_now().await;
             }
@@ -2864,7 +2865,6 @@ fn the_connections_clock_does_not_move_when_the_test_thread_stalls() {
         |rig| async move {
             let before = rig.e.clock.now_nanos();
             std::thread::sleep(Duration::from_millis(20));
-            tokio::task::yield_now().await;
             assert_eq!(rig.e.clock.now_nanos(), before);
         },
     );

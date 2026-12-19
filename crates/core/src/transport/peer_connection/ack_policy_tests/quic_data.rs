@@ -142,6 +142,9 @@ fn a_short_and_a_stream_on_a_path_arrive_as_the_udp_ones_do() {
                 )
             };
             let before = clocks(&rig.e);
+            // Tokio's clock is paused under this rig, so move it: a delivery
+            // that stamped a UDP clock now would then change it.
+            tokio::time::advance(Duration::from_millis(1)).await;
             rig.path.send_short(b"hello").await;
             assert_eq!(rig.e.conn.recv().await.unwrap(), b"hello");
             assert_eq!(rig.budget(), (0, 0), "released at once");
@@ -717,7 +720,6 @@ fn the_connections_clock_does_not_move_when_the_test_thread_stalls() {
         |rig| async move {
             let before = rig.e.clock.now_nanos();
             std::thread::sleep(Duration::from_millis(20));
-            tokio::task::yield_now().await;
             assert_eq!(rig.e.clock.now_nanos(), before);
         },
     );
