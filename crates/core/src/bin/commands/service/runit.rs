@@ -144,7 +144,7 @@ mkdir -p @STATE@ && date +%s >@STATE@/started
 # user (raising the hard limit needs CAP_SYS_RESOURCE). Failing that, at
 # least the soft limit up to the hard one.
 # shellcheck disable=SC3045  # ulimit -n: dash, busybox ash and bash all have it
-ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -H -n)" 2>/dev/null || :
+ulimit -n 65536 2>/dev/null || ulimit -S -n "$(ulimit -H -n)" 2>/dev/null || :
 # Like the systemd unit, which runs the node from /, not the root-owned
 # service directory.
 cd /
@@ -207,7 +207,8 @@ MAX_CONSECUTIVE_FAILURES=50
 # An exit 42 after at least this long, with nothing to update, is a routine
 # update check rather than a failure (p2p_impl::MIN_HEALTHY_UPTIME_FOR_UPDATE_EXIT).
 MIN_FAST_CRASH_RUNTIME=60
-# A run at least this long clears the failure count and the backoff.
+# A run at least this long clears the failure count and the backoff. Shorter
+# clean exits neither count nor clear it.
 MIN_HEALTHY_RUNTIME=300
 # A clean exit (or a stop signal) sooner than this is counted like a crash, so
 # a node that keeps exiting at once is capped, as systemd's StartLimitBurst
@@ -282,12 +283,6 @@ run_update() {
         @POST_STOP@="$status" @BINARY@ update --quiet
 }
 
-# A requested stop is not a crash, and must not wait for anything.
-if want_down; then
-    log "stopped on request (exit $1, signal $2)"
-    exit 0
-fi
-
 mkdir -p "$STATE"
 now=$(date +%s)
 started=$(cat "$STATE/started" 2>/dev/null)
@@ -303,8 +298,16 @@ runtime=$((now - started))
 if [ "$runtime" -ge "$MIN_HEALTHY_RUNTIME" ]; then
     failures=0
     backoff=10
-    # Saved now: the clean-exit paths below leave without saving.
+    # Saved now: a stop and the clean-exit paths below leave without saving,
+    # and a long run that ends in a stop or restart must still clear an old
+    # streak.
     save
+fi
+
+# A requested stop is not a crash, and must not wait for anything.
+if want_down; then
+    log "stopped on request (exit $1, signal $2)"
+    exit 0
 fi
 
 sig=${2:-0}
@@ -317,6 +320,8 @@ if [ "$1" = "-1" ]; then
         # HUP, INT, PIPE or TERM before the node installed its own handler: a
         # stop or `sv restart`, not a fault. The unit's "success killed" guard
         # (#5227); the node never reports a fault with these signals.
+        # A plain `sv restart` within MIN_CLEAN_RUNTIME of a start therefore
+        # costs one 10s backoff; `freenet service restart` stops first.
         1|2|13|15)
             if [ "$runtime" -lt "$MIN_CLEAN_RUNTIME" ]; then
                 fail "node ended by signal $sig after ${runtime}s"
@@ -657,6 +662,9 @@ enum SvState {
     Run,
     /// `down:` nothing is running.
     Down,
+    /// `down:` but `want up`: runsv has not started the node yet, or has not
+    /// yet read a `d` sent a moment ago. Not settled either way.
+    Starting,
     /// `finish:` the node has exited and ./finish is running: backing off or
     /// applying an update. runsv cannot signal it (runsv.c only signals
     /// ./run), so stopping means waiting for it.
@@ -668,6 +676,8 @@ enum SvState {
 fn parse_sv_state(status: &str) -> SvState {
     if status.starts_with("run:") {
         SvState::Run
+    } else if status.starts_with("down:") && status.contains("want up") {
+        SvState::Starting
     } else if status.starts_with("down:") {
         SvState::Down
     } else if status.starts_with("finish:") {
@@ -786,6 +796,7 @@ fn stop_with(layout: &RunitLayout, sv_cmd: &str, waits: &Waits) -> Result<()> {
                     );
                 }
             }
+            SvState::Starting => {}
             SvState::Unknown => return Err(sv_failed(layout, "stop")),
         }
         std::thread::sleep(waits.poll);
@@ -1168,10 +1179,16 @@ mod tests {
         assert!(script.starts_with("#!/bin/sh\n"));
         // The open-file limit is raised as root, before chpst drops to the
         // service user, who could not raise the hard limit.
+        let exec = script.find("exec chpst").unwrap();
         let ulimit = script
             .find("ulimit -n 65536")
             .expect("run raises the fd limit");
-        assert!(ulimit < script.find("exec chpst").unwrap());
+        let fallback = script
+            .find("ulimit -S -n \"$(ulimit -H -n)\"")
+            .expect("run falls back to the hard limit");
+        // Run from /, as the systemd unit does, not the service directory.
+        let cd = script.find("\ncd /\n").expect("run changes to /");
+        assert!(ulimit < exec && fallback < exec && cd < exec);
         let status = rig.command(&script).status().unwrap();
         assert!(status.success());
         let log = rig.take_log();
@@ -1621,6 +1638,26 @@ mod tests {
     }
 
     #[test]
+    fn log_run_keeps_the_log_private() {
+        let script = generate_log_run_script();
+        let chmod = script.find("chmod 750 /var/log/freenet").unwrap();
+        assert!(chmod < script.find("exec svlogd").unwrap());
+    }
+
+    #[test]
+    fn finish_stop_after_a_healthy_run_clears_the_streak() {
+        // A stop or restart is the usual end of a long run; it must not
+        // leave an old streak for the next crash to resume.
+        let rig = Rig::new();
+        rig.started(400);
+        rig.set("failures", "49");
+        rig.set("backoff", "300");
+        rig.finish_with("-1", "15", 0, "finish: .: (pid 1) 0s, want down");
+        assert_eq!(rig.get("failures"), "0");
+        assert_eq!(rig.get("backoff"), "10");
+    }
+
+    #[test]
     fn finish_healthy_clean_exit_saves_the_reset() {
         // The clean-exit paths leave without saving, so the reset after a
         // long run must already be on disk, or the next fast crash would
@@ -1804,6 +1841,33 @@ mod tests {
         );
         // Past the bound it gives up rather than wait forever.
         let (sv, _) = queued_sv(root.path(), &["finish: x"]);
+        assert!(stop_with(&layout, &sv, &TEST_WAITS).is_err());
+    }
+
+    #[test]
+    fn stop_does_not_take_a_pending_start_for_down() {
+        // `down: ..., want up` means runsv has not yet acted on the `d`.
+        let root = tempfile::tempdir().unwrap();
+        let layout = installed_layout(root.path());
+        let (sv, log) = queued_sv(
+            root.path(),
+            &["down: x: 0s, normally up, want up", "run: x", "down: x: 1s"],
+        );
+        stop_with(&layout, &sv, &TEST_WAITS).unwrap();
+        assert_eq!(commands(&log), ["down", "status", "status", "status"]);
+    }
+
+    #[test]
+    fn stop_reports_a_node_that_survives_kill_or_an_unsupervised_service() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = installed_layout(root.path());
+        let (sv, log) = queued_sv(root.path(), &["run: x"]);
+        let err = stop_with(&layout, &sv, &TEST_WAITS)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("still running after KILL"), "{err}");
+        assert_eq!(commands(&log).iter().filter(|c| *c == "kill").count(), 1);
+        let (sv, _) = queued_sv(root.path(), &["warning: x: unable to open supervise/ok"]);
         assert!(stop_with(&layout, &sv, &TEST_WAITS).is_err());
     }
 
