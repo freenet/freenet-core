@@ -1,3 +1,11 @@
+//! Tests where a spawned task sends on a timer while the stream is read under
+//! a `timeout` run on a paused tokio clock (`start_paused = true`). On the real
+//! clock, a stall of the test thread longer than the receive timeout (a loaded
+//! machine) let the timeout fire before the sender's next send, ending the
+//! receive loop early (#6803). On the paused clock time only moves when every
+//! task is waiting, so a timeout fires only when nothing else can happen: the
+//! lost-wakeup hang these tests look for still fails them, and load does not.
+
 use super::*;
 use crate::config::GlobalExecutor;
 use futures::stream::StreamExt;
@@ -82,7 +90,7 @@ impl Stream for MockExecutorReceiverStream {
 }
 
 /// Test PrioritySelectStream with notification arriving after initial poll
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[test_log::test]
 async fn test_priority_select_future_wakeup() {
     let (notif_tx, notif_rx) = mpsc::channel(10);
@@ -352,7 +360,7 @@ async fn test_priority_select_future_rapid_cancellations() {
 /// multiple .next().await calls, unlike the old approach that recreated futures each iteration.
 ///
 /// Enhanced version: sends MULTIPLE messages per channel to verify interleaving and priority.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[test_log::test]
 async fn test_priority_select_event_loop_simulation() {
     use futures::StreamExt;
@@ -567,7 +575,7 @@ async fn test_priority_select_event_loop_simulation() {
 /// intervals, and we verify all messages are received in perfect priority order.
 ///
 /// Uses seeded RNG for reproducibility - run with 5 different seeds to ensure robustness.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[test_log::test]
 async fn test_priority_select_concurrent_random_stress() {
     test_with_seed(42).await;
@@ -1000,7 +1008,7 @@ async fn test_with_seed(seed: u64) {
 /// Test that verifies waker registration across ALL channels when they're all Pending
 /// This is the critical behavior: when a PrioritySelectStream polls all 8 channels and they
 /// all return Pending, it must register wakers for ALL of them, not just some.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[test_log::test]
 async fn test_priority_select_all_pending_waker_registration() {
     use futures::StreamExt;
@@ -1118,7 +1126,7 @@ async fn test_priority_select_all_pending_waker_registration() {
 /// iteration loses waker registration, causing messages to be missed.
 ///
 /// This test verifies the fix using PrioritySelectStream which maintains waker registration.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[test_log::test]
 async fn test_sparse_messages_reproduce_race() {
     tracing::info!(
@@ -1217,7 +1225,7 @@ async fn test_sparse_messages_reproduce_race() {
 
 /// Test that stream-based approach doesn't lose messages with sparse arrivals
 /// This reproduces the race condition scenario but with the stream-based fix
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[test_log::test]
 async fn test_stream_no_lost_messages_sparse_arrivals() {
     use tokio_stream::wrappers::ReceiverStream;
@@ -1306,7 +1314,7 @@ async fn test_stream_no_lost_messages_sparse_arrivals() {
 
 /// Test that recreating futures on each poll maintains waker registration
 /// This tests the hypothesis for "special" types with async methods
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[test_log::test]
 async fn test_recreating_futures_maintains_waker() {
     tracing::info!("=== Testing that recreating futures on each poll maintains waker ===");
@@ -1592,7 +1600,7 @@ async fn test_recreating_futures_with_nested_select() {
 /// Test the critical edge case: messages arrive with very tight timing
 /// This simulates what happens in production when messages arrive rapidly
 /// while the nested select is processing.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[test_log::test]
 async fn test_nested_select_concurrent_arrivals() {
     use futures::StreamExt;
@@ -1769,7 +1777,7 @@ async fn test_nested_select_concurrent_arrivals() {
 ///
 /// This test verifies that messages sent AFTER the initial poll are received correctly,
 /// which would fail if wakers were being lost due to future recreation.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[test_log::test]
 async fn test_waker_registration_after_pending_poll() {
     // This test catches the specific bug pattern from issue #2253:
