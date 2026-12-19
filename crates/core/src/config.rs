@@ -2503,8 +2503,10 @@ pub fn default_config_dir_for(dirs: &ProjectDirs) -> PathBuf {
 /// The Roaming config directory that CLI commands (`service disable`,
 /// `set-telemetry-preference`, ...) wrote to on Windows before they were
 /// aligned with the node, if `config_dir` is the default config directory and
-/// the Roaming one differs from it. Only for reading or clearing files an
-/// older CLI left there; the node never reads it.
+/// the Roaming one differs from it. Only for clearing a stale disable marker an
+/// older CLI left there; the node never reads it. (A telemetry answer saved
+/// there is deliberately NOT honoured: it never took effect, so the installer
+/// asks again and the new answer lands where the node reads it.)
 pub fn legacy_cli_config_dir(config_dir: &Path) -> Option<PathBuf> {
     let dirs = ProjectDirs::from(QUALIFIER, ORGANIZATION, APPLICATION)?;
     legacy_cli_config_dir_from(config_dir, dirs.config_local_dir(), dirs.config_dir())
@@ -2518,13 +2520,6 @@ pub fn legacy_cli_config_dir_from(
 ) -> Option<PathBuf> {
     (config_dir == default_local && legacy_roaming != default_local)
         .then(|| legacy_roaming.to_path_buf())
-}
-
-/// [`is_telemetry_prompted`] in `config_dir`, or else in `legacy_dir` (see
-/// [`legacy_cli_config_dir`]), so an answer an older CLI saved in Roaming
-/// AppData on Windows still counts and the installer does not ask again.
-pub fn is_telemetry_prompted_with_legacy(config_dir: &Path, legacy_dir: Option<&Path>) -> bool {
-    is_telemetry_prompted(config_dir) || legacy_dir.is_some_and(is_telemetry_prompted)
 }
 
 /// Return whether the user has already answered or dismissed the telemetry
@@ -7175,6 +7170,21 @@ impl ConfigPathsArgs {
     }
 
     pub fn build(self, id: Option<&str>) -> std::io::Result<ConfigPaths> {
+        self.build_with_default_dirs(id, || Self::default_dirs(id))
+    }
+
+    /// [`Self::build`] with the platform default directories injected, so the
+    /// defaults chosen for unset paths are testable without a release build
+    /// (test and debug builds resolve `default_dirs` to a temp dir). The
+    /// closure is called lazily, at most once per unset path, as `build`
+    /// always did.
+    #[doc(hidden)]
+    pub fn build_with_default_dirs(
+        self,
+        // Only the Windows Roaming->Local data migration reads `id`.
+        #[allow(unused_variables)] id: Option<&str>,
+        default_dirs: impl Fn() -> std::io::Result<Either<ProjectDirs, PathBuf>>,
+    ) -> std::io::Result<ConfigPaths> {
         // Used by the Windows migration block below; suppress warning on other platforms.
         #[allow(unused_variables)]
         let has_custom_data_dir = self.data_dir.is_some();
@@ -7182,7 +7192,7 @@ impl ConfigPathsArgs {
             .data_dir
             .map(Ok::<_, std::io::Error>)
             .unwrap_or_else(|| {
-                let default_dirs = Self::default_dirs(id)?;
+                let default_dirs = default_dirs()?;
                 let Either::Left(defaults) = default_dirs else {
                     unreachable!("default_dirs should return Left if data_dir is None and id is not set for temp dir")
                 };
@@ -7273,7 +7283,7 @@ impl ConfigPathsArgs {
             .config_dir
             .map(Ok::<_, std::io::Error>)
             .unwrap_or_else(|| {
-                let default_dirs = Self::default_dirs(id)?;
+                let default_dirs = default_dirs()?;
                 let Either::Left(defaults) = default_dirs else {
                     unreachable!("default_dirs should return Left if config_dir is None and id is not set for temp dir")
                 };

@@ -530,9 +530,18 @@ fn disable_daemon(system: bool, config_dirs: &ConfigPaths) -> Result<()> {
 /// marker's path, if any.
 fn clear_legacy_disabled_marker(legacy_dir: Option<&Path>) -> Option<PathBuf> {
     let legacy_dir = legacy_dir?;
+    let marker = super::daemon_control::disabled_marker_path(legacy_dir);
     match super::daemon_control::remove_disabled_marker(legacy_dir) {
-        Ok(true) => Some(super::daemon_control::disabled_marker_path(legacy_dir)),
-        Ok(false) | Err(_) => None,
+        Ok(true) => Some(marker),
+        Ok(false) => None,
+        Err(e) => {
+            println!(
+                "Note: could not remove the stale disable marker {} ({e}); it has no effect \
+                 and can be deleted by hand.",
+                marker.display()
+            );
+            None
+        }
     }
 }
 
@@ -4234,37 +4243,52 @@ echo "RC=$?"
         );
     }
 
-    /// The CLI's default config dir (`ConfigPathsArgs::build` with no
-    /// `--config-dir`) must be the one the node reads `config.toml`, the
-    /// daemon-disabled marker and the telemetry preference from. On Windows
-    /// the CLI used Roaming AppData while the node used Local, so `service
-    /// disable` and the installer's telemetry choice never reached the node.
+    /// Regression: the CLI's default config dir (`ConfigPathsArgs::build`
+    /// with no `--config-dir`, as `service status/disable/enable/report` and
+    /// `set-telemetry-preference` use it) must be the dir the node reads
+    /// `config.toml`, the daemon-disabled marker and the telemetry preference
+    /// from: `config_local_dir`. On Windows it was the Roaming `config_dir`,
+    /// so `service disable` and the installer's telemetry choice never reached
+    /// the node. Runs on the Windows Service Unit CI job, where the two differ.
     #[test]
-    fn default_config_dir_is_the_node_local_config_dir() {
-        let dirs = directories::ProjectDirs::from("", "The Freenet Project Inc", "Freenet")
+    fn cli_default_config_dir_is_the_node_config_dir() {
+        let proj = directories::ProjectDirs::from("", "The Freenet Project Inc", "Freenet")
             .expect("home dir resolvable on CI");
-        let default = freenet::config::default_config_dir_for(&dirs);
-        assert_eq!(default, dirs.config_local_dir());
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = freenet::config::ConfigPathsArgs {
+            // Set so `build` creates nothing under the real profile and skips
+            // the Roaming->Local data migration.
+            data_dir: Some(tmp.path().join("data")),
+            log_dir: Some(tmp.path().join("logs")),
+            ..Default::default()
+        }
+        .build_with_default_dirs(None, || Ok(either::Either::Left(proj.clone())))
+        .unwrap();
+
+        assert_eq!(paths.config_dir(), proj.config_local_dir());
+        assert_eq!(
+            paths.config_dir(),
+            freenet::config::default_config_dir_for(&proj),
+            "CLI and node (ConfigArgs::build) must share one default"
+        );
         #[cfg(target_os = "windows")]
         {
             assert_ne!(
-                default,
-                dirs.config_dir(),
-                "Windows default config dir must be Local AppData, not Roaming"
+                paths.config_dir(),
+                proj.config_dir(),
+                "Windows CLI default must be Local AppData, not Roaming"
             );
-            let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap();
-            assert!(
-                default.starts_with(&local),
-                "{default:?} not under {local:?}"
-            );
-            // The legacy (Roaming) dir is offered only for the default dir.
+            // The legacy (Roaming) dir is offered for the default dir only.
             assert_eq!(
-                freenet::config::legacy_cli_config_dir(&default),
-                Some(dirs.config_dir().to_path_buf())
+                freenet::config::legacy_cli_config_dir(&paths.config_dir()),
+                Some(proj.config_dir().to_path_buf())
             );
         }
         #[cfg(not(target_os = "windows"))]
-        assert_eq!(freenet::config::legacy_cli_config_dir(&default), None);
+        assert_eq!(
+            freenet::config::legacy_cli_config_dir(&paths.config_dir()),
+            None
+        );
     }
 
     #[test]
@@ -4313,34 +4337,6 @@ echo "RC=$?"
             "enable's legacy cleanup is separate"
         );
         assert!(clear_legacy_disabled_marker(Some(&legacy_dir)).is_none());
-    }
-
-    /// `set-telemetry-preference --check-prompted` (used by install.ps1 and
-    /// install.sh) also accepts an answer saved in the legacy dir, so a
-    /// Windows user who answered before this fix is not asked again.
-    #[test]
-    fn telemetry_prompted_falls_back_to_legacy_dir() {
-        let tmp = tempfile::tempdir().unwrap();
-        let node_dir = tmp.path().join("local");
-        let legacy_dir = tmp.path().join("roaming");
-        std::fs::create_dir_all(&node_dir).unwrap();
-        std::fs::create_dir_all(&legacy_dir).unwrap();
-        assert!(!freenet::config::is_telemetry_prompted_with_legacy(
-            &node_dir,
-            Some(&legacy_dir)
-        ));
-        freenet::config::persist_telemetry_preference(&legacy_dir, false, true).unwrap();
-        assert!(freenet::config::is_telemetry_prompted_with_legacy(
-            &node_dir,
-            Some(&legacy_dir)
-        ));
-        assert!(!freenet::config::is_telemetry_prompted_with_legacy(
-            &node_dir, None
-        ));
-        freenet::config::persist_telemetry_preference(&node_dir, true, true).unwrap();
-        assert!(freenet::config::is_telemetry_prompted_with_legacy(
-            &node_dir, None
-        ));
     }
 
     // ── Wrapper backoff state machine tests ──
