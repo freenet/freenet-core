@@ -2010,7 +2010,7 @@ WantedBy=multi-user.target
 /// Stop, disable, and remove the Freenet service file. Does not purge data.
 /// Returns true if a service was found and removed.
 #[cfg(target_os = "linux")]
-pub fn stop_and_remove_service(system: bool) -> Result<bool> {
+fn stop_and_remove_service(system: bool) -> Result<bool> {
     use std::fs;
 
     let system_mode = use_system_mode(system);
@@ -2259,7 +2259,9 @@ mod tests {
         let (target, removed) = resolve_and_remove_service_with(
             false,
             |flag| flag || unit.exists(),
-            || Some((1000, 1000, alice.clone())),
+            // Like `system_service_user_account`, readable only while the
+            // unit exists, so a lookup moved after removal yields `None`.
+            || unit.exists().then(|| (1000, 1000, alice.clone())),
             |_| {
                 std::fs::remove_file(&unit)?;
                 Ok(true)
@@ -2278,6 +2280,31 @@ mod tests {
             "mode and service user must be decided while the unit exists",
         );
         assert_eq!(target.purge_home(), Some(alice));
+    }
+
+    /// `--system` with no unit on disk: system mode is kept even though the
+    /// service user cannot be read, so the purge falls back to `SUDO_USER`
+    /// rather than the invoking user's dirs; and a failed removal is
+    /// propagated, so the caller never reaches the purge.
+    #[test]
+    fn resolve_and_remove_service_explicit_system_and_removal_error() {
+        let (target, _) =
+            resolve_and_remove_service_with(true, |flag| flag, || None, |_| Ok(false)).unwrap();
+        assert_eq!(
+            target,
+            UninstallTarget {
+                system_mode: true,
+                system_account: None,
+            }
+        );
+
+        let err = resolve_and_remove_service_with(
+            true,
+            |flag| flag,
+            || None,
+            |_| Err(anyhow::anyhow!("Failed to remove service file")),
+        );
+        assert!(err.is_err(), "a removal failure must be returned");
     }
 
     /// With no system unit, the target is user mode, the service user is
