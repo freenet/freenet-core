@@ -913,7 +913,9 @@ mod queue {
     use crate::operations::update::propagation_stats::{PropagationEvent, PropagationSink};
     use crate::ring::{PeerKey, PeerKeyLocation};
 
-    use super::super::broadcast_budget::{BroadcastBudget, BudgetCheck, BudgetDecision};
+    use super::super::broadcast_budget::{
+        BroadcastBudget, BudgetCheck, BudgetDecision, SMALL_LEG_BYTES,
+    };
     use super::super::broadcast_spacing::BroadcastSpacing;
     use super::super::p2p_protoc::P2pBridge;
     use super::FanoutTargets;
@@ -1339,9 +1341,19 @@ mod queue {
                         if first_in_episode {
                             newly_paced.push(*key.0.id());
                         }
-                        skipped_contracts
+                        // A deferred large leg still leaves the small-leg fast
+                        // path (#6841) open for this contract's smaller legs; a
+                        // deferred small leg blocks every leg at least its size.
+                        let min_blocked = if estimated_bytes > SMALL_LEG_BYTES {
+                            SMALL_LEG_BYTES + 1
+                        } else {
+                            estimated_bytes
+                        };
+                        let entry_min = skipped_contracts
                             .get_or_insert_with(HashMap::new)
-                            .insert(*key.0.id(), 0);
+                            .entry(*key.0.id())
+                            .or_insert(min_blocked);
+                        *entry_min = (*entry_min).min(min_blocked);
                         continue;
                     }
                     BudgetCheck::InFlightSerialized => {
@@ -3295,6 +3307,10 @@ mod queue {
                 max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
             };
 
+            // Both heavy legs are just over the small-leg fast path (#6841),
+            // so main-bucket pacing applies to them.
+            const O1: usize = SMALL_LEG_BYTES + 1024;
+            const O2: usize = SMALL_LEG_BYTES + 2048;
             let heavy = contract(0xA1);
             let healthy = contract(0xB2);
             let distinct = |port: u16| {
@@ -3348,7 +3364,7 @@ mod queue {
                     QueuedPayloadClass::Small,
                     heavy,
                     p2.clone(),
-                    WrappedState::new(vec![2u8; 1024]),
+                    WrappedState::new(vec![2u8; O1]),
                     super::super::no_fanout(),
                 )
                 .await;
@@ -3364,7 +3380,7 @@ mod queue {
                     QueuedPayloadClass::Small,
                     heavy,
                     p2.clone(),
-                    WrappedState::new(vec![3u8; 2048]),
+                    WrappedState::new(vec![3u8; O2]),
                     super::super::no_fanout(),
                 )
                 .await;
@@ -3399,12 +3415,12 @@ mod queue {
             );
 
             // At t >= 3s, heavy wakes via timer and sends ONLY the coalesced
-            // latest state (2048 B), not the superseded 1024 B state.
+            // latest state (O2), not the superseded O1 state.
             let third = tokio::time::timeout(Duration::from_secs(3), rx.recv())
                 .await
                 .expect("heavy contract must wake and deliver coalesced state on refill")
                 .expect("channel open");
-            assert_eq!(third, (heavy, p2.clone(), 2048));
+            assert_eq!(third, (heavy, p2.clone(), O2));
             assert_eq!(
                 stats
                     .events_for_test(heavy.id())
@@ -3430,6 +3446,9 @@ mod queue {
         #[tokio::test(start_paused = true)]
         #[serial_test::serial(broadcast_queue_depth_gauge)]
         async fn in_flight_serialized_wakes_and_arms_refill_timer_when_probe_commits_into_debt() {
+            // Leg 2 is just over the small-leg fast path (#6841), so it is
+            // paced by the main bucket.
+            const LEG2: usize = SMALL_LEG_BYTES + 1024;
             let spacing = test_spacing();
             let budget = Arc::new(BroadcastBudget::with_limits(
                 Arc::new(crate::util::time_source::InstantTimeSrc::new()),
@@ -3519,7 +3538,7 @@ mod queue {
                     QueuedPayloadClass::Small,
                     heavy,
                     p2.clone(),
-                    WrappedState::new(vec![2u8; 1024]),
+                    WrappedState::new(vec![2u8; LEG2]),
                     super::super::no_fanout(),
                 )
                 .await;
@@ -3543,7 +3562,7 @@ mod queue {
                 .await
                 .expect("leg 2 must wake on refill timer even while leg 1 stays open")
                 .expect("channel open");
-            assert_eq!(second, (p2, 1024));
+            assert_eq!(second, (p2, LEG2));
             assert_eq!(
                 stats
                     .events_for_test(heavy.id())
@@ -4158,38 +4177,41 @@ mod queue {
                 "tombstone must supersede the deferred large update"
             );
 
-            // 3. One second before 50 MiB / 20,000 B/s = 2621.44 s (already slept 5 s):
-            //    still deferred.
-            tokio::time::sleep(Duration::from_secs(2615)).await;
-            assert!(
-                rx.try_recv().is_err(),
-                "tombstone must still be deferred at 2620 s (< 2621.44 s)"
-            );
-
-            // 4. Advance past 2621.44 s (allowing up to MAX_WAKE_POLL_INTERVAL = 5 s
-            //    for the lane's wake timer): tombstone delivers on the Small lane.
-            let delivered = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            // 3. #6841: the 8-byte tombstone takes the small-leg fast path and
+            //    goes out at once instead of waiting out the 50 MiB debt
+            //    (2621.44 s at 20,000 B/s before the fast path).
+            let delivered = tokio::time::timeout(Duration::from_secs(1), rx.recv())
                 .await
-                .expect("tombstone must deliver once 50 MiB debt clears at 20,000 B/s")
+                .expect("tombstone must take the small-leg fast path despite 50 MiB debt")
                 .expect("channel open");
             assert_eq!(delivered, (QueuedPayloadClass::Small, 8));
+
+            // 4. The superseded large update never goes out, even after the
+            //    debt has cleared.
+            tokio::time::sleep(Duration::from_secs(2700)).await;
+            assert!(
+                rx.try_recv().is_err(),
+                "the superseded large update must never be sent"
+            );
 
             group.shutdown();
             w_large.await.expect("large worker stopped");
             w_small.await.expect("small worker stopped");
         }
 
-        /// #6841: head-of-line wait of a tiny update behind ONE 5 MB leg on a
-        /// relay with a 100 KB/s upload cap. Pins today's behaviour, it does not
-        /// endorse it: per-contract rate = max(2% x cap, 4 KiB/s floor) = 4096 B/s,
-        /// burst = max(100 s x cap, 512 s x rate) = 10 MB. A relay that fanned a
-        /// 5 MB state out to two co-hosts (10 MB, the whole burst) and then sent
-        /// one more 5 MB leg sits 5,000,040 B in debt. A later 8-byte tombstone
-        /// supersedes the queued stale state in place, but inherits the contract's
-        /// debt and waits 5,000,040 / 4096 = ~1221 s (~20 min) before it is sent.
+        /// #6841 regression: a tiny update behind ONE 5 MB leg on a relay with
+        /// a 100 KB/s upload cap. Per-contract rate = max(2% x cap, 4 KiB/s
+        /// floor) = 4096 B/s, burst = max(100 s x cap, 512 s x rate) = 10 MB. A
+        /// relay that fanned a 5 MB state out to two co-hosts (10 MB, the whole
+        /// burst) and then sent one more 5 MB leg sits 5,000,040 B in debt.
+        /// Before the small-leg fast path, a later 8-byte tombstone waited out
+        /// that debt: 5,000,040 / 4096 = ~1221 s (~20 min). Now it supersedes
+        /// the queued stale state and goes out at once, and the stale state is
+        /// never sent. FALSIFY: set `SMALL_LEG_BYTES` to 0 and the tombstone is
+        /// still held after 1 s.
         #[tokio::test(start_paused = true)]
         #[serial_test::serial(broadcast_queue_depth_gauge)]
-        async fn tombstone_behind_5mb_leg_waits_20_minutes_on_100kbps_capped_relay() {
+        async fn tombstone_behind_5mb_debt_takes_small_leg_fast_path_on_100kbps_relay() {
             use crate::transport::global_bandwidth::GlobalBandwidthManager;
 
             const CAP: usize = 100_000;
@@ -4294,24 +4316,22 @@ mod queue {
                 "tombstone must supersede the deferred state"
             );
 
-            // ...but waits out the whole debt: still held at 1215 s (< 1220.7 s).
-            let debt_secs = LEG as f64 / RATE;
-            assert!((1220.0..1221.0).contains(&debt_secs));
-            tokio::time::sleep(Duration::from_secs(1210)).await;
-            assert!(
-                rx.try_recv().is_err(),
-                "8-byte tombstone is still head-of-line blocked at 1215 s"
-            );
-
-            // Delivered once the debt clears (plus up to MAX_WAKE_POLL_INTERVAL).
-            let delivered = tokio::time::timeout(Duration::from_secs(12), rx.recv())
+            // ...and goes out at once through the small-leg fast path.
+            let delivered = tokio::time::timeout(Duration::from_secs(1), rx.recv())
                 .await
-                .expect("tombstone must deliver once the 5 MB debt clears")
+                .expect("tombstone must not wait out the 5 MB debt")
                 .expect("channel open");
             assert_eq!(delivered, (QueuedPayloadClass::Small, 8));
+
+            // The fast path did not touch the main bucket: still in debt.
+            assert!(budget.is_deferred(cid_key.id()));
+
+            // The superseded large state never goes out, not even after the
+            // debt (5,000,040 / 4096 = ~1221 s) has cleared.
+            tokio::time::sleep(Duration::from_secs_f64(LEG as f64 / RATE + 60.0)).await;
             assert!(
                 rx.try_recv().is_err(),
-                "the superseded large state is never sent"
+                "the superseded large state must never be sent"
             );
 
             group.shutdown();
