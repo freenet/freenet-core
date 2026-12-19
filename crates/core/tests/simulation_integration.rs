@@ -11618,7 +11618,7 @@ fn test_auto_fetch_from_update_sender() {
 /// locally and forwards it, so the hosts converge on it.
 #[test_log::test]
 fn test_client_update_from_node_without_the_contract_is_applied() {
-    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract};
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, sim_related_state};
 
     const SEED: u64 = 0x5809_0000_0001;
     const NETWORK_NAME: &str = "originator-fetch-5809";
@@ -11628,16 +11628,24 @@ fn test_client_update_from_node_without_the_contract_is_applied() {
     setup_deterministic_state(SEED);
 
     let rt = create_runtime();
-    let (sim, _logs_handle) = rt.block_on(async {
+    let (mut sim, _logs_handle) = rt.block_on(async {
         let sim = SimNetwork::new(NETWORK_NAME, 1, NUM_NODES, 7, 3, 10, 2, SEED).await;
         let logs_handle = sim.event_logs_handle();
         (sim, logs_handle)
     });
+    // The production executor path (`MockWasmRuntime`): it reports a contract
+    // this node does not hold as "missing contract parameters", the error the
+    // originator self-heal keys on, as the field does. The default mock
+    // runtime reports "missing contract" instead and never reaches it.
+    sim.use_mock_wasm = true;
 
     let contract = SimOperation::create_test_contract(0x58);
     let contract_id = *contract.key().id();
     let contract_key = contract.key();
-    register_crdt_contract(contract_id);
+    // Merge as a real contract does (higher version wins, whatever order the
+    // copies arrive in), so a v1 copy synced after the update cannot revert
+    // a node and the final states reflect the update alone.
+    sim_related_state::merge_by_version(contract_id);
     let updated = SimOperation::create_crdt_state(42, 0x58);
 
     let mut operations = vec![ScheduledOperation::new(
@@ -11670,6 +11678,7 @@ fn test_client_update_from_node_without_the_contract_is_applied() {
         Duration::from_secs(180),
         Duration::from_secs(60),
     );
+    sim_related_state::forget(contract_id);
     assert!(
         result.turmoil_result.is_ok(),
         "simulation failed: {:?}",
