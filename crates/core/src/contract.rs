@@ -2631,14 +2631,17 @@ where
                         // A delegate UPDATE for a contract this node does not
                         // hold keeps FAILING -- and now ALSO self-heals in the
                         // background, so the delegate's retry succeeds. That is
-                        // not a compromise between the two obvious options; it
-                        // is the contract a CLIENT UPDATE already has on this
-                        // node, and the reason to match it is that a delegate
-                        // should not be a second-class client.
+                        // the contract a CLIENT UPDATE had on this node until
+                        // #5809. The client driver now WAITS for the fetch and
+                        // re-applies (`drive_client_update`, the
+                        // `phase = "auto_fetch_originator"` site): it runs in
+                        // its own task, so waiting costs nothing. This arm runs
+                        // on the contract-handling loop, where waiting on a
+                        // network fetch would stall every other contract, so it
+                        // keeps fail-and-retry (see "NOT bootstrapped inline"
+                        // below).
                         //
-                        // The client path (`operations/update.rs`, the
-                        // `phase = "auto_fetch_originator"` site) fails the
-                        // UPDATE and calls `try_auto_fetch_contract` with
+                        // The client path fetches with
                         // `AutoFetchReason::Originator`, which is deliberately
                         // NOT gated on `contract_in_use` -- "suppressing it
                         // would strand the client's UPDATE behind a contract

@@ -308,9 +308,9 @@ pub(crate) const CONTRACT_FETCH_COOLDOWN_MS: u64 = 300_000;
 /// them is the #4473 churn:
 ///
 /// * [`AutoFetchReason::Originator`] — a *local client* submitted an UPDATE for
-///   a contract whose code/params we lack, and the driver is self-healing so
-///   the client's retry can succeed (the `phase = "auto_fetch_originator"`
-///   site). This is demand-driven: a real client is waiting on it, exactly
+///   a contract whose code/params we lack, and the driver fetches it, waits
+///   for the fetch and applies the update (the `phase = "auto_fetch_originator"`
+///   site; it waits since #5809, before which the client had to retry). This is demand-driven: a real client is waiting on it, exactly
 ///   like a subscribe-driven fetch, so it must NOT be gated even when no
 ///   subscription exists yet (a one-shot updater need not be subscribed).
 ///   Suppressing it would strand the client's UPDATE behind a contract that
@@ -347,6 +347,52 @@ impl OpManager {
         sender_addr: SocketAddr,
         reason: AutoFetchReason,
     ) {
+        if let Some(sender_pkl) = self.claim_auto_fetch(key, sender_addr, reason) {
+            // Spawn a targeted driver GET. The driver targets `sender_pkl`
+            // for its first hop and falls back to `k_closest_potentially_hosting`
+            // for any retries. Fire-and-forget — the side effect (contract cached
+            // locally via `cache_contract_locally`) is what callers depend on.
+            // Outcome is logged inside the driver.
+            let _tx =
+                super::get::op_ctx_task::start_targeted_sub_op_get(self, *key.id(), sender_pkl);
+        }
+    }
+
+    /// The originator's awaitable form of
+    /// [`try_auto_fetch_contract`](Self::try_auto_fetch_contract) (#5809).
+    ///
+    /// Same gate, cooldown and first-hop resolution (`claim_auto_fetch` with
+    /// [`AutoFetchReason::Originator`]); the only difference is that the caller
+    /// gets the fetch's outcome, so a local client's UPDATE can wait for the
+    /// fetch and be applied instead of failing with "retry later". `None` means
+    /// no fetch was started (cooldown held by an earlier fetch, or the target is
+    /// no longer connected), and the caller keeps the old fail-and-retry answer.
+    ///
+    /// A `Found` outcome is sent only after the fetched state is in the local
+    /// store (`drive_sub_op_get` re-queries it), so the caller can re-apply.
+    pub(crate) fn try_auto_fetch_contract_for_originator(
+        &self,
+        key: &ContractKey,
+        target_addr: SocketAddr,
+    ) -> Option<tokio::sync::oneshot::Receiver<super::get::op_ctx_task::SubOpGetOutcome>> {
+        let target_pkl = self.claim_auto_fetch(key, target_addr, AutoFetchReason::Originator)?;
+        let (_tx, outcome) = super::get::op_ctx_task::start_targeted_sub_op_get_with_outcome(
+            self,
+            *key.id(),
+            target_pkl,
+        );
+        Some(outcome)
+    }
+
+    /// Gate, rate-limit and resolve the first hop for an auto-fetch. Returns
+    /// the peer to fetch from when a fetch should start, having taken the
+    /// contract's cooldown slot; `None` when it should not.
+    fn claim_auto_fetch(
+        &self,
+        key: &ContractKey,
+        sender_addr: SocketAddr,
+        reason: AutoFetchReason,
+    ) -> Option<PeerKeyLocation> {
         use crate::config::GlobalSimulationTime;
 
         let instance_id = *key.id();
@@ -379,7 +425,7 @@ impl OpManager {
                 "Skipping inbound-relay auto-fetch: no local client or downstream \
                  subscriber depends on this contract (phantom interest)"
             );
-            return;
+            return None;
         }
 
         let now_ms = GlobalSimulationTime::read_time_ms();
@@ -392,7 +438,7 @@ impl OpManager {
                 Entry::Occupied(mut existing) => {
                     let elapsed_ms = now_ms.saturating_sub(*existing.get());
                     if elapsed_ms < CONTRACT_FETCH_COOLDOWN_MS {
-                        return; // Still in cooldown
+                        return None; // Still in cooldown
                     }
                     // Cooldown expired — update timestamp while still holding the lock
                     *existing.get_mut() = now_ms;
@@ -413,7 +459,7 @@ impl OpManager {
                     "Cannot auto-fetch: UPDATE sender not found in connection manager"
                 );
                 self.pending_contract_fetches.remove(&instance_id);
-                return;
+                return None;
             }
         };
 
@@ -422,13 +468,7 @@ impl OpManager {
             sender = %sender_addr,
             "Auto-fetching contract from UPDATE sender (missing parameters)"
         );
-
-        // Spawn a targeted driver GET. The driver targets `sender_pkl`
-        // for its first hop and falls back to `k_closest_potentially_hosting`
-        // for any retries. Fire-and-forget — the side effect (contract cached
-        // locally via `cache_contract_locally`) is what callers depend on.
-        // Outcome is logged inside the driver.
-        let _tx = super::get::op_ctx_task::start_targeted_sub_op_get(self, instance_id, sender_pkl);
+        Some(sender_pkl)
     }
 
     /// Self-heal a contract a LOCAL ORIGINATOR asked to update but this node
@@ -460,8 +500,8 @@ impl OpManager {
     ///
     /// Fire-and-forget: the caller does NOT await it. The point is the side
     /// effect — the contract cached locally — so the delegate's next attempt
-    /// succeeds, matching the client contract of "fail now, self-heal in the
-    /// background, the retry succeeds".
+    /// succeeds. (A client UPDATE waits for its fetch instead since #5809; the
+    /// delegate path runs on the contract-handling loop and cannot wait.)
     pub(crate) fn try_self_heal_fetch_for_local_originator(
         &self,
         instance_id: freenet_stdlib::prelude::ContractInstanceId,
@@ -3343,40 +3383,90 @@ mod tests {
     #[test]
     fn try_auto_fetch_contract_gates_on_contract_in_use_before_spawn() {
         let src = include_str!("update.rs");
-        let fn_start = src
-            .find("pub(crate) fn try_auto_fetch_contract(")
-            .expect("try_auto_fetch_contract not found");
-        let fn_src = &src[fn_start..];
+        // Bound each region to its own function (signature to the next
+        // `\n    }\n` at method indentation), so a moved anchor fails instead
+        // of widening to the rest of the file.
+        let method = |sig: &str| -> &str {
+            let start = src
+                .find(sig)
+                .unwrap_or_else(|| panic!("`{sig}` not found in update.rs"));
+            let tests_at = src
+                .find("\n#[cfg(test)]")
+                .expect("update.rs has a test module");
+            assert!(start < tests_at, "`{sig}` matched inside the test module");
+            let len = src[start..]
+                .find("\n    }\n")
+                .unwrap_or_else(|| panic!("no closing brace for `{sig}`"));
+            &src[start..start + len]
+        };
 
-        let gate_pos = fn_src.find("self.ring.contract_in_use(key)").expect(
-            "try_auto_fetch_contract MUST gate on self.ring.contract_in_use(key) \
+        // The gate and the cooldown live in `claim_auto_fetch` (#5809 split
+        // the claim from the spawn so the originator can await its fetch).
+        let claim = method("fn claim_auto_fetch(");
+        let gate_pos = claim.find("self.ring.contract_in_use(key)").expect(
+            "claim_auto_fetch MUST gate on self.ring.contract_in_use(key) \
              so phantom-interest contracts are not auto-fetched (#4473)",
         );
         // The gate condition must be scoped to the inbound-relay reason so the
         // originator self-heal path is never suppressed (#4489).
-        let reason_pos = fn_src.find("AutoFetchReason::InboundRelay").expect(
+        let reason_pos = claim.find("AutoFetchReason::InboundRelay").expect(
             "the contract_in_use gate MUST be conditioned on \
              AutoFetchReason::InboundRelay so Originator self-heal bypasses it (#4489)",
         );
-        let return_pos = fn_src[gate_pos..]
-            .find("return;")
-            .map(|p| gate_pos + p)
-            .expect("the contract_in_use gate must early-return when not in use");
-        let spawn_pos = fn_src
-            .find("start_targeted_sub_op_get")
-            .expect("try_auto_fetch_contract must still spawn the sub-op GET on the in-use path");
-
         assert!(
             reason_pos < gate_pos,
             "the AutoFetchReason::InboundRelay guard MUST precede the \
              contract_in_use check, or the gate becomes unconditional and \
              re-suppresses the Originator self-heal path (#4489)"
         );
+        let return_pos = claim[gate_pos..]
+            .find("return None;")
+            .map(|p| gate_pos + p)
+            .expect("the contract_in_use gate must early-return None when not in use");
+        let cooldown_pos = claim
+            .find("pending_contract_fetches.entry(")
+            .expect("claim_auto_fetch must take the per-contract cooldown slot");
         assert!(
-            gate_pos < return_pos && return_pos < spawn_pos,
-            "the contract_in_use gate + early return MUST precede the \
-             start_targeted_sub_op_get spawn, or phantom-interest contracts \
-             regress the #4473 fetch_contract churn"
+            gate_pos < return_pos && return_pos < cooldown_pos,
+            "the contract_in_use gate + early return MUST precede the cooldown \
+             claim, so a gated fetch never takes the slot"
+        );
+        assert!(
+            !claim.contains("start_targeted_sub_op_get"),
+            "claim_auto_fetch only decides; the spawn belongs to its callers"
+        );
+
+        // Both spawning forms must spawn only with a claimed first hop: the
+        // spawn sits inside `if let Some(..) = self.claim_auto_fetch(` (or
+        // after its `?`).
+        for (sig, spawn) in [
+            (
+                "pub(crate) fn try_auto_fetch_contract(",
+                "start_targeted_sub_op_get(",
+            ),
+            (
+                "pub(crate) fn try_auto_fetch_contract_for_originator(",
+                "start_targeted_sub_op_get_with_outcome(",
+            ),
+        ] {
+            let body = method(sig);
+            let claim_pos = body
+                .find("self.claim_auto_fetch(")
+                .unwrap_or_else(|| panic!("`{sig}` must claim via claim_auto_fetch"));
+            let spawn_pos = body
+                .find(spawn)
+                .unwrap_or_else(|| panic!("`{sig}` must spawn via `{spawn}`"));
+            assert!(
+                claim_pos < spawn_pos,
+                "`{sig}` must claim the fetch before spawning it, or the #4473 \
+                 gate and the cooldown are bypassed"
+            );
+        }
+        assert!(
+            method("pub(crate) fn try_auto_fetch_contract_for_originator(")
+                .contains("AutoFetchReason::Originator"),
+            "the originator's awaitable fetch MUST claim with \
+             AutoFetchReason::Originator so it is never phantom-gated (#4489)"
         );
     }
 
@@ -3390,32 +3480,31 @@ mod tests {
     #[test]
     fn auto_fetch_call_sites_use_correct_reason() {
         let driver_src = include_str!("update/op_ctx_task.rs");
+        let prod_end = driver_src
+            .find("\n#[cfg(test)]")
+            .expect("op_ctx_task.rs has a test module");
+        let prod = &driver_src[..prod_end];
 
         // The originator site is the one paired with the `auto_fetch_originator`
-        // tracing phase; it must use the Originator (ungated) reason.
-        let originator_anchor = driver_src
+        // tracing phase. Since #5809 it awaits its fetch through
+        // `try_auto_fetch_contract_for_originator`, which claims with
+        // `AutoFetchReason::Originator` (pinned in
+        // `try_auto_fetch_contract_gates_on_contract_in_use_before_spawn`).
+        let originator_anchor = prod
             .find("phase = \"auto_fetch_originator\"")
             .expect("originator auto-fetch site (auto_fetch_originator phase) not found");
-        let originator_call = driver_src[originator_anchor..]
-            .find("try_auto_fetch_contract(")
-            .map(|p| originator_anchor + p)
-            .expect("originator site must still call try_auto_fetch_contract");
-        let originator_reason = driver_src[originator_call..]
-            .find("AutoFetchReason::")
-            .map(|p| originator_call + p)
-            .expect("originator try_auto_fetch_contract call must pass an AutoFetchReason");
         assert!(
-            driver_src[originator_reason..].starts_with("AutoFetchReason::Originator"),
-            "the auto_fetch_originator site MUST pass AutoFetchReason::Originator \
-             so a local client's UPDATE self-heal is never gated (#4489)"
+            prod[originator_anchor..].contains("try_auto_fetch_contract_for_originator(&key"),
+            "the originator site must fetch via try_auto_fetch_contract_for_originator"
         );
 
-        // No inbound relay/broadcast site may use Originator: those are the
-        // #4473 churn paths and must stay gated.
+        // No production site in the driver may pass Originator to the
+        // fire-and-forget form: those sites are inbound relays/broadcasts, the
+        // #4473 churn paths, and must stay gated.
         assert!(
-            !driver_src.contains("sender_addr, AutoFetchReason::Originator"),
-            "inbound relay/broadcast auto-fetch sites (keyed on sender_addr) MUST \
-             use AutoFetchReason::InboundRelay, not Originator, or #4473 regresses"
+            !prod.contains("AutoFetchReason::Originator"),
+            "inbound relay/broadcast auto-fetch sites MUST use \
+             AutoFetchReason::InboundRelay, not Originator, or #4473 regresses"
         );
     }
 

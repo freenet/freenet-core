@@ -11604,6 +11604,114 @@ fn test_auto_fetch_from_update_sender() {
     );
 }
 
+/// Regression test for #5809's client-originator half: a local client UPDATE on
+/// a node that does not hold the contract must be applied and propagated, not
+/// answered with "originator missing contract code/params ... retry".
+///
+/// Every node except node 1 is seeded as a host of the contract, so node 1 lacks
+/// it by construction and whichever peer it routes to can serve the fetch. Node
+/// 1's client then sends a full-state UPDATE at a higher version.
+///
+/// Before the fix the originator started the fetch in the background, answered
+/// the client with an error and sent nothing, so no host ever saw the new
+/// version. With the fix the driver waits for the fetch, re-applies the update
+/// locally and forwards it, so the hosts converge on it.
+#[test_log::test]
+fn test_client_update_from_node_without_the_contract_is_applied() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract};
+
+    const SEED: u64 = 0x5809_0000_0001;
+    const NETWORK_NAME: &str = "originator-fetch-5809";
+    const NUM_NODES: usize = 5;
+
+    GlobalTestMetrics::reset();
+    setup_deterministic_state(SEED);
+
+    let rt = create_runtime();
+    let (sim, _logs_handle) = rt.block_on(async {
+        let sim = SimNetwork::new(NETWORK_NAME, 1, NUM_NODES, 7, 3, 10, 2, SEED).await;
+        let logs_handle = sim.event_logs_handle();
+        (sim, logs_handle)
+    });
+
+    let contract = SimOperation::create_test_contract(0x58);
+    let contract_id = *contract.key().id();
+    let contract_key = contract.key();
+    register_crdt_contract(contract_id);
+    let updated = SimOperation::create_crdt_state(42, 0x58);
+
+    let mut operations = vec![ScheduledOperation::new(
+        NodeLabel::gateway(NETWORK_NAME, 0),
+        SimOperation::SeedHostedContract {
+            contract: contract.clone(),
+            state: SimOperation::create_crdt_state(1, 0x58),
+        },
+    )];
+    for i in 2..=NUM_NODES {
+        operations.push(ScheduledOperation::new(
+            NodeLabel::node(NETWORK_NAME, i),
+            SimOperation::SeedHostedContract {
+                contract: contract.clone(),
+                state: SimOperation::create_crdt_state(1, 0x58),
+            },
+        ));
+    }
+    operations.push(ScheduledOperation::new(
+        NodeLabel::node(NETWORK_NAME, 1),
+        SimOperation::Update {
+            key: contract_key,
+            data: updated.clone(),
+        },
+    ));
+
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(180),
+        Duration::from_secs(60),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let originator = result
+        .node_storages
+        .get(&NodeLabel::node(NETWORK_NAME, 1))
+        .expect("node 1 has a storage handle");
+    assert_eq!(
+        originator
+            .get_stored_state(&contract_key)
+            .map(|s| s.as_ref().to_vec()),
+        Some(updated.clone()),
+        "the originator must have fetched the contract and applied its client's update"
+    );
+
+    let mut hosts_with_update = Vec::new();
+    let mut hosts_without_update = Vec::new();
+    for (label, storage) in &result.node_storages {
+        if *label == NodeLabel::node(NETWORK_NAME, 1) {
+            continue;
+        }
+        match storage.get_stored_state(&contract_key) {
+            Some(state) if state.as_ref() == updated.as_slice() => {
+                hosts_with_update.push(format!("{label:?}"))
+            }
+            other => hosts_without_update.push(format!(
+                "{label:?}: {:?}",
+                other.map(|s| s.as_ref().get(..8).map(<[u8]>::to_vec))
+            )),
+        }
+    }
+    assert!(
+        !hosts_with_update.is_empty(),
+        "no host received node 1's client update, so the originator never forwarded \
+         it (#5809: the update was answered with \"retry\" instead of applied). \
+         Hosts without it: {hosts_without_update:?}"
+    );
+}
+
 // =============================================================================
 // Connection Growth Plateau Diagnostic (#3555)
 // =============================================================================

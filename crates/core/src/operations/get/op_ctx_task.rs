@@ -4086,6 +4086,39 @@ pub(crate) fn start_targeted_sub_op_get(
     tx
 }
 
+/// [`start_targeted_sub_op_get`] for a caller that waits on the outcome: the
+/// UPDATE originator, which re-applies a local client's update once the
+/// fetched contract is stored (#5809). Same first hop, same routed fallback on
+/// retries, same `RepairSubOp` demand origin.
+pub(crate) fn start_targeted_sub_op_get_with_outcome(
+    op_manager: &OpManager,
+    instance_id: ContractInstanceId,
+    target: PeerKeyLocation,
+) -> (Transaction, tokio::sync::oneshot::Receiver<SubOpGetOutcome>) {
+    let op_manager = Arc::new(op_manager.clone());
+    let tx = Transaction::new::<GetMsg>();
+    let (out_tx, out_rx) = tokio::sync::oneshot::channel();
+
+    tracing::debug!(
+        %tx,
+        contract = %instance_id,
+        ?target,
+        "get: spawning targeted sub-op task (UPDATE originator auto-fetch)"
+    );
+
+    GlobalExecutor::spawn(run_sub_op_get(
+        op_manager,
+        tx,
+        instance_id,
+        true, // auto-fetch always wants the contract code
+        Some(target),
+        Some(out_tx),
+        crate::ring::DemandOrigin::RepairSubOp,
+    ));
+
+    (tx, out_rx)
+}
+
 /// Spawn a sub-operation GET that asks `target` and NO other peer, returning
 /// the outcome. For a fetch from one specific holder where routing toward the
 /// key is already known to find nothing: the stranded-holder recovery
