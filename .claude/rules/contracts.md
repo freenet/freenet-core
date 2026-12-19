@@ -51,6 +51,15 @@ The scan's `wasmparser` is pinned to the version wasmtime compiles with
 threads (`compile_threads`), and at most `compile_concurrency()` compiles (a
 quarter of the cores, 1 to 4) run at once.
 
+Each compile runs on a throwaway `Engine` built from the backend engine's own
+`Config`, and the result is loaded into the backend engine with
+`Module::deserialize` (`compile_on_scratch_engine`). Do not compile on the
+backend engine directly: wasmtime keeps an engine's compiler contexts, and with
+them the register allocator's scratch at the high-water mark of the largest
+function compiled, for the engine's whole life, and the backend engines live
+as long as the node (150 to 169 MiB pinned after a staging peer's 132
+contracts; `compiling_a_module_leaves_no_compiler_scratch_on_the_engine`).
+
 The limits are a network-wide acceptance rule, not a tuning knob: each sits at
 least 2x above the largest value over deployed modules
 (`engine/reference_shapes.json`, checked by

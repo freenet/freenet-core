@@ -315,10 +315,44 @@ fn compile_coalesced(
         run_in_compile_pool(|| {
             #[cfg(test)]
             POOL_THREADS_SEEN.store(rayon::current_num_threads(), Ordering::SeqCst);
-            Module::new(engine, code)
+            compile_on_scratch_engine(engine, code)
         })
         .and_then(|compiled| compiled)
     })
+}
+
+/// Compile `code` into a [`Module`] of `engine`, on a short-lived engine built
+/// from `engine`'s own configuration.
+///
+/// wasmtime keeps an engine's Cranelift compiler contexts for as long as the
+/// engine lives, one per function compiled at once (so up to
+/// [`compile_threads`] per engine), and each keeps the register allocator's
+/// scratch at the high-water mark of the largest function it has compiled.
+/// The node's backend engines live as long as the node, so compiling on them
+/// pinned that memory for good: 150 to 169 MiB after the 132 contracts a
+/// staging peer had compiled in 48 hours, and about 26 MiB from a single 75 KiB
+/// function (`compiling_a_module_leaves_no_compiler_scratch_on_the_engine`).
+/// Any contract a peer runs could raise that floor for the rest of the
+/// process. Compiling on a throwaway engine and loading the result into
+/// `engine` frees the scratch as soon as the compile ends. The extra cost is a
+/// copy of the compiled code (about 1.4 ms a contract over those 132).
+///
+/// The throwaway engine has `engine`'s `Config`, so it has the same
+/// compatibility hash and shares the on-disk compilation cache: a cache hit
+/// stays a hit, and a miss writes the entry `engine` would have written.
+fn compile_on_scratch_engine(engine: &Engine, code: &[u8]) -> wasmtime::Result<Module> {
+    let scratch = Engine::new(engine.config())?;
+    // The scratch module is dropped at the end of this statement and `scratch`
+    // right after it, which frees the compiler contexts.
+    let artifact = Module::new(&scratch, code)?.serialize()?;
+    drop(scratch);
+    // SAFETY: `Module::deserialize` runs the machine code in its input without
+    // checking it, so the input must be an artifact wasmtime itself produced
+    // for a compatible engine. `artifact` was produced just above, in this
+    // process, by `Module::serialize` on an engine built from `engine`'s own
+    // `Config`, and has not left memory since. wasmtime still checks its
+    // version and compatibility header and returns an error on a mismatch.
+    unsafe { Module::deserialize(engine, &artifact) }
 }
 
 /// Maximum number of threads in the compile pool.
@@ -5293,6 +5327,191 @@ mod tests {
                 before,
                 "{name}: a refused module must not reach the compiler"
             );
+        }
+    }
+
+    /// A module with one function whose register allocation needs a lot of
+    /// scratch memory: `steps` if/else blocks over `locals` i64 locals, each
+    /// branch with a call, so many values stay live across blocks and calls.
+    /// At (100, 3000) it is 75 KiB, inside every compile limit, and before the
+    /// fix it left about 26 MiB of compiler scratch pinned on the engine.
+    fn register_heavy_module(locals: usize, steps: usize) -> Vec<u8> {
+        use std::fmt::Write as _;
+        let mut wat = String::from(
+            "(module (func $h (param i64) (result i64) (i64.add (local.get 0) (i64.const 1)))\n\
+             (func (export \"f\") (param i64) (result i64)\n",
+        );
+        for _ in 0..locals {
+            wat.push_str("(local i64)");
+        }
+        // A fixed xorshift sequence picks the locals, so the module is the same
+        // on every run.
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut pick = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % locals as u64) as usize + 1
+        };
+        for _ in 0..steps {
+            let (a, b, c, d) = (pick(), pick(), pick(), pick());
+            writeln!(
+                wat,
+                "(if (i64.gt_s (local.get {a}) (local.get {b})) \
+                 (then (local.set {d} (i64.add (local.get {c}) (call $h (local.get {a}))))) \
+                 (else (local.set {c} (i64.mul (local.get {d}) (local.get {b})))))"
+            )
+            .unwrap();
+        }
+        wat.push_str("local.get 0");
+        for i in 1..=locals {
+            write!(wat, " local.get {i} i64.add").unwrap();
+        }
+        wat.push_str(")\n)");
+        wat::parse_str(&wat).expect("register-heavy module must assemble")
+    }
+
+    /// Bytes the process's allocator has handed out and not taken back, over
+    /// every arena (glibc's `mallinfo2` sums them all). `util::alloc_count`
+    /// cannot see this: its counters are per thread, and the compile runs on
+    /// the compile pool's threads.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn heap_bytes_in_use() -> usize {
+        // SAFETY: `mallinfo2` takes no arguments and only reads the allocator's
+        // own statistics.
+        let info = unsafe { libc::mallinfo2() };
+        info.uordblks + info.hblkhd
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    const SCRATCH_CHILD_ENV: &str = "FREENET_COMPILE_SCRATCH_CHILD";
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    const SCRATCH_CHILD_TEST: &str = "wasm_runtime::engine::wasmtime_engine::tests::\
+         compiling_a_module_leaves_no_compiler_scratch_on_the_engine";
+
+    /// Regression test: wasmtime keeps each engine's Cranelift compiler
+    /// contexts for as long as the engine lives, and each context keeps the
+    /// register allocator's scratch at the high-water mark of the largest
+    /// function it has compiled. The node's engines live as long as the node,
+    /// so compiling on them pinned that memory for good: 150 to 169 MiB after
+    /// the 132 contracts a staging peer had compiled in 48 hours. Once the
+    /// compiled module is dropped, the heap must be back where it was.
+    ///
+    /// The assertions run in a child process (a re-exec of this test binary
+    /// filtered to this one test) because they measure the whole process's
+    /// heap: in-process, any test running beside this one moves the number.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn compiling_a_module_leaves_no_compiler_scratch_on_the_engine() {
+        if std::env::var_os(SCRATCH_CHILD_ENV).is_some() {
+            // A fresh on-disk cache, so the module below is really compiled
+            // rather than loaded from an earlier run's cache entry.
+            let cache = tempfile::tempdir().unwrap();
+            let config = RuntimeConfig {
+                wasmtime_cache_dir: Some(cache.path().to_path_buf()),
+                ..RuntimeConfig::default()
+            };
+            let mut engine = WasmtimeEngine::new(&config, false).unwrap();
+            // Pay the one-time costs (compile pool threads, lazy statics, the
+            // cache) before measuring.
+            drop(engine.compile_contract(SIMPLE_WASM).unwrap());
+            let code = register_heavy_module(100, 3000);
+
+            let before = heap_bytes_in_use();
+            let module = engine.compile_contract(&code).unwrap();
+            drop(module);
+            let retained = heap_bytes_in_use().saturating_sub(before);
+
+            println!("compiler scratch retained: {retained} bytes");
+            // Per-thread allocator caches can hold a few MiB; the scratch this
+            // guards against was about 26 MiB for this module.
+            assert!(
+                retained < 8 << 20,
+                "compiling a {} byte module left {retained} bytes on the heap after the \
+                 module was dropped: the engine is keeping compiler scratch",
+                code.len()
+            );
+            return;
+        }
+
+        // Re-exec the running image: after a concurrent rebuild replaces the
+        // test binary, Linux current_exe() reports "<path> (deleted)" (#5185).
+        let output = std::process::Command::new("/proc/self/exe")
+            .args([
+                "--exact",
+                "--test-threads=1",
+                "--nocapture",
+                SCRATCH_CHILD_TEST,
+            ])
+            .env(SCRATCH_CHILD_ENV, "1")
+            .output()
+            .expect("re-exec the test binary");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child run of {SCRATCH_CHILD_TEST} failed.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        );
+        // Fail closed on a rename: libtest exits 0 when its filter matches
+        // nothing.
+        assert!(
+            stdout.contains("1 passed"),
+            "the child must actually have run {SCRATCH_CHILD_TEST}; if the test was \
+             renamed, update SCRATCH_CHILD_TEST.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        );
+    }
+
+    /// The module a compile returns belongs to the backend's own engine, for
+    /// both backends, so it can be instantiated in that engine's stores, and it
+    /// runs. The compile happens on a short-lived engine, so this pins the
+    /// hand-over back to the backend engine.
+    #[test]
+    fn compiled_module_belongs_to_the_backend_engine_and_runs() {
+        let plain = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
+        let delegates = plain
+            .clone_backend_engine()
+            .for_delegates_with_reservation(
+                Arc::new(InstantTimeSrc::new()),
+                MemoryReservation::GuardElided,
+            )
+            .unwrap();
+        let mut delegate_engine =
+            WasmtimeEngine::new_with_shared_backend(&RuntimeConfig::default(), false, delegates)
+                .unwrap();
+        let mut plain = plain;
+        let code = register_heavy_module(8, 20);
+        for (name, engine) in [
+            ("contracts", &mut plain),
+            ("delegates", &mut delegate_engine),
+        ] {
+            let module = engine.compile_contract(&code).unwrap();
+            assert!(
+                Engine::same(module.engine(), &engine.engine),
+                "{name}: the compiled module must belong to the backend engine"
+            );
+            let mut store = Store::new(&engine.engine, ());
+            if engine.enabled_metering {
+                store.set_fuel(u64::MAX).unwrap();
+            }
+            store.set_epoch_deadline(1 << 32);
+            let instance = Instance::new(&mut store, &module, &[]).unwrap();
+            let f = instance
+                .get_typed_func::<i64, i64>(&mut store, "f")
+                .unwrap();
+            // The same module compiled straight on the backend engine is the
+            // reference result.
+            let reference = Module::new(&engine.engine, &code).unwrap();
+            let ref_instance = Instance::new(&mut store, &reference, &[]).unwrap();
+            let g = ref_instance
+                .get_typed_func::<i64, i64>(&mut store, "f")
+                .unwrap();
+            for input in [0, 1, -7, 1 << 40] {
+                assert_eq!(
+                    f.call(&mut store, input).unwrap(),
+                    g.call(&mut store, input).unwrap(),
+                    "{name}: input {input}"
+                );
+            }
         }
     }
 
