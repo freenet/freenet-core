@@ -1380,8 +1380,8 @@ check_eq "print_service_running: marks the node as running" "1" "$running_flag"
 main_body=$(sed -n '/^main() {/,/^}/p' "$INSTALL")
 # shellcheck disable=SC2016
 case "$main_body" in
-    *'print_closing_hints "$install_dir" "$freenet_running"'*) pass "main: prints closing hints via print_closing_hints" ;;
-    *) fail "main: prints closing hints via print_closing_hints" "main() does not call print_closing_hints with the running flag" ;;
+    *'print_closing_hints "$install_dir" "$freenet_running" "$loop_hint_shown"'*) pass "main: prints closing hints via print_closing_hints" ;;
+    *) fail "main: prints closing hints via print_closing_hints" "main() does not call print_closing_hints with the running and loop-hint flags" ;;
 esac
 # main() starts from "not running"; only print_service_running may set it.
 case "$main_body" in
@@ -1584,6 +1584,9 @@ run_setup_scenario() {
         . "$INSTALL"
         os="linux"
         selinux_active() { return 1; }
+        # These scenarios exercise the systemd paths; a host without systemd
+        # has its own tests below (#5125).
+        systemd_running() { return 0; }
         sudo() {
             printf "SUDO:%s\n" "$*" >> "$SVC_LOG"
             if [ "$1" = "-H" ] && [ "$2" = "-u" ]; then
@@ -1713,6 +1716,7 @@ start_fail_out=$(FAKE_START_FAIL=1 FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" S
     . "$INSTALL"
     os="linux"
     selinux_active() { return 1; }
+    systemd_running() { return 0; }
     is_root() { return 1; }
     sudo_noninteractive_ok() { return 1; }
     has_system_unit() { return 1; }
@@ -1740,6 +1744,7 @@ restart_fail_out=$(FAKE_START_FAIL=1 FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL"
     . "$INSTALL"
     os="linux"
     selinux_active() { return 1; }
+    systemd_running() { return 0; }
     is_root() { return 1; }
     sudo_noninteractive_ok() { return 0; }
     has_system_unit() { return 0; }
@@ -1774,6 +1779,7 @@ flag_after_setup() {
         . "$INSTALL"
         os="linux"
         selinux_active() { return 1; }
+        systemd_running() { return 0; }
         sudo() { if [ "${1:-}" = "--" ]; then shift; fi; "$@"; }
         '"$overrides"'
         freenet_running=0
@@ -1993,6 +1999,206 @@ piped_svc_answer=$(
     )
 )
 check_eq "piped n reaches service prompt untouched when has_tty=0" "n" "$piped_svc_answer"
+
+# ── Linux without systemd (Void/runit, Alpine/OpenRC, Devuan): #5125 ──────
+# `freenet service install` only knows systemd on Linux. Before this check the
+# installer offered a service anyway, the install failed, and the user got a
+# generic "Service installation failed" with nothing saying why. The installer
+# now detects the missing systemd up front, names the init system it found,
+# and shows how to run the node by hand.
+
+# Build a fake filesystem root containing the given marker paths.
+#   $1: root name, rest: "d:<path>" (directory) or "f:<path>" (file)
+make_init_root() {
+    r="$TEST_TMP/initroot-$1"
+    shift
+    mkdir -p "$r"
+    for m in "$@"; do
+        case "$m" in
+            d:*) mkdir -p "$r/${m#d:}" ;;
+            f:*) mkdir -p "$r/$(dirname "${m#f:}")"; : > "$r/${m#f:}" ;;
+        esac
+    done
+    printf '%s\n' "$r"
+}
+
+detect_init_in() {
+    # shellcheck disable=SC2016
+    FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; detect_init_system "$1"' _ "$1"
+}
+
+check_eq "detect_init_system: systemd" "systemd" \
+    "$(detect_init_in "$(make_init_root systemd d:run/systemd/system f:etc/inittab)")"
+check_eq "detect_init_system: runit (Void)" "runit" \
+    "$(detect_init_in "$(make_init_root runit d:run/runit d:etc/runit/runsvdir)")"
+check_eq "detect_init_system: runit package installed but not running is not runit" "sysvinit" \
+    "$(detect_init_in "$(make_init_root runit-pkg d:etc/runit/runsvdir f:etc/inittab)")"
+check_eq "detect_init_system: OpenRC (Alpine) wins over its inittab" "openrc" \
+    "$(detect_init_in "$(make_init_root openrc d:run/openrc f:etc/inittab)")"
+check_eq "detect_init_system: s6" "s6" \
+    "$(detect_init_in "$(make_init_root s6 d:run/s6-rc)")"
+check_eq "detect_init_system: dinit" "dinit" \
+    "$(detect_init_in "$(make_init_root dinit f:run/dinitctl)")"
+check_eq "detect_init_system: dinit package installed but not running is not dinit" "sysvinit" \
+    "$(detect_init_in "$(make_init_root dinit-pkg d:etc/dinit.d f:etc/inittab)")"
+check_eq "detect_init_system: sysvinit (Devuan)" "sysvinit" \
+    "$(detect_init_in "$(make_init_root sysv f:etc/inittab)")"
+check_eq "detect_init_system: nothing recognisable is unknown" "unknown" \
+    "$(detect_init_in "$(make_init_root empty)")"
+
+# systemd_running needs BOTH systemctl and a booted systemd: a container or a
+# Devuan box can have systemctl installed without systemd as PID 1.
+systemd_running_in() {
+    # $1: fake root, $2: "1" if systemctl is on PATH
+    # shellcheck disable=SC2016
+    FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" HAVE_SYSTEMCTL="$2" sh -c '
+        . "$INSTALL"
+        has_cmd() { [ "$1" = systemctl ] && [ "$HAVE_SYSTEMCTL" = 1 ]; }
+        if systemd_running "$1"; then echo yes; else echo no; fi
+    ' _ "$1"
+}
+SD_ROOT=$(make_init_root sd-booted d:run/systemd/system)
+NOSD_ROOT=$(make_init_root sd-absent d:run/runit)
+check_eq "systemd_running: booted systemd with systemctl" "yes" "$(systemd_running_in "$SD_ROOT" 1)"
+check_eq "systemd_running: systemctl present but systemd not booted" "no" "$(systemd_running_in "$NOSD_ROOT" 1)"
+check_eq "systemd_running: booted marker but no systemctl" "no" "$(systemd_running_in "$SD_ROOT" 0)"
+
+# setup_service on a runit host: never calls `service install` (which can only
+# fail there), and prints the detected init system plus how to run by hand.
+NOSD_LOG="$TEST_TMP/nosd-calls.log"
+: > "$NOSD_LOG"
+# shellcheck disable=SC2016
+nosd_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" SVC_LOG="$NOSD_LOG" FAKE_SVC_BIN="$FAKE_SVC_BIN" sh -eu -c '
+    . "$INSTALL"
+    os="linux"
+    systemd_running() { return 1; }
+    detect_init_system() { echo runit; }
+    is_root() { return 1; }
+    sudo_noninteractive_ok() { return 0; }
+    has_system_unit() { return 1; }
+    has_user_unit() { return 1; }
+    has_cmd() { case "$1" in sudo) return 0 ;; *) return 1 ;; esac; }
+    sudo() { printf "SUDO:%s\n" "$*" >> "$SVC_LOG"; }
+    setup_service "$FAKE_SVC_BIN" 0 0 0
+    echo "RC:$?"
+' 2>&1)
+check_eq "setup_service (no systemd): runs no service or sudo command" "" "$(cat "$NOSD_LOG")"
+case "$nosd_out" in
+    *"RC:0"*) pass "setup_service (no systemd): returns success under set -eu" ;;
+    *) fail "setup_service (no systemd): returns success under set -eu" "got: $nosd_out" ;;
+esac
+case "$nosd_out" in
+    *"does not use systemd (init system looks like: runit)"*) pass "setup_service (no systemd): names the detected init system" ;;
+    *) fail "setup_service (no systemd): names the detected init system" "got: $nosd_out" ;;
+esac
+case "$nosd_out" in
+    *"FREENET_SUPERVISED=1 $FAKE_SVC_BIN network; s=\$?"*"0|43|47) break"*"FREENET_POST_STOP_EXIT_CODE=\$s $FAKE_SVC_BIN update --quiet"*) pass "setup_service (no systemd): shows how to run and update the node by hand" ;;
+    *) fail "setup_service (no systemd): shows how to run and update the node by hand" "got: $nosd_out" ;;
+esac
+case "$nosd_out" in
+    *"issues/5125"*) pass "setup_service (no systemd): links the tracking issue" ;;
+    *) fail "setup_service (no systemd): links the tracking issue" "got: $nosd_out" ;;
+esac
+
+# The printed loop is real shell that users paste, so run it. A fake binary
+# exits 42 (update needed), then 1 (crash), then 43 (another node holds the
+# port): the loop must update after each of the first two with the stop status
+# forwarded, mark the node supervised, and stop on 43.
+LOOP_BIN="$TEST_TMP/loop bin/freenet"
+mkdir -p "$TEST_TMP/loop bin"
+cat > "$LOOP_BIN" <<'EOF'
+#!/bin/sh
+d=$(dirname "$0")
+if [ "$1" = network ]; then
+    n=$(( $(cat "$d/n" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" > "$d/n"
+    echo "network sup=${FREENET_SUPERVISED:-}" >> "$d/log"
+    # From the 4th call exit 0 as well, so a loop that stops honouring 43
+    # fails this test (an extra network line) instead of hanging it.
+    case "$n" in 1) exit "${LOOP_FIRST_EXIT:-42}" ;; 2) exit 1 ;; 3) exit 43 ;; *) exit 0 ;; esac
+fi
+echo "update post=${FREENET_POST_STOP_EXIT_CODE:-} $*" >> "$d/log"
+EOF
+chmod +x "$LOOP_BIN"
+# shellcheck disable=SC2016
+loop_src=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; warn_no_systemd "$1" runit' _ "$LOOP_BIN" \
+    | sed -n '/^  while :; do$/,/^  done$/p')
+# shellcheck disable=SC2016
+sh -c 'sleep() { :; }; eval "$1"' _ "$loop_src"
+expected=$(printf 'network sup=1\nupdate post=42 update --quiet\nnetwork sup=1\nupdate post=1 update --quiet\nnetwork sup=1')
+check_eq "warn_no_systemd: printed loop updates with the stop status and stops on 43" "$expected" "$(cat "$TEST_TMP/loop bin/log")"
+# A clean exit 0, or 47 (a non-Freenet process holds the client API port),
+# stops the loop without updating, as the unit's ExecStopPost skips the
+# updater for 0|43|47. A signal the node does not catch (SIGKILL, 137) is a
+# stop like any other: update with that status and restart. (TERM and INT are
+# caught by the node, which then exits 0.)
+for first in 0 47 137; do
+    rm -f "$TEST_TMP/loop bin/log" "$TEST_TMP/loop bin/n"
+    # shellcheck disable=SC2016
+    LOOP_FIRST_EXIT=$first sh -c 'sleep() { :; }; eval "$1"' _ "$loop_src"
+    case "$first" in
+        0|47) expected='network sup=1' ;;
+        *) expected=$(printf 'network sup=1\nupdate post=137 update --quiet\nnetwork sup=1\nupdate post=1 update --quiet\nnetwork sup=1') ;;
+    esac
+    check_eq "warn_no_systemd: printed loop on first exit $first" "$expected" "$(cat "$TEST_TMP/loop bin/log")"
+done
+
+# The loop is POSIX sh, which fish and csh users cannot paste as is, and
+# nothing restarts it after a reboot: the advice must say both.
+# shellcheck disable=SC2016
+nosd_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; warn_no_systemd /opt/fn/freenet runit' 2>&1)
+case "$nosd_out" in
+    *"(sh/bash syntax)"*) pass "warn_no_systemd: names the loop's shell syntax" ;;
+    *) fail "warn_no_systemd: names the loop's shell syntax" "got: $nosd_out" ;;
+esac
+case "$nosd_out" in
+    *"again after a reboot"*) pass "warn_no_systemd: says to restart the loop after a reboot" ;;
+    *) fail "warn_no_systemd: says to restart the loop after a reboot" "got: $nosd_out" ;;
+esac
+
+# After warn_no_systemd the closing hints must not offer a bare
+# `freenet network`, which would contradict the loop just printed.
+# shellcheck disable=SC2016
+hint_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; check_path() { return 0; }; print_closing_hints /opt/fn 0 1' 2>&1)
+case "$hint_out" in
+    *"freenet network"*|*"run Freenet manually"*) fail "print_closing_hints: no bare manual run after the no-systemd loop" "got: $hint_out" ;;
+    *"127.0.0.1:7509"*) pass "print_closing_hints: no bare manual run after the no-systemd loop" ;;
+    *) fail "print_closing_hints: no bare manual run after the no-systemd loop" "got: $hint_out" ;;
+esac
+
+# systemd booted but systemctl missing from PATH: supported, so say PATH, not
+# "does not use systemd", and do not point at the non-systemd issue.
+# shellcheck disable=SC2016
+sd_nopath_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; warn_no_systemd /x/freenet systemd' 2>&1)
+case "$sd_nopath_out" in
+    *"does not use systemd"*|*"supports only systemd"*|*"issues/5125"*) fail "warn_no_systemd (systemd, no systemctl): blames PATH, not the init system" "got: $sd_nopath_out" ;;
+    *"'systemctl' was not found on PATH"*) pass "warn_no_systemd (systemd, no systemctl): blames PATH, not the init system" ;;
+    *) fail "warn_no_systemd (systemd, no systemctl): blames PATH, not the init system" "got: $sd_nopath_out" ;;
+esac
+# shellcheck disable=SC2016
+unknown_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; warn_no_systemd /x/freenet unknown' 2>&1)
+case "$unknown_out" in
+    *"looks like: unknown"*) fail "warn_no_systemd (unknown): does not name 'unknown' as an init system" "got: $unknown_out" ;;
+    *"could not tell"*) pass "warn_no_systemd (unknown): does not name 'unknown' as an init system" ;;
+    *) fail "warn_no_systemd (unknown): does not name 'unknown' as an init system" "got: $unknown_out" ;;
+esac
+
+# main() must decide this BEFORE asking "Set up ... background service? [Y/n]":
+# offering a service the installer cannot create, then failing, is the bug.
+# It must also come before the FREENET_NO_SERVICE branch, whose advice
+# (`service install`) cannot work without systemd.
+# Source check (main() downloads), bounded to main's body.
+nosd_main_body=$(awk '/^main\(\) \{/ { f = 1 } f { print } f && /^\}/ { exit }' "$INSTALL")
+nosd_before_prompt=${nosd_main_body%%Set up Freenet to run as an auto-updating*}
+if [ "$nosd_before_prompt" = "$nosd_main_body" ]; then
+    fail "main: checks for systemd before the service prompt" "service prompt not found in main"
+else
+    # shellcheck disable=SC2016
+    case "$nosd_before_prompt" in
+        *'if [ "$os" = "linux" ] && ! systemd_running ""; then'*'warn_no_systemd "$install_dir/freenet"'*'elif [ "${FREENET_NO_SERVICE:-0}" = "1" ]'*) pass "main: checks for systemd before the service prompt" ;;
+        *) fail "main: checks for systemd before the service prompt" "no systemd_running/warn_no_systemd guard ahead of the prompt" ;;
+    esac
+fi
 
 echo
 if [ "$fails" -eq 0 ]; then

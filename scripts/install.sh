@@ -15,7 +15,10 @@
 # most reliable on the servers/VPS that dominate the node population - and
 # otherwise installs a user service WITH lingering enabled (so it still runs
 # when nobody is logged in). It only leaves a node unsupervised when you
-# explicitly opt out.
+# explicitly opt out, or on a Linux system that does not run systemd (Void,
+# Alpine, Devuan and others). The service setup supports only systemd there,
+# so the installer skips the service, names the init system it detected, and
+# prints how to run the node by hand (#5125).
 #
 # Options (via environment variables):
 #   FREENET_INSTALL_DIR  - Installation directory (default: ~/.local/bin)
@@ -962,6 +965,110 @@ warn_unsupervised() {
     echo ""
 }
 
+# True if systemd is the running init system AND systemctl is available.
+#   $1 = filesystem root (optional; tests pass a fake tree)
+# `/run/systemd/system` is the marker sd_booted(3) checks: it exists only when
+# systemd booted the machine. systemctl alone is not enough - a container, or a
+# Devuan box with the package installed, can have it without systemd as PID 1.
+# `freenet service install` supports only systemd on Linux (#5125), so
+# without both of these it can only fail.
+systemd_running() {
+    has_cmd systemctl && [ -d "${1:-}/run/systemd/system" ]
+}
+
+# Best-effort name of the running init system, shown to the user when systemd
+# is missing so the message (and any bug report) says what they actually run.
+#   $1 = filesystem root (optional; tests pass a fake tree)
+# Echoes systemd, runit, openrc, s6, dinit, sysvinit, or unknown. Only paths
+# are probed, never commands, so nothing here can print to stdout except the
+# answer. Only runtime markers under /run count for runit, OpenRC, s6 and
+# dinit: their /etc directories also exist where the package is merely
+# installed (Debian, Devuan, Artix). OpenRC (Alpine, Gentoo, Devuan's option) can sit on
+# top of a sysvinit-style /etc/inittab, so inittab is the last guess.
+detect_init_system() {
+    r=${1:-}
+    if [ -d "$r/run/systemd/system" ]; then
+        echo "systemd"
+    elif [ -d "$r/run/runit" ]; then
+        echo "runit"
+    elif [ -d "$r/run/openrc" ]; then
+        echo "openrc"
+    elif [ -d "$r/run/s6-rc" ] || [ -d "$r/run/s6" ]; then
+        echo "s6"
+    elif [ -e "$r/run/dinitctl" ]; then
+        echo "dinit"
+    elif [ -f "$r/etc/inittab" ]; then
+        echo "sysvinit"
+    else
+        echo "unknown"
+    fi
+}
+
+# Explain, on a Linux host without systemd, why no service was set up and how
+# to keep the node running and updating by hand (#5125).
+#   $1 = installed binary, $2 = detected init system (detect_init_system)
+# The printed loop follows the same contract as the systemd unit and
+# nix/freenet-node.sh: FREENET_SUPERVISED=1 tells the node a supervisor will
+# apply its update (#4580); exit 0, 43 (another node already holds the port)
+# or 47 (a non-Freenet process holds the client API port) stops without
+# updating, the unit's ExecStopPost skip set. The node catches TERM and INT
+# and exits 0, so `kill <pid>` ends the loop too. Any other exit, including
+# a signal the node does not catch (KILL gives 137), runs `freenet update` with the stop status in FREENET_POST_STOP_EXIT_CODE so
+# crash-loop rollback still works. Ctrl-C at the terminal ends the whole loop.
+# Unlike the unit it has no growing restart delay or start limit: it is a
+# stopgap until #5125 adds real service support. It is meant for a terminal
+# multiplexer, not a runit/s6/OpenRC service: those signal the shell running
+# the loop, not the node, so stopping the service would orphan the node.
+# printf, not echo, for lines carrying the path: dash's echo expands
+# backslashes.
+warn_no_systemd() {
+    cmd=$(freenet_cmd "$1")
+    echo ""
+    case "$2" in
+        systemd)
+            # systemd is booted but systemctl is not on PATH (a restricted
+            # PATH under sudo or cron). Supported; only the PATH is wrong.
+            warn "systemd is running but 'systemctl' was not found on PATH, so the"
+            warn "Freenet service could not be set up. Re-run the installer from a"
+            warn "normal login shell to get an auto-updating service."
+            warn "Until then Freenet is installed but NOT running under a service"
+            warn "manager. A node started by hand exits when a new release is out"
+            warn "and does not restart on its own."
+            ;;
+        unknown)
+            warn "This system does not use systemd, and the installer could not tell"
+            warn "which init system it uses."
+            ;;
+        *)
+            warn "This system does not use systemd (init system looks like: $2)."
+            ;;
+    esac
+    if [ "$2" != "systemd" ]; then
+        warn "Freenet's service setup supports only systemd on Linux, so Freenet is"
+        warn "installed but NOT running under a service manager. A node started by"
+        warn "hand exits when a new release is out and does not restart on its own."
+    fi
+    echo ""
+    echo "To keep it running and updating, run this loop (sh/bash syntax) in a"
+    echo "terminal that stays open, such as a tmux or screen session (not as an"
+    echo "init script: stopping that would stop the loop but leave the node running):"
+    echo "  while :; do"
+    printf '    FREENET_SUPERVISED=1 %s network; s=$?\n' "$cmd"
+    # shellcheck disable=SC2016  # $s is for the user's shell, not ours
+    echo '    case $s in 0|43|47) break ;; esac'
+    # shellcheck disable=SC2016  # $s is for the user's shell, not ours
+    printf '    FREENET_POST_STOP_EXIT_CODE=$s %s update --quiet\n' "$cmd"
+    echo "    sleep 10"
+    echo "  done"
+    echo "Start the loop again after a reboot; nothing restarts it for you."
+    echo ""
+    if [ "$2" != "systemd" ]; then
+        echo "Service support for init systems other than systemd is tracked at:"
+        echo "  https://github.com/freenet/freenet-core/issues/5125"
+        echo ""
+    fi
+}
+
 # True if the Linux systemd freenet service ("system" or "user") is active.
 linux_service_is_active() {
     has_cmd systemctl || return 1
@@ -1053,6 +1160,10 @@ print_closing_hints() {
     if [ "${2:-0}" = "1" ]; then
         success "Freenet service started. Open http://127.0.0.1:7509/ to see your dashboard."
         echo "  (The dashboard can take a few seconds to come up.)"
+    elif [ "${3:-0}" = "1" ]; then
+        # warn_no_systemd just printed the restart loop; a bare
+        # `freenet network` here would contradict it (#5125).
+        echo "Once running, open http://127.0.0.1:7509/ to view your Freenet dashboard."
     else
         echo "To run Freenet manually instead:"
         printf '  %s network\n' "$freenet_bin"
@@ -1186,7 +1297,14 @@ setup_service() {
         return
     fi
 
-    # Linux.
+    # Linux. `main` already checks this before offering a service; checking
+    # again here keeps every caller from running a `service install` that can
+    # only fail without systemd (#5125).
+    if ! systemd_running ""; then
+        warn_no_systemd "$bin" "$(detect_init_system "")"
+        return
+    fi
+
     had_system_unit=0
     if has_system_unit; then
         had_system_unit=1
@@ -1696,7 +1814,17 @@ main() {
     # stdin like `printf 'n\n' | sh install.sh` still reaches the service prompt.
     configure_telemetry "$install_dir/freenet" "$answer_src" "$has_tty"
 
-    if [ "${FREENET_NO_SERVICE:-0}" = "1" ]; then
+    # Set to 1 when warn_no_systemd printed the hand-run loop.
+    loop_hint_shown=0
+    if [ "$os" = "linux" ] && ! systemd_running ""; then
+        # Void (runit), Alpine (OpenRC), Devuan (sysvinit) and similar: the
+        # service setup supports only systemd, so do not offer a service that
+        # can only fail. Say what was detected and how to run by hand (#5125).
+        # First, so FREENET_NO_SERVICE=1 here also gets this advice rather
+        # than warn_unsupervised's `service install` commands, which would fail.
+        warn_no_systemd "$install_dir/freenet" "$(detect_init_system "")"
+        loop_hint_shown=1
+    elif [ "${FREENET_NO_SERVICE:-0}" = "1" ]; then
         info "FREENET_NO_SERVICE is set: installing without a service."
         warn_unsupervised "$install_dir/freenet"
     else
@@ -1728,7 +1856,7 @@ main() {
         fi
     fi
 
-    print_closing_hints "$install_dir" "$freenet_running"
+    print_closing_hints "$install_dir" "$freenet_running" "$loop_hint_shown"
     echo ""
     echo "For more information, visit: https://freenet.org"
 }
