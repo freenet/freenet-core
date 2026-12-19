@@ -47,6 +47,34 @@ const LAST_USED_WRITE_INTERVAL_MS: u64 = 60 * 60 * 1000;
 
 const RECORD_VERSION: u8 = 1;
 
+/// Record version of a grant bound to a browser extension's origin (#6861):
+/// the version 1 record followed by the origin. A build that predates it
+/// cannot read the record, so it lists the grant as unreadable (revocable)
+/// and answers its token with "unavailable" (4503) rather than honouring it
+/// without the origin check.
+const RECORD_VERSION_EXTENSION: u8 = 2;
+
+/// Whether `origin` is exactly one browser extension's origin, as a browser
+/// sends it: `chrome-extension://` followed by a 32-letter id of `a` to `p`
+/// (Chrome, Brave, Edge and other Chromium browsers), or `moz-extension://`
+/// followed by a lowercase UUID (Firefox). Nothing else: no port, path,
+/// trailing slash or other scheme. A grant is bound to one such origin, and
+/// an extension origin is never trusted by scheme alone.
+pub(crate) fn is_extension_origin(origin: &str) -> bool {
+    if let Some(id) = origin.strip_prefix("chrome-extension://") {
+        return id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b));
+    }
+    if let Some(uuid) = origin.strip_prefix("moz-extension://") {
+        let bytes = uuid.as_bytes();
+        return bytes.len() == 36
+            && bytes.iter().enumerate().all(|(i, &b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+            });
+    }
+    false
+}
+
 /// The bearer credential handed to a native client.
 ///
 /// 32 bytes from the OS entropy pool, base58-encoded. `Debug` is redacted so the
@@ -115,6 +143,11 @@ pub(crate) struct NativeGrant {
     pub client_name: String,
     pub created_at_ms: u64,
     pub last_used_at_ms: u64,
+    /// For a grant to a browser extension (#6861), the extension's exact
+    /// origin: the token is honoured only on a WebSocket upgrade carrying this
+    /// `Origin`. `None` for a native client's grant, which is honoured only on
+    /// an upgrade with no extension origin.
+    pub extension_origin: Option<String>,
 }
 
 impl NativeGrant {
@@ -126,19 +159,31 @@ impl NativeGrant {
             name_len -= 1;
         }
         let name = self.client_name.as_bytes();
-        let mut out = Vec::with_capacity(1 + AppIdentity::ENCODED_LEN + 16 + 1 + name_len);
-        out.push(RECORD_VERSION);
+        let origin = self.extension_origin.as_deref().unwrap_or("").as_bytes();
+        let mut out =
+            Vec::with_capacity(1 + AppIdentity::ENCODED_LEN + 16 + 1 + name_len + 1 + origin.len());
+        out.push(if self.extension_origin.is_some() {
+            RECORD_VERSION_EXTENSION
+        } else {
+            RECORD_VERSION
+        });
         out.extend_from_slice(&self.app.encode());
         out.extend_from_slice(&self.created_at_ms.to_be_bytes());
         out.extend_from_slice(&self.last_used_at_ms.to_be_bytes());
         out.push(name_len as u8);
         out.extend_from_slice(&name[..name_len]);
+        if self.extension_origin.is_some() {
+            // Validated by `is_extension_origin` before it is stored, so at
+            // most 52 bytes; decode refuses anything else.
+            out.push(origin.len().min(u8::MAX as usize) as u8);
+            out.extend_from_slice(&origin[..origin.len().min(u8::MAX as usize)]);
+        }
         out
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
         let (&version, rest) = bytes.split_first()?;
-        if version != RECORD_VERSION {
+        if version != RECORD_VERSION && version != RECORD_VERSION_EXTENSION {
             return None;
         }
         let (app, rest) = rest.split_at_checked(AppIdentity::ENCODED_LEN)?;
@@ -147,11 +192,29 @@ impl NativeGrant {
         let (last_used, rest) = rest.split_at_checked(8)?;
         let (&name_len, rest) = rest.split_first()?;
         let name = rest.get(..name_len as usize)?;
+        let extension_origin = if version == RECORD_VERSION_EXTENSION {
+            let rest = &rest[name_len as usize..];
+            let (&origin_len, rest) = rest.split_first()?;
+            // Exactly the origin, nothing after it, and a well-formed one: a
+            // record whose binding cannot be read must never be honoured as
+            // some other binding.
+            if rest.len() != origin_len as usize {
+                return None;
+            }
+            let origin = std::str::from_utf8(rest).ok()?;
+            if !is_extension_origin(origin) {
+                return None;
+            }
+            Some(origin.to_string())
+        } else {
+            None
+        };
         Some(Self {
             app,
             client_name: String::from_utf8_lossy(name).into_owned(),
             created_at_ms: u64::from_be_bytes(created.try_into().ok()?),
             last_used_at_ms: u64::from_be_bytes(last_used.try_into().ok()?),
+            extension_origin,
         })
     }
 }
@@ -211,19 +274,41 @@ impl DelegateCapabilities {
     /// [`MAX_NATIVE_GRANTS`] grants already exist; the count and the insert
     /// are one storage transaction, so concurrent callers cannot exceed it.
     /// Idempotent: a grant already stored under `token_hash` is kept as it is
-    /// and reported as stored, whatever the count.
+    /// and reported as stored, whatever the count. The approval flow stores
+    /// through [`Self::create_grant_bound_to`].
+    #[cfg(test)]
     pub(crate) fn create_native_grant(
         &self,
         token_hash: GrantTokenHash,
         app: AppIdentity,
         client_name: &str,
     ) -> anyhow::Result<bool> {
+        self.create_grant_bound_to(token_hash, app, client_name, None)
+    }
+
+    /// [`Self::create_native_grant`], with the grant bound to a browser
+    /// extension's origin when `extension_origin` is set (#6861). Grants of
+    /// both kinds share [`MAX_NATIVE_GRANTS`].
+    pub(crate) fn create_grant_bound_to(
+        &self,
+        token_hash: GrantTokenHash,
+        app: AppIdentity,
+        client_name: &str,
+        extension_origin: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        if let Some(origin) = extension_origin {
+            anyhow::ensure!(
+                is_extension_origin(origin),
+                "not a browser extension origin"
+            );
+        }
         let now = self.now_ms();
         let grant = NativeGrant {
             app,
             client_name: sanitize_client_name(client_name),
             created_at_ms: now,
             last_used_at_ms: now,
+            extension_origin: extension_origin.map(str::to_string),
         };
         self.storage
             .insert_native_grant_capped(&token_hash.0, &grant.encode(), MAX_NATIVE_GRANTS)
@@ -364,6 +449,7 @@ mod tests {
             client_name: "River desktop".into(),
             created_at_ms: 1,
             last_used_at_ms: 2,
+            extension_origin: None,
         };
         assert_eq!(NativeGrant::decode(&g.encode()), Some(g.clone()));
         let bytes = g.encode();
@@ -372,6 +458,93 @@ mod tests {
         let mut wrong_version = bytes.clone();
         wrong_version[0] = 9;
         assert_eq!(NativeGrant::decode(&wrong_version), None);
+    }
+
+    const CHROME: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+    const FIREFOX: &str = "moz-extension://12345678-1234-4abc-8def-1234567890ab";
+
+    #[test]
+    fn extension_origins_are_recognised_exactly() {
+        assert!(is_extension_origin(CHROME));
+        assert!(is_extension_origin(FIREFOX));
+        for bad in [
+            "chrome-extension://",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmno",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnopa",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnoq",
+            "chrome-extension://ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOP",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop:80",
+            "CHROME-EXTENSION://abcdefghijklmnopabcdefghijklmnop",
+            "moz-extension://12345678-1234-4abc-8def-1234567890AB",
+            "moz-extension://12345678-1234-4abc-8def-1234567890ab/",
+            "moz-extension://123456781234-4abc-8def-1234567890ab0",
+            "moz-extension://12345678-1234-4abc-8def-1234567890a",
+            "safari-web-extension://12345678-1234-4abc-8def-1234567890ab",
+            "http://127.0.0.1:7509",
+            "null",
+            "",
+        ] {
+            assert!(!is_extension_origin(bad), "{bad}");
+        }
+    }
+
+    /// An extension grant keeps its origin through storage, in a record a
+    /// build without extension grants refuses to read (so a rollback cannot
+    /// honour it without the origin check).
+    #[test]
+    fn extension_record_round_trips_and_is_unreadable_as_version_1() {
+        let g = NativeGrant {
+            app: app(3),
+            client_name: "FreePinion".into(),
+            created_at_ms: 1,
+            last_used_at_ms: 2,
+            extension_origin: Some(FIREFOX.into()),
+        };
+        let bytes = g.encode();
+        assert_eq!(bytes[0], RECORD_VERSION_EXTENSION);
+        assert_ne!(RECORD_VERSION_EXTENSION, RECORD_VERSION);
+        assert_eq!(NativeGrant::decode(&bytes), Some(g.clone()));
+        // Truncated, extended, or carrying a malformed origin: unreadable,
+        // never a grant with some other binding.
+        assert_eq!(NativeGrant::decode(&bytes[..bytes.len() - 1]), None);
+        let mut longer = bytes.clone();
+        longer.push(b'a');
+        assert_eq!(NativeGrant::decode(&longer), None);
+        let mut bad = bytes.clone();
+        let last = bad.len() - 1;
+        bad[last] = b'Z';
+        assert_eq!(NativeGrant::decode(&bad), None);
+        // The version 1 decoder a rollback would run stops at the name and
+        // would ignore the origin, which is why the version byte differs.
+        let mut as_v1 = bytes.clone();
+        as_v1[0] = RECORD_VERSION;
+        assert_eq!(
+            NativeGrant::decode(&as_v1).map(|g| g.extension_origin),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn create_grant_bound_to_refuses_a_non_extension_origin() {
+        let c = DelegateCapabilities::new(Arc::new(MemoryCapabilityStorage::default()));
+        let t = GrantToken::generate();
+        assert!(
+            c.create_grant_bound_to(t.hash(), app(1), "x", Some("http://evil.example"))
+                .is_err()
+        );
+        assert_eq!(c.native_grant_count().unwrap(), 0);
+        assert!(
+            c.create_grant_bound_to(t.hash(), app(1), "x", Some(CHROME))
+                .unwrap()
+        );
+        assert_eq!(
+            c.native_grant_for(t.hash())
+                .unwrap()
+                .unwrap()
+                .extension_origin,
+            Some(CHROME.to_string())
+        );
     }
 
     #[test]
@@ -396,6 +569,7 @@ mod tests {
             client_name: "\u{e9}".repeat(200),
             created_at_ms: 0,
             last_used_at_ms: 0,
+            extension_origin: None,
         };
         let back = NativeGrant::decode(&g.encode()).unwrap();
         assert!(back.client_name.chars().all(|c| c == '\u{e9}'));

@@ -245,6 +245,21 @@
             line.textContent =
               'A grant this version of Freenet cannot read (made by a different version)';
             app.textContent = 'Revoke it to free its slot.';
+          } else if (g.extension_origin) {
+            // A browser extension's grant (#6861): the origin is what the
+            // browser reported, and the name is the extension's own claim.
+            line.appendChild(
+              document.createTextNode(
+                'The browser extension ' + g.extension_origin,
+              ),
+            );
+            if (g.client_name) {
+              var extName = document.createElement('bdi');
+              extName.textContent = g.client_name;
+              line.appendChild(document.createTextNode(', calling itself "'));
+              line.appendChild(extName);
+              line.appendChild(document.createTextNode('" (not verified)'));
+            }
           } else if (g.client_name) {
             // <bdi> keeps the self-reported name from reordering the text
             // around it.

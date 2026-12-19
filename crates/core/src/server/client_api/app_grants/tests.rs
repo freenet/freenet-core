@@ -93,6 +93,93 @@ fn approve_req(approve_id: &str, nonce: &str, allow: bool, origin: Option<&str>)
     .unwrap()
 }
 
+const CHROME: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+const FIREFOX: &str = "moz-extension://12345678-1234-4abc-8def-1234567890ab";
+
+/// A request as a browser extension's `fetch` sends it: its own `Origin`,
+/// and the `Sec-Fetch-*` headers a browser adds.
+fn ext_create_req(origin: &str) -> Request<Body> {
+    Request::post(ROUTE_EXT_REQUEST)
+        .header("host", HOST)
+        .header("origin", origin)
+        .header("sec-fetch-mode", "cors")
+        .header("sec-fetch-site", "cross-site")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({ "app": app_id().to_string(), "client_name": "FreePinion" })
+                .to_string(),
+        ))
+        .unwrap()
+}
+
+fn ext_poll_req(request_id: &str, origin: &str) -> Request<Body> {
+    Request::get(format!("/v1/app-grants/extension-request/{request_id}"))
+        .header("host", HOST)
+        .header("origin", origin)
+        .header("sec-fetch-mode", "cors")
+        .body(Body::empty())
+        .unwrap()
+}
+
+fn preflight_req(path: &str, origin: &str, method: &str) -> Request<Body> {
+    Request::builder()
+        .method("OPTIONS")
+        .uri(path)
+        .header("host", HOST)
+        .header("origin", origin)
+        .header("access-control-request-method", method)
+        .header("access-control-request-headers", "content-type")
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// Send and return the status, the `Access-Control-Allow-Origin` header (if
+/// any) and the body.
+async fn send_cors(router: &Router, req: Request<Body>) -> (StatusCode, Option<String>, String) {
+    let resp = router.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let acao = resp
+        .headers()
+        .get("access-control-allow-origin")
+        .map(|v| v.to_str().unwrap().to_string());
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, acao, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Make an extension request from `origin`; returns `(request_id, approve_id)`.
+async fn ext_create(router: &Router, origin: &str) -> (String, String) {
+    let (status, acao, body) = send_cors(router, ext_create_req(origin)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(acao.as_deref(), Some(origin), "the extension may read it");
+    let v = json(&body);
+    let request_id = v["request_id"].as_str().unwrap().to_string();
+    let approve_id = v["approve_url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("http://127.0.0.1:7509/v1/app-grants/approve/")
+        .expect("approve_url names the node and the page")
+        .to_string();
+    (request_id, approve_id)
+}
+
+/// Full extension flow up to the first collection; returns the token.
+async fn ext_granted(router: &Router, origin: &str) -> String {
+    let (request_id, approve_id) = ext_create(router, origin).await;
+    approve(router, &approve_id).await;
+    let (status, acao, body) = send_cors(router, ext_poll_req(&request_id, origin)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(acao.as_deref(), Some(origin));
+    json(&body)["token"].as_str().unwrap().to_string()
+}
+
+async fn resolve_ext(state: &AppGrantState, token: &str, origin: &str) -> GrantLookup {
+    state
+        .resolve_extension_connection(&AuthToken::from(token.to_string()), origin)
+        .await
+}
+
 fn list_req() -> Request<Body> {
     Request::get(ROUTE_LIST)
         .header("host", HOST)
@@ -458,7 +545,14 @@ async fn every_route(r: &Router) -> Vec<(&'static str, Request<Body>)> {
     let nonce = open_page(r, &approve_id).await;
     let (_, token) = granted(r).await;
     let grant_id = GrantTokenHash::of(&token).to_hex();
+    let (ext_request_id, _) = ext_create(r, CHROME).await;
     vec![
+        ("ext-request", ext_create_req(CHROME)),
+        ("ext-poll", ext_poll_req(&ext_request_id, CHROME)),
+        (
+            "ext-preflight",
+            preflight_req(ROUTE_EXT_REQUEST, CHROME, "POST"),
+        ),
         ("request", create_req()),
         ("poll", poll_req(&request_id)),
         ("page", page_req(&page_id)),
@@ -523,7 +617,13 @@ async fn every_route_refuses_a_non_loopback_host() {
     for (name, mut req) in every_route(&r).await {
         req.headers_mut()
             .insert("host", "evil.example:7509".parse().unwrap());
-        if req.headers().contains_key("origin") {
+        // A rebound page's own origin; an extension's origin is not a page's
+        // and stays as it is.
+        if req
+            .headers()
+            .get("origin")
+            .is_some_and(|o| o.to_str().unwrap().starts_with("http"))
+        {
             req.headers_mut()
                 .insert("origin", "http://evil.example:7509".parse().unwrap());
         }
@@ -540,7 +640,7 @@ async fn every_route_succeeds_unmodified() {
     let (state, caps) = new_state();
     let r = router(&state);
     for (name, req) in every_route(&r).await {
-        let status = if name == "poll" {
+        let status = if name.ends_with("poll") {
             // Pending: the long poll would wait; check it is not refused.
             let fut = send(&r, req);
             match tokio::time::timeout(Duration::from_millis(50), fut).await {
@@ -925,6 +1025,10 @@ fn trace_uri_redacts_the_grant_capabilities() {
     let id = "a".repeat(64);
     let redacted = redact_uri_for_log(&u(&format!("/v1/app-grants/request/{id}")));
     assert_eq!(redacted, "/v1/app-grants/request/<redacted>");
+    assert_eq!(
+        redact_uri_for_log(&u(&format!("/v1/app-grants/extension-request/{id}"))),
+        "/v1/app-grants/extension-request/<redacted>"
+    );
     assert!(!redact_uri_for_log(&u(&format!("/v1/app-grants/approve/{id}?x=1"))).contains(&id));
     assert_eq!(
         redact_uri_for_log(&u("/v1/app-grants/request")),
@@ -1764,6 +1868,251 @@ async fn an_unreadable_row_is_listed_and_revocable() {
     assert_eq!(caps.native_grant_count().unwrap(), 0);
     assert!(matches!(
         resolve(&state, token.expose()).await,
+        GrantLookup::NotFound
+    ));
+}
+
+// ---- Browser extension grants (#6861) ----
+
+/// The whole extension flow: the request is answered with CORS for the
+/// extension's origin, the approval page shows that origin, and the grant is
+/// bound to it: it resolves for exactly that origin and for nothing else, not
+/// even as a native grant.
+#[tokio::test]
+async fn extension_request_approve_poll_issues_an_origin_bound_grant() {
+    let (state, caps) = new_state();
+    let r = router(&state);
+    let (request_id, approve_id) = ext_create(&r, CHROME).await;
+    let (status, html) = send(&r, page_req(&approve_id)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(CHROME), "the page shows the extension origin");
+    assert!(html.contains(&app_id().to_string()), "and the app");
+    assert!(html.contains("FreePinion") && html.contains("not verified"));
+    let nonce = nonce_of(&html);
+    assert_eq!(
+        send(
+            &r,
+            approve_req(&approve_id, &nonce, true, Some(SELF_ORIGIN))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (status, acao, body) = send_cors(&r, ext_poll_req(&request_id, CHROME)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(acao.as_deref(), Some(CHROME));
+    let token = json(&body)["token"].as_str().unwrap().to_string();
+
+    let stored = caps.native_grants().unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].1.extension_origin.as_deref(), Some(CHROME));
+    assert!(matches!(
+        resolve_ext(&state, &token, FIREFOX).await,
+        GrantLookup::NotFound
+    ));
+    assert!(
+        matches!(resolve(&state, &token).await, GrantLookup::NotFound),
+        "an extension grant is not a native grant"
+    );
+    match resolve_ext(&state, &token, CHROME).await {
+        GrantLookup::Granted(g) => assert_eq!(g.contract_id, app_id()),
+        GrantLookup::NotFound | GrantLookup::Unavailable => panic!("granted"),
+    }
+}
+
+/// A native grant is never honoured for an extension origin.
+#[tokio::test]
+async fn a_native_grant_does_not_resolve_for_an_extension_origin() {
+    let (state, _) = new_state();
+    let r = router(&state);
+    let (_, token) = granted(&r).await;
+    assert!(matches!(
+        resolve_ext(&state, &token, CHROME).await,
+        GrantLookup::NotFound
+    ));
+    assert!(matches!(
+        resolve(&state, &token).await,
+        GrantLookup::Granted(_)
+    ));
+}
+
+/// The extension routes require an extension origin, and a refusal carries no
+/// CORS header (so a web page that sent it cannot read it).
+#[tokio::test]
+async fn extension_routes_refuse_anything_but_an_extension_origin() {
+    let (state, caps) = new_state();
+    let r = router(&state);
+    let (request_id, _) = ext_create(&r, CHROME).await;
+    for origin in [
+        Some(SELF_ORIGIN),
+        Some("https://evil.example"),
+        Some("null"),
+        Some("chrome-extension://abcdefghijklmnopabcdefghijklmnop/"),
+        Some("chrome-extension://ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOP"),
+        Some("moz-extension://not-a-uuid"),
+        None,
+    ] {
+        let strip = |mut req: Request<Body>| {
+            match origin {
+                Some(o) => req.headers_mut().insert("origin", o.parse().unwrap()),
+                None => req.headers_mut().remove("origin"),
+            };
+            req
+        };
+        for req in [
+            strip(ext_create_req(CHROME)),
+            strip(ext_poll_req(&request_id, CHROME)),
+            strip(preflight_req(ROUTE_EXT_REQUEST, CHROME, "POST")),
+        ] {
+            let (status, acao, _) = send_cors(&r, req).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{origin:?}");
+            assert_eq!(acao, None, "{origin:?}");
+        }
+    }
+    // And the native routes still refuse an extension.
+    let mut req = create_req();
+    req.headers_mut().insert("origin", CHROME.parse().unwrap());
+    assert_eq!(send(&r, req).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(caps.native_grant_count().unwrap(), 0);
+}
+
+/// A request is seen only through the route kind and origin that made it.
+#[tokio::test]
+async fn a_request_is_polled_only_by_the_origin_that_made_it() {
+    let (state, _) = new_state();
+    let r = router(&state);
+    let (ext_request, ext_approve) = ext_create(&r, CHROME).await;
+    approve(&r, &ext_approve).await;
+    let (native_request, native_approve) = create(&r).await;
+    approve(&r, &native_approve).await;
+
+    let (status, acao, _) = send_cors(&r, ext_poll_req(&ext_request, FIREFOX)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "another extension");
+    assert_eq!(acao.as_deref(), Some(FIREFOX));
+    assert_eq!(
+        send(&r, poll_req(&ext_request)).await.0,
+        StatusCode::NOT_FOUND,
+        "a native poll of an extension request"
+    );
+    assert_eq!(
+        send_cors(&r, ext_poll_req(&native_request, CHROME)).await.0,
+        StatusCode::NOT_FOUND,
+        "an extension poll of a native request"
+    );
+    // The right pollers still collect.
+    assert_eq!(
+        send_cors(&r, ext_poll_req(&ext_request, CHROME)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(send(&r, poll_req(&native_request)).await.0, StatusCode::OK);
+}
+
+/// The preflight allows the routes' own methods and header for the
+/// extension's origin, answers Private Network Access, and nothing else.
+#[tokio::test]
+async fn extension_preflight_allows_only_the_routes_methods_and_header() {
+    let (state, _) = new_state();
+    let r = router(&state);
+    for (path, method) in [
+        (ROUTE_EXT_REQUEST.to_string(), "POST"),
+        (
+            format!("/v1/app-grants/extension-request/{}", "a".repeat(64)),
+            "GET",
+        ),
+    ] {
+        let resp = r
+            .clone()
+            .oneshot(preflight_req(&path, FIREFOX, method))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT, "{path}");
+        let h = resp.headers();
+        assert_eq!(h["access-control-allow-origin"], FIREFOX);
+        assert_eq!(h["access-control-allow-methods"], "GET, POST");
+        assert_eq!(h["access-control-allow-headers"], "content-type");
+        assert!(h.get("access-control-allow-credentials").is_none());
+        assert!(h.get("access-control-allow-private-network").is_none());
+    }
+    let mut pna = preflight_req(ROUTE_EXT_REQUEST, CHROME, "POST");
+    pna.headers_mut().insert(
+        "access-control-request-private-network",
+        "true".parse().unwrap(),
+    );
+    let resp = r.clone().oneshot(pna).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        resp.headers()["access-control-allow-private-network"],
+        "true"
+    );
+
+    assert_eq!(
+        send(&r, preflight_req(ROUTE_EXT_REQUEST, CHROME, "DELETE"))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let mut extra = preflight_req(ROUTE_EXT_REQUEST, CHROME, "POST");
+    extra.headers_mut().insert(
+        "access-control-request-headers",
+        "content-type, authorization".parse().unwrap(),
+    );
+    assert_eq!(send(&r, extra).await.0, StatusCode::FORBIDDEN);
+    // The native routes answer no preflight at all.
+    assert_eq!(
+        send(&r, preflight_req(ROUTE_REQUEST, CHROME, "POST"))
+            .await
+            .0,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+}
+
+/// One extension cannot take every pending-request slot.
+#[tokio::test]
+async fn extension_requests_are_capped_per_origin() {
+    let (state, _) = new_state();
+    let r = router(&state);
+    for _ in 0..MAX_PENDING_PER_ORIGIN {
+        ext_create(&r, CHROME).await;
+    }
+    let (status, acao, _) = send_cors(&r, ext_create_req(CHROME)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(acao.as_deref(), Some(CHROME), "the extension can read why");
+    ext_create(&r, FIREFOX).await;
+    create(&r).await;
+}
+
+/// Extension grants share the native grant limit.
+#[tokio::test]
+async fn extension_requests_count_against_the_grant_limit() {
+    let (state, caps) = new_state();
+    let r = router(&state);
+    fill_grants(&caps);
+    let (status, acao, body) = send_cors(&r, ext_create_req(CHROME)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(acao.as_deref(), Some(CHROME));
+    assert_eq!(json(&body)["status"], GRANT_LIMIT);
+}
+
+/// The Apps and permissions page lists an extension grant with its origin,
+/// and revoking it ends it.
+#[tokio::test]
+async fn extension_grants_are_listed_with_their_origin_and_revocable() {
+    let (state, caps) = new_state();
+    let r = router(&state);
+    let token = ext_granted(&r, FIREFOX).await;
+    let (_, body) = send(&r, list_req()).await;
+    let grants = json(&body)["grants"].clone();
+    assert_eq!(grants[0]["extension_origin"], FIREFOX);
+    let id = grants[0]["id"].as_str().unwrap().to_string();
+    let live = state.register_live(GrantTokenHash::of(&token));
+    assert_eq!(
+        send(&r, revoke_req(&id, Some(SELF_ORIGIN))).await.0,
+        StatusCode::OK
+    );
+    assert!(live.revoked().is_cancelled());
+    assert_eq!(caps.native_grant_count().unwrap(), 0);
+    assert!(matches!(
+        resolve_ext(&state, &token, FIREFOX).await,
         GrantLookup::NotFound
     ));
 }

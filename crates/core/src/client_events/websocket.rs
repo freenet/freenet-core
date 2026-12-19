@@ -422,6 +422,7 @@ use crate::{
 
 use super::{ClientError, ClientEventsProxy, ClientId, ConnectionScope, HostResult, OpenRequest};
 use crate::client_events::user_op_rate_limit::UserOpRateLimiter;
+use crate::contract::delegate_capabilities::is_extension_origin;
 use crate::server::client_api::OriginContractMap;
 use crate::server::client_api::app_grants::{
     AppGrantState, GrantLookup, LiveGrant, LiveGrantGuard, redact_uri_for_log,
@@ -1236,12 +1237,77 @@ pub(crate) fn decide_user_token(
     }
 }
 
-/// Whether the connection's auth token came from the `Authorization: Bearer`
-/// header (as opposed to the `authToken` query parameter). Set by
-/// [`connection_info`]; a native app grant (#5264) is honoured only from the
-/// header.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct AuthTokenFromHeader(pub(crate) bool);
+/// Where the connection's auth token came from. Set by [`connection_info`].
+#[derive(Clone, Debug)]
+pub(crate) struct UpgradeTokenSource {
+    /// The token came from the `Authorization: Bearer` header (as opposed to
+    /// the `authToken` query parameter). A native app grant (#5264) is
+    /// honoured only from the header.
+    pub(crate) from_header: bool,
+    /// The upgrade has a browser extension's `Origin` (#6861) and presented
+    /// its token as the grant subprotocol; such an upgrade is opened only for
+    /// a grant bound to that origin.
+    pub(crate) extension: Option<ExtensionUpgrade>,
+}
+
+/// Prefix of the WebSocket subprotocol that carries a browser extension's
+/// grant token (#6861): `freenet-grant.<token>`. A browser cannot set an
+/// `Authorization` header on a WebSocket, but it can name subprotocols, and
+/// the token (base58) is valid RFC 6455 subprotocol syntax.
+pub(crate) const GRANT_SUBPROTOCOL_PREFIX: &str = "freenet-grant.";
+
+/// Longest token accepted in the grant subprotocol. Issued tokens are 32
+/// bytes in base58 (at most 44 characters).
+const MAX_SUBPROTOCOL_TOKEN_LEN: usize = 128;
+
+/// A WebSocket upgrade whose `Origin` is a browser extension's (#6861). Set by
+/// [`connection_info`] only after it found exactly one well-formed grant
+/// subprotocol and no other token; [`websocket_commands`] then opens the
+/// connection only for a stored grant bound to exactly this origin.
+#[derive(Clone, Debug)]
+pub(crate) struct ExtensionUpgrade {
+    origin: String,
+    token: AuthToken,
+    /// The subprotocol as the client sent it, echoed on success.
+    protocol: String,
+}
+
+/// Read an extension upgrade's grant token from its subprotocols, or say why
+/// the upgrade is refused. The token must arrive ONLY as the grant
+/// subprotocol: a query-string token (where shell-page tokens travel) or an
+/// `Authorization` header on an extension upgrade is refused, so an extension
+/// can never present a shell-page token or a native client's grant.
+fn extension_upgrade_from(
+    headers: &axum::http::HeaderMap,
+    origin: &str,
+    query_token_present: bool,
+) -> Result<ExtensionUpgrade, &'static str> {
+    if query_token_present || headers.contains_key(axum::http::header::AUTHORIZATION) {
+        return Err("a browser extension presents its grant only as the freenet-grant subprotocol");
+    }
+    let mut grants = headers
+        .get_all(axum::http::header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|p| p.starts_with(GRANT_SUBPROTOCOL_PREFIX));
+    let (Some(protocol), None) = (grants.next(), grants.next()) else {
+        return Err("a browser extension needs exactly one freenet-grant subprotocol");
+    };
+    let token = &protocol[GRANT_SUBPROTOCOL_PREFIX.len()..];
+    if token.is_empty()
+        || token.len() > MAX_SUBPROTOCOL_TOKEN_LEN
+        || !token.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err("malformed freenet-grant subprotocol");
+    }
+    Ok(ExtensionUpgrade {
+        origin: origin.to_string(),
+        token: AuthToken::from(token.to_string()),
+        protocol: protocol.to_string(),
+    })
+}
 
 async fn connection_info(
     Query(ConnectionInfo {
@@ -1319,9 +1385,30 @@ async fn connection_info(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
 
+    let mut extension_upgrade: Option<ExtensionUpgrade> = None;
     if is_ws_upgrade {
         if let Some(origin) = req.headers().get(axum::http::header::ORIGIN) {
             if let Ok(origin_str) = origin.to_str() {
+                // A browser extension's origin (#6861) is never trusted by its
+                // scheme: it goes on only with a grant subprotocol, and
+                // `websocket_commands` opens it only for a stored grant bound
+                // to exactly this origin. Checked before `is_origin_trusted`,
+                // so no other policy (such as an allowed host) can admit an
+                // extension without a grant.
+                if is_extension_origin(origin_str) {
+                    match extension_upgrade_from(req.headers(), origin_str, auth_token_q.is_some())
+                    {
+                        Ok(upgrade) => extension_upgrade = Some(upgrade),
+                        Err(reason) => {
+                            tracing::info!(
+                                origin = origin_str,
+                                reason,
+                                "Rejected a browser extension WebSocket upgrade"
+                            );
+                            return (StatusCode::FORBIDDEN, reason).into_response();
+                        }
+                    }
+                } else
                 // A browser always sends `Origin` on a WebSocket handshake.
                 // Accept only when the ORIGIN is trusted: a loopback origin
                 // (any port; a local dev server is a local process that could
@@ -1511,9 +1598,18 @@ async fn connection_info(
         req.extensions_mut().insert(client_source);
     }
     req.extensions_mut().insert(encoding_protoc);
+    // An extension upgrade carries its token only in `ExtensionUpgrade`
+    // (and `extension_upgrade_from` refused any other token).
+    let auth_token = if extension_upgrade.is_some() {
+        None
+    } else {
+        auth_token
+    };
     req.extensions_mut().insert(auth_token);
-    req.extensions_mut()
-        .insert(AuthTokenFromHeader(token_from_header));
+    req.extensions_mut().insert(UpgradeTokenSource {
+        from_header: token_from_header,
+        extension: extension_upgrade,
+    });
     req.extensions_mut().insert(user_context);
     req.extensions_mut().insert(connection_scope);
     // `streaming` query parameter is accepted but ignored — streaming is now
@@ -1556,7 +1652,9 @@ async fn websocket_commands(
     // token. OPTIONAL: only `serve_client_api_in_impl` installs it on the
     // WebSocket routes, so standalone test routers honour no grants.
     app_grants: Option<Extension<AppGrantState>>,
-    token_from_header: Option<Extension<AuthTokenFromHeader>>,
+    // Where the token came from, including a browser extension's grant
+    // subprotocol (#6861).
+    token_source: Option<Extension<UpgradeTokenSource>>,
     // Hosted active-user cap (#5773). OPTIONAL: installed only on a hosted
     // node with the cap on, so absence admits every connection.
     hosted_admission: Option<
@@ -1613,11 +1711,62 @@ async fn websocket_commands(
     // app identity. Anything else skips the lookup entirely: no store read, no
     // live registration.
     let app_grants = app_grants.map(|Extension(g)| g);
+    // A browser extension's upgrade (#6861) is decided HERE, before the
+    // upgrade, so a refusal is a plain 403 the extension can see. Same
+    // conditions as a native grant (a non-hosted node that serves grants, a
+    // local connection, a loopback `Host`, no forwarding headers), and the
+    // grant must be bound to exactly this origin.
+    let mut ws = ws;
+    let mut extension_grant: Option<(AuthToken, LiveGrant)> = None;
+    let (token_from_header, extension_upgrade) = match token_source {
+        Some(Extension(source)) => (source.from_header, source.extension),
+        None => (false, None),
+    };
+    if let Some(upgrade) = extension_upgrade {
+        let may_use_grant = !hosted_mode.0
+            && connection_scope == ConnectionScope::Local
+            && upgrade_may_use_grant(&headers);
+        let Some(grants) = app_grants.as_ref().filter(|_| may_use_grant) else {
+            return (
+                StatusCode::FORBIDDEN,
+                "browser extensions can connect only directly over loopback to a node that serves app grants",
+            )
+                .into_response();
+        };
+        match grants
+            .resolve_extension_connection(&upgrade.token, &upgrade.origin)
+            .await
+        {
+            GrantLookup::Granted(grant) => {
+                tracing::debug!(contract_id = %grant.contract_id, "Browser extension connected with an app grant");
+                ws = ws.protocols([upgrade.protocol]);
+                extension_grant = Some((upgrade.token, grant));
+            }
+            GrantLookup::NotFound => {
+                tracing::info!(
+                    origin = %upgrade.origin,
+                    "Rejected a browser extension WebSocket upgrade: no approved grant for this extension"
+                );
+                return (
+                    StatusCode::FORBIDDEN,
+                    "this browser extension has no approved grant on this node",
+                )
+                    .into_response();
+            }
+            GrantLookup::Unavailable => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "app grants cannot be checked right now; retry",
+                )
+                    .into_response();
+            }
+        }
+    }
     let grant_gate = match (
         grant_gate_kind(GrantGateInputs {
             has_grant_state: app_grants.is_some(),
             hosted: hosted_mode.0,
-            token_from_header: token_from_header.is_some_and(|Extension(h)| h.0),
+            token_from_header,
             headers_allow_grant: upgrade_may_use_grant(&headers),
             connection_scope,
         }),
@@ -1635,7 +1784,12 @@ async fn websocket_commands(
         let mut live_grant: Option<LiveGrantGuard> = None;
         // Get the data we need from the DashMap
         // Track whether a token was provided but is invalid (stale/expired)
-        let (auth_and_instance, token_check) = if let Some(token) = auth_token.as_ref() {
+        let (auth_and_instance, token_check) = if let Some((token, grant)) = extension_grant {
+            // A browser extension's grant (#6861), resolved before the
+            // upgrade. From here on it is a native grant connection.
+            live_grant = Some(grant.guard);
+            (Some((token, grant.contract_id)), TokenCheck::Valid)
+        } else if let Some(token) = auth_token.as_ref() {
             // Tokens are credentials: never log them (`AuthToken`'s Debug is
             // redacted, and nothing here prints the raw value).
             let grant = if let Some(mut entry) = origin_contracts.get_mut(token) {
@@ -1717,9 +1871,17 @@ async fn websocket_commands(
 
         // Only evaluate auth_and_instance for trace when trace is enabled
         if tracing::enabled!(tracing::Level::TRACE) {
-            tracing::trace!(protoc = ?ws.protocol(), ?auth_and_instance, "websocket connection established");
+            // Not the subprotocol itself: an extension's carries its token.
+            tracing::trace!(
+                subprotocol = ws.protocol().is_some(),
+                ?auth_and_instance,
+                "websocket connection established"
+            );
         } else {
-            tracing::trace!(protoc = ?ws.protocol(), "websocket connection established");
+            tracing::trace!(
+                subprotocol = ws.protocol().is_some(),
+                "websocket connection established"
+            );
         }
         if let Err(error) = websocket_interface(
             rs.clone(),
@@ -4241,8 +4403,8 @@ mod tests {
         use axum::{Extension, Router, body::Body, http::Request, http::StatusCode, routing::get};
         use tower::ServiceExt;
 
-        async fn handler(Extension(from_header): Extension<AuthTokenFromHeader>) -> String {
-            from_header.0.to_string()
+        async fn handler(Extension(source): Extension<UpgradeTokenSource>) -> String {
+            source.from_header.to_string()
         }
         let allowed_hosts: crate::server::AllowedHosts = crate::server::AllowedHosts::from(
             crate::server::build_allowed_hosts(std::net::Ipv4Addr::LOCALHOST.into(), 7509, &[]),
@@ -4912,6 +5074,383 @@ mod tests {
             .await,
             Some(AUTH_TOKEN_NOT_USABLE_HERE_CLOSE_CODE),
             "a header token on a hosted node"
+        );
+    }
+
+    const EXT_CHROME: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+    const EXT_FIREFOX: &str = "moz-extension://12345678-1234-4abc-8def-1234567890ab";
+
+    /// `connection_info` lets a browser extension's upgrade (#6861) on only
+    /// with exactly one well-formed grant subprotocol and no other token, and
+    /// never treats an extension origin as trusted by itself.
+    #[tokio::test]
+    async fn extension_upgrade_needs_exactly_one_grant_subprotocol() {
+        use axum::{Extension, Router, body::Body, http::Request, http::StatusCode, routing::get};
+        use tower::ServiceExt;
+
+        async fn handler(
+            Extension(source): Extension<UpgradeTokenSource>,
+            Extension(auth): Extension<Option<AuthToken>>,
+        ) -> String {
+            format!(
+                "{}|{}|{}",
+                source
+                    .extension
+                    .as_ref()
+                    .map_or("-".to_string(), |e| e.origin.clone()),
+                source
+                    .extension
+                    .as_ref()
+                    .map_or("-".to_string(), |e| e.protocol.clone()),
+                auth.is_some()
+            )
+        }
+        let allowed_hosts: crate::server::AllowedHosts = crate::server::AllowedHosts::from(
+            crate::server::build_allowed_hosts(std::net::Ipv4Addr::LOCALHOST.into(), 7509, &[]),
+        );
+        let router = Router::new()
+            .route("/v1/contract/command", get(handler))
+            .layer(axum::middleware::from_fn(connection_info))
+            .layer(Extension(crate::server::HostedMode(false)))
+            .layer(Extension(allowed_hosts))
+            .layer(Extension(crate::server::AllowedSourceCidrs::default()));
+
+        async fn call(
+            router: &Router,
+            origin: &str,
+            protocols: &[&str],
+            extra: &[(&str, &str)],
+            query: &str,
+        ) -> (StatusCode, String) {
+            let mut builder = Request::builder()
+                .uri(format!(
+                    "/v1/contract/command?encodingProtocol=native{query}"
+                ))
+                .header("host", "127.0.0.1:7509")
+                .header("upgrade", "websocket")
+                .header("connection", "Upgrade")
+                .header("origin", origin);
+            for p in protocols {
+                builder = builder.header("sec-websocket-protocol", *p);
+            }
+            for (k, v) in extra {
+                builder = builder.header(*k, *v);
+            }
+            let resp = router
+                .clone()
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+
+        assert_eq!(
+            call(&router, EXT_CHROME, &["freenet-grant.Abc123"], &[], "").await,
+            (
+                StatusCode::OK,
+                format!("{EXT_CHROME}|freenet-grant.Abc123|false")
+            ),
+            "the token travels only in the extension upgrade, never as an auth token"
+        );
+        assert_eq!(
+            call(
+                &router,
+                EXT_FIREFOX,
+                &["other, freenet-grant.Abc123"],
+                &[],
+                ""
+            )
+            .await
+            .0,
+            StatusCode::OK,
+            "other subprotocols alongside are allowed"
+        );
+        for (why, protocols, extra, query) in [
+            ("no subprotocol", &[][..], &[][..], ""),
+            (
+                "two grants",
+                &["freenet-grant.a, freenet-grant.b"][..],
+                &[][..],
+                "",
+            ),
+            (
+                "two grant headers",
+                &["freenet-grant.a", "freenet-grant.b"][..],
+                &[][..],
+                "",
+            ),
+            ("empty token", &["freenet-grant."][..], &[][..], ""),
+            ("not base58", &["freenet-grant.a_b"][..], &[][..], ""),
+            (
+                "query-string token",
+                &["freenet-grant.Abc123"][..],
+                &[][..],
+                "&authToken=shell-page-token",
+            ),
+            (
+                "authorization header",
+                &["freenet-grant.Abc123"][..],
+                &[("authorization", "Bearer Abc123")][..],
+                "",
+            ),
+        ] {
+            assert_eq!(
+                call(&router, EXT_CHROME, protocols, extra, query).await.0,
+                StatusCode::FORBIDDEN,
+                "{why}"
+            );
+        }
+        // Not an extension origin: the ordinary origin policy refuses it.
+        assert_eq!(
+            call(
+                &router,
+                "chrome-extension://short",
+                &["freenet-grant.Abc123"],
+                &[],
+                ""
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        // A page origin's subprotocol is not an extension upgrade.
+        assert_eq!(
+            call(
+                &router,
+                "http://127.0.0.1:7509",
+                &["freenet-grant.Abc123"],
+                &[],
+                ""
+            )
+            .await,
+            (StatusCode::OK, "-|-|false".to_string())
+        );
+    }
+
+    /// A browser extension's upgrade (#6861) through the real client-API
+    /// composition: opened, with the subprotocol echoed and the granted app
+    /// attested, only for a grant bound to exactly its origin; refused with a
+    /// plain 403 (or 503) before the upgrade in every other case.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn extension_grant_upgrade_through_the_real_router() {
+        use crate::contract::delegate_capabilities::{
+            AppIdentity, DelegateCapabilities, GrantToken, MemoryCapabilityStorage,
+        };
+        use std::time::Duration;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = crate::config::WebsocketApiConfig {
+            address: std::net::Ipv4Addr::LOCALHOST.into(),
+            port,
+            ..Default::default()
+        };
+        let (gw, mut proxy) =
+            crate::server::serve_client_api_with_listener_for_unit_test(config, listener)
+                .await
+                .unwrap();
+        let (opened_tx, mut opened) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok(req) = proxy.recv().await {
+                if matches!(
+                    *req.request,
+                    ClientRequest::ContractOp(ContractRequest::Get { .. })
+                ) && opened_tx.send(req.origin_contract).is_err()
+                {
+                    continue;
+                }
+            }
+        });
+        let local = format!("127.0.0.1:{port}");
+
+        /// Try an extension upgrade. `Ok` with the echoed subprotocol and the
+        /// socket, or `Err` with the HTTP status of the refusal.
+        async fn upgrade(
+            port: u16,
+            host: &str,
+            origin: &str,
+            token: &str,
+            extra: &[(&str, &str)],
+            query: &str,
+        ) -> Result<
+            (
+                Option<String>,
+                tokio_tungstenite::WebSocketStream<
+                    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+                >,
+            ),
+            u16,
+        > {
+            let url =
+                format!("ws://127.0.0.1:{port}/v1/contract/command?encodingProtocol=native{query}");
+            let mut request = url.as_str().into_client_request().unwrap();
+            let h = request.headers_mut();
+            h.insert(axum::http::header::HOST, host.parse().unwrap());
+            h.insert(axum::http::header::ORIGIN, origin.parse().unwrap());
+            h.insert(
+                axum::http::header::SEC_WEBSOCKET_PROTOCOL,
+                format!("{GRANT_SUBPROTOCOL_PREFIX}{token}")
+                    .parse()
+                    .unwrap(),
+            );
+            for (k, v) in extra {
+                h.insert(
+                    axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    v.parse().unwrap(),
+                );
+            }
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio_tungstenite::connect_async(request),
+            )
+            .await
+            .expect("connect timed out")
+            {
+                Ok((socket, resp)) => Ok((
+                    resp.headers()
+                        .get(axum::http::header::SEC_WEBSOCKET_PROTOCOL)
+                        .map(|v| v.to_str().unwrap().to_string()),
+                    socket,
+                )),
+                Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                    Err(resp.status().as_u16())
+                }
+                Err(e) => panic!("unexpected upgrade error: {e}"),
+            }
+        }
+
+        let app = ContractInstanceId::new([4u8; 32]);
+        let token = GrantToken::generate();
+        // No node behind the router: the grant store is unavailable.
+        assert_eq!(
+            upgrade(port, &local, EXT_CHROME, token.expose(), &[], "")
+                .await
+                .err(),
+            Some(503),
+            "store unavailable: retry"
+        );
+        let state = gw.app_grants();
+        let caps = DelegateCapabilities::new(Arc::new(MemoryCapabilityStorage::default()));
+        state.set_local_capabilities(caps.clone());
+        assert_eq!(
+            upgrade(port, &local, EXT_CHROME, token.expose(), &[], "")
+                .await
+                .err(),
+            Some(403),
+            "an extension origin without a grant"
+        );
+        assert!(
+            caps.create_grant_bound_to(
+                token.hash(),
+                AppIdentity::WebApp(app),
+                "ext",
+                Some(EXT_CHROME)
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            upgrade(port, &local, EXT_FIREFOX, token.expose(), &[], "")
+                .await
+                .err(),
+            Some(403),
+            "a grant for origin A from origin B"
+        );
+        assert_eq!(
+            upgrade(
+                port,
+                &local,
+                EXT_CHROME,
+                token.expose(),
+                &[],
+                &format!("&authToken={}", token.expose())
+            )
+            .await
+            .err(),
+            Some(403),
+            "a query-string token"
+        );
+        assert_eq!(
+            upgrade(
+                port,
+                &local,
+                EXT_CHROME,
+                token.expose(),
+                &[("x-forwarded-for", "1.2.3.4")],
+                ""
+            )
+            .await
+            .err(),
+            Some(403),
+            "through a proxy"
+        );
+        assert_eq!(
+            upgrade(
+                port,
+                "localhost.evil.example:7509",
+                EXT_CHROME,
+                token.expose(),
+                &[],
+                ""
+            )
+            .await
+            .err(),
+            Some(403),
+            "a non-loopback Host"
+        );
+
+        let (protocol, mut socket) = upgrade(port, &local, EXT_CHROME, token.expose(), &[], "")
+            .await
+            .expect("the approved extension connects");
+        assert_eq!(
+            protocol,
+            Some(format!("{GRANT_SUBPROTOCOL_PREFIX}{}", token.expose())),
+            "the node echoes the grant subprotocol"
+        );
+        let probe = bincode::serialize(&ClientRequest::ContractOp(ContractRequest::Get {
+            key: ContractInstanceId::new([7u8; 32]),
+            return_contract_code: false,
+            subscribe: false,
+            blocking_subscribe: false,
+        }))
+        .unwrap();
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                probe.into(),
+            ))
+            .await
+            .expect("send on the extension connection");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), opened.recv())
+                .await
+                .expect("timed out waiting for the request to reach the node"),
+            Some(Some(app)),
+            "a request on the extension connection carries the granted app"
+        );
+        assert!(state.revoke(caps.clone(), token.hash()).await.unwrap());
+        let close = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(frame) = socket.next().await {
+                if let Ok(tokio_tungstenite::tungstenite::Message::Close(cf)) = frame {
+                    return cf.map(|cf| u16::from(cf.code));
+                }
+            }
+            None
+        })
+        .await
+        .expect("timed out waiting for the close");
+        assert_eq!(
+            close,
+            Some(AUTH_TOKEN_INVALID_CLOSE_CODE),
+            "revocation closes it"
+        );
+        assert_eq!(
+            upgrade(port, &local, EXT_CHROME, token.expose(), &[], "")
+                .await
+                .err(),
+            Some(403),
+            "a revoked grant"
         );
     }
 
