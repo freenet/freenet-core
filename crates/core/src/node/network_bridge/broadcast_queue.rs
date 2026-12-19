@@ -4179,6 +4179,146 @@ mod queue {
             w_small.await.expect("small worker stopped");
         }
 
+        /// #6841: head-of-line wait of a tiny update behind ONE 5 MB leg on a
+        /// relay with a 100 KB/s upload cap. Pins today's behaviour, it does not
+        /// endorse it: per-contract rate = max(2% x cap, 4 KiB/s floor) = 4096 B/s,
+        /// burst = max(100 s x cap, 512 s x rate) = 10 MB. A relay that fanned a
+        /// 5 MB state out to two co-hosts (10 MB, the whole burst) and then sent
+        /// one more 5 MB leg sits 5,000,040 B in debt. A later 8-byte tombstone
+        /// supersedes the queued stale state in place, but inherits the contract's
+        /// debt and waits 5,000,040 / 4096 = ~1221 s (~20 min) before it is sent.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn tombstone_behind_5mb_leg_waits_20_minutes_on_100kbps_capped_relay() {
+            use crate::transport::global_bandwidth::GlobalBandwidthManager;
+
+            const CAP: usize = 100_000;
+            const BURST: usize = 10_000_000; // 100 s x CAP
+            const LEG: usize = 5_000_040; // 5 MB state + 8-byte version header framing
+            const RATE: f64 = 4096.0; // floor binds: 2% x CAP = 2000 B/s
+
+            let spacing = test_spacing();
+            let budget = Arc::new(BroadcastBudget::new(Arc::new(
+                crate::util::time_source::InstantTimeSrc::new(),
+            )));
+            let mgr = Arc::new(GlobalBandwidthManager::new(CAP, None));
+            budget.attach_global_bandwidth(Arc::clone(&mgr));
+            assert_eq!(budget.effective_limits(), (RATE, BURST as f64));
+            let queue =
+                BroadcastQueue::with_spacing_and_budget(Arc::clone(&spacing), Arc::clone(&budget));
+            let group = LaneGroup {
+                small_pool: Arc::new(Semaphore::new(4)),
+                large_pool: Arc::new(Semaphore::new(2)),
+                upgrade_slots: Arc::new(Semaphore::new(super::super::MAX_PARKED_LANE_UPGRADES)),
+                small_notify: queue.small_notify.clone(),
+                large_notify: queue.large_notify.clone(),
+                spacing,
+                budget: Arc::clone(&budget),
+                propagation_sink: None,
+                max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
+            };
+
+            let cid_key = contract(0x96);
+            let peer = PeerKeyLocation::new(
+                crate::transport::TransportKeypair::new().public().clone(),
+                std::net::SocketAddr::from(([127, 0, 0, 1], 47696)),
+            );
+
+            // Two 5 MB legs spent the 10 MB burst; a third 5 MB leg went out on
+            // the last of it and left the contract LEG bytes in debt.
+            match budget.try_acquire(cid_key.id(), LEG, &group.small_notify, &group.large_notify) {
+                BudgetDecision::Ready(claim) => claim.commit_wire_bytes(BURST + LEG),
+                BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                    panic!("full bucket must admit the first leg")
+                }
+            }
+            assert!(budget.is_deferred(cid_key.id()));
+
+            let (tx, mut rx) =
+                tokio::sync::mpsc::unbounded_channel::<(QueuedPayloadClass, usize)>();
+            let tx_large = tx.clone();
+            let w_large = tokio::spawn(drain_lane(
+                QueuedPayloadClass::Large,
+                queue.queue.clone(),
+                group.clone(),
+                move |entry: BroadcastEntry, scheduling: QueueScheduling| {
+                    let tx = tx_large.clone();
+                    async move {
+                        scheduling.budget_claim.commit_wire_bytes(entry.state_size);
+                        let _ignored = tx.send((QueuedPayloadClass::Large, entry.state_size));
+                    }
+                },
+            ));
+            let w_small = tokio::spawn(drain_lane(
+                QueuedPayloadClass::Small,
+                queue.queue.clone(),
+                group.clone(),
+                move |entry: BroadcastEntry, scheduling: QueueScheduling| {
+                    let tx = tx.clone();
+                    async move {
+                        scheduling.budget_claim.commit_wire_bytes(entry.state_size);
+                        let _ignored = tx.send((QueuedPayloadClass::Small, entry.state_size));
+                    }
+                },
+            ));
+
+            // A newer large state for the same peer is queued and deferred.
+            let large_enq = queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Large,
+                    cid_key,
+                    peer.clone(),
+                    WrappedState::new(vec![3u8; 64 * 1024]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            assert!(!large_enq.superseded);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert!(
+                rx.try_recv().is_err(),
+                "large state must be deferred while in debt"
+            );
+
+            // The tombstone REPLACES the queued stale state (only one leg will go)...
+            let tomb_enq = queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    cid_key,
+                    peer.clone(),
+                    WrappedState::new(vec![0xffu8; 8]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            assert!(
+                tomb_enq.superseded,
+                "tombstone must supersede the deferred state"
+            );
+
+            // ...but waits out the whole debt: still held at 1215 s (< 1220.7 s).
+            let debt_secs = LEG as f64 / RATE;
+            assert!((1220.0..1221.0).contains(&debt_secs));
+            tokio::time::sleep(Duration::from_secs(1210)).await;
+            assert!(
+                rx.try_recv().is_err(),
+                "8-byte tombstone is still head-of-line blocked at 1215 s"
+            );
+
+            // Delivered once the debt clears (plus up to MAX_WAKE_POLL_INTERVAL).
+            let delivered = tokio::time::timeout(Duration::from_secs(12), rx.recv())
+                .await
+                .expect("tombstone must deliver once the 5 MB debt clears")
+                .expect("channel open");
+            assert_eq!(delivered, (QueuedPayloadClass::Small, 8));
+            assert!(
+                rx.try_recv().is_err(),
+                "the superseded large state is never sent"
+            );
+
+            group.shutdown();
+            w_large.await.expect("large worker stopped");
+            w_small.await.expect("small worker stopped");
+        }
+
         /// #5057: under queue capacity pressure, non-active entries belonging to
         /// a budget-paced contract are evicted before both unheld and `#5842`
         /// spacing-held healthy entries, across both Small and Large lanes, while
