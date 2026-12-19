@@ -2283,9 +2283,9 @@ mod tests {
     }
 
     /// `--system` with no unit on disk: system mode is kept even though the
-    /// service user cannot be read, so the purge falls back to `SUDO_USER`
-    /// rather than the invoking user's dirs; and a failed removal is
-    /// propagated, so the caller never reaches the purge.
+    /// service user cannot be read (so `purge_home` will fall back to
+    /// `SUDO_USER`, not asserted here because it reads the environment); and
+    /// a failed removal is propagated, so the caller never reaches the purge.
     #[test]
     fn resolve_and_remove_service_explicit_system_and_removal_error() {
         let (target, _) =
