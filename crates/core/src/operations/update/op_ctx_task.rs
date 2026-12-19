@@ -2,8 +2,10 @@
 //!
 //! UPDATE is fire-and-forget end-to-end: the originator applies the
 //! update locally, optionally forwards a `RequestUpdate` to a remote
-//! peer, and delivers the result to the client immediately. No
-//! response is awaited, no retry loop.
+//! peer, and delivers the result to the client without awaiting a
+//! response; no retry loop. One wait: a client UPDATE on a node that lacks
+//! the contract awaits the originator auto-fetch (up to
+//! `ORIGINATOR_AUTO_FETCH_WAIT`) and applies once more (#5809).
 //!
 //! Drivers use [`OpManager::send_client_result`] (which emits
 //! [`NodeEvent::TransactionCompleted`] for `tx_to_client` and
@@ -520,11 +522,11 @@ async fn drive_client_update(
                             // re-apply: a contract evicted again before it
                             // applied keeps the full cooldown, so a retrying
                             // client cannot drive a fetch/evict loop.
-                            if reapplied.is_ok() {
-                                if let Some(claimed_at_ms) = claimed_at_ms {
-                                    op_manager.shorten_auto_fetch_cooldown(&key, claimed_at_ms);
-                                }
-                            }
+                            op_manager.finish_originator_fetch(
+                                &key,
+                                claimed_at_ms,
+                                reapplied.is_ok(),
+                            );
                             reapplied
                         }
                         Err(cause) => {
@@ -679,7 +681,9 @@ async fn drive_client_update(
 /// (50-180 ms on the nova gateways); the bound only matters when the target
 /// cannot serve the contract and the sub-op GET walks its retries. It is kept
 /// well below the default shutdown drain (`shutdown_drain_secs`, 30 s), so a
-/// waiting UPDATE does not hold a restart for the whole drain.
+/// waiting UPDATE does not hold a restart for the whole drain. The stdlib
+/// WebSocket client sets no per-request timeout, so a client sees a slower
+/// answer rather than a dropped one.
 pub(crate) const ORIGINATOR_AUTO_FETCH_WAIT: Duration = Duration::from_secs(15);
 
 /// What became of the originator auto-fetch of a client UPDATE (#5809).
@@ -9838,18 +9842,20 @@ mod tests {
         let ok_arm = &ok_arm[..ok_arm
             .find("Err(cause) =>")
             .expect("the answer has an Err(cause) arm")];
-        let gate = ok_arm
-            .find("if reapplied.is_ok() {")
-            .expect("the cooldown is shortened only when the re-apply succeeded");
+        // What finish_originator_fetch does with the result is tested on a
+        // real OpManager (`finish_originator_fetch_shortens_only_after_an_applied_update`);
+        // this pins that the driver hands it the claim and the re-apply outcome.
         let shorten = ok_arm
-            .find("op_manager.shorten_auto_fetch_cooldown(&key, claimed_at_ms);")
-            .expect(
-                "a fetch that delivered and applied must shorten its cooldown, or \
-                 the next UPDATE after another eviction gets no fetch",
-            );
+            .find("op_manager.finish_originator_fetch(")
+            .expect("the driver must settle the cooldown through finish_originator_fetch");
+        let args = &ok_arm[shorten..];
+        let args = &args[..args.find(");").expect("the call is closed")];
         assert!(
-            gate < shorten,
-            "the shorten must sit inside the success gate"
+            args.contains("&key")
+                && args.contains("claimed_at_ms")
+                && args.contains("reapplied.is_ok()"),
+            "finish_originator_fetch must get the key, the claim stamp and whether \
+             the re-apply succeeded: {args}"
         );
         let forwarded = ok_arm
             .rfind("reapplied")

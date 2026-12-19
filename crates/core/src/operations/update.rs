@@ -303,9 +303,11 @@ pub(crate) const CONTRACT_FETCH_COOLDOWN_MS: u64 = 300_000;
 
 /// The shortest gap between two originator fetches of one contract once a
 /// fetch has delivered it and the client's update applied (#5809, see
-/// [`OpManager::shorten_auto_fetch_cooldown`]). On gw1, 87 of the 88 client
-/// UPDATEs the full cooldown would have refused came more than 30 s after the
-/// previous fetch.
+/// [`OpManager::shorten_auto_fetch_cooldown`]). Fitted to one sample: on gw1
+/// (Dec 15-19), 87 of the 88 client UPDATEs the full cooldown would have
+/// refused came more than 30 s after the previous fetch. The cooldown is
+/// shared, so a shortened slot also lets an inbound-relay or delegate fetch
+/// of the contract start after the floor.
 pub(crate) const ORIGINATOR_REFETCH_FLOOR_MS: u64 = 30_000;
 
 /// An originator auto-fetch that was started (#5809): its outcome, and the
@@ -418,6 +420,22 @@ impl OpManager {
     /// Stamps are milliseconds, so two claims in the same millisecond would
     /// match; a claim can only re-take the slot after the cooldown has run,
     /// which a stamp from the same millisecond cannot have.
+    /// Settle the cooldown of an originator fetch once the client's update has
+    /// been re-applied (#5809). Only an applied update shortens it to the
+    /// floor; a failed re-apply (the copy was evicted again first) keeps the
+    /// full cooldown, so a retrying client cannot drive a fetch/evict loop.
+    /// `claimed_at_ms` is `None` when no fetch was started.
+    pub(crate) fn finish_originator_fetch(
+        &self,
+        key: &ContractKey,
+        claimed_at_ms: Option<u64>,
+        applied: bool,
+    ) {
+        if let (true, Some(claimed_at_ms)) = (applied, claimed_at_ms) {
+            self.shorten_auto_fetch_cooldown(key, claimed_at_ms);
+        }
+    }
+
     pub(crate) fn shorten_auto_fetch_cooldown(&self, key: &ContractKey, claimed_at_ms: u64) {
         let now_ms = crate::config::GlobalSimulationTime::read_time_ms();
         // A stamp at this value makes the slot expire ORIGINATOR_REFETCH_FLOOR_MS from now.
@@ -4600,7 +4618,7 @@ mod tests {
         use crate::config::GlobalSimulationTime;
 
         const T0: u64 = 1_700_000_000_000;
-        GlobalSimulationTime::set_time_ms(T0);
+        let _clock = SimClockGuard::set(T0);
         let (op_manager, _rx, _guard) = build_notification_test_node("originator_5809").await;
         let (_peer, addr) = connect_peer(&op_manager, 45_509, 0.4);
         let key = ContractKey::from_id_and_code(
@@ -4638,7 +4656,68 @@ mod tests {
             fetch_starts(T0 + 100 + ORIGINATOR_REFETCH_FLOOR_MS),
             "the next client UPDATE after the floor gets a fetch"
         );
-        GlobalSimulationTime::clear_time();
+    }
+
+    /// Clears the thread-local simulation clock on drop, so a failing test
+    /// does not leave it set for the next test on the thread.
+    struct SimClockGuard;
+
+    impl SimClockGuard {
+        fn set(time_ms: u64) -> Self {
+            crate::config::GlobalSimulationTime::set_time_ms(time_ms);
+            Self
+        }
+    }
+
+    impl Drop for SimClockGuard {
+        fn drop(&mut self) {
+            crate::config::GlobalSimulationTime::clear_time();
+        }
+    }
+
+    /// #5809: only an applied update shortens the cooldown. A failed re-apply
+    /// (the copy was evicted again first) keeps the full 5 minutes, and no
+    /// claim means nothing to settle.
+    #[tokio::test]
+    async fn finish_originator_fetch_shortens_only_after_an_applied_update() {
+        use crate::config::GlobalSimulationTime;
+
+        const T0: u64 = 1_700_000_000_000;
+        let _clock = SimClockGuard::set(T0);
+        let (op_manager, _rx, _guard) = build_notification_test_node("finish_5809").await;
+        let (_peer, addr) = connect_peer(&op_manager, 45_510, 0.6);
+        let key = ContractKey::from_id_and_code(
+            freenet_stdlib::prelude::ContractInstanceId::new([59u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([9u8; 32]),
+        );
+        let stamp = || {
+            op_manager
+                .pending_contract_fetches
+                .get(key.id())
+                .map(|s| *s)
+        };
+
+        let claim = op_manager
+            .try_auto_fetch_contract_for_originator(&key, addr)
+            .expect("the first originator fetch must start");
+        GlobalSimulationTime::set_time_ms(T0 + 100);
+
+        op_manager.finish_originator_fetch(&key, Some(claim.claimed_at_ms), false);
+        assert_eq!(
+            stamp(),
+            Some(T0),
+            "a failed re-apply keeps the full cooldown"
+        );
+
+        op_manager.finish_originator_fetch(&key, None, true);
+        assert_eq!(stamp(), Some(T0), "no claim, nothing to settle");
+
+        op_manager.finish_originator_fetch(&key, Some(claim.claimed_at_ms), true);
+        assert_eq!(
+            stamp(),
+            Some(T0 + 100 + ORIGINATOR_REFETCH_FLOOR_MS - CONTRACT_FETCH_COOLDOWN_MS),
+            "an applied update shortens the cooldown to end at the floor"
+        );
     }
 
     /// Connect a peer and return `(pub_key, addr)`.
