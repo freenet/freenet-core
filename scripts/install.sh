@@ -16,9 +16,9 @@
 # otherwise installs a user service WITH lingering enabled (so it still runs
 # when nobody is logged in). It only leaves a node unsupervised when you
 # explicitly opt out, or on a Linux system that does not run systemd (Void,
-# Alpine, Devuan, and others): the service setup supports only systemd there, so the
-# installer skips the service, names the init system it detected, and prints
-# how to run the node by hand (#5125).
+# Alpine, Devuan and others). The service setup supports only systemd there,
+# so the installer skips the service, names the init system it detected, and
+# prints how to run the node by hand (#5125).
 #
 # Options (via environment variables):
 #   FREENET_INSTALL_DIR  - Installation directory (default: ~/.local/bin)
@@ -981,13 +981,15 @@ systemd_running() {
 #   $1 = filesystem root (optional; tests pass a fake tree)
 # Echoes systemd, runit, openrc, s6, dinit, sysvinit, or unknown. Only paths
 # are probed, never commands, so nothing here can print to stdout except the
-# answer. Order matters: OpenRC (Alpine, Gentoo, Devuan's option) and runit
-# (Void) can sit on top of a sysvinit-style /etc/inittab, so inittab is last.
+# answer. Only runtime markers under /run count for runit, OpenRC and s6:
+# their /etc directories also exist where the package is merely installed
+# (Debian, Devuan, Artix). OpenRC (Alpine, Gentoo, Devuan's option) can sit on
+# top of a sysvinit-style /etc/inittab, so inittab is the last guess.
 detect_init_system() {
     r=${1:-}
     if [ -d "$r/run/systemd/system" ]; then
         echo "systemd"
-    elif [ -d "$r/run/runit" ] || [ -d "$r/etc/runit" ]; then
+    elif [ -d "$r/run/runit" ]; then
         echo "runit"
     elif [ -d "$r/run/openrc" ]; then
         echo "openrc"
@@ -1003,29 +1005,55 @@ detect_init_system() {
 }
 
 # Explain, on a Linux host without systemd, why no service was set up and how
-# to run the node by hand (#5125).
-#   $1 = installed binary, $2 = detected init system
-# The restart loop mirrors the systemd unit: exit 43 means another node
-# already holds the port, so stop; any other exit (42 = update needed, or a
-# crash) runs `freenet update` and starts the node again.
+# to keep the node running and updating by hand (#5125).
+#   $1 = installed binary, $2 = detected init system (detect_init_system)
+# The printed loop follows the same contract as the systemd unit and
+# nix/freenet-node.sh: FREENET_SUPERVISED=1 tells the node a supervisor will
+# apply its update (#4580); exit 0 or 43 (another node already holds the
+# port) stops; any other exit runs `freenet update` with the stop status in
+# FREENET_POST_STOP_EXIT_CODE so crash-loop rollback still works. 130/143
+# (Ctrl-C, kill) also stop, so a hand-run loop can be ended normally.
+# printf, not echo, for lines carrying the path: dash's echo expands
+# backslashes.
 warn_no_systemd() {
     cmd=$(freenet_cmd "$1")
     echo ""
-    warn "This system does not use systemd (detected init system: $2)."
+    case "$2" in
+        systemd)
+            # systemd is booted but systemctl is not on PATH (a restricted
+            # PATH under sudo or cron). Supported; only the PATH is wrong.
+            warn "systemd is running but 'systemctl' was not found on PATH, so the"
+            warn "Freenet service could not be set up. Re-run the installer from a"
+            warn "normal login shell to get an auto-updating service."
+            ;;
+        unknown)
+            warn "This system does not use systemd, and the installer could not tell"
+            warn "which init system it uses."
+            ;;
+        *)
+            warn "This system does not use systemd (init system looks like: $2)."
+            ;;
+    esac
     warn "Freenet's service setup supports only systemd on Linux, so Freenet is"
-    warn "installed but NOT running under a service manager. A node run by hand"
-    warn "exits when a new release is out and does not restart on its own."
+    warn "installed but NOT running under a service manager. A node started by"
+    warn "hand exits when a new release is out and does not restart on its own."
     echo ""
-    echo "To run the node in the foreground:"
-    echo "  $cmd network"
+    echo "To keep it running and updating, run it in this loop (for example in"
+    echo "tmux or screen, or from your init system or process supervisor):"
+    echo "  while :; do"
+    printf '    FREENET_SUPERVISED=1 %s network; s=$?\n' "$cmd"
+    # shellcheck disable=SC2016  # $s is for the user's shell, not ours
+    echo '    case $s in 0|43|130|143) break ;; esac'
+    # shellcheck disable=SC2016  # $s is for the user's shell, not ours
+    printf '    FREENET_POST_STOP_EXIT_CODE=$s %s update --quiet\n' "$cmd"
+    echo "    sleep 10"
+    echo "  done"
     echo ""
-    echo "To keep it running and updating, run it in a restart loop instead"
-    echo "(for example inside tmux or screen, or from your init system):"
-    echo "  while true; do $cmd network; [ \$? -eq 43 ] && break; $cmd update --quiet; sleep 10; done"
-    echo ""
-    echo "Service support for $2 is tracked at:"
-    echo "  https://github.com/freenet/freenet-core/issues/5125"
-    echo ""
+    if [ "$2" != "systemd" ]; then
+        echo "Service support for init systems other than systemd is tracked at:"
+        echo "  https://github.com/freenet/freenet-core/issues/5125"
+        echo ""
+    fi
 }
 
 # True if the Linux systemd freenet service ("system" or "user") is active.

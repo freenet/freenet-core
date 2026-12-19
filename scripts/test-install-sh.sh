@@ -2031,8 +2031,8 @@ check_eq "detect_init_system: systemd" "systemd" \
     "$(detect_init_in "$(make_init_root systemd d:run/systemd/system f:etc/inittab)")"
 check_eq "detect_init_system: runit (Void)" "runit" \
     "$(detect_init_in "$(make_init_root runit d:run/runit d:etc/runit/runsvdir)")"
-check_eq "detect_init_system: runit from /etc/runit alone" "runit" \
-    "$(detect_init_in "$(make_init_root runit-etc d:etc/runit/runsvdir)")"
+check_eq "detect_init_system: runit package installed but not running is not runit" "sysvinit" \
+    "$(detect_init_in "$(make_init_root runit-pkg d:etc/runit/runsvdir f:etc/inittab)")"
 check_eq "detect_init_system: OpenRC (Alpine) wins over its inittab" "openrc" \
     "$(detect_init_in "$(make_init_root openrc d:run/openrc f:etc/inittab)")"
 check_eq "detect_init_system: s6" "s6" \
@@ -2086,16 +2086,59 @@ case "$nosd_out" in
     *) fail "setup_service (no systemd): returns success under set -eu" "got: $nosd_out" ;;
 esac
 case "$nosd_out" in
-    *"does not use systemd"*"runit"*) pass "setup_service (no systemd): names the detected init system" ;;
+    *"does not use systemd (init system looks like: runit)"*) pass "setup_service (no systemd): names the detected init system" ;;
     *) fail "setup_service (no systemd): names the detected init system" "got: $nosd_out" ;;
 esac
 case "$nosd_out" in
-    *"$FAKE_SVC_BIN network"*"$FAKE_SVC_BIN update --quiet"*) pass "setup_service (no systemd): shows how to run and update the node by hand" ;;
+    *"FREENET_SUPERVISED=1 $FAKE_SVC_BIN network; s=\$?"*"0|43|130|143) break"*"FREENET_POST_STOP_EXIT_CODE=\$s $FAKE_SVC_BIN update --quiet"*) pass "setup_service (no systemd): shows how to run and update the node by hand" ;;
     *) fail "setup_service (no systemd): shows how to run and update the node by hand" "got: $nosd_out" ;;
 esac
 case "$nosd_out" in
     *"issues/5125"*) pass "setup_service (no systemd): links the tracking issue" ;;
     *) fail "setup_service (no systemd): links the tracking issue" "got: $nosd_out" ;;
+esac
+
+# The printed loop is real shell that users paste, so run it. A fake binary
+# exits 42 (update needed), then 1 (crash), then 43 (another node holds the
+# port): the loop must update after each of the first two with the stop status
+# forwarded, mark the node supervised, and stop on 43.
+LOOP_BIN="$TEST_TMP/loop bin/freenet"
+mkdir -p "$TEST_TMP/loop bin"
+cat > "$LOOP_BIN" <<'EOF'
+#!/bin/sh
+d=$(dirname "$0")
+if [ "$1" = network ]; then
+    n=$(( $(cat "$d/n" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" > "$d/n"
+    echo "network sup=${FREENET_SUPERVISED:-}" >> "$d/log"
+    case "$n" in 1) exit 42 ;; 2) exit 1 ;; *) exit 43 ;; esac
+fi
+echo "update post=${FREENET_POST_STOP_EXIT_CODE:-} $*" >> "$d/log"
+EOF
+chmod +x "$LOOP_BIN"
+# shellcheck disable=SC2016
+loop_src=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; warn_no_systemd "$1" runit' _ "$LOOP_BIN" \
+    | sed -n '/^  while :; do$/,/^  done$/p')
+# shellcheck disable=SC2016
+sh -c 'sleep() { :; }; eval "$1"' _ "$loop_src"
+expected=$(printf 'network sup=1\nupdate post=42 update --quiet\nnetwork sup=1\nupdate post=1 update --quiet\nnetwork sup=1')
+check_eq "warn_no_systemd: printed loop updates with the stop status and stops on 43" "$expected" "$(cat "$TEST_TMP/loop bin/log")"
+
+# systemd booted but systemctl missing from PATH: supported, so say PATH, not
+# "does not use systemd", and do not point at the non-systemd issue.
+# shellcheck disable=SC2016
+sd_nopath_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; warn_no_systemd /x/freenet systemd' 2>&1)
+case "$sd_nopath_out" in
+    *"does not use systemd"*|*"issues/5125"*) fail "warn_no_systemd (systemd, no systemctl): blames PATH, not the init system" "got: $sd_nopath_out" ;;
+    *"'systemctl' was not found on PATH"*) pass "warn_no_systemd (systemd, no systemctl): blames PATH, not the init system" ;;
+    *) fail "warn_no_systemd (systemd, no systemctl): blames PATH, not the init system" "got: $sd_nopath_out" ;;
+esac
+# shellcheck disable=SC2016
+unknown_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; warn_no_systemd /x/freenet unknown' 2>&1)
+case "$unknown_out" in
+    *"looks like: unknown"*) fail "warn_no_systemd (unknown): does not name 'unknown' as an init system" "got: $unknown_out" ;;
+    *"could not tell"*) pass "warn_no_systemd (unknown): does not name 'unknown' as an init system" ;;
+    *) fail "warn_no_systemd (unknown): does not name 'unknown' as an init system" "got: $unknown_out" ;;
 esac
 
 # main() must decide this BEFORE asking "Set up ... background service? [Y/n]":
@@ -2108,7 +2151,7 @@ if [ "$nosd_before_prompt" = "$nosd_main_body" ]; then
 else
     # shellcheck disable=SC2016
     case "$nosd_before_prompt" in
-        *'! systemd_running'*'warn_no_systemd'*) pass "main: checks for systemd before the service prompt" ;;
+        *'elif [ "$os" = "linux" ] && ! systemd_running ""; then'*'warn_no_systemd "$install_dir/freenet"'*) pass "main: checks for systemd before the service prompt" ;;
         *) fail "main: checks for systemd before the service prompt" "no systemd_running/warn_no_systemd guard ahead of the prompt" ;;
     esac
 fi
