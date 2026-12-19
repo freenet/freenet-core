@@ -262,9 +262,13 @@ retries = 0
 # production interval (#6626) it took 310 s alone at load average 30 on 16
 # cores; simulated join times rose only from 65-100 s to 90-125 s, so most of
 # that is load. In the `simulation_tests,testing` build it took 229 s at load
-# average 30. Cap: 600 s.
+# average 30. Cap: 600 s. Its control,
+# `udp_gateway_joins_with_room_stay_below_the_saturation_refusal_floor` (#6744),
+# runs the same five seeds at max_connections 20 (60 to 70 s of simulated join
+# each, against 70 to 105 s saturated, both measured at 88075dc2d) and took 40
+# to 47 s alone on an 8-core host, so the same cap covers it.
 [[profile.ci.overrides]]
-filter = "test(joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins)"
+filter = "test(joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins) | test(udp_gateway_joins_with_room_stay_below_the_saturation_refusal_floor)"
 slow-timeout = { period = "300s", terminate-after = 2 }
 retries = 0
 
