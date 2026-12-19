@@ -1533,24 +1533,60 @@ mod process {
     /// The bundled River chat delegate under a data cap far below its need: the
     /// real compile runs out of memory and is classified as such, not as a crash.
     ///
-    /// The private memory this compile needs depends on how many of the
-    /// worker's compile threads are working at once, which the scheduler
-    /// decides. Measured on a 16-core host: about 70 MiB when all four pool
-    /// threads run, 40 to 44 MiB with one. A cap between the two is refused
-    /// on an idle host and accepted on a loaded one (64 MiB was: 5 of 96
-    /// compiles accepted at load 41). The cap here is below the one-thread
-    /// figure, so no schedule fits the compile under it.
+    /// The worker runs one compile thread. The private memory the compile needs
+    /// grows with how many pool threads work at once, which the scheduler
+    /// decides (measured on a 16-core host with glibc: about 70 MiB when all
+    /// four run, 40 to 44 MiB with one, and a cap between the two was refused
+    /// on an idle host and accepted on a loaded one: 5 of 96 compiles at load
+    /// 41 under 64 MiB). With one thread the need is the one-thread figure on
+    /// every host.
+    ///
+    /// One thread also keeps the result independent of the test binary's
+    /// allocator (#6836). The test binary is the worker, and it runs on
+    /// jemalloc when a feature such as `jemalloc-prof` (in `--all-features`)
+    /// links `tikv-jemalloc-sys` into the lib, on glibc otherwise. Under
+    /// jemalloc, a pool thread starting after `RLIMIT_DATA` is installed sets
+    /// up its own allocator state, and when that `mmap` fails jemalloc
+    /// dereferences NULL: the worker dies with `SIGSEGV` and no stderr, so a
+    /// four-thread worker under a cap just above its startup footprint is
+    /// `Crashed` whatever the module (also with the node's `narenas:4`).
+    /// Measured on an 8-core host at 88075dc2d, 3 runs per cell: with four
+    /// threads, jemalloc crashed at 24, 28 and 32 MiB and glibc never did;
+    /// with one thread neither ever crashed, the small module was accepted
+    /// from 24 MiB (jemalloc) and 16 MiB (glibc), and the delegate was
+    /// `OverMemory` up to 48 MiB (jemalloc) and 36 MiB (glibc, accepted at 40;
+    /// 40 to 44 MiB on the 16-core host above). 32 MiB sits 8 MiB above the
+    /// jemalloc start and 4 to 8 MiB below the glibc need.
+    ///
+    /// What this gives up: a real compile running out of memory across
+    /// several pool threads (the #6757 glibc TLS-destructor abort) is no
+    /// longer exercised here. It was only ever reached when the scheduler ran
+    /// several threads at once, and its classification stays pinned by the
+    /// stderr table in `supervisor::tests` and by the four-thread `burst` fault.
+    ///
+    /// The production worker is the node binary, on jemalloc with its own
+    /// `malloc_conf`. Its pool also starts under the cap, but the cap is at
+    /// least 624 MiB, far above the cost of starting a thread, and
+    /// `tests/compile_worker_binary.rs` runs that binary on the delegate at
+    /// the production caps.
     #[test]
     fn the_bundled_chat_delegate_under_a_tight_data_cap_is_over_memory_not_a_crash() {
-        const CAP: u64 = 24 * MIB;
+        const CAP: u64 = 32 * MIB;
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/data/compile_worker/chat_delegate.wasm");
         let code = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let run_one_thread = |code: &[u8]| {
+            let l = Launcher::for_tests(None).with_compile_threads(1);
+            let c = caps(60_000, CAP, 60_000);
+            let r = run_worker_once(&l, &identity(), &c, code).expect("the worker starts");
+            let v = classify(&r, &c);
+            (r, v)
+        };
         // The worker itself starts and compiles a small module under the same
         // cap, so the refusal below is the delegate's compile running out.
-        let (r, v) = run(None, caps(60_000, CAP, 60_000), &valid());
+        let (r, v) = run_one_thread(&valid());
         assert!(matches!(v, Verdict::Accepted { .. }), "{v:?} {r:?}");
-        let (r, v) = run(None, caps(60_000, CAP, 60_000), &code);
+        let (r, v) = run_one_thread(&code);
         assert_eq!(v, Verdict::Refused(CompileRefusal::OverMemory), "{r:?}");
         assert_parent_healthy();
     }
