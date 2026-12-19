@@ -2129,18 +2129,32 @@ expected=$(printf 'network sup=1\nupdate post=42 update --quiet\nnetwork sup=1\n
 check_eq "warn_no_systemd: printed loop updates with the stop status and stops on 43" "$expected" "$(cat "$TEST_TMP/loop bin/log")"
 # A clean exit 0, or 47 (a non-Freenet process holds the client API port),
 # stops the loop without updating, as the unit's ExecStopPost skips the
-# updater for 0|43|47. A signal that hit only the node (143) is a stop like any
-# other: update and restart, as the unit and nix/freenet-node.sh do.
-for first in 0 47 143; do
+# updater for 0|43|47. A signal the node does not catch (SIGKILL, 137) is a
+# stop like any other: update with that status and restart. (TERM and INT are
+# caught by the node, which then exits 0.)
+for first in 0 47 137; do
     rm -f "$TEST_TMP/loop bin/log" "$TEST_TMP/loop bin/n"
     # shellcheck disable=SC2016
     LOOP_FIRST_EXIT=$first sh -c 'sleep() { :; }; eval "$1"' _ "$loop_src"
     case "$first" in
         0|47) expected='network sup=1' ;;
-        *) expected=$(printf 'network sup=1\nupdate post=143 update --quiet\nnetwork sup=1\nupdate post=1 update --quiet\nnetwork sup=1') ;;
+        *) expected=$(printf 'network sup=1\nupdate post=137 update --quiet\nnetwork sup=1\nupdate post=1 update --quiet\nnetwork sup=1') ;;
     esac
     check_eq "warn_no_systemd: printed loop on first exit $first" "$expected" "$(cat "$TEST_TMP/loop bin/log")"
 done
+
+# The loop is POSIX sh, which fish and csh users cannot paste as is, and
+# nothing restarts it after a reboot: the advice must say both.
+# shellcheck disable=SC2016
+nosd_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; warn_no_systemd /opt/fn/freenet runit' 2>&1)
+case "$nosd_out" in
+    *"(sh/bash syntax)"*) pass "warn_no_systemd: names the loop's shell syntax" ;;
+    *) fail "warn_no_systemd: names the loop's shell syntax" "got: $nosd_out" ;;
+esac
+case "$nosd_out" in
+    *"again after a reboot"*) pass "warn_no_systemd: says to restart the loop after a reboot" ;;
+    *) fail "warn_no_systemd: says to restart the loop after a reboot" "got: $nosd_out" ;;
+esac
 
 # After warn_no_systemd the closing hints must not offer a bare
 # `freenet network`, which would contradict the loop just printed.

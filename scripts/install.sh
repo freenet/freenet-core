@@ -1011,8 +1011,9 @@ detect_init_system() {
 # nix/freenet-node.sh: FREENET_SUPERVISED=1 tells the node a supervisor will
 # apply its update (#4580); exit 0, 43 (another node already holds the port)
 # or 47 (a non-Freenet process holds the client API port) stops without
-# updating, the unit's ExecStopPost skip set; any other exit, including a signal that hit only the node, runs
-# `freenet update` with the stop status in FREENET_POST_STOP_EXIT_CODE so
+# updating, the unit's ExecStopPost skip set. The node catches TERM and INT
+# and exits 0, so `kill <pid>` ends the loop too. Any other exit, including
+# a signal the node does not catch (KILL gives 137), runs `freenet update` with the stop status in FREENET_POST_STOP_EXIT_CODE so
 # crash-loop rollback still works. Ctrl-C at the terminal ends the whole loop.
 # Unlike the unit it has no growing restart delay or start limit: it is a
 # stopgap until #5125 adds real service support. It is meant for a terminal
@@ -1048,9 +1049,9 @@ warn_no_systemd() {
         warn "hand exits when a new release is out and does not restart on its own."
     fi
     echo ""
-    echo "To keep it running and updating, run this loop in a terminal that"
-    echo "stays open, such as a tmux or screen session (not as an init script:"
-    echo "stopping that would stop the loop but leave the node running):"
+    echo "To keep it running and updating, run this loop (sh/bash syntax) in a"
+    echo "terminal that stays open, such as a tmux or screen session (not as an"
+    echo "init script: stopping that would stop the loop but leave the node running):"
     echo "  while :; do"
     printf '    FREENET_SUPERVISED=1 %s network; s=$?\n' "$cmd"
     # shellcheck disable=SC2016  # $s is for the user's shell, not ours
@@ -1059,6 +1060,7 @@ warn_no_systemd() {
     printf '    FREENET_POST_STOP_EXIT_CODE=$s %s update --quiet\n' "$cmd"
     echo "    sleep 10"
     echo "  done"
+    echo "Start the loop again after a reboot; nothing restarts it for you."
     echo ""
     if [ "$2" != "systemd" ]; then
         echo "Service support for init systems other than systemd is tracked at:"
