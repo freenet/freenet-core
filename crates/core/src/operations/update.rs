@@ -301,6 +301,14 @@ pub(crate) struct UpdateExecution {
 /// transient routing failure.
 pub(crate) const CONTRACT_FETCH_COOLDOWN_MS: u64 = 300_000;
 
+/// An originator auto-fetch that was started (#5809): its outcome, and the
+/// time its cooldown slot was taken, so a fetch that delivers the contract
+/// can release the slot it holds.
+pub(crate) struct OriginatorFetchClaim {
+    pub(crate) outcome: tokio::sync::oneshot::Receiver<super::get::op_ctx_task::SubOpGetOutcome>,
+    pub(crate) claimed_at_ms: u64,
+}
+
 /// Why a `try_auto_fetch_contract` call was made — decides whether the
 /// phantom-interest gate applies.
 ///
@@ -310,8 +318,9 @@ pub(crate) const CONTRACT_FETCH_COOLDOWN_MS: u64 = 300_000;
 /// * [`AutoFetchReason::Originator`] — a *local client* submitted an UPDATE for
 ///   a contract whose code/params we lack, and the driver fetches it, waits
 ///   for the fetch and applies the update (the `phase = "auto_fetch_originator"`
-///   site; it waits since #5809, before which the client had to retry). This is demand-driven: a real client is waiting on it, exactly
-///   like a subscribe-driven fetch, so it must NOT be gated even when no
+///   site; it waits since #5809, before which the client had to retry).
+///   This is demand-driven: a real client is waiting on it, exactly like a
+///   subscribe-driven fetch, so it must NOT be gated even when no
 ///   subscription exists yet (a one-shot updater need not be subscribed).
 ///   Suppressing it would strand the client's UPDATE behind a contract that
 ///   never gets fetched (Codex review on PR #4489).
@@ -347,7 +356,8 @@ impl OpManager {
         sender_addr: SocketAddr,
         reason: AutoFetchReason,
     ) {
-        if let Some(sender_pkl) = self.claim_auto_fetch(key, sender_addr, reason) {
+        if let Some((sender_pkl, _claimed_at_ms)) = self.claim_auto_fetch(key, sender_addr, reason)
+        {
             // Spawn a targeted driver GET. The driver targets `sender_pkl`
             // for its first hop and falls back to `k_closest_potentially_hosting`
             // for any retries. Fire-and-forget — the side effect (contract cached
@@ -374,25 +384,41 @@ impl OpManager {
         &self,
         key: &ContractKey,
         target_addr: SocketAddr,
-    ) -> Option<tokio::sync::oneshot::Receiver<super::get::op_ctx_task::SubOpGetOutcome>> {
-        let target_pkl = self.claim_auto_fetch(key, target_addr, AutoFetchReason::Originator)?;
+    ) -> Option<OriginatorFetchClaim> {
+        let (target_pkl, claimed_at_ms) =
+            self.claim_auto_fetch(key, target_addr, AutoFetchReason::Originator)?;
         let (_tx, outcome) = super::get::op_ctx_task::start_targeted_sub_op_get_with_outcome(
             self,
             *key.id(),
             target_pkl,
         );
-        Some(outcome)
+        Some(OriginatorFetchClaim {
+            outcome,
+            claimed_at_ms,
+        })
+    }
+
+    /// Release the auto-fetch cooldown for `key` if it is still the one taken
+    /// at `claimed_at_ms` (#5809). Called after an originator fetch delivered
+    /// the contract: the cooldown throttles repeated fetches of a contract
+    /// this node cannot get, and this one it got. A slot re-taken since (a
+    /// later claim after expiry) is left alone.
+    pub(crate) fn release_auto_fetch_cooldown(&self, key: &ContractKey, claimed_at_ms: u64) {
+        self.pending_contract_fetches
+            .remove_if(key.id(), |_, taken_at| *taken_at == claimed_at_ms);
     }
 
     /// Gate, rate-limit and resolve the first hop for an auto-fetch. Returns
     /// the peer to fetch from when a fetch should start, having taken the
-    /// contract's cooldown slot; `None` when it should not.
+    /// contract's cooldown slot, with the time the slot was taken (for
+    /// [`release_auto_fetch_cooldown`](Self::release_auto_fetch_cooldown));
+    /// `None` when it should not.
     fn claim_auto_fetch(
         &self,
         key: &ContractKey,
         sender_addr: SocketAddr,
         reason: AutoFetchReason,
-    ) -> Option<PeerKeyLocation> {
+    ) -> Option<(PeerKeyLocation, u64)> {
         use crate::config::GlobalSimulationTime;
 
         let instance_id = *key.id();
@@ -468,7 +494,7 @@ impl OpManager {
             sender = %sender_addr,
             "Auto-fetching contract from UPDATE sender (missing parameters)"
         );
-        Some(sender_pkl)
+        Some((sender_pkl, now_ms))
     }
 
     /// Self-heal a contract a LOCAL ORIGINATOR asked to update but this node
@@ -4538,6 +4564,48 @@ mod tests {
         assert!(
             op_manager.try_self_heal_fetch_for_local_originator(instance_id),
             "the same contract must be fetchable once the node can route"
+        );
+    }
+
+    /// #5809: an originator fetch takes the shared cooldown like every other
+    /// auto-fetch, and releasing it with the stamp it was taken at frees the
+    /// slot, so the next client UPDATE after another eviction gets a fetch. A
+    /// release with any other stamp (a slot re-taken since) leaves it held.
+    #[tokio::test]
+    async fn an_originator_fetch_that_delivered_releases_its_cooldown() {
+        let (op_manager, _rx, _guard) = build_notification_test_node("originator_5809").await;
+        let (_peer, addr) = connect_peer(&op_manager, 45_509, 0.4);
+        let key = ContractKey::from_id_and_code(
+            freenet_stdlib::prelude::ContractInstanceId::new([58u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([9u8; 32]),
+        );
+
+        let claim = op_manager
+            .try_auto_fetch_contract_for_originator(&key, addr)
+            .expect("the first originator fetch must start");
+        assert!(
+            op_manager
+                .try_auto_fetch_contract_for_originator(&key, addr)
+                .is_none(),
+            "a second fetch inside the cooldown must not start"
+        );
+
+        op_manager.release_auto_fetch_cooldown(&key, claim.claimed_at_ms.wrapping_add(1));
+        assert!(
+            op_manager.pending_contract_fetches.contains_key(key.id()),
+            "a release with another stamp must leave the slot held"
+        );
+
+        op_manager.release_auto_fetch_cooldown(&key, claim.claimed_at_ms);
+        assert!(
+            !op_manager.pending_contract_fetches.contains_key(key.id()),
+            "the release must free the slot it was taken at"
+        );
+        assert!(
+            op_manager
+                .try_auto_fetch_contract_for_originator(&key, addr)
+                .is_some(),
+            "after the release the next client UPDATE gets a fetch"
         );
     }
 

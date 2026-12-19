@@ -4189,6 +4189,9 @@ async fn run_sub_op_get(
     out_tx: Option<tokio::sync::oneshot::Sender<SubOpGetOutcome>>,
     demand_origin: crate::ring::DemandOrigin,
 ) {
+    // A targeted sub-op is an UPDATE auto-fetch (fire-and-forget, or the
+    // originator's awaited form, #5809).
+    let is_update_auto_fetch = initial_target.is_some();
     // RAII guard: same loopback-cleanup as ClientGetCompletionGuard (#4066).
     let _completion_guard = SubOpGetCompletionGuard {
         op_manager: op_manager.clone(),
@@ -4206,13 +4209,15 @@ async fn run_sub_op_get(
     )
     .await;
 
-    if let Some(out_tx) = out_tx {
-        // Receiver drop is acceptable — fire-and-forget callers expect this.
-        #[allow(clippy::let_underscore_must_use)]
-        let _ = out_tx.send(outcome);
-    } else {
-        // Fire-and-forget targeted auto-fetch. Log the outcome so operators
-        // can correlate UPDATE auto-fetch attempts to success/failure.
+    // Log an UPDATE auto-fetch's outcome when nobody receives it: the
+    // fire-and-forget form, or an originator that stopped waiting (#5809), so
+    // operators can still correlate the attempt to its result. A receiver
+    // drop is otherwise acceptable.
+    let unreceived = match out_tx {
+        Some(out_tx) => out_tx.send(outcome).err(),
+        None => Some(outcome),
+    };
+    if let Some(outcome) = unreceived.filter(|_| is_update_auto_fetch) {
         match outcome {
             SubOpGetOutcome::Found(_) => tracing::info!(
                 %tx,

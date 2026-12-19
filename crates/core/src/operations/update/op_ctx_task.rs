@@ -258,10 +258,11 @@ async fn drive_client_update(
             // the remote-target branch applies the update locally and
             // forwards it to the gateway, so it actually propagates instead
             // of broadcasting to an empty ring. In the not-hosting case the
-            // local apply fails with missing params, the
-            // originator auto-fetch pulls it from the gateway and the
-            // update is applied once it lands (#5809) — far better than the
-            // flat NoHostingPeers a fresh node would otherwise hit.
+            // local apply fails with missing params and the client is asked
+            // to retry: the originator auto-fetch (#5809) needs the target
+            // in the connection manager, which a node with an empty ring
+            // usually lacks. Still better than the flat NoHostingPeers a
+            // fresh node would otherwise hit.
             .or_else(|| {
                 bootstrap_gateway_target(op_manager, |addr| addr == sender_addr).map(
                     |(gateway, gateway_addr)| {
@@ -496,51 +497,45 @@ async fn drive_client_update(
                     // #4489). It shares the per-contract cooldown with every
                     // other auto-fetch, so it starts no fetch the background
                     // form would not have started.
-                    let fetch =
+                    let claim =
                         op_manager.try_auto_fetch_contract_for_originator(&key, target_addr);
-                    match reapply_after_originator_fetch(
+                    let (fetch, claimed_at_ms) = match claim {
+                        Some(claim) => (Some(claim.outcome), Some(claim.claimed_at_ms)),
+                        None => (None, None),
+                    };
+                    let fetched = reapply_after_originator_fetch(
                         fetch,
                         ORIGINATOR_AUTO_FETCH_WAIT,
+                        // The fetch delivered the contract, so there is no
+                        // failing fetch left for the cooldown to throttle.
+                        // Release it, or the next client UPDATE after another
+                        // eviction inside the 5-minute window gets no fetch
+                        // (24% of the gw1 failures in the #5809 sample).
+                        || {
+                            if let Some(claimed_at_ms) = claimed_at_ms {
+                                op_manager.release_auto_fetch_cooldown(&key, claimed_at_ms);
+                            }
+                        },
                         apply_locally,
                     )
-                    .await
-                    {
-                        OriginatorFetch::Reapplied(reapplied) => reapplied,
-                        OriginatorFetch::NotStarted => {
+                    .await;
+                    match originator_fetch_answer(fetched) {
+                        Ok(reapplied) => reapplied,
+                        Err(cause) => {
                             tracing::warn!(
                                 tx = %client_tx,
                                 contract = %key,
                                 target = %target_addr,
+                                cause = %cause,
                                 phase = "auto_fetch_originator",
-                                "update: no fetch started (one for this contract \
-                                 is still in its cooldown, or the target \
-                                 disconnected); asking the client to retry"
-                            );
-                            return Ok(originator_missing_contract_outcome(&key, target_addr));
-                        }
-                        OriginatorFetch::TimedOut => {
-                            tracing::warn!(
-                                tx = %client_tx,
-                                contract = %key,
-                                target = %target_addr,
-                                wait_secs = ORIGINATOR_AUTO_FETCH_WAIT.as_secs(),
-                                phase = "auto_fetch_originator",
-                                "update: the contract fetch did not finish in \
-                                 time; asking the client to retry"
-                            );
-                            return Ok(originator_missing_contract_outcome(&key, target_addr));
-                        }
-                        OriginatorFetch::NotFetched(cause) => {
-                            tracing::warn!(
-                                tx = %client_tx,
-                                contract = %key,
-                                target = %target_addr,
-                                cause,
-                                phase = "auto_fetch_originator",
-                                "update: could not fetch the contract before \
+                                "update: could not get the contract before \
                                  applying; asking the client to retry"
                             );
-                            return Ok(originator_missing_contract_outcome(&key, target_addr));
+                            return Ok(originator_missing_contract_outcome(
+                                &key,
+                                target_addr,
+                                &cause,
+                            ));
                         }
                     }
                 }
@@ -576,9 +571,10 @@ async fn drive_client_update(
                 }
                 // The fetch landed but the contract was gone again by the
                 // re-apply (evicted in between; a gateway at its hosting cap
-                // can evict a fresh Tier-0 copy within a second). The fetch's
-                // cooldown slot is still held, so starting another fetch here
-                // would be a no-op: answer as before #5809.
+                // can evict a fresh Tier-0 copy within a second). Fetching
+                // again here could loop against the same eviction, so answer
+                // as before #5809; the cooldown was released, so the client's
+                // retry gets a fresh fetch.
                 Err(err) if err.is_missing_contract_parameters() => {
                     tracing::warn!(
                         tx = %client_tx,
@@ -589,7 +585,12 @@ async fn drive_client_update(
                         "update: contract fetched but no longer held when the \
                          update was re-applied; asking the client to retry"
                     );
-                    return Ok(originator_missing_contract_outcome(&key, target_addr));
+                    return Ok(originator_missing_contract_outcome(
+                        &key,
+                        target_addr,
+                        "the contract was fetched but evicted again before the \
+                         update was applied",
+                    ));
                 }
                 Err(err) => {
                     // Transient load (queue full, scheduler timeout) logs at
@@ -670,8 +671,10 @@ async fn drive_client_update(
 /// How long a client UPDATE waits for the originator auto-fetch before it is
 /// answered with "retry" (#5809). A healthy fetch takes well under a second
 /// (50-180 ms on the nova gateways); the bound only matters when the target
-/// cannot serve the contract and the sub-op GET walks its retries.
-pub(crate) const ORIGINATOR_AUTO_FETCH_WAIT: Duration = Duration::from_secs(30);
+/// cannot serve the contract and the sub-op GET walks its retries. It is kept
+/// well below the default shutdown drain (`shutdown_drain_secs`, 30 s), so a
+/// waiting UPDATE does not hold a restart for the whole drain.
+pub(crate) const ORIGINATOR_AUTO_FETCH_WAIT: Duration = Duration::from_secs(15);
 
 /// What became of the originator auto-fetch of a client UPDATE (#5809).
 #[derive(Debug)]
@@ -690,14 +693,15 @@ pub(crate) enum OriginatorFetch<T> {
 }
 
 /// Wait up to `wait` for the originator auto-fetch, and when it stored the
-/// contract, run the local apply once more. The re-apply runs only after a
-/// `Found` outcome, which `drive_sub_op_get` sends after re-reading the state
-/// from the local store.
+/// contract, call `on_found` and then run the local apply once more. Both run
+/// only after a `Found` outcome, which `drive_sub_op_get` sends after
+/// re-reading the state from the local store.
 pub(crate) async fn reapply_after_originator_fetch<T, Fut>(
     fetch: Option<
         tokio::sync::oneshot::Receiver<crate::operations::get::op_ctx_task::SubOpGetOutcome>,
     >,
     wait: Duration,
+    on_found: impl FnOnce(),
     reapply: impl FnOnce() -> Fut,
 ) -> OriginatorFetch<T>
 where
@@ -709,7 +713,10 @@ where
         return OriginatorFetch::NotStarted;
     };
     match tokio::time::timeout(wait, fetch).await {
-        Ok(Ok(SubOpGetOutcome::Found(_))) => OriginatorFetch::Reapplied(reapply().await),
+        Ok(Ok(SubOpGetOutcome::Found(_))) => {
+            on_found();
+            OriginatorFetch::Reapplied(reapply().await)
+        }
         Ok(Ok(SubOpGetOutcome::NotFound(cause))) => OriginatorFetch::NotFetched(cause),
         Ok(Ok(SubOpGetOutcome::Infra(err))) => OriginatorFetch::NotFetched(err.to_string()),
         Ok(Err(_closed)) => {
@@ -719,19 +726,35 @@ where
     }
 }
 
-/// The client answer when the originator could not get the contract in time:
-/// a retryable error. The fetch, if one started, keeps running and primes the
+/// The re-apply's result, or why the update could not be applied (the cause
+/// the client and the log are given). Every outcome but `Reapplied` ends the
+/// client's UPDATE with a retryable error.
+pub(crate) fn originator_fetch_answer<T>(fetched: OriginatorFetch<T>) -> Result<T, String> {
+    match fetched {
+        OriginatorFetch::Reapplied(reapplied) => Ok(reapplied),
+        OriginatorFetch::NotStarted => Err("no fetch was started: one for this contract \
+             started in the last 5 minutes, or the target is no longer connected"
+            .into()),
+        OriginatorFetch::TimedOut => Err(format!(
+            "the fetch did not finish within {} s",
+            ORIGINATOR_AUTO_FETCH_WAIT.as_secs()
+        )),
+        OriginatorFetch::NotFetched(cause) => Err(format!("the fetch failed: {cause}")),
+    }
+}
+
+/// The client answer when the originator could not get the contract: a
+/// retryable error naming why. A fetch that is still running keeps priming the
 /// local store, so a retry usually succeeds.
 fn originator_missing_contract_outcome(
     key: &ContractKey,
     target_addr: SocketAddr,
+    cause: &str,
 ) -> DriverOutcome {
     DriverOutcome::Publish(Err(ErrorKind::OperationError {
         cause: format!(
-            "originator missing contract code/params for {key} and could not \
-             fetch them from {target_addr} in time; retry once the local store \
-             is primed. Note: auto-fetch is rate-limited to one attempt per \
-             contract every 5 minutes."
+            "originator missing contract code/params for {key} (fetching from \
+             {target_addr}): {cause}; retry the update"
         )
         .into(),
     }
@@ -9805,8 +9828,15 @@ mod tests {
              the first attempt used: {call}"
         );
         assert!(
-            arm_body.contains("OriginatorFetch::Reapplied(reapplied) => reapplied"),
-            "a re-applied result must flow into the normal forward path"
+            call.contains("op_manager.release_auto_fetch_cooldown(&key, claimed_at_ms)"),
+            "a fetch that delivered the contract must release its cooldown, or \
+             the next UPDATE after another eviction gets no fetch: {call}"
+        );
+        assert!(
+            arm_body.contains("match originator_fetch_answer(fetched)")
+                && arm_body.contains("Ok(reapplied) => reapplied"),
+            "the outcome must be mapped by originator_fetch_answer, and a \
+             re-applied result must flow into the normal forward path"
         );
         assert!(
             !arm_body.contains("op_manager.try_auto_fetch_contract("),
@@ -9831,16 +9861,30 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         tx.send(found_outcome()).unwrap();
         let calls = std::sync::atomic::AtomicUsize::new(0);
-        let outcome = reapply_after_originator_fetch(Some(rx), Duration::from_secs(1), || async {
-            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            "applied"
-        })
+        let found_hooks = std::sync::atomic::AtomicUsize::new(0);
+        let outcome = reapply_after_originator_fetch(
+            Some(rx),
+            Duration::from_secs(1),
+            || {
+                assert_eq!(
+                    calls.load(std::sync::atomic::Ordering::Relaxed),
+                    0,
+                    "the cooldown is released before the re-apply"
+                );
+                found_hooks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            },
+            || async {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                "applied"
+            },
+        )
         .await;
         assert!(
             matches!(outcome, OriginatorFetch::Reapplied("applied")),
             "{outcome:?}"
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(found_hooks.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     /// #5809: without a stored contract nothing is re-applied: no fetch
@@ -9851,16 +9895,23 @@ mod tests {
         use crate::operations::get::op_ctx_task::SubOpGetOutcome;
 
         let reapply = || async { panic!("must not re-apply without a stored contract") };
+        let not_found_hook = || panic!("must not release the cooldown without the contract");
 
         let none: OriginatorFetch<()> =
-            reapply_after_originator_fetch(None, Duration::from_secs(1), reapply).await;
+            reapply_after_originator_fetch(None, Duration::from_secs(1), not_found_hook, reapply)
+                .await;
         assert!(matches!(none, OriginatorFetch::NotStarted), "{none:?}");
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         tx.send(SubOpGetOutcome::NotFound("no holder".into()))
             .unwrap();
-        let not_found: OriginatorFetch<()> =
-            reapply_after_originator_fetch(Some(rx), Duration::from_secs(1), reapply).await;
+        let not_found: OriginatorFetch<()> = reapply_after_originator_fetch(
+            Some(rx),
+            Duration::from_secs(1),
+            not_found_hook,
+            reapply,
+        )
+        .await;
         assert!(
             matches!(&not_found, OriginatorFetch::NotFetched(cause) if cause == "no holder"),
             "{not_found:?}"
@@ -9869,14 +9920,24 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         tx.send(SubOpGetOutcome::Infra(OpError::UnexpectedOpState))
             .unwrap();
-        let infra: OriginatorFetch<()> =
-            reapply_after_originator_fetch(Some(rx), Duration::from_secs(1), reapply).await;
+        let infra: OriginatorFetch<()> = reapply_after_originator_fetch(
+            Some(rx),
+            Duration::from_secs(1),
+            not_found_hook,
+            reapply,
+        )
+        .await;
         assert!(matches!(infra, OriginatorFetch::NotFetched(_)), "{infra:?}");
 
         let (tx, rx) = tokio::sync::oneshot::channel::<SubOpGetOutcome>();
         drop(tx);
-        let dropped: OriginatorFetch<()> =
-            reapply_after_originator_fetch(Some(rx), Duration::from_secs(1), reapply).await;
+        let dropped: OriginatorFetch<()> = reapply_after_originator_fetch(
+            Some(rx),
+            Duration::from_secs(1),
+            not_found_hook,
+            reapply,
+        )
+        .await;
         assert!(
             matches!(dropped, OriginatorFetch::NotFetched(_)),
             "{dropped:?}"
@@ -9895,14 +9956,46 @@ mod tests {
                 .expect_err("the waiter gave up at the bound, so the send finds no receiver");
         });
         let started = tokio::time::Instant::now();
-        let outcome: OriginatorFetch<()> =
-            reapply_after_originator_fetch(Some(rx), ORIGINATOR_AUTO_FETCH_WAIT, || async {
-                panic!("must not re-apply after the wait expired")
-            })
-            .await;
+        let outcome: OriginatorFetch<()> = reapply_after_originator_fetch(
+            Some(rx),
+            ORIGINATOR_AUTO_FETCH_WAIT,
+            || panic!("must not release the cooldown after the wait expired"),
+            || async { panic!("must not re-apply after the wait expired") },
+        )
+        .await;
         assert!(matches!(outcome, OriginatorFetch::TimedOut), "{outcome:?}");
         assert_eq!(started.elapsed(), ORIGINATOR_AUTO_FETCH_WAIT);
         late.await.unwrap();
+    }
+
+    /// #5809: only a re-apply continues to the forward path; every other
+    /// outcome is an error that names its own cause, so the client and the
+    /// log can tell a held cooldown from a slow or failed fetch.
+    #[test]
+    fn originator_fetch_answer_maps_every_outcome() {
+        assert_eq!(
+            originator_fetch_answer(OriginatorFetch::Reapplied(7)),
+            Ok(7)
+        );
+        let not_started = originator_fetch_answer::<()>(OriginatorFetch::NotStarted)
+            .expect_err("no fetch means no apply");
+        assert!(
+            not_started.contains("no fetch was started"),
+            "{not_started}"
+        );
+        let timed_out = originator_fetch_answer::<()>(OriginatorFetch::TimedOut)
+            .expect_err("a timed-out fetch means no apply");
+        assert!(
+            timed_out.contains(&format!("{} s", ORIGINATOR_AUTO_FETCH_WAIT.as_secs())),
+            "{timed_out}"
+        );
+        let failed = originator_fetch_answer::<()>(OriginatorFetch::NotFetched("no holder".into()))
+            .expect_err("a failed fetch means no apply");
+        assert!(failed.contains("no holder"), "{failed}");
+        assert!(
+            ORIGINATOR_AUTO_FETCH_WAIT < Duration::from_secs(30),
+            "the wait must stay below the default 30 s shutdown drain"
+        );
     }
 
     /// The local-only branch (`None =>`, no remote target) must
