@@ -11639,7 +11639,7 @@ fn test_client_update_from_node_without_the_contract_is_applied() {
     // runtime reports "missing contract" instead and never reaches it.
     sim.use_mock_wasm = true;
 
-    let contract = SimOperation::create_test_contract(0x58);
+    let contract = SimOperation::create_test_contract(0x5A);
     let contract_id = *contract.key().id();
     let contract_key = contract.key();
     // Merge as a real contract does (higher version wins, whatever order the
