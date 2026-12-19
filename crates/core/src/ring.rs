@@ -226,6 +226,8 @@ const ROUTING_DATASET_PEER_INTERVAL: Duration = Duration::from_secs(60);
 pub use connection_backoff::ConnectionFailureReason;
 pub(crate) use peer_connection_backoff::PeerConnectionBackoff;
 
+#[cfg(test)]
+pub(crate) use self::live_tx::LIVE_TX_RETENTION;
 pub use self::live_tx::LiveTransactionTracker;
 pub use connection::Connection;
 pub use interest::PeerKey;
@@ -790,8 +792,6 @@ impl Ring {
         connection_manager: ConnectionManager,
         task_monitor: &crate::node::background_task_monitor::BackgroundTaskMonitor,
     ) -> anyhow::Result<Arc<Self>> {
-        let live_tx_tracker = LiveTransactionTracker::new();
-
         let max_hops_to_live = if let Some(v) = config.max_hops_to_live {
             v
         } else {
@@ -858,6 +858,9 @@ impl Ring {
         };
         let time_source: Arc<dyn crate::util::time_source::TimeSource + Send + Sync> =
             Arc::new(InstantTimeSrc::new());
+        // Same clock as the ring, so the tracker's retention sweep (#4565)
+        // ages entries on the virtual time the direct simulation runner moves.
+        let live_tx_tracker = LiveTransactionTracker::with_time_source(time_source.clone());
         // Read before `connection_manager` is moved into the literal.
         // The UPDATE limiter's per-sender budget is keyed by the
         // immediate upstream hop, so its map is sized from this node's
@@ -2388,6 +2391,12 @@ impl Ring {
             // Contracts with a downstream subscriber that are not in the
             // hosting cache (admit-before-register falsifier): should read 0.
             snapshot.in_use_unhosted_contracts = Some(ring.in_use_unhosted_count());
+            // Live transaction tracker size and its retention-sweep total
+            // (#4565). Hand-mirrored in event_kind_to_json; pinned by
+            // router_snapshot_json_includes_live_tx_tracker_gauges.
+            snapshot.live_tx_tracked_transactions =
+                Some(ring.live_tx_tracker.tracked_transaction_count() as u64);
+            snapshot.live_tx_swept_total = Some(ring.live_tx_tracker.swept_transactions_total());
             let [overload, cannot_host, evicted] = ring.subscribe_unadmitted_totals();
             snapshot.subscribe_unadmitted_overload_total = Some(overload);
             snapshot.subscribe_unadmitted_cannot_host_total = Some(cannot_host);

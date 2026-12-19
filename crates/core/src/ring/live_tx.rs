@@ -1,11 +1,50 @@
 use crate::message::Transaction;
 use dashmap::DashMap;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
+
+use crate::util::time_source::DynTimeSource;
+
+/// How long a transaction stays tracked against a peer after its most recent
+/// registration there, if neither completion nor a disconnect removes it
+/// first (#4565).
+///
+/// Every outbound message registers its transaction, but only some
+/// transactions reach `remove_finished_transaction`: relayed UPDATE
+/// broadcasts, the `Transaction::NULL` that gossip and control messages
+/// carry, and CONNECTs whose driver ended elsewhere never do. Before this
+/// sweep they stayed until the peer disconnected, which on a long-lived
+/// connection is never.
+///
+/// Ten minutes is twice the `UNDER_PROGRESS_TTL_MULTIPLIER * OPERATION_TTL`
+/// (5 minute) cutoff after which the GC task
+/// stops waiting for an op still in `under_progress`, so no driver that is
+/// still allowed to run loses its entry while it keeps sending.
+pub(crate) const LIVE_TX_RETENTION: Duration =
+    Duration::from_secs(10 * crate::config::OPERATION_TTL.as_secs());
+
+// A swept entry is no longer returned as orphaned when its peer disconnects,
+// so the retention must outlast every driver still allowed to wait on a peer.
+const _: () = assert!(
+    LIVE_TX_RETENTION.as_secs()
+        >= 2 * crate::config::UNDER_PROGRESS_TTL_MULTIPLIER
+            * crate::config::OPERATION_TTL.as_secs(),
+    "LIVE_TX_RETENTION must stay at least twice the under_progress GC cutoff"
+);
+
+/// After a sweep, a map whose table holds more than this many slots per
+/// entry is shrunk, so a burst does not pin its peak table size for the
+/// life of the process.
+const SHRINK_CAPACITY_FACTOR: usize = 4;
+
+/// Tables at or below this capacity are never shrunk: rehashing a small
+/// table every sweep would cost more than the memory it frees.
+const SHRINK_MIN_CAPACITY: usize = 1024;
 
 /// Retention period for one generation of local transaction start timestamps.
 ///
@@ -181,12 +220,36 @@ impl Drop for TxStartPin {
 ///
 /// Maintains a reverse index (tx -> peer) for O(1) transaction removal instead of
 /// O(n) full-map iteration. This significantly reduces lock contention under load.
+///
+/// Every entry in both maps carries the time of its most recent registration,
+/// and three paths remove it:
+/// 1. `remove_finished_transaction` when the transaction completes;
+/// 2. `prune_transactions_from_peer` when the peer disconnects;
+/// 3. `sweep_expired`, run by the OpManager GC task once a minute, for any
+///    entry not registered again within [`LIVE_TX_RETENTION`] (#4565).
+///
+/// Registering again restamps an entry, so an entry outlives the retention
+/// only while its transaction keeps sending to that peer. That is bounded by
+/// the transaction's driver, which ends on its own `OPERATION_TTL`, except
+/// for `Transaction::NULL`, which gossip renews indefinitely. That entry is
+/// one per peer (the maps dedupe) and is bounded only by the connection
+/// closing, so it inherits the open-ended connection gap (#5922).
 #[derive(Clone)]
 pub struct LiveTransactionTracker {
-    tx_per_peer: Arc<DashMap<SocketAddr, Vec<Transaction>>>,
-    /// Reverse index: Transaction -> SocketAddr for O(1) lookup during removal.
-    /// Without this, remove_finished_transaction would need to iterate all peers.
-    peer_for_tx: Arc<DashMap<Transaction, SocketAddr>>,
+    /// Transactions registered against each peer, with the time of their most
+    /// recent registration there. A map rather than a list, so a transaction
+    /// that sends several messages to one peer holds one entry.
+    tx_per_peer: Arc<DashMap<SocketAddr, BTreeMap<Transaction, Instant>>>,
+    /// Reverse index: Transaction -> (SocketAddr, registered at) for O(1)
+    /// lookup during removal. Without this, remove_finished_transaction would
+    /// need to iterate all peers.
+    peer_for_tx: Arc<DashMap<Transaction, (SocketAddr, Instant)>>,
+    /// Clock that stamps registrations and drives `sweep_expired`.
+    time_source: DynTimeSource,
+    /// Entries removed by `sweep_expired` since start, across both maps
+    /// (reverse-index entries only, so one per transaction). A rising value
+    /// means transactions are being sent without ever completing.
+    swept_total: Arc<AtomicU64>,
     /// CONNECT transactions this node *initiated itself* via `Ring::acquire_new`
     /// (i.e. genuine connection-acquisition attempts), as opposed to CONNECTs it
     /// is merely relaying for other peers.
@@ -194,7 +257,8 @@ pub struct LiveTransactionTracker {
     /// `connection_maintenance` throttles concurrent acquisition attempts on
     /// this count. It must NOT include relayed CONNECTs: a relay holds a
     /// `tx_per_peer` entry for each CONNECT it forwards (registered in
-    /// `p2p_protoc`) until the op completes or hits the 60s TTL, so counting
+    /// `p2p_protoc`) until the op completes, the peer disconnects, or
+    /// `sweep_expired` drops it after [`LIVE_TX_RETENTION`], so counting
     /// those would let a relay-heavy node's own acquisition budget be consumed
     /// by other peers' traffic — once at/above `min_connections` the budget is
     /// only `BASE = 3`, so a few relayed CONNECTs would stall the node's own
@@ -226,7 +290,10 @@ impl LiveTransactionTracker {
         //
         // NOTE: this is the pre-#4154 behavior. Re-registering the same
         // `tx` against multiple peers leaves stale entries in the older
-        // peers' `tx_per_peer` Vec. Rebind-safe semantics were attempted
+        // peers' `tx_per_peer` maps until `sweep_expired` drops them after
+        // `LIVE_TX_RETENTION` (#4565), so a peer with no registration in that
+        // window drops out of `has_live_connection` and becomes a topology
+        // candidate again. Rebind-safe semantics were attempted
         // in PR #4164 but interacted badly with topology maintenance:
         // the "inflated" Vec entries acted as a soft signal that masked
         // peers from neighbor consideration, and tightening that
@@ -234,8 +301,12 @@ impl LiveTransactionTracker {
         // (CRDT broadcast missed one peer). Until topology maintenance
         // is decoupled from `has_live_connection`, keep the loose
         // semantics here.
-        self.peer_for_tx.insert(tx, peer_addr);
-        self.tx_per_peer.entry(peer_addr).or_default().push(tx);
+        let now = self.time_source.now();
+        self.peer_for_tx.insert(tx, (peer_addr, now));
+        self.tx_per_peer
+            .entry(peer_addr)
+            .or_default()
+            .insert(tx, now);
     }
 
     pub fn remove_finished_transaction(&self, tx: Transaction) {
@@ -244,10 +315,10 @@ impl LiveTransactionTracker {
         // relayed CONNECTs (never registered as acquisitions).
         self.acquisition_txs.remove(&tx);
         // O(1) lookup using reverse index instead of O(n) full-map iteration
-        if let Some((_, peer_addr)) = self.peer_for_tx.remove(&tx) {
-            self.tx_per_peer.remove_if_mut(&peer_addr, |_, v| {
-                v.retain(|otx| otx != &tx);
-                v.is_empty()
+        if let Some((_, (peer_addr, _))) = self.peer_for_tx.remove(&tx) {
+            self.tx_per_peer.remove_if_mut(&peer_addr, |_, txs| {
+                txs.remove(&tx);
+                txs.is_empty()
             });
         }
     }
@@ -259,7 +330,12 @@ impl LiveTransactionTracker {
         self.acquisition_txs.insert(tx);
     }
 
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::with_time_source(Arc::new(crate::util::time_source::InstantTimeSrc::new()))
+    }
+
+    pub(crate) fn with_time_source(time_source: DynTimeSource) -> Self {
         Self {
             tx_per_peer: Arc::new(crate::util::compact_dashmap_with_shards(
                 crate::util::HOT_DASHMAP_SHARDS,
@@ -267,6 +343,8 @@ impl LiveTransactionTracker {
             peer_for_tx: Arc::new(crate::util::compact_dashmap_with_shards(
                 crate::util::HOT_DASHMAP_SHARDS,
             )),
+            time_source,
+            swept_total: Arc::new(AtomicU64::new(0)),
             acquisition_txs: Arc::new(crate::util::CompactDashSet::new()),
             tx_start_times: Arc::new(Mutex::new(TxStartTimes::new(
                 TX_START_RETENTION,
@@ -324,7 +402,8 @@ impl LiveTransactionTracker {
         // peer means a disconnect, not acquisition completion — the orphaned
         // acquisition's driver is woken (`handle_orphaned_transactions`) and
         // retries or fails, and either way reaches `remove_finished_transaction`
-        // (or the 60s TTL backstop), which clears the gauge. Removing here would
+        // (on completion or on the driver's `OPERATION_TTL` exit), which clears
+        // the gauge. Removing here would
         // (a) undercount a tx that was rebound to a still-live peer, and
         // (b) race a concurrent `add_transaction` rebind between the owner check
         // and the remove. Leaving acquisition cleanup solely to
@@ -340,10 +419,10 @@ impl LiveTransactionTracker {
             // (2) returning `tx` to callers would make `orphan_transaction`
             //     prematurely tear down the driver waiting on `new_peer`.
             let mut owned = Vec::with_capacity(txs.len());
-            for tx in txs {
+            for tx in txs.into_keys() {
                 if self
                     .peer_for_tx
-                    .remove_if(&tx, |_, addr| *addr == peer_addr)
+                    .remove_if(&tx, |_, (addr, _)| *addr == peer_addr)
                     .is_some()
                 {
                     owned.push(tx);
@@ -368,7 +447,49 @@ impl LiveTransactionTracker {
     ) -> bool {
         self.tx_per_peer
             .get(&peer_addr)
-            .is_some_and(|txs| txs.iter().any(is_active))
+            .is_some_and(|txs| txs.keys().any(is_active))
+    }
+
+    /// Drop every entry not registered again within [`LIVE_TX_RETENTION`],
+    /// then shrink either map whose table has become sparse. Returns the
+    /// number of transactions dropped from the reverse index.
+    ///
+    /// This is the backstop for transactions that never reach
+    /// `remove_finished_transaction` (#4565). It does not touch
+    /// `acquisition_txs`, whose drivers always complete.
+    pub(crate) fn sweep_expired(&self) -> usize {
+        let now = self.time_source.now();
+        let expired = |at: &Instant| now.saturating_duration_since(*at) >= LIVE_TX_RETENTION;
+        // Count inside `retain`, so the total is what this sweep removed
+        // even while other tasks insert and remove concurrently.
+        let mut swept = 0usize;
+        self.peer_for_tx.retain(|_, (_, at)| {
+            let keep = !expired(at);
+            if !keep {
+                swept += 1;
+            }
+            keep
+        });
+        self.tx_per_peer.retain(|_, txs| {
+            txs.retain(|_, at| !expired(at));
+            !txs.is_empty()
+        });
+        shrink_if_sparse(&self.peer_for_tx);
+        shrink_if_sparse(&self.tx_per_peer);
+        self.swept_total.fetch_add(swept as u64, Ordering::Relaxed);
+        swept
+    }
+
+    /// Number of transactions currently tracked (reverse-index entries).
+    /// Exported on the router snapshot so tracker growth is visible on live
+    /// nodes (#4565).
+    pub(crate) fn tracked_transaction_count(&self) -> usize {
+        self.peer_for_tx.len()
+    }
+
+    /// Total transactions dropped by [`Self::sweep_expired`] since start.
+    pub(crate) fn swept_transactions_total(&self) -> u64 {
+        self.swept_total.load(Ordering::Relaxed)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -394,6 +515,17 @@ impl LiveTransactionTracker {
     /// node's own acquisition budget — see the `acquisition_txs` field (#4348).
     pub(crate) fn active_acquisition_transaction_count(&self) -> usize {
         self.acquisition_txs.len()
+    }
+}
+
+/// Shrink `map`'s table when a sweep has left it sparse (#4565): a DashMap
+/// never returns table memory on its own, so one burst would otherwise hold
+/// its peak size for the life of the process.
+fn shrink_if_sparse<K: Eq + std::hash::Hash, V>(map: &DashMap<K, V>) {
+    let capacity = map.capacity();
+    if capacity > SHRINK_MIN_CAPACITY && capacity > map.len().saturating_mul(SHRINK_CAPACITY_FACTOR)
+    {
+        map.shrink_to_fit();
     }
 }
 
@@ -454,6 +586,158 @@ mod tests {
         assert_eq!(tracker.active_transaction_count(), 0);
     }
 
+    /// #4565: every outbound message registers its transaction, so a
+    /// transaction that sends several messages to one peer, and the
+    /// `Transaction::NULL` that gossip and control messages carry, must
+    /// occupy one entry per peer, not one per message. Before the fix each
+    /// send pushed another copy into the peer's list.
+    #[test]
+    fn repeated_registration_of_one_tx_to_one_peer_keeps_one_entry() {
+        let tracker = LiveTransactionTracker::new();
+        let peer: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let tx = Transaction::new::<GetMsg>();
+
+        for _ in 0..3 {
+            tracker.add_transaction(peer, tx);
+        }
+        assert_eq!(tracker.active_transaction_count(), 1);
+
+        for _ in 0..100 {
+            tracker.add_transaction(peer, *Transaction::NULL);
+        }
+        assert_eq!(
+            tracker.active_transaction_count(),
+            2,
+            "repeated gossip sends must not grow the peer's list"
+        );
+
+        // Completion still clears the transaction in one call.
+        tracker.remove_finished_transaction(tx);
+        assert_eq!(tracker.active_transaction_count(), 1);
+        assert!(tracker.has_live_connection(peer));
+    }
+
+    fn tracker_with_mock_clock() -> (
+        LiveTransactionTracker,
+        Arc<crate::util::time_source::SharedMockTimeSource>,
+    ) {
+        let clock = Arc::new(crate::util::time_source::SharedMockTimeSource::new());
+        (
+            LiveTransactionTracker::with_time_source(clock.clone()),
+            clock,
+        )
+    }
+
+    /// #4565: the sweep keeps an entry until exactly `LIVE_TX_RETENTION`
+    /// after its last registration and drops it from that moment, in both
+    /// maps, and counts what it dropped.
+    #[test]
+    fn sweep_expired_drops_entries_at_the_retention_boundary() {
+        let (tracker, clock) = tracker_with_mock_clock();
+        let peer: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let tx = Transaction::new::<crate::operations::update::UpdateMsg>();
+        tracker.add_transaction(peer, tx);
+
+        // Empty sweep and a sweep just inside the window drop nothing.
+        assert_eq!(tracker.sweep_expired(), 0);
+        clock.advance_time(LIVE_TX_RETENTION - Duration::from_millis(1));
+        assert_eq!(tracker.sweep_expired(), 0);
+        assert_eq!(tracker.tracked_transaction_count(), 1);
+        assert!(tracker.has_live_connection(peer));
+
+        clock.advance_time(Duration::from_millis(1));
+        assert_eq!(tracker.sweep_expired(), 1);
+        assert_eq!(tracker.tracked_transaction_count(), 0);
+        assert_eq!(tracker.active_transaction_count(), 0);
+        assert!(!tracker.has_live_connection(peer));
+        assert_eq!(tracker.len(), 0, "an emptied peer must lose its key");
+        assert_eq!(tracker.swept_transactions_total(), 1);
+        // A swept transaction is no longer reported as orphaned when its
+        // peer later disconnects; the retention outlasts every driver that
+        // could still be waiting on it (see the assertion on the constant).
+        assert!(tracker.prune_transactions_from_peer(peer).is_empty());
+
+        // A second sweep has nothing left and does not recount.
+        assert_eq!(tracker.sweep_expired(), 0);
+        assert_eq!(tracker.swept_transactions_total(), 1);
+    }
+
+    /// Registering again restamps the entry, so a transaction (or gossip's
+    /// `Transaction::NULL`) that keeps sending to a peer stays tracked.
+    #[test]
+    fn sweep_expired_keeps_entries_registered_again() {
+        let (tracker, clock) = tracker_with_mock_clock();
+        let peer: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        tracker.add_transaction(peer, *Transaction::NULL);
+        for _ in 0..3 {
+            clock.advance_time(LIVE_TX_RETENTION / 2);
+            tracker.add_transaction(peer, *Transaction::NULL);
+            clock.advance_time(LIVE_TX_RETENTION / 2);
+            // Exactly one retention after the first registration and half a
+            // retention after the latest: both maps must have been restamped.
+            assert_eq!(tracker.sweep_expired(), 0);
+            assert!(tracker.has_live_connection(peer));
+            assert_eq!(tracker.active_transaction_count(), 1);
+            assert_eq!(tracker.tracked_transaction_count(), 1);
+        }
+    }
+
+    /// A transaction rebound to a second peer leaves its entry in the first
+    /// peer's map (the `has_live_connection` semantics `add_transaction`
+    /// documents). The sweep must drop that stale entry on its own clock
+    /// while keeping the current binding.
+    #[test]
+    fn sweep_expired_drops_stale_rebind_entries_and_keeps_current_binding() {
+        let (tracker, clock) = tracker_with_mock_clock();
+        let old_peer: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let new_peer: SocketAddr = "127.0.0.1:8081".parse().unwrap();
+        let tx = Transaction::new::<crate::operations::update::UpdateMsg>();
+        tracker.add_transaction(old_peer, tx);
+        clock.advance_time(LIVE_TX_RETENTION / 2);
+        tracker.add_transaction(new_peer, tx);
+        assert!(tracker.has_live_connection(old_peer));
+
+        clock.advance_time(LIVE_TX_RETENTION / 2);
+        assert_eq!(
+            tracker.sweep_expired(),
+            0,
+            "the reverse index points at new_peer, which is still fresh"
+        );
+        assert!(!tracker.has_live_connection(old_peer));
+        assert!(tracker.has_live_connection(new_peer));
+        assert_eq!(tracker.tracked_transaction_count(), 1);
+
+        // Completion still finds and clears the current binding.
+        tracker.remove_finished_transaction(tx);
+        assert!(!tracker.has_live_connection(new_peer));
+        assert_eq!(tracker.tracked_transaction_count(), 0);
+    }
+
+    /// A sweep that empties a large map must give the table memory back:
+    /// a DashMap keeps its peak capacity otherwise, and in the #4565 heap
+    /// profile most of the tracker's memory was this table.
+    #[test]
+    fn sweep_expired_shrinks_a_sparse_table() {
+        let (tracker, clock) = tracker_with_mock_clock();
+        let peer: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        for _ in 0..(SHRINK_MIN_CAPACITY * 8) {
+            tracker.add_transaction(peer, Transaction::new::<GetMsg>());
+        }
+        let keep = Transaction::new::<GetMsg>();
+        let peak = tracker.peer_for_tx.capacity();
+        assert!(peak > SHRINK_MIN_CAPACITY * SHRINK_CAPACITY_FACTOR);
+
+        clock.advance_time(LIVE_TX_RETENTION);
+        tracker.add_transaction(peer, keep);
+        assert_eq!(tracker.sweep_expired(), SHRINK_MIN_CAPACITY * 8);
+        assert_eq!(tracker.tracked_transaction_count(), 1);
+        assert!(
+            tracker.peer_for_tx.capacity() <= SHRINK_MIN_CAPACITY,
+            "capacity {} after the sweep, peak {peak}",
+            tracker.peer_for_tx.capacity()
+        );
+    }
+
     #[test]
     fn acquisition_count_empty() {
         let tracker = LiveTransactionTracker::new();
@@ -464,7 +748,8 @@ mod tests {
     /// `connection_maintenance` acquisition throttle must count ONLY CONNECTs
     /// this node initiated itself, not CONNECTs it is relaying for other peers.
     /// Relayed CONNECTs land in `tx_per_peer` (via `add_transaction`) and are
-    /// held until the op completes or hits the 60s TTL; counting them let a
+    /// held until the op completes, the peer disconnects, or the retention
+    /// sweep drops them; counting them let a
     /// relay-heavy node's own acquisition budget (only `BASE = 3` once at/above
     /// `min_connections`) be consumed by other peers' traffic, stalling its
     /// growth flat just above `min_connections`.

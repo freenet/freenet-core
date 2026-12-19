@@ -259,15 +259,16 @@ impl P2pConnManager {
                         //     earlier `pending_op_results[tx]` waiter that needs
                         //     waking.
                         // Skip when no waiter is present (e.g. cancelled-driver
-                        // teardown races) — registering with nothing to wake would
-                        // leak a live_tx_tracker entry until the peer disconnects.
+                        // teardown races): registering with nothing to wake would
+                        // hold a live_tx_tracker entry until the peer disconnects
+                        // or the tracker's retention sweep drops it (#4565).
                         // Same-peer duplicates (e.g. CONNECT's parallel
-                        // `Ring::initiate_connect` registration) are tolerated by
-                        // `remove_finished_transaction`'s per-peer `retain`. Cross-
-                        // peer rebinds (same tx forwarded to two peers in turn) leave
-                        // a stale entry on the earlier peer until that peer
-                        // disconnects — a known limitation documented in
-                        // `LiveTransactionTracker::add_transaction`'s rustdoc.
+                        // `Ring::initiate_connect` registration) collapse into one
+                        // entry, since the per-peer index is keyed by transaction.
+                        // Cross-peer rebinds (same tx forwarded to two peers in
+                        // turn) leave a stale entry on the earlier peer until that
+                        // peer disconnects or the sweep drops it, as documented in
+                        // `LiveTransactionTracker::add_transaction`.
                         let tx = *msg.id();
                         // Do not register unrelated peers receiving a
                         // fire-and-forget `ConnectMsg::Rejected` in

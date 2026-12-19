@@ -90,6 +90,11 @@ pub const DEFAULT_GATEWAY_PORT: u16 = 31337;
 /// How long an operation (GET, PUT, SUBSCRIBE, etc.) can run before timing out.
 pub(crate) const OPERATION_TTL: Duration = Duration::from_secs(60);
 
+/// The OpManager GC stops waiting for an op still in `under_progress` once it
+/// is this many `OPERATION_TTL`s old. `ring::live_tx::LIVE_TX_RETENTION` is
+/// asserted to stay above it.
+pub(crate) const UNDER_PROGRESS_TTL_MULTIPLIER: u64 = 5;
+
 /// Current version of the crate.
 pub(crate) const PCK_VERSION: &str = env!("CARGO_PKG_VERSION");
 

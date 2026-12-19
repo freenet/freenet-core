@@ -762,6 +762,14 @@ pub(crate) struct RouterSnapshotInfo {
     /// hosts, so this should read 0. Per-node current gauge, populated by
     /// `Ring` on the snapshot cadence.
     pub in_use_unhosted_contracts: Option<u64>,
+    /// Transactions held by the live transaction tracker (its reverse
+    /// index). Every outbound message registers one; completion, a peer
+    /// disconnect, or the retention sweep removes it. Per-node current
+    /// gauge, populated by `Ring` on the snapshot cadence (#4565).
+    pub live_tx_tracked_transactions: Option<u64>,
+    /// Transactions the live tracker's retention sweep has dropped since
+    /// start: ones sent but never completed. Cumulative counter (#4565).
+    pub live_tx_swept_total: Option<u64>,
     /// Relayed SUBSCRIBEs that registered no downstream subscriber, by cause,
     /// at most one per request: the contract-handler lane was overloaded, the
     /// node could not host the contract (state or code missing or
@@ -4310,6 +4318,8 @@ impl Router {
             notifications_no_local_subscriber: None,
             phantom_in_use_contracts: None,
             in_use_unhosted_contracts: None,
+            live_tx_tracked_transactions: None,
+            live_tx_swept_total: None,
             subscribe_unadmitted_overload_total: None,
             subscribe_unadmitted_cannot_host_total: None,
             subscribe_unadmitted_evicted_total: None,
