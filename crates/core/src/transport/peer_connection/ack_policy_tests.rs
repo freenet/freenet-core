@@ -2,7 +2,10 @@
 //! cancellation-safe `recv()` timers (#5795).
 //!
 //! All tests run on a paused tokio clock with `RealTime`, so the keepalive
-//! task is live (as in production) and timing is deterministic.
+//! task is live (as in production) and timing is deterministic. The
+//! `quic_send` and `quic_data` rigs pause it too ([`frozen_single`]), but
+//! there nothing advances it: a tokio timer or timeout in those tests never
+//! fires, so they bound waits in turns or on the path's `VirtualTime`.
 
 use aes_gcm::KeyInit;
 use bytes::Bytes;
@@ -202,6 +205,11 @@ fn single(remote_version: Option<(u8, u8, u16)>) -> End {
 /// counting the bytes UDP carried saw them twice (#6804). Paused, the clock
 /// only moves when the runtime has nothing to run, which `drive`'s loop never
 /// allows. Call it inside the runtime, once per test.
+///
+/// The flip side: no tokio timer or timeout fires in such a test (a
+/// `tokio::time::timeout`, `claim_or_wait`'s limit, a `RealTime` sleep).
+/// Bound a wait in turns or on the path's `VirtualTime` instead, or a
+/// regression hangs until `bounded`'s real-time watchdog.
 fn frozen_single() -> End {
     tokio::time::pause();
     single(CAPABLE)
