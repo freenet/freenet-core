@@ -724,12 +724,13 @@ const LOCAL_FILE_PERMISSIONS: &str =
 fn log_contents(home_rewritten: bool) -> &'static str {
     if home_rewritten {
         "they include peer IP addresses, peer ids, contract keys and file paths; your \
-         home directory is shown as ~ and user names under /home, /Users and \
-         C:\\Users as <user>, other paths are sent as they are"
+         home directory is shown as ~, user names in home and profile directories \
+         (/home, /Users, /media, C:\\Users) and your own user name as <user>, other \
+         paths are sent as they are"
     } else {
         "they include peer IP addresses, peer ids, contract keys and file paths; user \
-         names under /home, /Users and C:\\Users are shown as <user>, other paths may \
-         contain your user name"
+         names in home and profile directories (/home, /Users, /media, C:\\Users) are \
+         shown as <user>, other paths may contain your user name"
     }
 }
 
@@ -891,32 +892,198 @@ fn replace_at_boundary(
     out
 }
 
-/// The directories whose next segment is a user name, lower-cased. The
-/// Windows one matches at any escaping depth (`\Users\`, `\\Users\\`,
-/// `\\\\Users\\\\`): it is found inside each, and the separator run after it
-/// is skipped.
-const USER_DIR_PREFIXES: &[&str] = &["/home/", "/users/", "\\users\\"];
+/// How a user name after a [`USER_DIRS`] prefix ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NameKind {
+    /// A Unix login name: no spaces, ends at any path boundary
+    /// ([`segment_len`]).
+    Login,
+    /// A macOS or Windows profile name, which can contain spaces: runs to
+    /// the next separator ([`profile_len`]).
+    Profile,
+}
 
-/// Profile directories under `/Users` and `C:\Users` that belong to no one.
-const SHARED_PROFILE_NAMES: &[&str] = &["shared", "public", "default", "default user", "all users"];
+/// Where a [`USER_DIRS`] prefix counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Anchor {
+    /// Anywhere, including deeper in a path (`/var/home/x`, `D:\Users\x`).
+    Anywhere,
+    /// Only where it starts an absolute path, or follows a root known to
+    /// hold user directories ([`follows_user_dir_root`]), so a URL's
+    /// `/users/` or `/media/` is left alone.
+    PathStart,
+}
 
-/// Replaces the user-name segment after any [`USER_DIR_PREFIXES`] entry with
+/// Which shared profile names a [`USER_DIRS`] entry exempts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shared {
+    /// None: every name is an account.
+    None,
+    /// `C:\Users`, or `/Users` (macOS) unless a drive letter precedes it.
+    Users,
+    /// `C:\Documents and Settings`.
+    DocumentsAndSettings,
+}
+
+/// A directory whose next path segment is a user name.
+struct UserDir {
+    /// Lower-cased.
+    prefix: &'static str,
+    name: NameKind,
+    anchor: Anchor,
+    shared: Shared,
+}
+
+/// The directories whose next segment is a user name. The Windows ones
+/// match at any escaping depth (`\Users\`, `\\Users\\`, `\\\\Users\\\\`):
+/// each is found inside the others, and the separator run after it is
+/// skipped. The `\/` entries are JSON with escaped slashes.
+const USER_DIRS: &[UserDir] = &[
+    UserDir {
+        prefix: "/home/",
+        name: NameKind::Login,
+        anchor: Anchor::Anywhere,
+        shared: Shared::None,
+    },
+    UserDir {
+        prefix: "\\/home\\/",
+        name: NameKind::Login,
+        anchor: Anchor::Anywhere,
+        shared: Shared::None,
+    },
+    UserDir {
+        prefix: "/media/",
+        name: NameKind::Login,
+        anchor: Anchor::PathStart,
+        shared: Shared::None,
+    },
+    UserDir {
+        prefix: "\\/media\\/",
+        name: NameKind::Login,
+        anchor: Anchor::PathStart,
+        shared: Shared::None,
+    },
+    UserDir {
+        prefix: "/users/",
+        name: NameKind::Profile,
+        anchor: Anchor::PathStart,
+        shared: Shared::Users,
+    },
+    UserDir {
+        prefix: "\\/users\\/",
+        name: NameKind::Profile,
+        anchor: Anchor::PathStart,
+        shared: Shared::Users,
+    },
+    UserDir {
+        prefix: "\\users\\",
+        name: NameKind::Profile,
+        anchor: Anchor::Anywhere,
+        shared: Shared::Users,
+    },
+    UserDir {
+        prefix: "\\documents and settings\\",
+        name: NameKind::Profile,
+        anchor: Anchor::Anywhere,
+        shared: Shared::DocumentsAndSettings,
+    },
+    UserDir {
+        prefix: "/documents and settings/",
+        name: NameKind::Profile,
+        anchor: Anchor::Anywhere,
+        shared: Shared::DocumentsAndSettings,
+    },
+    UserDir {
+        prefix: "\\docume~1\\",
+        name: NameKind::Profile,
+        anchor: Anchor::Anywhere,
+        shared: Shared::DocumentsAndSettings,
+    },
+];
+
+/// Profiles under `C:\Users` that Windows owns. An account with one of these
+/// names gets a different folder (`Public.HOST`), so the whole name is never
+/// a person's.
+const WINDOWS_SHARED_PROFILES: &[&str] = &["public", "default", "default user", "all users"];
+
+/// The one profile under macOS `/Users` that macOS owns. `Public` and
+/// `Default` there can be real accounts, so they are removed.
+const MACOS_SHARED_PROFILES: &[&str] = &["shared"];
+
+/// Profiles under `C:\Documents and Settings` that Windows owns.
+const XP_SHARED_PROFILES: &[&str] = &[
+    "all users",
+    "default user",
+    "localservice",
+    "networkservice",
+];
+
+/// The shared profile names exempt for `dir` when `before_lower` (the
+/// lower-cased text before the prefix) precedes it.
+fn shared_profiles(dir: &UserDir, before_lower: &str) -> &'static [&'static str] {
+    match dir.shared {
+        Shared::None => &[],
+        Shared::DocumentsAndSettings => XP_SHARED_PROFILES,
+        Shared::Users if dir.prefix.starts_with('\\') && !dir.prefix.starts_with("\\/") => {
+            WINDOWS_SHARED_PROFILES
+        }
+        Shared::Users if ends_with_drive(before_lower) => WINDOWS_SHARED_PROFILES,
+        Shared::Users => MACOS_SHARED_PROFILES,
+    }
+}
+
+/// Whether `before` ends with a drive letter and colon (`C:`).
+fn ends_with_drive(before: &str) -> bool {
+    let bytes = before.as_bytes();
+    bytes.len() >= 2
+        && bytes[bytes.len() - 1] == b':'
+        && bytes[bytes.len() - 2].is_ascii_alphabetic()
+        && (bytes.len() == 2 || !bytes[bytes.len() - 3].is_ascii_alphanumeric())
+}
+
+/// Whether lower-cased `before` ends with a root that holds user
+/// directories below it, though it is not where a path starts: a `file://`
+/// URL, a WSL drive mount (`/mnt/c`), the macOS data volume, a mounted
+/// macOS volume (`/Volumes/Macintosh HD`), or `/run` (`/run/media/<user>`),
+/// each possibly with escaped slashes.
+fn follows_user_dir_root(before_lower: &str) -> bool {
+    let before = before_lower.replace("\\/", "/");
+    if ["file://", "/run", "/system/volumes/data"]
+        .iter()
+        .any(|root| before.ends_with(root))
+    {
+        return true;
+    }
+    if let Some(drive) = before.strip_suffix(|c: char| c.is_ascii_alphabetic()) {
+        if drive.ends_with("/mnt/") {
+            return true;
+        }
+    }
+    before.rfind("/volumes/").is_some_and(|at| {
+        !before[at + "/volumes/".len()..].is_empty()
+            && !before[at + "/volumes/".len()..].contains('/')
+    })
+}
+
+/// Replaces the user-name segment after any [`USER_DIRS`] entry with
 /// `<user>`, whoever's it is (the node may run as another account than the
-/// one sending the report), matching the prefix case-insensitively. `/users/`
-/// counts only where it starts an absolute path, so a URL's `/users/` is
-/// left alone; [`SHARED_PROFILE_NAMES`] are kept. One pass: each prefix's
-/// next hit is cached and only searched again once the scan passes it.
+/// one sending the report), matching the prefix case-insensitively. A
+/// [`Anchor::PathStart`] entry counts only where it starts an absolute path
+/// or follows a [`follows_user_dir_root`] root, so a URL's `/users/` is left
+/// alone; the names [`shared_profiles`] exempts are kept. One pass: each
+/// prefix's next hit is cached and only searched again once the scan passes
+/// it.
 fn scrub_user_segments(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let find_from = |prefix: &str, from: usize| lower[from..].find(prefix).map(|i| from + i);
-    let mut next: Vec<Option<usize>> = USER_DIR_PREFIXES.iter().map(|p| find_from(p, 0)).collect();
+    let mut next: Vec<Option<usize>> = USER_DIRS.iter().map(|d| find_from(d.prefix, 0)).collect();
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
     let mut scan = 0;
     loop {
-        for (hit, prefix) in next.iter_mut().zip(USER_DIR_PREFIXES) {
+        for (hit, dir) in next.iter_mut().zip(USER_DIRS) {
             if hit.is_some_and(|at| at < scan) {
-                *hit = find_from(prefix, scan);
+                *hit = find_from(dir.prefix, scan);
             }
         }
         let Some((index, at)) = next
@@ -927,30 +1094,27 @@ fn scrub_user_segments(text: &str) -> String {
         else {
             break;
         };
-        let prefix = USER_DIR_PREFIXES[index];
+        let dir = &USER_DIRS[index];
         // Past the prefix, and past any further separators (escaping).
         let name_start = at
-            + prefix.len()
-            + text[at + prefix.len()..]
+            + dir.prefix.len()
+            + text[at + dir.prefix.len()..]
                 .find(|c| c != '\\' && c != '/')
-                .unwrap_or(text.len() - at - prefix.len());
+                .unwrap_or(text.len() - at - dir.prefix.len());
         scan = at + 1;
-        if prefix == "/users/" && !starts_path(&text[..at]) {
+        if dir.anchor == Anchor::PathStart
+            && !starts_path(&text[..at])
+            && !follows_user_dir_root(&lower[..at])
+        {
             continue;
         }
-        // Linux user names have no spaces; macOS and Windows profile names
-        // can ("John Smith"), so there the name runs to the next separator.
-        let name_len = if prefix == "/home/" {
-            segment_len(&text[name_start..])
-        } else {
-            profile_len(&text[name_start..], path_opener(&text[..at]))
+        let name_len = match dir.name {
+            NameKind::Login => segment_len(&text[name_start..]),
+            NameKind::Profile => profile_len(&text[name_start..], path_opener(&text[..at])),
         };
         // Only a whole name is a shared profile: "Public Jones" is a user.
         let name = &lower[name_start..name_start + name_len];
-        // Shared profiles exist only under `/Users` and `C:\Users`; under
-        // `/home/` every name is an account.
-        let shared = prefix != "/home/" && SHARED_PROFILE_NAMES.contains(&name);
-        if shared || name_len == 0 {
+        if name_len == 0 || shared_profiles(dir, &lower[..at]).contains(&name) {
             continue;
         }
         out.push_str(&text[copied..name_start]);
@@ -959,6 +1123,185 @@ fn scrub_user_segments(text: &str) -> String {
         scan = copied;
     }
     out.push_str(&text[copied..]);
+    out
+}
+
+/// Percent-encoded user directories (`%2Fhome%2F`, `%5CUsers%5C`), lower-
+/// cased. A name there has no raw spaces (`%20`), so it ends at the next
+/// encoded separator or quote, or at a raw boundary or URL delimiter.
+const PERCENT_USER_DIRS: &[&str] = &[
+    "%2fhome%2f",
+    "%2fmedia%2f",
+    "%2fusers%2f",
+    "%5cusers%5c",
+    "%5cdocuments%20and%20settings%5c",
+];
+
+/// Replaces the user name after any [`PERCENT_USER_DIRS`] entry with
+/// `<user>`. Shared profile names are exempt as in [`scrub_user_segments`].
+fn scrub_percent_encoded(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut scan = 0;
+    while let Some((prefix, at)) = PERCENT_USER_DIRS
+        .iter()
+        .filter_map(|p| lower[scan..].find(p).map(|i| (*p, scan + i)))
+        .min_by_key(|&(_, at)| at)
+    {
+        let mut name_start = at + prefix.len();
+        while lower[name_start..].starts_with("%2f") || lower[name_start..].starts_with("%5c") {
+            name_start += 3;
+        }
+        let rest = &lower[name_start..];
+        let name_len = ["%2f", "%5c", "%22"]
+            .iter()
+            .filter_map(|stop| rest.find(stop))
+            .chain(rest.find(|c: char| is_path_boundary(c) || matches!(c, '&' | '?' | '#')))
+            .min()
+            .unwrap_or(rest.len());
+        scan = at + 1;
+        let name = rest[..name_len].replace("%20", " ");
+        let shared: &[&str] = match prefix {
+            "%5cusers%5c" => WINDOWS_SHARED_PROFILES,
+            "%2fusers%2f" if lower[..at].ends_with("%3a") => WINDOWS_SHARED_PROFILES,
+            "%2fusers%2f" => MACOS_SHARED_PROFILES,
+            "%5cdocuments%20and%20settings%5c" => XP_SHARED_PROFILES,
+            _ => &[],
+        };
+        if name_len == 0 || shared.contains(&name.as_str()) {
+            continue;
+        }
+        out.push_str(&text[copied..name_start]);
+        out.push_str("<user>");
+        copied = name_start + name_len;
+        scan = copied;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// Replaces `bob` in `~bob/...`, another account's home spelled with a
+/// tilde, with `<user>`. Only where the `~` starts a path and the name
+/// starts with a letter and is followed by a separator, so `~/x`, `~5/10`
+/// and an 8.3 name's `~1\` are left alone.
+fn scrub_tilde_users(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (at, _) in text.match_indices('~') {
+        if at < copied || !starts_path(&text[..at]) {
+            continue;
+        }
+        let rest = &text[at + 1..];
+        if !rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        let len = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+            .unwrap_or(rest.len());
+        if !rest[len..].starts_with(['/', '\\']) {
+            continue;
+        }
+        out.push_str(&text[copied..=at]);
+        out.push_str("<user>");
+        copied = at + 1 + len;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// Account names too generic to remove from text: a service account named
+/// `freenet` or `root` would otherwise blank words in every log line, and
+/// these names identify no one.
+const GENERIC_ACCOUNT_NAMES: &[&str] = &[
+    "admin",
+    "administrator",
+    "app",
+    "centos",
+    "daemon",
+    "data",
+    "debian",
+    "default",
+    "docker",
+    "fedora",
+    "freenet",
+    "guest",
+    "home",
+    "local",
+    "localservice",
+    "networkservice",
+    "node",
+    "nobody",
+    "owner",
+    "pi",
+    "public",
+    "root",
+    "runner",
+    "service",
+    "shared",
+    "system",
+    "systemprofile",
+    "test",
+    "ubuntu",
+    "user",
+    "users",
+    "vagrant",
+    "www",
+];
+
+/// This user's names as `homes` spell them: each usable home's last
+/// component, when it is at least three characters, not all digits and not
+/// [`GENERIC_ACCOUNT_NAMES`].
+fn own_names(homes: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = homes
+        .iter()
+        .filter_map(|home| usable_home(home))
+        .filter_map(|home| home.rsplit(['/', '\\']).next())
+        .map(str::to_ascii_lowercase)
+        .filter(|name| {
+            name.chars().count() >= 3
+                && !name.chars().all(|c| c.is_ascii_digit())
+                && !GENERIC_ACCOUNT_NAMES.contains(&name.as_str())
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Whether `c` can continue a word that a name is matched against: a
+/// letter, digit or `_`. A `-` or `.` ends one, so `alice-laptop` names
+/// `alice`.
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Replaces each of `names` (lower-cased) where it appears as a whole word,
+/// ASCII case-insensitively, with `<user>`: this user's name outside a
+/// path, as in `running as alice`.
+fn scrub_own_names(text: &str, names: &[String]) -> String {
+    let mut out = text.to_string();
+    for name in names {
+        let lower = out.to_ascii_lowercase();
+        let mut next = String::with_capacity(out.len());
+        let mut copied = 0;
+        for (at, _) in lower.match_indices(name.as_str()) {
+            let end = at + name.len();
+            let before_ok = out[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_word_char(c));
+            let after_ok = out[end..].chars().next().is_none_or(|c| !is_word_char(c));
+            if at < copied || !before_ok || !after_ok {
+                continue;
+            }
+            next.push_str(&out[copied..at]);
+            next.push_str("<user>");
+            copied = end;
+        }
+        next.push_str(&out[copied..]);
+        out = next;
+    }
     out
 }
 
@@ -1009,7 +1352,9 @@ fn profile_len(text: &str, opener: Option<char>) -> usize {
 /// in the spellings a log can carry it (as is, `\` doubled, `/` separators;
 /// case-insensitively for a Windows path), longest first so a home that is
 /// a prefix of another spelling cannot split it; then any other user's
-/// name under [`USER_DIR_PREFIXES`] becomes `<user>`.
+/// name under [`USER_DIRS`] (also percent-encoded, and as `~name/`) becomes
+/// `<user>`, and so does this user's own name ([`own_names`]) wherever it
+/// is a whole word.
 fn scrub_paths(text: &str, homes: &[String]) -> String {
     let mut spellings: Vec<(String, bool, bool)> = Vec::new();
     for home in homes.iter().filter_map(|home| usable_home(home)) {
@@ -1026,7 +1371,8 @@ fn scrub_paths(text: &str, homes: &[String]) -> String {
     for (spelling, windows, profile) in spellings {
         out = replace_at_boundary(&out, &spelling, "~", windows, profile);
     }
-    scrub_user_segments(&out)
+    let out = scrub_tilde_users(&scrub_percent_encoded(&scrub_user_segments(&out)));
+    scrub_own_names(&out, &own_names(homes))
 }
 
 /// Whether `home`'s last component sits directly under a `Users`
@@ -3179,14 +3525,156 @@ stack backtrace:
     }
 
     /// Under `/home/` a shared profile's name is an ordinary account name.
+    /// Since #6811 the exemption is per system: `Public` under macOS
+    /// `/Users` and `Shared` under `C:\Users` are accounts too.
     #[test]
     fn shared_profile_names_are_scrubbed_under_home() {
         assert_eq!(
             scrub_paths("a /home/public/x b /home/shared/y c /home/default", &[]),
             "a /home/<user>/x b /home/<user>/y c /home/<user>"
         );
-        let kept = "a /Users/Public/x b C:\\Users\\Public\\y c C:\\\\Users\\\\Shared\\\\z";
+        let kept = "a /Users/Shared/x b C:\\Users\\Public\\y c C:\\\\Users\\\\Default\\\\z";
         assert_eq!(scrub_paths(kept, &[]), kept);
+        assert_eq!(
+            scrub_paths("a /Users/Public/x c C:\\\\Users\\\\Shared\\\\z", &[]),
+            "a /Users/<user>/x c C:\\\\Users\\\\<user>\\\\z"
+        );
+    }
+
+    /// #6811: user names in path forms the first scrub missed. Each row is
+    /// (input, expected); no home is passed, so only the generic rules act.
+    #[test]
+    fn user_names_in_every_known_path_form_are_removed() {
+        let cases: &[(&str, &str)] = &[
+            // `/Users/` behind another path root.
+            ("a /mnt/c/Users/bob/x", "a /mnt/c/Users/<user>/x"),
+            ("a /mnt/D/users/Bob Smith/x", "a /mnt/D/users/<user>/x"),
+            ("a file:///Users/bob/x", "a file:///Users/<user>/x"),
+            ("a FILE:///users/bob", "a FILE:///users/<user>"),
+            ("a file:///C:/Users/bob/x", "a file:///C:/Users/<user>/x"),
+            (
+                "a /System/Volumes/Data/Users/bob/x",
+                "a /System/Volumes/Data/Users/<user>/x",
+            ),
+            (
+                "a /Volumes/Macintosh HD/Users/bob/x",
+                "a /Volumes/Macintosh HD/Users/<user>/x",
+            ),
+            (r"a C:/Users/bob/x", r"a C:/Users/<user>/x"),
+            // Removable media.
+            ("a /media/bob/usb/x", "a /media/<user>/usb/x"),
+            ("a /run/media/bob/usb/x", "a /run/media/<user>/usb/x"),
+            ("a '/media/bob'", "a '/media/<user>'"),
+            // Pre-Vista profiles, and their 8.3 short name.
+            (
+                r"a C:\Documents and Settings\Bob Smith\x",
+                r"a C:\Documents and Settings\<user>\x",
+            ),
+            (
+                r#"a "C:\\Documents and Settings\\bob\\x""#,
+                r#"a "C:\\Documents and Settings\\<user>\\x""#,
+            ),
+            (r"a C:\DOCUME~1\bob\x", r"a C:\DOCUME~1\<user>\x"),
+            // 8.3 short profile names under Users.
+            (r"a C:\Users\BOBSMI~1\x", r"a C:\Users\<user>\x"),
+            // JSON with escaped slashes.
+            (r#"{"d":"\/home\/bob\/x"}"#, r#"{"d":"\/home\/<user>\/x"}"#),
+            (
+                r#"{"d":"\/Users\/bob\/x"}"#,
+                r#"{"d":"\/Users\/<user>\/x"}"#,
+            ),
+            (
+                r#"{"d":"\/media\/bob\/x"}"#,
+                r#"{"d":"\/media\/<user>\/x"}"#,
+            ),
+            // Percent-encoded.
+            (
+                "a file://%2Fhome%2Fbob%2Fx",
+                "a file://%2Fhome%2F<user>%2Fx",
+            ),
+            (
+                "a ?p=%2FUsers%2FBob%20Smith%2Fx",
+                "a ?p=%2FUsers%2F<user>%2Fx",
+            ),
+            (
+                "a ?p=C%3A%5CUsers%5Cbob%5Cx",
+                "a ?p=C%3A%5CUsers%5C<user>%5Cx",
+            ),
+            ("a ?p=%2fhome%2fbob&q=1", "a ?p=%2fhome%2f<user>&q=1"),
+            ("a file:///Users/Bob%20Smith/x", "a file:///Users/<user>/x"),
+            // Another account's home spelled with a tilde.
+            ("a ~bob/x '~bob/y'", "a ~<user>/x '~<user>/y'"),
+            // Case variants.
+            (
+                "a /HOME/bob/x /USERS/bob/y",
+                "a /HOME/<user>/x /USERS/<user>/y",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(&scrub_paths(input, &[]), expected, "input: {input}");
+            assert_eq!(
+                &scrub_paths(expected, &[]),
+                expected,
+                "not idempotent: {input}"
+            );
+        }
+    }
+
+    /// The new rules leave paths and text that carry no user name alone.
+    #[test]
+    fn paths_without_a_user_name_are_kept() {
+        let kept = [
+            "https://example.com/users/bob",
+            "https://example.com/media/bob.png",
+            "/data/users/bob",
+            "/srv/media/bob",
+            "took ~5/10 s, ~/x stays",
+            "BOBSMI~1 alone",
+            "50%2F100",
+            "C:\\Program Files\\x",
+        ];
+        for text in kept {
+            assert_eq!(scrub_paths(text, &[]), text);
+        }
+    }
+
+    /// Shared profiles are exempt only where the operating system owns that
+    /// name: Public, Default, Default User and All Users under `C:\Users`,
+    /// Shared under macOS `/Users`. Elsewhere the same name can be a real
+    /// account, so it is removed.
+    #[test]
+    fn shared_profile_names_are_kept_only_where_the_system_owns_them() {
+        let kept = r"C:\Users\Public\x C:/Users/Default/x c:\users\All Users\x /Users/Shared/x C:\Documents and Settings\All Users\x";
+        assert_eq!(scrub_paths(kept, &[]), kept);
+        assert_eq!(
+            scrub_paths(
+                r"a /Users/Public/x b /Users/default/y c C:\Users\Shared\z",
+                &[]
+            ),
+            r"a /Users/<user>/x b /Users/<user>/y c C:\Users\<user>\z"
+        );
+    }
+
+    /// This user's own name is removed where it appears outside a path, as
+    /// a whole word, case-insensitively. Generic names are left alone, so a
+    /// service account called `freenet` does not blank every log line.
+    #[test]
+    fn this_users_name_is_removed_outside_paths() {
+        assert_eq!(
+            scrub_paths(
+                "running as alice, user=Alice (alice-laptop) alicex xalice alice_1",
+                &homes("/home/alice")
+            ),
+            "running as <user>, user=<user> (<user>-laptop) alicex xalice alice_1"
+        );
+        assert_eq!(
+            scrub_paths(r"owner JSmith ok", &homes(r"C:\Users\JSmith")),
+            "owner <user> ok"
+        );
+        for generic in ["/var/lib/freenet", "/root", "/home/ubuntu", "/home/ab"] {
+            let text = "freenet root ubuntu ab";
+            assert_eq!(scrub_paths(text, &homes(generic)), text, "{generic}");
+        }
     }
 
     /// A `/home` home still ends at sentence punctuation and spaces.
