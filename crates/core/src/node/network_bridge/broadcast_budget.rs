@@ -264,6 +264,16 @@ impl ContractBucket {
         }
     }
 
+    /// Whether the small-leg allowance is still repaying anything. A bucket
+    /// that is must be kept, or dropping and recreating it would forgive the
+    /// debt with a fresh burst.
+    fn small_allowance_owed(&self, now: Instant) -> bool {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        self.small_tokens + elapsed * SMALL_LEG_RATE_BYTES_PER_SEC < SMALL_LEG_BURST_BYTES
+    }
+
     fn projected_tokens(&self, now: Instant, rate_bps: f64, burst: f64) -> f64 {
         let elapsed = now
             .saturating_duration_since(self.last_refill)
@@ -352,9 +362,18 @@ impl ContractBucket {
         // newer state) and never forgive any of it: a leg that overshoots its
         // estimate leaves the allowance that far in debt, so the overshoot is
         // repaid at SMALL_LEG_RATE_BYTES_PER_SEC before the next fast leg.
-        let charged = wire_bytes.unwrap_or(0) as f64;
-        self.small_tokens = (self.small_tokens + estimated_bytes as f64 - charged)
+        let charged = wire_bytes.unwrap_or(0);
+        self.small_tokens = (self.small_tokens + estimated_bytes as f64 - charged as f64)
             .clamp(-MAX_DEBT_BYTES, SMALL_LEG_BURST_BYTES);
+        // Bytes beyond SMALL_LEG_BYTES were not small at all (for example a
+        // large state written between admission and send and substituted at
+        // send time): charge them to the main bucket too, so a fast-path leg
+        // can never move large bytes past main-bucket pacing. A leg that stays
+        // within SMALL_LEG_BYTES on the wire leaves the main bucket untouched.
+        let excess = charged.saturating_sub(SMALL_LEG_BYTES);
+        if excess > 0 {
+            self.tokens = (self.tokens - excess as f64).max(-MAX_DEBT_BYTES);
+        }
         std::mem::take(&mut self.has_serialized_waiter)
     }
 
@@ -745,7 +764,7 @@ impl BroadcastBudget {
 
     fn prune(&self, now: Instant, rate: f64, burst: f64) {
         self.buckets.retain(|_, b| {
-            if b.in_flight > 0 || b.fast_in_flight > 0 {
+            if b.in_flight > 0 || b.fast_in_flight > 0 || b.small_allowance_owed(now) {
                 return true;
             }
             let elapsed = now.saturating_duration_since(b.last_refill).as_secs_f64();
@@ -755,7 +774,7 @@ impl BroadcastBudget {
     }
 
     /// Batch-evict up to `count` idle (`in_flight == 0`) non-indebted
-    /// (`projected >= 0.0`) buckets with the highest projected tokens,
+    /// (`projected >= 0.0`, small allowance fully repaid) buckets with the highest projected tokens,
     /// preserving all indebted and in-flight contracts.
     fn evict_idle_positive_batch(&self, now: Instant, rate: f64, burst: f64, count: usize) {
         let mut candidates: Vec<(ContractInstanceId, f64)> = self
@@ -763,7 +782,7 @@ impl BroadcastBudget {
             .iter()
             .filter_map(|entry| {
                 let b = entry.value();
-                if b.in_flight > 0 || b.fast_in_flight > 0 {
+                if b.in_flight > 0 || b.fast_in_flight > 0 || b.small_allowance_owed(now) {
                     return None;
                 }
                 let projected = b.projected_tokens(now, rate, burst);
@@ -783,6 +802,7 @@ impl BroadcastBudget {
             self.buckets.remove_if(&cid, |_, b| {
                 b.in_flight == 0
                     && b.fast_in_flight == 0
+                    && !b.small_allowance_owed(now)
                     && b.projected_tokens(now, rate, burst) >= 0.0
             });
         }
@@ -1447,10 +1467,10 @@ mod tests {
             );
             assert!(
                 matches!(
-                    budget.try_acquire(&c, 8, &ns, &nl),
+                    budget.try_acquire(&c, PROBE, &ns, &nl),
                     BudgetDecision::Ready(_)
                 ),
-                "cap {cap:?}: try_acquire must admit a follow-up tombstone once debt clears"
+                "cap {cap:?}: try_acquire must admit a follow-up main-bucket leg once debt clears"
             );
         }
         assert_clears(Some(1_000_000), MAX_DEBT_BYTES / 20_000.0);
@@ -1909,8 +1929,10 @@ mod tests {
     /// list, or a newer stored state substituted at send time) is charged in
     /// full and never forgiven: the next fast-path leg waits until the whole
     /// overshoot is repaid at `SMALL_LEG_RATE_BYTES_PER_SEC`. The main bucket
-    /// is untouched. FALSIFY: clamp `small_tokens` at `-SMALL_LEG_BURST_BYTES`
-    /// in `finish_fast_path` and the next leg goes out after ~256 s.
+    /// is untouched (1 MiB of wire also charges its excess over
+    /// `SMALL_LEG_BYTES` to the main bucket; see the assertion). FALSIFY: clamp
+    /// `small_tokens` at `-SMALL_LEG_BURST_BYTES` in `finish_fast_path` and the
+    /// next leg goes out after ~128 s.
     #[test]
     fn fast_path_wire_overshoot_is_charged_in_full() {
         let (budget, clock, _rate) = capped_100kbps();
@@ -1927,6 +1949,7 @@ mod tests {
                 panic!("8-byte leg must take the fast path")
             }
         }
+        // Main is already at the -50 MiB floor, so the excess charge is clamped.
         assert_eq!(budget.tokens_for_test(&c).unwrap(), main_before);
         // Allowance is now 64 KiB - 1 MiB; an 8-byte leg needs it back at +8.
         let repay = Duration::from_secs_f64(
@@ -2008,5 +2031,89 @@ mod tests {
             !send_leg(&budget, &cid_u32(700_001), PROBE),
             "large legs stay deferred on the indebted overflow bucket"
         );
+    }
+
+    /// #6841 review: wire bytes of a fast-path leg beyond `SMALL_LEG_BYTES`
+    /// (for example a large state substituted at send time) are charged to
+    /// the main bucket as well, so a fast leg cannot move large bytes past
+    /// main-bucket pacing; a leg within `SMALL_LEG_BYTES` leaves it untouched.
+    /// FALSIFY: drop the excess charge in `finish_fast_path` and the main
+    /// tokens do not move.
+    #[test]
+    fn fast_path_excess_over_small_leg_is_charged_to_main_bucket() {
+        let (budget, _clock, _rate) = capped_100kbps();
+        let c = cid(0x46);
+        assert!(send_leg(&budget, &c, 15_000_000));
+        let main_before = budget.tokens_for_test(&c).unwrap();
+        let (ns, nl) = notifies();
+        match budget.try_acquire(&c, 8, &ns, &nl) {
+            BudgetDecision::Ready(claim) => claim.commit_wire_bytes(SMALL_LEG_BYTES),
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("8-byte leg must take the fast path")
+            }
+        }
+        assert_eq!(budget.tokens_for_test(&c).unwrap(), main_before);
+        let big = 3_000_000;
+        match budget.try_acquire(&c, 8, &ns, &nl) {
+            BudgetDecision::Ready(claim) => claim.commit_wire_bytes(big),
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("allowance still positive: fast path")
+            }
+        }
+        let main_after = budget.tokens_for_test(&c).unwrap();
+        assert!(
+            (main_before - main_after - (big - SMALL_LEG_BYTES) as f64).abs() < 1.0,
+            "excess must be charged to main: before {main_before}, after {main_after}"
+        );
+    }
+
+    /// #6841 review: a bucket whose small allowance is still repaying an
+    /// overshoot survives `prune` even after its main bucket has refilled, so
+    /// table maintenance cannot forgive the debt with a fresh burst. Also
+    /// checks the allowance-short `wake_in` is the small refill, not the main.
+    #[test]
+    fn small_allowance_debt_survives_prune_and_sets_wake_in() {
+        let clock = SharedMockTimeSource::new();
+        let budget = Arc::new(BroadcastBudget::with_limits(
+            Arc::new(clock.clone()),
+            4096.0,
+            8192.0,
+        ));
+        let c = cid(0x47);
+        // 8 KiB of main debt, then spend the small allowance on fast legs.
+        assert!(send_leg(&budget, &c, 16 * 1024));
+        let (ns, nl) = notifies();
+        match budget.try_acquire(&c, 8, &ns, &nl) {
+            BudgetDecision::Ready(claim) => claim.commit_wire_bytes(SMALL_LEG_BYTES),
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("fast path")
+            }
+        }
+        // Drain the allowance below an 8-byte leg.
+        while send_leg(&budget, &c, SMALL_LEG_BYTES) {}
+        let (now, rate, burst) = budget.snapshot();
+        match budget.check_ready_at(&c, SMALL_LEG_BYTES, now, rate, burst) {
+            BudgetCheck::Deferred { wake_in, .. } => assert!(
+                wake_in <= MAX_WAKE_POLL_INTERVAL,
+                "allowance-short wake must be bounded: {wake_in:?}"
+            ),
+            BudgetCheck::Ready | BudgetCheck::InFlightSerialized => {
+                panic!("allowance is spent: must defer")
+            }
+        }
+        // Main refills to its burst (8 KiB debt + 8 KiB burst at 4096 B/s =
+        // 4 s); the small allowance (64 KiB at 512 B/s) is still owed.
+        clock.advance_time(Duration::from_secs(10));
+        let (now, rate, burst) = budget.snapshot();
+        budget.prune(now, rate, burst);
+        assert!(
+            budget.tokens_for_test(&c).is_some(),
+            "prune must keep a bucket whose small allowance is still owed"
+        );
+        // Fully repaid: now it may go.
+        clock.advance_time(Duration::from_secs(200));
+        let (now, rate, burst) = budget.snapshot();
+        budget.prune(now, rate, burst);
+        assert!(budget.tokens_for_test(&c).is_none());
     }
 }

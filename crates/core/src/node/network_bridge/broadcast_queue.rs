@@ -1361,6 +1361,13 @@ mod queue {
                     BudgetCheck::InFlightSerialized => {
                         // Woken when the probing leg's BudgetClaim commits or drops.
                         blocked = true;
+                        if estimated_bytes <= SMALL_LEG_BYTES {
+                            // Possibly a small leg serialized behind a #6841
+                            // fast-path leg: do not let it hide the contract's
+                            // larger legs, which must still be checked (and
+                            // get their own debt wake timer) in this scan.
+                            continue;
+                        }
                         let entry_min = skipped_contracts
                             .get_or_insert_with(HashMap::new)
                             .entry(*key.0.id())
