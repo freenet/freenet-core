@@ -1,9 +1,99 @@
+//! Nine tests here (those whose spawned task sends on a timer) run on a paused
+//! tokio clock (`start_paused = true`) and wait with [`woken_before`] rather
+//! than `timeout`.
+//!
+//! On the real clock, a stall of the test thread longer than the receive
+//! timeout (a loaded machine) let the timeout fire before the sender's next
+//! send and end the receive loop early (#6803). On the paused clock time only
+//! moves when every task is waiting, so load cannot fire a timeout.
+//!
+//! `woken_before` is what keeps the lost-wakeup check: see its doc.
+
 use super::*;
 use crate::config::GlobalExecutor;
 use futures::stream::StreamExt;
 use std::future::Future;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, sleep, timeout};
+
+/// Raised by [`woken_before`] when the wait was not woken before its limit.
+#[derive(Debug)]
+struct NotWoken;
+
+/// `timeout`, except that a result found only when the limit fires counts as
+/// not woken. Use it on a paused clock.
+///
+/// `timeout` polls the inner future again when its deadline fires, before
+/// checking the deadline. A stream that lost its waker is therefore still
+/// polled once the deadline passes, finds the message the sender has queued
+/// by then, and `timeout` returns it as `Ok`: the lost wakeup goes unseen.
+/// On a paused clock a stream that keeps its waker returns at the virtual
+/// instant the message is sent, and one that lost it only at the limit, so
+/// comparing the virtual time elapsed against the limit tells them apart
+/// exactly.
+///
+/// A result found only at the limit is dropped, not returned: tests that
+/// tolerate a `NotWoken` and count what they received rely on that, since
+/// the dropped message is what makes their count fall short.
+async fn woken_before<F: Future>(limit: Duration, fut: F) -> Result<F::Output, NotWoken> {
+    let start = tokio::time::Instant::now();
+    let out = timeout(limit, fut).await.map_err(|_| NotWoken)?;
+    if start.elapsed() >= limit {
+        return Err(NotWoken);
+    }
+    Ok(out)
+}
+
+/// `woken_before` returns what a woken wait yields, and counts a result found
+/// only when the limit fires as not woken: the lost wakeup that plain
+/// `timeout` hands back as `Ok`.
+#[tokio::test(start_paused = true)]
+async fn woken_before_tells_a_wakeup_from_a_rescue_at_the_limit() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const LIMIT: Duration = Duration::from_millis(100);
+
+    // Woken: the send wakes the receiver at 50 ms.
+    let (tx, mut rx) = mpsc::channel::<u8>(1);
+    GlobalExecutor::spawn(async move {
+        sleep(Duration::from_millis(50)).await;
+        tx.send(1).await.unwrap();
+    });
+    assert_eq!(woken_before(LIMIT, rx.recv()).await.unwrap(), Some(1));
+
+    // Rescued: a value ready at 50 ms behind a future that never registers its
+    // waker, so only the limit's own timer polls it again.
+    let lost_waker = || {
+        let ready = Arc::new(AtomicBool::new(false));
+        GlobalExecutor::spawn({
+            let ready = ready.clone();
+            async move {
+                sleep(Duration::from_millis(50)).await;
+                ready.store(true, Ordering::SeqCst);
+            }
+        });
+        std::future::poll_fn(move |_cx| {
+            if ready.load(Ordering::SeqCst) {
+                Poll::Ready(7)
+            } else {
+                Poll::Pending
+            }
+        })
+    };
+    assert_eq!(
+        timeout(LIMIT, lost_waker()).await.ok(),
+        Some(7),
+        "premise: plain timeout returns the rescued value"
+    );
+    assert!(woken_before(LIMIT, lost_waker()).await.is_err());
+
+    // Nothing ever arrives.
+    assert!(
+        woken_before(LIMIT, std::future::pending::<()>())
+            .await
+            .is_err()
+    );
+}
 
 /// Mock HandshakeStream for testing that pends forever
 struct MockHandshakeStream;
@@ -82,7 +172,7 @@ impl Stream for MockExecutorReceiverStream {
 }
 
 /// Test PrioritySelectStream with notification arriving after initial poll
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[test_log::test]
 async fn test_priority_select_future_wakeup() {
     let (notif_tx, notif_rx) = mpsc::channel(10);
@@ -115,7 +205,7 @@ async fn test_priority_select_future_wakeup() {
     tokio::pin!(stream);
 
     // Should complete when message arrives (notification has priority over handshake)
-    let result = timeout(Duration::from_millis(200), stream.next()).await;
+    let result = woken_before(Duration::from_millis(200), stream.next()).await;
 
     assert!(
         result.is_ok(),
@@ -352,7 +442,7 @@ async fn test_priority_select_future_rapid_cancellations() {
 /// multiple .next().await calls, unlike the old approach that recreated futures each iteration.
 ///
 /// Enhanced version: sends MULTIPLE messages per channel to verify interleaving and priority.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[test_log::test]
 async fn test_priority_select_event_loop_simulation() {
     use futures::StreamExt;
@@ -432,10 +522,9 @@ async fn test_priority_select_event_loop_simulation() {
     // stream keeps its waker registration across `.next().await` calls; a
     // regression makes iteration 0 hang FOREVER, so any generous bound fails the
     // same way. The previous 50ms bound read like an assertion but only measured
-    // whether the producer task — which sleeps 10ms of REAL time before its first
-    // send — got scheduled promptly, so it failed on a loaded machine while the
-    // behaviour under test was fine. Wall-clock durations are not a
-    // synchronization primitive (`.claude/rules/flaky-tests.md`).
+    // whether the producer task got scheduled promptly, so it failed on a loaded
+    // machine while the behaviour under test was fine. The clock is now paused
+    // (see the module doc), so this bound is virtual time.
     const WAKER_REGISTRATION_HANG_GUARD: Duration = Duration::from_secs(10);
 
     // Simulate event loop: poll stream until we've received all expected messages (3+2+2+1 = 8)
@@ -444,7 +533,7 @@ async fn test_priority_select_event_loop_simulation() {
         tracing::info!("Event loop iteration {}", iteration);
 
         // Poll the SAME stream on each iteration - waker registration is maintained
-        let result = timeout(WAKER_REGISTRATION_HANG_GUARD, stream.as_mut().next()).await;
+        let result = woken_before(WAKER_REGISTRATION_HANG_GUARD, stream.as_mut().next()).await;
         assert!(result.is_ok(), "Iteration {} should complete", iteration);
 
         let event = result.unwrap().expect("Stream should yield value");
@@ -562,12 +651,14 @@ async fn test_priority_select_event_loop_simulation() {
 }
 
 /// Stress test: Multiple concurrent tasks sending messages with random delays
-/// This test verifies that priority ordering is maintained even under concurrent load
-/// with unpredictable timing. Each channel has its own task sending messages at random
-/// intervals, and we verify all messages are received in perfect priority order.
+/// Each channel has its own task sending messages at random intervals, and we
+/// verify every message on every channel is received. It checks counts, not
+/// the order messages came out in. Senders on other channels wake the stream
+/// every few milliseconds, so a lost waker on one channel is only seen when
+/// nothing else is sending.
 ///
 /// Uses seeded RNG for reproducibility - run with 5 different seeds to ensure robustness.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[test_log::test]
 async fn test_priority_select_concurrent_random_stress() {
     test_with_seed(42).await;
@@ -768,7 +859,7 @@ async fn test_with_seed(seed: u64) {
     use futures::StreamExt;
     while received_events.len() < TOTAL_MESSAGES {
         // Poll the SAME stream on each iteration - maintains waker registration
-        let result = timeout(Duration::from_millis(100), stream.as_mut().next()).await;
+        let result = woken_before(Duration::from_millis(100), stream.as_mut().next()).await;
         assert!(result.is_ok(), "Iteration {} timed out", iteration);
 
         // Stream returns None when there are no more events
@@ -997,10 +1088,11 @@ async fn test_with_seed(seed: u64) {
     );
 }
 
-/// Test that verifies waker registration across ALL channels when they're all Pending
-/// This is the critical behavior: when a PrioritySelectStream polls all 8 channels and they
-/// all return Pending, it must register wakers for ALL of them, not just some.
-#[tokio::test]
+/// All channels Pending, then messages sent to several at once: the stream is
+/// woken and returns the highest-priority one. The sender sends without yielding,
+/// so only the waker of the first channel sent to (executor) decides whether
+/// the stream wakes; the others are not each checked here.
+#[tokio::test(start_paused = true)]
 #[test_log::test]
 async fn test_priority_select_all_pending_waker_registration() {
     use futures::StreamExt;
@@ -1082,7 +1174,7 @@ async fn test_priority_select_all_pending_waker_registration() {
     // Poll the stream - it should wake up and return the NOTIFICATION (highest priority)
     // despite all other channels also having messages
     tracing::info!("PrioritySelectStream started, should poll all channels and go Pending");
-    let result = timeout(Duration::from_millis(100), stream.next()).await;
+    let result = woken_before(Duration::from_millis(100), stream.next()).await;
     assert!(
         result.is_ok(),
         "Select should wake up when any message arrives"
@@ -1118,7 +1210,7 @@ async fn test_priority_select_all_pending_waker_registration() {
 /// iteration loses waker registration, causing messages to be missed.
 ///
 /// This test verifies the fix using PrioritySelectStream which maintains waker registration.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[test_log::test]
 async fn test_sparse_messages_reproduce_race() {
     tracing::info!(
@@ -1180,7 +1272,7 @@ async fn test_sparse_messages_reproduce_race() {
             iteration
         );
 
-        match timeout(Duration::from_millis(300), stream.as_mut().next()).await {
+        match woken_before(Duration::from_millis(300), stream.as_mut().next()).await {
             Ok(Some(SelectResult::Notification(Some(_)))) => {
                 received += 1;
                 tracing::info!(
@@ -1217,7 +1309,7 @@ async fn test_sparse_messages_reproduce_race() {
 
 /// Test that stream-based approach doesn't lose messages with sparse arrivals
 /// This reproduces the race condition scenario but with the stream-based fix
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[test_log::test]
 async fn test_stream_no_lost_messages_sparse_arrivals() {
     use tokio_stream::wrappers::ReceiverStream;
@@ -1264,7 +1356,7 @@ async fn test_stream_no_lost_messages_sparse_arrivals() {
     for iteration in 1..=20 {
         tracing::info!("Iteration {}: Calling stream.next().await", iteration);
 
-        let msg = timeout(Duration::from_millis(300), message_stream.next()).await;
+        let msg = woken_before(Duration::from_millis(300), message_stream.next()).await;
 
         match msg {
             Ok(Some(msg)) => {
@@ -1306,7 +1398,7 @@ async fn test_stream_no_lost_messages_sparse_arrivals() {
 
 /// Test that recreating futures on each poll maintains waker registration
 /// This tests the hypothesis for "special" types with async methods
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[test_log::test]
 async fn test_recreating_futures_maintains_waker() {
     tracing::info!("=== Testing that recreating futures on each poll maintains waker ===");
@@ -1374,7 +1466,7 @@ async fn test_recreating_futures_maintains_waker() {
     for iteration in 1..=20 {
         tracing::info!("Iteration {}: Calling stream.next().await", iteration);
 
-        let msg = timeout(Duration::from_millis(300), test_stream.next()).await;
+        let msg = woken_before(Duration::from_millis(300), test_stream.next()).await;
 
         match msg {
             Ok(Some(msg)) => {
@@ -1592,7 +1684,7 @@ async fn test_recreating_futures_with_nested_select() {
 /// Test the critical edge case: messages arrive with very tight timing
 /// This simulates what happens in production when messages arrive rapidly
 /// while the nested select is processing.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[test_log::test]
 async fn test_nested_select_concurrent_arrivals() {
     use futures::StreamExt;
@@ -1704,7 +1796,7 @@ async fn test_nested_select_concurrent_arrivals() {
     // Receive all messages - if wakers are maintained, we should get all 1000
     let mut received = Vec::new();
     for iteration in 0..(MESSAGE_COUNT + 100) {
-        match timeout(Duration::from_millis(100), test_stream.as_mut().next()).await {
+        match woken_before(Duration::from_millis(100), test_stream.as_mut().next()).await {
             Ok(Some(msg)) => {
                 if !msg.contains("closed") {
                     received.push(msg);
@@ -1769,7 +1861,7 @@ async fn test_nested_select_concurrent_arrivals() {
 ///
 /// This test verifies that messages sent AFTER the initial poll are received correctly,
 /// which would fail if wakers were being lost due to future recreation.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[test_log::test]
 async fn test_waker_registration_after_pending_poll() {
     // This test catches the specific bug pattern from issue #2253:
@@ -1815,7 +1907,7 @@ async fn test_waker_registration_after_pending_poll() {
 
     // Poll the stream - should block until the message arrives
     // If wakers are being lost (bug pattern), this would timeout
-    let result = timeout(Duration::from_millis(200), stream.next()).await;
+    let result = woken_before(Duration::from_millis(200), stream.next()).await;
 
     assert!(
         result.is_ok(),
