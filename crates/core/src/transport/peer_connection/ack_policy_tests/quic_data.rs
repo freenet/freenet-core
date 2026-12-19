@@ -704,3 +704,21 @@ fn quic_pre_announcement_budget_refusal_wakes_claim_waiter_with_refused() {
         },
     );
 }
+
+/// The connection's `RealTime` does not move under this rig (#6804): a stall
+/// of the test thread, here a blocking sleep, passes no time on it, so none of
+/// its timers (retransmission, acks, idle) can come due because the machine
+/// is loaded.
+#[test]
+fn the_connections_clock_does_not_move_when_the_test_thread_stalls() {
+    run(
+        "quic-data-frozen-clock",
+        QuicPathLimits::DEFAULT,
+        |rig| async move {
+            let before = rig.e.clock.now_nanos();
+            std::thread::sleep(Duration::from_millis(20));
+            tokio::task::yield_now().await;
+            assert_eq!(rig.e.clock.now_nanos(), before);
+        },
+    );
+}
