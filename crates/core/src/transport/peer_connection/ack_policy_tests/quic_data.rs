@@ -1,8 +1,9 @@
 //! What a QUIC path delivers reaches the connection's `recv` as UDP's messages
 //! do (#5940 e5b-4). A real path on `VirtualTime`, built on the connection's
 //! budget and channels, with a raw test peer on the other end, so a test can send
-//! what a node would not. The connection itself runs on `RealTime`, which barely moves
-//! here, so its idle timers do not fire and an age limit is not reached.
+//! what a node would not. The connection itself runs on `RealTime` with tokio's clock
+//! paused ([`frozen_single`]), so it does not move: its idle timers do not fire and
+//! an age limit is not reached.
 
 use std::time::Duration;
 
@@ -108,7 +109,7 @@ where
     Fut: Future<Output = ()> + Send + 'static,
 {
     run_bounded(move || async move {
-        let mut e = single(CAPABLE);
+        let mut e = frozen_single();
         let (data, inbox) = data_channels();
         e.conn.attach_quic_inbox(inbox);
         let registry = Arc::new(OrphanStreamRegistry::new());
