@@ -24,6 +24,8 @@ mod linux;
 mod log_utils;
 mod macos;
 mod purge;
+#[cfg(target_os = "linux")]
+mod runit;
 mod single_instance;
 mod windows;
 pub mod wrapper;

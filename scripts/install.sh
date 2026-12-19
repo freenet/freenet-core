@@ -16,9 +16,10 @@
 # otherwise installs a user service WITH lingering enabled (so it still runs
 # when nobody is logged in). It only leaves a node unsupervised when you
 # explicitly opt out, or on a Linux system that does not run systemd (Void,
-# Alpine, Devuan and others). The service setup supports only systemd there,
-# so the installer skips the service, names the init system it detected, and
-# prints how to run the node by hand (#5125).
+# Alpine, Devuan and others). There the installer skips the service and names
+# the init system it detected. On runit (Void) it prints the one command that
+# installs a runit service; elsewhere it prints how to run the node by hand
+# (#5125).
 #
 # Options (via environment variables):
 #   FREENET_INSTALL_DIR  - Installation directory (default: ~/.local/bin)
@@ -977,8 +978,9 @@ warn_unsupervised() {
 # `/run/systemd/system` is the marker sd_booted(3) checks: it exists only when
 # systemd booted the machine. systemctl alone is not enough - a container, or a
 # Devuan box with the package installed, can have it without systemd as PID 1.
-# `freenet service install` supports only systemd on Linux (#5125), so
-# without both of these it can only fail.
+# Without both of these the installer does not run `freenet service install`:
+# on Linux it supports systemd, and runit through a separate root-only path
+# that warn_no_systemd points to (#5125).
 systemd_running() {
     has_cmd systemctl && [ -d "${1:-}/run/systemd/system" ]
 }
@@ -1012,7 +1014,11 @@ detect_init_system() {
 }
 
 # Explain, on a Linux host without systemd, why no service was set up and how
-# to keep the node running and updating by hand (#5125).
+# to keep the node running and updating (#5125). On runit that is
+# `sudo freenet service install --system`, which writes a runit service; the
+# installer does not run it itself because it needs root and must run the node
+# as the invoking user. The full binary path is printed because sudo's PATH
+# usually lacks ~/.local/bin. Every other init system gets the loop below.
 #   $1 = installed binary, $2 = detected init system (detect_init_system)
 # The printed loop follows the same contract as the systemd unit and
 # nix/freenet-node.sh: FREENET_SUPERVISED=1 tells the node a supervisor will
@@ -1023,7 +1029,7 @@ detect_init_system() {
 # a signal the node does not catch (KILL gives 137), runs `freenet update` with the stop status in FREENET_POST_STOP_EXIT_CODE so
 # crash-loop rollback still works. Ctrl-C at the terminal ends the whole loop.
 # Unlike the unit it has no growing restart delay or start limit: it is a
-# stopgap until #5125 adds real service support. It is meant for a terminal
+# stopgap until #5125 adds service support for that init system. It is meant for a terminal
 # multiplexer, not a runit/s6/OpenRC service: those signal the shell running
 # the loop, not the node, so stopping the service would orphan the node.
 # printf, not echo, for lines carrying the path: dash's echo expands
@@ -1041,6 +1047,17 @@ warn_no_systemd() {
             warn "Until then Freenet is installed but NOT running under a service"
             warn "manager. A node started by hand exits when a new release is out"
             warn "and does not restart on its own."
+            ;;
+        runit)
+            warn "This system uses runit, not systemd, so the installer did not set up"
+            warn "a service. Freenet is installed but NOT running under a service"
+            warn "manager. A node started by hand exits when a new release is out"
+            warn "and does not restart on its own."
+            echo ""
+            echo "To run Freenet as a runit service that restarts and updates it, run:"
+            printf '  sudo %s service install --system\n' "$1"
+            echo ""
+            return 0
             ;;
         unknown)
             warn "This system does not use systemd, and the installer could not tell"
