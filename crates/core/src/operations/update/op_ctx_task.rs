@@ -458,8 +458,9 @@ async fn drive_client_update(
                 // proximity / ring routing for this contract key, WAIT for the
                 // fetch, and apply the client's update once more. Before #5809
                 // the fetch ran in the background and the client was told to
-                // retry; clients that do not retry lost the update (7% of
-                // client UPDATEs on a nova gateway, none retried).
+                // retry; clients that do not retry lost the update (on a
+                // nova gateway 7% of client UPDATEs failed this way, and 78%
+                // of those saw no further UPDATE of the contract within 2 min).
                 //
                 // Why `target_addr` and not some other peer: the auto-fetch
                 // is a directed sub-op GET targeting a SocketAddr, and
