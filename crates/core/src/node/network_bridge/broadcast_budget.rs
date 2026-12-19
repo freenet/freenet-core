@@ -25,10 +25,10 @@
 //!   is at most [`SMALL_LEG_BYTES`] may still go, one at a time per contract,
 //!   against a separate per-contract allowance ([`SMALL_LEG_BURST_BYTES`]
 //!   burst, [`SMALL_LEG_RATE_BYTES_PER_SEC`] refill). The allowance is charged
-//!   the leg's real wire bytes up to `SMALL_LEG_BYTES`; anything beyond that
-//!   (a larger state substituted at send time, a large summary) is charged to
-//!   the main bucket, and whatever the main bucket's debt floor cannot absorb
-//!   goes back on the allowance. Over any window of `t` seconds a contract
+//!   the leg's real wire bytes in full, so an oversize leg closes the fast
+//!   path until repaid; anything beyond `SMALL_LEG_BYTES` (a larger state
+//!   substituted at send time, a large summary) is also charged to the main
+//!   bucket so it is paced like any large leg. Over any window of `t` seconds a contract
 //!   therefore sends at most `burst + rate x t` bytes this way plus one leg,
 //!   the same one-leg overshoot the main bucket already allows. A leg within
 //!   `SMALL_LEG_BYTES` on the wire never touches the main bucket, so large
@@ -164,10 +164,10 @@ const MAX_DEBT_BYTES: f64 = 50.0 * 1024.0 * 1024.0;
 ///
 /// The size is only an admission estimate: the wire message also carries the
 /// sender's summary and fan-out list, and the send may substitute a newer
-/// stored state. Wire bytes beyond this size are therefore charged to the
-/// main bucket (and to the allowance where the main bucket's debt floor
-/// cannot absorb them), and fast-path legs are serialized per contract so
-/// each is charged before the next is admitted.
+/// stored state. The allowance is therefore charged the full wire bytes,
+/// wire bytes beyond this size are also charged to the main bucket, and
+/// fast-path legs are serialized per contract so each is charged before the
+/// next is admitted.
 pub(crate) const SMALL_LEG_BYTES: usize = 4 * 1024;
 
 /// Burst of the per-contract small-leg allowance: sixteen maximum-size small
@@ -368,24 +368,24 @@ impl ContractBucket {
         self.refill(now, rate_bps, burst);
         self.fast_in_flight = self.fast_in_flight.saturating_sub(1);
         // Charge the REAL wire bytes (summary, fan-out list, a substituted
-        // newer state). Up to SMALL_LEG_BYTES they are small-leg bytes and
-        // go on the allowance. Bytes beyond that were not small at all (for
-        // example a large state written between admission and send and
-        // substituted at send time): they go on the main bucket, so they are
-        // paced like any large leg. Whatever the main bucket cannot absorb
-        // because it is already at its debt floor goes back on the
-        // allowance, so no wire byte is forgiven short of both floors. A leg
-        // within SMALL_LEG_BYTES on the wire leaves the main bucket untouched.
+        // newer state) to the allowance in full: an oversize leg closes the
+        // fast path for this contract until it is repaid at
+        // SMALL_LEG_RATE_BYTES_PER_SEC, so oversize legs cannot follow one
+        // another. Only this contract loses its fast path (it falls back to
+        // main pacing), and capacity eviction ignores an owed allowance, so
+        // the long repayment cannot pin a table slot.
         let charged = wire_bytes.unwrap_or(0);
-        let excess = charged.saturating_sub(SMALL_LEG_BYTES) as f64;
-        let mut small_charge = charged.min(SMALL_LEG_BYTES) as f64;
-        if excess > 0.0 {
-            let before = self.tokens;
-            self.tokens = (self.tokens - excess).max(-MAX_DEBT_BYTES);
-            small_charge += excess - (before - self.tokens);
-        }
-        self.small_tokens = (self.small_tokens + estimated_bytes as f64 - small_charge)
+        self.small_tokens = (self.small_tokens + estimated_bytes as f64 - charged as f64)
             .clamp(-MAX_DEBT_BYTES, SMALL_LEG_BURST_BYTES);
+        // Bytes beyond SMALL_LEG_BYTES were not small at all (for example a
+        // large state written between admission and send and substituted at
+        // send time): charge them to the main bucket as well, so large bytes
+        // never get past main-bucket pacing. A leg within SMALL_LEG_BYTES on
+        // the wire leaves the main bucket untouched.
+        let excess = charged.saturating_sub(SMALL_LEG_BYTES);
+        if excess > 0 {
+            self.tokens = (self.tokens - excess as f64).max(-MAX_DEBT_BYTES);
+        }
         // `has_serialized_waiter` is shared with main-path serialization: a
         // settle of either kind wakes both lanes, which costs at most a
         // spurious rescan (every blocked waiter sets the flag again).
@@ -1469,7 +1469,7 @@ mod tests {
                 "cap {cap:?}: must still be deferred at {}s",
                 expected_secs - 1.0
             );
-            // One second after: the next leg (including a small tombstone) goes out.
+            // One second after: the next main-bucket leg goes out.
             clock.advance_time(Duration::from_secs(2));
             let (now, rate, burst) = budget.snapshot();
             assert!(
@@ -1942,12 +1942,10 @@ mod tests {
     /// #6841 review: a fast-path leg admitted on a small estimate but putting
     /// far more on the wire (a large contract-defined summary, the fan-out
     /// list, or a newer stored state substituted at send time) is charged in
-    /// full and never forgiven. Here the main bucket is already at its debt
-    /// floor and cannot absorb the excess over `SMALL_LEG_BYTES`, so the whole
-    /// overshoot lands on the allowance and the next fast-path leg waits until
-    /// it is repaid at `SMALL_LEG_RATE_BYTES_PER_SEC`. FALSIFY: clamp
-    /// `small_tokens` at `-SMALL_LEG_BURST_BYTES` in `finish_fast_path`, or
-    /// drop the unabsorbed remainder, and the next leg goes out after ~128 s.
+    /// full to the allowance and never forgiven: the next fast-path leg waits
+    /// until it is repaid at `SMALL_LEG_RATE_BYTES_PER_SEC`. FALSIFY: clamp
+    /// `small_tokens` at `-SMALL_LEG_BURST_BYTES` in `finish_fast_path` and
+    /// the next leg goes out after ~128 s.
     #[test]
     fn fast_path_wire_overshoot_is_charged_in_full() {
         let (budget, clock, _rate) = capped_100kbps();
@@ -2080,11 +2078,11 @@ mod tests {
             (main_before - main_after - (big - SMALL_LEG_BYTES) as f64).abs() < 1.0,
             "excess must be charged to main: before {main_before}, after {main_after}"
         );
-        // The main bucket absorbed the excess, so the allowance was charged
-        // only SMALL_LEG_BYTES per leg and the next small leg still goes.
+        // The oversize leg is also charged to the allowance in full, so the
+        // fast path is closed: oversize legs cannot follow one another.
         assert!(
-            send_leg(&budget, &c, 8),
-            "excess absorbed by main must not also be charged to the allowance"
+            !send_leg(&budget, &c, 8),
+            "an oversize fast-path leg must close the fast path until repaid"
         );
     }
 
@@ -2136,5 +2134,52 @@ mod tests {
         let (now, rate, burst) = budget.snapshot();
         budget.prune(now, rate, burst);
         assert!(budget.tokens_for_test(&c).is_none());
+    }
+
+    /// #6841 review: an outstanding fast-path claim pins its bucket against
+    /// both `prune` and capacity eviction (a removed bucket would settle the
+    /// claim on a fresh one); once settled, capacity eviction may take the
+    /// bucket even though its allowance is still owed, so an owed allowance
+    /// never pins a `MAX_TRACKED` slot. FALSIFY: drop a `fast_in_flight` check
+    /// in `prune` or `evict_idle_positive_batch`, or add the owed-allowance
+    /// check back to eviction.
+    #[test]
+    fn fast_claim_pins_bucket_but_owed_allowance_does_not_block_eviction() {
+        let clock = SharedMockTimeSource::new();
+        let budget = Arc::new(BroadcastBudget::with_limits(
+            Arc::new(clock.clone()),
+            4096.0,
+            8192.0,
+        ));
+        let c = cid(0x48);
+        assert!(send_leg(&budget, &c, 16 * 1024));
+        let (ns, nl) = notifies();
+        let claim = match budget.try_acquire(&c, 8, &ns, &nl) {
+            BudgetDecision::Ready(claim) => claim,
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("fast path")
+            }
+        };
+        // Main refilled past its burst; only the fast claim holds the bucket.
+        clock.advance_time(Duration::from_secs(60));
+        let (now, rate, burst) = budget.snapshot();
+        budget.prune(now, rate, burst);
+        budget.evict_idle_positive_batch(now, rate, burst, usize::MAX);
+        assert!(
+            budget.tokens_for_test(&c).is_some(),
+            "an outstanding fast-path claim must pin its bucket"
+        );
+        claim.commit_wire_bytes(SMALL_LEG_BYTES);
+        let (now, rate, burst) = budget.snapshot();
+        budget.prune(now, rate, burst);
+        assert!(
+            budget.tokens_for_test(&c).is_some(),
+            "prune keeps a bucket whose allowance is owed"
+        );
+        budget.evict_idle_positive_batch(now, rate, burst, usize::MAX);
+        assert!(
+            budget.tokens_for_test(&c).is_none(),
+            "capacity eviction must not be blocked by an owed allowance"
+        );
     }
 }
