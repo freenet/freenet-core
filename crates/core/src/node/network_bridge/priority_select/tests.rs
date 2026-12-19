@@ -31,6 +31,10 @@ struct NotWoken;
 /// instant the message is sent, and one that lost it only at the limit, so
 /// comparing the virtual time elapsed against the limit tells them apart
 /// exactly.
+///
+/// A result found only at the limit is dropped, not returned: tests that
+/// tolerate a `NotWoken` and count what they received rely on that, since
+/// the dropped message is what makes their count fall short.
 async fn woken_before<F: Future>(limit: Duration, fut: F) -> Result<F::Output, NotWoken> {
     let start = tokio::time::Instant::now();
     let out = timeout(limit, fut).await.map_err(|_| NotWoken)?;
@@ -597,8 +601,10 @@ async fn test_priority_select_event_loop_simulation() {
 
 /// Stress test: Multiple concurrent tasks sending messages with random delays
 /// Each channel has its own task sending messages at random intervals, and we
-/// verify every message on every channel is received, each one woken for rather
-/// than found late. It checks counts, not the order messages came out in.
+/// verify every message on every channel is received. It checks counts, not
+/// the order messages came out in. Senders on other channels wake the stream
+/// every few milliseconds, so a lost waker on one channel is only seen when
+/// nothing else is sending.
 ///
 /// Uses seeded RNG for reproducibility - run with 5 different seeds to ensure robustness.
 #[tokio::test(start_paused = true)]
@@ -1031,9 +1037,10 @@ async fn test_with_seed(seed: u64) {
     );
 }
 
-/// Test that verifies waker registration across ALL channels when they're all Pending
-/// This is the critical behavior: when a PrioritySelectStream polls all 8 channels and they
-/// all return Pending, it must register wakers for ALL of them, not just some.
+/// All channels Pending, then messages sent to several at once: the stream is
+/// woken and returns the highest-priority one. The sender sends without yielding,
+/// so only the waker of the first channel sent to (executor) decides whether
+/// the stream wakes; the others are not each checked here.
 #[tokio::test(start_paused = true)]
 #[test_log::test]
 async fn test_priority_select_all_pending_waker_registration() {
