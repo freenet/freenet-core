@@ -42,9 +42,12 @@ name: Old-updater rehearsal
 # release, and the old binary cannot reach the real GitHub while the redirect
 # is in place. The node it runs is a normal peer for a few minutes.
 #
-# Downloading a DRAFT's assets needs a token that can see drafts. Whether the
-# read-only workflow token can is checked by the "draft visibility" step; see
-# its output before relying on this for a cut.
+# LIMITATION, measured on the validation runs of #6866: the read-only workflow
+# token cannot see DRAFT releases (the draft count it reports is 0 while a
+# draft exists). So today this rehearses PUBLISHED targets only. Rehearsing a
+# 1.0.0 draft before un-draft needs a token that can read drafts, passed to the
+# download step only; that is a deliberate decision left to a maintainer, not
+# something this workflow does.
 
 on:
   workflow_dispatch:
@@ -57,12 +60,6 @@ on:
         description: "Space-separated releases to update FROM (each >= 0.2.172)"
         required: true
         default: "0.2.172 0.2.177"
-  # TEMPORARY, for validating this workflow on its own PR (workflow_dispatch
-  # needs the file on main). Remove before merge.
-  pull_request:
-    paths:
-      - .github/workflows/old-updater-rehearsal.yml
-      - scripts/old-updater-rehearsal/**
 
 permissions:
   contents: read
@@ -146,10 +143,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$REHEARSAL_DIR/assets"
-          echo "Draft visibility for this token (diagnostic only):"
-          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '[.[] | select(.draft)] | length' || true
-          gh release view "$TARGET_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' \
-            > "$REHEARSAL_DIR/asset-names.txt"
+          if ! gh release view "$TARGET_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' \
+            > "$REHEARSAL_DIR/asset-names.txt"; then
+            echo "::error::$TARGET_TAG is not visible to this token. A draft is invisible to the read-only workflow token (see the header)."
+            exit 1
+          fi
           echo "Target lists $(wc -l < "$REHEARSAL_DIR/asset-names.txt") assets"
           patterns=()
           while IFS= read -r p; do patterns+=(--pattern "$p"); done \
