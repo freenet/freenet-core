@@ -4851,7 +4851,7 @@ mod secret_read_memo_tests {
                         .custom_flags(libc::O_NONBLOCK)
                         .open(fifo)
                     {
-                        let _ = w.write_all(b"not a secret blob");
+                        w.write_all(b"not a secret blob").ok();
                     }
                     let plain = fifo.with_extension("plain");
                     std::fs::write(&plain, b"not a secret blob").unwrap();
