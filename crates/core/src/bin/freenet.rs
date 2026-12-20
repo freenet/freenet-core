@@ -2016,8 +2016,13 @@ const EXISTING_PROCESS_PROBE_ATTEMPTS: u32 = 6;
 const EXISTING_PROCESS_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Build the socket address to probe before binding the WS API: the PRIMARY
-/// address only. Wildcard bind addresses (`0.0.0.0`, `::`) are mapped to their
-/// family's loopback so `connect_timeout` works on Windows as well as Unix.
+/// address only. On Unix a wildcard bind address (`0.0.0.0`, `::`) is mapped
+/// to its family's loopback, which is where a `connect` to the wildcard goes
+/// there anyway. On Windows a wildcard primary is NOT probed: v0.2.178 probed
+/// the literal wildcard, which never connects on Windows, so such a node went
+/// on to bind and, on a conflict, exited 1, which supervisors follow with
+/// `freenet update`. Probing loopback instead made it exit 43/47, which they
+/// never do (#6842 regression). See [`ws_api_probe_addrs_on`].
 ///
 /// Deliberately not the dual-stack companion (`127.0.0.1:7509` when the
 /// primary default is `[::1]:7509`): `server::serve_dual_stack` treats the
@@ -2026,7 +2031,21 @@ const EXISTING_PROCESS_PROBE_INTERVAL: std::time::Duration = std::time::Duration
 /// exit 43/47, which no supervisor follows with `freenet update`, so it could
 /// never be reached by a later fix (#6842 regression).
 fn ws_api_probe_addrs(address: std::net::IpAddr, port: u16) -> Vec<std::net::SocketAddr> {
+    ws_api_probe_addrs_on(address, port, cfg!(windows))
+}
+
+/// [`ws_api_probe_addrs`] with the platform passed in, so the Windows rule is
+/// tested on every host.
+fn ws_api_probe_addrs_on(
+    address: std::net::IpAddr,
+    port: u16,
+    windows: bool,
+) -> Vec<std::net::SocketAddr> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    if windows && address.is_unspecified() {
+        return Vec::new();
+    }
 
     let connectable = |ip: IpAddr| match ip {
         IpAddr::V4(v4) => IpAddr::V4(if v4.is_unspecified() {
@@ -2330,47 +2349,41 @@ fn wildcard_to_loopback(addr: std::net::SocketAddr) -> std::net::SocketAddr {
 }
 
 /// Map a bind-time [`ClientApiPortInUse`] conflict and its live-occupant
-/// classification to `(exit_code, stderr_message)`:
-/// - `Freenet` -> `EXIT_CODE_ALREADY_RUNNING` (43), so a preflight/bind race
-///   between two Freenet nodes stands down cleanly.
-/// - `Other` -> `EXIT_CODE_PORT_IN_USE` (47), with non-Freenet guidance.
-/// - `Unknown` -> `1`, preserving systemd probation/rollback (e.g. a buggy
-///   release double-binding its own port) and wrapper stale-orphan recovery
-///   (#3967) while still printing the `--ws-api-port` conflict message.
+/// classification to `(exit_code, stderr_message)`.
+///
+/// The exit code is always `1`, whatever the occupant, and only the message
+/// differs. That is what v0.2.178 did for every bind-time failure, and `1` is
+/// the code supervisors follow with `freenet update` (systemd `ExecStopPost`,
+/// the wrappers), bounded by their restart limits. #6842 mapped a bind-time
+/// `Freenet` occupant to 43 and `Other` / `PermissionDenied` to 47, which no
+/// supervisor follows with an update, so a node that hit one (a Windows
+/// excluded port range, a conflict the preflight could not see) could never
+/// be reached by a later fix. Rule: no condition that was update-reachable on
+/// v0.2.178 may become non-update-reachable.
+///
+/// Exits 43/47 remain only for the startup preflight
+/// ([`check_for_existing_process`]), which found a live listener on the
+/// primary before binding. v0.2.178 exited 43 there too.
 fn classify_bind_conflict_exit(
     occupant: PortOccupant,
     conflict_addr: std::net::SocketAddr,
-    error_kind: std::io::ErrorKind,
     pid: Option<u32>,
     err: &anyhow::Error,
 ) -> (i32, String) {
-    match occupant {
-        PortOccupant::Freenet => (
-            EXIT_CODE_ALREADY_RUNNING,
-            "Another freenet instance is already running. Exiting without error to avoid restart loop."
-                .to_string(),
+    let msg = match occupant {
+        PortOccupant::Freenet => format!(
+            "Error: another freenet instance is listening on {conflict_addr}. \
+             If freenet is installed as a service, use 'freenet service stop' before \
+             running manually, or start this one with a different --ws-api-port."
         ),
         PortOccupant::Other { process_name } => {
             let port_err =
                 PortInUseError::new(conflict_addr.port(), conflict_addr, pid, process_name);
-            (
-                commands::auto_update::EXIT_CODE_PORT_IN_USE,
-                format!("Error: {port_err}"),
-            )
+            format!("Error: {port_err}")
         }
-        PortOccupant::Unknown | PortOccupant::Gone
-            if error_kind == std::io::ErrorKind::PermissionDenied =>
-        {
-            // OS/host port restriction (e.g. Windows WSAEACCES Hyper-V/WinNAT
-            // excluded port range) has no listener to probe, and is never a
-            // release crash that probation rollback can fix.
-            (
-                commands::auto_update::EXIT_CODE_PORT_IN_USE,
-                format!("Error: {err:#}"),
-            )
-        }
-        PortOccupant::Unknown | PortOccupant::Gone => (1, format!("Error: {err:#}")),
-    }
+        PortOccupant::Unknown | PortOccupant::Gone => format!("Error: {err:#}"),
+    };
+    (1, msg)
 }
 
 fn check_for_existing_process(config: &Config) -> anyhow::Result<()> {
@@ -3376,13 +3389,7 @@ fn main() {
                     pid,
                     probe_reaches_conflict,
                 );
-                let (code, msg) = classify_bind_conflict_exit(
-                    occupant,
-                    conflict_addr,
-                    conflict.error_kind(),
-                    pid,
-                    &e,
-                );
+                let (code, msg) = classify_bind_conflict_exit(occupant, conflict_addr, pid, &e);
                 eprintln!("{msg}");
                 std::process::exit(code);
             }
@@ -5323,16 +5330,35 @@ mod tests {
             vec![SocketAddr::from((Ipv6Addr::LOCALHOST, 7509))]
         );
         assert_eq!(
-            super::ws_api_probe_addrs(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 7509),
+            super::ws_api_probe_addrs_on(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 7509, false),
             vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 7509))]
         );
         assert_eq!(
-            super::ws_api_probe_addrs(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 7509),
+            super::ws_api_probe_addrs_on(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 7509, false),
             vec![SocketAddr::from((Ipv6Addr::LOCALHOST, 7509))]
         );
         assert_eq!(
             super::ws_api_probe_addrs(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 7509),
             vec![SocketAddr::from((Ipv4Addr::new(192, 168, 1, 50), 7509))]
+        );
+
+        // Windows: a wildcard primary is not probed at all. v0.2.178 probed the
+        // literal wildcard, which never connects on Windows, so the node went on
+        // to bind and exited 1 (update-reachable) on a conflict; probing
+        // loopback made it exit 43/47 instead (#6842 regression).
+        assert!(
+            super::ws_api_probe_addrs_on(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 7509, true).is_empty()
+        );
+        assert!(
+            super::ws_api_probe_addrs_on(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 7509, true).is_empty()
+        );
+        assert_eq!(
+            super::ws_api_probe_addrs_on(IpAddr::V6(Ipv6Addr::LOCALHOST), 7509, true),
+            vec![SocketAddr::from((Ipv6Addr::LOCALHOST, 7509))]
+        );
+        assert_eq!(
+            super::ws_api_probe_addrs_on(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 7509, false),
+            vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 7509))]
         );
     }
 
@@ -5621,78 +5647,59 @@ mod tests {
         );
     }
 
+    /// #6842 regression: a bind-time conflict exits 1 whatever the occupant
+    /// (a Freenet node, a foreign service, nothing identifiable, or a Windows
+    /// `WSAEACCES` excluded port range), as on v0.2.178. 1 is what supervisors
+    /// follow with `freenet update`; #6842's 43/47 here are not.
     #[test]
-    fn classify_bind_conflict_exit_maps_freenet_other_and_unknown() {
-        use super::{
-            EXIT_CODE_ALREADY_RUNNING, PortOccupant, classify_bind_conflict_exit,
-            commands::auto_update::EXIT_CODE_PORT_IN_USE,
-        };
-        use std::io::ErrorKind;
+    fn classify_bind_conflict_exit_always_exits_1_update_reachable() {
+        use super::{PortOccupant, classify_bind_conflict_exit};
         use std::net::{Ipv4Addr, SocketAddr};
 
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 7509));
         // Wrap with outer context just as run_network() does so we verify the
         // full cause chain is printed instead of only the outer context line.
-        let inner = anyhow::anyhow!(
+        let err = anyhow::anyhow!(
             "Port 7509 (127.0.0.1:7509) is already in use. Stop that process or specify --ws-api-port."
-        );
-        let err = inner.context("failed to start HTTP/WebSocket client API");
+        )
+        .context("failed to start HTTP/WebSocket client API");
+        let perm_err = anyhow::anyhow!(
+            "Port 7509 (127.0.0.1:7509) cannot be bound (permission denied). Check excludedportrange or --ws-api-port."
+        )
+        .context("failed to start HTTP/WebSocket client API");
 
-        let (code, msg) = classify_bind_conflict_exit(
-            PortOccupant::Freenet,
-            addr,
-            ErrorKind::AddrInUse,
-            Some(42),
-            &err,
-        );
-        assert_eq!(code, EXIT_CODE_ALREADY_RUNNING);
-        assert!(msg.contains("already running"));
+        let (code, msg) = classify_bind_conflict_exit(PortOccupant::Freenet, addr, Some(42), &err);
+        assert_eq!(code, 1, "bind-time Freenet occupant: {msg}");
+        assert!(msg.contains("another freenet instance") && msg.contains("--ws-api-port"));
 
         let (code, msg) = classify_bind_conflict_exit(
             PortOccupant::Other {
                 process_name: Some("nginx".to_string()),
             },
             addr,
-            ErrorKind::AddrInUse,
             Some(99),
             &err,
         );
-        assert_eq!(code, EXIT_CODE_PORT_IN_USE);
+        assert_eq!(code, 1, "bind-time foreign occupant: {msg}");
         assert!(msg.contains("nginx") && msg.contains("--ws-api-port"));
         assert!(
             !msg.contains("already in use"),
-            "exit 47 message must avoid 'already in use' for pre-PR macOS wrapper safety: {msg}"
+            "must avoid 'already in use' (pre-PR macOS wrapper pkill trigger): {msg}"
         );
 
-        let (code, msg) = classify_bind_conflict_exit(
-            PortOccupant::Unknown,
-            addr,
-            ErrorKind::AddrInUse,
-            None,
-            &err,
-        );
+        let (code, msg) = classify_bind_conflict_exit(PortOccupant::Unknown, addr, None, &err);
         assert_eq!(code, 1);
         assert!(
             msg.contains("already in use") && msg.contains("--ws-api-port"),
-            "unknown exit-1 branch must print full cause chain (not just outer context): {msg}"
+            "unknown branch must print full cause chain (not just outer context): {msg}"
         );
 
-        // Windows WSAEACCES (PermissionDenied) has no listener to probe but is
-        // an OS/host port restriction, so it must exit 47 instead of charging
-        // release probation as exit 1.
-        let perm_err = anyhow::anyhow!(
-            "Port 7509 (127.0.0.1:7509) cannot be bound (permission denied). Check excludedportrange or --ws-api-port."
-        )
-        .context("failed to start HTTP/WebSocket client API");
-        let (code, msg) = classify_bind_conflict_exit(
-            PortOccupant::Unknown,
-            addr,
-            ErrorKind::PermissionDenied,
-            None,
-            &perm_err,
-        );
-        assert_eq!(code, EXIT_CODE_PORT_IN_USE);
-        assert!(msg.contains("excludedportrange") && msg.contains("--ws-api-port"));
+        // Windows WSAEACCES / excluded port range: no listener to identify.
+        for occupant in [PortOccupant::Unknown, PortOccupant::Gone] {
+            let (code, msg) = classify_bind_conflict_exit(occupant, addr, None, &perm_err);
+            assert_eq!(code, 1, "PermissionDenied bind failure: {msg}");
+            assert!(msg.contains("excludedportrange") && msg.contains("--ws-api-port"));
+        }
     }
 
     #[test]
