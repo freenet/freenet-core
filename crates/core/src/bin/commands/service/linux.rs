@@ -997,12 +997,30 @@ pub(super) fn home_dir_for_user(username: &str) -> std::path::PathBuf {
 }
 
 /// Resolve whether to use system or user mode.
-/// If `--system` is passed, use system mode. Otherwise auto-detect based on
-/// which service file exists, defaulting to user mode.
+/// If `--system` is passed, use system mode. An installed runit service is
+/// always system-wide (#5125). Otherwise auto-detect based on which service
+/// file exists, defaulting to user mode.
 #[cfg(target_os = "linux")]
 pub(crate) fn use_system_mode(system_flag: bool) -> bool {
+    system_mode_from(
+        system_flag,
+        runit_host().is_some_and(|layout| layout.installed()),
+        has_system_service(),
+        has_user_service(),
+    )
+}
+
+/// [`use_system_mode`]'s decision. Only an installed runit service counts: a
+/// runit host without one (a node run by hand) keeps the per-user cleanup.
+#[cfg(target_os = "linux")]
+fn system_mode_from(
+    system_flag: bool,
+    runit_service: bool,
+    has_system_unit: bool,
+    has_user_unit: bool,
+) -> bool {
     // Auto-detect: if only system service exists, use system mode
-    system_flag || (has_system_service() && !has_user_service())
+    system_flag || runit_service || (has_system_unit && !has_user_unit)
 }
 
 /// Run a systemctl command, using --user or not based on system mode.
@@ -1057,8 +1075,20 @@ fn systemctl_with_hint(system_mode: bool, args: &[&str], action: &str) -> Result
     anyhow::bail!("Failed to {action}{hint}");
 }
 
+/// The runit layout when runit, not systemd, runs this host (#5125). Every
+/// service command checks this first; on a systemd host it is `None` and
+/// nothing below changes.
+#[cfg(target_os = "linux")]
+fn runit_host() -> Option<super::runit::RunitLayout> {
+    super::runit::host_layout(Path::new("/"))
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn install_service(system: bool, no_linger: bool) -> Result<()> {
+    if let Some(layout) = runit_host() {
+        // runit has only system-wide services, so `--system` is implied.
+        return super::runit::install(&layout);
+    }
     if system {
         // A system service runs at boot independent of any login session, so
         // lingering does not apply to it; `no_linger` is ignored here.
@@ -1300,10 +1330,13 @@ pub(super) fn system_service_start_command(exe_path: &Path) -> String {
     system_service_command(exe_path, "start")
 }
 
+/// The non-root account a system-wide service runs as, resolved for
+/// `freenet service install --system`: `SUDO_USER` (the user who ran sudo),
+/// else `USER` / `LOGNAME`. Returns `(username, uid, gid, home_dir)` and fails
+/// closed if the account does not exist or is UID 0. Shared by the systemd unit
+/// and the runit service (#5125) so both run the node as the same account.
 #[cfg(target_os = "linux")]
-fn install_system_service() -> Result<()> {
-    let exe_path = std::env::current_exe().context("Failed to get current executable path")?;
-
+pub(super) fn resolve_system_service_account() -> Result<(String, u32, u32, std::path::PathBuf)> {
     // Get the user to run the service as.
     // When running with sudo, SUDO_USER has the original (non-root) user.
     let username = std::env::var("SUDO_USER")
@@ -1331,16 +1364,31 @@ fn install_system_service() -> Result<()> {
              Use a non-root service account."
         );
     }
+    Ok((username, uid, gid, home_dir))
+}
 
+/// Create the service user's log directory and hand it to that user, via
+/// fd-relative syscalls: the installer runs as root (via sudo), but the service
+/// runs as `uid`/`gid`.
+#[cfg(target_os = "linux")]
+pub(super) fn prepare_system_log_dir(
+    home_dir: &Path,
+    uid: u32,
+    gid: u32,
+) -> Result<std::path::PathBuf> {
     // SAFETY: `geteuid(2)` is always safe and touches no memory.
     let current_euid = unsafe { libc::geteuid() };
+    ensure_system_log_dir_with(home_dir, 0, current_euid, |dir_fd, _path, recursive| {
+        fchown_dir_tree(dir_fd, uid, gid, 0, recursive)
+    })
+}
 
-    // Create log directory and fix ownership via fd-relative syscalls (we're
-    // running as root via sudo, but the service will run as the target user).
-    let log_dir =
-        ensure_system_log_dir_with(&home_dir, 0, current_euid, |dir_fd, _path, recursive| {
-            fchown_dir_tree(dir_fd, uid, gid, 0, recursive)
-        })?;
+#[cfg(target_os = "linux")]
+fn install_system_service() -> Result<()> {
+    let exe_path = std::env::current_exe().context("Failed to get current executable path")?;
+
+    let (username, uid, gid, home_dir) = resolve_system_service_account()?;
+    let log_dir = prepare_system_log_dir(&home_dir, uid, gid)?;
 
     let service_content = generate_system_service_file(&exe_path, &log_dir, &username, &home_dir);
 
@@ -2013,6 +2061,10 @@ WantedBy=multi-user.target
 fn stop_and_remove_service(system: bool) -> Result<bool> {
     use std::fs;
 
+    if let Some(layout) = runit_host() {
+        return super::runit::remove(&layout);
+    }
+
     let system_mode = use_system_mode(system);
 
     let service_path = if system_mode {
@@ -2079,6 +2131,14 @@ fn resolve_system_service_username(unit_path: &Path, sudo_user: Option<&str>) ->
 /// that user's `freenet://` handler without touching `/root`.
 #[cfg(target_os = "linux")]
 pub(crate) fn system_service_user_account() -> Option<(u32, u32, std::path::PathBuf)> {
+    // A runit service names its account in its `run` script (#5125).
+    if let Some(user) = runit_host().and_then(|layout| super::runit::service_user(&layout)) {
+        if validate_service_username(&user).is_ok() {
+            if let Some(account) = lookup_passwd_entry(&user) {
+                return Some(account);
+            }
+        }
+    }
     let sudo_user = std::env::var("SUDO_USER").ok();
     let username =
         resolve_system_service_username(Path::new(SYSTEM_SERVICE_PATH), sudo_user.as_deref())?;
@@ -2174,6 +2234,9 @@ pub(super) fn uninstall_service(system: bool, purge: bool, keep_data: bool) -> R
 
 #[cfg(target_os = "linux")]
 pub(super) fn service_status(system: bool) -> Result<()> {
+    if let Some(layout) = runit_host() {
+        return super::runit::status(&layout);
+    }
     let system_mode = use_system_mode(system);
     let status = systemctl(system_mode, &["status", "freenet"])?;
     std::process::exit(status.code().unwrap_or(1));
@@ -2181,6 +2244,12 @@ pub(super) fn service_status(system: bool) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 pub(super) fn start_service(system: bool) -> Result<()> {
+    if let Some(layout) = runit_host() {
+        super::runit::start(&layout)?;
+        println!("Freenet service started.");
+        println!("Open http://127.0.0.1:7509/ in your browser to view your Freenet dashboard.");
+        return Ok(());
+    }
     let system_mode = use_system_mode(system);
     systemctl_with_hint(system_mode, &["start", "freenet"], "start service")?;
     println!("Freenet service started.");
@@ -2190,6 +2259,11 @@ pub(super) fn start_service(system: bool) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 pub(super) fn stop_service(system: bool) -> Result<()> {
+    if let Some(layout) = runit_host() {
+        super::runit::stop(&layout)?;
+        println!("Freenet service stopped.");
+        return Ok(());
+    }
     let system_mode = use_system_mode(system);
     systemctl_with_hint(system_mode, &["stop", "freenet"], "stop service")?;
     println!("Freenet service stopped.");
@@ -2210,6 +2284,9 @@ pub(super) fn restart_service(system: bool) -> Result<()> {
 /// a dashboard URL that nothing is listening on would be a lie.
 #[cfg(target_os = "linux")]
 pub(super) fn restart_service_quiet(system: bool) -> Result<()> {
+    if let Some(layout) = runit_host() {
+        return super::runit::restart(&layout);
+    }
     let system_mode = use_system_mode(system);
     systemctl_with_hint(system_mode, &["restart", "freenet"], "restart service")?;
     Ok(())
@@ -2232,6 +2309,20 @@ pub(super) fn service_logs(error_only: bool) -> Result<()> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    #[test]
+    fn system_mode_from_counts_only_an_installed_runit_service() {
+        // The runit service is always system-wide (#5125)...
+        assert!(super::system_mode_from(false, true, false, false));
+        // ...but a runit host without it keeps the per-user default, so a
+        // hand-run node's uninstall still unregisters the user's handler.
+        assert!(!super::system_mode_from(false, false, false, false));
+        // The systemd rules are unchanged.
+        assert!(super::system_mode_from(true, false, false, false));
+        assert!(super::system_mode_from(false, false, true, false));
+        assert!(!super::system_mode_from(false, false, true, true));
+        assert!(!super::system_mode_from(false, false, false, true));
+    }
+
     use super::{
         LingerAction, UninstallTarget, generate_system_service_file,
         generate_system_service_file_with_memory_max, generate_user_service_file,

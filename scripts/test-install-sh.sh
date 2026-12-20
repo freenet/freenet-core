@@ -2234,8 +2234,8 @@ check_eq "systemd_running: booted systemd with systemctl" "yes" "$(systemd_runni
 check_eq "systemd_running: systemctl present but systemd not booted" "no" "$(systemd_running_in "$NOSD_ROOT" 1)"
 check_eq "systemd_running: booted marker but no systemctl" "no" "$(systemd_running_in "$SD_ROOT" 0)"
 
-# setup_service on a runit host: never calls `service install` (which can only
-# fail there), and prints the detected init system plus how to run by hand.
+# setup_service on an OpenRC host: never calls `service install` (which can
+# only fail there), and prints the detected init system plus how to run by hand.
 NOSD_LOG="$TEST_TMP/nosd-calls.log"
 : > "$NOSD_LOG"
 # shellcheck disable=SC2016
@@ -2243,7 +2243,7 @@ nosd_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" SVC_LOG="$NOSD_LOG" FAKE_
     . "$INSTALL"
     os="linux"
     systemd_running() { return 1; }
-    detect_init_system() { echo runit; }
+    detect_init_system() { echo openrc; }
     is_root() { return 1; }
     sudo_noninteractive_ok() { return 0; }
     has_system_unit() { return 1; }
@@ -2259,7 +2259,7 @@ case "$nosd_out" in
     *) fail "setup_service (no systemd): returns success under set -eu" "got: $nosd_out" ;;
 esac
 case "$nosd_out" in
-    *"does not use systemd (init system looks like: runit)"*) pass "setup_service (no systemd): names the detected init system" ;;
+    *"does not use systemd (init system looks like: openrc)"*) pass "setup_service (no systemd): names the detected init system" ;;
     *) fail "setup_service (no systemd): names the detected init system" "got: $nosd_out" ;;
 esac
 case "$nosd_out" in
@@ -2270,6 +2270,88 @@ case "$nosd_out" in
     *"issues/5125"*) pass "setup_service (no systemd): links the tracking issue" ;;
     *) fail "setup_service (no systemd): links the tracking issue" "got: $nosd_out" ;;
 esac
+
+# On runit (Void), `freenet service install --system` writes a runit service
+# that restarts and updates the node, so the installer points there instead of
+# the hand-run loop. It still runs nothing itself (the install needs root), and
+# prints the full path because sudo's PATH usually lacks ~/.local/bin.
+: > "$NOSD_LOG"
+# shellcheck disable=SC2016
+runit_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" SVC_LOG="$NOSD_LOG" FAKE_SVC_BIN="$FAKE_SVC_BIN" sh -eu -c '
+    . "$INSTALL"
+    os="linux"
+    systemd_running() { return 1; }
+    detect_init_system() { echo runit; }
+    has_runit_service() { return 1; }
+    is_root() { return 1; }
+    sudo_noninteractive_ok() { return 0; }
+    has_system_unit() { return 1; }
+    has_user_unit() { return 1; }
+    has_cmd() { case "$1" in sudo) return 0 ;; *) return 1 ;; esac; }
+    sudo() { printf "SUDO:%s\n" "$*" >> "$SVC_LOG"; }
+    setup_service "$FAKE_SVC_BIN" 0 0 0
+    echo "RC:$?"
+' 2>&1)
+check_eq "setup_service (runit): runs no service or sudo command" "" "$(cat "$NOSD_LOG")"
+case "$runit_out" in
+    *"RC:0"*) pass "setup_service (runit): returns success under set -eu" ;;
+    *) fail "setup_service (runit): returns success under set -eu" "got: $runit_out" ;;
+esac
+case "$runit_out" in
+    *"uses runit, not systemd"*"sudo $FAKE_SVC_BIN service install --system"*) pass "setup_service (runit): prints the runit service install command" ;;
+    *) fail "setup_service (runit): prints the runit service install command" "got: $runit_out" ;;
+esac
+case "$runit_out" in
+    *"while :; do"*|*"issues/5125"*) fail "setup_service (runit): no hand-run loop or tracking issue" "got: $runit_out" ;;
+    *) pass "setup_service (runit): no hand-run loop or tracking issue" ;;
+esac
+
+# Re-running the installer on a runit host whose service is already installed
+# (an upgrade) must not claim the node is unsupervised; it says how to restart
+# onto the new version instead.
+# shellcheck disable=SC2016
+runit_up_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '
+    . "$INSTALL"
+    has_runit_service() { return 0; }
+    warn_no_systemd /opt/fn/freenet runit
+' 2>&1)
+case "$runit_up_out" in
+    *"NOT running"*|*"service install"*) fail "warn_no_systemd (runit, installed): no install advice" "got: $runit_up_out" ;;
+    *"sudo /opt/fn/freenet service restart"*) pass "warn_no_systemd (runit, installed): says how to restart" ;;
+    *) fail "warn_no_systemd (runit, installed): says how to restart" "got: $runit_up_out" ;;
+esac
+# The runit service is system-wide, so the closing hints must say uninstalling
+# needs sudo (print_closing_hints "system"), not "Do NOT prefix with sudo".
+# shellcheck disable=SC2016
+runit_mode=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '
+    . "$INSTALL"
+    has_runit_service() { return 0; }
+    installed_service_mode=""
+    warn_no_systemd /opt/fn/freenet runit >/dev/null 2>&1
+    echo "$installed_service_mode"
+')
+check_eq "warn_no_systemd (runit, installed): records a system service for the closing hints" "system" "$runit_mode"
+# Both runit sudo hints quote a path with spaces, like every other sudo hint.
+# shellcheck disable=SC2016
+runit_sp_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '
+    . "$INSTALL"
+    has_runit_service() { return 0; }
+    warn_no_systemd "/opt/My Apps/freenet" runit
+    has_runit_service() { return 1; }
+    warn_no_systemd "/opt/My Apps/freenet" runit
+' 2>&1)
+case "$runit_sp_out" in
+    *"  sudo '/opt/My Apps/freenet' service restart"*"  sudo '/opt/My Apps/freenet' service install --system"*) pass "warn_no_systemd (runit): quotes a path with spaces in the sudo hints" ;;
+    *) fail "warn_no_systemd (runit): quotes a path with spaces in the sudo hints" "got: $runit_sp_out" ;;
+esac
+RUNIT_SVC_ROOT=$(make_init_root runit-svc f:etc/sv/freenet/run)
+ARTIX_SVC_ROOT=$(make_init_root artix-svc f:etc/runit/sv/freenet/run)
+NO_SVC_ROOT=$(make_init_root runit-nosvc d:etc/sv/other)
+for case_root in "$RUNIT_SVC_ROOT:yes" "$ARTIX_SVC_ROOT:yes" "$NO_SVC_ROOT:no"; do
+    # shellcheck disable=SC2016
+    got=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; if has_runit_service "$1"; then echo yes; else echo no; fi' _ "${case_root%:*}")
+    check_eq "has_runit_service: ${case_root%:*}" "${case_root##*:}" "$got"
+done
 
 # The printed loop is real shell that users paste, so run it. A fake binary
 # exits 42 (update needed), then 1 (crash), then 43 (another node holds the
@@ -2292,7 +2374,7 @@ echo "update post=${FREENET_POST_STOP_EXIT_CODE:-} $*" >> "$d/log"
 EOF
 chmod +x "$LOOP_BIN"
 # shellcheck disable=SC2016
-loop_src=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; warn_no_systemd "$1" runit' _ "$LOOP_BIN" \
+loop_src=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; warn_no_systemd "$1" openrc' _ "$LOOP_BIN" \
     | sed -n '/^  while :; do$/,/^  done$/p')
 # shellcheck disable=SC2016
 sh -c 'sleep() { :; }; eval "$1"' _ "$loop_src"
@@ -2317,7 +2399,7 @@ done
 # The loop is POSIX sh, which fish and csh users cannot paste as is, and
 # nothing restarts it after a reboot: the advice must say both.
 # shellcheck disable=SC2016
-nosd_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; warn_no_systemd /opt/fn/freenet runit' 2>&1)
+nosd_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; warn_no_systemd /opt/fn/freenet sysvinit' 2>&1)
 case "$nosd_out" in
     *"(sh/bash syntax)"*) pass "warn_no_systemd: names the loop's shell syntax" ;;
     *) fail "warn_no_systemd: names the loop's shell syntax" "got: $nosd_out" ;;

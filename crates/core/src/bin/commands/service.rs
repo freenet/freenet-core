@@ -1,7 +1,8 @@
 //! System service management for Freenet.
 //!
 //! Supports:
-//! - Linux: systemd user service (default) or system-wide service (--system)
+//! - Linux: systemd user service (default) or system-wide service (--system),
+//!   or a runit service where runit, not systemd, runs the host (#5125)
 //! - macOS: launchd user agent
 //!
 //! # Module layout
@@ -15,6 +16,7 @@
 //! - `wrapper` – process wrapper loop, state machine, log events
 //! - `purge` – data purge, doctor, process-reaping
 //! - `linux` – Linux/systemd service management
+//! - `runit` – Linux/runit service management (Void Linux and others)
 //! - `macos` – macOS/launchd service management
 //! - `windows` – Windows registry/task service management
 
@@ -24,6 +26,8 @@ mod linux;
 mod log_utils;
 mod macos;
 mod purge;
+#[cfg(target_os = "linux")]
+mod runit;
 mod single_instance;
 mod windows;
 pub mod wrapper;

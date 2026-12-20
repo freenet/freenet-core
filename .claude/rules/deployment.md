@@ -31,6 +31,11 @@ Example (systemd):
 
 WHY: systemd counts unknown exit codes as failures. After N rapid restarts
 (e.g., intentional "update needed" exit), systemd permanently stops the service.
+
+The other supervisors carry the same exit-code contract in shell and must be
+updated with the unit: the runit `finish` script
+(crates/core/src/bin/commands/service/runit.rs), the macOS launchd wrapper
+(service/macos.rs), and nix/freenet-node.sh.
 ```
 
 ### WHEN implementing auto-update

@@ -16,9 +16,10 @@
 # otherwise installs a user service WITH lingering enabled (so it still runs
 # when nobody is logged in). It only leaves a node unsupervised when you
 # explicitly opt out, or on a Linux system that does not run systemd (Void,
-# Alpine, Devuan and others). The service setup supports only systemd there,
-# so the installer skips the service, names the init system it detected, and
-# prints how to run the node by hand (#5125).
+# Alpine, Devuan and others). There the installer skips the service and names
+# the init system it detected. On runit (Void) it prints the one command that
+# installs a runit service; elsewhere it prints how to run the node by hand
+# (#5125).
 #
 # Options (via environment variables):
 #   FREENET_INSTALL_DIR  - Installation directory (default: ~/.local/bin)
@@ -977,8 +978,9 @@ warn_unsupervised() {
 # `/run/systemd/system` is the marker sd_booted(3) checks: it exists only when
 # systemd booted the machine. systemctl alone is not enough - a container, or a
 # Devuan box with the package installed, can have it without systemd as PID 1.
-# `freenet service install` supports only systemd on Linux (#5125), so
-# without both of these it can only fail.
+# Without both of these the installer does not run `freenet service install`:
+# on Linux it supports systemd, and runit through a separate root-only path
+# that warn_no_systemd points to (#5125).
 systemd_running() {
     has_cmd systemctl && [ -d "${1:-}/run/systemd/system" ]
 }
@@ -1011,8 +1013,19 @@ detect_init_system() {
     fi
 }
 
+# True if `freenet service install --system` already wrote a runit service
+# (Void and Debian keep it in /etc/sv, Artix in /etc/runit/sv).
+#   $1 = filesystem root (optional; tests pass a fake tree)
+has_runit_service() {
+    [ -f "${1:-}/etc/sv/freenet/run" ] || [ -f "${1:-}/etc/runit/sv/freenet/run" ]
+}
+
 # Explain, on a Linux host without systemd, why no service was set up and how
-# to keep the node running and updating by hand (#5125).
+# to keep the node running and updating (#5125). On runit that is
+# `sudo freenet service install --system`, which writes a runit service; the
+# installer does not run it itself because it needs root and must run the node
+# as the invoking user. The full binary path is printed because sudo's PATH
+# usually lacks ~/.local/bin. Every other init system gets the loop below.
 #   $1 = installed binary, $2 = detected init system (detect_init_system)
 # The printed loop follows the same contract as the systemd unit and
 # nix/freenet-node.sh: FREENET_SUPERVISED=1 tells the node a supervisor will
@@ -1023,8 +1036,8 @@ detect_init_system() {
 # a signal the node does not catch (KILL gives 137), runs `freenet update` with the stop status in FREENET_POST_STOP_EXIT_CODE so
 # crash-loop rollback still works. Ctrl-C at the terminal ends the whole loop.
 # Unlike the unit it has no growing restart delay or start limit: it is a
-# stopgap until #5125 adds real service support. It is meant for a terminal
-# multiplexer, not a runit/s6/OpenRC service: those signal the shell running
+# stopgap for OpenRC, s6, dinit, sysvinit and the rest until #5125 adds
+# service support for them. It is meant for a terminal multiplexer, not a runit/s6/OpenRC service: those signal the shell running
 # the loop, not the node, so stopping the service would orphan the node.
 # printf, not echo, for lines carrying the path: dash's echo expands
 # backslashes.
@@ -1042,6 +1055,28 @@ warn_no_systemd() {
             warn "manager. A node started by hand exits when a new release is out"
             warn "and does not restart on its own."
             ;;
+        runit)
+            if has_runit_service ""; then
+                # An upgrade: the service already runs the binary just
+                # replaced, but the running node is still the old version.
+                # The service is system-wide, so the closing hints must say
+                # uninstalling needs sudo (print_closing_hints).
+                installed_service_mode=system
+                echo "The Freenet runit service is installed. To run the new version now:"
+                printf '  sudo %s service restart\n' "$(shell_word "$1")"
+                echo ""
+                return 0
+            fi
+            warn "This system uses runit, not systemd, so the installer did not set up"
+            warn "a service. Freenet is installed but NOT running under a service"
+            warn "manager. A node started by hand exits when a new release is out"
+            warn "and does not restart on its own."
+            echo ""
+            echo "To run Freenet as a runit service that restarts and updates it, run:"
+            printf '  sudo %s service install --system\n' "$(shell_word "$1")"
+            echo ""
+            return 0
+            ;;
         unknown)
             warn "This system does not use systemd, and the installer could not tell"
             warn "which init system it uses."
@@ -1051,7 +1086,7 @@ warn_no_systemd() {
             ;;
     esac
     if [ "$2" != "systemd" ]; then
-        warn "Freenet's service setup supports only systemd on Linux, so Freenet is"
+        warn "Freenet's service setup supports systemd and runit on Linux, so Freenet is"
         warn "installed but NOT running under a service manager. A node started by"
         warn "hand exits when a new release is out and does not restart on its own."
     fi
@@ -1853,8 +1888,9 @@ main() {
     loop_hint_shown=0
     if [ "$os" = "linux" ] && ! systemd_running ""; then
         # Void (runit), Alpine (OpenRC), Devuan (sysvinit) and similar: the
-        # service setup supports only systemd, so do not offer a service that
-        # can only fail. Say what was detected and how to run by hand (#5125).
+        # installer's service setup is systemd-only, so do not offer a service
+        # that can only fail. Say what was detected, and either the runit
+        # service command or how to run by hand (#5125).
         # First, so FREENET_NO_SERVICE=1 here also gets this advice rather
         # than warn_unsupervised's `service install` commands, which would fail.
         warn_no_systemd "$install_dir/freenet" "$(detect_init_system "")"
