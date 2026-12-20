@@ -1947,107 +1947,89 @@ mod tests {
         }
     }
 
-    /// When a non-Freenet process already holds the companion loopback address
-    /// (e.g. `127.0.0.1:7509` while the primary default is `[::1]:7509`),
-    /// `serve_dual_stack` must fail fatally with `AddrInUse` instead of
-    /// logging a warning and leaving the node running with a broken IPv4
-    /// dashboard endpoint. It must also release the primary listener so the
-    /// primary port is not leaked.
-    #[tokio::test]
-    async fn serve_dual_stack_fails_fatally_on_companion_addr_in_use() {
-        use axum::{Router, routing::get};
-
-        // Hold an IPv4 loopback port with an unrelated listener whose port
-        // number is free on IPv6 loopback, simulating another service occupying
-        // 127.0.0.1:7509 while [::1]:7509 is free. Retry a few times in case a
-        // parallel test happens to hold the same ephemeral port on [::1].
-        let (ipv4_holder, port) = (0..16)
+    /// Bind a listener on `holder_ip` whose port is free on `primary_ip`, so a
+    /// test can occupy the companion address while the primary stays free.
+    fn companion_holder(holder_ip: IpAddr, primary_ip: IpAddr) -> (std::net::TcpListener, u16) {
+        (0..16)
             .find_map(|_| {
-                let holder = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+                let holder = std::net::TcpListener::bind((holder_ip, 0)).ok()?;
                 let p = holder.local_addr().ok()?.port();
-                let v6_check = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, p)).ok()?;
-                drop(v6_check);
+                let check = std::net::TcpListener::bind((primary_ip, p)).ok()?;
+                drop(check);
                 Some((holder, p))
             })
-            .expect("should find an ephemeral port free on IPv6 loopback");
-
-        let primary = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
-        let router = Router::new().route("/", get(|| async { "ok" }));
-        let mut aborts = crate::util::AbortOnDrop::new();
-
-        let err = serve_dual_stack(primary, router, None, &mut aborts)
-            .await
-            .expect_err("companion AddrInUse must fail serve_dual_stack fatally");
-        assert_eq!(
-            err.kind(),
-            std::io::ErrorKind::AddrInUse,
-            "expected AddrInUse, got: {err:?}"
-        );
-        let wrapped = anyhow::Error::from(err).context("failed to start HTTP/WebSocket client API");
-        assert!(
-            ClientApiPortInUse::is_in_chain(&wrapped),
-            "companion AddrInUse must carry ClientApiPortInUse marker in error chain"
-        );
-
-        // The primary listener must have been released synchronously on error
-        // (not leaked onto [::1]:port while `aborts` is still alive).
-        let rebound = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, port));
-        assert!(
-            rebound.is_ok(),
-            "primary listener should be released when companion fails with AddrInUse: {:?}",
-            rebound.err()
-        );
-        drop(ipv4_holder);
+            .expect("should find an ephemeral port free on the primary family")
     }
 
-    /// Symmetric check: primary on IPv4 loopback, companion on IPv6 loopback
-    /// already held by another listener.
+    /// Regression for the #6842 fatal-companion change: a companion address
+    /// already held by another listener (e.g. `127.0.0.1:7509` taken by an
+    /// IPv4-only `ssh -L` or docker-proxy while the primary `[::1]:7509` is
+    /// free) must NOT stop the node. As on v0.2.178, `serve_dual_stack` warns
+    /// and keeps serving on the primary. Failing here made the node exit 47,
+    /// which no supervisor follows with `freenet update`, so such a node could
+    /// never be reached by a later fix. Checks both families.
     #[tokio::test]
-    async fn serve_dual_stack_fails_fatally_on_ipv6_companion_addr_in_use() {
+    async fn serve_dual_stack_keeps_serving_on_primary_when_companion_addr_in_use() {
         use axum::{Router, routing::get};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let (ipv6_holder, port) = (0..16)
-            .find_map(|_| {
-                let holder = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).ok()?;
-                let p = holder.local_addr().ok()?.port();
-                let v4_check = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, p)).ok()?;
-                drop(v4_check);
-                Some((holder, p))
-            })
-            .expect("should find an ephemeral port free on IPv4 loopback");
+        const MARKER: &str = "primary-still-serving-6842";
+        for (holder_ip, primary_ip) in [
+            (
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ),
+            (
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ),
+        ] {
+            if std::net::TcpListener::bind((holder_ip, 0)).is_err()
+                || std::net::TcpListener::bind((primary_ip, 0)).is_err()
+            {
+                // A family is unavailable on this host: nothing to test.
+                continue;
+            }
+            let (holder, port) = companion_holder(holder_ip, primary_ip);
+            let primary = SocketAddr::from((primary_ip, port));
+            let router = Router::new().route("/", get(|| async { MARKER }));
+            let mut aborts = crate::util::AbortOnDrop::new();
 
-        let primary = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let router = Router::new().route("/", get(|| async { "ok" }));
-        let mut aborts = crate::util::AbortOnDrop::new();
+            serve_dual_stack(primary, router, None, &mut aborts)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("companion {holder_ip} AddrInUse must not fail startup: {e:?}")
+                });
 
-        let err = serve_dual_stack(primary, router, None, &mut aborts)
+            let mut stream = tokio::net::TcpStream::connect(primary)
+                .await
+                .expect("primary must be listening");
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                stream.read_to_string(&mut resp),
+            )
             .await
-            .expect_err("IPv6 companion AddrInUse must fail serve_dual_stack fatally");
-        assert_eq!(
-            err.kind(),
-            std::io::ErrorKind::AddrInUse,
-            "expected AddrInUse, got: {err:?}"
-        );
-        let wrapped = anyhow::Error::from(err).context("failed to start HTTP/WebSocket client API");
-        assert!(
-            ClientApiPortInUse::is_in_chain(&wrapped),
-            "IPv6 companion AddrInUse must carry ClientApiPortInUse marker in error chain"
-        );
-
-        let rebound = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port));
-        assert!(
-            rebound.is_ok(),
-            "IPv4 primary listener should be released when IPv6 companion fails with AddrInUse: {:?}",
-            rebound.err()
-        );
-        drop(ipv6_holder);
+            .expect("primary must answer")
+            .unwrap();
+            assert!(
+                resp.contains(MARKER),
+                "primary {primary} must serve the router; got: {resp}"
+            );
+            drop(aborts);
+            drop(holder);
+        }
     }
 
-    /// Primary-address and companion-address bind conflicts must carry
-    /// `ClientApiPortInUse` with the exact conflicting address and propagate
-    /// cleanly through `serve_client_api_in` into `anyhow::Error`.
+    /// A primary-address bind conflict must carry `ClientApiPortInUse` with the
+    /// exact conflicting address through `serve_client_api_in` into
+    /// `anyhow::Error`; a companion-address conflict must not fail at all.
     #[tokio::test]
-    async fn serve_client_api_in_preserves_client_api_port_in_use_on_primary_and_companion() {
+    async fn serve_client_api_in_marks_primary_conflict_and_survives_companion_conflict() {
         // 1. Primary bind conflict on 127.0.0.1:<port>
         let primary_holder = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let primary_addr = primary_holder.local_addr().unwrap();
@@ -2066,27 +2048,28 @@ mod tests {
         assert_eq!(found_primary.addr(), primary_addr);
         drop(primary_holder);
 
-        // 2. Companion bind conflict: primary [::1]:<port> free, companion 127.0.0.1:<port> held
-        let companion_holder = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let companion_addr = companion_holder.local_addr().unwrap();
-        let v6_check = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, companion_addr.port()))
-            .expect("IPv6 loopback port should be free for this test");
-        drop(v6_check);
-
-        let companion_cfg = WebsocketApiConfig {
-            address: IpAddr::V6(Ipv6Addr::LOCALHOST),
-            port: companion_addr.port(),
-            ..Default::default()
-        };
-        let companion_err: anyhow::Error = serve_client_api_in(companion_cfg)
-            .await
-            .err()
-            .expect("companion AddrInUse must fail serve_client_api_in")
-            .into();
-        let found_companion = ClientApiPortInUse::find_in_chain(&companion_err)
-            .expect("companion bind conflict must preserve ClientApiPortInUse through anyhow");
-        assert_eq!(found_companion.addr(), companion_addr);
-        drop(companion_holder);
+        // 2. Companion bind conflict: primary [::1]:<port> free, companion
+        // 127.0.0.1:<port> held. Not fatal (#6842 regression): the node keeps
+        // serving on the primary.
+        if std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
+            let (companion_holder, port) = companion_holder(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            );
+            let companion_cfg = WebsocketApiConfig {
+                address: IpAddr::V6(Ipv6Addr::LOCALHOST),
+                port,
+                ..Default::default()
+            };
+            let served = serve_client_api_in(companion_cfg).await;
+            assert!(
+                served.is_ok(),
+                "a companion bind conflict must not fail serve_client_api_in: {:?}",
+                served.err()
+            );
+            drop(served);
+            drop(companion_holder);
+        }
     }
 
     #[test]

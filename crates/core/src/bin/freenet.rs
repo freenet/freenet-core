@@ -5213,29 +5213,25 @@ mod tests {
     }
 
     #[test]
-    fn ws_api_probe_addrs_covers_primary_and_companion_and_maps_wildcards() {
+    fn ws_api_probe_addrs_probes_only_the_primary_and_maps_wildcards() {
+        // Regression for #6842: the startup preflight must not probe the
+        // dual-stack companion. Anything answering there (an IPv4-only
+        // `ssh -L 7509:...`, docker-proxy) made startup exit 47 or 43, which
+        // no supervisor follows with `freenet update`, while the node could
+        // have served on the free primary exactly as v0.2.178 did.
         use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
         assert_eq!(
             super::ws_api_probe_addrs(IpAddr::V6(Ipv6Addr::LOCALHOST), 7509),
-            vec![
-                SocketAddr::from((Ipv6Addr::LOCALHOST, 7509)),
-                SocketAddr::from((Ipv4Addr::LOCALHOST, 7509)),
-            ]
+            vec![SocketAddr::from((Ipv6Addr::LOCALHOST, 7509))]
         );
         assert_eq!(
             super::ws_api_probe_addrs(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 7509),
-            vec![
-                SocketAddr::from((Ipv4Addr::LOCALHOST, 7509)),
-                SocketAddr::from((Ipv6Addr::LOCALHOST, 7509)),
-            ]
+            vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 7509))]
         );
         assert_eq!(
             super::ws_api_probe_addrs(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 7509),
-            vec![
-                SocketAddr::from((Ipv6Addr::LOCALHOST, 7509)),
-                SocketAddr::from((Ipv4Addr::LOCALHOST, 7509)),
-            ]
+            vec![SocketAddr::from((Ipv6Addr::LOCALHOST, 7509))]
         );
         assert_eq!(
             super::ws_api_probe_addrs(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 7509),

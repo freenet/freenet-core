@@ -3,7 +3,7 @@
 //!
 //! Spawns the real `freenet` binary to verify that `main()` preserves the typed
 //! `ClientApiPortInUse` error chain across `run_local` / `serve_dual_stack`,
-//! classifies companion and wildcard bind conflicts accurately, emits exit 47
+//! classifies wildcard bind conflicts accurately, emits exit 47
 //! without `"already in use"` (for pre-PR macOS wrapper safety), and that
 //! `FREENET_POST_STOP_EXIT_CODE=47 freenet update --quiet` bails out immediately
 //! with `EXIT_CODE_ALREADY_UP_TO_DATE` (2) without touching the network.
@@ -116,12 +116,17 @@ fn spawn_http_404_listener(
     })
 }
 
-/// Companion IPv4 conflict in `local` mode (which skips startup preflight and
-/// exercises `run_local` -> `serve_dual_stack` -> `ClientApiPortInUse` -> `main()`):
-/// holding `127.0.0.1:P` while `[::1]:P` is free must cause `freenet local` to
-/// exit 47 with `--ws-api-port` guidance and without `"already in use"`.
+/// Regression for #6842: a companion IPv4 conflict in `local` mode (which
+/// skips startup preflight and exercises `run_local` -> `serve_dual_stack`)
+/// must NOT stop the node. Holding `127.0.0.1:P` while `[::1]:P` is free, the
+/// node must keep running and serve the client API on `[::1]:P`, as v0.2.178
+/// did. Exiting 47 here left a node that no supervisor would ever update.
 #[test]
-fn local_mode_companion_ipv4_conflict_exits_47() {
+fn local_mode_companion_ipv4_conflict_keeps_serving_on_primary() {
+    if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
+        // No IPv6 loopback on this host: the primary family is unavailable.
+        return;
+    }
     let (holder, port) = (0..16)
         .find_map(|_| {
             let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
@@ -136,41 +141,74 @@ fn local_mode_companion_ipv4_conflict_exits_47() {
     let srv = spawn_http_404_listener(holder, Arc::clone(&stop));
 
     let tmp = tempfile::tempdir().unwrap();
-    let mut cmd = Command::new(freenet_bin());
-    cmd.args([
-        "local",
-        "--ws-api-port",
-        &port.to_string(),
-        "--config-dir",
-        tmp.path().to_str().unwrap(),
-        "--data-dir",
-        tmp.path().to_str().unwrap(),
-        "--log-dir",
-        tmp.path().to_str().unwrap(),
-    ])
-    .env("HOME", tmp.path())
-    .env("XDG_CONFIG_HOME", tmp.path())
-    .env("XDG_DATA_HOME", tmp.path())
-    .env_remove("STATE_DIRECTORY");
+    let mut child = Command::new(freenet_bin())
+        .args([
+            "local",
+            "--ws-api-port",
+            &port.to_string(),
+            "--config-dir",
+            tmp.path().to_str().unwrap(),
+            "--data-dir",
+            tmp.path().to_str().unwrap(),
+            "--log-dir",
+            tmp.path().to_str().unwrap(),
+        ])
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path())
+        .env("XDG_DATA_HOME", tmp.path())
+        .env_remove("STATE_DIRECTORY")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn freenet local");
 
-    let out = run_with_timeout(&mut cmd, CHILD_EXIT_TIMEOUT, "freenet local");
+    // Wait until the primary answers HTTP, or the child exits.
+    let primary = std::net::SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+    let deadline = Instant::now() + CHILD_EXIT_TIMEOUT;
+    let mut served = false;
+    let mut exited = None;
+    while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            exited = Some(status);
+            break;
+        }
+        if let Ok(mut s) =
+            std::net::TcpStream::connect_timeout(&primary, Duration::from_millis(500))
+        {
+            drop(s.set_read_timeout(Some(Duration::from_secs(5))));
+            drop(s.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+            let mut buf = Vec::new();
+            drop(s.read_to_end(&mut buf));
+            if buf.starts_with(b"HTTP/1.1") {
+                served = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // A fatal companion conflict exits within moments of binding: give it a
+    // little longer to show it would have died, then stop the node.
+    if served {
+        std::thread::sleep(Duration::from_secs(2));
+        if let Ok(Some(status)) = child.try_wait() {
+            exited = Some(status);
+        }
+    }
+    drop(child.kill());
+    let out = child.wait_with_output().expect("wait for freenet local");
 
     stop.store(true, Ordering::Relaxed);
     srv.join().unwrap();
 
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        out.status.code(),
-        Some(EXIT_CODE_PORT_IN_USE),
-        "companion IPv4 non-Freenet conflict must exit 47; stderr:\n{stderr}"
+    assert!(
+        exited.is_none(),
+        "companion IPv4 conflict must not stop the node (exited with {:?}); stderr:\n{stderr}",
+        exited.map(|s| s.code())
     );
     assert!(
-        stderr.contains("--ws-api-port"),
-        "stderr must suggest --ws-api-port; got:\n{stderr}"
-    );
-    assert!(
-        !stderr.contains("already in use"),
-        "exit 47 stderr must avoid 'already in use' for pre-PR macOS wrapper safety; got:\n{stderr}"
+        served,
+        "node must serve the client API on the free primary {primary}; stderr:\n{stderr}"
     );
 }
 
