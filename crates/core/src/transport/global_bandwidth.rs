@@ -138,11 +138,11 @@ impl GlobalBandwidthManager {
     /// Unregister a closed connection and return the new per-connection rate.
     ///
     /// Call this when a connection is closed to rebalance bandwidth.
-    /// Uses `fetch_update` to prevent atomic underflow if called when count is already 0.
+    /// Uses `try_update` to prevent atomic underflow if called when count is already 0.
     pub fn unregister_connection(&self) -> usize {
         let result =
             self.connection_count
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                     if count > 0 {
                         Some(count - 1)
                     } else {

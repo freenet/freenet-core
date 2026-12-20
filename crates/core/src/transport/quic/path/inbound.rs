@@ -1797,7 +1797,7 @@ impl ConnStaging {
         let cap = self.cap.load(Ordering::Relaxed);
         let added = self
             .held
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
                 held.checked_add(bytes).filter(|after| *after <= cap)
             });
         match added {
@@ -1818,7 +1818,7 @@ impl ConnStaging {
     fn release(&self, bytes: usize) {
         // The closure never refuses, so this cannot fail.
         self.held
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
                 Some(held.saturating_sub(bytes))
             })
             .ok();
@@ -2204,7 +2204,7 @@ impl ConnRanges {
         };
         let before = self
             .held
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
                 Some(apply(held))
             })
             .unwrap_or_else(|held| held);

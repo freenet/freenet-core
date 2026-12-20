@@ -417,7 +417,7 @@ registration — when any of these hold, mirroring `telemetry_suppression_reason
 1. `!cfg.enabled`
 2. `cfg.is_test_environment` (the `--id` flag)
 3. `cfg!(test)`
-4. `running_under_cargo_test()` (executable's parent dir is `deps/`)
+4. `running_under_cargo_test()` (executable runs from cargo's build dir: `deps/` in layout v1, `build/<pkg>/<hash>/out/` in layout v2)
 
 Same rationale as #4366: keyed only on signals a real release binary never trips,
 and deliberately not on `cfg!(feature = "testing")`, which leaks onto the shipped
@@ -497,7 +497,7 @@ that check before building anything — `init` is otherwise unreachable under
   function, no network.
 - Suppression: the pure decision function returns "export" only for a
   production-shaped input, and a reason for each of disabled / `--id` /
-  `cfg(test)` / cargo-`deps` harness. Both directions.
+  `cfg(test)` / cargo build-dir harness. Both directions.
 - Isolation: enforced structurally — the otel decision function takes
   `&OtelConfig` and cannot reach `TelemetryConfig` — plus a review check that
   the diff touches `telemetry.rs` in exactly one line (the `pub(crate)`

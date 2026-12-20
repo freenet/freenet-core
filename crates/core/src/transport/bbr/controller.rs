@@ -436,7 +436,7 @@ impl<T: TimeSource> BbrController<T> {
     /// from the sender task). Does NOT touch cwnd or the delivery sampler.
     pub fn release_flightsize(&self, bytes: usize) {
         self.flightsize
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 Some(current.saturating_sub(bytes))
             })
             .ok();

@@ -642,13 +642,21 @@ type Recorded = (Late, u64, usize);
 
 /// Gate 15's counts of 100, measured at the head that set its 0.90 floor
 /// (#6566). The worst cells sit on that floor.
+///
+/// Re-recorded for Rust 1.100 (late server 2 s: 96 -> 97; late client 8 s:
+/// 91 -> 90). Rust 1.100 computes `Duration::mul_f32` in f64, so quinn's
+/// time-threshold loss timer (`rtt.mul_f32(9/8)`) at an 800 ms RTT fires at
+/// exactly 900 ms instead of 900.000036 ms. That lands it on a tie with other
+/// sends in virtual time, reorders packets, and so re-deals the shared
+/// handshake-loss draws for the rest of the run: one seed flips each way.
+/// Transport behaviour is unchanged.
 const GATE_15_RECORDED: &[Recorded] = &[
     (Late::Server, 0, 99),
-    (Late::Server, 2_000, 96),
+    (Late::Server, 2_000, 97),
     (Late::Server, 4_000, 90),
     (Late::Client, 0, 99),
     (Late::Client, 4_000, 99),
-    (Late::Client, 8_000, 91),
+    (Late::Client, 8_000, 90),
 ];
 
 /// Gate 17's jitter-edge counts of 20, measured at the head that set its

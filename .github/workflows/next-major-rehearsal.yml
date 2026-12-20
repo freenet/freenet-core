@@ -161,7 +161,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: ${{ steps.plan.outputs.run == 'true' }}
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
           targets: wasm32-unknown-unknown
 
       # No rust-cache: a daily non-required job would add multi-GB entries to

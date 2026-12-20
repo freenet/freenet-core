@@ -2943,14 +2943,9 @@ impl ReDb {
         }
         let has_admin_none = bytes[0] != 0;
         let rest = &bytes[1..];
-        let mut origins = Vec::with_capacity(rest.len() / 32);
-        for chunk in rest.chunks_exact(32) {
-            // `chunks_exact(32)` yields exactly-32 slices, but decode fallibly
-            // (no production `.unwrap()`): a wrong-length chunk is skipped.
-            if let Ok(arr) = <[u8; 32]>::try_from(chunk) {
-                origins.push(arr);
-            }
-        }
+        // `as_chunks` yields `[u8; 32]` arrays directly, so decoding needs no
+        // fallible conversion; a trailing partial chunk is ignored.
+        let origins = rest.as_chunks::<32>().0.to_vec();
         (has_admin_none, origins)
     }
 

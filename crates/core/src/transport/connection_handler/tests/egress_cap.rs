@@ -20,7 +20,7 @@ struct Lossy {
 impl Lossy {
     fn take_drop(&self) -> bool {
         self.drops_left
-            .fetch_update(
+            .try_update(
                 std::sync::atomic::Ordering::AcqRel,
                 std::sync::atomic::Ordering::Acquire,
                 |n| n.checked_sub(1),

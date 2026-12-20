@@ -73,7 +73,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
           targets: wasm32-unknown-unknown
 
       - name: Pull Docker images for NAT simulation

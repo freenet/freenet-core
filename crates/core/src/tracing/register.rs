@@ -2,7 +2,6 @@ use std::{path::PathBuf, sync::Arc, time::SystemTime};
 
 use chrono::{DateTime, Utc};
 use either::Either;
-use freenet_stdlib::prelude::*;
 use futures::{FutureExt, future::BoxFuture};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;

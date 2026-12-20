@@ -179,10 +179,8 @@ fn rotating_log_family(name: &str) -> Option<LogFamily> {
     // bound.
     let (family, stem) = if let Some(rest) = name.strip_prefix("freenet.error.") {
         (LogFamily::Error, rest)
-    } else if let Some(rest) = name.strip_prefix("freenet.") {
-        (LogFamily::Main, rest)
     } else {
-        return None;
+        (LogFamily::Main, name.strip_prefix("freenet.")?)
     };
     // After stripping the prefix and suffix, the remainder must be the
     // date-hour stem. We don't parse the stem strictly; cheap shape

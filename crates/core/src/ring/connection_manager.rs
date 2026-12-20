@@ -2827,7 +2827,7 @@ impl ConnectionManager {
             MapEntry::Vacant(vacant) => {
                 let reserve_slot = || {
                     self.transient_in_use
-                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
                             (current < self.transient_budget).then_some(current + 1)
                         })
                         .is_ok()

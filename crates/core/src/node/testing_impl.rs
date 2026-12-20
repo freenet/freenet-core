@@ -4626,7 +4626,7 @@ impl SimNetwork {
         let mut peers = vec![];
 
         // Phase 1: Start all gateways first and collect their addresses
-        let gateways: Vec<_> = self.gateways.drain(..).collect();
+        let gateways: Vec<_> = std::mem::take(&mut self.gateways);
         let mut gateway_addrs = Vec::with_capacity(gateways.len());
 
         for (mut node, config) in gateways {
@@ -4750,7 +4750,7 @@ impl SimNetwork {
         }
 
         // Phase 3: Start all regular nodes
-        let nodes: Vec<_> = self.nodes.drain(..).collect();
+        let nodes: Vec<_> = std::mem::take(&mut self.nodes);
         for (mut node, label) in nodes {
             // Get node address from tracked addresses
             let node_addr = self
@@ -4891,7 +4891,7 @@ impl SimNetwork {
         }
 
         // Phase 1: Start all gateways first and collect their addresses
-        let gateways: Vec<_> = self.gateways.drain(..).collect();
+        let gateways: Vec<_> = std::mem::take(&mut self.gateways);
         let mut gateway_addrs = Vec::with_capacity(gateways.len());
 
         for (node, config) in gateways {
@@ -5934,11 +5934,12 @@ impl SimNetwork {
     /// # Returns
     /// * `Ok(OperationSummary)` - If all operations completed
     /// * `Err(OperationSummary)` - If timeout reached with pending operations
+    ///   (boxed: the summary is large and this is the cold path)
     pub async fn await_operation_completion(
         &self,
         timeout: Duration,
         poll_interval: Duration,
-    ) -> Result<OperationSummary, OperationSummary> {
+    ) -> Result<OperationSummary, Box<OperationSummary>> {
         // Use tokio::time::Instant for deterministic behavior in simulation
         let start = tokio::time::Instant::now();
 
@@ -5957,7 +5958,7 @@ impl SimNetwork {
                     completed,
                     pending.saturating_sub(completed)
                 );
-                return Err(summary);
+                return Err(Box::new(summary));
             }
 
             tokio::time::sleep(poll_interval).await;
@@ -6141,7 +6142,7 @@ impl SimNetwork {
         // Register all gateways as Turmoil hosts
         // Turmoil's sim.host requires Fn (can be called multiple times),
         // so we wrap non-Clone values in Arc<Mutex<Option<T>>> and take them on first call
-        let gateways: Vec<_> = self.gateways.drain(..).collect();
+        let gateways: Vec<_> = std::mem::take(&mut self.gateways);
         for (node, config) in gateways {
             let label = config.label.clone();
             let host_name = label.to_string();
@@ -6210,7 +6211,7 @@ impl SimNetwork {
         }
 
         // Register all regular nodes as Turmoil hosts
-        let nodes: Vec<_> = self.nodes.drain(..).collect();
+        let nodes: Vec<_> = std::mem::take(&mut self.nodes);
         for (node, label) in nodes {
             let host_name = label.to_string();
             let receiver_ch = self.receiver_ch.clone();
@@ -6612,7 +6613,7 @@ impl SimNetwork {
         let use_mock_wasm = self.use_mock_wasm;
 
         // Register all gateways as Turmoil hosts
-        let gateways: Vec<_> = self.gateways.drain(..).collect();
+        let gateways: Vec<_> = std::mem::take(&mut self.gateways);
         for (mut node, config) in gateways {
             let label = config.label.clone();
             let host_name = label.to_string();
@@ -6718,7 +6719,7 @@ impl SimNetwork {
         }
 
         // Register all regular nodes as Turmoil hosts
-        let nodes: Vec<_> = self.nodes.drain(..).collect();
+        let nodes: Vec<_> = std::mem::take(&mut self.nodes);
         for (mut node, label) in nodes {
             let host_name = label.to_string();
             let receiver_ch = self.receiver_ch.clone();
@@ -7282,7 +7283,7 @@ impl SimNetwork {
         let total_peer_num = self.gateways.len() + self.nodes.len();
 
         // Register all gateways as Turmoil hosts
-        let gateways: Vec<_> = self.gateways.drain(..).collect();
+        let gateways: Vec<_> = std::mem::take(&mut self.gateways);
         for (node, config) in gateways {
             let label = config.label.clone();
             let host_name = label.to_string();
@@ -7349,7 +7350,7 @@ impl SimNetwork {
         }
 
         // Register all regular nodes as Turmoil hosts
-        let nodes: Vec<_> = self.nodes.drain(..).collect();
+        let nodes: Vec<_> = std::mem::take(&mut self.nodes);
         for (node, label) in nodes {
             let host_name = label.to_string();
             let receiver_ch = self.receiver_ch.clone();
@@ -7569,7 +7570,7 @@ impl SimNetwork {
             // Spawn gateway nodes
             let mut node_handles = Vec::new();
 
-            let gateways: Vec<_> = self.gateways.drain(..).collect();
+            let gateways: Vec<_> = std::mem::take(&mut self.gateways);
             for (node, config) in gateways {
                 let label = config.label.clone();
                 let receiver_ch = self.receiver_ch.clone();
@@ -7624,7 +7625,7 @@ impl SimNetwork {
             }
 
             // Spawn regular nodes with staggered start
-            let nodes: Vec<_> = self.nodes.drain(..).collect();
+            let nodes: Vec<_> = std::mem::take(&mut self.nodes);
             for (i, (node, label)) in nodes.into_iter().enumerate() {
                 let receiver_ch = self.receiver_ch.clone();
                 let addr = *self.node_addresses.get(&label).expect("node address");

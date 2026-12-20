@@ -2323,9 +2323,9 @@ fn inconclusive_detail(reason: &Inconclusive) -> Option<&str> {
 /// before truncating also means the cap bounds what is actually printed rather than
 /// what was parsed.
 fn present_detail(text: &str) -> String {
-    // `str::escape_debug`, not `char::escape_debug` in a loop: the former escapes a
-    // LEADING grapheme-extend character and leaves one mid-string alone, and driving
-    // it per character would silently lose that distinction.
+    // Exactly which characters `str::escape_debug` escapes is std's choice and has
+    // changed across versions (Rust 1.100 began escaping every grapheme-extend
+    // character, not only a leading one); nothing here depends on it.
     //
     // Bounded by [`take_presented`] BEFORE anything is collected, because the
     // iterator is lazy: only as much of the message is read as the cap needs.
@@ -5211,16 +5211,17 @@ mod tests {
     /// byte-offset cap would be a contract-triggerable crash of the entire run,
     /// taking every other case's result with it.
     ///
-    /// The fixture's sensitivity is load-bearing and non-obvious: `str::escape_debug`
-    /// escapes a grapheme-extending character only when it BEGINS the string, so
-    /// `"e\u{301}"` repeated stays multi-byte all the way through escaping and the
-    /// byte at the cap lands mid-character. Lead with the combining mark, or pick a
-    /// character that escaping turns into ASCII, and this silently becomes an
-    /// all-ASCII test that still passes while guarding nothing. The assertion below
-    /// pins that the escaped form really is still multi-byte.
+    /// The fixture's sensitivity is load-bearing and non-obvious: it must stay
+    /// multi-byte after `escape_debug`, or this silently becomes an all-ASCII test
+    /// that still passes while guarding nothing. A printable 3-byte character
+    /// (`€`) is left alone by escaping; after one leading ASCII byte, both byte
+    /// 200 and byte 201 land mid-character. (The previous fixture, `"e\u{301}"`,
+    /// stopped working in Rust 1.100, which escapes every grapheme-extending
+    /// character, not just a leading one.) The assertion below pins that the
+    /// escaped form really is still multi-byte.
     #[test]
     fn a_long_multibyte_message_is_truncated_without_panicking() {
-        let message = "e\u{301}".repeat(MAX_INCONCLUSIVE_EXAMPLE_CHARS * 2);
+        let message = format!("x{}", "€".repeat(MAX_INCONCLUSIVE_EXAMPLE_CHARS * 2));
         let escaped: String = message.escape_debug().collect();
         assert!(
             escaped.len() > escaped.chars().count(),

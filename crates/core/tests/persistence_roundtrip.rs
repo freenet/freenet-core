@@ -128,7 +128,7 @@ impl NodeProcess {
             .arg("network")
             // This spawns the REAL release-style `freenet` binary as a separate
             // process. Unlike in-process `#[freenet_test]` nodes (which run from
-            // the cargo `deps/` harness and are auto-suppressed by
+            // cargo's build-dir test harness and are auto-suppressed by
             // `running_under_cargo_test()`), this subprocess runs from
             // `target/<profile>/freenet` with no `--id`, so neither test signal
             // fires and telemetry would default ON — POSTing release-tagged

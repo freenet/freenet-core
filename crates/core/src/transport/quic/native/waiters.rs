@@ -131,7 +131,7 @@ impl<A: NativeAttempt> NativeWaiters<A> {
         // attempt that is not counted yet.
         if slot
             .busy
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_IN_FLIGHT).then_some(n + 1)
             })
             .is_err()

@@ -838,10 +838,8 @@ pub(super) mod tests {
     fn classify_cfg_test_attr(attr_no_ws: &str) -> Option<bool> {
         let (is_inner, body) = if let Some(rest) = attr_no_ws.strip_prefix("#![") {
             (true, rest.strip_suffix(']')?)
-        } else if let Some(rest) = attr_no_ws.strip_prefix("#[") {
-            (false, rest.strip_suffix(']')?)
         } else {
-            return None;
+            (false, attr_no_ws.strip_prefix("#[")?.strip_suffix(']')?)
         };
         let cfg_arg = body.strip_prefix("cfg(")?.strip_suffix(')')?;
         cfg_pred_implies_test(cfg_arg).then_some(is_inner)

@@ -1415,7 +1415,7 @@ pub fn build_ring_svg(
             "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"2.5\" class=\"ring-hosted\"><title>{title}</title></circle>",
             x = kx,
             y = ky,
-            title = html_escape(&format!("{} (hosted)", &c.key_short)),
+            title = html_escape(&format!("{} (hosted)", c.key_short)),
         )
         .ok();
     }

@@ -286,7 +286,7 @@ impl<T: TimeSource> LedbatController<T> {
         self.cwnd.store(new_cwnd, Ordering::Release);
         // Update peak if this is a new maximum (lock-free max update)
         self.peak_cwnd
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current_peak| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current_peak| {
                 if new_cwnd > current_peak {
                     Some(new_cwnd)
                 } else {
@@ -354,7 +354,7 @@ impl<T: TimeSource> LedbatController<T> {
 
         // Decrease flightsize with saturating subtraction to prevent underflow
         self.flightsize
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 Some(current.saturating_sub(bytes_acked_now))
             })
             .ok();
@@ -608,13 +608,9 @@ impl<T: TimeSource> LedbatController<T> {
             CongestionState::CongestionAvoidance => {
                 // Check if it's time for the next scheduled slowdown
                 let next_slowdown = self.next_slowdown_time_nanos.load(Ordering::Acquire);
-                if now_nanos >= next_slowdown
+                now_nanos >= next_slowdown
                     && next_slowdown != u64::MAX
                     && self.start_slowdown(now_nanos, base_delay)
-                {
-                    return true;
-                }
-                false
             }
             CongestionState::WaitingForSlowdown => {
                 let next_slowdown = self.next_slowdown_time_nanos.load(Ordering::Acquire);
@@ -930,7 +926,7 @@ impl<T: TimeSource> LedbatController<T> {
     /// Called when ACK received for a retransmitted packet.
     pub fn on_ack_without_rtt(&self, bytes_acked: usize) {
         self.flightsize
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 Some(current.saturating_sub(bytes_acked))
             })
             .ok();
@@ -949,7 +945,7 @@ impl<T: TimeSource> LedbatController<T> {
     /// controller.
     pub fn release_flightsize(&self, bytes: usize) {
         self.flightsize
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 Some(current.saturating_sub(bytes))
             })
             .ok();

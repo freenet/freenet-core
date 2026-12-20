@@ -3746,7 +3746,7 @@ impl AckWaits {
         let limit = this.limit.load(Ordering::Relaxed);
         let entered = this
             .waiting
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |waiting| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |waiting| {
                 (waiting < limit).then_some(waiting + 1)
             })
             .is_ok();

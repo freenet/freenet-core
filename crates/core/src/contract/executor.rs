@@ -1001,7 +1001,7 @@ impl From<RequestError> for ExecutorError {
 impl Display for ExecutorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.inner {
-            Either::Left(l) => write!(f, "{}", &**l),
+            Either::Left(l) => write!(f, "{}", **l),
             Either::Right(r) => write!(f, "{}", &**r),
         }
     }

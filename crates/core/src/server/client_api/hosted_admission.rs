@@ -281,12 +281,12 @@ impl HostedAdmission {
                 // Reserve the slot under the shard guard, so concurrent
                 // admissions can never take `active` past the cap.
                 let cap = self.0.connection_cap;
-                let reserved =
-                    self.0
-                        .active
-                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                            (n < cap).then_some(n + 1)
-                        });
+                let reserved = self
+                    .0
+                    .active
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                        (n < cap).then_some(n + 1)
+                    });
                 if reserved.is_err() {
                     drop(slot);
                     return self.refuse_connection(&self.0.refused_connections);

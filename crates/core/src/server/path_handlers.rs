@@ -957,6 +957,10 @@ fn accessed_recently(instance_id: &ContractInstanceId) -> bool {
 /// state hash that `unpack_if_stale` compares against, and rewriting them would
 /// race a concurrent unpack. Best effort — a missing file (cold cache) or a
 /// read-only cache dir must never fail a user request.
+#[allow(
+    deprecated,
+    reason = "filetime deprecates set_file_mtime on rustc >= 1.99 in favour of std::fs::set_times, which needs rustc 1.99; our rust-version is 1.95"
+)]
 async fn persist_cache_access_marker(hash_path: PathBuf) {
     let result = tokio::task::spawn_blocking(move || {
         filetime::set_file_mtime(&hash_path, filetime::FileTime::now())
@@ -4075,6 +4079,10 @@ mod tests {
         assert_eq!(dir_size(root.path()), 12 * CHARGE + 100);
     }
 
+    #[allow(
+        deprecated,
+        reason = "filetime deprecates set_file_mtime on rustc >= 1.99 in favour of std::fs::set_times, which needs rustc 1.99; our rust-version is 1.95"
+    )]
     fn set_marker_age(path: &Path, age: Duration) {
         let when = SystemTime::now() - age;
         filetime::set_file_mtime(path, filetime::FileTime::from_system_time(when))

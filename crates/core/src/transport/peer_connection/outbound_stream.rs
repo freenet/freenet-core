@@ -3286,7 +3286,7 @@ mod tests {
         async fn send_to(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
             let allowed = self
                 .remaining_ok
-                .fetch_update(
+                .try_update(
                     std::sync::atomic::Ordering::AcqRel,
                     std::sync::atomic::Ordering::Acquire,
                     |n| n.checked_sub(1),
@@ -3308,7 +3308,7 @@ mod tests {
         fn send_to_blocking(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
             let allowed = self
                 .remaining_ok
-                .fetch_update(
+                .try_update(
                     std::sync::atomic::Ordering::AcqRel,
                     std::sync::atomic::Ordering::Acquire,
                     |n| n.checked_sub(1),

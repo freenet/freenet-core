@@ -2147,7 +2147,7 @@ fn a_jittery_lossy_native_path_is_not_closed_smoke_test() {
                 network,
                 Some(Arc::new(move |_, _, _, _| {
                     let next = state
-                        .fetch_update(Relaxed, Relaxed, |x| {
+                        .try_update(Relaxed, Relaxed, |x| {
                             Some(x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1))
                         })
                         .unwrap_or_default();
@@ -7039,7 +7039,7 @@ fn seeded_loss_from(
             counted.seen.fetch_add(1, Relaxed);
             // A fixed linear congruential sequence, one draw per datagram.
             let next = state
-                .fetch_update(Relaxed, Relaxed, |x| {
+                .try_update(Relaxed, Relaxed, |x| {
                     Some(x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1))
                 })
                 .unwrap_or_default();
