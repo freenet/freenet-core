@@ -37,6 +37,22 @@ CA_CN="Freenet old-updater rehearsal throwaway CA"
 WAIT_SECS="${REHEARSAL_WAIT_SECS:-900}"
 
 log()  { printf '[rehearsal] %s\n' "$*"; }
+
+# Run a command for at most $1 seconds. Teardown must finish even when a
+# command waits on something that never comes (an authorization prompt, a
+# service manager), and macOS has no `timeout`.
+bounded() {
+  local secs="$1"; shift
+  "$@" &
+  local pid=$! i
+  for ((i = 0; i < secs * 5; i++)); do
+    kill -0 "$pid" 2>/dev/null || { wait "$pid"; return $?; }
+    sleep 0.2
+  done
+  printf '[rehearsal] gave up after %ss: %s\n' "$secs" "$*" >&2
+  kill "$pid" 2>/dev/null
+  return 124
+}
 fail() { printf '::error::%s\n' "$*" >&2; exit 1; }
 
 case "$(uname -s)" in
@@ -179,11 +195,11 @@ untrust_ca() {
       fi ;;
     macos)
       if [ -f "$REHEARSAL_DIR/tls/ca.crt" ]; then
-        $SUDO security remove-trusted-cert -d "$REHEARSAL_DIR/tls/ca.crt" 2>/dev/null || true
+        bounded 30 $SUDO security remove-trusted-cert -d "$REHEARSAL_DIR/tls/ca.crt" 2>/dev/null || true
       fi
-      $SUDO security delete-certificate -c "$CA_CN" /Library/Keychains/System.keychain 2>/dev/null || true ;;
+      bounded 30 $SUDO security delete-certificate -c "$CA_CN" /Library/Keychains/System.keychain 2>/dev/null || true ;;
     windows)
-      certutil.exe -delstore Root "$CA_CN" >/dev/null 2>&1 || true ;;
+      bounded 30 certutil.exe -delstore Root "$CA_CN" >/dev/null 2>&1 || true ;;
   esac
 }
 
@@ -257,7 +273,11 @@ probe_redirect() {
   # Proves the redirect and the trust anchor from the outside before any node
   # runs: if this fails, a red result would say nothing about the updater.
   local out
-  out="$(curl -sS --cacert "$REHEARSAL_DIR/tls/ca.crt" -o /dev/null -w '%{http_code} %{redirect_url}' \
+  local extra=()
+  # schannel cannot check revocation for a private CA; the probe only needs
+  # to prove the redirect and the trust anchor.
+  [ "$OS" = windows ] && extra=(--ssl-no-revoke)
+  out="$(curl -sS ${extra[@]+"${extra[@]}"} --cacert "$REHEARSAL_DIR/tls/ca.crt" -o /dev/null -w '%{http_code} %{redirect_url}' \
     "https://github.com/$REPO/releases/latest" 2>&1)" || fail "probe of the mock failed: $out"
   log "probe: $out"
   [ "$out" = "302 https://github.com/$REPO/releases/tag/$TARGET_TAG" ] \
@@ -292,8 +312,10 @@ start_service() {
 stop_service() {
   [ -e "$BIN" ] || return 0
   [ "$OS" = linux ] && linux_user_env
-  "$BIN" service stop >/dev/null 2>&1 || true
-  "$BIN" service uninstall >/dev/null 2>&1 || true
+  log "teardown: service stop"
+  bounded 60 "$BIN" service stop </dev/null || true
+  log "teardown: service uninstall"
+  bounded 60 "$BIN" service uninstall </dev/null || true
 }
 
 marker_version() {
@@ -387,9 +409,13 @@ cmd_run() {
 
 cmd_teardown() {
   stop_service
+  log "teardown: mock"
   stop_mock
+  log "teardown: hosts"
   restore_hosts
+  log "teardown: CA"
   untrust_ca
+  log "teardown done"
 }
 
 cmd_collect() {
