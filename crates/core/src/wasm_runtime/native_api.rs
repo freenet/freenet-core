@@ -4729,9 +4729,10 @@ mod secret_read_memo_tests {
     /// these host functions keeps its `MEM_ADDR` `Ref` across the store call.
     ///
     /// Only READS can be blocked this way: for `set_secret` it is the read of
-    /// the existing blob before the write, not the write or its `fsync`, and
-    /// `remove_secret` and the redb-backed `get_contract_state(_len)` are not
-    /// exercised. They take their bounds through the same `mem_bounds`.
+    /// the existing blob before the write, not the write or its `fsync`; for
+    /// `remove_secret` the registry read after the unlink. The redb-backed
+    /// `get_contract_state(_len)` is not exercised; it takes its bounds
+    /// through the same `mem_bounds`.
     #[cfg(unix)]
     #[tokio::test]
     async fn secret_host_fns_release_mem_addr_during_disk_io() {
@@ -4740,7 +4741,7 @@ mod secret_read_memo_tests {
             Blob,
             Registry,
         }
-        let cases: [(&str, Blocked, HostCall); 5] = [
+        let cases: [(&str, Blocked, HostCall); 6] = [
             ("get_secret_len", Blocked::Blob, |k, _| {
                 delegate_secrets::get_secret_len(0, k.len() as i32)
             }),
@@ -4753,6 +4754,10 @@ mod secret_read_memo_tests {
             ("set_secret", Blocked::Blob, host_set),
             ("list_secrets_len", Blocked::Registry, |_, _| {
                 delegate_secrets::list_secrets_len(0, 0)
+            }),
+            // Removing a key deregisters it, which reads the key registry.
+            ("remove_secret", Blocked::Registry, |k, _| {
+                delegate_secrets::remove_secret(0, k.len() as i32)
             }),
         ];
         // Every case runs before anything is asserted, so a failure names
@@ -4823,14 +4828,13 @@ mod secret_read_memo_tests {
     #[cfg(unix)]
     fn probe_while_blocked(fifo: &std::path::Path, id: InstanceId) -> Probe {
         use dashmap::try_result::TryResult;
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         use std::time::{Duration, Instant};
 
         // A non-blocking write open fails with ENXIO until a reader has the
-        // FIFO open, so success means the host call is inside its read.
+        // FIFO open, so success means the host call is inside its open or read.
         let deadline = Instant::now() + Duration::from_secs(20);
-        let mut writer = loop {
+        let writer = loop {
             match std::fs::OpenOptions::new()
                 .write(true)
                 .custom_flags(libc::O_NONBLOCK)
@@ -4841,27 +4845,24 @@ mod secret_read_memo_tests {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 Err(_) => {
-                    // Never leave the host call blocked with no writer: wake
-                    // an open already in flight (an O_RDWR open never blocks
-                    // on Linux), then replace the FIFO with a regular file so
-                    // a host call that reaches its read later reads a file.
-                    if let Ok(mut w) = std::fs::OpenOptions::new()
+                    // Give up, but never leave the host call blocked with no
+                    // writer: an O_RDWR open never blocks on Linux and wakes
+                    // an open already in flight.
+                    let Ok(waker) = std::fs::OpenOptions::new()
                         .read(true)
                         .write(true)
                         .custom_flags(libc::O_NONBLOCK)
                         .open(fifo)
-                    {
-                        w.write_all(b"not a secret blob").ok();
-                    }
-                    let plain = fifo.with_extension("plain");
-                    std::fs::write(&plain, b"not a secret blob").unwrap();
-                    std::fs::rename(&plain, fifo).unwrap();
+                    else {
+                        return Probe::NeverRead;
+                    };
+                    release(fifo, waker);
                     return Probe::NeverRead;
                 }
             }
         };
         // The reader cannot finish until `writer` is closed, so for the whole
-        // loop it is parked in its read. Another test in this process may hold
+        // loop it is parked in its open or read. Another test in this process may hold
         // a guard on the same shard for an instant, so only a lock that stays
         // held for the full second counts.
         let probe_deadline = Instant::now() + Duration::from_secs(1);
@@ -4873,9 +4874,22 @@ mod secret_read_memo_tests {
                 TryResult::Locked => std::thread::sleep(Duration::from_millis(1)),
             }
         };
-        writer.write_all(b"not a secret blob").unwrap();
-        drop(writer);
+        release(fifo, writer);
         outcome
+    }
+
+    /// Unblock every reader of `fifo`, present and future, then close
+    /// `writer`. The FIFO is first replaced by a regular file, so an open that
+    /// arrives later reads a file instead of blocking forever with no writer;
+    /// a reader that already holds the FIFO gets a few bytes, then EOF when
+    /// `writer` closes. Write errors (a reader that closed early) are ignored.
+    #[cfg(unix)]
+    fn release(fifo: &std::path::Path, mut writer: std::fs::File) {
+        use std::io::Write;
+        let plain = fifo.with_extension("plain");
+        std::fs::write(&plain, b"not a secret blob").unwrap();
+        std::fs::rename(&plain, fifo).unwrap();
+        writer.write_all(b"not a secret blob").ok();
     }
 
     /// #6323 headline, through the host function a delegate calls: a set over
