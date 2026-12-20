@@ -67,18 +67,12 @@ on:
         description: "Space-separated releases to update FROM (each >= 0.2.172)"
         required: true
         default: "0.2.172 0.2.177"
-  # TEMPORARY, for validating this workflow on its own PR (workflow_dispatch
-  # needs the file on main). Remove before merge.
-  pull_request:
-    paths:
-      - .github/workflows/old-updater-rehearsal.yml
-      - scripts/old-updater-rehearsal/**
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.target_tag || 'v0.2.178' }}-${{ inputs.old_versions || 'default' }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.target_tag }}-${{ inputs.old_versions }}
   cancel-in-progress: false
 
 jobs:
@@ -94,8 +88,8 @@ jobs:
         id: plan
         env:
           # Via env, never templated into the script: inputs are untrusted text.
-          TARGET_TAG_IN: ${{ inputs.target_tag || 'v0.2.178' }} # TEMPORARY fallback
-          OLD_VERSIONS_IN: ${{ inputs.old_versions || '0.2.172 0.2.177' }} # TEMPORARY fallback
+          TARGET_TAG_IN: ${{ inputs.target_tag }}
+          OLD_VERSIONS_IN: ${{ inputs.old_versions }}
         run: |
           set -euo pipefail
           tag="$TARGET_TAG_IN"
