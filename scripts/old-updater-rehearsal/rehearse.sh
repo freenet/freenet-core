@@ -234,7 +234,7 @@ untrust_ca() {
       fi ;;
     windows)
       bounded 30 certutil.exe -delstore Root "$CA_CN" >/dev/null 2>&1 || true
-      if certutil.exe -store Root "$CA_CN" >/dev/null 2>&1; then
+      if bounded 30 certutil.exe -store Root "$CA_CN" >/dev/null 2>&1; then
         printf '::warning::throwaway CA is still in the Root store\n' >&2
       else
         log "throwaway CA removed from the Root store"
@@ -247,7 +247,8 @@ untrust_ca() {
 # bind-mounted /etc/hosts, and Windows has no atomic replace from Git Bash).
 write_hosts() {
   if [ "$OS" = macos ]; then
-    $SUDO cp "$1" /etc/hosts.rehearsal-new && $SUDO mv -f /etc/hosts.rehearsal-new "$HOSTS_FILE"
+    $SUDO cp "$1" /etc/hosts.rehearsal-new && $SUDO mv -f /etc/hosts.rehearsal-new "$HOSTS_FILE" \
+      || { $SUDO rm -f /etc/hosts.rehearsal-new; return 1; }
   else
     $SUDO cp "$1" "$HOSTS_FILE"
   fi
@@ -475,31 +476,46 @@ start_service() {
   cat "$REHEARSAL_DIR/service-start.out"
 }
 
-stop_service() {
-  [ -e "$BIN" ] || return 0
-  [ "$OS" = linux ] && linux_user_env
-  log "teardown: service stop"
-  bounded 60 "$BIN" service stop </dev/null >>"$REHEARSAL_DIR/teardown.out" 2>&1 || true
-  log "teardown: service uninstall"
-  bounded 60 "$BIN" service uninstall </dev/null >>"$REHEARSAL_DIR/teardown.out" 2>&1 || true
-  cat "$REHEARSAL_DIR/teardown.out" 2>/dev/null
-  # The hosts file and CA are restored next; a node still running then could
-  # update from the real GitHub or send telemetry. Make sure none is left.
-  local pids
+node_pids() {
   if [ "$OS" = windows ]; then
-    pids="$(tasklist.exe //FI "IMAGENAME eq freenet.exe" 2>/dev/null || true)"
-    if [[ "$pids" == *freenet.exe* ]]; then
-      log "teardown: freenet.exe still running after service stop; killing it"
-      taskkill.exe //F //IM freenet.exe >/dev/null 2>&1 || true
-    fi
+    local out; out="$(tasklist.exe //FI "IMAGENAME eq freenet.exe" //NH 2>/dev/null || true)"
+    [[ "$out" == *freenet.exe* ]] && echo freenet.exe
   else
-    pids="$(pgrep -f "$BIN" 2>/dev/null || true)"
-    if [ -n "$pids" ]; then
-      log "teardown: node processes still running after service stop ($pids); killing them"
-      # shellcheck disable=SC2086
-      $SUDO kill -9 $pids 2>/dev/null || true
-    fi
+    pgrep -f "$BIN" 2>/dev/null || true
   fi
+}
+
+kill_nodes() {
+  if [ "$OS" = windows ]; then
+    taskkill.exe //F //IM freenet.exe >/dev/null 2>&1 || true
+  else
+    # shellcheck disable=SC2046
+    $SUDO kill -9 $(node_pids) 2>/dev/null || true
+  fi
+}
+
+stop_service() {
+  if [ -e "$BIN" ]; then
+    [ "$OS" = linux ] && linux_user_env
+    log "teardown: service stop"
+    bounded 60 "$BIN" service stop </dev/null >>"$REHEARSAL_DIR/teardown.out" 2>&1 || true
+    log "teardown: service uninstall"
+    bounded 60 "$BIN" service uninstall </dev/null >>"$REHEARSAL_DIR/teardown.out" 2>&1 || true
+    cat "$REHEARSAL_DIR/teardown.out" 2>/dev/null
+  fi
+  # The hosts file and CA are restored next; a node still running then could
+  # update from the real GitHub or send telemetry. Make sure none is left,
+  # including one a supervisor respawns after the first kill.
+  local attempt left
+  for attempt in 1 2 3; do
+    left="$(node_pids | tr '\n' ' ')"
+    [ -n "${left// /}" ] || { [ $attempt = 1 ] || log "teardown: no node process left"; return 0; }
+    log "teardown: node process(es) still running ($left); killing (attempt $attempt)"
+    kill_nodes
+    sleep 2
+  done
+  left="$(node_pids | tr '\n' ' ')"
+  [ -z "${left// /}" ] || printf '::warning::node process(es) still running after teardown: %s\n' "$left" >&2
 }
 
 marker_field() {
@@ -590,15 +606,31 @@ cmd_run() {
   [ "$got" = "$target" ] || fail "installed binary reports '$got', expected $target"
   [ ! -f "$STATE_DIR/known_bad_version" ] || fail "known-bad pin present after the update"
 
-  # The node's own update check (not the probe, which is curl) must have asked
-  # the mock which release is latest: when the target is the current latest
-  # release, the real GitHub gives the identical answer.
-  local start_line node_checks
-  start_line="$(cat "$REHEARSAL_DIR/requests.at-start")"
-  node_checks="$(tail -n +"$((start_line + 1))" "$REHEARSAL_DIR/requests.jsonl" \
-    | grep -F '"path": "/freenet/freenet-core/releases/latest"' | grep -vcF '"ua": "curl/')"
-  [ "${node_checks:-0}" -gt 0 ] || fail "the node's update check never reached the mock"
-  log "node update checks answered by the mock: $node_checks"
+  # The OLD node's update check must have asked the mock which release is
+  # latest: while the target is the current latest release, the real GitHub
+  # gives the identical answer. Only checks logged after the service started
+  # and before the archive was first downloaded count; the updated binary
+  # makes its own later checks with the same user agent.
+  local node_checks
+  node_checks="$("$PY" - "$REHEARSAL_DIR/requests.jsonl" "$(cat "$REHEARSAL_DIR/requests.at-start")" \
+    "/$REPO/releases/download/$TARGET_TAG/$(archive_name)" <<'PY'
+import json, sys
+path, start, archive = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+rows = []
+with open(path, encoding="utf-8") as f:
+    for i, line in enumerate(f):
+        if i >= start and line.strip():
+            rows.append(json.loads(line))
+first_archive = min((r["t"] for r in rows if r["path"] == archive and r["status"] == 200), default=None)
+print(0 if first_archive is None else sum(
+    1 for r in rows
+    if r["path"] == "/freenet/freenet-core/releases/latest"
+    and not r.get("ua", "").startswith("curl/")
+    and r["t"] < first_archive))
+PY
+)"
+  [ "${node_checks:-0}" -gt 0 ] || fail "the old node's update check never reached the mock before the download"
+  log "old node update checks answered by the mock before the download: $node_checks"
   mock_served SHA256SUMS.txt && mock_served "$(archive_name)" || fail "the mock did not serve SHA256SUMS.txt and $(archive_name): the update did not come through it"
   # Every rehearsable release (0.2.172+) verifies the signature set.
   mock_served SHA256SUMS.txt.sigset || fail "SHA256SUMS.txt.sigset was not fetched from the mock"
