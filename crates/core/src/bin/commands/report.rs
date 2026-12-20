@@ -1379,8 +1379,9 @@ fn joins_identifier(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '-')
 }
 
-/// Whether `side` (the text before or after a match) begins at the match
-/// with `::`, a Rust path separator (`crate::max`, `max::Config`).
+/// Whether a Rust path separator `::` adjoins a match: `before` (the text
+/// before it) ends with one, or `after` (the text after it) starts with one
+/// (`crate::max`, `max::Config`).
 fn joined_by_path_separator(before: &str, after: &str) -> bool {
     before.ends_with("::") || after.starts_with("::")
 }
@@ -1469,8 +1470,7 @@ fn profile_len(text: &str, opener: Option<char>) -> usize {
 /// name under [`USER_DIRS`] (also percent-encoded, and as `~name/`) becomes
 /// `<user>`, and so does this user's own name ([`own_names`]) wherever it
 /// stands on its own.
-///
-/// `names` are this user's own names ([`own_names`]); `&[]` for none.
+/// `names` are the own names to remove ([`own_names`]); `&[]` for none.
 fn scrub_paths_with(text: &str, homes: &[String], names: &[String]) -> String {
     let mut spellings: Vec<(String, bool, bool)> = Vec::new();
     for home in homes.iter().filter_map(|home| usable_home(home)) {
@@ -3473,7 +3473,7 @@ stack backtrace:
         );
     }
 
-    /// Any account's name under /home, /Users or C:\Users is removed, also
+    /// Any account's name under a user directory ([`USER_DIRS`]) is removed, also
     /// when the node runs as someone other than the user sending the report,
     /// and whatever home this process thinks it has.
     #[test]
