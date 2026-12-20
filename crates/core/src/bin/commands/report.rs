@@ -374,7 +374,7 @@ impl ReportCommand {
             user_message,
             home_rewritten: false,
         };
-        sanitize_report(&mut report, &home_spellings());
+        sanitize_report(&mut report, &home_spellings(), &login_names());
         Ok(report)
     }
 
@@ -724,25 +724,27 @@ const LOCAL_FILE_PERMISSIONS: &str =
 fn log_contents(home_rewritten: bool) -> &'static str {
     if home_rewritten {
         "they include peer IP addresses, peer ids, contract keys and file paths; your \
-         home directory is shown as ~, user names in home and profile directories \
-         (/home, /Users, /media, C:\\Users) and your own user name as <user>, other \
-         paths are sent as they are"
+         home directory is shown as ~ and user names in home and profile directories \
+         (/home, /Users, /media, C:\\Users) as <user>, as are most other mentions of \
+         your user name; other paths are sent as they are"
     } else {
         "they include peer IP addresses, peer ids, contract keys and file paths; user \
          names in home and profile directories (/home, /Users, /media, C:\\Users) are \
-         shown as <user>, other paths may contain your user name"
+         shown as <user>, as are most other mentions of your user name; other paths \
+         may contain your user name"
     }
 }
 
 /// Everything that leaves the machine is made safe here, on the one report
 /// both `--local` and the upload use: the config is redacted
 /// ([`redact_config`]), and user names are taken out of paths in every
-/// free-text field the node or updater wrote ([`scrub_paths`]), since the
+/// free-text field the node or updater wrote ([`scrub_paths_with`]), since the
 /// node logs its database and cache paths at INFO on every start. `homes`
 /// are this user's home directory as spelled on this machine
 /// ([`home_spellings`]). The user's own description is left as typed.
-fn sanitize_report(report: &mut DiagnosticReport, homes: &[String]) {
+fn sanitize_report(report: &mut DiagnosticReport, homes: &[String], logins: &[String]) {
     report.config = report.config.as_deref().map(redact_config);
+    let names = own_names(homes, logins);
     for text in [
         &mut report.logs.main_log,
         &mut report.logs.error_log,
@@ -750,16 +752,32 @@ fn sanitize_report(report: &mut DiagnosticReport, homes: &[String]) {
         &mut report.network_status,
         &mut report.network_status_error,
         &mut report.auto_update_status,
-        &mut report.config,
     ]
     .into_iter()
     .flatten()
     {
-        *text = scrub_paths(text, homes);
+        *text = scrub_paths_with(text, homes, &names);
+    }
+    // The config's keys are fixed and its values already redacted, so the
+    // own-name pass would only mangle keys (`max-...` for a user `max`).
+    if let Some(config) = report.config.as_mut() {
+        *config = scrub_paths_with(config, homes, &[]);
     }
     report.home_rewritten = homes.iter().any(|home| usable_home(home).is_some());
     report.logs.main_log_size_bytes = report.logs.main_log.as_ref().map_or(0, |l| l.len() as u64);
     report.logs.error_log_size_bytes = report.logs.error_log.as_ref().map_or(0, |l| l.len() as u64);
+}
+
+/// The login names this process runs under, from the environment
+/// (`USER`, `USERNAME`, `LOGNAME`, and `SUDO_USER` for a report run under
+/// sudo). The profile folder can differ from the login (`bob.CORP`, a
+/// Microsoft account's `bobsm`), so the home alone does not name the user.
+fn login_names() -> Vec<String> {
+    ["USER", "USERNAME", "LOGNAME", "SUDO_USER"]
+        .iter()
+        .filter_map(|var| std::env::var(var).ok())
+        .filter(|name| !name.is_empty())
+        .collect()
 }
 
 /// This user's home directory as logs can spell it: as `home_dir` reports it
@@ -994,6 +1012,18 @@ const USER_DIRS: &[UserDir] = &[
         shared: Shared::DocumentsAndSettings,
     },
     UserDir {
+        prefix: "\\/documents and settings\\/",
+        name: NameKind::Profile,
+        anchor: Anchor::Anywhere,
+        shared: Shared::DocumentsAndSettings,
+    },
+    UserDir {
+        prefix: "\\home\\",
+        name: NameKind::Login,
+        anchor: Anchor::Anywhere,
+        shared: Shared::None,
+    },
+    UserDir {
         prefix: "\\docume~1\\",
         name: NameKind::Profile,
         anchor: Anchor::Anywhere,
@@ -1047,23 +1077,41 @@ fn ends_with_drive(before: &str) -> bool {
 /// macOS volume (`/Volumes/Macintosh HD`), or `/run` (`/run/media/<user>`),
 /// each possibly with escaped slashes.
 fn follows_user_dir_root(before_lower: &str) -> bool {
-    let before = before_lower.replace("\\/", "/");
-    if ["file://", "/run", "/system/volumes/data"]
-        .iter()
-        .any(|root| before.ends_with(root))
-    {
+    // Only the end of the text matters; looking at all of it made each call
+    // O(n), and a large log holds many URLs with `/media/` in them.
+    let mut start = before_lower.len().saturating_sub(ROOT_LOOKBEHIND);
+    while !before_lower.is_char_boundary(start) {
+        start += 1;
+    }
+    let before = before_lower[start..].replace("\\/", "/");
+    if before.ends_with("file://") {
         return true;
     }
+    // A root that must itself start a path, so a URL's `/api/run` is not one.
+    let rooted = |root: &str| before.strip_suffix(root).is_some_and(starts_path);
+    if rooted("/run") || rooted("/system/volumes/data") {
+        return true;
+    }
+    // A drive mount: WSL `/mnt/c`, Cygwin `/cygdrive/c`, MSYS `/c`.
     if let Some(drive) = before.strip_suffix(|c: char| c.is_ascii_alphabetic()) {
-        if drive.ends_with("/mnt/") {
+        if drive.ends_with("/mnt/") || drive.ends_with("/cygdrive/") {
             return true;
         }
+        if let Some(rest) = drive.strip_suffix('/') {
+            if starts_path(rest) {
+                return true;
+            }
+        }
     }
+    // A mounted macOS volume, `/Volumes/<name>`.
     before.rfind("/volumes/").is_some_and(|at| {
-        !before[at + "/volumes/".len()..].is_empty()
-            && !before[at + "/volumes/".len()..].contains('/')
+        let name = &before[at + "/volumes/".len()..];
+        !name.is_empty() && !name.contains('/') && starts_path(&before[..at])
     })
 }
+
+/// How far [`follows_user_dir_root`] looks back for a root.
+const ROOT_LOOKBEHIND: usize = 512;
 
 /// Replaces the user-name segment after any [`USER_DIRS`] entry with
 /// `<user>`, whoever's it is (the node may run as another account than the
@@ -1141,25 +1189,40 @@ const PERCENT_USER_DIRS: &[&str] = &[
 /// `<user>`. Shared profile names are exempt as in [`scrub_user_segments`].
 fn scrub_percent_encoded(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
+    let find_from = |prefix: &str, from: usize| lower[from..].find(prefix).map(|i| from + i);
+    let mut next: Vec<Option<usize>> = PERCENT_USER_DIRS.iter().map(|p| find_from(p, 0)).collect();
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
     let mut scan = 0;
-    while let Some((prefix, at)) = PERCENT_USER_DIRS
-        .iter()
-        .filter_map(|p| lower[scan..].find(p).map(|i| (*p, scan + i)))
-        .min_by_key(|&(_, at)| at)
-    {
+    loop {
+        for (hit, prefix) in next.iter_mut().zip(PERCENT_USER_DIRS) {
+            if hit.is_some_and(|at| at < scan) {
+                *hit = find_from(prefix, scan);
+            }
+        }
+        let Some((prefix, at)) = next
+            .iter()
+            .zip(PERCENT_USER_DIRS)
+            .filter_map(|(hit, prefix)| hit.map(|at| (*prefix, at)))
+            .min_by_key(|&(_, at)| at)
+        else {
+            break;
+        };
         let mut name_start = at + prefix.len();
         while lower[name_start..].starts_with("%2f") || lower[name_start..].starts_with("%5c") {
             name_start += 3;
         }
+        // Search for an encoded stop only up to the first raw one, so each
+        // hit costs the length of the name and not of the rest of the text.
         let rest = &lower[name_start..];
+        let raw_end = rest
+            .find(|c: char| is_path_boundary(c) || matches!(c, '&' | '?' | '#'))
+            .unwrap_or(rest.len());
         let name_len = ["%2f", "%5c", "%22"]
             .iter()
-            .filter_map(|stop| rest.find(stop))
-            .chain(rest.find(|c: char| is_path_boundary(c) || matches!(c, '&' | '?' | '#')))
+            .filter_map(|stop| rest[..raw_end].find(stop))
             .min()
-            .unwrap_or(rest.len());
+            .unwrap_or(raw_end);
         scan = at + 1;
         let name = rest[..name_len].replace("%20", " ");
         let shared: &[&str] = match prefix {
@@ -1193,11 +1256,11 @@ fn scrub_tilde_users(text: &str) -> String {
             continue;
         }
         let rest = &text[at + 1..];
-        if !rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        if !rest.starts_with(char::is_alphabetic) {
             continue;
         }
         let len = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+            .find(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-')))
             .unwrap_or(rest.len());
         if !rest[len..].starts_with(['/', '\\']) {
             continue;
@@ -1217,10 +1280,14 @@ const GENERIC_ACCOUNT_NAMES: &[&str] = &[
     "admin",
     "administrator",
     "app",
+    "azureuser",
     "centos",
+    "codespace",
+    "core",
     "daemon",
     "data",
     "debian",
+    "deck",
     "default",
     "docker",
     "fedora",
@@ -1232,6 +1299,7 @@ const GENERIC_ACCOUNT_NAMES: &[&str] = &[
     "networkservice",
     "node",
     "nobody",
+    "opc",
     "owner",
     "pi",
     "public",
@@ -1249,14 +1317,25 @@ const GENERIC_ACCOUNT_NAMES: &[&str] = &[
     "www",
 ];
 
-/// This user's names as `homes` spell them: each usable home's last
-/// component, when it is at least three characters, not all digits and not
+/// This user's names: the last component of each of `homes` that sits
+/// directly under a user directory (`/home/x`, `/Users/x`, `C:\Users\x`; a
+/// home such as `/tmp` or `/var/empty` names no one), and each of `logins`.
+/// Kept when at least three characters, not all digits and not
 /// [`GENERIC_ACCOUNT_NAMES`].
-fn own_names(homes: &[String]) -> Vec<String> {
-    let mut names: Vec<String> = homes
+fn own_names(homes: &[String], logins: &[String]) -> Vec<String> {
+    let from_homes = homes
         .iter()
         .filter_map(|home| usable_home(home))
-        .filter_map(|home| home.rsplit(['/', '\\']).next())
+        .filter_map(|home| {
+            let mut parts = home.rsplit(['/', '\\']);
+            let name = parts.next()?;
+            let parent = parts.next()?.to_ascii_lowercase();
+            ["home", "users", "documents and settings"]
+                .contains(&parent.as_str())
+                .then_some(name)
+        });
+    let mut names: Vec<String> = from_homes
+        .chain(logins.iter().map(String::as_str))
         .map(str::to_ascii_lowercase)
         .filter(|name| {
             name.chars().count() >= 3
@@ -1269,16 +1348,16 @@ fn own_names(homes: &[String]) -> Vec<String> {
     names
 }
 
-/// Whether `c` can continue a word that a name is matched against: a
-/// letter, digit or `_`. A `-` or `.` ends one, so `alice-laptop` names
-/// `alice`.
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+/// Whether `c` joins a name to a longer identifier, so the match is not the
+/// name on its own: a letter, digit, `_`, `-` or `:` (`max-connections`,
+/// `freenet-core`, `crate::core`).
+fn joins_identifier(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | ':')
 }
 
-/// Replaces each of `names` (lower-cased) where it appears as a whole word,
-/// ASCII case-insensitively, with `<user>`: this user's name outside a
-/// path, as in `running as alice`.
+/// Replaces each of `names` (lower-cased) where it appears on its own
+/// ([`joins_identifier`]), ASCII case-insensitively, with `<user>`: this
+/// user's name outside a path, as in `running as alice` or `CORP\alice`.
 fn scrub_own_names(text: &str, names: &[String]) -> String {
     let mut out = text.to_string();
     for name in names {
@@ -1290,8 +1369,12 @@ fn scrub_own_names(text: &str, names: &[String]) -> String {
             let before_ok = out[..at]
                 .chars()
                 .next_back()
-                .is_none_or(|c| !is_word_char(c));
-            let after_ok = out[end..].chars().next().is_none_or(|c| !is_word_char(c));
+                .is_none_or(|c| !joins_identifier(c));
+            // A name followed by `=` is a key (`max=10`), not a value.
+            let after_ok = out[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !joins_identifier(c) && c != '=');
             if at < copied || !before_ok || !after_ok {
                 continue;
             }
@@ -1354,8 +1437,10 @@ fn profile_len(text: &str, opener: Option<char>) -> usize {
 /// a prefix of another spelling cannot split it; then any other user's
 /// name under [`USER_DIRS`] (also percent-encoded, and as `~name/`) becomes
 /// `<user>`, and so does this user's own name ([`own_names`]) wherever it
-/// is a whole word.
-fn scrub_paths(text: &str, homes: &[String]) -> String {
+/// stands on its own.
+///
+/// `names` are this user's own names ([`own_names`]); `&[]` for none.
+fn scrub_paths_with(text: &str, homes: &[String], names: &[String]) -> String {
     let mut spellings: Vec<(String, bool, bool)> = Vec::new();
     for home in homes.iter().filter_map(|home| usable_home(home)) {
         let windows = home.contains('\\') || home.as_bytes().get(1) == Some(&b':');
@@ -1372,7 +1457,7 @@ fn scrub_paths(text: &str, homes: &[String]) -> String {
         out = replace_at_boundary(&out, &spelling, "~", windows, profile);
     }
     let out = scrub_tilde_users(&scrub_percent_encoded(&scrub_user_segments(&out)));
-    scrub_own_names(&out, &own_names(homes))
+    scrub_own_names(&out, names)
 }
 
 /// Whether `home`'s last component sits directly under a `Users`
@@ -3155,7 +3240,9 @@ stack backtrace:
         assert_eq!(collect.matches("collect_config(").count(), 1, "{collect}");
         assert!(collect.contains("config:raw_config,"), "{collect}");
         assert!(
-            collect.ends_with("sanitize_report(&mutreport,&home_spellings());Ok(report)"),
+            collect.ends_with(
+                "sanitize_report(&mutreport,&home_spellings(),&login_names());Ok(report)"
+            ),
             "{collect}"
         );
         assert_eq!(collect.matches("Ok(").count(), 2, "{collect}");
@@ -3240,7 +3327,7 @@ stack backtrace:
     async fn the_uploaded_payload_carries_no_secret_or_home_path() {
         use std::io::Read;
         let mut report = report_with_secrets();
-        sanitize_report(&mut report, &[HOME.to_string()]);
+        sanitize_report(&mut report, &[HOME.to_string()], &[]);
         let (url, body) = capturing_server().await;
         let command = ReportCommand {
             local: None,
@@ -3290,6 +3377,11 @@ stack backtrace:
         );
     }
 
+    /// [`scrub_paths_with`] with this user's names taken from `homes`.
+    fn scrub_paths(text: &str, homes: &[String]) -> String {
+        scrub_paths_with(text, homes, &own_names(homes, &[]))
+    }
+
     fn homes(home: &str) -> Vec<String> {
         vec![home.to_string()]
     }
@@ -3331,7 +3423,7 @@ stack backtrace:
         // No home: the config is still redacted, and the summary does not
         // promise a ~ rewrite.
         let mut report = report_with_secrets();
-        sanitize_report(&mut report, &[]);
+        sanitize_report(&mut report, &[], &[]);
         assert!(!report.config.unwrap().contains("198.51.100.77"));
         assert!(!report.home_rewritten);
     }
@@ -3604,6 +3696,21 @@ stack backtrace:
             ("a file:///Users/Bob%20Smith/x", "a file:///Users/<user>/x"),
             // Another account's home spelled with a tilde.
             ("a ~bob/x '~bob/y'", "a ~<user>/x '~<user>/y'"),
+            ("a ~jöhn/x", "a ~<user>/x"),
+            // MSYS, Cygwin and WSL UNC spellings.
+            ("a /c/Users/bob/x", "a /c/Users/<user>/x"),
+            ("a /cygdrive/c/Users/bob/x", "a /cygdrive/c/Users/<user>/x"),
+            (
+                r"a \\wsl.localhost\Ubuntu\home\bob\x",
+                r"a \\wsl.localhost\Ubuntu\home\<user>\x",
+            ),
+            (
+                r#"{"d":"C:\/Documents and Settings\/bob\/x"}"#,
+                r#"{"d":"C:\/Documents and Settings\/<user>\/x"}"#,
+            ),
+            // At the very end of the text.
+            ("a /media/bob", "a /media/<user>"),
+            ("a %2Fhome%2Fbob", "a %2Fhome%2F<user>"),
             // Case variants.
             (
                 "a /HOME/bob/x /USERS/bob/y",
@@ -3630,7 +3737,10 @@ stack backtrace:
             "/srv/media/bob",
             "took ~5/10 s, ~/x stays",
             "BOBSMI~1 alone",
-            "50%2F100",
+            "x%2Fhomeless a%2Fhome%2F&q=1 a %2Fhome%2F",
+            "a /media/ b /home/",
+            "https://h.example/api/run/media/x.png",
+            "https://h.example/a/volumes/v/Users/bob",
             "C:\\Program Files\\x",
         ];
         for text in kept {
@@ -3662,11 +3772,15 @@ stack backtrace:
     fn this_users_name_is_removed_outside_paths() {
         assert_eq!(
             scrub_paths(
-                "running as alice, user=Alice (alice-laptop) alicex xalice alice_1",
+                "alice running as alice, user=Alice CORP\\alice alicex xalice alice",
                 &homes("/home/alice")
             ),
-            "running as <user>, user=<user> (<user>-laptop) alicex xalice alice_1"
+            "<user> running as <user>, user=<user> CORP\\<user> alicex xalice <user>"
         );
+        // Part of a longer identifier or a key: not the name on its own.
+        let kept = "alice_1 alice-laptop max-connections max=10 freenet-max crate::max";
+        assert_eq!(scrub_paths(kept, &homes("/home/max")), kept);
+        assert_eq!(scrub_paths("a max b", &homes("/home/max")), "a <user> b");
         assert_eq!(
             scrub_paths(r"owner JSmith ok", &homes(r"C:\Users\JSmith")),
             "owner <user> ok"
@@ -3675,6 +3789,48 @@ stack backtrace:
             let text = "freenet root ubuntu ab";
             assert_eq!(scrub_paths(text, &homes(generic)), text, "{generic}");
         }
+        // A home that is not under a user directory names no one.
+        for home in ["/tmp", "/var/empty", "/srv/config"] {
+            let text = "queue empty, tmp and config";
+            assert_eq!(scrub_paths(text, &homes(home)), text, "{home}");
+        }
+    }
+
+    /// The login name counts even when the profile folder differs from it
+    /// (`bob.CORP`, a Microsoft account's `bobsm`), and the redacted config
+    /// is left alone by the own-name pass, whose only effect there would be
+    /// on keys.
+    #[test]
+    fn the_login_name_is_removed_and_the_config_keys_are_kept() {
+        let mut report = sample_report();
+        report.logs.main_log = Some("started by bob from C:\\Users\\bob.CORP\\x".into());
+        report.config = Some("max-number-of-connections = 200\n".into());
+        sanitize_report(
+            &mut report,
+            &[r"C:\Users\bob.CORP".to_string()],
+            &["bob".to_string(), "max".to_string()],
+        );
+        assert_eq!(
+            report.logs.main_log.as_deref(),
+            Some("started by <user> from ~\\x")
+        );
+        assert_eq!(
+            report.config.as_deref(),
+            Some("max-number-of-connections = 200\n")
+        );
+    }
+
+    /// The scrub stays linear on a large log full of matches it must look
+    /// at and reject (URL `/media/` segments) or rewrite. Before the
+    /// lookbehind was bounded this ran for minutes; a hang fails it.
+    #[test]
+    fn scrubbing_a_large_log_full_of_near_misses_stays_fast() {
+        let line = "GET https://h.example/web/k/media/x.png %2Fhome%2Fbob /Users/bob/y\n";
+        let text = line.repeat(60_000);
+        let out = scrub_paths(&text, &[]);
+        assert_eq!(out.lines().count(), 60_000);
+        assert!(!out.contains("bob"));
+        assert!(out.contains("/media/x.png"));
     }
 
     /// A `/home` home still ends at sentence punctuation and spaces.
