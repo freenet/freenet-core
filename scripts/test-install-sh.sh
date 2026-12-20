@@ -1450,6 +1450,37 @@ case "$root_nosudo" in
     *"service install"*) fail "setup_service (root, no SUDO_USER): no service install commands that fail as root" "got: $root_nosudo" ;;
     *) pass "setup_service (root, no SUDO_USER): no service install commands that fail as root" ;;
 esac
+# `curl | sudo sh` where the service user cannot run the binary, or cannot
+# write its directory: the advice is to re-run WITHOUT sudo, so the
+# `sudo ... service install --system` command (a unit that cannot start or
+# cannot update) must not follow it.
+for guard in exec write; do
+    # shellcheck disable=SC2016
+    guard_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" GUARD="$guard" sh -eu -c '
+        . "$INSTALL"
+        os=linux
+        SUDO_USER=alice
+        systemd_running() { return 0; }
+        has_system_unit() { return 1; }
+        has_user_unit() { return 1; }
+        selinux_active() { return 1; }
+        resolve_service_action() { echo system; }
+        is_root() { return 0; }
+        sudo() {
+            case "$GUARD:$*" in
+                exec:*"test -x"*|write:*"test -w"*) return 1 ;;
+            esac
+            return 0
+        }
+        setup_service /root/.local/bin/freenet 0
+    ' 2>&1)
+    case "$guard_out" in
+        *"WITHOUT sudo"*"service install"*) fail "setup_service (sudo, binary $guard guard): no service install commands after the re-run advice" "got: $guard_out" ;;
+        *"WITHOUT sudo"*) pass "setup_service (sudo, binary $guard guard): no service install commands after the re-run advice" ;;
+        *) fail "setup_service (sudo, binary $guard guard): no service install commands after the re-run advice" "guard not reached: $guard_out" ;;
+    esac
+done
+
 # warn_unsupervised's commands are pasteable: quoted path, no trailing comment.
 # shellcheck disable=SC2016
 unsup=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '

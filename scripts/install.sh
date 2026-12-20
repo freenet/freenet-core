@@ -1155,7 +1155,8 @@ register_linux_url_handler() {
 }
 
 # Closing instructions printed at the end of every install, for the install
-# dir $1; $2 is "1" when a service started the node; $4 is "system" when a
+# dir $1; $2 is "1" when a service started the node; $3 is "1" when
+# warn_no_systemd already printed a restart loop; $4 is "system" when a
 # system service was installed, so uninstalling needs sudo. The first lines say
 # whether the service started Freenet and where the dashboard is, then the PATH fix
 # (if needed), then how to uninstall. No command line carries a trailing
@@ -1187,7 +1188,7 @@ print_closing_hints() {
         # "Permission denied". Always the full path, even when `freenet` is on
         # the user's PATH: sudo's secure_path typically excludes the install
         # dir, so a bare `sudo freenet` fails with "command not found".
-        echo "Freenet runs as a system service, so uninstalling it needs sudo."
+        echo "Freenet is installed as a system service, so uninstalling it needs sudo."
         echo "To uninstall Freenet completely, run:"
         printf '  sudo %s uninstall\n' "$(shell_word "$1/freenet")"
         return
@@ -1347,7 +1348,7 @@ setup_service() {
         warn "A system service running a home-directory binary inherits init_t"
         warn "and can be denied by SELinux (see issue #4924)."
         warn "To switch to a user service:"
-        warn "    sudo $bin service uninstall --system"
+        warn "    sudo $(shell_word "$bin") service uninstall --system"
         warn "    then re-run this installer"
     fi
 
@@ -1417,7 +1418,9 @@ setup_service() {
                     warn "home). A system service pointing there would fail to start."
                     warn "Re-run the installer as '$SUDO_USER' WITHOUT sudo:"
                     warn "  curl -fsSL https://freenet.org/install.sh | sh"
-                    warn_unsupervised "$bin"
+                    # A `sudo ... service install --system` here would create
+                    # the unit that cannot start, so print only the warning.
+                    warn_unsupervised "$bin" warn-only
                     return
                 fi
                 # Executing the binary is not enough: the auto-update path
@@ -1441,7 +1444,9 @@ setup_service() {
                     warn "e.g. re-run as '$SUDO_USER' WITHOUT sudo (which defaults"
                     warn "to a writable directory under their home):"
                     warn "  curl -fsSL https://freenet.org/install.sh | sh"
-                    warn_unsupervised "$bin"
+                    # A `sudo ... service install --system` here would create
+                    # the unit that cannot update, so print only the warning.
+                    warn_unsupervised "$bin" warn-only
                     return
                 fi
                 info "Setting up a system service (running as \$SUDO_USER=$SUDO_USER)..."
