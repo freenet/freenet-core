@@ -221,32 +221,55 @@ untrust_ca() {
   esac
 }
 
+# True when a hosts-file line maps one of the redirected or blackholed names.
+names_ours() {
+  awk -v names=" ${MOCK_HOSTS[*]} ${BLACKHOLE_HOSTS[*]} " '
+    /^[[:space:]]*#/ { next }
+    { for (i = 2; i <= NF; i++) { if ($i ~ /^#/) break; if (index(names, " " $i " ")) { print; next } } }'
+}
+
 redirect_hosts() {
-  local with_v6="$1" tmp="$REHEARSAL_DIR/hosts.new"
+  local with_v6="$1" tmp="$REHEARSAL_DIR/hosts.new" pre
   cp "$HOSTS_FILE" "$REHEARSAL_DIR/hosts.orig"
-  cp "$HOSTS_FILE" "$tmp"
-  { printf '\n'
-    for h in "${MOCK_HOSTS[@]}"; do
+  # An existing entry for one of these names (some runner images pin
+  # github.com) would compete with ours: on macOS both are returned and the
+  # node may reach the real GitHub. Our lines go first and existing entries
+  # for these names are commented out; teardown restores the original file.
+  pre="$(names_ours < "$HOSTS_FILE")"
+  [ -z "$pre" ] || log "existing hosts entries for redirected names (disabled for the rehearsal): $pre"
+  { for h in "${MOCK_HOSTS[@]}"; do
       printf '127.0.0.1 %s %s\n' "$h" "$HOSTS_MARK"
       [ "$with_v6" = 1 ] && printf '::1 %s %s\n' "$h" "$HOSTS_MARK"
     done
     for h in "${BLACKHOLE_HOSTS[@]}"; do
       printf '127.0.0.1 %s %s\n::1 %s %s\n' "$h" "$HOSTS_MARK" "$h" "$HOSTS_MARK"
-    done; } >> "$tmp"
+    done
+    awk -v names=" ${MOCK_HOSTS[*]} ${BLACKHOLE_HOSTS[*]} " -v mark="$HOSTS_MARK" '
+      /^[[:space:]]*#/ { print; next }
+      { hit = 0
+        for (i = 2; i <= NF; i++) { if ($i ~ /^#/) break; if (index(names, " " $i " ")) hit = 1 }
+        if (hit) print "#" $0 " " mark; else print }' "$HOSTS_FILE"
+  } > "$tmp"
   $SUDO cp "$tmp" "$HOSTS_FILE" || fail "could not write $HOSTS_FILE"
   flush_dns
   log "hosts redirect in place for ${MOCK_HOSTS[*]} (IPv6: $with_v6); blackholed: ${BLACKHOLE_HOSTS[*]}"
+  if [ "$OS" = macos ]; then
+    log "resolver view of github.com: $(dscacheutil -q host -a name github.com 2>&1 | tr '\n' ' ')"
+  fi
 }
 
 restore_hosts() {
   [ -f "$HOSTS_FILE" ] || return 0
+  if [ -f "$REHEARSAL_DIR/hosts.orig" ]; then
+    $SUDO cp "$REHEARSAL_DIR/hosts.orig" "$HOSTS_FILE" && rm -f "$REHEARSAL_DIR/hosts.orig"
+  fi
   if grep -qF "$HOSTS_MARK" "$HOSTS_FILE"; then
     local tmp="$REHEARSAL_DIR/hosts.clean"
     grep -vF "$HOSTS_MARK" "$HOSTS_FILE" > "$tmp"
     $SUDO cp "$tmp" "$HOSTS_FILE"
-    flush_dns
-    log "hosts redirect removed"
   fi
+  flush_dns
+  log "hosts file restored"
 }
 
 flush_dns() {
