@@ -170,8 +170,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$REHEARSAL_DIR/assets"
-          if ! gh release view "$TARGET_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' \
-            > "$REHEARSAL_DIR/asset-names.txt"; then
+          # Bounded retry for a transient runner network error (seen once:
+          # "error connecting to api.github.com"); a missing or draft release
+          # fails every attempt the same way.
+          retry() { local n; for n in 1 2 3; do "$@" && return 0; echo "attempt $n failed: $*"; sleep $((n * 10)); done; return 1; }
+          # shellcheck disable=SC2016 # positional args, expanded by the inner sh
+          if ! retry sh -c 'gh release view "$1" --repo "$2" --json assets --jq ".assets[].name" > "$3"' _ \
+            "$TARGET_TAG" "$GITHUB_REPOSITORY" "$REHEARSAL_DIR/asset-names.txt"; then
             echo "::error::could not read release $TARGET_TAG (does not exist, a draft - invisible to the read-only workflow token, see the header - or an API error above)"
             exit 1
           fi
@@ -179,8 +184,8 @@ jobs:
           patterns=()
           while IFS= read -r p; do if [ -n "$p" ]; then patterns+=(--pattern "$p"); fi; done <<< "$ASSET_PATTERNS"
           [ ${#patterns[@]} -gt 0 ] || { echo "::error::empty asset pattern list"; exit 1; }
-          gh release download "$TARGET_TAG" --repo "$GITHUB_REPOSITORY" \
-            --dir "$REHEARSAL_DIR/assets" "${patterns[@]}"
+          retry gh release download "$TARGET_TAG" --repo "$GITHUB_REPOSITORY" \
+            --dir "$REHEARSAL_DIR/assets" --clobber "${patterns[@]}"
           ls -la "$REHEARSAL_DIR/assets"
 
       - name: Install the old release (binary only, before any redirect)
