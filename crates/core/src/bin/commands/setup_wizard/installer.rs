@@ -438,8 +438,10 @@ fn add_to_user_path(dir: &Path) -> Result<()> {
     let current_path = String::from_utf16_lossy(
         &raw_val
             .bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect::<Vec<u16>>(),
     )
     .trim_end_matches('\0')

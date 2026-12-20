@@ -123,6 +123,7 @@ jobs:
       # Compile benchmarks first (fast fail on compilation errors)
       - name: Compile Benchmarks
         run: |
+          set -o pipefail  # a failed build must not be masked by `| tee`
           echo "## Compiling Benchmarks" >> $GITHUB_STEP_SUMMARY
           cargo bench --bench transport_ci --features bench --no-run --color=never 2>&1 | tee compile_output.txt
           echo "✅ Benchmark compilation successful" >> $GITHUB_STEP_SUMMARY
@@ -131,7 +132,7 @@ jobs:
           # rather than guessing a directory: cargo 1.100's build-dir layout v2
           # moved bench binaries out of target/release/deps. The build above
           # is already done, so this second invocation is a no-op build.
-          BENCH_BIN=$(cargo bench --bench transport_ci --features bench --no-run --message-format=json 2>/dev/null \
+          BENCH_BIN=$(cargo bench --bench transport_ci --features bench --no-run --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "transport_ci" and .executable != null) | .executable' \
             | tail -1)
           if [ -z "$BENCH_BIN" ] || [ ! -x "$BENCH_BIN" ]; then

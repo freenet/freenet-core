@@ -497,7 +497,7 @@ that check before building anything — `init` is otherwise unreachable under
   function, no network.
 - Suppression: the pure decision function returns "export" only for a
   production-shaped input, and a reason for each of disabled / `--id` /
-  `cfg(test)` / cargo-`deps` harness. Both directions.
+  `cfg(test)` / cargo build-dir harness. Both directions.
 - Isolation: enforced structurally — the otel decision function takes
   `&OtelConfig` and cannot reach `TelemetryConfig` — plus a review check that
   the diff touches `telemetry.rs` in exactly one line (the `pub(crate)`

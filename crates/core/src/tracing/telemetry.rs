@@ -5462,6 +5462,10 @@ mod tests {
             "/w/target/release/deps/transport_ci-0123abcd",
             "/w/target/debug/build/freenet/0123abcd/out/operations_before_join-0123abcd",
             "/w/target/x86_64-unknown-linux-musl/release/build/freenet/0123abcd/out/freenet-0123abcd",
+            // Any executable at `build/<a>/<b>/out/` is treated as a harness,
+            // deliberately: that is the whole v2 shape, and a real node
+            // never runs from there.
+            "/x/build/pkg/hash/out/freenet",
         ] {
             assert!(
                 is_cargo_harness_exe_path(Path::new(harness)),
@@ -5476,6 +5480,9 @@ mod tests {
             "/w/target/debug/examples/analyze_event_logs",
             "/opt/out/freenet",
             "/srv/build/out/freenet",
+            // `out/` at the wrong depth below `build/`.
+            "/w/target/debug/build/out/freenet",
+            "/w/target/debug/build/a/b/c/out/freenet",
             "freenet",
             "/",
         ] {
