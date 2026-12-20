@@ -64,7 +64,20 @@ bounded() {
   kill "$pid" 2>/dev/null
   return 124
 }
-fail() { printf '::error::%s\n' "$*" >&2; exit 1; }
+fail() {
+  printf '::error::%s\n' "$*" >&2
+  # What the resolver saw, for a failure that turns out to be name resolution.
+  if [ "${OS:-}" = macos ] && [ -n "${REHEARSAL_DIR:-}" ]; then
+    { echo "== /etc/hosts"; cat /etc/hosts
+      echo "== dscacheutil github.com"; dscacheutil -q host -a name github.com
+      echo "== dscacheutil api.github.com"; dscacheutil -q host -a name api.github.com
+      echo "== scutil --dns"; scutil --dns
+      echo "== env proxies"; env | grep -i _proxy
+    } > "$REHEARSAL_DIR/resolver-on-failure.txt" 2>&1
+    sed -n '1,60p' "$REHEARSAL_DIR/resolver-on-failure.txt" >&2
+  fi
+  exit 1
+}
 
 case "$(uname -s)" in
   Linux)  OS=linux ;;
@@ -530,7 +543,7 @@ cmd_collect() {
     find "$d" -maxdepth 2 -type f \( -name '*.log' -o -name '*.json' -o -name 'known_bad_version' \) \
       -exec cp {} "$dest/" \; 2>/dev/null
   done
-  for f in requests.jsonl mock.out mock.ready service-install.out service-start.out service-status.out teardown.out journal.txt commit-hits.txt; do
+  for f in requests.jsonl mock.out mock.ready service-install.out service-start.out service-status.out teardown.out journal.txt commit-hits.txt resolver-on-failure.txt hosts.orig; do
     [ -f "$REHEARSAL_DIR/$f" ] && cp "$REHEARSAL_DIR/$f" "$REHEARSAL_OUT/" 2>/dev/null
   done
   if [ "$OS" = linux ]; then
