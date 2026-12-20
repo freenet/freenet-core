@@ -1,0 +1,208 @@
+name: Old-updater rehearsal
+
+# Runs the auto-updater of RELEASED freenet binaries (the code already in the
+# field, unmodified) against a target release, on Linux, macOS (arm64 and
+# x86_64) and Windows, before that target is published.
+#
+# Why: every other pre-publish check exercises the NEW binary, or checks only
+# signatures (release-sigset-gate.sh). The one end-to-end check of an old
+# updater installing a new release, Gate B (auto-update-selfupdate-canary in
+# cross-compile.yml), runs on Linux only and only AFTER the release is public,
+# because old binaries read github.com/freenet/freenet-core/releases/latest,
+# which never names a draft. A mistake there reaches the fleet before any
+# signal, and for a major bump (0.2.x -> 1.0.0) that is the most expensive
+# place to find it.
+#
+# How: released binaries from 0.2.172 on add the OS certificate store to their
+# update client (crates/core/src/util/os_trust.rs). So this workflow:
+#   1. downloads the target release's own assets (production-signed; nothing
+#      here signs anything), with the workflow token, read-only;
+#   2. installs the OLD release with scripts/install.sh / install.ps1, binary
+#      only, before any redirect exists and without starting a node;
+#   3. generates a throwaway CA (its key deleted right after use), trusts it in
+#      the OS store, starts scripts/old-updater-rehearsal/mock_github.py on
+#      127.0.0.1/::1:443 and points github.com, api.github.com and the release
+#      asset hosts at it in the hosts file;
+#   4. registers and starts the service with the OLD binary
+#      (`freenet service install` + `service start`, as users do), and waits
+#      for its own startup check to detect the target, stage it, exit 42,
+#      install it under the supervisor, restart and commit the post-update
+#      probation;
+#   5. asserts the target version runs, the probation commit was announced, no
+#      known-bad pin exists, and the mock served the signed manifest and the
+#      archive (so the update really came through it); uploads logs.
+#
+# Not covered: 0.2.157-0.2.171 (they trust only bundled roots and cannot be
+# redirected; they are refused up front), the macOS .app/DMG update path, the
+# real GitHub `latest` redirect and its hop to release-assets.githubusercontent
+# (the mock serves assets directly), Docker and Nix wrappers. The mock serves
+# only valid signed assets, so a release whose signature check were skipped
+# would still pass: this is not a negative test of verification.
+#
+# Safety: `permissions: contents: read` only. The token is passed to ONE step
+# (the asset download) and never to a step that runs a freenet binary, the
+# mock or the installer, and runs only `gh` (no repository code). Nothing here
+# creates, edits, un-drafts or tags a release. While the hosts redirect is in
+# place, a binary that resolves names through the OS (as freenet does) reaches
+# the mock, not GitHub. The node it runs joins the live network as a normal
+# peer for a few minutes; its central telemetry is blackholed (rehearse.sh).
+#
+# LIMITATION, measured on the validation runs of #6866: the read-only workflow
+# token cannot see DRAFT releases (the draft count it reports is 0 while a
+# draft exists). So today this rehearses PUBLISHED targets only. Rehearsing a
+# 1.0.0 draft before un-draft needs a token that can read drafts, passed to the
+# download step only; that is a deliberate decision left to a maintainer, not
+# something this workflow does. A draft target would also put an unreleased
+# build on the live network for a few minutes per job; decide that explicitly
+# (or isolate the node) before enabling it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: "PUBLISHED release to update TO, e.g. v0.2.178 (drafts are invisible to this token)"
+        required: true
+        default: "v0.2.178"
+      old_versions:
+        description: "Space-separated releases to update FROM (each >= 0.2.172)"
+        required: true
+        default: "0.2.172 0.2.177"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.target_tag }}-${{ inputs.old_versions }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      target_tag: ${{ steps.plan.outputs.target_tag }}
+      old_versions: ${{ steps.plan.outputs.old_versions }}
+    steps:
+      - name: Validate inputs
+        id: plan
+        env:
+          # Via env, never templated into the script: inputs are untrusted text.
+          TARGET_TAG_IN: ${{ inputs.target_tag }}
+          OLD_VERSIONS_IN: ${{ inputs.old_versions }}
+        run: |
+          set -euo pipefail
+          tag="$TARGET_TAG_IN"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::target_tag must be vX.Y.Z, got '$tag'"; exit 1; }
+          target="${tag#v}"
+          json="["
+          seen=" "
+          set -f  # the loop splits on whitespace; never glob
+          for v in $OLD_VERSIONS_IN; do
+            [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::old version must be X.Y.Z, got '$v'"; exit 1; }
+            # Releases before 0.2.172 ignore the OS trust store, so they cannot
+            # be pointed at the mock: refuse rather than report a red that says
+            # nothing about their updater.
+            if [ "$(printf '%s\n%s\n' 0.2.172 "$v" | sort -V | head -n1)" != 0.2.172 ]; then
+              echo "::error::$v predates OS-trust support (0.2.172) and cannot be rehearsed this way"; exit 1
+            fi
+            if [ "$(printf '%s\n%s\n' "$v" "$target" | sort -V | tail -n1)" != "$target" ] || [ "$v" = "$target" ]; then
+              echo "::error::old version $v is not older than $target"; exit 1
+            fi
+            case "$seen" in *" $v "*) continue ;; esac
+            seen="$seen$v "
+            json="$json\"$v\","
+          done
+          set +f
+          json="${json%,}]"
+          [ "$json" != "[]" ] || { echo "::error::no old versions given"; exit 1; }
+          echo "target_tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "old_versions=$json" >> "$GITHUB_OUTPUT"
+          echo "Rehearsing $json -> $tag"
+
+  rehearse:
+    name: ${{ matrix.from }} -> ${{ needs.plan.outputs.target_tag }} (${{ matrix.os }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, macos-15-intel, windows-latest]
+        from: ${{ fromJSON(needs.plan.outputs.old_versions) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      OLD_VERSION: ${{ matrix.from }}
+      TARGET_TAG: ${{ needs.plan.outputs.target_tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Work directory
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP"
+          if command -v cygpath >/dev/null 2>&1; then tmp="$(cygpath -u "$tmp")"; fi
+          echo "REHEARSAL_DIR=$tmp/rehearsal" >> "$GITHUB_ENV"
+          echo "REHEARSAL_OUT=$tmp/rehearsal/out" >> "$GITHUB_ENV"
+
+      - name: Asset names for this platform (no token)
+        id: patterns
+        run: |
+          set -euo pipefail
+          p="$(bash scripts/old-updater-rehearsal/rehearse.sh asset-patterns)"
+          [ -n "$p" ] || { echo "::error::no asset patterns for this runner"; exit 1; }
+          { echo "list<<EOF"; echo "$p"; echo "EOF"; } >> "$GITHUB_OUTPUT"
+
+      - name: Download the target release's assets (read-only token)
+        env:
+          ASSET_PATTERNS: ${{ steps.patterns.outputs.list }}
+          GH_TOKEN: ${{ github.token }} # coalesce-exempt: read-only release download; emits no downstream event
+        run: |
+          set -euo pipefail
+          mkdir -p "$REHEARSAL_DIR/assets"
+          # Bounded retry for a transient runner network error (seen once:
+          # "error connecting to api.github.com"); a missing or draft release
+          # fails every attempt the same way.
+          retry() { local n; for n in 1 2 3; do "$@" && return 0; echo "attempt $n failed: $*"; [ "$n" = 3 ] || sleep $((n * 10)); done; return 1; }
+          # shellcheck disable=SC2016 # positional args, expanded by the inner sh
+          if ! retry sh -c 'gh release view "$1" --repo "$2" --json assets --jq ".assets[].name" > "$3"' _ \
+            "$TARGET_TAG" "$GITHUB_REPOSITORY" "$REHEARSAL_DIR/asset-names.txt"; then
+            echo "::error::could not read release $TARGET_TAG (does not exist, a draft - invisible to the read-only workflow token, see the header - or an API error above)"
+            exit 1
+          fi
+          echo "Target lists $(wc -l < "$REHEARSAL_DIR/asset-names.txt") assets"
+          patterns=()
+          while IFS= read -r p; do if [ -n "$p" ]; then patterns+=(--pattern "$p"); fi; done <<< "$ASSET_PATTERNS"
+          [ ${#patterns[@]} -gt 0 ] || { echo "::error::empty asset pattern list"; exit 1; }
+          retry gh release download "$TARGET_TAG" --repo "$GITHUB_REPOSITORY" \
+            --dir "$REHEARSAL_DIR/assets" --clobber "${patterns[@]}"
+          ls -la "$REHEARSAL_DIR/assets"
+
+      - name: Install the old release (binary only, before any redirect)
+        run: bash scripts/old-updater-rehearsal/rehearse.sh install-old
+
+      - name: Old release updates itself to the target through the mock
+        run: bash scripts/old-updater-rehearsal/rehearse.sh run
+
+      - name: Tear down (service, mock, hosts, CA)
+        if: always()
+        timeout-minutes: 5
+        run: bash scripts/old-updater-rehearsal/rehearse.sh teardown
+
+      - name: Collect logs
+        if: always()
+        timeout-minutes: 5
+        run: bash scripts/old-updater-rehearsal/rehearse.sh collect
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rehearsal-${{ matrix.from }}-to-${{ needs.plan.outputs.target_tag }}-${{ matrix.os }}
+          path: ${{ runner.temp }}/rehearsal/out
+          if-no-files-found: warn
+          retention-days: 14
