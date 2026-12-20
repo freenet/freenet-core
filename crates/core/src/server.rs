@@ -1117,13 +1117,16 @@ fn custom_domains_test_dns() -> Option<Arc<dyn custom_domains::DnsResolver>> {
 ///
 /// A caller-provided `pre_bound` listener is used as-is, with no companion: the
 /// caller chose that exact socket. Binding the primary is always fatal.
-/// For the companion socket, `AddrInUse` is also fatal (another process holds
-/// this port on the other IP family, so continuing would silently break
-/// `http://127.0.0.1:<port>/` or `http://[::1]:<port>/`); the primary listener
-/// is dropped synchronously before returning the error. Other companion bind
-/// errors (such as `EAFNOSUPPORT` or `EADDRNOTAVAIL` when IPv6 or IPv4 is
-/// disabled on the host) remain best-effort so the node still serves on the
-/// primary family.
+///
+/// The companion bind is best-effort for EVERY error, including `AddrInUse`
+/// (and Windows `WSAEACCES`): the node warns and keeps serving on the primary
+/// family, as it did up to v0.2.178. Do not make a companion conflict fatal.
+/// An IPv4-only `ssh -L 7509:...`, a docker-proxy or a Windows excluded port
+/// range on the other family is common, and a node that exits on it exits with
+/// a port-conflict code (43/47) that no supervisor follows with
+/// `freenet update`, so it could never be reached by a later fix (#6842
+/// regression). Losing `127.0.0.1` or `[::1]` reachability is a warning, not a
+/// reason to stop a node that can serve.
 async fn serve_dual_stack(
     primary: SocketAddr,
     router: axum::Router,
@@ -1142,15 +1145,12 @@ async fn serve_dual_stack(
                 aborts.push(spawn_http_server(primary, primary_listener, router.clone()));
                 aborts.push(spawn_http_server(companion, companion_listener, router));
             }
-            Err(e) if is_port_conflict_io_error(&e) => {
-                drop(primary_listener);
-                return Err(e);
-            }
             Err(e) => {
                 tracing::warn!(
                     %companion,
                     primary = %primary,
                     error = %e,
+                    port_conflict = is_port_conflict_io_error(&e),
                     "Could not bind companion {} listener for the client API; \
                      continuing with the primary listener only",
                     if companion.is_ipv4() { "IPv4" } else { "IPv6" },

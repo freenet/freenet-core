@@ -45,7 +45,7 @@ use freenet::{
     config::{Config, ConfigArgs, GlobalExecutor},
     local_node::{Executor, NodeConfig, OperationMode},
     run_local_node, run_network_node,
-    server::{ClientApiPortInUse, companion_bind_addr, serve_client_api},
+    server::{ClientApiPortInUse, serve_client_api},
 };
 use std::sync::Arc;
 
@@ -2014,12 +2014,16 @@ const EXISTING_PROCESS_PROBE_ATTEMPTS: u32 = 6;
 ///   queue for them to synchronise on even in the multi-instance case.
 const EXISTING_PROCESS_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Build the loopback/interface socket addresses to probe before binding the
-/// WS API. Mirrors `server::serve_dual_stack` via [`companion_bind_addr`] so a
-/// process holding only the companion IP family (e.g. `127.0.0.1:7509` when
-/// the primary default is `[::1]:7509`) is detected before startup. Wildcard
-/// bind addresses (`0.0.0.0`, `::`) are mapped to their family's loopback so
-/// `connect_timeout` works on Windows as well as Unix.
+/// Build the socket address to probe before binding the WS API: the PRIMARY
+/// address only. Wildcard bind addresses (`0.0.0.0`, `::`) are mapped to their
+/// family's loopback so `connect_timeout` works on Windows as well as Unix.
+///
+/// Deliberately not the dual-stack companion (`127.0.0.1:7509` when the
+/// primary default is `[::1]:7509`): `server::serve_dual_stack` treats the
+/// companion as best-effort, so anything answering there (an IPv4-only
+/// `ssh -L`, docker-proxy) must not stop startup. Probing it made such a node
+/// exit 43/47, which no supervisor follows with `freenet update`, so it could
+/// never be reached by a later fix (#6842 regression).
 fn ws_api_probe_addrs(address: std::net::IpAddr, port: u16) -> Vec<std::net::SocketAddr> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -2036,11 +2040,7 @@ fn ws_api_probe_addrs(address: std::net::IpAddr, port: u16) -> Vec<std::net::Soc
         }),
     };
 
-    let mut addrs = vec![SocketAddr::from((connectable(address), port))];
-    if let Some(companion) = companion_bind_addr(address) {
-        addrs.push(SocketAddr::from((connectable(companion), port)));
-    }
-    addrs
+    vec![SocketAddr::from((connectable(address), port))]
 }
 
 fn probe_occupied_addr(addrs: &[std::net::SocketAddr]) -> Option<std::net::SocketAddr> {
@@ -5028,15 +5028,63 @@ mod tests {
         }
     }
 
-    /// Regression test: when `ws_api.address` is the local-mode default (`::1`)
-    /// and a non-Freenet process holds `127.0.0.1:<port>` (companion family),
-    /// `check_for_existing_process` must detect the conflict and return a
-    /// non-`AlreadyRunningError` error telling the user the port is already in
-    /// use and suggesting `--ws-api-port`.
+    /// Regression for #6842: with the local-mode default primary `[::1]:<port>`
+    /// free, a non-Freenet listener on the companion `127.0.0.1:<port>` (an
+    /// IPv4-only `ssh -L`, docker-proxy) must NOT fail the startup preflight.
+    /// It made the node exit 47, which no supervisor follows with
+    /// `freenet update`; v0.2.178 started and served on the primary.
     #[tokio::test]
-    async fn check_for_existing_process_detects_non_freenet_on_companion_ipv4() {
-        use std::io::Write;
+    async fn check_for_existing_process_ignores_a_listener_on_the_companion_only() {
         use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
+
+        if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
+            return; // no IPv6 loopback: the primary family is unavailable
+        }
+        let (listener, port) = (0..16)
+            .find_map(|_| {
+                let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+                let p = l.local_addr().ok()?.port();
+                drop(TcpListener::bind((Ipv6Addr::LOCALHOST, p)).ok()?);
+                Some((l, p))
+            })
+            .expect("should find a port free on IPv6 loopback");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut args = freenet::config::ConfigArgs {
+            mode: Some(super::OperationMode::Local),
+            ..Default::default()
+        };
+        args.ws_api.address = Some(IpAddr::V6(Ipv6Addr::LOCALHOST));
+        args.ws_api.ws_api_port = Some(port);
+        let cfg_dir = tmp.path().join("cfg");
+        let data_dir = tmp.path().join("data");
+        let log_dir = tmp.path().join("logs");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&log_dir).unwrap();
+        args.config_paths.config_dir = Some(cfg_dir);
+        args.config_paths.data_dir = Some(data_dir);
+        args.config_paths.log_dir = Some(log_dir);
+        let config = args.build().await.unwrap();
+
+        let result = super::check_for_existing_process(&config);
+        assert!(
+            result.is_ok(),
+            "a listener on the companion only must not fail startup: {:?}",
+            result.err()
+        );
+        drop(listener);
+    }
+
+    /// Regression test: when a non-Freenet process holds the primary
+    /// `127.0.0.1:<port>`, `check_for_existing_process` must detect the
+    /// conflict and return a non-`AlreadyRunningError` error telling the user
+    /// the port is occupied and suggesting `--ws-api-port`. (Only the primary
+    /// is probed; see `ws_api_probe_addrs`.)
+    #[tokio::test]
+    async fn check_for_existing_process_detects_non_freenet_on_primary_ipv4() {
+        use std::io::Write;
+        use std::net::{IpAddr, Ipv4Addr, TcpListener};
 
         let tmp = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -5069,7 +5117,7 @@ mod tests {
             mode: Some(super::OperationMode::Local),
             ..Default::default()
         };
-        args.ws_api.address = Some(IpAddr::V6(Ipv6Addr::LOCALHOST));
+        args.ws_api.address = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
         args.ws_api.ws_api_port = Some(port);
         let cfg_dir = tmp.path().join("cfg");
         let data_dir = tmp.path().join("data");
@@ -5112,7 +5160,7 @@ mod tests {
     #[tokio::test]
     async fn check_for_existing_process_falls_back_to_already_running_on_inconclusive_silent_listener()
      {
-        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
+        use std::net::{IpAddr, Ipv4Addr, TcpListener};
 
         let tmp = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -5123,7 +5171,7 @@ mod tests {
             mode: Some(super::OperationMode::Local),
             ..Default::default()
         };
-        args.ws_api.address = Some(IpAddr::V6(Ipv6Addr::LOCALHOST));
+        args.ws_api.address = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
         args.ws_api.ws_api_port = Some(port);
         let cfg_dir = tmp.path().join("cfg");
         let data_dir = tmp.path().join("data");
@@ -5137,7 +5185,7 @@ mod tests {
         let config = args.build().await.unwrap();
 
         let err = super::check_for_existing_process(&config)
-            .expect_err("silent TCP listener on companion 127.0.0.1 must still fail startup");
+            .expect_err("silent TCP listener on the primary 127.0.0.1 must still fail startup");
         assert!(
             err.downcast_ref::<super::AlreadyRunningError>().is_some(),
             "inconclusive silent listener with no positive non-Freenet evidence must fall back to AlreadyRunningError, got: {err:#}"
@@ -5145,12 +5193,12 @@ mod tests {
         drop(listener);
     }
 
-    /// Regression test: a mock Freenet `/v1/version` server on companion
+    /// Regression test: a mock Freenet `/v1/version` server on the primary
     /// `127.0.0.1:<port>` must still be classified as `AlreadyRunningError` (exit 43).
     #[tokio::test]
     async fn check_for_existing_process_classifies_freenet_version_endpoint_as_already_running() {
         use std::io::Write;
-        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
+        use std::net::{IpAddr, Ipv4Addr, TcpListener};
 
         let tmp = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -5188,7 +5236,7 @@ mod tests {
             mode: Some(super::OperationMode::Local),
             ..Default::default()
         };
-        args.ws_api.address = Some(IpAddr::V6(Ipv6Addr::LOCALHOST));
+        args.ws_api.address = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
         args.ws_api.ws_api_port = Some(port);
         let cfg_dir = tmp.path().join("cfg");
         let data_dir = tmp.path().join("data");
