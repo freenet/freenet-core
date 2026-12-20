@@ -1787,9 +1787,12 @@ const EXIT_CODE_ALREADY_RUNNING: i32 = 43;
 #[error("another freenet instance is already running")]
 struct AlreadyRunningError;
 
-/// Error returned when a non-Freenet process already occupies the WS API
-/// port on the primary address. (A conflict on the dual-stack companion is
-/// never fatal; see `server::serve_dual_stack`.)
+/// Error returned by the startup preflight ([`check_for_existing_process`])
+/// when a non-Freenet process already occupies the WS API port on the primary
+/// address. (A conflict on the dual-stack companion is never fatal; see
+/// `server::serve_dual_stack`.) Never use it for a bind-time conflict: those
+/// exit 1 as on v0.2.178 (see [`classify_bind_conflict_exit`]), and only borrow
+/// its text as a hint.
 ///
 /// Exits with [`commands::auto_update::EXIT_CODE_PORT_IN_USE`] (47) rather than
 /// `EXIT_CODE_ALREADY_RUNNING` (43) or generic crash (1): interactive users get
@@ -2351,8 +2354,8 @@ fn wildcard_to_loopback(addr: std::net::SocketAddr) -> std::net::SocketAddr {
 /// Map a bind-time [`ClientApiPortInUse`] conflict and its live-occupant
 /// classification to `(exit_code, stderr_message)`.
 ///
-/// The exit code is always `1`, whatever the occupant, and only the message
-/// differs. That is what v0.2.178 did for every bind-time failure, and `1` is
+/// The exit code is always `1`, whatever the occupant. That is what v0.2.178
+/// did for every bind-time failure, and `1` is
 /// the code supervisors follow with `freenet update` (systemd `ExecStopPost`,
 /// the wrappers), bounded by their restart limits. #6842 mapped a bind-time
 /// `Freenet` occupant to 43 and `Other` / `PermissionDenied` to 47, which no
@@ -2360,6 +2363,13 @@ fn wildcard_to_loopback(addr: std::net::SocketAddr) -> std::net::SocketAddr {
 /// excluded port range, a conflict the preflight could not see) could never
 /// be reached by a later fix. Rule: no condition that was update-reachable on
 /// v0.2.178 may become non-update-reachable.
+///
+/// The message always starts with the full error chain, as on v0.2.178. For
+/// an `AddrInUse` conflict that contains "already in use", which the macOS and
+/// Windows wrappers read as a port conflict: they kill a stale `freenet
+/// network` and retry instead of counting a probation crash, which could roll
+/// back and pin a good release. Dropping the phrase would change both. An
+/// occupant-specific hint follows on its own line.
 ///
 /// Exits 43/47 remain only for the startup preflight
 /// ([`check_for_existing_process`]), which found a live listener on the
@@ -2370,18 +2380,19 @@ fn classify_bind_conflict_exit(
     pid: Option<u32>,
     err: &anyhow::Error,
 ) -> (i32, String) {
-    let msg = match occupant {
-        PortOccupant::Freenet => format!(
-            "Error: another freenet instance is listening on {conflict_addr}. \
-             If freenet is installed as a service, use 'freenet service stop' before \
-             running manually, or start this one with a different --ws-api-port."
+    let hint = match occupant {
+        PortOccupant::Freenet => Some(format!(
+            "Another freenet instance is listening on {conflict_addr}. If freenet is \
+             installed as a service, use 'freenet service stop' before running manually."
+        )),
+        PortOccupant::Other { process_name } => Some(
+            PortInUseError::new(conflict_addr.port(), conflict_addr, pid, process_name).to_string(),
         ),
-        PortOccupant::Other { process_name } => {
-            let port_err =
-                PortInUseError::new(conflict_addr.port(), conflict_addr, pid, process_name);
-            format!("Error: {port_err}")
-        }
-        PortOccupant::Unknown | PortOccupant::Gone => format!("Error: {err:#}"),
+        PortOccupant::Unknown | PortOccupant::Gone => None,
+    };
+    let msg = match hint {
+        Some(hint) => format!("Error: {err:#}\n{hint}"),
+        None => format!("Error: {err:#}"),
     };
     (1, msg)
 }
@@ -5670,7 +5681,13 @@ mod tests {
 
         let (code, msg) = classify_bind_conflict_exit(PortOccupant::Freenet, addr, Some(42), &err);
         assert_eq!(code, 1, "bind-time Freenet occupant: {msg}");
-        assert!(msg.contains("another freenet instance") && msg.contains("--ws-api-port"));
+        assert!(
+            msg.contains("Another freenet instance is listening") && msg.contains("--ws-api-port")
+        );
+        assert!(
+            msg.contains("already in use"),
+            "must keep v0.2.178's 'already in use' (wrappers' port-conflict signal): {msg}"
+        );
 
         let (code, msg) = classify_bind_conflict_exit(
             PortOccupant::Other {
@@ -5683,8 +5700,8 @@ mod tests {
         assert_eq!(code, 1, "bind-time foreign occupant: {msg}");
         assert!(msg.contains("nginx") && msg.contains("--ws-api-port"));
         assert!(
-            !msg.contains("already in use"),
-            "must avoid 'already in use' (pre-PR macOS wrapper pkill trigger): {msg}"
+            msg.contains("already in use"),
+            "must keep v0.2.178's 'already in use' (wrappers' port-conflict signal): {msg}"
         );
 
         let (code, msg) = classify_bind_conflict_exit(PortOccupant::Unknown, addr, None, &err);

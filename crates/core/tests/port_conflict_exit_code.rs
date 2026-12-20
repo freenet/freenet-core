@@ -1,11 +1,12 @@
-//! End-to-end process exit-code tests for client API port conflicts (exit 47)
-//! and post-stop `freenet update` exit-47 handling.
+//! End-to-end process exit-code tests for client API port conflicts and
+//! post-stop `freenet update` exit-47 handling.
 //!
 //! Spawns the real `freenet` binary to verify that a conflict on the dual-stack
-//! companion address does not stop the node (it keeps serving on the primary),
-//! that `main()` preserves the typed `ClientApiPortInUse` error chain for a
-//! primary bind conflict, classifies wildcard bind conflicts accurately, emits exit 47
-//! without `"already in use"` (for pre-PR macOS wrapper safety), and that
+//! companion address does not stop the node (it keeps serving on the primary);
+//! that a bind-time conflict on the primary exits 1 as on v0.2.178, whatever
+//! holds the port, with "already in use" on stderr (the wrappers' port-conflict
+//! signal) and an occupant hint, including a wildcard bind whose conflicting
+//! socket must be found in `/proc/net/tcp`; and that
 //! `FREENET_POST_STOP_EXIT_CODE=47 freenet update --quiet` bails out immediately
 //! with `EXIT_CODE_ALREADY_UP_TO_DATE` (2) without touching the network.
 
@@ -233,7 +234,8 @@ fn local_mode_companion_ipv4_conflict_keeps_serving_on_primary() {
 /// (`127.0.0.2:P` vs `--ws-api-address 0.0.0.0`): probing `127.0.0.1:P` gets
 /// `ConnectionRefused`, so `main()` must probe the actual conflicting socket
 /// address from `/proc/net/tcp` (and never let loopback refusal discard the
-/// resolved PID) and exit 47 rather than falling back to exit 1.
+/// resolved PID) to name the occupant, and exit 1 as on v0.2.178 (#6842 made
+/// it 47, which no supervisor follows with `freenet update`).
 #[test]
 #[cfg(target_os = "linux")]
 fn wildcard_bind_conflict_against_specific_ip_exits_1_update_reachable() {
@@ -281,73 +283,83 @@ fn wildcard_bind_conflict_against_specific_ip_exits_1_update_reachable() {
     srv.join().unwrap();
 
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
+    assert_v0178_bind_conflict_exit(out.status.code(), &stderr, "occupied by another process");
+}
+
+/// Run `freenet local` with its primary `127.0.0.1:P` held by an HTTP
+/// responder answering `response`, and return `(exit code, stderr)`. `local`
+/// mode skips the startup preflight, so this exercises the bind-time path.
+fn local_mode_primary_conflict(response: &'static [u8], label: &str) -> (Option<i32>, String) {
+    let holder = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = holder.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let srv = spawn_http_listener(holder, Arc::clone(&stop), response);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(freenet_bin());
+    cmd.args([
+        "local",
+        "--ws-api-address",
+        "127.0.0.1",
+        "--ws-api-port",
+        &port.to_string(),
+        "--config-dir",
+        tmp.path().to_str().unwrap(),
+        "--data-dir",
+        tmp.path().to_str().unwrap(),
+        "--log-dir",
+        tmp.path().to_str().unwrap(),
+    ])
+    .env("HOME", tmp.path())
+    .env("XDG_CONFIG_HOME", tmp.path())
+    .env("XDG_DATA_HOME", tmp.path())
+    .env_remove("STATE_DIRECTORY");
+
+    let out = run_with_timeout(&mut cmd, CHILD_EXIT_TIMEOUT, label);
+    stop.store(true, Ordering::Relaxed);
+    srv.join().unwrap();
+    (
         out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Assert the v0.2.178 contract for a bind-time conflict: exit 1 (which
+/// supervisors follow with `freenet update`), and stderr carrying "already in
+/// use" (which the macOS / Windows wrappers read as a port conflict rather
+/// than a probation crash) plus `--ws-api-port` guidance.
+fn assert_v0178_bind_conflict_exit(code: Option<i32>, stderr: &str, occupant_hint: &str) {
+    assert_eq!(
+        code,
         Some(1),
-        "a bind-time conflict must exit 1 as on v0.2.178 (update-reachable), not 47; stderr:\n{stderr}"
+        "a bind-time conflict must exit 1 as on v0.2.178 (update-reachable); stderr:\n{stderr}"
     );
     assert!(
-        stderr.contains("--ws-api-port"),
-        "stderr must suggest --ws-api-port; got:\n{stderr}"
+        stderr.contains("already in use") && stderr.contains("--ws-api-port"),
+        "stderr must keep v0.2.178's 'already in use' and suggest --ws-api-port; got:\n{stderr}"
     );
     assert!(
-        !stderr.contains("already in use"),
-        "port-conflict stderr must avoid 'already in use' (pre-PR macOS wrapper pkill trigger); got:\n{stderr}"
+        stderr.contains(occupant_hint),
+        "stderr must identify the occupant ({occupant_hint:?}); got:\n{stderr}"
     );
 }
 
-/// #6842 regression: a bind-time conflict on the PRIMARY address must exit 1,
-/// as every bind failure did on v0.2.178, whatever holds the port. Exit 1 is
-/// what supervisors follow with `freenet update`; #6842's 43 (Freenet
-/// occupant) and 47 (foreign occupant) are not, so a node stuck on one could
-/// never be reached by a later fix. `local` mode skips the startup preflight,
-/// so this exercises the bind-time path only.
+/// #6842 regression: a bind-time conflict on the PRIMARY with a foreign
+/// service must exit 1, as on v0.2.178. Main exited 47, which no supervisor
+/// follows with `freenet update`.
 #[test]
-fn local_mode_primary_bind_conflict_exits_1_for_freenet_and_foreign_occupants() {
-    for (label, response) in [
-        ("foreign HTTP service", HTTP_404),
-        ("Freenet node", HTTP_FREENET_VERSION),
-    ] {
-        let holder = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = holder.local_addr().unwrap().port();
-        let stop = Arc::new(AtomicBool::new(false));
-        let srv = spawn_http_listener(holder, Arc::clone(&stop), response);
+fn local_mode_primary_bind_conflict_with_foreign_service_exits_1() {
+    let (code, stderr) = local_mode_primary_conflict(HTTP_404, "foreign occupant");
+    assert_v0178_bind_conflict_exit(code, &stderr, "occupied by another process");
+}
 
-        let tmp = tempfile::tempdir().unwrap();
-        let mut cmd = Command::new(freenet_bin());
-        cmd.args([
-            "local",
-            "--ws-api-address",
-            "127.0.0.1",
-            "--ws-api-port",
-            &port.to_string(),
-            "--config-dir",
-            tmp.path().to_str().unwrap(),
-            "--data-dir",
-            tmp.path().to_str().unwrap(),
-            "--log-dir",
-            tmp.path().to_str().unwrap(),
-        ])
-        .env("HOME", tmp.path())
-        .env("XDG_CONFIG_HOME", tmp.path())
-        .env("XDG_DATA_HOME", tmp.path())
-        .env_remove("STATE_DIRECTORY");
-
-        let out = run_with_timeout(&mut cmd, CHILD_EXIT_TIMEOUT, label);
-        stop.store(true, Ordering::Relaxed);
-        srv.join().unwrap();
-
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(
-            out.status.code(),
-            Some(1),
-            "primary bind conflict with a {label} must exit 1 (update-reachable); stderr:\n{stderr}"
-        );
-        assert!(
-            stderr.contains("--ws-api-port"),
-            "stderr must suggest --ws-api-port; got:\n{stderr}"
-        );
-    }
+/// #6842 regression: a bind-time conflict on the PRIMARY with another Freenet
+/// node (a race the preflight missed) must exit 1, as on v0.2.178. Main
+/// exited 43, which no supervisor follows with `freenet update`.
+#[test]
+fn local_mode_primary_bind_conflict_with_freenet_node_exits_1() {
+    let (code, stderr) = local_mode_primary_conflict(HTTP_FREENET_VERSION, "freenet occupant");
+    assert_v0178_bind_conflict_exit(code, &stderr, "Another freenet instance is listening");
 }
 
 /// Pre-PR supervisors that have not yet refreshed their unit/wrapper template
