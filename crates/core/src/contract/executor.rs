@@ -2995,6 +2995,10 @@ mod tests {
                 "leading-edge BroadcastStateChange coalescer buffer in p2p_protoc, flat 2 MiB ceiling across buffered states (like VERDICT_CACHE_MAX_BYTES); exceeding the cap flushes the incoming or growing update immediately",
             ),
             (
+                "SMALL_LEG_BYTES",
+                "per-leg size cutoff for the broadcast budget's small-leg fast path (#6841), an admission threshold on egress, not memory",
+            ),
+            (
                 "MIN_DEFAULT_MODULE_CACHE_BUDGET_BYTES",
                 "clamp inside budget_for_ram",
             ),
