@@ -282,8 +282,13 @@ probe_redirect() {
   log "probe: $out"
   [ "$out" = "302 https://github.com/$REPO/releases/tag/$TARGET_TAG" ] \
     || fail "the hosts redirect does not reach the mock (got '$out')"
-  grep -q '"path": "/freenet/freenet-core/releases/latest"' "$REHEARSAL_DIR/requests.jsonl" \
-    || fail "probe returned the expected redirect but the mock did not log it"
+  # The mock logs a request after writing the response, so allow it a moment.
+  local i
+  for i in $(seq 1 25); do
+    grep -q '"path": "/freenet/freenet-core/releases/latest"' "$REHEARSAL_DIR/requests.jsonl" && return 0
+    sleep 0.2
+  done
+  fail "probe returned the expected redirect but the mock did not log it"
 }
 
 linux_user_env() {
@@ -301,21 +306,27 @@ start_service() {
     local i
     for i in $(seq 1 50); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 0.2; done
   fi
+  # Output goes to a file, never a pipe: on Windows `service start` spawns the
+  # detached wrapper, which inherits the handle, so a reader of a pipe would
+  # wait for EOF as long as the node runs.
   log "freenet service install ($OLD_VERSION)"
-  if ! "$BIN" service install 2>&1 | tee "$REHEARSAL_DIR/service-install.out"; then
-    fail "freenet service install failed (see above)"
-  fi
+  local rc=0
+  "$BIN" service install </dev/null >"$REHEARSAL_DIR/service-install.out" 2>&1 || rc=$?
+  cat "$REHEARSAL_DIR/service-install.out"
+  [ $rc = 0 ] || fail "freenet service install failed (exit $rc)"
   log "freenet service start"
-  "$BIN" service start 2>&1 | tee "$REHEARSAL_DIR/service-start.out" || true
+  "$BIN" service start </dev/null >"$REHEARSAL_DIR/service-start.out" 2>&1 || true
+  cat "$REHEARSAL_DIR/service-start.out"
 }
 
 stop_service() {
   [ -e "$BIN" ] || return 0
   [ "$OS" = linux ] && linux_user_env
   log "teardown: service stop"
-  bounded 60 "$BIN" service stop </dev/null || true
+  bounded 60 "$BIN" service stop </dev/null >>"$REHEARSAL_DIR/teardown.out" 2>&1 || true
   log "teardown: service uninstall"
-  bounded 60 "$BIN" service uninstall </dev/null || true
+  bounded 60 "$BIN" service uninstall </dev/null >>"$REHEARSAL_DIR/teardown.out" 2>&1 || true
+  cat "$REHEARSAL_DIR/teardown.out" 2>/dev/null
 }
 
 marker_version() {
@@ -401,7 +412,8 @@ cmd_run() {
   if [ "$OS" = linux ]; then
     systemctl --user is-active --quiet freenet || fail "the freenet user service is not active after the update"
   fi
-  "$BIN" service status 2>&1 | tee "$REHEARSAL_DIR/service-status.out" || true
+  "$BIN" service status </dev/null >"$REHEARSAL_DIR/service-status.out" 2>&1 || true
+  cat "$REHEARSAL_DIR/service-status.out"
 
   log "PASS: $OLD_VERSION -> $target on $OS ($(triple)); requests served:"
   grep -o '"path": "[^"]*", "status": [0-9]*' "$REHEARSAL_DIR/requests.jsonl" | sort | uniq -c
@@ -424,7 +436,7 @@ cmd_collect() {
   for d in "${LOG_DIRS[@]}"; do
     [ -d "$d" ] && cp -R "$d" "$REHEARSAL_OUT/$(basename "$(dirname "$d")")-$(basename "$d")" 2>/dev/null
   done
-  for f in requests.jsonl mock.out mock.ready service-install.out service-start.out service-status.out journal.txt; do
+  for f in requests.jsonl mock.out mock.ready service-install.out service-start.out service-status.out teardown.out journal.txt; do
     [ -f "$REHEARSAL_DIR/$f" ] && cp "$REHEARSAL_DIR/$f" "$REHEARSAL_OUT/" 2>/dev/null
   done
   if [ "$OS" = linux ]; then
