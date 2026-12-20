@@ -272,22 +272,46 @@ redirect_hosts() {
   $SUDO cp "$tmp" "$HOSTS_FILE" || fail "could not write $HOSTS_FILE"
   flush_dns
   log "hosts redirect in place for ${MOCK_HOSTS[*]} (IPv6: $with_v6); blackholed: ${BLACKHOLE_HOSTS[*]}"
-  if [ "$OS" = macos ]; then
-    # The node must get loopback for every family; a real address in either
-    # one lets a connection race reach the real GitHub.
-    local i view bad=""
-    for h in "${MOCK_HOSTS[@]}" "${BLACKHOLE_HOSTS[@]}"; do
-      for i in $(seq 1 10); do
-        view="$(dscacheutil -q host -a name "$h" 2>&1)"
-        bad="$(printf '%s\n' "$view" | awk '/^ip(v6)?_address:/ && $2 != "127.0.0.1" && $2 != "::1"')"
-        [ -z "$bad" ] && [[ "$view" == *"ip_address: 127.0.0.1"* ]] && break
-        flush_dns; sleep 1
-      done
-      [ -z "$bad" ] && [[ "$view" == *"ip_address: 127.0.0.1"* ]] \
-        || fail "resolver does not map $h to loopback only: $(printf '%s' "$view" | tr '\n' ' ')"
+  if [ "$OS" = macos ]; then macos_settle_resolver "$tmp"; fi
+}
+
+# Every redirected name must resolve to loopback only, in both families: a
+# real address in either lets a connection race reach the real GitHub. On
+# macOS mDNSResponder sometimes serves the real IPv4 address while the hosts
+# file names 127.0.0.1 (seen in about one job in four, persisting through
+# cache flushes). The file is replaced in place by `cp`, so a reload can read
+# it mid-write; rewriting it and re-checking is the remedy, and every attempt
+# is logged so a different cause would show.
+macos_resolver_view_ok() {
+  local h view bad
+  for h in "${MOCK_HOSTS[@]}" "${BLACKHOLE_HOSTS[@]}"; do
+    view="$(dscacheutil -q host -a name "$h" 2>&1)"
+    bad="$(printf '%s\n' "$view" | awk '/^ip(v6)?_address:/ && $2 != "127.0.0.1" && $2 != "::1"')"
+    if [ -n "$bad" ] || [[ "$view" != *"ip_address: 127.0.0.1"* ]]; then
+      RESOLVER_VIEW="$h: $(printf '%s' "$view" | tr '\n' ' ')"
+      return 1
+    fi
+  done
+  return 0
+}
+
+macos_settle_resolver() {
+  local tmp="$1" attempt i
+  RESOLVER_VIEW=""
+  for attempt in 1 2 3 4; do
+    for i in $(seq 1 10); do
+      if macos_resolver_view_ok; then
+        log "resolver maps every redirected name to loopback only (write $attempt)"
+        return 0
+      fi
+      flush_dns; sleep 1
     done
-    log "resolver maps every redirected name to loopback only"
-  fi
+    log "resolver still not loopback-only after write $attempt: $RESOLVER_VIEW; rewriting the hosts file"
+    $SUDO cp "$tmp" "$HOSTS_FILE" || fail "could not write $HOSTS_FILE"
+    sleep 2
+    flush_dns
+  done
+  fail "resolver does not map the redirected names to loopback only: $RESOLVER_VIEW"
 }
 
 restore_hosts() {
