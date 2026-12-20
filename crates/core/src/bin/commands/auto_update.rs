@@ -3035,7 +3035,13 @@ mod tests {
         set_open_connection_count, signal_version_mismatch, version_mismatch_generation,
     };
 
+    // Both tests below touch the process-wide version-mismatch flag. Under
+    // plain `cargo test` they share one process, so a signal from one could
+    // land between the other's clear and its "not set" check (#6810).
+    // `serial(version_mismatch)` keeps them apart; any new test that signals
+    // or clears the flag needs the same key.
     #[test]
+    #[serial_test::serial(version_mismatch)]
     fn test_version_mismatch_flag() {
         // Clear any previous state
         clear_version_mismatch();
@@ -3051,6 +3057,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(version_mismatch)]
     fn test_mismatch_generation_increments() {
         let gen_before = version_mismatch_generation();
         signal_version_mismatch();
