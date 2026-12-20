@@ -2646,36 +2646,66 @@ impl OpManager {
         wants
     }
 
-    /// Re-root a contract this peer just gained a downstream for, so the chain
-    /// toward the key keeps forming without waiting for the lease to come due
-    /// (~6 min per hop). Two callers: a stranded-holder recovery that just made
-    /// this peer a host (#5846, design §5d(b)), and a relay SUBSCRIBE this
-    /// peer answered from its local copy (#430), where the copy may be a
-    /// transit PUT store with no link toward the key.
+    /// Re-root a contract a stranded-holder recovery just made this peer a host
+    /// of (#5846, design §5d(b)), so the chain toward the key keeps forming
+    /// without waiting for the lease to come due (~6 min per hop).
     ///
-    /// Either way the requester is now our downstream, so the contract is in
-    /// use here; if no connected co-host is closer to the key and we are not
-    /// the root, we are now the stranded one and re-root the same way. Same
-    /// guards as [`select_prompt_reroots`](Self::select_prompt_reroots) for one
-    /// key (connections, ban, per-contract backoff and in-flight dedup, the
-    /// reconcile `ReRootSearch` gate) and the same shared spawn path, so its
-    /// jitter and outer deadline apply. One recovery spawns at most one re-root.
+    /// The recovery made the stranded holder our downstream, so the contract is
+    /// in use here; if no connected co-host is closer to the key and we are not
+    /// the root, we are now the stranded one and re-root the same way (the
+    /// reconcile `ReRootSearch` gate). Bounded by the recovery rate limit (at
+    /// most one re-root per recovery, so 20 a minute node-wide). Returns whether
+    /// a re-root was spawned; see [`spawn_host_reroot`](Self::spawn_host_reroot).
+    pub(crate) fn spawn_stranded_recovery_reroot(self: &Arc<Self>, key: ContractKey) -> bool {
+        self.spawn_host_reroot(key, None)
+    }
+
+    /// Link a host toward the key promptly after it answered a relay SUBSCRIBE
+    /// from `requester` out of its local copy (#6841).
     ///
-    /// These re-roots are not bounded by the renewal loop's per-cycle cap. A
-    /// recovery caller is bounded by the recovery rate limit (at most one per
-    /// recovery, so 20 a minute node-wide); a local-hit caller by the relay
-    /// SUBSCRIBE admission that let the request in, and both by the per-contract
-    /// in-flight dedup and backoff, so a contract re-roots at most once at a
-    /// time however many subscribes arrive. They back off under the same
-    /// event-loop pressure.
+    /// That copy is often a transit PUT store with no link toward the key, and
+    /// answering stamps it subscribed with a fresh lease, so without this the
+    /// host does not subscribe anywhere until that lease comes due (~6 min).
+    /// Until then every update the requester sends stays on the requester and
+    /// this host. The requester is now our downstream, which is demand, so act
+    /// now unless we are the verified root or already hold an upstream link:
+    /// with no closer co-host we re-root (`ReRootSearch`); with a closer co-host
+    /// but no upstream interest registered (it is just another unlinked copy)
+    /// we subscribe toward it, which is a local hit there and links it the same
+    /// way, one hop at a time.
+    ///
+    /// Rate limited per requester and node-wide
+    /// ([`try_admit_local_hit_reroot`](crate::ring::stranded_recovery::StrandedRecoveryLimiter::try_admit_local_hit_reroot)),
+    /// so one peer subscribing to many cached contracts cannot fan out a re-root
+    /// per contract; a refused one waits for the lease renewal as before.
+    pub(crate) fn spawn_local_hit_reroot(
+        self: &Arc<Self>,
+        key: ContractKey,
+        requester: std::net::SocketAddr,
+    ) -> bool {
+        self.spawn_host_reroot(key, Some(requester))
+    }
+
+    /// Shared body of the two prompt host re-roots above. Same guards as
+    /// [`select_prompt_reroots`](Self::select_prompt_reroots) for one key
+    /// (connections, ban, event-loop pressure, per-contract backoff and
+    /// in-flight dedup, the reconcile gate) and the same shared spawn path, so
+    /// its jitter and outer deadline apply. Neither caller is bounded by the
+    /// renewal loop's per-cycle cap; each has its own rate limit, and the
+    /// per-contract dedup keeps a contract to one re-root at a time however many
+    /// subscribes arrive. `local_hit` is the requester of a local-hit SUBSCRIBE,
+    /// `None` for a recovery.
     ///
     /// The reconcile gate is evaluated here directly rather than through
     /// [`reconcile_wants_reroot`](Self::reconcile_wants_reroot), which records
-    /// every evaluation on the connection-drop counter. Returns whether a
-    /// re-root was spawned.
-    pub(crate) fn spawn_stranded_recovery_reroot(self: &Arc<Self>, key: ContractKey) -> bool {
+    /// every evaluation on the connection-drop counter.
+    fn spawn_host_reroot(
+        self: &Arc<Self>,
+        key: ContractKey,
+        local_hit: Option<std::net::SocketAddr>,
+    ) -> bool {
         let skip = |reason: &str| {
-            tracing::debug!(contract = %key, reason, "stranded host re-root: skipped");
+            tracing::debug!(contract = %key, reason, ?local_hit, "stranded host re-root: skipped");
             false
         };
         if self.ring.open_connections() == 0 {
@@ -2701,17 +2731,41 @@ impl OpManager {
         let Some(inputs) = self.build_reconcile_inputs(&key) else {
             return skip("own location unknown");
         };
-        if !reconcile::reconcile(&inputs).contains(&reconcile::Action::ReRootSearch) {
-            // Root, or a closer co-host already exists: nothing to re-root.
+        let wants_reroot = reconcile::reconcile(&inputs).contains(&reconcile::Action::ReRootSearch);
+        // A local hit with a closer co-host still needs a link if we hold no
+        // upstream interest: answering stamped us subscribed, so reconcile sees
+        // `is_subscribed` and emits neither `Subscribe` nor `ReRootSearch`.
+        let unlinked_below_cohost = local_hit.is_some()
+            && inputs.computed_upstream.is_some()
+            && !inputs.is_verified_root
+            && !inputs.actively_acquiring
+            && !self
+                .interest_manager
+                .get_interested_peers(&key)
+                .iter()
+                .any(|(_, interest)| interest.is_upstream);
+        if !wants_reroot && !unlinked_below_cohost {
+            // Root, or linked toward a closer co-host already.
             tracing::debug!(contract = %key, ?inputs, "stranded host re-root: reconcile inputs");
-            return skip("reconcile does not want a re-root");
+            return skip("already linked toward the key, or the root");
+        }
+        if let Some(requester) = local_hit {
+            if !self
+                .ring
+                .stranded_recovery_limiter
+                .try_admit_local_hit_reroot(requester)
+            {
+                return skip("local-hit re-root rate limited");
+            }
         }
         if !self.ring.mark_subscription_pending(key) {
             return skip("already in flight");
         }
         tracing::info!(
             contract = %key,
-            "stranded host re-root: hosting with a downstream and no closer co-host, re-rooting toward the key"
+            ?local_hit,
+            unlinked_below_cohost,
+            "stranded host re-root: hosting with a downstream and no link toward the key, re-rooting"
         );
         crate::ring::Ring::spawn_renewal_subscribe_task(
             self.clone(),

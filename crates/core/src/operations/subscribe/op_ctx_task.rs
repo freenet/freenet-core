@@ -2050,15 +2050,17 @@ async fn drive_relay_subscribe(
                     .await;
                     super::announce_local_host(op_manager, &key, pending).await;
                     // The requester is now our downstream, which is demand.
-                    // If no connected co-host closer to the key hosts the
-                    // contract and we are not the root, we are stranded
-                    // (design §5d(b)): re-root toward the key now, as a
-                    // stranded-holder recovery does, instead of waiting ~6 min
-                    // for this lease's renewal. Until then every update the
-                    // requester sends stays on it and us (#430). The reconcile
-                    // gate inside makes this a no-op for a root or a host that
-                    // already has an upstream.
-                    op_manager.spawn_stranded_recovery_reroot(key);
+                    // Our copy may be a transit PUT store with no link toward
+                    // the key (design §5d(b)): link it now, by re-rooting or by
+                    // subscribing to a closer co-host, instead of waiting ~6 min
+                    // for this lease's renewal, during which every update the
+                    // requester sends stays on it and us (#6841). A no-op for
+                    // the root or a host that already has an upstream; rate
+                    // limited per requester and node-wide. A loopback is our
+                    // own client, handled by the client subscribe path.
+                    if !originator_loopback && send_result.is_ok() {
+                        op_manager.spawn_local_hit_reroot(key, upstream_addr);
+                    }
                     return send_result;
                 }
                 Err(cause @ super::UnadmittedCause::LaneOverload) if !originator_loopback => {
@@ -4146,7 +4148,7 @@ mod tests {
         );
         assert!(
             host.lines()
-                .any(|l| l.trim() == "op_manager.spawn_stranded_recovery_reroot(key);"),
+                .any(|l| l.trim() == "op_manager.spawn_local_hit_reroot(key, upstream_addr);"),
             "the new host must re-root toward the key (§5d(b): the process recurses), \
              as a statement, not in a comment"
         );
@@ -4219,7 +4221,7 @@ mod tests {
             body[local..reply].contains("Ok(pending) =>"),
             "the local-hit reply must be gated on a successful host formation"
         );
-        // #430: a host that answers from its local copy has just gained a
+        // #6841: a host that answers from its local copy has just gained a
         // downstream; if it is stranded it must re-root toward the key now, not
         // at its lease renewal ~6 min later. The call sits in the success arm,
         // after the announce, as a statement.
@@ -4231,7 +4233,7 @@ mod tests {
             body[announce..arm_end]
                 .lines()
                 .any(|l| l.trim() == "op_manager.spawn_stranded_recovery_reroot(key);"),
-            "the local-hit success arm must re-root a stranded host after the announce (#430)"
+            "the local-hit success arm must link a stranded host after the announce (#6841)"
         );
         // Forwarded: the downstream already answered, so `Subscribed` goes
         // upstream FIRST and the (possibly network-bound) fetch follows.

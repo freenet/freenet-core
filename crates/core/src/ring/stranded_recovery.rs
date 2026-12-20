@@ -210,6 +210,11 @@ pub(crate) struct StrandedRecoveryLimiter {
     per_requester: TokenBucketLimiter<SocketAddr>,
     per_contract: TokenBucketLimiter<ContractInstanceId>,
     global: TokenBucketLimiter<()>,
+    /// Prompt re-roots started because this node answered a relay SUBSCRIBE
+    /// from its local copy (#6841), per requester and node-wide. Separate from
+    /// the recovery buckets so neither path can starve the other.
+    local_hit_per_requester: TokenBucketLimiter<SocketAddr>,
+    local_hit_global: TokenBucketLimiter<()>,
     /// The fetches in flight, at most [`MAX_IN_FLIGHT_FETCHES`] entries.
     in_flight: Arc<parking_lot::Mutex<Vec<(SocketAddr, ContractInstanceId)>>>,
     /// Pairs whose fetch failed, with when they may be tried again.
@@ -251,6 +256,18 @@ impl StrandedRecoveryLimiter {
                 MAX_TRACKED_KEYS,
             ),
             global: TokenBucketLimiter::new(
+                time_source.clone(),
+                GLOBAL_BURST,
+                GLOBAL_REFILL_INTERVAL,
+                1,
+            ),
+            local_hit_per_requester: TokenBucketLimiter::new(
+                time_source.clone(),
+                PER_REQUESTER_BURST,
+                PER_REQUESTER_REFILL_INTERVAL,
+                MAX_TRACKED_KEYS,
+            ),
+            local_hit_global: TokenBucketLimiter::new(
                 time_source.clone(),
                 GLOBAL_BURST,
                 GLOBAL_REFILL_INTERVAL,
@@ -321,11 +338,25 @@ impl StrandedRecoveryLimiter {
         })
     }
 
+    /// Admit one prompt re-root of a contract this node just answered a relay
+    /// SUBSCRIBE from `requester` for out of its local copy (#6841). Same rates
+    /// as a recovery: [`PER_REQUESTER_BURST`] per requester, refilled every
+    /// [`PER_REQUESTER_REFILL_INTERVAL`], and [`GLOBAL_BURST`] node-wide,
+    /// refilled every [`GLOBAL_REFILL_INTERVAL`], so one peer subscribing to
+    /// many cached contracts cannot fan out a re-root per contract. A refusal
+    /// costs only latency: the host re-roots at its lease renewal instead.
+    pub(crate) fn try_admit_local_hit_reroot(&self, requester: SocketAddr) -> bool {
+        self.local_hit_per_requester.check_and_record(requester)
+            && self.local_hit_global.check_and_record(())
+    }
+
     /// Drop idle, fully-refilled buckets. Called from the Ring reaper.
     pub(crate) fn cleanup(&self) {
         self.per_requester.cleanup();
         self.per_contract.cleanup();
         self.global.cleanup();
+        self.local_hit_per_requester.cleanup();
+        self.local_hit_global.cleanup();
         let now = self.time_source.now();
         self.failed.retain(|_, until| now < *until);
     }
@@ -419,6 +450,28 @@ mod tests {
     fn limiter() -> (StrandedRecoveryLimiter, SharedMockTimeSource) {
         let clock = SharedMockTimeSource::new();
         (StrandedRecoveryLimiter::new(Arc::new(clock.clone())), clock)
+    }
+
+    #[test]
+    fn local_hit_reroots_are_capped_per_requester_and_node_wide() {
+        let (l, clock) = limiter();
+        let burst = PER_REQUESTER_BURST as usize;
+        let one = (0..10)
+            .filter(|_| l.try_admit_local_hit_reroot(addr(1)))
+            .count();
+        assert_eq!(one, burst, "one requester is capped at its burst");
+        // Many requesters: the node-wide bucket bounds the rest.
+        let many = (2..100u8)
+            .filter(|n| l.try_admit_local_hit_reroot(addr(*n)))
+            .count();
+        assert_eq!(many, GLOBAL_BURST as usize - burst);
+        clock.advance_time(GLOBAL_REFILL_INTERVAL);
+        let refilled = (100..200u8)
+            .filter(|n| l.try_admit_local_hit_reroot(addr(*n)))
+            .count();
+        assert_eq!(refilled, 1, "one more per node-wide refill interval");
+        // The recovery buckets are separate and still full.
+        assert!(admit(&l, addr(200), contract(1)));
     }
 
     #[test]
