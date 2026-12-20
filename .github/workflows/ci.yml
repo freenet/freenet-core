@@ -1516,7 +1516,7 @@ jobs:
         run: bash scripts/check-no-testing-feature.sh --run target/debug/freenet.exe
 
       - name: Test service commands
-        run: cargo nextest run -p freenet --bin freenet --profile ci --features quic-panic-injection -E 'test(commands::service) | test(commands::url_handler) | test(commands::open_link)'
+        run: cargo nextest run -p freenet --bin freenet --profile ci --features quic-panic-injection -E 'test(commands::service) | test(commands::url_handler) | test(commands::open_link) | test(ws_api_probe_addrs) | test(classify_bind_conflict_exit)'
 
       # freenet:// scheme handler (#5726). Includes the argument-injection
       # test: the command line registered in HKCU, with hostile links
