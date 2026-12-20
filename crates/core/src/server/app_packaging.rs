@@ -51,7 +51,7 @@ const SHOWN_PATH_MAX_CHARS: usize = 120;
 /// An archive entry path quoted for a refusal message: each character escaped
 /// with `char::escape_debug` (control, bidi and combining characters become
 /// `\u{..}`, quotes are backslashed; slightly stricter than `str`'s `Debug`,
-/// which leaves `'` and non-initial combining marks alone), cut at a whole
+/// which leaves `'` alone), cut at a whole
 /// escape once [`SHOWN_PATH_MAX_CHARS`] escaped characters are reached, then
 /// quoted, with `...` after the closing quote when cut.
 ///

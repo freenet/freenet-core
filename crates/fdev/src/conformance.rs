@@ -2323,8 +2323,9 @@ fn inconclusive_detail(reason: &Inconclusive) -> Option<&str> {
 /// before truncating also means the cap bounds what is actually printed rather than
 /// what was parsed.
 fn present_detail(text: &str) -> String {
-    // `str::escape_debug` (which grapheme-extend characters it escapes is std's
-    // choice: before Rust 1.100 only a LEADING one, from 1.100 every one).
+    // Exactly which characters `str::escape_debug` escapes is std's choice and has
+    // changed across versions (Rust 1.100 began escaping every grapheme-extend
+    // character, not only a leading one); nothing here depends on it.
     //
     // Bounded by [`take_presented`] BEFORE anything is collected, because the
     // iterator is lazy: only as much of the message is read as the cap needs.
