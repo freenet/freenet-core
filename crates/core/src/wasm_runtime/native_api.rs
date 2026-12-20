@@ -1159,14 +1159,18 @@ pub(super) struct DelegateCallEnv {
 //     told the call timed out. That is not unsoundness, but do not read
 //     "removal bounds the dereferences" as "removal bounds what the guest did".
 //
-//     It is also a DEADLOCK EDGE. dashmap is writer-preferring, so once
-//     `remove` is waiting for the shard write lock, a new READ of that shard
-//     blocks behind it. A host function that took a second `DELEGATE_ENV.get`
-//     while already holding a `Ref` would therefore hang rather than merely
-//     contend. Every current call site takes exactly one guard and drops it
-//     before returning, which is the only reason this is safe today; a single
-//     nested `get` is the whole distance to a hung node. Keep every host
-//     function to one guard at a time.
+//     It is also a STALL EDGE. dashmap 6's shard lock lets a new reader in
+//     while a writer is parked (pinned for `MEM_ADDR` by
+//     `allowed_does_not_deadlock_behind_a_waiting_writer`), so a nested `get`
+//     does not hang. The cost runs the other way: every insert and remove on
+//     the shard waits for EVERY read guard on it, so a host function holding
+//     a `Ref` across secret-store I/O (it must, for the pointers above) stalls
+//     every `DelegateEnvGuard` install and drop on that shard for the length
+//     of the I/O. Hold no other map's guard across that I/O: `MEM_ADDR` is
+//     released before it (`mem_bounds`, #6881). The way to remove this
+//     guard from the I/O as well is #5604. Only nested READS are safe: a
+//     `get_mut`, `insert` or `remove` on a shard this thread already holds a
+//     `Ref` on still deadlocks the thread against itself.
 //
 //     THE CREATING THREAD MUST NOT TOUCH THE ENV WHILE A GUEST MAY STILL BE
 //     RUNNING. On the wall-clock-timeout path it returns with the guest still
@@ -1768,6 +1772,36 @@ fn current_instance_id() -> InstanceId {
     CURRENT_DELEGATE_INSTANCE.with(|c| c.get())
 }
 
+/// An instance's linear-memory bounds, copied out of [`MEM_ADDR`].
+#[derive(Clone, Copy)]
+struct MemBounds {
+    start_ptr: i64,
+    mem_size: usize,
+}
+
+/// Copy `id`'s linear-memory bounds out of [`MEM_ADDR`] and release the
+/// shard guard at once.
+///
+/// Host functions must not hold a `MEM_ADDR` `Ref` across slow work (#6881).
+/// The map is process-global and every insert and remove takes its shard's
+/// WRITE lock, so a read guard kept across a secret-store read, an `fsync`
+/// in `store_secret`, or a state-store read stalls every instance creation
+/// and drop on that shard, node-wide, for as long as the disk takes.
+///
+/// Copying the bounds out is sound: the guard never protected the memory.
+/// The linear memory belongs to the `Store` that is executing this host call
+/// on this thread (`call_typed_blocking` moves the `Store` into the guest
+/// job), so it cannot be freed or grown until the call returns, whether or
+/// not the entry is still recorded (a guest abandoned by the wall-clock
+/// backstop keeps its own `Store`). `create_delegate_impl` has
+/// copied the bounds out this way since it was written.
+fn mem_bounds(id: InstanceId) -> Option<MemBounds> {
+    MEM_ADDR.get(&id).map(|info| MemBounds {
+        start_ptr: info.start_ptr,
+        mem_size: info.mem_size,
+    })
+}
+
 /// Validates memory bounds and computes an unaligned byte pointer within WASM linear memory.
 ///
 /// # Safety
@@ -2345,14 +2379,23 @@ pub(super) mod log {
         // No record yet is reachable from guest code (a start function runs
         // before `RunningInstance::new` records the instance), so it is an
         // ordinary refusal, not a panic.
-        let Some(info) = MEM_ADDR.get(&id) else {
+        // Copy what is needed and release the shard guard before formatting
+        // and emitting the line (#6881, see `mem_bounds`).
+        let Some((key, info)) = MEM_ADDR.get(&id).map(|info| {
+            (
+                info.value().key(),
+                MemBounds {
+                    start_ptr: info.start_ptr,
+                    mem_size: info.mem_size,
+                },
+            )
+        }) else {
             tracing::debug!(
                 instance_id = id,
                 "freenet_log::info: instance memory not recorded"
             );
             return;
         };
-        let key = info.value().key();
         let Ok(full_len) = usize::try_from(len) else {
             tracing::warn!("Invalid negative length in freenet_log::info: {len}");
             return;
@@ -2391,7 +2434,7 @@ pub(super) mod rand {
         // No record yet is reachable from guest code (a start function runs
         // before `RunningInstance::new` records the instance), so it is an
         // ordinary refusal, not a panic.
-        let Some(info) = MEM_ADDR.get(&id) else {
+        let Some(info) = mem_bounds(id) else {
             tracing::debug!(
                 instance_id = id,
                 "freenet_rand::rand_bytes: instance memory not recorded"
@@ -2542,7 +2585,7 @@ pub(super) mod time {
         // No record yet is reachable from guest code (a start function runs
         // before `RunningInstance::new` records the instance), so it is an
         // ordinary refusal, not a panic.
-        let Some(info) = MEM_ADDR.get(&id) else {
+        let Some(info) = mem_bounds(id) else {
             tracing::debug!(
                 instance_id = id,
                 "freenet_time::utc_now: instance memory not recorded"
@@ -2807,7 +2850,7 @@ pub(super) mod delegate_context {
             );
             return error_codes::ERR_INVALID_PARAM;
         }
-        let Some(info) = MEM_ADDR.get(&id) else {
+        let Some(info) = mem_bounds(id) else {
             guest_warn!(id, "instance mem space not recorded for {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
@@ -2864,7 +2907,7 @@ pub(super) mod delegate_context {
             );
             return error_codes::ERR_CONTEXT_TOO_LARGE;
         }
-        let Some(info) = MEM_ADDR.get(&id) else {
+        let Some(info) = mem_bounds(id) else {
             guest_warn!(id, "instance mem space not recorded for {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
@@ -2935,7 +2978,7 @@ pub(super) mod delegate_secrets {
             );
             return error_codes::ERR_INVALID_PARAM;
         }
-        let Some(info) = MEM_ADDR.get(&id) else {
+        let Some(info) = mem_bounds(id) else {
             guest_warn!(id, "instance mem space not recorded for {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
@@ -3008,7 +3051,7 @@ pub(super) mod delegate_secrets {
             );
             return error_codes::ERR_INVALID_PARAM;
         }
-        let Some(info) = MEM_ADDR.get(&id) else {
+        let Some(info) = mem_bounds(id) else {
             guest_warn!(id, "instance mem space not recorded for {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
@@ -3127,7 +3170,7 @@ pub(super) mod delegate_secrets {
             }
             return error_codes::ERR_INVALID_PARAM;
         }
-        let Some(info) = MEM_ADDR.get(&id) else {
+        let Some(info) = mem_bounds(id) else {
             guest_warn!(id, "instance mem space not recorded for {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
@@ -3254,7 +3297,7 @@ pub(super) mod delegate_secrets {
             );
             return error_codes::ERR_INVALID_PARAM;
         }
-        let Some(info) = MEM_ADDR.get(&id) else {
+        let Some(info) = mem_bounds(id) else {
             guest_warn!(id, "instance mem space not recorded for {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
@@ -3315,7 +3358,7 @@ pub(super) mod delegate_secrets {
             );
             return error_codes::ERR_INVALID_PARAM;
         }
-        let Some(info) = MEM_ADDR.get(&id) else {
+        let Some(info) = mem_bounds(id) else {
             guest_warn!(id, "instance mem space not recorded for {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
@@ -3386,7 +3429,7 @@ pub(super) mod delegate_secrets {
             );
             return Err(error_codes::ERR_INVALID_PARAM);
         }
-        let Some(info) = MEM_ADDR.get(&id) else {
+        let Some(info) = mem_bounds(id) else {
             guest_warn!(id, "instance mem space not recorded for {id}");
             return Err(error_codes::ERR_NOT_IN_PROCESS);
         };
@@ -3488,7 +3531,7 @@ pub(super) mod delegate_secrets {
         }
 
         let id = current_instance_id();
-        let Some(info) = MEM_ADDR.get(&id) else {
+        let Some(info) = mem_bounds(id) else {
             guest_warn!(id, "instance mem space not recorded for {id}");
             return error_codes::ERR_NOT_IN_PROCESS;
         };
@@ -3552,7 +3595,7 @@ pub(super) mod delegate_contracts {
             );
             return contract_error_codes::ERR_INVALID_PARAM as i64;
         }
-        let Some(info) = MEM_ADDR.get(&id) else {
+        let Some(info) = mem_bounds(id) else {
             guest_warn!(id, "instance mem space not recorded for {id}");
             return contract_error_codes::ERR_NOT_IN_PROCESS as i64;
         };
@@ -3638,7 +3681,7 @@ pub(super) mod delegate_contracts {
             );
             return contract_error_codes::ERR_INVALID_PARAM as i64;
         }
-        let Some(info) = MEM_ADDR.get(&id) else {
+        let Some(info) = mem_bounds(id) else {
             guest_warn!(id, "instance mem space not recorded for {id}");
             return contract_error_codes::ERR_NOT_IN_PROCESS as i64;
         };
@@ -3770,13 +3813,14 @@ pub(super) mod delegate_management {
         let wasm_len_usize = wasm_len as usize;
         let params_len_usize = params_len as usize;
 
-        let Some(info) = MEM_ADDR.get(&id) else {
+        let Some(MemBounds {
+            start_ptr,
+            mem_size,
+        }) = mem_bounds(id)
+        else {
             guest_warn!(id, "instance mem space not recorded for {id}");
             return delegate_mgmt_error_codes::ERR_NOT_IN_PROCESS;
         };
-        let start_ptr = info.start_ptr;
-        let mem_size = info.mem_size;
-        drop(info);
 
         // Read WASM bytes from WASM memory
         let Some(wasm_src) =
@@ -4672,6 +4716,180 @@ mod secret_read_memo_tests {
 
     fn host_set(key: &[u8], value: &[u8]) -> i32 {
         delegate_secrets::set_secret(0, key.len() as i32, key.len() as i64, value.len() as i32)
+    }
+
+    /// #6881: a secret host function must not hold its instance's `MEM_ADDR`
+    /// shard guard across disk I/O. `MEM_ADDR` is process-global, so a guard
+    /// held through a slow read or `fsync` stalls every instance creation and
+    /// drop whose id hashes to that shard, node-wide, for as long as the disk
+    /// takes (10-13 s was measured on a loaded host). The file the host call
+    /// reads is replaced by a FIFO, so the call blocks inside its read until
+    /// the prober thread releases it; while it is blocked, a write lock on the
+    /// instance's own `MEM_ADDR` entry must be obtainable. Fails if any of
+    /// these host functions keeps its `MEM_ADDR` `Ref` across the store call.
+    ///
+    /// Only READS can be blocked this way: for `set_secret` it is the read of
+    /// the existing blob before the write, not the write or its `fsync`; for
+    /// `remove_secret` the registry read after the unlink. The redb-backed
+    /// `get_contract_state(_len)` is not exercised; it takes its bounds
+    /// through the same `mem_bounds`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secret_host_fns_release_mem_addr_during_disk_io() {
+        type HostCall = fn(&[u8], &[u8]) -> i32;
+        enum Blocked {
+            Blob,
+            Registry,
+        }
+        let cases: [(&str, Blocked, HostCall); 6] = [
+            ("get_secret_len", Blocked::Blob, |k, _| {
+                delegate_secrets::get_secret_len(0, k.len() as i32)
+            }),
+            ("get_secret", Blocked::Blob, |k, v| {
+                delegate_secrets::get_secret(0, k.len() as i32, k.len() as i64, v.len() as i32)
+            }),
+            ("has_secret", Blocked::Blob, |k, _| {
+                delegate_secrets::has_secret(0, k.len() as i32)
+            }),
+            ("set_secret", Blocked::Blob, host_set),
+            ("list_secrets_len", Blocked::Registry, |_, _| {
+                delegate_secrets::list_secrets_len(0, 0)
+            }),
+            // Removing a key deregisters it, which reads the key registry.
+            ("remove_secret", Blocked::Registry, |k, _| {
+                delegate_secrets::remove_secret(0, k.len() as i32)
+            }),
+        ];
+        // Every case runs before anything is asserted, so a failure names
+        // every host function that holds the guard, not just the first.
+        let mut failures = Vec::new();
+        for (i, (name, blocked, call)) in cases.into_iter().enumerate() {
+            let mut f = fixture().await;
+            let key = format!("fifo-{name}").into_bytes();
+            let value = b"v".to_vec();
+            let fifo = match blocked {
+                Blocked::Blob => blob_path(&f, &SecretsId::new(key.clone())),
+                Blocked::Registry => {
+                    // A registry exists only once a secret was stored.
+                    put(&mut f, b"other", b"x");
+                    let reg = f
+                        .secret_store
+                        .key_registry_path(&delegate_key(), &SecretScope::Local);
+                    std::fs::remove_file(&reg).unwrap();
+                    reg
+                }
+            };
+            std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+            make_fifo(&fifo);
+            let id = 0x6881_0000 + i as i64;
+            let prober = std::thread::spawn(move || probe_while_blocked(&fifo, id));
+            let mem = kv_mem(&key, &value);
+            as_guest(&mut f, id, &mem, || call(&key, &value));
+            match prober.join().unwrap() {
+                Probe::NeverRead => failures.push(format!("{name}: never read the FIFO")),
+                Probe::NotRecorded => {
+                    failures.push(format!("{name}: no MEM_ADDR entry while it ran"))
+                }
+                Probe::Locked => failures.push(format!(
+                    "{name}: held the MEM_ADDR shard guard across disk I/O; \
+                     instance creation on that shard would stall for the whole read"
+                )),
+                Probe::Free => {}
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &std::path::Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path for the duration of the call.
+        let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+        assert_eq!(
+            rc,
+            0,
+            "mkfifo {path:?}: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    #[cfg(unix)]
+    enum Probe {
+        NeverRead,
+        NotRecorded,
+        Locked,
+        Free,
+    }
+
+    /// Wait until a reader has `fifo` open, then, while it is blocked reading,
+    /// try to write-lock `MEM_ADDR`'s entry for `id`, and finally feed the
+    /// reader a few bytes and EOF so it returns.
+    #[cfg(unix)]
+    fn probe_while_blocked(fifo: &std::path::Path, id: InstanceId) -> Probe {
+        use dashmap::try_result::TryResult;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::time::{Duration, Instant};
+
+        // A non-blocking write open fails with ENXIO until a reader has the
+        // FIFO open, so success means the host call is inside its open or read.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let writer = loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(fifo)
+            {
+                Ok(w) => break w,
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => {
+                    // Give up, but never leave the host call blocked with no
+                    // writer: an O_RDWR open never blocks on Linux and wakes
+                    // an open already in flight.
+                    let Ok(waker) = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(fifo)
+                    else {
+                        return Probe::NeverRead;
+                    };
+                    release(fifo, waker);
+                    return Probe::NeverRead;
+                }
+            }
+        };
+        // The reader cannot finish until `writer` is closed, so for the whole
+        // loop it is parked in its open or read. Another test in this process may hold
+        // a guard on the same shard for an instant, so only a lock that stays
+        // held for the full second counts.
+        let probe_deadline = Instant::now() + Duration::from_secs(1);
+        let outcome = loop {
+            match MEM_ADDR.try_get_mut(&id) {
+                TryResult::Present(_) => break Probe::Free,
+                TryResult::Absent => break Probe::NotRecorded,
+                TryResult::Locked if Instant::now() >= probe_deadline => break Probe::Locked,
+                TryResult::Locked => std::thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        release(fifo, writer);
+        outcome
+    }
+
+    /// Unblock every reader of `fifo`, present and future, then close
+    /// `writer`. The FIFO is first replaced by a regular file, so an open that
+    /// arrives later reads a file instead of blocking forever with no writer;
+    /// a reader that already holds the FIFO gets a few bytes, then EOF when
+    /// `writer` closes. Write errors (a reader that closed early) are ignored.
+    #[cfg(unix)]
+    fn release(fifo: &std::path::Path, mut writer: std::fs::File) {
+        use std::io::Write;
+        let plain = fifo.with_extension("plain");
+        std::fs::write(&plain, b"not a secret blob").unwrap();
+        std::fs::rename(&plain, fifo).unwrap();
+        writer.write_all(b"not a secret blob").ok();
     }
 
     /// #6323 headline, through the host function a delegate calls: a set over
