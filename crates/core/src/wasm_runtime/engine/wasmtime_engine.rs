@@ -174,6 +174,12 @@
 //! Wasmtime frees compiled code when modules are dropped, so memory is
 //! properly reclaimed.
 //!
+//! The compiler's own working memory is another matter: wasmtime keeps an
+//! engine's Cranelift contexts, and the register allocator's scratch at the
+//! high-water mark of the largest function compiled, for the engine's whole
+//! life. So every compile runs on a short-lived engine and the result is
+//! loaded into the backend engine; see `compile_on_scratch_engine`.
+//!
 //! ### Expected Footprint
 //!
 //! - User peers (20-30 contracts): <200 MB
@@ -185,6 +191,9 @@
 //! See tests at bottom of this file:
 //! - `test_module_drop_frees_memory` – Verifies memory is freed
 //! - `test_memory_leak_comparison` – Manual observation test
+//! - `compiling_a_module_leaves_no_compiler_scratch_on_the_engine` – the
+//!   process heap is back where it was after a compile and drop, on both
+//!   backends
 //!
 //! # Synchronous Execution
 //!
@@ -239,8 +248,8 @@ use super::{DEFAULT_MAX_MEMORY_PAGES, WASM_PAGE_SIZE};
 ///
 /// When multiple RuntimePools (different nodes in the same process) need to
 /// compile the same WASM bytes, only the first one does the actual Cranelift
-/// compilation. Others block on the per-hash mutex, then their `Module::new()`
-/// call hits the wasmtime disk cache (near-instant deserialization).
+/// compilation. Others block on the per-hash mutex, then their compile hits the
+/// wasmtime disk cache (near-instant load; see [`compile_on_scratch_engine`]).
 ///
 /// Keyed by blake3 hash of the raw WASM bytes. Entries are removed after
 /// compilation when no other thread is waiting, preventing unbounded growth.
@@ -299,7 +308,7 @@ fn compile_coalesce_map() -> &'static DashMap<[u8; 32], Arc<Mutex<()>>> {
 ///
 /// The first thread to grab the per-hash mutex runs the actual Cranelift
 /// compile (and writes the wasmtime disk cache); others block on the mutex and
-/// then get a near-instant disk-cache hit from `Module::new()`. Runs
+/// then get a near-instant disk-cache hit. Runs
 /// synchronously on the calling thread — the offload decision is made one level
 /// up in `compile()`.
 fn compile_coalesced(
@@ -315,10 +324,64 @@ fn compile_coalesced(
         run_in_compile_pool(|| {
             #[cfg(test)]
             POOL_THREADS_SEEN.store(rayon::current_num_threads(), Ordering::SeqCst);
-            Module::new(engine, code)
+            compile_on_scratch_engine(engine, code)
         })
         .and_then(|compiled| compiled)
     })
+}
+
+/// Compile `code` into a [`Module`] of `engine`, on a short-lived engine built
+/// from `engine`'s own configuration.
+///
+/// wasmtime keeps an engine's Cranelift compiler contexts for as long as the
+/// engine lives, one per function compiled at once (so up to
+/// [`compile_threads`] per engine), and each keeps the register allocator's
+/// scratch at the high-water mark of the largest function it has compiled.
+/// The node's backend engines live as long as the node, so compiling on them
+/// pinned that memory for good: 150 to 169 MiB after the 132 contracts a
+/// staging peer had compiled in 48 hours, and about 26 MiB from a single 75 KiB
+/// function (`compiling_a_module_leaves_no_compiler_scratch_on_the_engine`).
+/// Any contract a peer runs could raise that floor for the rest of the
+/// process. Compiling on a throwaway engine and loading the result into
+/// `engine` frees the scratch as soon as the compile ends. The extra cost is
+/// building the throwaway engine and loading the compiled code twice (about
+/// 1.4 ms a contract over those 132).
+///
+/// The throwaway engine has `engine`'s `Config`, so it has the same
+/// compatibility hash and shares the on-disk compilation cache: a cache hit
+/// stays a hit, and a miss writes the entry `engine` would have written
+/// (`compiling_the_same_bytes_twice_hits_the_disk_cache`). A hit runs no
+/// Cranelift and so leaves no scratch, but wasmtime has no public way to look
+/// the cache up without compiling on a miss, so a hit takes the same path:
+/// it loads the cached code into the throwaway engine, copies it out and
+/// loads it again into `engine`. That is still far cheaper than a compile.
+///
+/// This uses `Module::new` and `Module::serialize`, not
+/// `Engine::precompile_module`, because `precompile_module` skips the on-disk
+/// cache: every node restart and every reload after an in-memory eviction
+/// would compile again (#4441).
+///
+/// Building the throwaway engine must stay cheap. Today the backend `Config`
+/// allocates instances on demand and runs no profiler; a pooling allocator or
+/// a profiler that writes files, set on that `Config`, would be set up again
+/// for every compile, and the throwaway engine would then need its own config.
+fn compile_on_scratch_engine(engine: &Engine, code: &[u8]) -> wasmtime::Result<Module> {
+    let scratch = Engine::new(engine.config())?;
+    // The scratch module is dropped at the end of this statement and `scratch`
+    // right after it, which frees the compiler contexts.
+    let artifact = Module::new(&scratch, code)?.serialize()?;
+    drop(scratch);
+    // SAFETY: `Module::deserialize` runs the machine code in its input without
+    // checking it, so the input must be an artifact wasmtime itself produced
+    // for a compatible engine. `artifact` was produced just above, in this
+    // process, by `Module::serialize` on an engine built from `engine`'s own
+    // `Config`, and has not left memory since. Its code is what
+    // `Module::new(&scratch, code)` compiled or, on a disk-cache hit, loaded
+    // from wasmtime's on-disk cache, which `Module::new(engine, code)` trusted
+    // in exactly the same way before this path existed. wasmtime still checks
+    // the artifact's version and compatibility header and returns an error on
+    // a mismatch.
+    unsafe { Module::deserialize(engine, &artifact) }
 }
 
 /// Maximum number of threads in the compile pool.
@@ -3477,6 +3540,8 @@ impl WasmtimeEngine {
         // Enable disk-based compilation cache (#3456). Wasmtime caches compiled
         // modules keyed by (engine config + WASM bytes hash). On cache hit,
         // Module::new() skips compilation entirely and deserializes — ~100x faster.
+        // `compile_on_scratch_engine` compiles on a throwaway engine with this
+        // same `Config`, so it reads and writes this same cache.
         // This eliminates WASM compilation as a contributor to OPERATION_TTL timeouts
         // on slow CI runners and during cold starts in production.
         // Build the cache config, optionally relocating it onto the data-dir
@@ -5294,6 +5359,344 @@ mod tests {
                 "{name}: a refused module must not reach the compiler"
             );
         }
+    }
+
+    /// A module with one function whose register allocation needs a lot of
+    /// scratch memory: `steps` if/else blocks over `locals` i64 locals, each
+    /// branch with a call, so many values stay live across blocks and calls.
+    /// At (100, 3000) it is 75 KiB, inside every compile limit, and before the
+    /// fix it left about 26 MiB of compiler scratch pinned on the engine.
+    fn register_heavy_module(locals: usize, steps: usize) -> Vec<u8> {
+        use std::fmt::Write as _;
+        let mut wat = String::from(
+            "(module (func $h (param i64) (result i64) (i64.add (local.get 0) (i64.const 1)))\n\
+             (func (export \"f\") (param i64) (result i64)\n",
+        );
+        for _ in 0..locals {
+            wat.push_str("(local i64)");
+        }
+        // A fixed xorshift sequence picks the locals, so the module is the same
+        // on every run.
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut pick = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % locals as u64) as usize + 1
+        };
+        for _ in 0..steps {
+            let (a, b, c, d) = (pick(), pick(), pick(), pick());
+            writeln!(
+                wat,
+                "(if (i64.gt_s (local.get {a}) (local.get {b})) \
+                 (then (local.set {d} (i64.add (local.get {c}) (call $h (local.get {a}))))) \
+                 (else (local.set {c} (i64.mul (local.get {d}) (local.get {b})))))"
+            )
+            .unwrap();
+        }
+        wat.push_str("local.get 0");
+        for i in 1..=locals {
+            write!(wat, " local.get {i} i64.add").unwrap();
+        }
+        wat.push_str(")\n)");
+        wat::parse_str(&wat).expect("register-heavy module must assemble")
+    }
+
+    /// Bytes the process's allocator has handed out and not taken back, over
+    /// every thread. `util::alloc_count` cannot see this: its counters are per
+    /// thread, and the compile runs on the compile pool's threads.
+    ///
+    /// The lib test binary's `System` allocator is glibc, whose `mallinfo2`
+    /// sums every arena, unless `jemalloc-prof` (in `--all-features`) links
+    /// jemalloc in as the process's `malloc` (#6836); glibc's statistics then
+    /// see nothing, so that build reads jemalloc's instead.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn heap_bytes_in_use() -> usize {
+        #[cfg(feature = "jemalloc-prof")]
+        {
+            tikv_jemalloc_ctl::epoch::advance().expect("refresh jemalloc statistics");
+            tikv_jemalloc_ctl::stats::allocated::read().expect("read jemalloc statistics")
+        }
+        #[cfg(not(feature = "jemalloc-prof"))]
+        {
+            // SAFETY: `mallinfo2` takes no arguments and only reads the
+            // allocator's own statistics.
+            let info = unsafe { libc::mallinfo2() };
+            info.uordblks + info.hblkhd
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    const SCRATCH_CHILD_ENV: &str = "FREENET_COMPILE_SCRATCH_CHILD";
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    const SCRATCH_CHILD_TEST: &str = "wasm_runtime::engine::wasmtime_engine::tests::\
+         compiling_a_module_leaves_no_compiler_scratch_on_the_engine";
+
+    /// The guard-elided delegate backend derived from `plain`, as the node
+    /// builds it on 64-bit hosts.
+    fn delegate_backend(plain: &WasmtimeEngine, config: &RuntimeConfig) -> WasmtimeEngine {
+        let backend = plain
+            .clone_backend_engine()
+            .for_delegates_with_reservation(
+                Arc::new(InstantTimeSrc::new()),
+                MemoryReservation::GuardElided,
+            )
+            .unwrap();
+        WasmtimeEngine::new_with_shared_backend(config, false, backend).unwrap()
+    }
+
+    /// A runtime config whose on-disk compilation cache is `dir`, so a test
+    /// controls whether a compile is a cache hit.
+    fn config_with_cache(dir: &std::path::Path, enable_metering: bool) -> RuntimeConfig {
+        RuntimeConfig {
+            wasmtime_cache_dir: Some(dir.to_path_buf()),
+            enable_metering,
+            ..RuntimeConfig::default()
+        }
+    }
+
+    /// Regression test: wasmtime keeps each engine's Cranelift compiler
+    /// contexts for as long as the engine lives, and each context keeps the
+    /// register allocator's scratch at the high-water mark of the largest
+    /// function it has compiled. The node's engines live as long as the node,
+    /// so compiling on them pinned that memory for good: 150 to 169 MiB after
+    /// the 132 contracts a staging peer had compiled in 48 hours. Once the
+    /// compiled module is dropped, the heap must be back where it was, on the
+    /// contract backend and on the guard-elided delegate backend.
+    ///
+    /// The assertions run in a child process (a re-exec of this test binary
+    /// filtered to this one test) because they measure the whole process's
+    /// heap: in-process, any test running beside this one moves the number.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn compiling_a_module_leaves_no_compiler_scratch_on_the_engine() {
+        if std::env::var_os(SCRATCH_CHILD_ENV).is_some() {
+            // Fail closed if the measurement cannot see Rust allocations (an
+            // allocator other than glibc's behind `System`, or one preloaded):
+            // it would read the same before and after and pass vacuously.
+            let before_probe = heap_bytes_in_use();
+            let probe = std::hint::black_box(vec![1u8; 4 << 20]);
+            assert!(
+                heap_bytes_in_use() >= before_probe + (4 << 20),
+                "heap_bytes_in_use did not see a 4 MiB allocation; this test \
+                 cannot measure anything with this allocator"
+            );
+            drop(probe);
+
+            // A fresh on-disk cache, so the modules below are really compiled
+            // rather than loaded from an earlier run's cache entry.
+            let cache = tempfile::tempdir().unwrap();
+            let config = config_with_cache(cache.path(), false);
+            let mut contracts = WasmtimeEngine::new(&config, false).unwrap();
+            let mut delegates = delegate_backend(&contracts, &config);
+            #[cfg(target_pointer_width = "64")]
+            assert!(
+                !Engine::same(&contracts.engine, &delegates.engine),
+                "the delegate backend must be its own engine, or this test measures \
+                 one engine twice"
+            );
+            // Pay the one-time costs (compile pool threads, lazy statics, the
+            // cache) before measuring.
+            drop(contracts.compile_contract(SIMPLE_WASM).unwrap());
+            drop(delegates.compile(SIMPLE_WASM).unwrap());
+
+            type Compile = fn(&mut WasmtimeEngine, &[u8]) -> Result<Module, WasmError>;
+            let cases: [(&str, &mut WasmtimeEngine, Compile, Vec<u8>); 2] = [
+                (
+                    "contracts",
+                    &mut contracts,
+                    WasmtimeEngine::compile_contract,
+                    register_heavy_module(100, 3000),
+                ),
+                // Other bytes, so this compile is not a cache hit on the first.
+                (
+                    "delegates",
+                    &mut delegates,
+                    WasmtimeEngine::compile,
+                    register_heavy_module(101, 3000),
+                ),
+            ];
+            for (name, engine, compile, code) in cases {
+                let before = heap_bytes_in_use();
+                drop(compile(engine, &code).unwrap());
+                let retained = heap_bytes_in_use().saturating_sub(before);
+
+                println!("{name}: compiler scratch retained: {retained} bytes");
+                // Per-thread allocator caches can hold a few MiB; the scratch
+                // this guards against was about 26 MiB for this module.
+                assert!(
+                    retained < 8 << 20,
+                    "{name}: compiling a {} byte module left {retained} bytes on the \
+                     heap after the module was dropped: the engine is keeping \
+                     compiler scratch",
+                    code.len()
+                );
+            }
+            // Both engines must outlive the measurements, or what they would
+            // have kept is freed before it is counted.
+            drop(delegates);
+            drop(contracts);
+            return;
+        }
+
+        // Re-exec the running image: after a concurrent rebuild replaces the
+        // test binary, Linux current_exe() reports "<path> (deleted)" (#5185).
+        let output = std::process::Command::new("/proc/self/exe")
+            .args([
+                "--exact",
+                "--test-threads=1",
+                "--nocapture",
+                SCRATCH_CHILD_TEST,
+            ])
+            .env(SCRATCH_CHILD_ENV, "1")
+            .output()
+            .expect("re-exec the test binary");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child run of {SCRATCH_CHILD_TEST} failed.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        );
+        // Fail closed on a rename: libtest exits 0 when its filter matches
+        // nothing.
+        assert!(
+            stdout.contains("1 passed"),
+            "the child must actually have run {SCRATCH_CHILD_TEST}; if the test was \
+             renamed, update SCRATCH_CHILD_TEST.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        );
+    }
+
+    /// What calling export `f` of `module` with `input` returns, and the fuel
+    /// it burns when `engine` meters.
+    fn run_f(engine: &WasmtimeEngine, module: &Module, input: i64) -> (i64, Option<u64>) {
+        let mut store = Store::new(&engine.engine, ());
+        if engine.enabled_metering {
+            store.set_fuel(u64::MAX).unwrap();
+        }
+        store.set_epoch_deadline(1 << 32);
+        let instance = Instance::new(&mut store, module, &[]).unwrap();
+        let f = instance
+            .get_typed_func::<i64, i64>(&mut store, "f")
+            .unwrap();
+        let result = f.call(&mut store, input).unwrap();
+        let burnt = engine
+            .enabled_metering
+            .then(|| u64::MAX - store.get_fuel().unwrap());
+        (result, burnt)
+    }
+
+    /// The module a compile returns belongs to the backend's own engine, so
+    /// it can be instantiated in that engine's stores, and it behaves exactly
+    /// like the same bytes compiled straight on an engine of that
+    /// configuration: same results, same fuel burnt when metering, and it
+    /// stops at the backend engine's epoch deadline. Covers the contract
+    /// backend with and without metering and the guard-elided delegate backend
+    /// through the delegate entry point. The compile happens on a short-lived
+    /// engine, so this pins the hand-over back to the backend engine.
+    #[test]
+    fn compiled_module_belongs_to_the_backend_engine_and_runs() {
+        // Separate caches for the engines under test and the reference
+        // engines, so neither side loads the other's artifact.
+        let (cache, reference_cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let code = register_heavy_module(8, 20);
+        for metering in [false, true] {
+            let config = config_with_cache(cache.path(), metering);
+            let reference_config = config_with_cache(reference_cache.path(), metering);
+            let plain = WasmtimeEngine::new(&config, false).unwrap();
+            let reference_plain = WasmtimeEngine::new(&reference_config, false).unwrap();
+            let delegates = delegate_backend(&plain, &config);
+            let reference_delegates = delegate_backend(&reference_plain, &reference_config);
+            #[cfg(target_pointer_width = "64")]
+            assert!(
+                !Engine::same(&plain.engine, &delegates.engine),
+                "the delegate backend must be its own engine, or this test checks one \
+                 engine twice"
+            );
+            let cases = [
+                ("contracts", plain, reference_plain, CodeKind::Contract),
+                (
+                    "delegates",
+                    delegates,
+                    reference_delegates,
+                    CodeKind::Delegate,
+                ),
+            ];
+            for (name, mut engine, reference_engine, kind) in cases {
+                let name = format!("{name} (metering {metering})");
+                let module = match kind {
+                    CodeKind::Contract => engine.compile_contract(&code),
+                    CodeKind::Delegate => engine.compile(&code),
+                }
+                .unwrap();
+                assert!(
+                    Engine::same(module.engine(), &engine.engine),
+                    "{name}: the compiled module must belong to the backend engine"
+                );
+                let reference = Module::new(&reference_engine.engine, &code).unwrap();
+                for input in [0, 1, -7, 1 << 40] {
+                    assert_eq!(
+                        run_f(&engine, &module, input),
+                        run_f(&reference_engine, &reference, input),
+                        "{name}: result and fuel burnt for input {input}"
+                    );
+                }
+
+                // The backend engine's epoch stops the module.
+                let mut store = Store::new(&engine.engine, ());
+                if engine.enabled_metering {
+                    store.set_fuel(u64::MAX).unwrap();
+                }
+                store.set_epoch_deadline(1);
+                let instance = Instance::new(&mut store, &module, &[]).unwrap();
+                let f = instance
+                    .get_typed_func::<i64, i64>(&mut store, "f")
+                    .unwrap();
+                engine.engine.increment_epoch();
+                engine.engine.increment_epoch();
+                let trap = f.call(&mut store, 3).expect_err("past its epoch deadline");
+                assert_eq!(
+                    trap.downcast_ref::<wasmtime::Trap>(),
+                    Some(&wasmtime::Trap::Interrupt),
+                    "{name}: {trap:#}"
+                );
+            }
+        }
+    }
+
+    /// The short-lived compile engine shares the backend's on-disk cache: the
+    /// second compile of the same bytes is a cache hit, not a new compile.
+    #[test]
+    fn compiling_the_same_bytes_twice_hits_the_disk_cache() {
+        let cache = tempfile::tempdir().unwrap();
+        let mut engine =
+            WasmtimeEngine::new(&config_with_cache(cache.path(), false), false).unwrap();
+        let code = register_heavy_module(9, 20);
+        let counters = engine
+            .cache
+            .clone()
+            .expect("the backend engine has a disk cache");
+        drop(engine.compile_contract(&code).unwrap());
+        assert_eq!((counters.cache_hits(), counters.cache_misses()), (0, 1));
+        drop(engine.compile_contract(&code).unwrap());
+        assert_eq!(
+            (counters.cache_hits(), counters.cache_misses()),
+            (1, 1),
+            "the second compile of the same bytes must load the first one's cache entry"
+        );
+        // A new backend engine on the same directory, as after a node restart,
+        // also loads that entry.
+        let mut restarted =
+            WasmtimeEngine::new(&config_with_cache(cache.path(), false), false).unwrap();
+        let restarted_counters = restarted.cache.clone().expect("disk cache");
+        drop(restarted.compile_contract(&code).unwrap());
+        assert_eq!(
+            (
+                restarted_counters.cache_hits(),
+                restarted_counters.cache_misses()
+            ),
+            (1, 0),
+            "a new backend engine must load the entry an earlier engine wrote"
+        );
     }
 
     /// A remembered verdict is consulted before the scan: seeding the cache
@@ -9046,13 +9449,13 @@ mod tests {
     /// enabled on the engine config. This is the second half of the #4441 fix:
     /// when a module is evicted from the in-memory `ModuleCache` and accessed
     /// again, the recompile path (`prepare_contract_call` → `engine.compile` →
-    /// `compile_coalesced` → `Module::new`) hits this disk cache and
+    /// `compile_coalesced` → `compile_on_scratch_engine`) hits this disk cache and
     /// *deserializes* the already-compiled artifact (~100x faster) instead of
     /// running Cranelift from scratch. Without it, eviction-reload would pay the
     /// full compile cost every time, re-creating the thrash the byte budget is
-    /// meant to bound. A source-scrape pin (not a behavioral test) because the
-    /// disk cache writes to a shared user cache dir and its hit/miss timing is
-    /// not deterministic enough to assert on in CI.
+    /// meant to bound. A source-scrape pin on how the cache is installed; the
+    /// behaviour is pinned separately, on a private cache directory, by
+    /// `compiling_the_same_bytes_twice_hits_the_disk_cache`.
     #[test]
     fn engine_enables_wasmtime_disk_compilation_cache() {
         // Isolate ONLY the production `create_backend_engine` body before

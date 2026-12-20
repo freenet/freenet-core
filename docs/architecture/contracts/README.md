@@ -187,6 +187,16 @@ Generates efficient machine code with low per-contract footprint.
 Wasmtime frees compiled code when modules are dropped, so memory is
 properly reclaimed.
 
+The compiler's own working memory is a separate matter: wasmtime keeps an
+engine's Cranelift contexts, and the register allocator's scratch at the
+high-water mark of the largest function compiled, for as long as the engine
+lives. The node's engines live as long as the node, so the node compiles each
+module on a short-lived engine with the same configuration and loads the
+result into its own engine (`compile_on_scratch_engine` in
+`crates/core/src/wasm_runtime/engine/wasmtime_engine.rs`). Compiling on the
+long-lived engine directly pinned 150 to 169 MiB after a staging peer's 132
+contracts.
+
 **Expected Footprint:**
 - User peers (20-30 contracts): <200 MB
 - Gateway (50-100 contracts): <500 MB
@@ -214,6 +224,10 @@ fn test_memory_leak_comparison() {
     // Memory should return to baseline
 }
 ```
+
+`compiling_a_module_leaves_no_compiler_scratch_on_the_engine` checks the
+compiler side: after a large module is compiled and dropped, the process heap
+is back where it was, on both the contract and the delegate engine.
 
 ## Resource Limits
 
