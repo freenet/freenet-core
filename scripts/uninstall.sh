@@ -94,6 +94,16 @@ sudo_freenet_cmd() {
     esac
 }
 
+# Warn that a system-wide unit exists and say how to remove it. The command
+# uses systemctl, not the freenet binary: Step 2 below deletes the binary the
+# unit runs (~/.local/bin/freenet), so a `sudo <that path> service uninstall
+# --system` hint would fail with "command not found" once this script ends.
+warn_system_unit() {
+    warn "A system-wide service unit exists at ${SYSTEM_UNIT}.
+       This script only manages the user-level install. Remove the system unit with:
+         sudo systemctl disable --now freenet && sudo rm ${SYSTEM_UNIT} && sudo systemctl daemon-reload"
+}
+
 # scripts/test-uninstall-sh.sh sources this file with
 # FREENET_UNINSTALL_SH_LIB=1 to unit-test the helpers above; stop here
 # without touching anything.
@@ -233,10 +243,7 @@ if [ "$OS" = "linux" ]; then
     fi
     # System-wide unit - leave alone by default; needs sudo.
     if [ -f "$SYSTEM_UNIT" ]; then
-        warn "A system-wide service unit exists at /etc/systemd/system/freenet.service.
-       This script only manages the user-level install. Remove the system unit with:
-         $(sudo_freenet_cmd) service uninstall --system
-       (or: sudo systemctl disable --now freenet && sudo rm /etc/systemd/system/freenet.service)"
+        warn_system_unit
     fi
 elif [ "$OS" = "macos" ]; then
     # Legacy install.sh / `freenet service install` plist (pre-DMG):

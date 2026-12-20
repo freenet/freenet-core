@@ -951,7 +951,9 @@ resolve_service_action() {
     decide_linux_service_mode "$am_root" "$can_elevate" "$install_dir" "$selinux"
 }
 
-# Loud warning printed whenever a node is left unsupervised.
+# Loud warning printed whenever a node is left unsupervised. $2 = "warn-only"
+# skips the `service install` commands, for callers where they cannot work.
+# No command line carries a trailing `# ...` comment (see print_closing_hints).
 warn_unsupervised() {
     bin=$1
     echo ""
@@ -959,9 +961,14 @@ warn_unsupervised() {
     warn "An unsupervised node detects new releases, exits to update, and does"
     warn "NOT restart on the new version - so it silently STOPS auto-updating."
     echo ""
-    echo "To set up auto-updating supervision later, run ONE of:"
-    echo "  sudo $bin service install --system   # system service (best on servers)"
-    echo "  $bin service install                 # user service (enables lingering)"
+    if [ "${2:-}" = "warn-only" ]; then
+        return 0
+    fi
+    echo "To set up auto-updating supervision later, run ONE of these."
+    echo "A system service (best on servers):"
+    printf '  sudo %s service install --system\n' "$(shell_word "$bin")"
+    echo "A user service (enables lingering):"
+    printf '  %s service install\n' "$(shell_word "$bin")"
     echo ""
 }
 
@@ -1393,7 +1400,9 @@ setup_service() {
                     warn "run as a non-root user. Log in as that user (for example"
                     warn "with 'su - <user>') and re-run the installer there:"
                     warn "  curl -fsSL https://freenet.org/install.sh | sh"
-                    warn_unsupervised "$bin"
+                    # Both `service install` commands fail from a root login
+                    # with no SUDO_USER, so print only the warning.
+                    warn_unsupervised "$bin" warn-only
                     return
                 fi
                 # The system unit runs as $SUDO_USER and points ExecStart at
@@ -1462,7 +1471,7 @@ setup_service() {
                 installed_service_mode=system
                 warn "Could not refresh the existing system service (needs sudo)."
                 warn "The updated binary is in place and takes effect on the next restart."
-                warn "To refresh the unit now, run: sudo $bin service install --system"
+                warn "To refresh the unit now, run: sudo $(shell_word "$bin") service install --system"
             else
                 warn "System service install via sudo failed; falling back to a user service."
                 if "$bin" service install; then

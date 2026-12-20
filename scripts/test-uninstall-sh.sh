@@ -390,6 +390,23 @@ case "$root_hint" in
     *"sudo /"*"service uninstall --system"*|*"sudo '/"*"service uninstall --system"*) pass "HOME=/root refusal: no bare 'sudo freenet'" ;;
     *) fail "HOME=/root refusal: no bare 'sudo freenet'" "got: $root_hint" ;;
 esac
+# The system-unit warning must not name the freenet binary: Step 2 of the
+# uninstaller deletes ~/.local/bin/freenet, so a `sudo <that path> service
+# uninstall --system` hint fails with "command not found" once it finishes.
+# shellcheck disable=SC2016
+unit_warn=$(FREENET_UNINSTALL_SH_LIB=1 sh -c '. "$1"; SYSTEM_UNIT="$2"; warn_system_unit' _ "$UNINSTALL" "$hint_tmp/freenet.service" 2>&1)
+case "$unit_warn" in
+    *"service uninstall"*) fail "warn_system_unit: no command that runs the binary this script deletes" "got: $unit_warn" ;;
+    *"sudo systemctl disable --now freenet && sudo rm $hint_tmp/freenet.service && sudo systemctl daemon-reload"*) pass "warn_system_unit: no command that runs the binary this script deletes" ;;
+    *) fail "warn_system_unit: no command that runs the binary this script deletes" "got: $unit_warn" ;;
+esac
+# The Linux service step must use that helper for an existing system unit.
+# shellcheck disable=SC2016
+if grep -q '^    if \[ -f "\$SYSTEM_UNIT" \]; then$' "$UNINSTALL" && grep -q '^        warn_system_unit$' "$UNINSTALL"; then
+    pass "uninstall.sh: an existing system unit gets warn_system_unit"
+else
+    fail "uninstall.sh: an existing system unit gets warn_system_unit" "call site not found"
+fi
 rm -rf "$hint_tmp"
 # Note: the `FREENET_ALLOW_ROOT=1` escape hatch for the id==0 guard cannot
 # be tested without actually running as root (since we use /usr/bin/id by
