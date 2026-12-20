@@ -89,11 +89,26 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration, label: &str) -> Output
     }
 }
 
+const HTTP_404: &[u8] =
+    b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+/// What a live Freenet node answers on `/v1/version`.
+const HTTP_FREENET_VERSION: &[u8] = b"HTTP/1.1 200 OK\r\nx-freenet-node: true\r\nContent-Type: application/json\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{\"version\":\"0.2.178\"}";
+
 /// Spawn a minimal HTTP 404 responder on `listener` that accepts connections
 /// until `stop` is set.
 fn spawn_http_404_listener(
     listener: TcpListener,
     stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    spawn_http_listener(listener, stop, HTTP_404)
+}
+
+/// Spawn a minimal HTTP responder on `listener` that answers every request
+/// with `response` until `stop` is set.
+fn spawn_http_listener(
+    listener: TcpListener,
+    stop: Arc<AtomicBool>,
+    response: &'static [u8],
 ) -> std::thread::JoinHandle<()> {
     listener.set_nonblocking(true).unwrap();
     std::thread::spawn(move || {
@@ -103,9 +118,7 @@ fn spawn_http_404_listener(
                     drop(stream.set_read_timeout(Some(Duration::from_millis(500))));
                     let mut buf = [0u8; 512];
                     drop(stream.read(&mut buf));
-                    drop(stream.write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
-                    ));
+                    drop(stream.write_all(response));
                     drop(stream.flush());
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -223,7 +236,7 @@ fn local_mode_companion_ipv4_conflict_keeps_serving_on_primary() {
 /// resolved PID) and exit 47 rather than falling back to exit 1.
 #[test]
 #[cfg(target_os = "linux")]
-fn wildcard_bind_conflict_against_specific_ip_exits_47() {
+fn wildcard_bind_conflict_against_specific_ip_exits_1_update_reachable() {
     let (holder, port) = (0..16)
         .find_map(|_| {
             let l = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).ok()?;
@@ -270,8 +283,8 @@ fn wildcard_bind_conflict_against_specific_ip_exits_47() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
         out.status.code(),
-        Some(EXIT_CODE_PORT_IN_USE),
-        "wildcard bind colliding with 127.0.0.2 listener must exit 47 (not 1); stderr:\n{stderr}"
+        Some(1),
+        "a bind-time conflict must exit 1 as on v0.2.178 (update-reachable), not 47; stderr:\n{stderr}"
     );
     assert!(
         stderr.contains("--ws-api-port"),
@@ -279,8 +292,62 @@ fn wildcard_bind_conflict_against_specific_ip_exits_47() {
     );
     assert!(
         !stderr.contains("already in use"),
-        "exit 47 stderr must avoid 'already in use'; got:\n{stderr}"
+        "port-conflict stderr must avoid 'already in use' (pre-PR macOS wrapper pkill trigger); got:\n{stderr}"
     );
+}
+
+/// #6842 regression: a bind-time conflict on the PRIMARY address must exit 1,
+/// as every bind failure did on v0.2.178, whatever holds the port. Exit 1 is
+/// what supervisors follow with `freenet update`; #6842's 43 (Freenet
+/// occupant) and 47 (foreign occupant) are not, so a node stuck on one could
+/// never be reached by a later fix. `local` mode skips the startup preflight,
+/// so this exercises the bind-time path only.
+#[test]
+fn local_mode_primary_bind_conflict_exits_1_for_freenet_and_foreign_occupants() {
+    for (label, response) in [
+        ("foreign HTTP service", HTTP_404),
+        ("Freenet node", HTTP_FREENET_VERSION),
+    ] {
+        let holder = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let srv = spawn_http_listener(holder, Arc::clone(&stop), response);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new(freenet_bin());
+        cmd.args([
+            "local",
+            "--ws-api-address",
+            "127.0.0.1",
+            "--ws-api-port",
+            &port.to_string(),
+            "--config-dir",
+            tmp.path().to_str().unwrap(),
+            "--data-dir",
+            tmp.path().to_str().unwrap(),
+            "--log-dir",
+            tmp.path().to_str().unwrap(),
+        ])
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path())
+        .env("XDG_DATA_HOME", tmp.path())
+        .env_remove("STATE_DIRECTORY");
+
+        let out = run_with_timeout(&mut cmd, CHILD_EXIT_TIMEOUT, label);
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "primary bind conflict with a {label} must exit 1 (update-reachable); stderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("--ws-api-port"),
+            "stderr must suggest --ws-api-port; got:\n{stderr}"
+        );
+    }
 }
 
 /// Pre-PR supervisors that have not yet refreshed their unit/wrapper template

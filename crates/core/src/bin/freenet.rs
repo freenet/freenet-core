@@ -5029,53 +5029,100 @@ mod tests {
         }
     }
 
-    /// Regression for #6842: with the local-mode default primary `[::1]:<port>`
-    /// free, a non-Freenet listener on the companion `127.0.0.1:<port>` (an
-    /// IPv4-only `ssh -L`, docker-proxy) must NOT fail the startup preflight.
-    /// It made the node exit 47, which no supervisor follows with
-    /// `freenet update`; v0.2.178 started and served on the primary.
+    /// Regression for #6842 (lane D audit F1): the startup preflight must
+    /// ignore ANY listener on the dual-stack companion while the primary is
+    /// free, whatever it classifies as (a silent socket -> Unknown, a foreign
+    /// HTTP service -> Other, a Freenet node -> Freenet), in both families.
+    /// #6842 probed the companion and exited 43 (Unknown/Freenet) or 47
+    /// (Other), which no supervisor follows with `freenet update`; v0.2.178
+    /// never probed it, started, and served on the primary.
     #[tokio::test]
-    async fn check_for_existing_process_ignores_a_listener_on_the_companion_only() {
+    async fn check_for_existing_process_ignores_every_companion_only_occupant() {
+        use std::io::Write;
         use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
 
         if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
             eprintln!("skipping: no IPv6 loopback on this host");
             return;
         }
-        let (listener, port) = (0..16)
-            .find_map(|_| {
-                let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
-                let p = l.local_addr().ok()?.port();
-                drop(TcpListener::bind((Ipv6Addr::LOCALHOST, p)).ok()?);
-                Some((l, p))
-            })
-            .expect("should find a port free on IPv6 loopback");
+        const NOT_FOUND: &[u8] =
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+        const FREENET: &[u8] = b"HTTP/1.1 200 OK\r\nx-freenet-node: true\r\nContent-Type: application/json\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{\"version\":\"0.2.178\"}";
+        let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
 
-        let tmp = tempfile::tempdir().unwrap();
-        let mut args = freenet::config::ConfigArgs {
-            mode: Some(super::OperationMode::Local),
-            ..Default::default()
-        };
-        args.ws_api.address = Some(IpAddr::V6(Ipv6Addr::LOCALHOST));
-        args.ws_api.ws_api_port = Some(port);
-        let cfg_dir = tmp.path().join("cfg");
-        let data_dir = tmp.path().join("data");
-        let log_dir = tmp.path().join("logs");
-        std::fs::create_dir_all(&cfg_dir).unwrap();
-        std::fs::create_dir_all(&data_dir).unwrap();
-        std::fs::create_dir_all(&log_dir).unwrap();
-        args.config_paths.config_dir = Some(cfg_dir);
-        args.config_paths.data_dir = Some(data_dir);
-        args.config_paths.log_dir = Some(log_dir);
-        let config = args.build().await.unwrap();
+        for (holder_ip, primary_ip) in [(v4, v6), (v6, v4)] {
+            for (label, response) in [
+                ("silent listener", None),
+                ("foreign HTTP service", Some(NOT_FOUND)),
+                ("Freenet node", Some(FREENET)),
+            ] {
+                let (listener, port) = (0..16)
+                    .find_map(|_| {
+                        let l = TcpListener::bind((holder_ip, 0)).ok()?;
+                        let p = l.local_addr().ok()?.port();
+                        drop(TcpListener::bind((primary_ip, p)).ok()?);
+                        Some((l, p))
+                    })
+                    .expect("should find a port free on the primary family");
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let srv = response.map(|response| {
+                    listener.set_nonblocking(true).unwrap();
+                    let listener = listener.try_clone().unwrap();
+                    let stop = std::sync::Arc::clone(&stop);
+                    std::thread::spawn(move || {
+                        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            match listener.accept() {
+                                Ok((mut stream, _)) => {
+                                    drop(stream.set_nonblocking(false));
+                                    drop(stream.set_read_timeout(Some(
+                                        std::time::Duration::from_millis(200),
+                                    )));
+                                    let mut buf = [0u8; 512];
+                                    drop(std::io::Read::read(&mut stream, &mut buf));
+                                    drop(stream.write_all(response));
+                                }
+                                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    std::thread::sleep(std::time::Duration::from_millis(5));
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    })
+                });
 
-        let result = super::check_for_existing_process(&config);
-        assert!(
-            result.is_ok(),
-            "a listener on the companion only must not fail startup: {:?}",
-            result.err()
-        );
-        drop(listener);
+                let tmp = tempfile::tempdir().unwrap();
+                let mut args = freenet::config::ConfigArgs {
+                    mode: Some(super::OperationMode::Local),
+                    ..Default::default()
+                };
+                args.ws_api.address = Some(primary_ip);
+                args.ws_api.ws_api_port = Some(port);
+                let cfg_dir = tmp.path().join("cfg");
+                let data_dir = tmp.path().join("data");
+                let log_dir = tmp.path().join("logs");
+                std::fs::create_dir_all(&cfg_dir).unwrap();
+                std::fs::create_dir_all(&data_dir).unwrap();
+                std::fs::create_dir_all(&log_dir).unwrap();
+                args.config_paths.config_dir = Some(cfg_dir);
+                args.config_paths.data_dir = Some(data_dir);
+                args.config_paths.log_dir = Some(log_dir);
+                let config = args.build().await.unwrap();
+
+                let result = super::check_for_existing_process(&config);
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Some(srv) = srv {
+                    drop(srv.join());
+                }
+                assert!(
+                    result.is_ok(),
+                    "a {label} on companion {holder_ip} (primary {primary_ip} free) \
+                     must not fail startup: {:?}",
+                    result.err()
+                );
+                drop(listener);
+            }
+        }
     }
 
     /// Regression test: when a non-Freenet process holds the primary
