@@ -612,10 +612,13 @@ cmd_run() {
   # and before the archive was first downloaded count; the updated binary
   # makes its own later checks with the same user agent.
   local node_checks
+  # Arguments carry no leading slash: Git Bash would rewrite "/freenet/..." into
+  # a Windows filesystem path on its way to the native python.exe.
   node_checks="$("$PY" - "$REHEARSAL_DIR/requests.jsonl" "$(cat "$REHEARSAL_DIR/requests.at-start")" \
-    "/$REPO/releases/download/$TARGET_TAG/$(archive_name)" <<'PY'
+    "$TARGET_TAG" "$(archive_name)" <<'PY'
 import json, sys
-path, start, archive = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+path, start, tag, name = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+archive = f"/freenet/freenet-core/releases/download/{tag}/{name}"
 rows = []
 with open(path, encoding="utf-8") as f:
     for i, line in enumerate(f):
