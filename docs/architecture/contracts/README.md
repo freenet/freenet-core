@@ -225,6 +225,10 @@ fn test_memory_leak_comparison() {
 }
 ```
 
+`compiling_a_module_leaves_no_compiler_scratch_on_the_engine` checks the
+compiler side: after a large module is compiled and dropped, the process heap
+is back where it was, on both the contract and the delegate engine.
+
 ## Resource Limits
 
 ### Memory Limits

@@ -174,6 +174,12 @@
 //! Wasmtime frees compiled code when modules are dropped, so memory is
 //! properly reclaimed.
 //!
+//! The compiler's own working memory is another matter: wasmtime keeps an
+//! engine's Cranelift contexts, and the register allocator's scratch at the
+//! high-water mark of the largest function compiled, for the engine's whole
+//! life. So every compile runs on a short-lived engine and the result is
+//! loaded into the backend engine; see `compile_on_scratch_engine`.
+//!
 //! ### Expected Footprint
 //!
 //! - User peers (20-30 contracts): <200 MB
@@ -185,6 +191,9 @@
 //! See tests at bottom of this file:
 //! - `test_module_drop_frees_memory` – Verifies memory is freed
 //! - `test_memory_leak_comparison` – Manual observation test
+//! - `compiling_a_module_leaves_no_compiler_scratch_on_the_engine` – the
+//!   process heap is back where it was after a compile and drop, on both
+//!   backends
 //!
 //! # Synchronous Execution
 //!
@@ -5394,15 +5403,27 @@ mod tests {
     }
 
     /// Bytes the process's allocator has handed out and not taken back, over
-    /// every arena (glibc's `mallinfo2` sums them all). `util::alloc_count`
-    /// cannot see this: its counters are per thread, and the compile runs on
-    /// the compile pool's threads.
+    /// every thread. `util::alloc_count` cannot see this: its counters are per
+    /// thread, and the compile runs on the compile pool's threads.
+    ///
+    /// The lib test binary's `System` allocator is glibc, whose `mallinfo2`
+    /// sums every arena, unless `jemalloc-prof` (in `--all-features`) links
+    /// jemalloc in as the process's `malloc` (#6836); glibc's statistics then
+    /// see nothing, so that build reads jemalloc's instead.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     fn heap_bytes_in_use() -> usize {
-        // SAFETY: `mallinfo2` takes no arguments and only reads the allocator's
-        // own statistics.
-        let info = unsafe { libc::mallinfo2() };
-        info.uordblks + info.hblkhd
+        #[cfg(feature = "jemalloc-prof")]
+        {
+            tikv_jemalloc_ctl::epoch::advance().expect("refresh jemalloc statistics");
+            tikv_jemalloc_ctl::stats::allocated::read().expect("read jemalloc statistics")
+        }
+        #[cfg(not(feature = "jemalloc-prof"))]
+        {
+            // SAFETY: `mallinfo2` takes no arguments and only reads the
+            // allocator's own statistics.
+            let info = unsafe { libc::mallinfo2() };
+            info.uordblks + info.hblkhd
+        }
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -5468,6 +5489,12 @@ mod tests {
             let config = config_with_cache(cache.path(), false);
             let mut contracts = WasmtimeEngine::new(&config, false).unwrap();
             let mut delegates = delegate_backend(&contracts, &config);
+            #[cfg(target_pointer_width = "64")]
+            assert!(
+                !Engine::same(&contracts.engine, &delegates.engine),
+                "the delegate backend must be its own engine, or this test measures \
+                 one engine twice"
+            );
             // Pay the one-time costs (compile pool threads, lazy statics, the
             // cache) before measuring.
             drop(contracts.compile_contract(SIMPLE_WASM).unwrap());
@@ -5655,6 +5682,20 @@ mod tests {
             (counters.cache_hits(), counters.cache_misses()),
             (1, 1),
             "the second compile of the same bytes must load the first one's cache entry"
+        );
+        // A new backend engine on the same directory, as after a node restart,
+        // also loads that entry.
+        let mut restarted =
+            WasmtimeEngine::new(&config_with_cache(cache.path(), false), false).unwrap();
+        let restarted_counters = restarted.cache.clone().expect("disk cache");
+        drop(restarted.compile_contract(&code).unwrap());
+        assert_eq!(
+            (
+                restarted_counters.cache_hits(),
+                restarted_counters.cache_misses()
+            ),
+            (1, 0),
+            "a new backend engine must load the entry an earlier engine wrote"
         );
     }
 
@@ -9408,13 +9449,13 @@ mod tests {
     /// enabled on the engine config. This is the second half of the #4441 fix:
     /// when a module is evicted from the in-memory `ModuleCache` and accessed
     /// again, the recompile path (`prepare_contract_call` → `engine.compile` →
-    /// `compile_coalesced` → `Module::new`) hits this disk cache and
+    /// `compile_coalesced` → `compile_on_scratch_engine`) hits this disk cache and
     /// *deserializes* the already-compiled artifact (~100x faster) instead of
     /// running Cranelift from scratch. Without it, eviction-reload would pay the
     /// full compile cost every time, re-creating the thrash the byte budget is
-    /// meant to bound. A source-scrape pin (not a behavioral test) because the
-    /// disk cache writes to a shared user cache dir and its hit/miss timing is
-    /// not deterministic enough to assert on in CI.
+    /// meant to bound. A source-scrape pin on how the cache is installed; the
+    /// behaviour is pinned separately, on a private cache directory, by
+    /// `compiling_the_same_bytes_twice_hits_the_disk_cache`.
     #[test]
     fn engine_enables_wasmtime_disk_compilation_cache() {
         // Isolate ONLY the production `create_backend_engine` body before
