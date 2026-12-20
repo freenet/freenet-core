@@ -49,8 +49,8 @@
 //!   its 30s drain ends; `finish` sees the stop and counts nothing.
 //! * A failed update after exit 42 from a healthy node backs off but never
 //!   counts toward the give-up cap, as 42 never trips systemd's start limit.
-//! * `freenet uninstall --purge` finds the service user through `SUDO_USER`,
-//!   as for a systemd system service, so run it with sudo, not su or doas.
+//! * `freenet uninstall --purge` finds the service user from the `run`
+//!   script's `SERVICE_USER=` before removing it, falling back to `SUDO_USER`.
 //!
 //! Tested on Void Linux (runsvdir with `/var/service`). The Artix
 //! (`/run/runit/service`, `/etc/runit/sv`) and Debian (`/etc/service`) layouts
@@ -222,8 +222,11 @@ log() {
 }
 
 # True once an operator asked for the service to stop (sv down / sv stop).
+# Only the main service's part counts: `sv status` appends the log service
+# after a `;`.
 want_down() {
-    case "$(sv status . 2>/dev/null)" in
+    wd_status=$(sv status . 2>/dev/null)
+    case "${wd_status%%;*}" in
         *"want down"*) return 0 ;;
     esac
     return 1
@@ -1248,6 +1251,22 @@ mod tests {
         assert!(updates(&log).is_empty(), "{log}");
         assert_eq!(sleeps(&log), 0, "{log}");
         assert_eq!(rig.get("failures"), "");
+    }
+
+    #[test]
+    fn finish_ignores_want_down_on_the_log_service() {
+        // `sv status` appends the log service after a `;`; only the main
+        // service's "want down" is a stop request.
+        let rig = Rig::new();
+        rig.started(100);
+        let log = rig.finish_with(
+            "101",
+            "0",
+            0,
+            "finish: .: (pid 1) 0s; run: log: (pid 2) 9s, want down",
+        );
+        assert!(!updates(&log).is_empty(), "{log}");
+        assert!(!log.contains("stopped on request"), "{log}");
     }
 
     #[test]
