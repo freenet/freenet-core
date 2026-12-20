@@ -38,8 +38,11 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 MOCK_HOSTS=(github.com api.github.com objects.githubusercontent.com release-assets.githubusercontent.com)
 # Released nodes up to 0.2.177 report central telemetry by default, and the
 # service does not inherit our environment. Pointing the collector's host at
-# loopback (where nothing listens on its port) keeps rehearsal nodes out of the
-# production telemetry on every OS without depending on per-OS config paths.
+# loopback keeps rehearsal nodes out of production telemetry on every OS
+# without depending on per-OS config paths. 0.2.172-0.2.177 use port 4318,
+# where nothing listens; later releases use https on 443, which IS the mock,
+# and their handshake fails only because the leaf has no SAN for that name and
+# the CA's name constraints forbid one. Keep both properties.
 BLACKHOLE_HOSTS=(telemetry.freenet.org)
 HOSTS_MARK="# old-updater-rehearsal"
 CA_CN="Freenet old-updater rehearsal throwaway CA"
@@ -230,15 +233,32 @@ untrust_ca() {
         log "throwaway CA removed from the System keychain"
       fi ;;
     windows)
-      bounded 30 certutil.exe -delstore Root "$CA_CN" >/dev/null 2>&1 || true ;;
+      bounded 30 certutil.exe -delstore Root "$CA_CN" >/dev/null 2>&1 || true
+      if certutil.exe -store Root "$CA_CN" >/dev/null 2>&1; then
+        printf '::warning::throwaway CA is still in the Root store\n' >&2
+      else
+        log "throwaway CA removed from the Root store"
+      fi ;;
   esac
+}
+
+# Replace the hosts file with $1. On macOS by rename, so mDNSResponder never
+# reads a half-written file; elsewhere in place (a rename can fail on a
+# bind-mounted /etc/hosts, and Windows has no atomic replace from Git Bash).
+write_hosts() {
+  if [ "$OS" = macos ]; then
+    $SUDO cp "$1" /etc/hosts.rehearsal-new && $SUDO mv -f /etc/hosts.rehearsal-new "$HOSTS_FILE"
+  else
+    $SUDO cp "$1" "$HOSTS_FILE"
+  fi
 }
 
 # True when a hosts-file line maps one of the redirected or blackholed names.
 names_ours() {
   awk -v names=" ${MOCK_HOSTS[*]} ${BLACKHOLE_HOSTS[*]} " '
     /^[[:space:]]*#/ { next }
-    { for (i = 2; i <= NF; i++) { if ($i ~ /^#/) break; if (index(names, " " $i " ")) { print; next } } }'
+    { l = $0; sub(/\r$/, "", l); n = split(l, f)
+      for (i = 2; i <= n; i++) { if (f[i] ~ /^#/) break; if (index(names, " " f[i] " ")) { print; next } } }'
 }
 
 redirect_hosts() {
@@ -265,11 +285,11 @@ redirect_hosts() {
     printf '%s END\n' "$HOSTS_MARK"
     awk -v names=" ${MOCK_HOSTS[*]} ${BLACKHOLE_HOSTS[*]} " -v mark="$HOSTS_MARK" '
       /^[[:space:]]*#/ { print; next }
-      { hit = 0
-        for (i = 2; i <= NF; i++) { if ($i ~ /^#/) break; if (index(names, " " $i " ")) hit = 1 }
+      { hit = 0; l = $0; sub(/\r$/, "", l); n = split(l, f)
+        for (i = 2; i <= n; i++) { if (f[i] ~ /^#/) break; if (index(names, " " f[i] " ")) hit = 1 }
         if (hit) print "#" $0 " " mark; else print }' "$HOSTS_FILE"
   } > "$tmp"
-  $SUDO cp "$tmp" "$HOSTS_FILE" || fail "could not write $HOSTS_FILE"
+  write_hosts "$tmp" || fail "could not write $HOSTS_FILE"
   flush_dns
   log "hosts redirect in place for ${MOCK_HOSTS[*]} (IPv6: $with_v6); blackholed: ${BLACKHOLE_HOSTS[*]}"
   if [ "$OS" = macos ]; then macos_settle_resolver "$tmp"; fi
@@ -280,8 +300,8 @@ redirect_hosts() {
 # macOS mDNSResponder sometimes serves the real IPv4 address while the hosts
 # file names 127.0.0.1 (seen in about one job in four, persisting through
 # cache flushes). The file is replaced in place by `cp`, so a reload can read
-# it mid-write; rewriting it and re-checking is the remedy, and every attempt
-# is logged so a different cause would show.
+# it mid-write. Writes are now a rename (write_hosts); the rewrite-and-check
+# loop stays, and every attempt is logged, so a different cause would show.
 macos_resolver_view_ok() {
   local h view bad
   for h in "${MOCK_HOSTS[@]}" "${BLACKHOLE_HOSTS[@]}"; do
@@ -307,7 +327,7 @@ macos_settle_resolver() {
       flush_dns; sleep 1
     done
     log "resolver still not loopback-only after write $attempt: $RESOLVER_VIEW; rewriting the hosts file"
-    $SUDO cp "$tmp" "$HOSTS_FILE" || fail "could not write $HOSTS_FILE"
+    write_hosts "$tmp" || fail "could not write $HOSTS_FILE"
     sleep 2
     flush_dns
   done
@@ -317,7 +337,7 @@ macos_settle_resolver() {
 restore_hosts() {
   [ -f "$HOSTS_FILE" ] || return 0
   if [ -f "$REHEARSAL_DIR/hosts.orig" ]; then
-    $SUDO cp "$REHEARSAL_DIR/hosts.orig" "$HOSTS_FILE" && rm -f "$REHEARSAL_DIR/hosts.orig"
+    write_hosts "$REHEARSAL_DIR/hosts.orig" && rm -f "$REHEARSAL_DIR/hosts.orig"
   fi
   if grep -qF "$HOSTS_MARK" "$HOSTS_FILE"; then
     local tmp="$REHEARSAL_DIR/hosts.clean"
@@ -328,7 +348,7 @@ restore_hosts() {
       index($0, " " mark) && substr($0, 1, 1) == "#" {
         line = substr($0, 2); sub(" " mark "$", "", line); print line; next }
       { print }' "$HOSTS_FILE" > "$tmp"
-    $SUDO cp "$tmp" "$HOSTS_FILE"
+    write_hosts "$tmp"
   fi
   flush_dns
   log "hosts file restored"
@@ -463,6 +483,23 @@ stop_service() {
   log "teardown: service uninstall"
   bounded 60 "$BIN" service uninstall </dev/null >>"$REHEARSAL_DIR/teardown.out" 2>&1 || true
   cat "$REHEARSAL_DIR/teardown.out" 2>/dev/null
+  # The hosts file and CA are restored next; a node still running then could
+  # update from the real GitHub or send telemetry. Make sure none is left.
+  local pids
+  if [ "$OS" = windows ]; then
+    pids="$(tasklist.exe //FI "IMAGENAME eq freenet.exe" 2>/dev/null || true)"
+    if [[ "$pids" == *freenet.exe* ]]; then
+      log "teardown: freenet.exe still running after service stop; killing it"
+      taskkill.exe //F //IM freenet.exe >/dev/null 2>&1 || true
+    fi
+  else
+    pids="$(pgrep -f "$BIN" 2>/dev/null || true)"
+    if [ -n "$pids" ]; then
+      log "teardown: node processes still running after service stop ($pids); killing them"
+      # shellcheck disable=SC2086
+      $SUDO kill -9 $pids 2>/dev/null || true
+    fi
+  fi
 }
 
 marker_field() {
@@ -486,7 +523,7 @@ commit_evidence() {
     grep -HaF -- "Freenet $target: post-update probation passed" "$REHEARSAL_DIR/journal.txt" >> "$hits" 2>/dev/null
   fi
   # Tracing form carries version="X"; the stderr form names it in the text.
-  grep -aE -- "version=\"$target\"|Freenet $target: post-update" "$hits" 2>/dev/null | head -n 1
+  grep -aF -e "version=\"$target\"" -e "Freenet $target: post-update" "$hits" 2>/dev/null | head -n 1
 }
 
 mock_served() {
@@ -507,6 +544,7 @@ cmd_run() {
   start_mock
   redirect_hosts "$(cat "$REHEARSAL_DIR/mock.v6")"
   probe_redirect
+  wc -l < "$REHEARSAL_DIR/requests.jsonl" | tr -d ' ' > "$REHEARSAL_DIR/requests.at-start"
   start_service
 
   log "waiting up to ${WAIT_SECS}s for $OLD_VERSION to install $target and commit probation"
@@ -552,6 +590,15 @@ cmd_run() {
   [ "$got" = "$target" ] || fail "installed binary reports '$got', expected $target"
   [ ! -f "$STATE_DIR/known_bad_version" ] || fail "known-bad pin present after the update"
 
+  # The node's own update check (not the probe, which is curl) must have asked
+  # the mock which release is latest: when the target is the current latest
+  # release, the real GitHub gives the identical answer.
+  local start_line node_checks
+  start_line="$(cat "$REHEARSAL_DIR/requests.at-start")"
+  node_checks="$(tail -n +"$((start_line + 1))" "$REHEARSAL_DIR/requests.jsonl" \
+    | grep -F '"path": "/freenet/freenet-core/releases/latest"' | grep -vcF '"ua": "curl/')"
+  [ "${node_checks:-0}" -gt 0 ] || fail "the node's update check never reached the mock"
+  log "node update checks answered by the mock: $node_checks"
   mock_served SHA256SUMS.txt && mock_served "$(archive_name)" || fail "the mock did not serve SHA256SUMS.txt and $(archive_name): the update did not come through it"
   # Every rehearsable release (0.2.172+) verifies the signature set.
   mock_served SHA256SUMS.txt.sigset || fail "SHA256SUMS.txt.sigset was not fetched from the mock"

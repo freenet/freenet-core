@@ -67,6 +67,12 @@ on:
         description: "Space-separated releases to update FROM (each >= 0.2.172)"
         required: true
         default: "0.2.172 0.2.177"
+  # TEMPORARY, for validating this workflow on its own PR (workflow_dispatch
+  # needs the file on main). Remove before merge.
+  pull_request:
+    paths:
+      - .github/workflows/old-updater-rehearsal.yml
+      - scripts/old-updater-rehearsal/**
 
 permissions:
   contents: read
