@@ -149,7 +149,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
           components: rustfmt
 
       - name: Check code formatting
@@ -935,7 +935,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
           components: clippy
           targets: wasm32-unknown-unknown
 
@@ -1051,7 +1051,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
           components: clippy
 
       - uses: Swatinem/rust-cache@v2
@@ -1102,7 +1102,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
           targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
@@ -1383,7 +1383,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
           targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
@@ -1487,7 +1487,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -1628,7 +1628,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.skip_check.outputs.skip != 'true'
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
 
       # Restore-only on PRs. This used to save on every PR run, which wrote a
       # ~2.2 GB entry scoped to that PR's branch: readable by later pushes to
@@ -1911,7 +1911,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.skip_check.outputs.skip != 'true'
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
           targets: wasm32-unknown-unknown
 
       # Restore-only on PRs; the main-scoped entry is written by

@@ -1191,13 +1191,18 @@ fn try_enqueue_event(
 
 /// Best-effort runtime detection of a cargo test/bench harness.
 ///
-/// Cargo builds every unit-test, integration-test and bench binary into a
-/// `deps/` directory (e.g. `target/debug/deps/operations_before_join-<hash>`)
-/// and runs it from there. The real node binary is run as `…/freenet` (from a
-/// `bin/` install dir, or `target/<profile>/freenet` under `cargo run`), whose
-/// parent directory is never `deps`. So "the current executable's parent dir is
-/// named `deps`" cleanly distinguishes a cargo test harness from a production
-/// node, regardless of which Cargo features were enabled.
+/// Cargo builds every unit-test, integration-test and bench binary into its
+/// build directory and runs it from there, never from the final-artifact dir:
+///
+/// - build-dir layout v1 (cargo <= 1.99): `target/<profile>/deps/<name>-<hash>`
+/// - build-dir layout v2 (the default since cargo 1.100):
+///   `target/<profile>/build/<pkg>/<hash>/out/<name>-<hash>`
+///
+/// The real node binary is run as `…/freenet` (from a `bin/` install dir, or
+/// `target/<profile>/freenet` under `cargo run`), which matches neither shape.
+/// So the current executable's location cleanly distinguishes a cargo test
+/// harness from a production node, regardless of which Cargo features were
+/// enabled. See [`is_cargo_harness_exe_path`] for the exact shapes.
 ///
 /// This is the only signal that catches the documented local dev command
 /// `cargo test -p freenet` run WITHOUT `--features testing`: there the library
@@ -1210,19 +1215,35 @@ fn try_enqueue_event(
 pub(crate) fn running_under_cargo_test() -> bool {
     std::env::current_exe()
         .ok()
-        .and_then(|exe| {
-            exe.parent()
-                .and_then(|dir| dir.file_name())
-                .map(|name| name == "deps")
-        })
-        .unwrap_or(false)
+        .is_some_and(|exe| is_cargo_harness_exe_path(&exe))
+}
+
+/// Whether `exe` sits where cargo puts test/bench harness binaries, in either
+/// build-dir layout (see [`running_under_cargo_test`]):
+///
+/// - v1: the parent directory is named `deps`;
+/// - v2: the parent directory is named `out` and sits at
+///   `build/<pkg>/<hash>/out`.
+fn is_cargo_harness_exe_path(exe: &std::path::Path) -> bool {
+    let Some(parent) = exe.parent() else {
+        return false;
+    };
+    match parent.file_name().and_then(|n| n.to_str()) {
+        Some("deps") => true,
+        Some("out") => parent
+            .ancestors()
+            .nth(3)
+            .and_then(|dir| dir.file_name())
+            .is_some_and(|name| name == "build"),
+        _ => false,
+    }
 }
 
 /// Why a [`TelemetryReporter`] was not initialized.
 ///
 /// Extracted from [`TelemetryReporter::new`] so the prod-vs-test decision is a
 /// pure function that can be unit-tested for BOTH directions without being
-/// defeated by the ambient `cfg(test)` / cargo-`deps/` environment of the test
+/// defeated by the ambient `cfg(test)` / cargo build-dir environment of the test
 /// process itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TelemetrySuppression {
@@ -1251,7 +1272,7 @@ enum TelemetrySuppression {
 /// `features = ["testing"]`), so every auto-updating release node since 0.2.81
 /// silently self-disabled telemetry. The real test/sim runs that #4366 must
 /// keep suppressed all run either under `cfg(test)` (unit tests) or from a
-/// cargo `deps/` harness (integration tests + nightly nextest sims), so the two
+/// cargo build-dir harness (integration tests + nightly nextest sims), so the two
 /// remaining signals still catch them. The DST simulation framework
 /// (`node/testing_impl.rs`, used by `fdev` sims) never constructs a
 /// `TelemetryReporter` at all, so it cannot emit regardless.
@@ -1280,8 +1301,8 @@ impl TelemetryReporter {
     /// that have no `NetLogMessage` context.
     ///
     /// Returns None if telemetry is disabled, in a `--id` test environment,
-    /// or in a test build/harness (`cfg(test)` / running under a cargo
-    /// `deps/` harness — see `running_under_cargo_test` and
+    /// or in a test build/harness (`cfg(test)` / running from cargo's
+    /// build dir — see `running_under_cargo_test` and
     /// `telemetry_suppression_reason`).
     pub fn new(config: &TelemetryConfig, local_peer_id: TelemetryPeerId) -> Option<Self> {
         // The suppression decision lives in the pure `telemetry_suppression_reason`
@@ -1296,14 +1317,14 @@ impl TelemetryReporter {
         // `crates/core/tests/*.rs` (operations_before_join / hosted_mode_* /
         // in_process_restart / …) build `NodeConfig` directly without `--id`, so
         // `is_test_environment` stays false; they still trip the
-        // `running_under_cargo_test()` signal (every cargo test binary runs from a
-        // `deps/` dir), so they continue to be suppressed and do not re-pollute the
+        // `running_under_cargo_test()` signal (every cargo test binary runs from
+        // cargo's build dir), so they continue to be suppressed and do not re-pollute the
         // production OTLP collector.
         //
-        // CAVEAT: that `deps/` signal only covers nodes running INSIDE the test
+        // CAVEAT: that build-dir signal only covers nodes running INSIDE the test
         // binary. A test that spawns the real `freenet` binary as a SUBPROCESS
         // (e.g. `crates/core/tests/persistence_roundtrip.rs`) runs it from
-        // `target/<profile>/freenet`, whose parent is not `deps/`, and without
+        // `target/<profile>/freenet`, which is not in the build dir, and without
         // `--id` — so neither test signal fires and the subprocess would default
         // telemetry ON. Such tests MUST pin it off explicitly with
         // `.env("FREENET_TELEMETRY_ENABLED", "false")` (the same env this flag
@@ -5339,7 +5360,7 @@ mod tests {
     /// which leaves `--id` unset). Before the fix they leaked synthetic peers /
     /// simulation-loopback `get_not_found` events to `nova.locut.us:4318`.
     ///
-    /// This test runs under `cfg(test)` AND from the cargo `deps/` harness, so
+    /// This test runs under `cfg(test)` AND from the cargo build-dir harness, so
     /// it pins the real entry point's early-return via the two surviving
     /// signals — `cfg!(test)` and `running_under_cargo_test()`. The production
     /// binary trips neither and is unaffected.
@@ -5356,7 +5377,7 @@ mod tests {
     }
 
     /// The fix for the 0.2.81 telemetry blackout: a genuine production release
-    /// binary — `cfg(test)` false, NOT run from a cargo `deps/` harness, no
+    /// binary — `cfg(test)` false, NOT run from a cargo build-dir harness, no
     /// `--id` — must NOT self-suppress telemetry. Regressing this is exactly
     /// what happened when Cargo feature-unification with `fdev` leaked
     /// `feature = "testing"` onto the shipped `freenet` binary and the guard
@@ -5379,7 +5400,7 @@ mod tests {
     /// `TelemetryReporter::new` must still be suppressed so it can't re-pollute
     /// the production collector. The DST simulation framework never builds a
     /// `TelemetryReporter` at all; the paths that DO are unit tests (`cfg(test)`)
-    /// and integration / nightly-nextest sims (run from a cargo `deps/` harness),
+    /// and integration / nightly-nextest sims (run from a cargo build-dir harness),
     /// both covered here, plus the `--id` CLI harness.
     #[test]
     fn test_and_sim_runs_still_suppress_telemetry() {
@@ -5390,11 +5411,11 @@ mod tests {
             "cfg(test) unit-test builds must suppress (#4366)"
         );
         // Integration test / nightly nextest sim: not a cfg(test) build, but the
-        // binary runs from a cargo `deps/` dir (no `--id`).
+        // binary runs from cargo's build dir (no `--id`).
         assert_eq!(
             telemetry_suppression_reason(&prod_like_config(), false, true),
             Some(TelemetrySuppression::TestHarness),
-            "cargo deps/ test harness runs must suppress (#4366)"
+            "cargo build-dir test harness runs must suppress (#4366)"
         );
         // `--id` test environment (integration/CLI harness).
         let mut id_env = prod_like_config();
@@ -5415,15 +5436,54 @@ mod tests {
     }
 
     /// The runtime harness detector must fire for this test binary: cargo
-    /// always runs test binaries from a `deps/` directory. This is the signal
-    /// that covers the documented `cargo test -p freenet` path run without
+    /// always runs test binaries from its build dir. This is the signal that
+    /// covers the documented `cargo test -p freenet` path run without
     /// `--features testing`, where the compile-time guards don't apply.
     #[test]
     fn detects_running_under_cargo_test() {
         assert!(
             running_under_cargo_test(),
-            "test binaries run from a cargo deps/ dir and must be detected (#4366)"
+            "test binaries run from cargo's build dir and must be detected (#4366); \
+             current_exe = {:?}",
+            std::env::current_exe()
         );
+    }
+
+    /// Both cargo build-dir layouts are recognised as a harness, and the
+    /// places a real node binary runs from are not. Layout v2 became cargo's
+    /// default in 1.100 and moved test binaries out of `deps/`; without the v2
+    /// arm, in-process integration tests would report to the production
+    /// collector again (#4366).
+    #[test]
+    fn cargo_harness_path_shapes() {
+        use std::path::Path;
+        for harness in [
+            "/w/target/debug/deps/operations_before_join-0123abcd",
+            "/w/target/release/deps/transport_ci-0123abcd",
+            "/w/target/debug/build/freenet/0123abcd/out/operations_before_join-0123abcd",
+            "/w/target/x86_64-unknown-linux-musl/release/build/freenet/0123abcd/out/freenet-0123abcd",
+        ] {
+            assert!(
+                is_cargo_harness_exe_path(Path::new(harness)),
+                "{harness} is a cargo test harness path"
+            );
+        }
+        for node in [
+            "/usr/local/bin/freenet",
+            "/home/u/.local/bin/freenet",
+            "/w/target/debug/freenet",
+            "/w/target/release/freenet",
+            "/w/target/debug/examples/analyze_event_logs",
+            "/opt/out/freenet",
+            "/srv/build/out/freenet",
+            "freenet",
+            "/",
+        ] {
+            assert!(
+                !is_cargo_harness_exe_path(Path::new(node)),
+                "{node} is not a cargo test harness path"
+            );
+        }
     }
 
     /// Pin: the chain-blame timeout-label histogram (#5657) must reach the

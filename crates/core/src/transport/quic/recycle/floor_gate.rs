@@ -337,7 +337,7 @@ impl FloorSlots {
     pub(crate) fn try_take(self: &Arc<Self>) -> Option<FloorSlot> {
         let taken = self
             .used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 (used < self.capacity).then_some(used + 1)
             })
             .is_ok();

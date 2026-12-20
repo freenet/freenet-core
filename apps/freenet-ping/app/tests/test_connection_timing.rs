@@ -124,12 +124,16 @@ async fn test_connection_timing() -> anyhow::Result<()> {
 
     select! {
         r = gateway_future => {
-            r?;
-            anyhow::bail!("Gateway stopped unexpectedly");
+            match r {
+                Err(e) => anyhow::bail!("Gateway stopped unexpectedly: {}", e),
+                Ok(_) => anyhow::bail!("Gateway stopped unexpectedly"),
+            }
         }
         r = node1_future => {
-            r?;
-            anyhow::bail!("Node1 stopped unexpectedly");
+            match r {
+                Err(e) => anyhow::bail!("Node1 stopped unexpectedly: {}", e),
+                Ok(_) => anyhow::bail!("Node1 stopped unexpectedly"),
+            }
         }
         r = test => {
             r??;

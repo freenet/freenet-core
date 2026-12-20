@@ -170,7 +170,7 @@ impl<T: TimeSource> FixedRateController<T> {
         self.loss_pause_cwnd.store(0, Ordering::Release);
         // Saturating subtraction to handle edge cases
         self.flightsize
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 Some(current.saturating_sub(bytes_acked))
             })
             .ok();
@@ -203,7 +203,7 @@ impl<T: TimeSource> FixedRateController<T> {
     /// touch the loss pause (only an ACK clears that).
     pub fn release_flightsize(&self, bytes: usize) {
         self.flightsize
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 Some(current.saturating_sub(bytes))
             })
             .ok();

@@ -94,8 +94,8 @@ impl BandwidthFilter {
     /// Check if the filter has any valid samples.
     pub(crate) fn has_samples(&self, now_nanos: u64) -> bool {
         let cutoff = now_nanos.saturating_sub(self.window_nanos);
-        for i in 0..BW_FILTER_SIZE {
-            let timestamp = self.timestamps[i].load(Ordering::Acquire);
+        for ts in &self.timestamps {
+            let timestamp = ts.load(Ordering::Acquire);
             if timestamp >= cutoff && timestamp > 0 {
                 return true;
             }

@@ -302,7 +302,7 @@ impl PermitCount {
     fn take(&self, units: usize) -> bool {
         let total = self.total();
         self.units
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
                 held.checked_add(units).filter(|sum| *sum <= total)
             })
             .is_ok()
@@ -348,7 +348,7 @@ impl QuicJoinerPermit {
         let total = count.total();
         let promoted = count
             .units
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
                 held.checked_sub(JOINER_PERMIT_UNITS)?
                     .checked_add(PATH_PERMIT_UNITS)
                     .filter(|sum| *sum <= total)
@@ -644,7 +644,7 @@ impl QuicPathPermits {
         let allowed = count.total() / JOINER_SHARE_DIVISOR / JOINER_PERMIT_UNITS;
         count
             .joiners
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
                 (held < allowed).then_some(held + 1)
             })
             .ok()?;

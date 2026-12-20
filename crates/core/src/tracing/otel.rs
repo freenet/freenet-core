@@ -2947,7 +2947,7 @@ mod tests {
         assert_eq!(
             otel_suppression_reason(&enabled_config(), false, true),
             Some(OtelSuppression::TestHarness),
-            "running from a cargo deps/ harness"
+            "running from a cargo build-dir test harness"
         );
     }
 

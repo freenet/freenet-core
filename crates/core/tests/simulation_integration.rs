@@ -17830,7 +17830,7 @@ fn compute_piece_e_metrics(
     let mut total_holders = 0usize;
     let mut fresh_holders = 0usize;
     let mut stale_holders = 0usize;
-    for (_label, storage) in result.node_storages.iter() {
+    for storage in result.node_storages.values() {
         let Some(state) = storage.get_stored_state(contract_key) else {
             continue;
         };

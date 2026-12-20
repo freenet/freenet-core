@@ -8177,6 +8177,10 @@ done
 
     #[cfg(unix)]
     #[test]
+    #[allow(
+        deprecated,
+        reason = "filetime deprecates set_file_mtime on rustc >= 1.99 in favour of std::fs::set_times, which needs rustc 1.99; our rust-version is 1.95"
+    )]
     fn replace_binary_unix_replaces_directly_without_backup_or_temp_leftovers() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -8262,6 +8266,10 @@ done
     }
 
     #[test]
+    #[allow(
+        deprecated,
+        reason = "filetime deprecates set_file_mtime on rustc >= 1.99 in favour of std::fs::set_times, which needs rustc 1.99; our rust-version is 1.95"
+    )]
     fn sweep_stale_staging_temps_preserves_fresh_boundary_and_own_pid_files() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("freenet");
@@ -8459,6 +8467,10 @@ done
     }
 
     #[test]
+    #[allow(
+        deprecated,
+        reason = "filetime deprecates set_file_mtime on rustc >= 1.99 in favour of std::fs::set_times, which needs rustc 1.99; our rust-version is 1.95"
+    )]
     fn find_binary_backup_candidates_orders_by_mtime_then_rotation_and_rejects_malformed() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("freenet.exe");

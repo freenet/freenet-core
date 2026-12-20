@@ -2116,8 +2116,6 @@ impl std::fmt::Display for ContractHandlerEvent {
 
 #[cfg(test)]
 pub mod test {
-    use freenet_stdlib::prelude::*;
-
     use super::*;
     use crate::config::GlobalExecutor;
 

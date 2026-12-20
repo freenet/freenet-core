@@ -465,7 +465,7 @@ impl<T: TimeSource> LockFreeStreamBuffer<T> {
         let total_size = self.total_size;
         if self
             .reserved_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |reserved| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |reserved| {
                 reserved.checked_add(len).filter(|next| *next <= total_size)
             })
             .is_err()

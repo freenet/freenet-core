@@ -441,7 +441,7 @@ impl InstanceInfo {
         use std::sync::atomic::Ordering;
         let previous = self
             .log_calls
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 Some(n.saturating_add(1))
             })
             .unwrap_or(u32::MAX);

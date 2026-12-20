@@ -4390,7 +4390,7 @@ async fn test_delegate_receives_delegate_message() -> Result<(), Box<dyn std::er
         | OutboundDelegateMsg::SubscribeContractRequest(_)
         | OutboundDelegateMsg::UnsubscribeContractRequest(_)
         | OutboundDelegateMsg::SendDelegateMessage(_) => {
-            panic!("Expected ApplicationMessage, got {:?}", &outbound[0])
+            panic!("Expected ApplicationMessage, got {:?}", outbound[0])
         }
     };
 
@@ -4553,7 +4553,7 @@ async fn test_delegate_to_delegate_roundtrip() -> Result<(), Box<dyn std::error:
         | OutboundDelegateMsg::SendDelegateMessage(_) => {
             panic!(
                 "Expected ApplicationMessage from B, got {:?}",
-                &outbound_b[0]
+                outbound_b[0]
             )
         }
     };
@@ -4848,7 +4848,7 @@ mod hosted_user_secrets {
             )
             .expect("inbound_app_message");
         let OutboundDelegateMsg::ApplicationMessage(m) = &outbound[0] else {
-            panic!("Expected ApplicationMessage reply, got {:?}", &outbound[0]);
+            panic!("Expected ApplicationMessage reply, got {:?}", outbound[0]);
         };
         bincode::deserialize(&m.payload).expect("decode outbound")
     }
@@ -5146,7 +5146,7 @@ mod hosted_user_secrets {
             )
             .expect("inbound_app_message");
         let OutboundDelegateMsg::ApplicationMessage(m) = &outbound[0] else {
-            panic!("Expected ApplicationMessage reply, got {:?}", &outbound[0]);
+            panic!("Expected ApplicationMessage reply, got {:?}", outbound[0]);
         };
         let resp: OutboundAppMessage = bincode::deserialize(&m.payload).expect("decode");
         assert!(

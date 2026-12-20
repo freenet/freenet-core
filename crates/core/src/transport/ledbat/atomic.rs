@@ -50,7 +50,7 @@ impl AtomicDelayFilter {
 
         // Increment sample count, saturating at DELAY_FILTER_SIZE
         self.sample_count
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 if count < DELAY_FILTER_SIZE {
                     Some(count + 1)
                 } else {
@@ -167,7 +167,7 @@ impl<T: TimeSource> AtomicBaseDelayHistory<T> {
 
                     // Increment bucket count, saturating at BASE_HISTORY_SIZE
                     self.bucket_count
-                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                             if count < BASE_HISTORY_SIZE {
                                 Some(count + 1)
                             } else {
@@ -192,7 +192,7 @@ impl<T: TimeSource> AtomicBaseDelayHistory<T> {
     /// Atomically update current minute minimum if new value is smaller
     fn update_current_min(&self, rtt_nanos: u64) {
         self.current_minute_min
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 if rtt_nanos < current {
                     Some(rtt_nanos)
                 } else {
@@ -330,7 +330,7 @@ mod tests {
 
                         // Track the minimum we're sending
                         expected_min
-                            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                                 if rtt_nanos < current {
                                     Some(rtt_nanos)
                                 } else {

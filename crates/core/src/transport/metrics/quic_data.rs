@@ -775,7 +775,7 @@ impl QuicDataCounters {
         // A failed update means the gauge was already 0: nothing to undo.
         if self
             .data_paths
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .is_err()
         {
             tracing::debug!("quic_live_data_paths was already 0 when a data path ended");

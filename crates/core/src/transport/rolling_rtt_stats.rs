@@ -326,7 +326,7 @@ impl ConnRttGauge {
         let us = Self::to_us(rtt);
         // 0 = unset, so fetch_min alone would never move off it.
         self.min_rtt_us
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 (cur == 0 || us < cur).then_some(us)
             })
             .ok();

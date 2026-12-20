@@ -417,7 +417,7 @@ registration — when any of these hold, mirroring `telemetry_suppression_reason
 1. `!cfg.enabled`
 2. `cfg.is_test_environment` (the `--id` flag)
 3. `cfg!(test)`
-4. `running_under_cargo_test()` (executable's parent dir is `deps/`)
+4. `running_under_cargo_test()` (executable runs from cargo's build dir: `deps/` in layout v1, `build/<pkg>/<hash>/out/` in layout v2)
 
 Same rationale as #4366: keyed only on signals a real release binary never trips,
 and deliberately not on `cfg!(feature = "testing")`, which leaks onto the shipped

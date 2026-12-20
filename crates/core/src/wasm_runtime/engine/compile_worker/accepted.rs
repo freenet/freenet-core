@@ -187,11 +187,15 @@ impl AcceptedModules {
         };
         let mut dirty = legacy || body.len() % record_bytes != 0;
         let mut order: Vec<Record> = if legacy {
-            body.chunks_exact(LEGACY_RECORD_BYTES)
-                .map(|c| (c.try_into().expect("32 bytes"), 0))
+            body.as_chunks::<LEGACY_RECORD_BYTES>()
+                .0
+                .iter()
+                .map(|c| (*c, 0))
                 .collect()
         } else {
-            body.chunks_exact(RECORD_BYTES)
+            body.as_chunks::<RECORD_BYTES>()
+                .0
+                .iter()
                 .map(|c| {
                     (
                         c[..32].try_into().expect("32 bytes"),

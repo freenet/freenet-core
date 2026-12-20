@@ -3518,7 +3518,7 @@ mod delegate_request_outcome_tests {
         // sibling variants here would need editing every time one is added,
         // for no gain -- the test only cares about the one it asked for.
         let OutboundDelegateMsg::ApplicationMessage(msg) = &values[0] else {
-            panic!("expected the ApplicationMessage back, got {:?}", &values[0]);
+            panic!("expected the ApplicationMessage back, got {:?}", values[0]);
         };
         assert_eq!(
             msg.payload, payload,

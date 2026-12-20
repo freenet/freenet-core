@@ -576,7 +576,7 @@ impl<S> DemuxSocket<S> {
                 // is locked: concurrent callers cannot both take the last.
                 shared
                     .allowed_count
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                         (count < QUIC_ALLOWED_SOURCES_MAX).then_some(count + 1)
                     })
                     .ok()?;
@@ -802,7 +802,7 @@ impl QuicIngress {
     fn take_joiner_slot(&self) -> bool {
         self.shared
             .joiner_queued
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
                 (held < QUIC_INGRESS_JOINER_DATAGRAMS).then_some(held + 1)
             })
             .is_ok()

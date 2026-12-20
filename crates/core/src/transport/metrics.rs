@@ -2593,7 +2593,7 @@ impl TransportMetrics {
         let died = QuicEndpointState::Died as u8;
         // An `Err` is a death already recorded, which stays.
         self.quic_endpoint_state
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 (current != died).then_some(state as u8)
             })
             .ok();
@@ -3197,7 +3197,7 @@ impl TransportMetrics {
         // Use saturating arithmetic to prevent overflow (though extremely unlikely
         // in practice - would require billions of transfers or exabytes of data)
         self.transfers_completed
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_add(1))
             })
             .ok();
@@ -3207,12 +3207,12 @@ impl TransportMetrics {
         // socket layer in `record_packet_sent` and intentionally not touched
         // here.
         self.bytes_sent
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_add(stats.bytes_transferred))
             })
             .ok();
         self.total_transfer_time_ms
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_add(stats.elapsed.as_millis() as u64))
             })
             .ok();
@@ -3220,7 +3220,7 @@ impl TransportMetrics {
         // Update throughput peak
         let throughput = stats.avg_throughput_bps();
         self.peak_throughput_bps
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 if throughput > current {
                     Some(throughput)
                 } else {
@@ -3240,7 +3240,7 @@ impl TransportMetrics {
         }
 
         self.slowdowns_triggered
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_add(stats.slowdowns_triggered))
             })
             .ok();
@@ -3284,7 +3284,7 @@ impl TransportMetrics {
         // is a better failure mode than wrapping to 0 and reporting a healthy
         // node.
         self.transfers_failed
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_add(1))
             })
             .ok();
@@ -3462,19 +3462,19 @@ impl TransportMetrics {
     pub(crate) fn record_cwnd_sample(&self, cwnd_bytes: u32) {
         crate::tracing::otel::record_cwnd(cwnd_bytes as u64);
         self.cwnd_sum
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_add(cwnd_bytes as u64))
             })
             .ok();
         self.cwnd_samples
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_add(1))
             })
             .ok();
 
         // Update min
         self.min_cwnd_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 if cwnd_bytes < current {
                     Some(cwnd_bytes)
                 } else {
@@ -3494,26 +3494,26 @@ impl TransportMetrics {
     pub(crate) fn record_rtt_sample(&self, rtt_us: u64) {
         crate::tracing::otel::record_rtt_ms(rtt_us as f64 / 1000.0);
         self.rtt_sum_us
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_add(rtt_us))
             })
             .ok();
         self.rtt_samples
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_add(1))
             })
             .ok();
 
         // Update min
         self.min_rtt_us
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 if rtt_us < current { Some(rtt_us) } else { None }
             })
             .ok();
 
         // Update max
         self.max_rtt_us
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 if rtt_us > current { Some(rtt_us) } else { None }
             })
             .ok();

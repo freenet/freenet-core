@@ -4687,6 +4687,10 @@ echo "RC=$?"
     /// no binary in place. The wrapper puts the moved-aside one back, and
     /// touches nothing when the binary is in place.
     #[test]
+    #[allow(
+        deprecated,
+        reason = "filetime deprecates set_file_mtime on rustc >= 1.99 in favour of std::fs::set_times, which needs rustc 1.99; our rust-version is 1.95"
+    )]
     fn a_stopped_update_never_leaves_the_install_without_a_binary() {
         let tmp = tempfile::tempdir().unwrap();
         let exe = tmp.path().join(if cfg!(windows) {

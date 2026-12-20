@@ -230,7 +230,7 @@ struct SlotGuard<'a> {
 impl<'a> SlotGuard<'a> {
     fn try_reserve(slots: &'a AtomicUsize, cap: usize) -> Option<Self> {
         slots
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 (cur < cap).then_some(cur + 1)
             })
             .ok()
