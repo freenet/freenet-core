@@ -206,10 +206,15 @@ untrust_ca() {
         $SUDO update-ca-certificates --fresh >/dev/null 2>&1 || true
       fi ;;
     macos)
-      if [ -f "$REHEARSAL_DIR/tls/ca.crt" ]; then
-        bounded 30 $SUDO security remove-trusted-cert -d "$REHEARSAL_DIR/tls/ca.crt" || true
-      fi
-      bounded 30 $SUDO security delete-certificate -c "$CA_CN" /Library/Keychains/System.keychain || true ;;
+      # Deleting the certificate removes the trust anchor; its admin trust
+      # setting has nothing left to apply to. (`remove-trusted-cert -d` waits
+      # for an authorization prompt on a headless runner, so it is not used.)
+      bounded 30 $SUDO security delete-certificate -t -c "$CA_CN" /Library/Keychains/System.keychain || true
+      if security find-certificate -c "$CA_CN" /Library/Keychains/System.keychain >/dev/null 2>&1; then
+        printf '::warning::throwaway CA is still in the System keychain\n' >&2
+      else
+        log "throwaway CA removed from the System keychain"
+      fi ;;
     windows)
       bounded 30 certutil.exe -delstore Root "$CA_CN" >/dev/null 2>&1 || true ;;
   esac
