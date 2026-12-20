@@ -290,37 +290,56 @@ stop_mock() {
   rm -f "$REHEARSAL_DIR/mock.pid"
 }
 
-probe_redirect() {
-  # Proves the redirect and the trust anchor from the outside before any node
-  # runs: if this fails, a red result would say nothing about the updater.
-  local out
-  local extra=()
-  # schannel cannot check revocation for a private CA; the probe only needs
-  # to prove the redirect and the trust anchor.
-  [ "$OS" = windows ] && extra=(--ssl-no-revoke)
-  out="$(curl -sS ${extra[@]+"${extra[@]}"} --cacert "$REHEARSAL_DIR/tls/ca.crt" -o /dev/null -w '%{http_code} %{redirect_url}' \
-    "https://github.com/$REPO/releases/latest" 2>&1)" || fail "probe of the mock failed: $out"
-  log "probe: $out"
-  [ "$out" = "302 https://github.com/$REPO/releases/tag/$TARGET_TAG" ] \
-    || fail "the hosts redirect does not reach the mock (got '$out')"
-  # Same request through the OS store alone (no --cacert), which is what the
-  # node reads. Linux curl uses the bundle update-ca-certificates writes and
-  # Windows curl uses schannel (the Root store). macOS curl is not built
-  # against the keychain, so there the node itself is the only check.
-  if [ "$OS" != macos ]; then
-    out="$(curl -sS ${extra[@]+"${extra[@]}"} -o /dev/null -w '%{http_code}' \
-      "https://github.com/$REPO/releases/latest" 2>&1)" \
-      || fail "the throwaway CA is not trusted through the OS store: $out"
-    [ "$out" = 302 ] || fail "OS-store probe got '$out', expected 302"
-    log "probe via the OS trust store: $out"
-  fi
-  # The mock logs a request after writing the response, so allow it a moment.
-  local i
-  for i in $(seq 1 25); do
-    grep -q '"path": "/freenet/freenet-core/releases/latest"' "$REHEARSAL_DIR/requests.jsonl" && return 0
+mock_latest_hits() {
+  grep -cF '"path": "/freenet/freenet-core/releases/latest"' "$REHEARSAL_DIR/requests.jsonl" 2>/dev/null || true
+}
+
+# One probe request; succeeds only if the MOCK logged it. The real GitHub
+# answers releases/latest with the same redirect whenever the target is the
+# current latest release, so the response alone does not prove the redirect.
+probe_once() {
+  local before out i
+  before="$(mock_latest_hits)"
+  out="$(curl -sS "$@" -o /dev/null -w '%{http_code} %{redirect_url}' \
+    "https://github.com/$REPO/releases/latest" 2>&1)" || { echo "curl: $out"; return 1; }
+  # The mock logs after writing the response, so allow it a moment.
+  for i in $(seq 1 10); do
+    if [ "$(mock_latest_hits)" -gt "${before:-0}" ]; then echo "$out"; return 0; fi
     sleep 0.2
   done
-  fail "probe returned the expected redirect but the mock did not log it"
+  echo "answered '$out' but not by the mock"
+  return 1
+}
+
+probe_redirect() {
+  # Proves the redirect and the trust anchor before any node runs: if this
+  # fails, a red result would say nothing about the updater. The hosts change
+  # can take a moment to reach the resolver (seen on macOS, where a probe
+  # reached the real GitHub), so retry with a cache flush; the node is started
+  # only once the mock itself has answered.
+  local extra=() out="" i
+  # schannel cannot check revocation for a private CA.
+  [ "$OS" = windows ] && extra=(--ssl-no-revoke)
+  for i in $(seq 1 20); do
+    out="$(probe_once ${extra[@]+"${extra[@]}"} --cacert "$REHEARSAL_DIR/tls/ca.crt")" && break
+    log "probe attempt $i: $out; flushing the resolver cache and retrying"
+    flush_dns
+    sleep 3
+    out=""
+  done
+  [ -n "$out" ] || fail "the hosts redirect never reached the mock"
+  log "probe: $out (served by the mock)"
+  [ "$out" = "302 https://github.com/$REPO/releases/tag/$TARGET_TAG" ] \
+    || fail "the mock answered '$out', expected the redirect to $TARGET_TAG"
+  # Same request through the OS store alone (no --cacert), which is what the
+  # node reads: Linux curl uses the bundle update-ca-certificates writes and
+  # Windows curl uses schannel (the Root store). On macOS the node itself is
+  # the check.
+  if [ "$OS" != macos ]; then
+    out="$(probe_once ${extra[@]+"${extra[@]}"})" \
+      || fail "the throwaway CA is not trusted through the OS store: $out"
+    log "probe via the OS trust store: $out"
+  fi
 }
 
 linux_user_env() {
