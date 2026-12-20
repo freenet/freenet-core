@@ -1988,6 +1988,7 @@ mod tests {
                 || std::net::TcpListener::bind((primary_ip, 0)).is_err()
             {
                 // A family is unavailable on this host: nothing to test.
+                eprintln!("skipping {holder_ip} -> {primary_ip}: family unavailable");
                 continue;
             }
             let (holder, port) = companion_holder(holder_ip, primary_ip);

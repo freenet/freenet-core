@@ -1787,8 +1787,9 @@ const EXIT_CODE_ALREADY_RUNNING: i32 = 43;
 #[error("another freenet instance is already running")]
 struct AlreadyRunningError;
 
-/// Error returned when a non-Freenet process already occupies the WS API port
-/// (on either the primary or dual-stack companion address).
+/// Error returned when a non-Freenet process already occupies the WS API
+/// port on the primary address. (A conflict on the dual-stack companion is
+/// never fatal; see `server::serve_dual_stack`.)
 ///
 /// Exits with [`commands::auto_update::EXIT_CODE_PORT_IN_USE`] (47) rather than
 /// `EXIT_CODE_ALREADY_RUNNING` (43) or generic crash (1): interactive users get
@@ -5038,7 +5039,8 @@ mod tests {
         use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
 
         if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
-            return; // no IPv6 loopback: the primary family is unavailable
+            eprintln!("skipping: no IPv6 loopback on this host");
+            return;
         }
         let (listener, port) = (0..16)
             .find_map(|_| {
@@ -5131,7 +5133,7 @@ mod tests {
         let config = args.build().await.unwrap();
 
         let err = super::check_for_existing_process(&config)
-            .expect_err("non-Freenet listener on companion 127.0.0.1 must be detected");
+            .expect_err("non-Freenet listener on the primary 127.0.0.1 must be detected");
         assert!(
             err.downcast_ref::<super::AlreadyRunningError>().is_none(),
             "non-Freenet listener must NOT be misclassified as AlreadyRunningError (exit 43): {err:#}"
@@ -5250,7 +5252,7 @@ mod tests {
         let config = args.build().await.unwrap();
 
         let err = super::check_for_existing_process(&config)
-            .expect_err("mock Freenet listener on companion 127.0.0.1 must be detected");
+            .expect_err("mock Freenet listener on the primary 127.0.0.1 must be detected");
         assert!(
             err.downcast_ref::<super::AlreadyRunningError>().is_some(),
             "Freenet /v1/version listener must return AlreadyRunningError (exit 43), got: {err:#}"

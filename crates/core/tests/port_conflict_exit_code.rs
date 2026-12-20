@@ -1,9 +1,10 @@
 //! End-to-end process exit-code tests for client API port conflicts (exit 47)
 //! and post-stop `freenet update` exit-47 handling.
 //!
-//! Spawns the real `freenet` binary to verify that `main()` preserves the typed
-//! `ClientApiPortInUse` error chain across `run_local` / `serve_dual_stack`,
-//! classifies wildcard bind conflicts accurately, emits exit 47
+//! Spawns the real `freenet` binary to verify that a conflict on the dual-stack
+//! companion address does not stop the node (it keeps serving on the primary),
+//! that `main()` preserves the typed `ClientApiPortInUse` error chain for a
+//! primary bind conflict, classifies wildcard bind conflicts accurately, emits exit 47
 //! without `"already in use"` (for pre-PR macOS wrapper safety), and that
 //! `FREENET_POST_STOP_EXIT_CODE=47 freenet update --quiet` bails out immediately
 //! with `EXIT_CODE_ALREADY_UP_TO_DATE` (2) without touching the network.
@@ -125,6 +126,7 @@ fn spawn_http_404_listener(
 fn local_mode_companion_ipv4_conflict_keeps_serving_on_primary() {
     if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
         // No IPv6 loopback on this host: the primary family is unavailable.
+        eprintln!("skipping: no IPv6 loopback on this host");
         return;
     }
     let (holder, port) = (0..16)
@@ -157,8 +159,10 @@ fn local_mode_companion_ipv4_conflict_keeps_serving_on_primary() {
         .env("XDG_CONFIG_HOME", tmp.path())
         .env("XDG_DATA_HOME", tmp.path())
         .env_remove("STATE_DIRECTORY")
+        // stderr goes to a file, not a pipe: an unread pipe could fill and
+        // block the node before it serves, failing the test for the wrong reason.
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(std::fs::File::create(tmp.path().join("stderr.log")).unwrap())
         .spawn()
         .expect("failed to spawn freenet local");
 
@@ -195,12 +199,12 @@ fn local_mode_companion_ipv4_conflict_keeps_serving_on_primary() {
         }
     }
     drop(child.kill());
-    let out = child.wait_with_output().expect("wait for freenet local");
+    drop(child.wait());
 
     stop.store(true, Ordering::Relaxed);
     srv.join().unwrap();
 
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr = std::fs::read_to_string(tmp.path().join("stderr.log")).unwrap_or_default();
     assert!(
         exited.is_none(),
         "companion IPv4 conflict must not stop the node (exited with {:?}); stderr:\n{stderr}",
