@@ -2049,6 +2049,16 @@ async fn drive_relay_subscribe(
                     )
                     .await;
                     super::announce_local_host(op_manager, &key, pending).await;
+                    // The requester is now our downstream, which is demand.
+                    // If no connected co-host closer to the key hosts the
+                    // contract and we are not the root, we are stranded
+                    // (design §5d(b)): re-root toward the key now, as a
+                    // stranded-holder recovery does, instead of waiting ~6 min
+                    // for this lease's renewal. Until then every update the
+                    // requester sends stays on it and us (#430). The reconcile
+                    // gate inside makes this a no-op for a root or a host that
+                    // already has an upstream.
+                    op_manager.spawn_stranded_recovery_reroot(key);
                     return send_result;
                 }
                 Err(cause @ super::UnadmittedCause::LaneOverload) if !originator_loopback => {
@@ -4208,6 +4218,20 @@ mod tests {
         assert!(
             body[local..reply].contains("Ok(pending) =>"),
             "the local-hit reply must be gated on a successful host formation"
+        );
+        // #430: a host that answers from its local copy has just gained a
+        // downstream; if it is stranded it must re-root toward the key now, not
+        // at its lease renewal ~6 min later. The call sits in the success arm,
+        // after the announce, as a statement.
+        let arm_end = body[announce..]
+            .find("Err(cause @ super::UnadmittedCause::LaneOverload)")
+            .map(|o| announce + o)
+            .expect("the local-hit failure arms follow the success arm");
+        assert!(
+            body[announce..arm_end]
+                .lines()
+                .any(|l| l.trim() == "op_manager.spawn_stranded_recovery_reroot(key);"),
+            "the local-hit success arm must re-root a stranded host after the announce (#430)"
         );
         // Forwarded: the downstream already answered, so `Subscribed` goes
         // upstream FIRST and the (possibly network-bound) fetch follows.

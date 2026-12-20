@@ -2646,21 +2646,28 @@ impl OpManager {
         wants
     }
 
-    /// Re-root a contract this peer just started hosting through a stranded-holder
-    /// recovery (#5846, design §5d(b)), so the chain toward the key keeps
-    /// forming without waiting for the lease to come due (~6 min per hop).
+    /// Re-root a contract this peer just gained a downstream for, so the chain
+    /// toward the key keeps forming without waiting for the lease to come due
+    /// (~6 min per hop). Two callers: a stranded-holder recovery that just made
+    /// this peer a host (#5846, design §5d(b)), and a relay SUBSCRIBE this
+    /// peer answered from its local copy (#430), where the copy may be a
+    /// transit PUT store with no link toward the key.
     ///
-    /// The recovery made the stranded holder our downstream, so the contract is
-    /// in use here; if no connected co-host is closer to the key and we are not
+    /// Either way the requester is now our downstream, so the contract is in
+    /// use here; if no connected co-host is closer to the key and we are not
     /// the root, we are now the stranded one and re-root the same way. Same
     /// guards as [`select_prompt_reroots`](Self::select_prompt_reroots) for one
     /// key (connections, ban, per-contract backoff and in-flight dedup, the
     /// reconcile `ReRootSearch` gate) and the same shared spawn path, so its
     /// jitter and outer deadline apply. One recovery spawns at most one re-root.
     ///
-    /// These re-roots are bounded by the recovery rate limit (at most one per
-    /// recovery, so 20 a minute node-wide), not by the renewal loop's
-    /// per-cycle cap, and they back off under the same event-loop pressure.
+    /// These re-roots are not bounded by the renewal loop's per-cycle cap. A
+    /// recovery caller is bounded by the recovery rate limit (at most one per
+    /// recovery, so 20 a minute node-wide); a local-hit caller by the relay
+    /// SUBSCRIBE admission that let the request in, and both by the per-contract
+    /// in-flight dedup and backoff, so a contract re-roots at most once at a
+    /// time however many subscribes arrive. They back off under the same
+    /// event-loop pressure.
     ///
     /// The reconcile gate is evaluated here directly rather than through
     /// [`reconcile_wants_reroot`](Self::reconcile_wants_reroot), which records
@@ -2668,7 +2675,7 @@ impl OpManager {
     /// re-root was spawned.
     pub(crate) fn spawn_stranded_recovery_reroot(self: &Arc<Self>, key: ContractKey) -> bool {
         let skip = |reason: &str| {
-            tracing::debug!(contract = %key, reason, "stranded-holder recovery: no re-root");
+            tracing::debug!(contract = %key, reason, "stranded host re-root: skipped");
             false
         };
         if self.ring.open_connections() == 0 {
@@ -2696,7 +2703,7 @@ impl OpManager {
         };
         if !reconcile::reconcile(&inputs).contains(&reconcile::Action::ReRootSearch) {
             // Root, or a closer co-host already exists: nothing to re-root.
-            tracing::debug!(contract = %key, ?inputs, "stranded-holder recovery: reconcile inputs");
+            tracing::debug!(contract = %key, ?inputs, "stranded host re-root: reconcile inputs");
             return skip("reconcile does not want a re-root");
         }
         if !self.ring.mark_subscription_pending(key) {
@@ -2704,7 +2711,7 @@ impl OpManager {
         }
         tracing::info!(
             contract = %key,
-            "stranded-holder recovery: hosting with no closer co-host, re-rooting toward the key"
+            "stranded host re-root: hosting with a downstream and no closer co-host, re-rooting toward the key"
         );
         crate::ring::Ring::spawn_renewal_subscribe_task(
             self.clone(),
