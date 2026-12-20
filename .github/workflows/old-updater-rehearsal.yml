@@ -127,12 +127,18 @@ jobs:
     env:
       OLD_VERSION: ${{ matrix.from }}
       TARGET_TAG: ${{ needs.plan.outputs.target_tag }}
-      REHEARSAL_DIR: ${{ runner.temp }}/rehearsal
-      REHEARSAL_OUT: ${{ runner.temp }}/rehearsal/out
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      - name: Work directory
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP"
+          if command -v cygpath >/dev/null 2>&1; then tmp="$(cygpath -u "$tmp")"; fi
+          echo "REHEARSAL_DIR=$tmp/rehearsal" >> "$GITHUB_ENV"
+          echo "REHEARSAL_OUT=$tmp/rehearsal/out" >> "$GITHUB_ENV"
 
       - name: Download the target release's assets (read-only token)
         env:

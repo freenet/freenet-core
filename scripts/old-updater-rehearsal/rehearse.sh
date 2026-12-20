@@ -47,8 +47,8 @@ case "$(uname -s)" in
 esac
 
 if [ "$OS" = windows ]; then
-  # Git Bash would rewrite "/CN=..." and other slash arguments into paths.
-  export MSYS_NO_PATHCONV=1
+  # Paths stay in Git Bash form (/d/a/...); MSYS converts them for native
+  # programs (python, openssl, curl). No argument here is a bare /option.
   HOSTS_FILE="/c/Windows/System32/drivers/etc/hosts"
   LOCALAPPDATA_U="$(cygpath -u "$LOCALAPPDATA")"
   BIN="$LOCALAPPDATA_U/Freenet/bin/freenet.exe"
