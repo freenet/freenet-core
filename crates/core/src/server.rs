@@ -208,8 +208,9 @@ impl std::fmt::Debug for HostCallbackResult {
 ///
 /// `bin/freenet.rs` inspects `anyhow::Error::chain()` for this marker so a
 /// bind conflict can classify the live occupant on [`ClientApiPortInUse::addr`]
-/// and name it in the error message. The exit code is always 1, as on
-/// v0.2.178, so supervisors follow it with `freenet update` (#6842).
+/// and name it in the error message. The exit code is always 1 and the
+/// message keeps v0.2.178's wording, so supervisors handle it as they did then
+/// (see `classify_bind_conflict_exit`, #6842).
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct ClientApiPortInUse {

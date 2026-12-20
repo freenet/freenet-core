@@ -2354,22 +2354,24 @@ fn wildcard_to_loopback(addr: std::net::SocketAddr) -> std::net::SocketAddr {
 /// Map a bind-time [`ClientApiPortInUse`] conflict and its live-occupant
 /// classification to `(exit_code, stderr_message)`.
 ///
-/// The exit code is always `1`, whatever the occupant. That is what v0.2.178
-/// did for every bind-time failure, and `1` is
-/// the code supervisors follow with `freenet update` (systemd `ExecStopPost`,
-/// the wrappers), bounded by their restart limits. #6842 mapped a bind-time
+/// The exit code is always `1`, whatever the occupant, and stderr is what
+/// v0.2.178 printed for every bind-time failure, so every supervisor handles
+/// it exactly as it did then. Under systemd `ExecStopPost`, nix and docker,
+/// exit 1 runs `freenet update`; the Windows wrapper does too for a
+/// `PermissionDenied` (excluded port range). #6842 mapped a bind-time
 /// `Freenet` occupant to 43 and `Other` / `PermissionDenied` to 47, which no
-/// supervisor follows with an update, so a node that hit one (a Windows
-/// excluded port range, a conflict the preflight could not see) could never
-/// be reached by a later fix. Rule: no condition that was update-reachable on
+/// supervisor follows with an update, so a node that hit one could never be
+/// reached by a later fix. Rule: no condition that was update-reachable on
 /// v0.2.178 may become non-update-reachable.
 ///
 /// The message always starts with the full error chain, as on v0.2.178. For
 /// an `AddrInUse` conflict that contains "already in use", which the macOS and
 /// Windows wrappers read as a port conflict: they kill a stale `freenet
-/// network` and retry instead of counting a probation crash, which could roll
-/// back and pin a good release. Dropping the phrase would change both. An
-/// occupant-specific hint follows on its own line.
+/// network` and retry (without an update) instead of counting a probation
+/// crash, which could roll back and pin a good release. Dropping the phrase
+/// would change both. A `PermissionDenied` message must NOT contain it, as on
+/// v0.2.178, or the Windows wrapper would kill-and-retry an excluded port range
+/// instead of updating. An occupant-specific hint follows on its own line.
 ///
 /// Exits 43/47 remain only for the startup preflight
 /// ([`check_for_existing_process`]), which found a live listener on the
@@ -5368,7 +5370,7 @@ mod tests {
             vec![SocketAddr::from((Ipv6Addr::LOCALHOST, 7509))]
         );
         assert_eq!(
-            super::ws_api_probe_addrs_on(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 7509, false),
+            super::ws_api_probe_addrs_on(IpAddr::V4(Ipv4Addr::LOCALHOST), 7509, true),
             vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 7509))]
         );
     }
@@ -5712,10 +5714,18 @@ mod tests {
         );
 
         // Windows WSAEACCES / excluded port range: no listener to identify.
-        for occupant in [PortOccupant::Unknown, PortOccupant::Gone] {
+        // Its stderr must not say "already in use" (nor did v0.2.178's), or the
+        // Windows wrapper would kill-and-retry instead of running an update.
+        for occupant in [
+            PortOccupant::Unknown,
+            PortOccupant::Gone,
+            PortOccupant::Freenet,
+            PortOccupant::Other { process_name: None },
+        ] {
             let (code, msg) = classify_bind_conflict_exit(occupant, addr, None, &perm_err);
             assert_eq!(code, 1, "PermissionDenied bind failure: {msg}");
             assert!(msg.contains("excludedportrange") && msg.contains("--ws-api-port"));
+            assert!(!msg.contains("already in use"), "{msg}");
         }
     }
 
