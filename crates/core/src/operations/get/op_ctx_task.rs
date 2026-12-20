@@ -4086,6 +4086,39 @@ pub(crate) fn start_targeted_sub_op_get(
     tx
 }
 
+/// [`start_targeted_sub_op_get`] for a caller that waits on the outcome: the
+/// UPDATE originator, which re-applies a local client's update once the
+/// fetched contract is stored (#5809). Same first hop, same routed fallback on
+/// retries, same `RepairSubOp` demand origin.
+pub(crate) fn start_targeted_sub_op_get_with_outcome(
+    op_manager: &OpManager,
+    instance_id: ContractInstanceId,
+    target: PeerKeyLocation,
+) -> (Transaction, tokio::sync::oneshot::Receiver<SubOpGetOutcome>) {
+    let op_manager = Arc::new(op_manager.clone());
+    let tx = Transaction::new::<GetMsg>();
+    let (out_tx, out_rx) = tokio::sync::oneshot::channel();
+
+    tracing::debug!(
+        %tx,
+        contract = %instance_id,
+        ?target,
+        "get: spawning targeted sub-op task (UPDATE originator auto-fetch)"
+    );
+
+    GlobalExecutor::spawn(run_sub_op_get(
+        op_manager,
+        tx,
+        instance_id,
+        true, // auto-fetch always wants the contract code
+        Some(target),
+        Some(out_tx),
+        crate::ring::DemandOrigin::RepairSubOp,
+    ));
+
+    (tx, out_rx)
+}
+
 /// Spawn a sub-operation GET that asks `target` and NO other peer, returning
 /// the outcome. For a fetch from one specific holder where routing toward the
 /// key is already known to find nothing: the stranded-holder recovery
@@ -4156,6 +4189,9 @@ async fn run_sub_op_get(
     out_tx: Option<tokio::sync::oneshot::Sender<SubOpGetOutcome>>,
     demand_origin: crate::ring::DemandOrigin,
 ) {
+    // A targeted sub-op: an UPDATE auto-fetch (fire-and-forget, or the
+    // originator's awaited form, #5809), or subscribe's stranded-holder fetch.
+    let targeted = initial_target.is_some();
     // RAII guard: same loopback-cleanup as ClientGetCompletionGuard (#4066).
     let _completion_guard = SubOpGetCompletionGuard {
         op_manager: op_manager.clone(),
@@ -4173,13 +4209,11 @@ async fn run_sub_op_get(
     )
     .await;
 
-    if let Some(out_tx) = out_tx {
-        // Receiver drop is acceptable — fire-and-forget callers expect this.
-        #[allow(clippy::let_underscore_must_use)]
-        let _ = out_tx.send(outcome);
-    } else {
-        // Fire-and-forget targeted auto-fetch. Log the outcome so operators
-        // can correlate UPDATE auto-fetch attempts to success/failure.
+    // Log an UPDATE auto-fetch's outcome when nobody receives it: the
+    // fire-and-forget form, or an originator that stopped waiting (#5809), so
+    // operators can still correlate the attempt to its result. A receiver
+    // drop is otherwise acceptable.
+    if let Some(outcome) = unreceived_targeted_outcome(out_tx, outcome, targeted) {
         match outcome {
             SubOpGetOutcome::Found(_) => tracing::info!(
                 %tx,
@@ -4200,6 +4234,22 @@ async fn run_sub_op_get(
             ),
         }
     }
+}
+
+/// Deliver a sub-op GET's outcome to its waiter, and return it when it is a
+/// targeted fetch's outcome that nobody received (no waiter, or the waiter
+/// gave up), so the caller logs it. An untargeted sub-op's waiter going away
+/// is its caller's business and is not logged.
+fn unreceived_targeted_outcome(
+    out_tx: Option<tokio::sync::oneshot::Sender<SubOpGetOutcome>>,
+    outcome: SubOpGetOutcome,
+    targeted: bool,
+) -> Option<SubOpGetOutcome> {
+    let unreceived = match out_tx {
+        Some(out_tx) => out_tx.send(outcome).err(),
+        None => Some(outcome),
+    };
+    unreceived.filter(|_| targeted)
 }
 
 /// RAII guard counterpart to `ClientGetCompletionGuard` for sub-op
@@ -12991,25 +13041,31 @@ mod tests {
         );
     }
 
-    /// Behavioral guard: the fire-and-forget caller (subscribe's
-    /// `fetch_contract_if_missing`) drops the oneshot receiver
-    /// immediately. The driver task's `out_tx.send(outcome)` MUST NOT
-    /// panic in that case — the `let _ =` pattern guarantees graceful
-    /// receiver-dropped handling. This test exercises the oneshot
-    /// shape independently of the driver to lock in that contract.
+    /// #5809: a targeted fetch's outcome that nobody receives is handed back
+    /// to be logged; one its waiter receives is not, and an untargeted
+    /// sub-op's is never. Sending to a dropped receiver must not panic.
     #[test]
-    fn oneshot_send_after_receiver_drop_is_silent() {
-        let (tx, rx) = tokio::sync::oneshot::channel::<super::SubOpGetOutcome>();
+    fn unreceived_targeted_outcome_returns_only_unreceived_targeted_outcomes() {
+        use super::{SubOpGetOutcome, unreceived_targeted_outcome};
+        let infra = || SubOpGetOutcome::Infra(crate::operations::OpError::UnexpectedOpState);
+
+        // Fire-and-forget targeted fetch: no waiter.
+        assert!(unreceived_targeted_outcome(None, infra(), true).is_some());
+
+        // Targeted, the waiter gave up.
+        let (tx, rx) = tokio::sync::oneshot::channel();
         drop(rx);
-        // Mirrors the `let _ = out_tx.send(outcome)` pattern in run_sub_op_get.
-        // Should return Err(value) without panicking.
-        let result = tx.send(super::SubOpGetOutcome::Infra(
-            crate::operations::OpError::UnexpectedOpState,
-        ));
-        assert!(
-            result.is_err(),
-            "send after receiver drop must return Err, not panic"
-        );
+        assert!(unreceived_targeted_outcome(Some(tx), infra(), true).is_some());
+
+        // Targeted, the waiter receives it.
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        assert!(unreceived_targeted_outcome(Some(tx), infra(), true).is_none());
+        assert!(matches!(rx.try_recv(), Ok(SubOpGetOutcome::Infra(_))));
+
+        // Untargeted, the waiter gave up: its caller's business.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        drop(rx);
+        assert!(unreceived_targeted_outcome(Some(tx), infra(), false).is_none());
     }
 
     /// Behavioral guard: `SubOpGetOutcome` discriminates the three
