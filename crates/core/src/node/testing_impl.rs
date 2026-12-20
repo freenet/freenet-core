@@ -685,6 +685,20 @@ pub struct ControlledSimulationResult {
     /// How the link barrier ended, when the test asked for one
     /// (`wait_for_links_before_ops`); `None` otherwise.
     pub link_wait: Option<LinkWait>,
+    /// Ring-connection counts recorded at the virtual times the test asked
+    /// for (`with_connection_count_probes`), in time order; empty otherwise.
+    pub connection_count_probes: Vec<ConnectionCountProbe>,
+}
+
+/// Every started node's established ring-connection count at one virtual time
+/// of a controlled simulation. A node that has not started yet (no live Ring)
+/// is absent from `counts`.
+#[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+#[derive(Debug, Clone)]
+pub struct ConnectionCountProbe {
+    /// Virtual time since the simulation started.
+    pub at: Duration,
+    pub counts: HashMap<NodeLabel, usize>,
 }
 
 /// How a controlled simulation's link barrier ended.
@@ -744,6 +758,14 @@ impl ControlledSimulationResult {
         self.node_rings
             .get(label)
             .is_some_and(|ring| ring.is_hosting_contract(key))
+    }
+
+    /// `label`'s established ring-connection count at the end of the run, read
+    /// from its live Ring, or `None` if the node never published its Ring.
+    pub fn node_connection_count(&self, label: &NodeLabel) -> Option<usize> {
+        self.node_rings
+            .get(label)
+            .map(|ring| ring.connection_manager.connection_count())
     }
 
     /// `(failures, successes)` route events ingested by `label`'s router over
@@ -1800,6 +1822,10 @@ pub struct SimNetwork {
     /// and the most virtual time to wait for them. See
     /// [`wait_for_links_before_ops`](Self::wait_for_links_before_ops).
     wait_for_links_before_ops: Option<(Vec<(NodeLabel, NodeLabel)>, Duration)>,
+    /// Virtual times at which `run_controlled_simulation` records every node's
+    /// ring-connection count. See
+    /// [`with_connection_count_probes`](Self::with_connection_count_probes).
+    connection_count_probes: Vec<Duration>,
     /// Optional override for the delay the controlled-event client waits after
     /// triggering each scheduled operation before triggering the next one.
     /// `None` (default) uses the historical fixed 3s settle. A test whose
@@ -2145,6 +2171,7 @@ impl SimNetwork {
             churn_config: None,
             wait_for_join_before_ops: None,
             wait_for_links_before_ops: None,
+            connection_count_probes: Vec::new(),
             controlled_op_interval: None,
             // Fail-closed by default: summary-first PUT is genuinely opt-in per
             // sim via `enable_summary_first_put`.
@@ -3386,6 +3413,27 @@ impl SimNetwork {
         max_wait: Duration,
     ) -> &mut Self {
         self.wait_for_links_before_ops = Some((links, max_wait));
+        self
+    }
+
+    /// Make `Self::run_controlled_simulation` record every node's established
+    /// ring-connection count, read from its live Ring, at each of the given
+    /// virtual times since the start (`ControlledSimulationResult::
+    /// connection_count_probes`). End-of-run snapshots only show the final
+    /// state; probes let a test check a premise at a given moment (for
+    /// example that gateways were full before a join flood) or bound a peak.
+    /// Nodes shut down once the operations client finishes, so a probe due
+    /// after that is not recorded; a test can compare the number of probes
+    /// recorded with the number it asked for to tell whether the run lasted.
+    #[allow(dead_code)]
+    pub fn with_connection_count_probes(
+        &mut self,
+        at: impl IntoIterator<Item = Duration>,
+    ) -> &mut Self {
+        let mut at: Vec<Duration> = at.into_iter().collect();
+        at.sort();
+        at.dedup();
+        self.connection_count_probes = at;
         self
     }
 
@@ -6847,8 +6895,47 @@ impl SimNetwork {
         let join_record: Arc<std::sync::Mutex<Option<JoinConvergence>>> = Default::default();
         let join_record_client = join_record.clone();
 
+        // Optional connection-count probes (see `with_connection_count_probes`).
+        // Registered only when asked for, so other runs keep their timing.
+        let probe_record: Arc<std::sync::Mutex<Vec<ConnectionCountProbe>>> = Default::default();
+        // Dropped when the operations client below finishes (on any path),
+        // which stops the probes: nodes shut down after that. Stopping then
+        // also ends the run, so `node_connection_count` reads the Rings as
+        // they were when the operations finished.
+        let (probe_stop, mut probe_stopped) = tokio::sync::oneshot::channel::<()>();
+        if !self.connection_count_probes.is_empty() {
+            let probe_times = self.connection_count_probes.clone();
+            let probe_rings = self.shared_rings.clone();
+            let probe_record_client = probe_record.clone();
+            sim.client("connection-count-probe", async move {
+                let start = tokio::time::Instant::now();
+                for at in probe_times {
+                    // `biased`: on a tie the stop wins, deterministically.
+                    tokio::select! {
+                        biased;
+                        _ = &mut probe_stopped => break,
+                        _ = tokio::time::sleep_until(start + at) => {}
+                    }
+                    let counts = probe_rings
+                        .iter()
+                        .filter_map(|(label, slot)| {
+                            slot.lock().as_ref().map(|ring| {
+                                (label.clone(), ring.connection_manager.connection_count())
+                            })
+                        })
+                        .collect();
+                    probe_record_client
+                        .lock()
+                        .unwrap()
+                        .push(ConnectionCountProbe { at, counts });
+                }
+                Ok(())
+            });
+        }
+
         // Register the test client that triggers controlled events
         sim.client("test", async move {
+            let _probe_stop = probe_stop;
             // Give nodes time to start and establish connections
             tokio::time::sleep(Duration::from_secs(3)).await;
 
@@ -7146,6 +7233,7 @@ impl SimNetwork {
             zombie_sweep_observations,
             join_convergence: *join_record.lock().unwrap(),
             link_wait: link_record.lock().unwrap().clone(),
+            connection_count_probes: std::mem::take(&mut *probe_record.lock().unwrap()),
         }
     }
 
@@ -8871,6 +8959,74 @@ mod tests {
         }
     }
 
+    /// `with_connection_count_probes` records each probe in time order
+    /// (whatever order they were given in), leaves out a node that has not
+    /// started yet, and records nothing after the operations client is done
+    /// (nodes shut down then) without holding the run open.
+    #[test]
+    fn connection_count_probes_record_in_order_and_skip_unstarted_nodes() {
+        const SEED: u64 = 0xF15A_7E00_0002;
+        const NAME: &str = "connection-count-probes";
+        let gateway = NodeLabel::gateway(NAME, 0);
+        let late = NodeLabel::node(NAME, 2);
+        let mut sim = small_sim(NAME, SEED);
+        sim.with_node_start_delay(late.clone(), Duration::from_secs(20));
+        // Unsorted on purpose. With no operations the client finishes at
+        // about 43 s (3 s warmup, 40 s post-operations wait), so the 55 s
+        // probe must be dropped.
+        sim.with_connection_count_probes([
+            Duration::from_secs(35),
+            Duration::from_secs(55),
+            Duration::from_secs(10),
+            Duration::from_secs(35),
+        ]);
+        let result = sim.run_controlled_simulation(
+            SEED,
+            Vec::new(),
+            Duration::from_secs(120),
+            Duration::from_secs(40),
+        );
+        assert!(
+            result.turmoil_result.is_ok(),
+            "run_controlled_simulation failed: {:?}",
+            result.turmoil_result.err()
+        );
+        let probes = &result.connection_count_probes;
+        let at: Vec<Duration> = probes.iter().map(|p| p.at).collect();
+        assert_eq!(
+            at,
+            [Duration::from_secs(10), Duration::from_secs(35)],
+            "probes during the run must fire once each, in time order, and none after it"
+        );
+        assert!(
+            !probes[0].counts.contains_key(&late),
+            "a node delayed to 20 s must be absent at 10 s: {:?}",
+            probes[0].counts
+        );
+        assert!(
+            probes[0].counts.contains_key(&gateway),
+            "a started node must be present at 10 s: {:?}",
+            probes[0].counts
+        );
+        assert!(
+            probes[1].counts.get(&late).is_some_and(|&n| n >= 1),
+            "the delayed node must have joined by 35 s: {:?}",
+            probes[1].counts
+        );
+        for label in [&gateway, &late] {
+            assert!(
+                result.node_connection_count(label).is_some_and(|n| n >= 1),
+                "{label} must end the run connected: {:?}",
+                result.node_connection_count(label)
+            );
+        }
+        assert_eq!(
+            result.node_connection_count(&NodeLabel::node(NAME, 99)),
+            None,
+            "an unknown node has no Ring"
+        );
+    }
+
     #[test]
     fn run_controlled_simulation_registers_every_node_store() {
         const SEED: u64 = 0xF15A_7E00_0001;
@@ -8907,6 +9063,10 @@ mod tests {
             result.turmoil_result.err()
         );
         assert_every_node_registered("run_controlled_simulation", &finals, &addrs);
+        assert!(
+            result.connection_count_probes.is_empty(),
+            "no probes were asked for, so none may be recorded"
+        );
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

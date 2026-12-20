@@ -9823,6 +9823,258 @@ fn test_late_joiner_in_saturated_ring_gets_gateway_ring_connection() {
 }
 
 // =============================================================================
+// Join flood against full gateways (launch surge)
+// =============================================================================
+
+/// A burst of new peers joining at the same instant, through gateways that are
+/// already at their accept cap, must all get into the ring without early peers
+/// or gateways losing all their connections, and without a gateway passing
+/// `max_connections` plus the lattice slack.
+///
+/// This models a launch surge: production gw1 and gw2 sit at
+/// `connections=200` (`Ring::DEFAULT_GATEWAY_MAX_CONNECTIONS`) in steady
+/// state, so every new joiner arrives at a full gateway. The only earlier
+/// storm test (`test_thundering_herd_connect_storm`) has 20 peers reconnecting
+/// to a restarted gateway that has free slots.
+///
+/// Shape (scaled down): 2 gateways with `max_connections = 6` (they stop
+/// accepting ordinary joiners at 5, `should_accept` refuses once
+/// `open + 1 >= max_connections`), 20 early peers that start at t = 0, then
+/// 40 peers that all start at t = 60 s. Peers use `max_connections = 6`,
+/// `min_connections = 3`. A probe at t = 59 s checks that both gateways are
+/// already at that accept cap when the flood starts (with this seed they sit
+/// at 5 and 7; the lattice may hold a gateway over its cap).
+///
+/// The nearest-neighbor lattice is forced on. Production caps (64 and 200)
+/// clear `NN_LATTICE_MIN_MAX_CONNECTIONS` (25), so the lattice, which admits
+/// a strictly closer ring neighbor even at the cap, is always on there; these
+/// caps sit below that floor and would otherwise switch it off. Without it,
+/// joiners get stranded at zero connections, which is how #6864 was filed and
+/// then closed as a test artifact.
+///
+/// Ignored: an on-demand surge check, not a CI gate. It takes 2.5 to 6.5
+/// minutes of wall-clock depending on machine load, near or past CI's
+/// 4-minute per-test limit.
+#[test_log::test]
+#[ignore = "on-demand join-flood surge test (2.5 to 6.5 min, near or past CI's 4 min \
+            per-test limit); run with --ignored. #6864 was closed as a lattice-off artifact"]
+fn test_join_flood_through_full_gateways_admits_every_joiner() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract};
+
+    const SEED: u64 = 0x0222_F100_D001;
+    const NETWORK_NAME: &str = "join-flood-full-gateways";
+    const GATEWAYS: usize = 2;
+    const EARLY_NODES: usize = 20;
+    const FLOOD_NODES: usize = 40;
+    const NUM_NODES: usize = EARLY_NODES + FLOOD_NODES;
+    const PEER_MAX_CONNECTIONS: usize = 6;
+    const PEER_MIN_CONNECTIONS: usize = 3;
+    const GW_MAX_CONNECTIONS: usize = 6;
+    const GW_ACCEPT_CAP: usize = GW_MAX_CONNECTIONS - 1;
+    // Mirrors `connection_manager::LATTICE_OVERMAX_SLACK` (crate-private): the
+    // lattice may admit a closer neighbor up to this many links over the cap.
+    const LATTICE_OVERMAX_SLACK: usize = 2;
+    const GW_HARD_CEILING: usize = GW_MAX_CONNECTIONS + LATTICE_OVERMAX_SLACK;
+    const FLOOD_START: Duration = Duration::from_secs(60);
+    const FLOOD_JOIN_BUDGET: Duration = Duration::from_secs(120);
+    const PROBE_INTERVAL: Duration = Duration::from_secs(5);
+    // Last probe before the flood starts; the premise is checked here.
+    const PRE_FLOOD_PROBE: Duration = Duration::from_secs(59);
+
+    // The early cohort alone wants more gateway slots than both gateways
+    // have, so they should be full when the flood starts (checked below).
+    const { assert!(EARLY_NODES > GATEWAYS * GW_ACCEPT_CAP) };
+
+    setup_deterministic_state(SEED);
+    // Thread-local override; the guard restores the production defaults on
+    // drop, even on a panic. Must stay at function scope while the sim runs.
+    freenet::dev_tool::set_nn_lattice_enabled(true);
+    let _nn_guard = NnLatticeTestGuard;
+
+    let rt = create_runtime();
+    let mut sim = rt.block_on(async {
+        SimNetwork::new(
+            NETWORK_NAME,
+            GATEWAYS,
+            NUM_NODES,
+            7, // ring_max_htl
+            3, // rnd_if_htl_above
+            PEER_MAX_CONNECTIONS,
+            PEER_MIN_CONNECTIONS,
+            SEED,
+        )
+        .await
+    });
+    sim.with_gateway_max_connections(GW_MAX_CONNECTIONS);
+    sim.with_controlled_op_interval(Duration::from_secs(5));
+
+    let gw_labels: Vec<NodeLabel> = (0..GATEWAYS)
+        .map(|i| NodeLabel::gateway(NETWORK_NAME, i))
+        .collect();
+    // Regular nodes are numbered after the gateways.
+    let early_labels: Vec<NodeLabel> = (GATEWAYS..GATEWAYS + EARLY_NODES)
+        .map(|i| NodeLabel::node(NETWORK_NAME, i))
+        .collect();
+    let flood_labels: Vec<NodeLabel> = (GATEWAYS + EARLY_NODES..GATEWAYS + NUM_NODES)
+        .map(|i| NodeLabel::node(NETWORK_NAME, i))
+        .collect();
+    for label in &flood_labels {
+        sim.with_node_start_delay(label.clone(), FLOOD_START);
+    }
+    sim.wait_for_join_convergence_before_ops(1.0, FLOOD_START + FLOOD_JOIN_BUDGET);
+    // One probe just before the flood, then one every 5 s through the join
+    // budget, so the gateway ceiling is checked during the flood and not only
+    // at the end. Probes stop when the run does.
+    let probe_times: Vec<Duration> = std::iter::once(PRE_FLOOD_PROBE)
+        .chain(
+            std::iter::successors(Some(FLOOD_START), |t| Some(*t + PROBE_INTERVAL))
+                .take_while(|t| *t <= FLOOD_START + FLOOD_JOIN_BUDGET),
+        )
+        .collect();
+    sim.with_connection_count_probes(probe_times.iter().copied());
+
+    // One operation after the barrier, so the run lasts past the flood.
+    let contract = SimOperation::create_test_contract(0x22);
+    register_crdt_contract(*contract.key().id());
+    let operations = vec![ScheduledOperation::new(
+        gw_labels[0].clone(),
+        SimOperation::Put {
+            contract,
+            state: SimOperation::create_crdt_state(1, 0x22),
+            subscribe: false,
+        },
+    )];
+
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        FLOOD_START + FLOOD_JOIN_BUDGET + Duration::from_secs(60),
+        Duration::from_secs(30),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    // End-of-run counts from each node's live Ring; every node must have one.
+    let end_count = |l: &NodeLabel| {
+        result
+            .node_connection_count(l)
+            .unwrap_or_else(|| panic!("{l} never published its Ring"))
+    };
+    let gw_conns: Vec<usize> = gw_labels.iter().map(end_count).collect();
+    let early_conns: Vec<usize> = early_labels.iter().map(end_count).collect();
+    let flood_conns: Vec<usize> = flood_labels.iter().map(end_count).collect();
+    let flood_unjoined = flood_conns.iter().filter(|&&n| n == 0).count();
+    let flood_below_min = flood_conns
+        .iter()
+        .filter(|&&n| n < PEER_MIN_CONNECTIONS)
+        .count();
+
+    let probes = &result.connection_count_probes;
+    let pre_flood = probes
+        .iter()
+        .find(|p| p.at == PRE_FLOOD_PROBE)
+        .expect("pre-flood connection-count probe recorded");
+    let probed = |p: &freenet::dev_tool::ConnectionCountProbe, l: &NodeLabel| {
+        p.counts.get(l).copied().unwrap_or(0)
+    };
+    let pre_gw: Vec<usize> = gw_labels.iter().map(|l| probed(pre_flood, l)).collect();
+    let pre_early: Vec<usize> = early_labels.iter().map(|l| probed(pre_flood, l)).collect();
+    // A node is absent from a probe until it has started.
+    let pre_flood_started = flood_labels
+        .iter()
+        .filter(|l| pre_flood.counts.contains_key(*l))
+        .count();
+    let gw_peak: Vec<usize> = gw_labels
+        .iter()
+        .map(|l| probes.iter().map(|p| probed(p, l)).max().unwrap_or(0))
+        .collect();
+    let summary = format!(
+        "pre_flood: gw={pre_gw:?} early={pre_early:?} flood_started={pre_flood_started}; \
+         gw_peak={gw_peak:?} over {} probes; end: gw_conns={gw_conns:?} \
+         early_conns={early_conns:?} flood_conns={flood_conns:?} \
+         flood_unjoined={flood_unjoined} flood_below_min={flood_below_min}",
+        probes.len()
+    );
+    tracing::info!(%summary, "join flood result");
+
+    let convergence = result
+        .join_convergence
+        .as_ref()
+        .expect("join convergence recorded");
+    // Premise: the probes cover the whole flood, from just before it until
+    // every peer had joined (the barrier starts after the operations client's
+    // 3 s warmup) or the budget ran out. The run, and the probes, end about
+    // 35 s after that, so a faster join records fewer probes.
+    let joined_at =
+        (Duration::from_secs(3) + convergence.waited).min(FLOOD_START + FLOOD_JOIN_BUDGET);
+    let recorded: Vec<Duration> = probes.iter().map(|p| p.at).collect();
+    let missing: Vec<&Duration> = probe_times
+        .iter()
+        .filter(|t| **t <= joined_at && !recorded.contains(t))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "premise: probes up to {joined_at:?} must be recorded, missing {missing:?}; {summary}"
+    );
+    // Premises, checked at t = 59 s, just before the flood starts: no flood
+    // peer has started yet, every early peer has joined, and every gateway
+    // is already at its accept cap, so the flood arrives at full gateways.
+    assert_eq!(
+        pre_flood_started, 0,
+        "premise: the flood start delay must hold every flood peer back; {summary}"
+    );
+    assert!(
+        pre_early.iter().all(|&n| n > 0),
+        "premise: every early peer must have joined before the flood; {summary}"
+    );
+    assert!(
+        pre_gw.iter().all(|&n| n >= GW_ACCEPT_CAP),
+        "premise: every gateway must be at its accept cap {GW_ACCEPT_CAP} before the \
+         flood; {summary}"
+    );
+
+    // The gateways never pass their hard ceiling, however many join at once.
+    assert!(
+        gw_peak
+            .iter()
+            .chain(&gw_conns)
+            .all(|&n| n <= GW_HARD_CEILING),
+        "a gateway exceeded max_connections {GW_MAX_CONNECTIONS} plus the lattice slack \
+         {LATTICE_OVERMAX_SLACK} under the flood; {summary}"
+    );
+    // Every flooding peer gets in, within the budget.
+    assert!(
+        convergence.reached,
+        "only {}/{} peers joined within {FLOOD_JOIN_BUDGET:?} of the flood (waited={:?}); \
+         {summary}",
+        convergence.joined, convergence.target, convergence.waited,
+    );
+    assert_eq!(
+        flood_unjoined, 0,
+        "every flooding peer must hold a ring connection; {summary}"
+    );
+    // Joining is not enough: at least 90% of the flood must reach
+    // min_connections (testing.md, "Simulation Test Realism").
+    assert!(
+        flood_below_min * 10 <= FLOOD_NODES,
+        "{flood_below_min}/{FLOOD_NODES} flooding peers stayed below min_connections \
+         {PEER_MIN_CONNECTIONS}; {summary}"
+    );
+    // The flood does not strip the peers that were already there.
+    assert!(
+        early_conns.iter().all(|&n| n > 0),
+        "an early peer lost all its connections during the flood; {summary}"
+    );
+    assert!(
+        gw_conns.iter().all(|&n| n > 0),
+        "a gateway lost all its connections during the flood; {summary}"
+    );
+}
+
+// =============================================================================
 // Connection Growth Stall Regression Test (PRs #3408, #3398, #3396, #3380)
 // =============================================================================
 

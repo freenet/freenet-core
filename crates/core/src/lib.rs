@@ -338,7 +338,8 @@ pub mod dev_tool {
     pub use node::testing_impl::SimNat;
     #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
     pub use node::testing_impl::{
-        ControlledSimulationResult, TurmoilConfig, TurmoilResult, run_turmoil_simulation,
+        ConnectionCountProbe, ControlledSimulationResult, TurmoilConfig, TurmoilResult,
+        run_turmoil_simulation,
     };
     pub use node::{
         InitPeerNode, NetworkStats, NodeConfig, PeerId,
