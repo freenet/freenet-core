@@ -250,13 +250,19 @@ redirect_hosts() {
   # for these names are commented out; teardown restores the original file.
   pre="$(names_ours < "$HOSTS_FILE")"
   [ -z "$pre" ] || log "existing hosts entries for redirected names (disabled for the rehearsal): $pre"
-  { for h in "${MOCK_HOSTS[@]}"; do
-      printf '127.0.0.1 %s %s\n' "$h" "$HOSTS_MARK"
-      [ "$with_v6" = 1 ] && printf '::1 %s %s\n' "$h" "$HOSTS_MARK"
+  # No inline comment on an address line: macOS parses a trailing
+  # "# text" as an alias and then ignores the IPv4 entry, so github.com
+  # resolved to ::1 (the mock) and to the real GitHub over IPv4, and Happy
+  # Eyeballs picked either. The block is delimited by comment lines instead.
+  { printf '%s BEGIN\n' "$HOSTS_MARK"
+    for h in "${MOCK_HOSTS[@]}"; do
+      printf '127.0.0.1 %s\n' "$h"
+      [ "$with_v6" = 1 ] && printf '::1 %s\n' "$h"
     done
     for h in "${BLACKHOLE_HOSTS[@]}"; do
-      printf '127.0.0.1 %s %s\n::1 %s %s\n' "$h" "$HOSTS_MARK" "$h" "$HOSTS_MARK"
+      printf '127.0.0.1 %s\n::1 %s\n' "$h" "$h"
     done
+    printf '%s END\n' "$HOSTS_MARK"
     awk -v names=" ${MOCK_HOSTS[*]} ${BLACKHOLE_HOSTS[*]} " -v mark="$HOSTS_MARK" '
       /^[[:space:]]*#/ { print; next }
       { hit = 0
@@ -267,7 +273,20 @@ redirect_hosts() {
   flush_dns
   log "hosts redirect in place for ${MOCK_HOSTS[*]} (IPv6: $with_v6); blackholed: ${BLACKHOLE_HOSTS[*]}"
   if [ "$OS" = macos ]; then
-    log "resolver view of github.com: $(dscacheutil -q host -a name github.com 2>&1 | tr '\n' ' ')"
+    # The node must get loopback for every family; a real address in either
+    # one lets a connection race reach the real GitHub.
+    local i view bad=""
+    for h in "${MOCK_HOSTS[@]}" "${BLACKHOLE_HOSTS[@]}"; do
+      for i in $(seq 1 10); do
+        view="$(dscacheutil -q host -a name "$h" 2>&1)"
+        bad="$(printf '%s\n' "$view" | awk '/^ip(v6)?_address:/ && $2 != "127.0.0.1" && $2 != "::1"')"
+        [ -z "$bad" ] && [[ "$view" == *"ip_address: 127.0.0.1"* ]] && break
+        flush_dns; sleep 1
+      done
+      [ -z "$bad" ] && [[ "$view" == *"ip_address: 127.0.0.1"* ]] \
+        || fail "resolver does not map $h to loopback only: $(printf '%s' "$view" | tr '\n' ' ')"
+    done
+    log "resolver maps every redirected name to loopback only"
   fi
 }
 
@@ -278,7 +297,13 @@ restore_hosts() {
   fi
   if grep -qF "$HOSTS_MARK" "$HOSTS_FILE"; then
     local tmp="$REHEARSAL_DIR/hosts.clean"
-    grep -vF "$HOSTS_MARK" "$HOSTS_FILE" > "$tmp"
+    awk -v mark="$HOSTS_MARK" '
+      $0 == mark " BEGIN" { skip = 1; next }
+      $0 == mark " END" { skip = 0; next }
+      skip { next }
+      index($0, " " mark) && substr($0, 1, 1) == "#" {
+        line = substr($0, 2); sub(" " mark "$", "", line); print line; next }
+      { print }' "$HOSTS_FILE" > "$tmp"
     $SUDO cp "$tmp" "$HOSTS_FILE"
   fi
   flush_dns
