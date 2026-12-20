@@ -105,7 +105,7 @@ use crate::util::time_source::{DynTimeSource, InstantTimeSrc, TimeSource};
 mod native_grants;
 
 pub(crate) use native_grants::{
-    GrantToken, GrantTokenHash, MAX_NATIVE_GRANTS, sanitize_client_name,
+    GrantToken, GrantTokenHash, MAX_NATIVE_GRANTS, is_extension_origin, sanitize_client_name,
 };
 
 /// Apps one delegate can be bound to. Above this a new binding is not recorded

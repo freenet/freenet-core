@@ -26,6 +26,51 @@
 //! separate `approve_id`. Both are redacted from the request trace span
 //! ([`make_request_span`]).
 //!
+//! # Browser extensions (#6861)
+//!
+//! A browser extension cannot use the native routes: a browser always sends
+//! `Origin` (and `Sec-Fetch-*`) on its requests, and cannot set an
+//! `Authorization` header on a WebSocket. It uses a parallel pair of routes
+//! instead, `POST /v1/app-grants/extension-request` and
+//! `GET /v1/app-grants/extension-request/<request_id>`, with the same body,
+//! answers and approval page as the native ones. They accept only a request
+//! whose `Origin` is exactly one extension's origin (`chrome-extension://<id>`
+//! or `moz-extension://<uuid>`, see `is_extension_origin`), and answer CORS
+//! preflights and responses for that origin alone. The grant records that
+//! origin; the approval page shows it next to the app, and the Apps and
+//! permissions page lists and revokes it like a native grant. Both kinds share
+//! [`MAX_NATIVE_GRANTS`] and the pending-request and poll caps, and one
+//! extension origin may have at most [`MAX_PENDING_PER_ORIGIN`] requests
+//! waiting for the user and [`MAX_POLLS_PER_ORIGIN`] polls open, so one
+//! extension the user never approved cannot take every slot.
+//!
+//! The extension should open `approve_url` as a new top-level tab of its own
+//! (`chrome.tabs.create` / `browser.tabs.create`), which the browser reports
+//! as a direct navigation. A link or `window.open` from the extension's page
+//! is reported as a cross-site load, which the approval page refuses like any
+//! other site's.
+//!
+//! On the WebSocket the extension presents the token as the subprotocol
+//! `freenet-grant.<token>` (`new WebSocket(url, ["freenet-grant." + token])`),
+//! which the node echoes. An upgrade with an extension `Origin` is accepted
+//! only when that subprotocol names a stored grant bound to exactly that
+//! origin, on a local connection with a loopback `Host` and no forwarding
+//! headers, on a node that is not hosted; anything else is refused with 403
+//! (503 when the store cannot be read) before the upgrade. A token in the
+//! query string or the `Authorization` header is refused on such an upgrade,
+//! and an extension grant is never honoured without its origin (nor a native
+//! grant with one). The connection then gets `MessageOrigin::WebApp(<app>)`,
+//! exactly as a native grant does.
+//!
+//! The origin binding is a consent gate, not isolation between extensions.
+//! The browser sets `Origin`, so web pages cannot forge it, but an extension
+//! allowed to rewrite request headers could send another extension's origin;
+//! it would still need that extension's token, which only the approved
+//! extension received. Any program on the machine can send any `Origin`, which
+//! is the same-user limit described below. The approval defends against web
+//! content and other extensions acting without the user's consent, and gives
+//! the user a visible, revocable record.
+//!
 //! # What a polling client sees
 //!
 //! - `202 {"status":"pending"}`: the user has not answered yet; poll again.
@@ -64,6 +109,8 @@
 //! - Request and poll: loopback peer and loopback `Host`; no `Origin` and no
 //!   `Sec-Fetch-*` header, so a browser (or web content) cannot call them;
 //!   refused on a hosted node and when any forwarding header is present.
+//!   The extension request and poll routes have the same gates, except that
+//!   they require an extension `Origin` instead (see above).
 //! - Approval page and approve POST: loopback peer and loopback `Host` (so a
 //!   DNS-rebound page is refused), no forwarding headers, not hosted. The page
 //!   is refused when the browser says it was requested by another site or not
@@ -72,9 +119,11 @@
 //!   page. The page may not be framed.
 //! - The Apps and permissions list and revoke routes use the same loopback
 //!   gate, so the list is shown exactly where Revoke works.
-//! - On the WebSocket, a grant token is honoured only from the `Authorization`
-//!   header, only for a connection classified as local, only with a loopback
-//!   `Host`, and not when the upgrade request carries forwarding headers.
+//! - On the WebSocket, a native grant token is honoured only from the
+//!   `Authorization` header (an extension's only from the grant subprotocol,
+//!   and only with its own `Origin`), only for a connection classified as
+//!   local, only with a loopback `Host`, and not when the upgrade request
+//!   carries forwarding headers.
 //! - These routes sit behind the same router layers as the rest of the client
 //!   API (the LAN source filter on a non-loopback bind, and the `Host` checks),
 //!   and add their own loopback checks on top.
@@ -165,7 +214,7 @@ use super::permission_prompts::{
 use crate::client_events::AuthToken;
 use crate::contract::delegate_capabilities::{
     AppIdentity, DelegateCapabilities, GrantToken, GrantTokenHash, MAX_NATIVE_GRANTS,
-    sanitize_client_name,
+    is_extension_origin, sanitize_client_name,
 };
 
 /// How long a request stays answerable, and how long an answer stays
@@ -183,6 +232,18 @@ const MAX_PENDING_REQUESTS: usize = 16;
 /// Polls held open at once.
 const MAX_CONCURRENT_POLLS: usize = 32;
 
+/// Requests one browser extension origin may have waiting at once, so a single
+/// extension cannot take every [`MAX_PENDING_REQUESTS`] slot.
+const MAX_PENDING_PER_ORIGIN: usize = 2;
+
+/// Polls one browser extension origin may hold open at once, so a single
+/// extension cannot take every [`MAX_CONCURRENT_POLLS`] slot and keep other
+/// clients from collecting their answers.
+const MAX_POLLS_PER_ORIGIN: usize = 2;
+
+/// How long a browser may cache a preflight answer for the extension routes.
+const PREFLIGHT_MAX_AGE_SECS: u64 = 600;
+
 /// The Allow button is enabled only after this delay, so a click aimed at
 /// something else the moment the page opens does not land on it.
 const ALLOW_DELAY_MS: u64 = 1500;
@@ -193,13 +254,19 @@ const GRANT_LIMIT: &str = "grant_limit";
 
 const ROUTE_REQUEST: &str = "/v1/app-grants/request";
 const ROUTE_POLL: &str = "/v1/app-grants/request/{request_id}";
+const ROUTE_EXT_REQUEST: &str = "/v1/app-grants/extension-request";
+const ROUTE_EXT_POLL: &str = "/v1/app-grants/extension-request/{request_id}";
 const ROUTE_APPROVE: &str = "/v1/app-grants/approve/{approve_id}";
 const ROUTE_LIST: &str = "/permission/native-grants";
 const ROUTE_REVOKE: &str = "/permission/native-grants/revoke";
 
 /// Path prefixes whose next segment is a capability (`request_id` collects a
 /// token; `approve_id` names the approval page) and must not be logged.
-const REDACTED_PATH_PREFIXES: [&str; 2] = ["/v1/app-grants/request/", "/v1/app-grants/approve/"];
+const REDACTED_PATH_PREFIXES: [&str; 3] = [
+    "/v1/app-grants/request/",
+    "/v1/app-grants/extension-request/",
+    "/v1/app-grants/approve/",
+];
 
 /// Per-node state for native app grants: requests awaiting the user, and the
 /// live connections opened with each grant (so revocation can close them).
@@ -224,6 +291,10 @@ struct Inner {
     live: Mutex<HashMap<GrantTokenHash, Vec<(u64, CancellationToken)>>>,
     next_live_id: AtomicU64,
     polls: AtomicUsize,
+    /// Open polls per browser extension origin, at most
+    /// [`MAX_POLLS_PER_ORIGIN`] each; an entry is removed when its count
+    /// drops to zero, so the map holds at most [`MAX_CONCURRENT_POLLS`].
+    extension_polls: Mutex<HashMap<String, usize>>,
     /// Test hook: when set, the next `resolve_connection` waits on it between
     /// registering the connection and reading the store, so a test can act in
     /// that window deterministically.
@@ -235,6 +306,10 @@ struct PendingRequest {
     approve_id: String,
     app: ContractInstanceId,
     client_name: String,
+    /// The browser extension origin that made the request (#6861), or `None`
+    /// for a native client. Only a poll from the same origin (or, for `None`,
+    /// a native poll) sees the request, and the grant is bound to it.
+    extension_origin: Option<String>,
     /// Creation + [`REQUEST_TTL`]; moved to answer + [`REQUEST_TTL`] when the
     /// user answers.
     expires: Instant,
@@ -348,6 +423,7 @@ impl AppGrantState {
             live: Mutex::new(HashMap::new()),
             next_live_id: AtomicU64::new(0),
             polls: AtomicUsize::new(0),
+            extension_polls: Mutex::new(HashMap::new()),
             #[cfg(test)]
             read_gate: Mutex::new(None),
         }))
@@ -389,6 +465,25 @@ impl AppGrantState {
     /// read misses the row or the revocation sees the registration: a
     /// connection cannot slip between the two and outlive its grant.
     pub(crate) async fn resolve_connection(&self, token: &AuthToken) -> GrantLookup {
+        self.resolve_bound(token, None).await
+    }
+
+    /// [`Self::resolve_connection`] for an upgrade carrying a browser
+    /// extension's `Origin` (#6861): only a grant bound to exactly that origin
+    /// resolves.
+    pub(crate) async fn resolve_extension_connection(
+        &self,
+        token: &AuthToken,
+        origin: &str,
+    ) -> GrantLookup {
+        self.resolve_bound(token, Some(origin)).await
+    }
+
+    /// A grant resolves only when its origin binding equals `origin`: a
+    /// native grant (`None`) for an upgrade with no extension origin, an
+    /// extension grant for exactly its own origin. Anything else is
+    /// [`GrantLookup::NotFound`], as if the grant did not exist.
+    async fn resolve_bound(&self, token: &AuthToken, origin: Option<&str>) -> GrantLookup {
         let Some(caps) = self.capabilities() else {
             return GrantLookup::Unavailable;
         };
@@ -404,7 +499,10 @@ impl AppGrantState {
         }
         // The read, and the hourly last-used refresh it may do, off the
         // async workers.
-        match off_thread(move || caps.native_grant_for(hash)).await {
+        // The binding is checked inside the read, so a refused presentation
+        // is not recorded as a use.
+        let origin = origin.map(str::to_string);
+        match off_thread(move || caps.native_grant_bound_to(hash, origin.as_deref())).await {
             Some(Ok(Some(grant))) => match grant.app {
                 AppIdentity::WebApp(contract_id) => {
                     // The client demonstrably holds the token: stop offering it
@@ -587,6 +685,18 @@ pub(super) fn routes() -> Router {
         .route(ROUTE_REQUEST, post(create_request).layer(refused()))
         .route(ROUTE_POLL, get(poll_request).layer(refused()))
         .route(
+            ROUTE_EXT_REQUEST,
+            post(create_extension_request)
+                .options(extension_preflight)
+                .layer(refused()),
+        )
+        .route(
+            ROUTE_EXT_POLL,
+            get(poll_extension_request)
+                .options(extension_preflight)
+                .layer(refused()),
+        )
+        .route(
             ROUTE_APPROVE,
             get(approve_page).post(approve_submit).layer(refused()),
         )
@@ -661,7 +771,8 @@ pub(crate) fn has_forwarding_headers(headers: &HeaderMap) -> bool {
 /// Whether a WebSocket upgrade's headers allow honouring a grant token on it:
 /// no forwarding headers and a loopback `Host`, the same header checks as the
 /// grant's own HTTP routes. The caller separately requires a local connection
-/// scope and a header (not query) token.
+/// scope and a header (not query) token, or for a browser extension the grant
+/// subprotocol.
 pub(crate) fn upgrade_may_use_grant(headers: &HeaderMap) -> bool {
     !has_forwarding_headers(headers) && host_is_loopback(headers)
 }
@@ -761,6 +872,91 @@ fn native_client_gate(
     None
 }
 
+/// Gate for the extension request and poll routes (#6861): the same local
+/// gate, plus an `Origin` that is exactly one browser extension's origin.
+/// Returns that origin, or the refusal to send (without CORS headers, so the
+/// caller's page cannot read it).
+fn extension_client_gate(
+    connect_info: Option<&Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+) -> Result<String, Box<Response>> {
+    if let Some(refusal) = local_gate(connect_info, headers) {
+        return Err(Box::new(refusal));
+    }
+    match headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|o| o.to_str().ok())
+    {
+        Some(origin) if is_extension_origin(origin) => Ok(origin.to_string()),
+        _ => Err(Box::new(refuse(
+            StatusCode::FORBIDDEN,
+            "this endpoint is for browser extensions; it needs an extension Origin",
+        ))),
+    }
+}
+
+/// Let the extension that passed [`extension_client_gate`], and only it, read
+/// the response.
+fn with_cors(mut response: Response, origin: &str) -> Response {
+    let headers = response.headers_mut();
+    if let Ok(value) = axum::http::HeaderValue::from_str(origin) {
+        headers.insert(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    }
+    headers.append(
+        axum::http::header::VARY,
+        axum::http::HeaderValue::from_static("Origin"),
+    );
+    response
+}
+
+/// CORS preflight for the extension routes: allowed only for a request that
+/// passes [`extension_client_gate`], and only for the methods and header the
+/// routes use. Answers a Private Network Access preflight too, since the node
+/// is on loopback.
+async fn extension_preflight(
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+) -> Response {
+    let origin = match extension_client_gate(connect_info.as_ref(), &headers) {
+        Ok(origin) => origin,
+        Err(r) => return *r,
+    };
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    if !header("access-control-request-method").is_some_and(|m| m == "GET" || m == "POST") {
+        return refuse(StatusCode::FORBIDDEN, "method not allowed");
+    }
+    let only_content_type = headers
+        .get_all("access-control-request-headers")
+        .iter()
+        .all(|v| {
+            v.to_str().is_ok_and(|h| {
+                h.split(',')
+                    .map(str::trim)
+                    .all(|n| n.is_empty() || n.eq_ignore_ascii_case("content-type"))
+            })
+        });
+    if !only_content_type {
+        return refuse(StatusCode::FORBIDDEN, "header not allowed");
+    }
+    let mut response = (
+        StatusCode::NO_CONTENT,
+        [
+            ("Access-Control-Allow-Methods", "GET, POST".to_string()),
+            ("Access-Control-Allow-Headers", "content-type".to_string()),
+            ("Access-Control-Max-Age", PREFLIGHT_MAX_AGE_SECS.to_string()),
+            ("Cache-Control", "no-store".to_string()),
+        ],
+    )
+        .into_response();
+    if header("access-control-request-private-network").is_some_and(|v| v == "true") {
+        response.headers_mut().insert(
+            "access-control-allow-private-network",
+            axum::http::HeaderValue::from_static("true"),
+        );
+    }
+    with_cors(response, &origin)
+}
+
 /// The approval page is meant to be opened directly, as a top-level page,
 /// from the program that asked. Refuse a load the browser reports as coming
 /// from another site or as a subresource/frame (which would also rotate the
@@ -817,7 +1013,34 @@ async fn create_request(
     if let Some(r) = native_client_gate(connect_info.as_ref(), &headers) {
         return r;
     }
-    let body: CreateRequest = match parse_json_body(&headers, &body) {
+    open_request(&state, &headers, &body, None).await
+}
+
+/// `POST /v1/app-grants/extension-request`: [`create_request`] for a browser
+/// extension (#6861), bound to its origin.
+async fn create_extension_request(
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Extension(state): Extension<AppGrantState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let origin = match extension_client_gate(connect_info.as_ref(), &headers) {
+        Ok(origin) => origin,
+        Err(r) => return *r,
+    };
+    let response = open_request(&state, &headers, &body, Some(origin.clone())).await;
+    with_cors(response, &origin)
+}
+
+/// Record a request after its route's gate has passed. `extension_origin` is
+/// the extension origin the gate validated, or `None` for a native client.
+async fn open_request(
+    state: &AppGrantState,
+    headers: &HeaderMap,
+    body: &[u8],
+    extension_origin: Option<String>,
+) -> Response {
+    let body: CreateRequest = match parse_json_body(headers, body) {
         Ok(b) => b,
         Err(r) => return *r,
     };
@@ -831,7 +1054,7 @@ async fn create_request(
     if at_grant_limit(Some(caps)).await {
         return grant_limit_response();
     }
-    let Some(authority) = loopback_authority(&headers) else {
+    let Some(authority) = loopback_authority(headers) else {
         return refuse(StatusCode::BAD_REQUEST, "invalid host");
     };
     let client_name = sanitize_client_name(body.client_name.as_deref().unwrap_or(""));
@@ -847,6 +1070,21 @@ async fn create_request(
                 "too many requests are waiting for approval",
             );
         }
+        if let Some(origin) = &extension_origin {
+            let from_origin = pending
+                .values()
+                .filter(|p| {
+                    p.extension_origin.as_ref() == Some(origin)
+                        && matches!(p.outcome, Outcome::Pending)
+                })
+                .count();
+            if from_origin >= MAX_PENDING_PER_ORIGIN {
+                return refuse(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "this extension already has requests waiting for approval",
+                );
+            }
+        }
         let (changed, _) = watch::channel(());
         pending.insert(
             request_id.clone(),
@@ -854,6 +1092,7 @@ async fn create_request(
                 approve_id: approve_id.clone(),
                 app,
                 client_name,
+                extension_origin: extension_origin.clone(),
                 expires: now + REQUEST_TTL,
                 page_nonce: None,
                 outcome: Outcome::Pending,
@@ -861,7 +1100,11 @@ async fn create_request(
             },
         );
     }
-    tracing::info!(contract_id = %app, "Native app grant requested; waiting for user approval");
+    tracing::info!(
+        contract_id = %app,
+        extension = extension_origin.is_some(),
+        "Native app grant requested; waiting for user approval"
+    );
     (
         [("Cache-Control", "no-store")],
         Json(serde_json::json!({
@@ -875,6 +1118,41 @@ async fn create_request(
 
 /// Releases a poll slot on drop.
 struct PollSlot(AppGrantState);
+
+/// Releases one extension origin's poll slot on drop.
+struct ExtensionPollSlot {
+    state: AppGrantState,
+    origin: String,
+}
+
+impl ExtensionPollSlot {
+    /// Take one of `origin`'s [`MAX_POLLS_PER_ORIGIN`] slots, or `None` when
+    /// it already holds them all.
+    fn take(state: &AppGrantState, origin: &str) -> Option<Self> {
+        let mut polls = state.0.extension_polls.lock();
+        let count = polls.entry(origin.to_string()).or_default();
+        if *count >= MAX_POLLS_PER_ORIGIN {
+            return None;
+        }
+        *count += 1;
+        Some(Self {
+            state: state.clone(),
+            origin: origin.to_string(),
+        })
+    }
+}
+
+impl Drop for ExtensionPollSlot {
+    fn drop(&mut self) {
+        let mut polls = self.state.0.extension_polls.lock();
+        if let Some(count) = polls.get_mut(&self.origin) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                polls.remove(&self.origin);
+            }
+        }
+    }
+}
 
 impl Drop for PollSlot {
     fn drop(&mut self) {
@@ -892,6 +1170,7 @@ enum PollStep {
         token: GrantToken,
         app: ContractInstanceId,
         client_name: String,
+        extension_origin: Option<String>,
     },
     Approved(ContractInstanceId, GrantToken),
     Denied,
@@ -903,11 +1182,17 @@ enum PollStep {
 fn poll_step(
     pending: &mut HashMap<String, PendingRequest>,
     request_id: &str,
+    origin: Option<&str>,
     waited_after_failure: bool,
 ) -> PollStep {
     let Some(p) = pending.get_mut(request_id) else {
         return PollStep::Unknown;
     };
+    // A request is seen only through the route kind, and from the extension
+    // origin, that made it.
+    if p.extension_origin.as_deref() != origin {
+        return PollStep::Unknown;
+    }
     match &mut p.outcome {
         Outcome::Pending => PollStep::Wait(p.changed.subscribe()),
         // Kept until expiry, so a lost response can be collected again.
@@ -932,6 +1217,7 @@ fn poll_step(
                 token: token.clone(),
                 app: p.app,
                 client_name: p.client_name.clone(),
+                extension_origin: p.extension_origin.clone(),
             }
         }
     }
@@ -945,6 +1231,7 @@ fn store_grant(
     token_hash: GrantTokenHash,
     app: ContractInstanceId,
     client_name: &str,
+    extension_origin: Option<&str>,
 ) -> Result<(), StoreFailure> {
     let attempt = || -> anyhow::Result<bool> {
         if caps.has_native_grant(token_hash)? {
@@ -953,7 +1240,12 @@ fn store_grant(
         if caps.native_grant_count()? >= MAX_NATIVE_GRANTS {
             return Ok(false);
         }
-        caps.create_native_grant(token_hash, AppIdentity::WebApp(app), client_name)
+        caps.create_grant_bound_to(
+            token_hash,
+            AppIdentity::WebApp(app),
+            client_name,
+            extension_origin,
+        )
     };
     match attempt() {
         Ok(true) => Ok(()),
@@ -974,6 +1266,41 @@ async fn poll_request(
     if let Some(r) = native_client_gate(connect_info.as_ref(), &headers) {
         return r;
     }
+    poll(&state, &request_id, None).await
+}
+
+/// `GET /v1/app-grants/extension-request/<request_id>`: [`poll_request`] for
+/// a browser extension (#6861). Sees only requests made from the same origin.
+async fn poll_extension_request(
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Extension(state): Extension<AppGrantState>,
+    headers: HeaderMap,
+    Path(request_id): Path<String>,
+) -> Response {
+    let origin = match extension_client_gate(connect_info.as_ref(), &headers) {
+        Ok(origin) => origin,
+        Err(r) => return *r,
+    };
+    let response = poll(&state, &request_id, Some(&origin)).await;
+    with_cors(response, &origin)
+}
+
+/// Long-poll a request after its route's gate has passed.
+async fn poll(state: &AppGrantState, request_id: &str, origin: Option<&str>) -> Response {
+    // Taken before the shared slot, so an extension at its own limit never
+    // holds a shared one.
+    let _origin_slot = match origin {
+        Some(origin) => match ExtensionPollSlot::take(state, origin) {
+            Some(slot) => Some(slot),
+            None => {
+                return refuse(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "this extension already has polls open",
+                );
+            }
+        },
+        None => None,
+    };
     if state.0.polls.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_POLLS {
         state.0.polls.fetch_sub(1, Ordering::AcqRel);
         return refuse(StatusCode::TOO_MANY_REQUESTS, "too many polls");
@@ -985,7 +1312,7 @@ async fn poll_request(
         let step = {
             let mut pending = state.0.pending.lock();
             sweep_expired(&mut pending, Instant::now());
-            poll_step(&mut pending, &request_id, waited_after_failure)
+            poll_step(&mut pending, request_id, origin, waited_after_failure)
         };
         match step {
             PollStep::Unknown => {
@@ -1024,8 +1351,17 @@ async fn poll_request(
                 token,
                 app,
                 client_name,
+                extension_origin,
             } => {
-                return store_and_answer(&state, &request_id, token, app, client_name).await;
+                return store_and_answer(
+                    state,
+                    request_id,
+                    token,
+                    app,
+                    client_name,
+                    extension_origin,
+                )
+                .await;
             }
         }
     }
@@ -1116,6 +1452,7 @@ async fn store_task(
     token: GrantToken,
     app: ContractInstanceId,
     client_name: String,
+    extension_origin: Option<String>,
 ) -> Option<Result<(), StoreFailure>> {
     let mut guard = StoringGuard {
         state: state.clone(),
@@ -1124,9 +1461,11 @@ async fn store_task(
     };
     let hash = token.hash();
     let result = match state.capabilities() {
-        Some(caps) => off_thread(move || store_grant(&caps, hash, app, &client_name))
-            .await
-            .unwrap_or(Err(StoreFailure::Failed)),
+        Some(caps) => off_thread(move || {
+            store_grant(&caps, hash, app, &client_name, extension_origin.as_deref())
+        })
+        .await
+        .unwrap_or(Err(StoreFailure::Failed)),
         None => Err(StoreFailure::Failed),
     };
     let still_offered = record_store_result(&state, &request_id, result);
@@ -1166,6 +1505,7 @@ async fn store_and_answer(
     token: GrantToken,
     app: ContractInstanceId,
     client_name: String,
+    extension_origin: Option<String>,
 ) -> Response {
     // Not registered with the task monitor, for the same reasons as the
     // revocation task: short (one store write plus bookkeeping), awaited right
@@ -1176,6 +1516,7 @@ async fn store_and_answer(
         token.clone(),
         app,
         client_name,
+        extension_origin,
     ));
     match task.await {
         Ok(Some(Ok(()))) => approved_response(app, &token),
@@ -1254,7 +1595,7 @@ async fn approve_page(
         );
     }
     let nonce = random_id();
-    let (app, client_name) = {
+    let (app, client_name, extension_origin) = {
         let mut pending = state.0.pending.lock();
         sweep_expired(&mut pending, Instant::now());
         let Some(p) = pending
@@ -1273,9 +1614,25 @@ async fn approve_page(
             return (page_headers(&random_id()), ()).into_response();
         }
         p.page_nonce = Some(nonce.clone());
-        (p.app, p.client_name.clone())
+        (p.app, p.client_name.clone(), p.extension_origin.clone())
     };
-    let client_line = if client_name.is_empty() {
+    let client_line = if let Some(origin) = extension_origin {
+        // The origin is the browser's, validated by `is_extension_origin`
+        // (escaped all the same); the name is the extension's own claim.
+        let name = if client_name.is_empty() {
+            "It did not name itself.".to_string()
+        } else {
+            format!(
+                "It calls itself <q><bdi>{}</bdi></q>; Freenet has not verified this name.",
+                html_escape(&client_name)
+            )
+        };
+        format!(
+            "The program is the browser extension <span class=\"app\">{}</span>. {name} \
+             Check that this is the extension you just asked to connect.",
+            html_escape(&origin)
+        )
+    } else if client_name.is_empty() {
         "The program did not name itself.".to_string()
     } else {
         // `<bdi>` isolates the name's text direction from the sentence around
@@ -1394,6 +1751,7 @@ async fn list_native_grants(
                         "client_name": g.client_name,
                         "created_at_ms": g.created_at_ms,
                         "last_used_at_ms": g.last_used_at_ms,
+                        "extension_origin": g.extension_origin,
                     }),
                     // A row this build cannot read: listed, so it can be
                     // revoked by its id (the table key).
