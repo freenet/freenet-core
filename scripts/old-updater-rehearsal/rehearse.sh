@@ -234,11 +234,13 @@ untrust_ca() {
       fi ;;
     windows)
       bounded 30 certutil.exe -delstore Root "$CA_CN" >/dev/null 2>&1 || true
-      if bounded 30 certutil.exe -store Root "$CA_CN" >/dev/null 2>&1; then
-        printf '::warning::throwaway CA is still in the Root store\n' >&2
-      else
-        log "throwaway CA removed from the Root store"
-      fi ;;
+      local rc=0
+      bounded 30 certutil.exe -store Root "$CA_CN" >/dev/null 2>&1 || rc=$?
+      case "$rc" in
+        0) printf '::warning::throwaway CA is still in the Root store\n' >&2 ;;
+        124) printf '::warning::could not verify the throwaway CA was removed (certutil timed out)\n' >&2 ;;
+        *) log "throwaway CA removed from the Root store" ;;
+      esac ;;
   esac
 }
 
@@ -506,16 +508,27 @@ stop_service() {
   # The hosts file and CA are restored next; a node still running then could
   # update from the real GitHub or send telemetry. Make sure none is left,
   # including one a supervisor respawns after the first kill.
-  local attempt left
+  local attempt left killed=0
   for attempt in 1 2 3; do
     left="$(node_pids | tr '\n' ' ')"
-    [ -n "${left// /}" ] || { [ $attempt = 1 ] || log "teardown: no node process left"; return 0; }
+    [ -n "${left// /}" ] || break
     log "teardown: node process(es) still running ($left); killing (attempt $attempt)"
     kill_nodes
+    killed=1
     sleep 2
   done
-  left="$(node_pids | tr '\n' ' ')"
-  [ -z "${left// /}" ] || printf '::warning::node process(es) still running after teardown: %s\n' "$left" >&2
+  # A supervisor still loaded (uninstall timed out) restarts after its throttle
+  # (launchd: 10 s), so after any kill, look again past that.
+  if [ $killed = 1 ]; then
+    sleep 12
+    left="$(node_pids | tr '\n' ' ')"
+    if [ -n "${left// /}" ]; then
+      kill_nodes
+      printf '::warning::node process(es) respawned after teardown and were killed again: %s\n' "$left" >&2
+    else
+      log "teardown: no node process left"
+    fi
+  fi
 }
 
 marker_field() {
@@ -612,26 +625,9 @@ cmd_run() {
   # and before the archive was first downloaded count; the updated binary
   # makes its own later checks with the same user agent.
   local node_checks
-  # Arguments carry no leading slash: Git Bash would rewrite "/freenet/..." into
-  # a Windows filesystem path on its way to the native python.exe.
-  node_checks="$("$PY" - "$REHEARSAL_DIR/requests.jsonl" "$(cat "$REHEARSAL_DIR/requests.at-start")" \
-    "$TARGET_TAG" "$(archive_name)" <<'PY'
-import json, sys
-path, start, tag, name = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
-archive = f"/freenet/freenet-core/releases/download/{tag}/{name}"
-rows = []
-with open(path, encoding="utf-8") as f:
-    for i, line in enumerate(f):
-        if i >= start and line.strip():
-            rows.append(json.loads(line))
-first_archive = min((r["t"] for r in rows if r["path"] == archive and r["status"] == 200), default=None)
-print(0 if first_archive is None else sum(
-    1 for r in rows
-    if r["path"] == "/freenet/freenet-core/releases/latest"
-    and not r.get("ua", "").startswith("curl/")
-    and r["t"] < first_archive))
-PY
-)"
+  node_checks="$("$PY" -I "$SCRIPT_DIR/count_node_checks.py" "$REHEARSAL_DIR/requests.jsonl" \
+    "$(cat "$REHEARSAL_DIR/requests.at-start")" "$TARGET_TAG" "$(archive_name)")" \
+    || fail "could not read the mock's request log"
   [ "${node_checks:-0}" -gt 0 ] || fail "the old node's update check never reached the mock before the download"
   log "old node update checks answered by the mock before the download: $node_checks"
   mock_served SHA256SUMS.txt && mock_served "$(archive_name)" || fail "the mock did not serve SHA256SUMS.txt and $(archive_name): the update did not come through it"
