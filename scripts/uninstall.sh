@@ -62,6 +62,45 @@ has_cmd() {
     command -v "$1" >/dev/null 2>&1
 }
 
+# The system-wide unit that `freenet service install --system` writes.
+SYSTEM_UNIT=/etc/systemd/system/freenet.service
+
+# Print the start of a command that runs the freenet binary under sudo:
+# `sudo <absolute path>`. A bare `sudo freenet` fails with "command not
+# found", because sudo's secure_path does not include ~/.local/bin, where
+# install.sh puts the binary. Prefer the binary the system unit runs (its
+# ExecStart), then an absolute `freenet` on PATH, else the bare name.
+sudo_freenet_cmd() {
+    fn_bin=""
+    if [ -r "$SYSTEM_UNIT" ]; then
+        fn_bin=$(sed -n 's/^ExecStart=\([^[:space:]]*\).*/\1/p' "$SYSTEM_UNIT" | head -n 1)
+    fi
+    case "$fn_bin" in
+        /*) ;;
+        *) fn_bin=$(command -v freenet 2>/dev/null || true) ;;
+    esac
+    case "$fn_bin" in
+        /*) ;;
+        *) fn_bin=freenet ;;
+    esac
+    # Quote the path when a shell would split or expand it.
+    case "$fn_bin" in
+        *[!A-Za-z0-9_./+-]*)
+            printf "sudo '%s'\n" "$(printf '%s' "$fn_bin" | sed "s/'/'\\\\''/g")"
+            ;;
+        *)
+            printf 'sudo %s\n' "$fn_bin"
+            ;;
+    esac
+}
+
+# scripts/test-uninstall-sh.sh sources this file with
+# FREENET_UNINSTALL_SH_LIB=1 to unit-test the helpers above; stop here
+# without touching anything.
+if [ "${FREENET_UNINSTALL_SH_LIB:-0}" = "1" ]; then
+    return 0
+fi
+
 # --- Safety guards --------------------------------------------------------
 #
 # Everything we remove is expressed as "${HOME}/..." paths. If $HOME is
@@ -79,7 +118,7 @@ target absolute system paths instead of your install."
         # cleanup, which this script is NOT designed for.
         error "HOME=${HOME} looks like a system/admin home directory. This
 uninstaller targets user-level installs only. For a system-wide install,
-use: sudo freenet service uninstall --system"
+use: $(sudo_freenet_cmd) service uninstall --system"
         ;;
 esac
 
@@ -193,10 +232,10 @@ if [ "$OS" = "linux" ]; then
         removed_service="${removed_service:-user systemd}"
     fi
     # System-wide unit - leave alone by default; needs sudo.
-    if [ -f /etc/systemd/system/freenet.service ]; then
+    if [ -f "$SYSTEM_UNIT" ]; then
         warn "A system-wide service unit exists at /etc/systemd/system/freenet.service.
        This script only manages the user-level install. Remove the system unit with:
-         sudo freenet service uninstall --system
+         $(sudo_freenet_cmd) service uninstall --system
        (or: sudo systemctl disable --now freenet && sudo rm /etc/systemd/system/freenet.service)"
     fi
 elif [ "$OS" = "macos" ]; then

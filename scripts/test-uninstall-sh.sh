@@ -358,6 +358,39 @@ else
 fi
 rm -rf "$shim"
 
+
+# -- sudo hints name the freenet binary by its absolute path --
+# `sudo freenet ...` fails with "command not found": sudo's secure_path does
+# not include ~/.local/bin, where install.sh puts the binary. The hint must
+# name the binary the system unit runs (its ExecStart), else the one on PATH.
+hint_tmp=$(mktemp -d)
+printf '[Service]\nUser=alice\nExecStart=/home/alice/.local/bin/freenet network\n' > "$hint_tmp/freenet.service"
+# shellcheck disable=SC2016
+hint_unit=$(FREENET_UNINSTALL_SH_LIB=1 sh -c '. "$1"; SYSTEM_UNIT="$2"; sudo_freenet_cmd' _ "$UNINSTALL" "$hint_tmp/freenet.service" 2>&1)
+if [ "$hint_unit" = "sudo /home/alice/.local/bin/freenet" ]; then
+    pass "sudo_freenet_cmd: uses the system unit's ExecStart binary"
+else
+    fail "sudo_freenet_cmd: uses the system unit's ExecStart binary" "got: $hint_unit"
+fi
+mkdir -p "$hint_tmp/my bin"
+printf '#!/bin/sh\n' > "$hint_tmp/my bin/freenet"
+chmod +x "$hint_tmp/my bin/freenet"
+# shellcheck disable=SC2016
+hint_path=$(PATH="$hint_tmp/my bin:$PATH" FREENET_UNINSTALL_SH_LIB=1 sh -c '. "$1"; SYSTEM_UNIT="$2"; sudo_freenet_cmd' _ "$UNINSTALL" "$hint_tmp/missing.service" 2>&1)
+if [ "$hint_path" = "sudo '$hint_tmp/my bin/freenet'" ]; then
+    pass "sudo_freenet_cmd: no unit, uses the absolute PATH binary, quoted"
+else
+    fail "sudo_freenet_cmd: no unit, uses the absolute PATH binary, quoted" "got: $hint_path"
+fi
+# End to end: the HOME=/root refusal names an absolute path, never a bare
+# `sudo freenet`. (The host's real system unit, if any, may supply the path.)
+root_hint=$(HOME=/root PATH="$hint_tmp/my bin:$PATH" sh "$UNINSTALL" 2>&1 || true)
+case "$root_hint" in
+    *"sudo freenet "*) fail "HOME=/root refusal: no bare 'sudo freenet'" "got: $root_hint" ;;
+    *"sudo /"*"service uninstall --system"*|*"sudo '/"*"service uninstall --system"*) pass "HOME=/root refusal: no bare 'sudo freenet'" ;;
+    *) fail "HOME=/root refusal: no bare 'sudo freenet'" "got: $root_hint" ;;
+esac
+rm -rf "$hint_tmp"
 # Note: the `FREENET_ALLOW_ROOT=1` escape hatch for the id==0 guard cannot
 # be tested without actually running as root (since we use /usr/bin/id by
 # absolute path, a PATH shim no longer spoofs the check). Its correctness

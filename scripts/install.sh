@@ -1148,7 +1148,8 @@ register_linux_url_handler() {
 }
 
 # Closing instructions printed at the end of every install, for the install
-# dir $1; $2 is "1" when a service started the node. The first lines say
+# dir $1; $2 is "1" when a service started the node; $4 is "system" when a
+# system service was installed, so uninstalling needs sudo. The first lines say
 # whether the service started Freenet and where the dashboard is, then the PATH fix
 # (if needed), then how to uninstall. No command line carries a trailing
 # `# ...` comment, so a pasted line runs as is (zsh does not treat `#` as a
@@ -1173,6 +1174,16 @@ print_closing_hints() {
     echo ""
     if ! check_path "$1"; then
         print_path_instructions "$1"
+    fi
+    if [ "${4:-}" = "system" ]; then
+        # A system service: without sudo, `freenet uninstall` fails with
+        # "Permission denied". Always the full path, even when `freenet` is on
+        # the user's PATH: sudo's secure_path typically excludes the install
+        # dir, so a bare `sudo freenet` fails with "command not found".
+        echo "Freenet runs as a system service, so uninstalling it needs sudo."
+        echo "To uninstall Freenet completely, run:"
+        printf '  sudo %s uninstall\n' "$(shell_word "$1/freenet")"
+        return
     fi
     echo "To uninstall Freenet completely, run:"
     printf '  %s uninstall\n' "$freenet_bin"
@@ -1376,9 +1387,12 @@ setup_service() {
                 # the non-root service user; a pure-root login has no such user
                 # and the binary refuses to run the node as root.
                 if [ -z "${SUDO_USER:-}" ]; then
+                    # Name the curl command, not a local file: someone who ran
+                    # `curl ... | sh` has no install.sh on disk.
                     warn "Running as root with no SUDO_USER set: the service must"
-                    warn "run as a non-root user. Re-run the installer as that user"
-                    warn "(e.g. 'sudo -u <user> sh install.sh') for a supervised setup."
+                    warn "run as a non-root user. Log in as that user (for example"
+                    warn "with 'su - <user>') and re-run the installer there:"
+                    warn "  curl -fsSL https://freenet.org/install.sh | sh"
                     warn_unsupervised "$bin"
                     return
                 fi
@@ -1445,6 +1459,7 @@ setup_service() {
                 # existing-install routing exists to prevent). The freshly
                 # downloaded binary is already in place at $bin and takes effect
                 # on the next restart of the existing service.
+                installed_service_mode=system
                 warn "Could not refresh the existing system service (needs sudo)."
                 warn "The updated binary is in place and takes effect on the next restart."
                 warn "To refresh the unit now, run: sudo $bin service install --system"
@@ -1540,6 +1555,10 @@ apply_linux_service_start() {
     svc_mode=$1
     bin=$2
     start_action=$3
+    # Read by main's print_closing_hints call: a system service needs
+    # `sudo <full path> uninstall`. Set before any start attempt, because the
+    # unit is installed whether or not the start below succeeds.
+    installed_service_mode=$svc_mode
 
     if [ "$start_action" = "none" ]; then
         print_service_success "$svc_mode" "$bin" "start"
@@ -1759,6 +1778,8 @@ main() {
     echo ""
     # Set to 1 by print_service_running when a service started the node.
     freenet_running=0
+    # "system" or "user" once setup_service installs a Linux service.
+    installed_service_mode=""
 
     # Set up a supervised service so the node auto-updates, UNLESS the user
     # opted out with FREENET_NO_SERVICE=1. Supervision is the default because
@@ -1856,7 +1877,7 @@ main() {
         fi
     fi
 
-    print_closing_hints "$install_dir" "$freenet_running" "$loop_hint_shown"
+    print_closing_hints "$install_dir" "$freenet_running" "$loop_hint_shown" "$installed_service_mode"
     echo ""
     echo "For more information, visit: https://freenet.org"
 }

@@ -1358,6 +1358,92 @@ case "$closing_off" in
 esac
 path_count=$(printf '%s\n' "$closing_run_off" | grep -c "is not in your PATH" || true)
 check_eq "print_closing_hints (running): PATH fix printed exactly once" "1" "$path_count"
+
+# -- print_closing_hints after a SYSTEM service: uninstall needs sudo and the full path --
+# The installer chose a system service, so a later non-root `freenet uninstall`
+# fails with "Permission denied", and a bare `sudo freenet` fails with
+# "command not found" (sudo's secure_path skips ~/.local/bin). The closing text
+# must say sudo, name the binary by its absolute path even when it is on PATH,
+# and must not tell the user to avoid sudo.
+# shellcheck disable=SC2016
+closing_sys=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" FC_TMP="$FC_TMP" sh -eu -c '
+    . "$INSTALL"
+    PATH="/usr/bin:$FC_TMP/bin:/bin"
+    print_closing_hints "$FC_TMP/bin" 1 0 system
+' 2>&1)
+case "$closing_sys" in
+    *"  sudo $FC_TMP/bin/freenet uninstall"*) pass "print_closing_hints (system): uninstall line uses sudo and the full path" ;;
+    *) fail "print_closing_hints (system): uninstall line uses sudo and the full path" "got: $closing_sys" ;;
+esac
+case "$closing_sys" in
+    *"Do NOT prefix"*) fail "print_closing_hints (system): does not forbid sudo" "got: $closing_sys" ;;
+    *) pass "print_closing_hints (system): does not forbid sudo" ;;
+esac
+# shellcheck disable=SC2016
+closing_sys_sp=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    PATH="/usr/bin:/bin"
+    print_closing_hints "/opt/My Apps" 1 0 system
+' 2>&1)
+case "$closing_sys_sp" in
+    *"  sudo '/opt/My Apps/freenet' uninstall"*) pass "print_closing_hints (system): quotes a path with spaces" ;;
+    *) fail "print_closing_hints (system): quotes a path with spaces" "got: $closing_sys_sp" ;;
+esac
+case "$closing_on" in
+    *"Do NOT prefix these commands with 'sudo'"*) pass "print_closing_hints (no system service): still warns against sudo" ;;
+    *) fail "print_closing_hints (no system service): still warns against sudo" "got: $closing_on" ;;
+esac
+
+# apply_linux_service_start records which kind of service it set up, so main
+# can pass it to print_closing_hints. It records the mode even when the start
+# fails: the unit is installed either way.
+# shellcheck disable=SC2016
+mode_sys=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    is_root() { return 0; }
+    apply_linux_service_start system /bin/false start >/dev/null 2>&1
+    printf "%s" "$installed_service_mode"
+' 2>&1)
+check_eq "apply_linux_service_start (system, start fails): records system mode" "system" "$mode_sys"
+# shellcheck disable=SC2016
+mode_sys_none=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    apply_linux_service_start system /bin/true none >/dev/null 2>&1
+    printf "%s" "$installed_service_mode"
+' 2>&1)
+check_eq "apply_linux_service_start (system, no start): records system mode" "system" "$mode_sys_none"
+# shellcheck disable=SC2016
+mode_user=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    apply_linux_service_start user /bin/true start >/dev/null 2>&1
+    printf "%s" "$installed_service_mode"
+' 2>&1)
+check_eq "apply_linux_service_start (user): records user mode" "user" "$mode_user"
+
+# -- setup_service as root with no SUDO_USER: advice must work for curl | sh --
+# Someone who ran `curl ... | sh` from a root login has no install.sh file, so
+# the hint must not tell them to run `sh install.sh`.
+# shellcheck disable=SC2016
+root_nosudo=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    unset SUDO_USER
+    os=linux
+    systemd_running() { return 0; }
+    has_system_unit() { return 1; }
+    has_user_unit() { return 1; }
+    selinux_active() { return 1; }
+    resolve_service_action() { echo system; }
+    is_root() { return 0; }
+    setup_service /root/.local/bin/freenet 0
+' 2>&1)
+case "$root_nosudo" in
+    *"sh install.sh"*) fail "setup_service (root, no SUDO_USER): no hint to run a local install.sh" "got: $root_nosudo" ;;
+    *) pass "setup_service (root, no SUDO_USER): no hint to run a local install.sh" ;;
+esac
+case "$root_nosudo" in
+    *"curl -fsSL https://freenet.org/install.sh | sh"*) pass "setup_service (root, no SUDO_USER): shows the curl | sh command to re-run" ;;
+    *) fail "setup_service (root, no SUDO_USER): shows the curl | sh command to re-run" "got: $root_nosudo" ;;
+esac
 dash_count=$(printf '%s\n' "$closing_off" | grep -c "127.0.0.1:7509" || true)
 check_eq "print_closing_hints (not running): dashboard URL printed exactly once" "1" "$dash_count"
 case "$closing_on" in
