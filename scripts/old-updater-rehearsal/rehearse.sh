@@ -1,0 +1,419 @@
+#!/usr/bin/env bash
+#
+# Old-updater rehearsal: drive a RELEASED freenet binary's own auto-updater,
+# installed and supervised the way users run it, to a target release served
+# from a local mock of GitHub. Used only by
+# .github/workflows/old-updater-rehearsal.yml; see that file's header for why.
+#
+# Subcommands (all run on the runner, in this order):
+#   install-old    install the old release with the user-facing installer,
+#                  binary only (no service yet, so nothing can reach the real
+#                  GitHub before the redirect is in place)
+#   run            certificates, OS trust, mock, hosts redirect, service
+#                  start, then wait for the target version to install, run and
+#                  commit its post-update probation; exits non-zero on failure
+#   teardown       stop the service, stop the mock, restore the hosts file and
+#                  remove the throwaway CA (idempotent, safe after a failure)
+#   collect        copy logs and state into $REHEARSAL_OUT for upload
+#
+# Inputs (environment): OLD_VERSION (e.g. 0.2.172), TARGET_TAG (e.g. v0.2.178),
+# REHEARSAL_DIR (work dir holding assets/ and asset-names.txt), REHEARSAL_OUT.
+#
+# This script never reads a GitHub token and never talks to the GitHub API: the
+# target release's files are fetched by an earlier workflow step.
+
+set -uo pipefail
+
+REPO="freenet/freenet-core"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+: "${REHEARSAL_DIR:?}"
+: "${REHEARSAL_OUT:=$REHEARSAL_DIR/out}"
+MOCK_HOSTS=(github.com api.github.com objects.githubusercontent.com release-assets.githubusercontent.com)
+HOSTS_MARK="# old-updater-rehearsal"
+CA_CN="Freenet old-updater rehearsal throwaway CA"
+# Wall-clock budget for detect -> stage -> exit 42 -> install -> restart ->
+# 60 s healthy window. The detection check alone has 0-60 s of jitter.
+WAIT_SECS="${REHEARSAL_WAIT_SECS:-900}"
+
+log()  { printf '[rehearsal] %s\n' "$*"; }
+fail() { printf '::error::%s\n' "$*" >&2; exit 1; }
+
+case "$(uname -s)" in
+  Linux)  OS=linux ;;
+  Darwin) OS=macos ;;
+  MINGW*|MSYS*|CYGWIN*) OS=windows ;;
+  *) fail "unsupported OS $(uname -s)" ;;
+esac
+
+if [ "$OS" = windows ]; then
+  # Git Bash would rewrite "/CN=..." and other slash arguments into paths.
+  export MSYS_NO_PATHCONV=1
+  HOSTS_FILE="/c/Windows/System32/drivers/etc/hosts"
+  LOCALAPPDATA_U="$(cygpath -u "$LOCALAPPDATA")"
+  BIN="$LOCALAPPDATA_U/Freenet/bin/freenet.exe"
+  HOME_U="$(cygpath -u "$USERPROFILE")"
+  STATE_DIR="$HOME_U/.local/state/freenet"
+  LOG_DIRS=("$LOCALAPPDATA_U/freenet/logs" "$STATE_DIR")
+  SUDO=""
+  PY=python
+else
+  HOSTS_FILE="/etc/hosts"
+  BIN="$HOME/.local/bin/freenet"
+  STATE_DIR="$HOME/.local/state/freenet"
+  if [ "$OS" = macos ]; then
+    LOG_DIRS=("$HOME/Library/Logs/freenet" "$STATE_DIR")
+  else
+    LOG_DIRS=("$STATE_DIR")
+  fi
+  SUDO=sudo
+  PY=python3
+fi
+
+triple() {
+  case "$OS/$(uname -m)" in
+    linux/x86_64) echo x86_64-unknown-linux-musl ;;
+    linux/aarch64) echo aarch64-unknown-linux-musl ;;
+    macos/arm64) echo aarch64-apple-darwin ;;
+    macos/x86_64) echo x86_64-apple-darwin ;;
+    windows/*) echo x86_64-pc-windows-msvc ;;
+    *) fail "no release asset for $OS/$(uname -m)" ;;
+  esac
+}
+
+archive_name() {
+  local t; t="$(triple)"
+  if [ "$OS" = windows ]; then echo "freenet-$t.zip"; else echo "freenet-$t.tar.gz"; fi
+}
+
+# The asset names the platform needs, for the download step.
+cmd_asset_patterns() {
+  local t; t="$(triple)"
+  printf '%s\n' SHA256SUMS.txt SHA256SUMS.txt.sig SHA256SUMS.txt.sigset SHA256SUMS.txt.sshsig \
+    "$(archive_name)" "fdev-$t.$( [ "$OS" = windows ] && echo zip || echo tar.gz)"
+}
+
+cmd_install_old() {
+  : "${OLD_VERSION:?}"
+  log "installing freenet $OLD_VERSION with the user-facing installer (binary only)"
+  if [ "$OS" = windows ]; then
+    FREENET_VERSION="$OLD_VERSION" FREENET_NO_SERVICE=1 \
+      powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$REPO_ROOT/scripts/install.ps1")" \
+      || fail "install.ps1 failed for $OLD_VERSION"
+  else
+    FREENET_VERSION="$OLD_VERSION" FREENET_NO_SERVICE=1 sh "$REPO_ROOT/scripts/install.sh" \
+      || fail "install.sh failed for $OLD_VERSION"
+  fi
+  [ -x "$BIN" ] || [ -f "$BIN" ] || fail "installer left no binary at $BIN"
+  local got; got="$("$BIN" --version 2>&1 | sed -n 's/^Freenet version: \([^ ]*\).*/\1/p' | head -n 1)"
+  [ "$got" = "$OLD_VERSION" ] || fail "installed binary reports '$got', expected $OLD_VERSION"
+  log "installed $BIN at $got"
+}
+
+make_certs() {
+  local d="$REHEARSAL_DIR/tls"
+  rm -rf "$d"; mkdir -p "$d"
+  cat > "$d/ca.cnf" <<EOF
+[req]
+distinguished_name = dn
+x509_extensions = v3_ca
+prompt = no
+[dn]
+CN = $CA_CN
+[v3_ca]
+basicConstraints = critical,CA:TRUE,pathlen:0
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+EOF
+  local san="" i=1
+  for h in "${MOCK_HOSTS[@]}"; do san="${san}DNS.$i = $h"$'\n'; i=$((i + 1)); done
+  cat > "$d/leaf.cnf" <<EOF
+[req]
+distinguished_name = dn
+prompt = no
+[dn]
+CN = github.com
+[v3_leaf]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = @alt
+authorityKeyIdentifier = keyid
+[alt]
+$san
+EOF
+  openssl req -x509 -new -newkey rsa:2048 -nodes -sha256 -days 2 \
+    -keyout "$d/ca.key" -out "$d/ca.crt" -config "$d/ca.cnf" >/dev/null 2>&1 || fail "CA generation failed"
+  openssl req -new -newkey rsa:2048 -nodes -sha256 \
+    -keyout "$d/leaf.key" -out "$d/leaf.csr" -config "$d/leaf.cnf" >/dev/null 2>&1 || fail "leaf CSR failed"
+  openssl x509 -req -in "$d/leaf.csr" -CA "$d/ca.crt" -CAkey "$d/ca.key" -CAcreateserial \
+    -sha256 -days 2 -extfile "$d/leaf.cnf" -extensions v3_leaf -out "$d/leaf.crt" >/dev/null 2>&1 \
+    || fail "leaf signing failed"
+  # The CA key is never needed again: deleting it means the trusted CA can sign
+  # nothing else for the rest of the job.
+  rm -f "$d/ca.key" "$d/ca.srl" "$d/leaf.csr"
+  openssl x509 -in "$d/leaf.crt" -noout -subject -ext subjectAltName 2>/dev/null || true
+}
+
+trust_ca() {
+  local ca="$REHEARSAL_DIR/tls/ca.crt"
+  case "$OS" in
+    linux)
+      $SUDO cp "$ca" /usr/local/share/ca-certificates/old-updater-rehearsal.crt
+      $SUDO update-ca-certificates >/dev/null || fail "update-ca-certificates failed" ;;
+    macos)
+      $SUDO security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$ca" \
+        || fail "security add-trusted-cert failed" ;;
+    windows)
+      certutil.exe -f -addstore Root "$(cygpath -w "$ca")" >/dev/null || fail "certutil -addstore failed" ;;
+  esac
+  log "throwaway CA trusted in the OS store"
+}
+
+untrust_ca() {
+  case "$OS" in
+    linux)
+      if [ -f /usr/local/share/ca-certificates/old-updater-rehearsal.crt ]; then
+        $SUDO rm -f /usr/local/share/ca-certificates/old-updater-rehearsal.crt
+        $SUDO update-ca-certificates --fresh >/dev/null 2>&1 || true
+      fi ;;
+    macos)
+      if [ -f "$REHEARSAL_DIR/tls/ca.crt" ]; then
+        $SUDO security remove-trusted-cert -d "$REHEARSAL_DIR/tls/ca.crt" 2>/dev/null || true
+      fi
+      $SUDO security delete-certificate -c "$CA_CN" /Library/Keychains/System.keychain 2>/dev/null || true ;;
+    windows)
+      certutil.exe -delstore Root "$CA_CN" >/dev/null 2>&1 || true ;;
+  esac
+}
+
+redirect_hosts() {
+  local with_v6="$1" tmp="$REHEARSAL_DIR/hosts.new"
+  cp "$HOSTS_FILE" "$REHEARSAL_DIR/hosts.orig"
+  cp "$HOSTS_FILE" "$tmp"
+  { printf '\n'
+    for h in "${MOCK_HOSTS[@]}"; do
+      printf '127.0.0.1 %s %s\n' "$h" "$HOSTS_MARK"
+      [ "$with_v6" = 1 ] && printf '::1 %s %s\n' "$h" "$HOSTS_MARK"
+    done; } >> "$tmp"
+  $SUDO cp "$tmp" "$HOSTS_FILE" || fail "could not write $HOSTS_FILE"
+  flush_dns
+  log "hosts redirect in place for ${MOCK_HOSTS[*]} (IPv6: $with_v6)"
+}
+
+restore_hosts() {
+  [ -f "$HOSTS_FILE" ] || return 0
+  if grep -qF "$HOSTS_MARK" "$HOSTS_FILE"; then
+    local tmp="$REHEARSAL_DIR/hosts.clean"
+    grep -vF "$HOSTS_MARK" "$HOSTS_FILE" > "$tmp"
+    $SUDO cp "$tmp" "$HOSTS_FILE"
+    flush_dns
+    log "hosts redirect removed"
+  fi
+}
+
+flush_dns() {
+  case "$OS" in
+    macos) $SUDO dscacheutil -flushcache 2>/dev/null; $SUDO killall -HUP mDNSResponder 2>/dev/null || true ;;
+    windows) ipconfig.exe //flushdns >/dev/null 2>&1 || ipconfig.exe /flushdns >/dev/null 2>&1 || true ;;
+    linux) $SUDO resolvectl flush-caches 2>/dev/null || true ;;
+  esac
+}
+
+start_mock() {
+  local ready="$REHEARSAL_DIR/mock.ready"
+  rm -f "$ready" "$REHEARSAL_DIR/requests.jsonl"
+  : > "$REHEARSAL_DIR/requests.jsonl"
+  $SUDO "$PY" "$SCRIPT_DIR/mock_github.py" \
+    --tag "$TARGET_TAG" --assets-dir "$REHEARSAL_DIR/assets" \
+    --asset-names "$REHEARSAL_DIR/asset-names.txt" \
+    --cert "$REHEARSAL_DIR/tls/leaf.crt" --key "$REHEARSAL_DIR/tls/leaf.key" \
+    --request-log "$REHEARSAL_DIR/requests.jsonl" --ready-file "$ready" \
+    > "$REHEARSAL_DIR/mock.out" 2>&1 &
+  echo $! > "$REHEARSAL_DIR/mock.pid"
+  local i
+  for i in $(seq 1 50); do [ -s "$ready" ] && break; sleep 0.2; done
+  [ -s "$ready" ] || { cat "$REHEARSAL_DIR/mock.out" >&2; fail "mock server did not start"; }
+  log "mock: $(cat "$ready")"
+  # Readable by the unprivileged steps that follow even when the mock runs as root.
+  $SUDO chmod a+r "$REHEARSAL_DIR/requests.jsonl" 2>/dev/null || true
+  if grep -q '"ok", "::1"' "$ready"; then echo 1; else echo 0; fi > "$REHEARSAL_DIR/mock.v6"
+}
+
+stop_mock() {
+  [ -f "$REHEARSAL_DIR/mock.pid" ] || return 0
+  local pid; pid="$(cat "$REHEARSAL_DIR/mock.pid")"
+  # `sudo python3` forks: kill the sudo-launched process and its child python.
+  if [ "$OS" != windows ]; then
+    local kids; kids="$(pgrep -P "$pid" 2>/dev/null || true)"
+    $SUDO kill $kids "$pid" 2>/dev/null || true
+  else
+    kill "$pid" 2>/dev/null || true
+  fi
+  rm -f "$REHEARSAL_DIR/mock.pid"
+}
+
+probe_redirect() {
+  # Proves the redirect and the trust anchor from the outside before any node
+  # runs: if this fails, a red result would say nothing about the updater.
+  local out
+  out="$(curl -sS --cacert "$REHEARSAL_DIR/tls/ca.crt" -o /dev/null -w '%{http_code} %{redirect_url}' \
+    "https://github.com/$REPO/releases/latest" 2>&1)" || fail "probe of the mock failed: $out"
+  log "probe: $out"
+  [ "$out" = "302 https://github.com/$REPO/releases/tag/$TARGET_TAG" ] \
+    || fail "the hosts redirect does not reach the mock (got '$out')"
+  grep -q '"path": "/freenet/freenet-core/releases/latest"' "$REHEARSAL_DIR/requests.jsonl" \
+    || fail "probe returned the expected redirect but the mock did not log it"
+}
+
+linux_user_env() {
+  XDG_RUNTIME_DIR="/run/user/$(id -u)"
+  export XDG_RUNTIME_DIR
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+}
+
+start_service() {
+  if [ "$OS" = linux ]; then
+    # A headless runner has no user manager until lingering is on; the
+    # installer would enable it itself, but it needs the manager running now.
+    $SUDO loginctl enable-linger "$(id -un)" || fail "enable-linger failed"
+    linux_user_env
+    local i
+    for i in $(seq 1 50); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 0.2; done
+  fi
+  log "freenet service install ($OLD_VERSION)"
+  if ! "$BIN" service install 2>&1 | tee "$REHEARSAL_DIR/service-install.out"; then
+    fail "freenet service install failed (see above)"
+  fi
+  log "freenet service start"
+  "$BIN" service start 2>&1 | tee "$REHEARSAL_DIR/service-start.out" || true
+}
+
+stop_service() {
+  [ -e "$BIN" ] || return 0
+  [ "$OS" = linux ] && linux_user_env
+  "$BIN" service stop >/dev/null 2>&1 || true
+  "$BIN" service uninstall >/dev/null 2>&1 || true
+}
+
+marker_version() {
+  sed -n 's/.*"new_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$STATE_DIR/update_probation.json" 2>/dev/null | head -n 1
+}
+
+logs_contain() {
+  local needle="$1" d
+  for d in "${LOG_DIRS[@]}"; do
+    [ -d "$d" ] && grep -rqaF -- "$needle" "$d" 2>/dev/null && return 0
+  done
+  if [ "$OS" = linux ]; then
+    journalctl --user -u freenet --no-pager -o cat 2>/dev/null > "$REHEARSAL_DIR/journal.txt" || true
+    $SUDO journalctl _UID="$(id -u)" --no-pager -o cat 2>/dev/null >> "$REHEARSAL_DIR/journal.txt" || true
+    grep -qaF -- "$needle" "$REHEARSAL_DIR/journal.txt" && return 0
+  fi
+  return 1
+}
+
+mock_served() {
+  # 200 GET of a path under the target's download prefix.
+  grep -F "\"path\": \"/$REPO/releases/download/$TARGET_TAG/$1\"" "$REHEARSAL_DIR/requests.jsonl" \
+    | grep -qF '"status": 200'
+}
+
+cmd_run() {
+  : "${OLD_VERSION:?}" "${TARGET_TAG:?}"
+  local target="${TARGET_TAG#v}"
+  [ -s "$REHEARSAL_DIR/asset-names.txt" ] || fail "asset-names.txt missing (download step)"
+  [ -f "$REHEARSAL_DIR/assets/$(archive_name)" ] || fail "target archive $(archive_name) was not downloaded"
+  make_certs
+  trust_ca
+  start_mock
+  redirect_hosts "$(cat "$REHEARSAL_DIR/mock.v6")"
+  probe_redirect
+  start_service
+
+  log "waiting up to ${WAIT_SECS}s for $OLD_VERSION to install $target and commit probation"
+  local deadline=$((SECONDS + WAIT_SECS)) saw_marker=0 v
+  while [ $SECONDS -lt $deadline ]; do
+    v="$(marker_version)"
+    if [ -n "$v" ]; then
+      if [ "$v" = "$target" ]; then
+        [ $saw_marker = 0 ] && log "probation armed for $v ($((SECONDS))s)"
+        saw_marker=1
+      else
+        fail "probation marker names '$v', expected $target"
+      fi
+    elif [ $saw_marker = 1 ]; then
+      log "probation marker cleared ($((SECONDS))s)"
+      break
+    fi
+    if [ -f "$STATE_DIR/known_bad_version" ]; then
+      fail "the updater pinned $(cat "$STATE_DIR/known_bad_version") as known-bad (a rollback happened)"
+    fi
+    sleep 5
+  done
+  [ $saw_marker = 1 ] || fail "no update to $target was installed within ${WAIT_SECS}s (no probation marker appeared)"
+  [ -z "$(marker_version)" ] || fail "probation for $target was not committed within ${WAIT_SECS}s"
+
+  # The marker is also deleted when a node discards a stale one, which is not a
+  # commit: require the commit announcement itself.
+  local i committed=0
+  for i in $(seq 1 12); do
+    if logs_contain "post-update probation passed" || logs_contain "Auto-update probation passed"; then
+      committed=1; break
+    fi
+    sleep 5
+  done
+  [ $committed = 1 ] || fail "probation marker cleared but no commit announcement was logged"
+
+  local got; got="$("$BIN" --version 2>&1 | sed -n 's/^Freenet version: \([^ ]*\).*/\1/p' | head -n 1)"
+  [ "$got" = "$target" ] || fail "installed binary reports '$got', expected $target"
+  [ ! -f "$STATE_DIR/known_bad_version" ] || fail "known-bad pin present after the update"
+
+  local sigset_ok=0
+  mock_served SHA256SUMS.txt && mock_served "$(archive_name)" || fail "the mock did not serve SHA256SUMS.txt and $(archive_name): the update did not come through it"
+  mock_served SHA256SUMS.txt.sigset && sigset_ok=1
+  mock_served SHA256SUMS.txt.sig || [ $sigset_ok = 1 ] || fail "no signature file was fetched from the mock"
+  grep -qF "\"path\": \"/repos/$REPO/releases/tags/$TARGET_TAG\"" "$REHEARSAL_DIR/requests.jsonl" \
+    || log "note: the asset list was not fetched from the mocked API (staging may have used direct URLs only)"
+
+  if [ "$OS" = linux ]; then
+    systemctl --user is-active --quiet freenet || fail "the freenet user service is not active after the update"
+  fi
+  "$BIN" service status 2>&1 | tee "$REHEARSAL_DIR/service-status.out" || true
+
+  log "PASS: $OLD_VERSION -> $target on $OS ($(triple)); requests served:"
+  grep -o '"path": "[^"]*", "status": [0-9]*' "$REHEARSAL_DIR/requests.jsonl" | sort | uniq -c
+}
+
+cmd_teardown() {
+  stop_service
+  stop_mock
+  restore_hosts
+  untrust_ca
+}
+
+cmd_collect() {
+  mkdir -p "$REHEARSAL_OUT"
+  local d
+  for d in "${LOG_DIRS[@]}"; do
+    [ -d "$d" ] && cp -R "$d" "$REHEARSAL_OUT/$(basename "$(dirname "$d")")-$(basename "$d")" 2>/dev/null
+  done
+  for f in requests.jsonl mock.out mock.ready service-install.out service-start.out service-status.out journal.txt; do
+    [ -f "$REHEARSAL_DIR/$f" ] && cp "$REHEARSAL_DIR/$f" "$REHEARSAL_OUT/" 2>/dev/null
+  done
+  if [ "$OS" = linux ]; then
+    $SUDO journalctl _UID="$(id -u)" --no-pager > "$REHEARSAL_OUT/journal-user.txt" 2>/dev/null || true
+  fi
+  [ -d "$STATE_DIR" ] && ls -la "$STATE_DIR" > "$REHEARSAL_OUT/state-dir.txt" 2>&1
+  $SUDO chmod -R a+rX "$REHEARSAL_OUT" 2>/dev/null || true
+  return 0
+}
+
+case "${1:-}" in
+  asset-patterns) cmd_asset_patterns ;;
+  install-old) cmd_install_old ;;
+  run) cmd_run ;;
+  teardown) cmd_teardown ;;
+  collect) cmd_collect ;;
+  *) echo "usage: $0 asset-patterns|install-old|run|teardown|collect" >&2; exit 2 ;;
+esac
