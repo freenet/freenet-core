@@ -99,12 +99,11 @@
 //! standalone page and the in-page overlay are both regression-tested.
 
 use std::convert::Infallible;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use axum::extract::Path;
 use axum::extract::ws::{Message, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Path};
 use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse};
@@ -115,9 +114,10 @@ use serde::Deserialize;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
+use crate::client_events::client_peer::ClientPeer;
 use crate::client_events::websocket::{
     UserTokenDecision, decide_user_token, derive_user_context, host_header_ip_in_cidrs,
-    is_allowed_host, is_host_acceptable, is_localhost_origin, is_loopback_source,
+    is_allowed_host, is_host_acceptable, is_localhost_origin,
 };
 use crate::contract::delegate_capabilities::{AppIdentity, Grant, capability_description};
 use crate::contract::user_input::{
@@ -210,7 +210,7 @@ pub(crate) fn resolve_prompt_viewer(
     hosted: bool,
     header_token: Option<&str>,
     query_token: Option<&str>,
-    source_ip: Option<std::net::IpAddr>,
+    peer: Option<ClientPeer>,
     xfp_https: bool,
 ) -> Result<PromptViewer, (axum::http::StatusCode, &'static str)> {
     use axum::http::StatusCode;
@@ -220,7 +220,7 @@ pub(crate) fn resolve_prompt_viewer(
     // The header wins when present, as in `connection_info`.
     let token = header_token.or(query_token);
     let has_token = token.is_some_and(|t| !t.is_empty());
-    match decide_user_token(hosted, has_token, source_ip, xfp_https) {
+    match decide_user_token(hosted, has_token, peer, xfp_https) {
         UserTokenDecision::Honor => match derive_user_context(hosted, token) {
             Some(ctx) => Ok(PromptViewer::User(*ctx.user_id())),
             // Unreachable: `Honor` implies a non-empty token on a hosted node,
@@ -304,10 +304,7 @@ async fn resolve_and_run(
         Some(hosted) => hosted,
         None => return misconfigured(),
     };
-    let source_ip = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip());
+    let peer = ClientPeer::from_extensions(req.extensions());
     let xfp_https = req
         .headers()
         .get("x-forwarded-proto")
@@ -331,7 +328,7 @@ async fn resolve_and_run(
         hosted,
         header_token.as_deref().map(String::as_str),
         query_token.as_deref().map(String::as_str),
-        source_ip,
+        peer,
         xfp_https,
     ) {
         Ok(viewer) => {
@@ -339,7 +336,7 @@ async fn resolve_and_run(
             next.run(req).await
         }
         Err((status, reason)) => {
-            tracing::debug!(source_ip = ?source_ip, reason, "Refused a permission route request");
+            tracing::debug!(source_ip = ?peer.and_then(|p| p.ip()), reason, "Refused a permission route request");
             (status, reason).into_response()
         }
     }
@@ -390,14 +387,11 @@ pub(super) async fn refuse_when_hosted(
 /// token on the routes they serve, and scope those routes to that user (see
 /// the module docs). Client API authentication in general is tracked in #5264.
 ///
-/// Fail closed: a MISSING `ConnectInfo` cannot prove loopback and is rejected.
+/// Fail closed: a MISSING peer cannot prove loopback and is rejected.
 /// (It is absent only in unit tests that build a request without connect-info;
 /// those tests inject it explicitly to exercise both sides of this boundary.)
-pub(super) fn peer_is_loopback(connect_info: Option<&ConnectInfo<SocketAddr>>) -> bool {
-    match connect_info {
-        Some(ConnectInfo(addr)) => is_loopback_source(addr.ip()),
-        None => false,
-    }
+pub(super) fn peer_is_loopback(peer: Option<ClientPeer>) -> bool {
+    peer.is_some_and(|p| p.is_same_host())
 }
 
 /// Cap on simultaneous permission-event subscribers, across BOTH transports
@@ -614,7 +608,7 @@ fn caller_to_json(caller: &CallerIdentity) -> serde_json::Value {
 /// The state-changing `/permission/{nonce}/respond` endpoint retains
 /// its strict Origin check independently of this read endpoint.
 async fn pending_prompts(
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    peer: Option<ClientPeer>,
     headers: HeaderMap,
     allowed_hosts: Option<Extension<AllowedHosts>>,
     allowed_source_cidrs: Option<Extension<AllowedSourceCidrs>>,
@@ -623,7 +617,7 @@ async fn pending_prompts(
 ) -> axum::response::Response {
     // Loopback-only boundary (#3819): this endpoint discloses raw nonces, so a
     // LAN peer must not reach it even when the main listener binds 0.0.0.0.
-    if !peer_is_loopback(connect_info.as_ref().map(|Extension(ci)| ci)) {
+    if !peer_is_loopback(peer) {
         return axum::http::StatusCode::FORBIDDEN.into_response();
     }
     let allowed_hosts = allowed_hosts.as_ref().map(|Extension(v)| v);
@@ -766,13 +760,13 @@ async fn permission_page(
 /// Same gate as `/permission/pending`: loopback peers only, and a foreign
 /// Origin gets an empty list rather than the real one.
 async fn list_grants(
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    peer: Option<ClientPeer>,
     headers: HeaderMap,
     allowed_hosts: Option<Extension<AllowedHosts>>,
     allowed_source_cidrs: Option<Extension<AllowedSourceCidrs>>,
     op_manager: Option<Extension<ExportOpManagerHandle>>,
 ) -> axum::response::Response {
-    if !peer_is_loopback(connect_info.as_ref().map(|Extension(ci)| ci)) {
+    if !peer_is_loopback(peer) {
         return axum::http::StatusCode::FORBIDDEN.into_response();
     }
     let allowed_hosts = allowed_hosts.as_ref().map(|Extension(v)| v);
@@ -922,7 +916,7 @@ struct RevokeGrantRequest {
 /// loopback peer, and an Origin that is present and trusted (CSRF). This is
 /// the design the grant endpoint of #4086 lacked (reverted in #4090).
 async fn revoke_grant(
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    peer: Option<ClientPeer>,
     headers: HeaderMap,
     allowed_hosts: Option<Extension<AllowedHosts>>,
     allowed_source_cidrs: Option<Extension<AllowedSourceCidrs>>,
@@ -930,7 +924,7 @@ async fn revoke_grant(
     Json(body): Json<RevokeGrantRequest>,
 ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
     use axum::http::StatusCode;
-    if !peer_is_loopback(connect_info.as_ref().map(|Extension(ci)| ci)) {
+    if !peer_is_loopback(peer) {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({"error": "forbidden"})),
@@ -1017,7 +1011,7 @@ struct PermissionResponse {
 /// The arguments are axum extractors, one per request part this handler reads.
 #[allow(clippy::too_many_arguments)]
 async fn permission_respond(
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    peer: Option<ClientPeer>,
     Path(nonce): Path<String>,
     headers: HeaderMap,
     allowed_hosts: Option<Extension<AllowedHosts>>,
@@ -1028,7 +1022,7 @@ async fn permission_respond(
 ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
     // Loopback-only boundary (#3819): approving a prompt is a capability, so a
     // LAN peer must not reach it even when the main listener binds 0.0.0.0.
-    if !peer_is_loopback(connect_info.as_ref().map(|Extension(ci)| ci)) {
+    if !peer_is_loopback(peer) {
         return (
             axum::http::StatusCode::FORBIDDEN,
             Json(serde_json::json!({"error": "forbidden"})),
@@ -1499,7 +1493,7 @@ fn snapshot_to_json(snapshot: &PromptSnapshot) -> serde_json::Value {
 /// entry); the shell-page renderer keys on `nonce`, so duplicates are
 /// idempotent.
 async fn permission_events(
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    peer: Option<ClientPeer>,
     headers: HeaderMap,
     allowed_hosts: Option<Extension<AllowedHosts>>,
     allowed_source_cidrs: Option<Extension<AllowedSourceCidrs>>,
@@ -1508,7 +1502,7 @@ async fn permission_events(
     // Loopback-only boundary (#3819): the SSE stream emits raw nonces in
     // `prompt_added` events, so a LAN peer must not reach it even when the main
     // listener binds 0.0.0.0. Reject BEFORE subscribing / consuming a slot.
-    if !peer_is_loopback(connect_info.as_ref().map(|Extension(ci)| ci)) {
+    if !peer_is_loopback(peer) {
         return axum::http::StatusCode::FORBIDDEN.into_response();
     }
     let allowed_hosts = allowed_hosts.as_ref().map(|Extension(v)| v);
@@ -1661,7 +1655,7 @@ fn ws_envelope(event: &str, data: serde_json::Value) -> String {
 /// visits. Keep it, and keep it BEFORE the upgrade.
 async fn permission_events_ws(
     ws: WebSocketUpgrade,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    peer: Option<ClientPeer>,
     headers: HeaderMap,
     allowed_hosts: Option<Extension<AllowedHosts>>,
     allowed_source_cidrs: Option<Extension<AllowedSourceCidrs>>,
@@ -1671,7 +1665,7 @@ async fn permission_events_ws(
     // Loopback-only boundary (#3819), identical to the SSE path: the stream
     // emits raw nonces, so a LAN peer must not reach it even when the main
     // listener binds 0.0.0.0. Reject BEFORE upgrading or consuming a slot.
-    if !peer_is_loopback(connect_info.as_ref().map(|Extension(ci)| ci)) {
+    if !peer_is_loopback(peer) {
         return axum::http::StatusCode::FORBIDDEN.into_response();
     }
 
@@ -1898,6 +1892,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
 
     // Loopback-origin behaviour is now provided by
     // `crate::client_events::websocket::is_localhost_origin`, which has its
@@ -2038,14 +2034,14 @@ mod tests {
         .await
     }
 
-    /// A loopback `ConnectInfo` extension — the default peer address for tests
-    /// that model a legitimate same-host UI. Port is arbitrary.
-    fn loopback_connect_info() -> Extension<ConnectInfo<SocketAddr>> {
-        Extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))))
+    /// A loopback peer — the default for tests that model a legitimate
+    /// same-host UI. Port is arbitrary.
+    fn loopback_connect_info() -> ClientPeer {
+        ClientPeer::Tcp(SocketAddr::from(([127, 0, 0, 1], 12345)))
     }
 
     async fn call_pending_full_with_policy_from(
-        connect_info: Extension<ConnectInfo<SocketAddr>>,
+        connect_info: ClientPeer,
         headers: HeaderMap,
         pending: PendingPrompts,
         allowed_hosts: Option<AllowedHosts>,
@@ -3971,12 +3967,12 @@ mod tests {
     /// HTTP plumbing.
     #[test]
     fn test_peer_is_loopback_decision() {
-        let lo_v4 = ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1)));
-        let lo_v6 = ConnectInfo(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 1)));
-        let lan = ConnectInfo(SocketAddr::from(([192, 168, 1, 50], 1)));
-        let public = ConnectInfo(SocketAddr::from(([8, 8, 8, 8], 1)));
+        let lo_v4 = ClientPeer::Tcp(SocketAddr::from(([127, 0, 0, 1], 1)));
+        let lo_v6 = ClientPeer::Tcp(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 1)));
+        let lan = ClientPeer::Tcp(SocketAddr::from(([192, 168, 1, 50], 1)));
+        let public = ClientPeer::Tcp(SocketAddr::from(([8, 8, 8, 8], 1)));
         // IPv4-mapped loopback (::ffff:127.0.0.1) must count as loopback.
-        let mapped_lo = ConnectInfo(SocketAddr::from((
+        let mapped_lo = ClientPeer::Tcp(SocketAddr::from((
             "127.0.0.1"
                 .parse::<std::net::Ipv4Addr>()
                 .unwrap()
@@ -3984,11 +3980,11 @@ mod tests {
             1,
         )));
 
-        assert!(peer_is_loopback(Some(&lo_v4)));
-        assert!(peer_is_loopback(Some(&lo_v6)));
-        assert!(peer_is_loopback(Some(&mapped_lo)));
-        assert!(!peer_is_loopback(Some(&lan)));
-        assert!(!peer_is_loopback(Some(&public)));
+        assert!(peer_is_loopback(Some(lo_v4)));
+        assert!(peer_is_loopback(Some(lo_v6)));
+        assert!(peer_is_loopback(Some(mapped_lo)));
+        assert!(!peer_is_loopback(Some(lan)));
+        assert!(!peer_is_loopback(Some(public)));
         // Fail closed: a missing ConnectInfo cannot prove loopback.
         assert!(!peer_is_loopback(None));
     }
@@ -5822,8 +5818,8 @@ mod tests {
     #[test]
     fn resolve_prompt_viewer_decisions() {
         use axum::http::StatusCode;
-        let lo = Some(std::net::IpAddr::from([127, 0, 0, 1]));
-        let lan = Some(std::net::IpAddr::from([192, 168, 1, 9]));
+        let lo = Some(ClientPeer::Tcp(SocketAddr::from(([127, 0, 0, 1], 40000))));
+        let lan = Some(ClientPeer::Tcp(SocketAddr::from(([192, 168, 1, 9], 40000))));
         let a = PromptViewer::User(uid(TOKEN_A));
 
         // Not hosted: always the node's own user, whatever is presented.
@@ -6141,13 +6137,14 @@ mod tests {
 mod grant_endpoint_tests {
     use super::*;
     use crate::contract::delegate_capabilities::DelegateCapabilities;
+    use std::net::SocketAddr;
 
-    fn loopback() -> Extension<ConnectInfo<SocketAddr>> {
-        Extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))))
+    fn loopback() -> ClientPeer {
+        ClientPeer::Tcp(SocketAddr::from(([127, 0, 0, 1], 12345)))
     }
 
-    fn lan() -> Extension<ConnectInfo<SocketAddr>> {
-        Extension(ConnectInfo(SocketAddr::from(([192, 168, 1, 50], 12345))))
+    fn lan() -> ClientPeer {
+        ClientPeer::Tcp(SocketAddr::from(([192, 168, 1, 50], 12345)))
     }
 
     fn origin(o: &str) -> HeaderMap {

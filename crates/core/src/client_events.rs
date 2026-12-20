@@ -1,6 +1,7 @@
 //! Clients events related logic and type definitions. For example, receival of client events from applications throught the HTTP API.
 
 // pub(crate) mod admin_endpoints; // TODO: Add axum dependencies
+pub(crate) mod client_peer;
 pub(crate) mod client_put_admission;
 pub(crate) mod combinator;
 pub(crate) mod error;

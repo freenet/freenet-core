@@ -150,11 +150,11 @@
 //!   or origins.
 
 use std::collections::{HashSet, VecDeque};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -2149,10 +2149,9 @@ async fn custom_domain_middleware(
 
     // Only the local front end's custom-domain site proves a certificate.
     if let HostClass::Custom(name) = &class {
-        let local = req
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .is_some_and(|ConnectInfo(peer)| peer.ip().to_canonical().is_loopback());
+        let local =
+            crate::client_events::client_peer::ClientPeer::from_extensions(req.extensions())
+                .is_some_and(|p| p.is_same_host());
         if local && req.headers().contains_key(CUSTOM_SITE_HEADER) {
             domains.cert_budget.note_served(name);
         }
@@ -2267,10 +2266,8 @@ async fn custom_domain_middleware(
 /// adds to requests it relays for browsers (forwarding headers and
 /// [`CUSTOM_SITE_HEADER`]).
 fn is_local_ask_request(req: &Request) -> bool {
-    let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<SocketAddr>>() else {
-        return false;
-    };
-    if !peer.ip().to_canonical().is_loopback() {
+    let peer = crate::client_events::client_peer::ClientPeer::from_extensions(req.extensions());
+    if !peer.is_some_and(|p| p.is_same_host()) {
         return false;
     }
     let headers = req.headers();

@@ -15,6 +15,7 @@ use futures::future::BoxFuture;
 use tokio::sync::mpsc;
 use tracing::instrument;
 
+use crate::client_events::client_peer::ClientPeer;
 use crate::client_events::{ClientEventsProxy, ClientId, OpenRequest};
 use crate::server::HostCallbackResult;
 
@@ -660,7 +661,7 @@ async fn web_home(
     api_version: ApiVersion,
     query_string: Option<String>,
     hosted_mode: bool,
-    source_addr: Option<std::net::SocketAddr>,
+    peer: Option<ClientPeer>,
     host_trusted: bool,
     origin_contracts: Option<&OriginContractMap>,
     custom_domain: Option<&crate::server::custom_domains::CustomDomainRequest>,
@@ -687,7 +688,7 @@ async fn web_home(
     }
 
     // Root document load: render the shell that wraps the contract root.
-    let gate = shell_gate(admission, &req_headers, &key, origin_contracts, source_addr);
+    let gate = shell_gate(admission, &req_headers, &key, origin_contracts, peer);
     render_shell_response(
         key,
         &config,
@@ -696,7 +697,7 @@ async fn web_home(
         None,
         rs,
         hosted_mode,
-        source_addr,
+        peer,
         host_trusted,
         origin_contracts,
         custom_domain,
@@ -726,9 +727,9 @@ async fn render_shell_response(
     sub_path: Option<&str>,
     rs: HttpClientApiRequest,
     hosted_mode: bool,
-    // Peer address of the requesting connection, for the issuance audit log.
-    // `None` only where no `ConnectInfo` is installed (standalone test routers).
-    source_addr: Option<std::net::SocketAddr>,
+    // The requesting connection, for the issuance audit log. `None` only
+    // where no `ConnectInfo` is installed (standalone test routers).
+    peer: Option<ClientPeer>,
     // Result of [`request_host_trusted`] for this request.
     host_trusted: bool,
     origin_contracts: Option<&OriginContractMap>,
@@ -811,7 +812,7 @@ async fn render_shell_response(
         // raw path or the token itself).
         tracing::info!(
             contract_id = %instance_id,
-            peer_addr = ?source_addr,
+            peer_addr = ?peer.map(|ClientPeer::Tcp(addr)| addr),
             api_version = %api_version.prefix(),
             custom_domain = custom_domain.map(|c| c.host.as_str()),
             "Issued app-identity auth token for a contract shell page"
@@ -879,7 +880,7 @@ fn shell_gate<'a>(
     headers: &axum::http::HeaderMap,
     key: &str,
     origin_contracts: Option<&OriginContractMap>,
-    peer: Option<std::net::SocketAddr>,
+    peer: Option<ClientPeer>,
 ) -> Option<hosted_admission::ShellGate<'a>> {
     let admission = admission?;
     let returning_visitor = match (origin_contracts, ContractInstanceId::from_base58(key)) {
@@ -890,7 +891,7 @@ fn shell_gate<'a>(
     Some(hosted_admission::ShellGate {
         admission,
         returning_visitor,
-        source: hosted_admission::client_source(peer.map(|p| p.ip()), headers),
+        source: hosted_admission::client_source(peer, headers),
     })
 }
 
@@ -978,7 +979,7 @@ async fn web_subpages(
     config: &Config,
     request_sender: HttpClientApiRequest,
     hosted_mode: bool,
-    source_addr: Option<std::net::SocketAddr>,
+    peer: Option<ClientPeer>,
     host_trusted: bool,
     origin_contracts: Option<&OriginContractMap>,
     custom_domain: Option<&crate::server::custom_domains::CustomDomainRequest>,
@@ -1031,7 +1032,7 @@ async fn web_subpages(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if should_serve_shell_for_subpage(is_sandbox, &last_path, fetch_dest) {
-        let gate = shell_gate(admission, &req_headers, &key, origin_contracts, source_addr);
+        let gate = shell_gate(admission, &req_headers, &key, origin_contracts, peer);
         return render_shell_response(
             key,
             config,
@@ -1040,7 +1041,7 @@ async fn web_subpages(
             Some(&last_path),
             request_sender,
             hosted_mode,
-            source_addr,
+            peer,
             host_trusted,
             origin_contracts,
             custom_domain,
@@ -2717,7 +2718,7 @@ mod tests {
             // As the TLS proxy delivers it: from loopback, naming the client.
             let peer = client_ip.map(|ip| {
                 headers.insert(hosted_admission::CLIENT_IP_HEADER, ip.parse().unwrap());
-                std::net::SocketAddr::from(([127, 0, 0, 1], 40000))
+                ClientPeer::Tcp(std::net::SocketAddr::from(([127, 0, 0, 1], 40000)))
             });
             // What a browser sends: the shell is a document, the app frame an
             // iframe; an asset fetch is left without the header.

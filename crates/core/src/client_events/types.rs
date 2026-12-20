@@ -168,7 +168,7 @@ impl From<String> for AuthToken {
 /// per-user token.
 ///
 /// `Local` therefore means "this HOST", not "this user" — see the security
-/// notes on [`Self::from_source_ip`].
+/// notes on [`Self::from_peer`].
 ///
 /// **Fail closed:** anything that cannot be *proven* loopback is [`Self::Remote`],
 /// including a missing `ConnectInfo`. [`Default`] is `Remote` for the same
@@ -189,7 +189,7 @@ impl ConnectionScope {
         matches!(self, Self::Local)
     }
 
-    /// Classify a connection from the peer address the kernel recorded.
+    /// Classify a connection from its peer ([`ClientPeer::scope`]).
     ///
     /// # Security scope — read before relying on this
     ///
@@ -208,10 +208,12 @@ impl ConnectionScope {
     /// `None` (no `ConnectInfo` on the request — only reachable from unit tests
     /// that omit it) is `Remote`: we cannot prove loopback, so we must not
     /// attest.
-    pub fn from_source_ip(source_ip: Option<std::net::IpAddr>) -> Self {
-        match source_ip {
-            Some(ip) if is_loopback_source(ip) => Self::Local,
-            _ => Self::Remote,
+    ///
+    /// [`ClientPeer::scope`]: super::client_peer::ClientPeer::scope
+    pub(crate) fn from_peer(peer: Option<super::client_peer::ClientPeer>) -> Self {
+        match peer {
+            Some(peer) => peer.scope(),
+            None => Self::Remote,
         }
     }
 }
@@ -221,7 +223,7 @@ impl ConnectionScope {
 ///
 /// Loopback is the trust anchor for two distinct per-connection decisions —
 /// honoring a durable per-user token (`decide_user_token` (`client_events::websocket`))
-/// and attesting an application identity ([`ConnectionScope::from_source_ip`]).
+/// and attesting an application identity ([`ConnectionScope::from_peer`]).
 /// Both live on this ONE definition on purpose: two copies of "is this local"
 /// would be free to drift, and a normalization fixed in one (the IPv4-mapped
 /// case) would silently not reach the other.
@@ -322,7 +324,12 @@ impl<'a> OpenRequest<'a> {
 #[cfg(test)]
 mod connection_scope_tests {
     use super::*;
+    use crate::client_events::client_peer::ClientPeer;
     use std::net::IpAddr;
+
+    fn tcp(ip: IpAddr) -> ClientPeer {
+        ClientPeer::Tcp(std::net::SocketAddr::new(ip, 40000))
+    }
 
     /// GHSA-824h-7x5x-wfmf: the whole gate rests on this classification, so it
     /// must fail CLOSED. A missing `ConnectInfo` cannot prove loopback and must
@@ -330,11 +337,8 @@ mod connection_scope_tests {
     /// applies to the durable per-user token.
     #[test]
     fn missing_source_ip_is_remote() {
-        assert_eq!(
-            ConnectionScope::from_source_ip(None),
-            ConnectionScope::Remote
-        );
-        assert!(!ConnectionScope::from_source_ip(None).is_local());
+        assert_eq!(ConnectionScope::from_peer(None), ConnectionScope::Remote);
+        assert!(!ConnectionScope::from_peer(None).is_local());
     }
 
     #[test]
@@ -351,7 +355,7 @@ mod connection_scope_tests {
         ] {
             let parsed: IpAddr = ip.parse().expect("test address must parse");
             assert_eq!(
-                ConnectionScope::from_source_ip(Some(parsed)),
+                ConnectionScope::from_peer(Some(tcp(parsed))),
                 ConnectionScope::Local,
                 "{ip} must classify as Local"
             );
@@ -374,7 +378,7 @@ mod connection_scope_tests {
         ] {
             let parsed: IpAddr = ip.parse().expect("test address must parse");
             assert_eq!(
-                ConnectionScope::from_source_ip(Some(parsed)),
+                ConnectionScope::from_peer(Some(tcp(parsed))),
                 ConnectionScope::Remote,
                 "{ip} must classify as Remote"
             );

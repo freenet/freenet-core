@@ -35,10 +35,10 @@
 //! origin or a sandboxed contract iframe. The gate ([`import_gate_or_reject`])
 //! enforces, in order:
 //!
-//! 1. **Loopback source IP**, read from the kernel-set `ConnectInfo<SocketAddr>`
-//!    (not spoofable off-host). A MISSING `ConnectInfo` (only in unit tests that
-//!    omit it) fails CLOSED — we cannot prove loopback, so we reject. Mirrors
-//!    the export handler's source-IP read.
+//! 1. **Loopback peer** ([`ClientPeer::is_same_host`]), from the kernel-set
+//!    `ConnectInfo<SocketAddr>` (not spoofable off-host). A MISSING `ConnectInfo`
+//!    (only in unit tests that omit it) fails CLOSED — we cannot prove loopback,
+//!    so we reject. Mirrors the export handler's peer read.
 //! 2. **Trusted dashboard/shell origin**, via the SAME
 //!    [`super::permission_prompts::is_origin_trusted`] decision the
 //!    permission-prompt CSRF guard uses: the `Origin` header must be present and
@@ -75,15 +75,14 @@
 
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit},
+    extract::DefaultBodyLimit,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::post,
 };
-use std::net::{IpAddr, SocketAddr};
 
 use crate::client_events::AuthToken;
-use crate::client_events::websocket::is_loopback_source;
+use crate::client_events::client_peer::ClientPeer;
 use crate::contract::{
     BundleKeyKind, ContractHandlerEvent, ImportBundle, ImportTargetScope, Priority, RedactedToken,
 };
@@ -183,7 +182,7 @@ pub(crate) fn refuse_on_hosted_node(extensions: &axum::http::Extensions) -> Opti
 /// (and drifting from) the loopback + trusted-origin + no-contract-token checks.
 pub(crate) fn import_gate_or_reject(
     headers: &HeaderMap,
-    source_ip: Option<IpAddr>,
+    peer: Option<ClientPeer>,
     allowed_hosts: Option<&AllowedHosts>,
     allowed_source_cidrs: Option<&AllowedSourceCidrs>,
     query: Option<&str>,
@@ -191,13 +190,7 @@ pub(crate) fn import_gate_or_reject(
 ) -> Result<(), (StatusCode, &'static str)> {
     // (1) Loopback source. A missing ConnectInfo cannot prove loopback ⇒ reject
     // (fail closed), mirroring the export handler.
-    let Some(ip) = source_ip else {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "import requires a loopback connection",
-        ));
-    };
-    if !is_loopback_source(ip) {
+    if !peer.is_some_and(|p| p.is_same_host()) {
         return Err((
             StatusCode::FORBIDDEN,
             "import requires a loopback connection",
@@ -360,11 +353,8 @@ async fn import_handler(req: axum::extract::Request) -> Response {
     let (parts, body) = req.into_parts();
     let headers = &parts.headers;
 
-    // Source IP from the kernel-set ConnectInfo extension; missing ⇒ fail closed.
-    let source_ip = parts
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip());
+    // The kernel-set peer; missing ⇒ fail closed.
+    let peer = ClientPeer::from_extensions(&parts.extensions);
 
     let allowed_hosts = parts.extensions.get::<AllowedHosts>();
     let allowed_source_cidrs = parts.extensions.get::<AllowedSourceCidrs>();
@@ -375,14 +365,14 @@ async fn import_handler(req: axum::extract::Request) -> Response {
 
     if let Err((status, reason)) = import_gate_or_reject(
         headers,
-        source_ip,
+        peer,
         allowed_hosts,
         allowed_source_cidrs,
         parts.uri.query(),
         origin_contracts,
     ) {
-        // Never log the key. Log only the non-secret source IP + reason.
-        tracing::warn!(source_ip = ?source_ip, reason, "Rejected live import request");
+        // Never log the key. Log only the non-secret peer + reason.
+        tracing::warn!(source_ip = ?peer.and_then(|p| p.ip()), reason, "Rejected live import request");
         return (status, reason).into_response();
     }
 
@@ -535,8 +525,9 @@ pub(crate) async fn run_import(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::extract::ConnectInfo;
     use axum::http::HeaderValue;
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
     /// On a hosted node the live import and the migration pull-import are
     /// refused, from a request that would otherwise pass their gate (loopback
@@ -598,7 +589,14 @@ mod tests {
         }
     }
 
-    const LOOPBACK: Option<IpAddr> = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    const LOOPBACK: Option<ClientPeer> = Some(ClientPeer::Tcp(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        40000,
+    )));
+
+    fn tcp(ip: IpAddr) -> ClientPeer {
+        ClientPeer::Tcp(SocketAddr::new(ip, 40000))
+    }
     const LOCAL_ORIGIN: &str = "http://127.0.0.1:50509";
 
     fn headers_with(origin: Option<&str>) -> HeaderMap {
@@ -630,7 +628,7 @@ mod tests {
     #[test]
     fn gate_rejects_non_loopback_source() {
         let headers = headers_with(Some(LOCAL_ORIGIN));
-        let public = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)));
+        let public = Some(tcp(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))));
         let err = import_gate_or_reject(&headers, public, None, None, None, None).unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
     }
@@ -640,7 +638,7 @@ mod tests {
     #[test]
     fn gate_admits_ipv4_mapped_loopback() {
         let headers = headers_with(Some(LOCAL_ORIGIN));
-        let mapped = Some(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()));
+        let mapped = Some(tcp(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped())));
         import_gate_or_reject(&headers, mapped, None, None, None, None)
             .expect("ipv4-mapped loopback must be admitted");
     }
@@ -766,7 +764,9 @@ mod tests {
     #[test]
     fn gate_rejects_ipv6_non_loopback() {
         let headers = headers_with(Some(LOCAL_ORIGIN));
-        let public6 = Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)));
+        let public6 = Some(tcp(IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0xdb8, 0, 0, 0, 0, 0, 1,
+        ))));
         let err = import_gate_or_reject(&headers, public6, None, None, None, None).unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
     }

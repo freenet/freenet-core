@@ -444,6 +444,7 @@ use crate::{
     },
 };
 
+use super::client_peer::ClientPeer;
 use super::{ClientError, ClientEventsProxy, ClientId, ConnectionScope, HostResult, OpenRequest};
 use crate::client_events::user_op_rate_limit::UserOpRateLimiter;
 use crate::contract::delegate_capabilities::is_extension_origin;
@@ -1145,7 +1146,7 @@ pub(crate) fn derive_user_context(
 
 /// Outcome of the "should this connection's user token be honored?" gate.
 ///
-/// Pure decision over `(hosted_mode, has_token, source_ip, xfp_https)`, factored
+/// Pure decision over `(hosted_mode, has_token, peer, xfp_https)`, factored
 /// out of the `connection_info` middleware so the security property is provable
 /// without standing up a WS stack (refuse-plaintext-token invariant of #4381).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1173,14 +1174,6 @@ pub(crate) enum UserTokenDecision {
     /// rejected as insecure.
     Local,
 }
-
-/// Whether a source IP is loopback. A direct local browser, or a
-/// TLS-terminating reverse proxy colocated on the same host, both connect from
-/// loopback; anything off-host cannot forge it.
-///
-/// Re-exported from [`crate::client_events::types`] so this file and
-/// [`ConnectionScope`] share ONE definition — see its rustdoc for why.
-pub(crate) use super::types::is_loopback_source;
 
 /// The security-critical gate: decide whether to honor a per-user `userToken`.
 ///
@@ -1221,13 +1214,14 @@ pub(crate) use super::types::is_loopback_source;
 /// | non-loop   | any       | `RejectInsecure` |
 /// | `None`     | any       | `RejectInsecure` |
 ///
-/// A missing source IP (`None`) is treated as insecure (fail closed): we cannot
-/// prove loopback, so we must not honor the token. In production `ConnectInfo`
-/// always yields the peer address; `None` only arises in unit tests that omit it.
+/// "Loopback" here is [`ClientPeer::is_same_host`]. A missing peer (`None`) is
+/// treated as insecure (fail closed): we cannot prove loopback, so we must not
+/// honor the token. In production `ConnectInfo` always yields the peer address;
+/// `None` only arises in unit tests that omit it.
 pub(crate) fn decide_user_token(
     hosted_mode: bool,
     has_token: bool,
-    source_ip: Option<std::net::IpAddr>,
+    peer: Option<ClientPeer>,
     xfp_https: bool,
 ) -> UserTokenDecision {
     // Flag off, or no token presented: no rejection here. This is the ONLY
@@ -1240,11 +1234,8 @@ pub(crate) fn decide_user_token(
 
     // Hosted mode + a token: the source MUST be loopback. A non-loopback source
     // means the token reached the node directly over the network — never honor.
-    let Some(ip) = source_ip else {
-        // No source IP: cannot prove loopback ⇒ fail closed.
-        return UserTokenDecision::RejectInsecure;
-    };
-    if !is_loopback_source(ip) {
+    // No peer: cannot prove loopback ⇒ fail closed.
+    if !peer.is_some_and(|p| p.is_same_host()) {
         return UserTokenDecision::RejectInsecure;
     }
 
@@ -1533,9 +1524,9 @@ async fn connection_info(
     // browser→proxy hop used TLS, set by the TLS-terminating proxy). See
     // `decide_user_token` for the full rationale and truth table.
     //
-    // Source IP: read from the `ConnectInfo<SocketAddr>` request extension that
-    // `axum::serve(..).into_make_service_with_connect_info::<SocketAddr>()` injects
-    // for every connection (the same plumbing `private_network_filter` extracts).
+    // Peer: read from the request extensions (`ClientPeer::from_extensions`,
+    // the `ConnectInfo` that `into_make_service_with_connect_info` injects for
+    // every connection, the same plumbing `private_network_filter` extracts).
     // We read it from `req.extensions()` rather than as a typed extractor so a
     // missing ConnectInfo (only possible in unit tests that omit it) yields
     // `None` and fails CLOSED in the gate below, instead of 500-ing the request.
@@ -1548,10 +1539,7 @@ async fn connection_info(
     // `X-Forwarded-Proto` is trusted ONLY when the source is loopback; from any
     // off-host source it is client-spoofable, so `decide_user_token` consults it
     // only after the source is already proven loopback.
-    let source_ip = req
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|ci| ci.0.ip());
+    let peer = ClientPeer::from_extensions(req.extensions());
     let xfp_https = req
         .headers()
         .get("x-forwarded-proto")
@@ -1574,7 +1562,7 @@ async fn connection_info(
     let user_context = match decide_user_token(
         hosted_mode.0,
         token_str.is_some_and(|t| !t.is_empty()),
-        source_ip,
+        peer,
         xfp_https,
     ) {
         UserTokenDecision::Honor => derive_user_context(hosted_mode.0, token_str),
@@ -1586,7 +1574,7 @@ async fn connection_info(
             // to the operator/user instead. Do not log the token (high-value
             // credential); log only the non-secret source IP and path.
             tracing::warn!(
-                source_ip = ?source_ip,
+                source_ip = ?peer.and_then(|p| p.ip()),
                 xfp_https,
                 request_path = %redact_uri_for_log(req.uri()),
                 "Rejected hosted user token over an insecure connection \
@@ -1615,7 +1603,7 @@ async fn connection_info(
         "connection_info middleware: resolved auth token, hosted-mode context, and encoding protocol",
     );
     // ATTESTED-ORIGIN scope (GHSA-824h-7x5x-wfmf). Classified HERE, from the
-    // same kernel-observed `source_ip` the token gate above already reads, and
+    // same kernel-observed `peer` the token gate above already reads, and
     // NOT inside `websocket_commands`'s `on_upgrade` closure — that closure has
     // no extractor and therefore no access to `ConnectInfo`, which is exactly
     // why the connection's scope has to be captured at this layer and carried
@@ -1623,7 +1611,7 @@ async fn connection_info(
     //
     // Fail closed: a missing `ConnectInfo` yields `Remote`, so a connection we
     // cannot prove local never receives an attested application identity.
-    let connection_scope = ConnectionScope::from_source_ip(source_ip);
+    let connection_scope = ConnectionScope::from_peer(peer);
     // The client's address for the hosted admission's per-source limit (#5773),
     // read only where a cap is installed, so a node without one never parses
     // or warns about the header.
@@ -1633,7 +1621,7 @@ async fn connection_info(
         .is_some()
     {
         let client_source =
-            crate::server::client_api::hosted_admission::client_source(source_ip, req.headers());
+            crate::server::client_api::hosted_admission::client_source(peer, req.headers());
         req.extensions_mut().insert(client_source);
     }
     req.extensions_mut().insert(encoding_protoc);
@@ -3736,6 +3724,7 @@ mod tests {
 
     // ---- refuse-plaintext-token secure-connection gate (#4381) ----
 
+    use crate::client_events::types::is_loopback_source;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     const LOOPBACK_V4: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST); // 127.0.0.1
@@ -3743,6 +3732,11 @@ mod tests {
     const LOOPBACK_V6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST); // ::1
     const PUBLIC_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)); // TEST-NET-3
     const LAN_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)); // private but NOT loopback
+
+    /// A TCP peer at `ip`, as the serve path records it.
+    fn peer_at(ip: IpAddr) -> ClientPeer {
+        ClientPeer::Tcp(std::net::SocketAddr::new(ip, 40000))
+    }
 
     /// `is_loopback_source` accepts loopback v4/v6 and v4-mapped-v6 loopback,
     /// and rejects everything else — including a private-but-not-loopback LAN IP
@@ -3772,7 +3766,7 @@ mod tests {
         for source in [Some(PUBLIC_V4), Some(LAN_V4), Some(LOOPBACK_V4), None] {
             for xfp in [false, true] {
                 assert_eq!(
-                    decide_user_token(false, true, source, xfp),
+                    decide_user_token(false, true, source.map(peer_at), xfp),
                     UserTokenDecision::Local,
                     "flag off must be Local for source={source:?} xfp={xfp}"
                 );
@@ -3788,7 +3782,7 @@ mod tests {
             for source in [Some(PUBLIC_V4), Some(LOOPBACK_V4), None] {
                 for xfp in [false, true] {
                     assert_eq!(
-                        decide_user_token(hosted, false, source, xfp),
+                        decide_user_token(hosted, false, source.map(peer_at), xfp),
                         UserTokenDecision::Local,
                         "no token must be Local for hosted={hosted} source={source:?}"
                     );
@@ -3805,7 +3799,7 @@ mod tests {
     fn gate_loopback_with_https_is_honored() {
         for source in [LOOPBACK_V4, LOOPBACK_V4_ALT, LOOPBACK_V6] {
             assert_eq!(
-                decide_user_token(true, true, Some(source), true),
+                decide_user_token(true, true, Some(peer_at(source)), true),
                 UserTokenDecision::Honor,
                 "loopback {source:?} + XFP=https (intended TLS proxy) must be honored"
             );
@@ -3825,7 +3819,7 @@ mod tests {
     fn gate_loopback_no_https_is_rejected() {
         for source in [LOOPBACK_V4, LOOPBACK_V4_ALT, LOOPBACK_V6] {
             assert_eq!(
-                decide_user_token(true, true, Some(source), false),
+                decide_user_token(true, true, Some(peer_at(source)), false),
                 UserTokenDecision::RejectInsecure,
                 "loopback {source:?} + NO XFP (direct plaintext or plaintext proxy) \
                  must be rejected — Host must NOT grant trust"
@@ -3843,7 +3837,7 @@ mod tests {
         for source in [PUBLIC_V4, LAN_V4] {
             for xfp in [false, true] {
                 assert_eq!(
-                    decide_user_token(true, true, Some(source), xfp),
+                    decide_user_token(true, true, Some(peer_at(source)), xfp),
                     UserTokenDecision::RejectInsecure,
                     "non-loopback {source:?} must be rejected (xfp={xfp}) \
                      — spoofable XFP must NOT widen a remote source"
@@ -3879,26 +3873,31 @@ mod tests {
 
         // Empty token + hosted on + remote source => Local (the regression).
         assert_eq!(
-            decide_user_token(true, has_token(Some("")), Some(PUBLIC_V4), false),
+            decide_user_token(true, has_token(Some("")), Some(peer_at(PUBLIC_V4)), false),
             UserTokenDecision::Local,
             "empty userToken over a remote hosted connection must be Local, not rejected"
         );
         // Empty token + hosted on + loopback + no XFP => Local (no spurious
         // Honor and no rejection either — empty is absent before the gate runs).
         assert_eq!(
-            decide_user_token(true, has_token(Some("")), Some(LOOPBACK_V4), false),
+            decide_user_token(true, has_token(Some("")), Some(peer_at(LOOPBACK_V4)), false),
             UserTokenDecision::Local,
         );
         // Sanity: a NON-empty token over the same remote source IS rejected, so
         // the empty-token allowance is specifically about emptiness.
         assert_eq!(
-            decide_user_token(true, has_token(Some("alice")), Some(PUBLIC_V4), false),
+            decide_user_token(
+                true,
+                has_token(Some("alice")),
+                Some(peer_at(PUBLIC_V4)),
+                false
+            ),
             UserTokenDecision::RejectInsecure,
         );
         // Whitespace is intentionally a real (non-empty) token, consistent with
         // derive_user_context — so it IS gated (rejected over a remote source).
         assert_eq!(
-            decide_user_token(true, has_token(Some(" ")), Some(PUBLIC_V4), false),
+            decide_user_token(true, has_token(Some(" ")), Some(peer_at(PUBLIC_V4)), false),
             UserTokenDecision::RejectInsecure,
             "whitespace token is non-empty => treated as a real token"
         );
@@ -7955,11 +7954,22 @@ mod tests {
             .split("\n#[allow(clippy::too_many_arguments)]")
             .next()
             .unwrap_or(body);
+        // Code lines only: a commented-out call must not satisfy the pin.
+        let body: String = body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
 
         assert!(
-            body.contains("ConnectionScope::from_source_ip(source_ip)"),
+            body.contains("let connection_scope = ConnectionScope::from_peer(peer);"),
             "connection_info must classify the scope from the kernel-observed \
              ConnectInfo peer address, not from a header or a default"
+        );
+        assert!(
+            body.contains("let peer = ClientPeer::from_extensions(req.extensions());"),
+            "the peer the scope is classified from must be the transport's, read \
+             from the request extensions"
         );
         assert!(
             body.contains("req.extensions_mut().insert(connection_scope);"),
