@@ -207,9 +207,10 @@ untrust_ca() {
       fi ;;
     macos)
       # Deleting the certificate removes the trust anchor; its admin trust
-      # setting has nothing left to apply to. (`remove-trusted-cert -d` waits
-      # for an authorization prompt on a headless runner, so it is not used.)
-      bounded 30 $SUDO security delete-certificate -t -c "$CA_CN" /Library/Keychains/System.keychain || true
+      # setting has nothing left to apply to. Anything that edits trust
+      # settings (`remove-trusted-cert -d`, `delete-certificate -t`) waits for
+      # an authorization prompt on a headless runner, so neither is used.
+      bounded 30 $SUDO security delete-certificate -c "$CA_CN" /Library/Keychains/System.keychain || true
       if security find-certificate -c "$CA_CN" /Library/Keychains/System.keychain >/dev/null 2>&1; then
         printf '::warning::throwaway CA is still in the System keychain\n' >&2
       else
