@@ -2320,6 +2320,30 @@ case "$runit_up_out" in
     *"sudo /opt/fn/freenet service restart"*) pass "warn_no_systemd (runit, installed): says how to restart" ;;
     *) fail "warn_no_systemd (runit, installed): says how to restart" "got: $runit_up_out" ;;
 esac
+# The runit service is system-wide, so the closing hints must say uninstalling
+# needs sudo (print_closing_hints "system"), not "Do NOT prefix with sudo".
+# shellcheck disable=SC2016
+runit_mode=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '
+    . "$INSTALL"
+    has_runit_service() { return 0; }
+    installed_service_mode=""
+    warn_no_systemd /opt/fn/freenet runit >/dev/null 2>&1
+    echo "$installed_service_mode"
+')
+check_eq "warn_no_systemd (runit, installed): records a system service for the closing hints" "system" "$runit_mode"
+# Both runit sudo hints quote a path with spaces, like every other sudo hint.
+# shellcheck disable=SC2016
+runit_sp_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '
+    . "$INSTALL"
+    has_runit_service() { return 0; }
+    warn_no_systemd "/opt/My Apps/freenet" runit
+    has_runit_service() { return 1; }
+    warn_no_systemd "/opt/My Apps/freenet" runit
+' 2>&1)
+case "$runit_sp_out" in
+    *"  sudo '/opt/My Apps/freenet' service restart"*"  sudo '/opt/My Apps/freenet' service install --system"*) pass "warn_no_systemd (runit): quotes a path with spaces in the sudo hints" ;;
+    *) fail "warn_no_systemd (runit): quotes a path with spaces in the sudo hints" "got: $runit_sp_out" ;;
+esac
 RUNIT_SVC_ROOT=$(make_init_root runit-svc f:etc/sv/freenet/run)
 ARTIX_SVC_ROOT=$(make_init_root artix-svc f:etc/runit/sv/freenet/run)
 NO_SVC_ROOT=$(make_init_root runit-nosvc d:etc/sv/other)

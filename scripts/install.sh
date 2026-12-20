@@ -1059,8 +1059,11 @@ warn_no_systemd() {
             if has_runit_service ""; then
                 # An upgrade: the service already runs the binary just
                 # replaced, but the running node is still the old version.
+                # The service is system-wide, so the closing hints must say
+                # uninstalling needs sudo (print_closing_hints).
+                installed_service_mode=system
                 echo "The Freenet runit service is installed. To run the new version now:"
-                printf '  sudo %s service restart\n' "$1"
+                printf '  sudo %s service restart\n' "$(shell_word "$1")"
                 echo ""
                 return 0
             fi
@@ -1070,7 +1073,7 @@ warn_no_systemd() {
             warn "and does not restart on its own."
             echo ""
             echo "To run Freenet as a runit service that restarts and updates it, run:"
-            printf '  sudo %s service install --system\n' "$1"
+            printf '  sudo %s service install --system\n' "$(shell_word "$1")"
             echo ""
             return 0
             ;;
