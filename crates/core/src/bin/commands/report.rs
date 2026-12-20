@@ -1020,7 +1020,7 @@ const USER_DIRS: &[UserDir] = &[
     UserDir {
         prefix: "\\home\\",
         name: NameKind::Login,
-        anchor: Anchor::Anywhere,
+        anchor: Anchor::PathStart,
         shared: Shared::None,
     },
     UserDir {
@@ -1103,11 +1103,34 @@ fn follows_user_dir_root(before_lower: &str) -> bool {
             }
         }
     }
+    // A WSL distribution's share, `\\wsl.localhost\<distro>` or
+    // `\\wsl$\<distro>`, at any escaping depth.
+    let collapsed = collapse_backslashes(&before_lower[start..]);
+    for root in ["\\wsl.localhost\\", "\\wsl$\\"] {
+        if let Some(at) = collapsed.rfind(root) {
+            let distro = &collapsed[at + root.len()..];
+            if !distro.is_empty() && !distro.contains('\\') {
+                return true;
+            }
+        }
+    }
     // A mounted macOS volume, `/Volumes/<name>`.
     before.rfind("/volumes/").is_some_and(|at| {
         let name = &before[at + "/volumes/".len()..];
         !name.is_empty() && !name.contains('/') && starts_path(&before[..at])
     })
+}
+
+/// `text` with each run of backslashes reduced to one, so a path escaped
+/// any number of times reads as written.
+fn collapse_backslashes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c != '\\' || !out.ends_with('\\') {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// How far [`follows_user_dir_root`] looks back for a root.
@@ -1349,10 +1372,17 @@ fn own_names(homes: &[String], logins: &[String]) -> Vec<String> {
 }
 
 /// Whether `c` joins a name to a longer identifier, so the match is not the
-/// name on its own: a letter, digit, `_`, `-` or `:` (`max-connections`,
-/// `freenet-core`, `crate::core`).
+/// name on its own: a letter, digit, `_` or `-` (`max-connections`,
+/// `freenet-core`). A single `:` does not (`user:bob`, `bob:x:1000`); a
+/// Rust path's `::` does ([`joined_by_path_separator`]).
 fn joins_identifier(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '-' | ':')
+    c.is_alphanumeric() || matches!(c, '_' | '-')
+}
+
+/// Whether `side` (the text before or after a match) begins at the match
+/// with `::`, a Rust path separator (`crate::max`, `max::Config`).
+fn joined_by_path_separator(before: &str, after: &str) -> bool {
+    before.ends_with("::") || after.starts_with("::")
 }
 
 /// Replaces each of `names` (lower-cased) where it appears on its own
@@ -1375,7 +1405,8 @@ fn scrub_own_names(text: &str, names: &[String]) -> String {
                 .chars()
                 .next()
                 .is_none_or(|c| !joins_identifier(c) && c != '=');
-            if at < copied || !before_ok || !after_ok {
+            let in_path = joined_by_path_separator(&out[..at], &out[end..]);
+            if at < copied || !before_ok || !after_ok || in_path {
                 continue;
             }
             next.push_str(&out[copied..at]);
@@ -3741,6 +3772,7 @@ stack backtrace:
             "a /media/ b /home/",
             "https://h.example/api/run/media/x.png",
             "https://h.example/a/volumes/v/Users/bob",
+            r"C:\proj\home\src\x",
             "C:\\Program Files\\x",
         ];
         for text in kept {
@@ -3778,9 +3810,18 @@ stack backtrace:
             "<user> running as <user>, user=<user> CORP\\<user> alicex xalice <user>"
         );
         // Part of a longer identifier or a key: not the name on its own.
-        let kept = "alice_1 alice-laptop max-connections max=10 freenet-max crate::max";
+        let kept = "alice_1 alice-laptop max-connections max=10 freenet-max crate::max max::Config";
         assert_eq!(scrub_paths(kept, &homes("/home/max")), kept);
         assert_eq!(scrub_paths("a max b", &homes("/home/max")), "a <user> b");
+        assert_eq!(
+            scrub_paths("user:max max:x:1000:1000", &homes("/home/max")),
+            "user:<user> <user>:x:1000:1000"
+        );
+        // Login names go through the same filters as home-derived ones.
+        assert_eq!(
+            own_names(&[], &["root".into(), "ab".into(), "Bob".into()]),
+            vec!["bob".to_string()]
+        );
         assert_eq!(
             scrub_paths(r"owner JSmith ok", &homes(r"C:\Users\JSmith")),
             "owner <user> ok"
