@@ -24,7 +24,11 @@ LATEST = "/freenet/freenet-core/releases/latest"
 
 
 def main():
-    log_path, start, tag, name = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+    log_path, tag, name = sys.argv[1], sys.argv[3], sys.argv[4]
+    try:
+        start = int(sys.argv[2])
+    except ValueError:
+        sys.exit(f"bad start line {sys.argv[2]!r} (requests.at-start)")
     archive = f"/freenet/freenet-core/releases/download/{tag}/{name}"
     rows = []
     with open(log_path, encoding="utf-8") as f:

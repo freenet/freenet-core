@@ -239,7 +239,7 @@ untrust_ca() {
       case "$rc" in
         0) printf '::warning::throwaway CA is still in the Root store\n' >&2 ;;
         124) printf '::warning::could not verify the throwaway CA was removed (certutil timed out)\n' >&2 ;;
-        *) log "throwaway CA removed from the Root store" ;;
+        *) log "throwaway CA removed from the Root store (certutil -store rc=$rc)" ;;
       esac ;;
   esac
 }
@@ -497,12 +497,13 @@ kill_nodes() {
 }
 
 stop_service() {
+  local uninstall_rc=0
   if [ -e "$BIN" ]; then
     [ "$OS" = linux ] && linux_user_env
     log "teardown: service stop"
     bounded 60 "$BIN" service stop </dev/null >>"$REHEARSAL_DIR/teardown.out" 2>&1 || true
     log "teardown: service uninstall"
-    bounded 60 "$BIN" service uninstall </dev/null >>"$REHEARSAL_DIR/teardown.out" 2>&1 || true
+    bounded 60 "$BIN" service uninstall </dev/null >>"$REHEARSAL_DIR/teardown.out" 2>&1 || uninstall_rc=$?
     cat "$REHEARSAL_DIR/teardown.out" 2>/dev/null
   fi
   # The hosts file and CA are restored next; a node still running then could
@@ -517,17 +518,21 @@ stop_service() {
     killed=1
     sleep 2
   done
-  # A supervisor still loaded (uninstall timed out) restarts after its throttle
-  # (launchd: 10 s), so after any kill, look again past that.
-  if [ $killed = 1 ]; then
-    sleep 12
-    left="$(node_pids | tr '\n' ' ')"
-    if [ -n "${left// /}" ]; then
+  # A supervisor still loaded (uninstall timed out, or a node had to be
+  # killed) restarts after its throttle (launchd: 10 s), so look again past
+  # that, a few times, and warn only if one is still running at the end.
+  if [ $killed = 1 ] || [ "$uninstall_rc" = 124 ]; then
+    for attempt in 1 2 3; do
+      sleep 12
+      left="$(node_pids | tr '\n' ' ')"
+      [ -n "${left// /}" ] || { log "teardown: no node process left (re-check $attempt)"; return 0; }
+      log "teardown: node respawned ($left); killing again"
       kill_nodes
-      printf '::warning::node process(es) respawned after teardown and were killed again: %s\n' "$left" >&2
-    else
-      log "teardown: no node process left"
-    fi
+    done
+    # Respawned on every re-check: a supervisor is still loaded, and killing
+    # alone cannot outlast it. Say so; the node may run briefly after the
+    # hosts file and CA are restored (the runner is discarded after the job).
+    printf '::warning::a supervisor keeps respawning the node; it may run after teardown\n' >&2
   fi
 }
 
