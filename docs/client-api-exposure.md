@@ -251,3 +251,36 @@ A connection open when its grant is revoked is closed with 4401 and the reason
 
 Approval does not protect against a malicious program already running as the
 same user, which can open and answer the approval page itself.
+
+## Browser extension grants
+
+A browser extension cannot use the native routes: the browser sends `Origin`
+and `Sec-Fetch-*` on its requests and cannot set an `Authorization` header on a
+WebSocket. It asks for a grant on `POST /v1/app-grants/extension-request` and
+polls `GET /v1/app-grants/extension-request/<id>` instead (#6861). These two
+routes have the same loopback, `Host`, forwarding-header and hosted-node
+refusals as the native ones, but require an `Origin` that is exactly one
+extension's origin (`chrome-extension://<32-letter id>` or
+`moz-extension://<uuid>`), and answer CORS, including the preflight, for that
+origin only. One extension origin may have at most two requests waiting for
+the user and two polls open. The approval page shows the extension's origin
+next to the app, and the grant is bound to that origin and listed with it on
+the Apps and permissions page. Extension grants count toward the same limit
+as native grants. The extension should open the approval page with
+`tabs.create`; the page refuses a load the browser reports as cross-site.
+
+An upgrade whose `Origin` is an extension's is never accepted for its scheme
+alone. It is accepted only when its single `freenet-grant.<token>` WebSocket
+subprotocol names a grant bound to exactly that origin, on a loopback
+connection with a loopback `Host`, no forwarding headers and a node that is
+not hosted; the node then echoes the subprotocol. A token in the query string
+or the `Authorization` header is refused on such an upgrade, a native grant
+is never accepted from an extension origin, and an extension's grant is never
+accepted without its origin. Every refusal is an HTTP 403 before the upgrade
+(503 while the grant store cannot be read). Revocation closes an open
+connection as for native grants.
+
+The origin binding is a consent gate, not isolation between extensions: the
+browser sets `Origin`, so web pages cannot forge it, but an extension allowed
+to rewrite request headers could claim another extension's origin. It would
+still need that extension's token, which only the approved extension received.

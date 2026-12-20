@@ -40,7 +40,15 @@
 //! origin; the approval page shows it next to the app, and the Apps and
 //! permissions page lists and revokes it like a native grant. Both kinds share
 //! [`MAX_NATIVE_GRANTS`] and the pending-request and poll caps, and one
-//! extension origin may hold at most [`MAX_PENDING_PER_ORIGIN`] requests.
+//! extension origin may have at most [`MAX_PENDING_PER_ORIGIN`] requests
+//! waiting for the user and [`MAX_POLLS_PER_ORIGIN`] polls open, so one
+//! extension the user never approved cannot take every slot.
+//!
+//! The extension should open `approve_url` as a new top-level tab of its own
+//! (`chrome.tabs.create` / `browser.tabs.create`), which the browser reports
+//! as a direct navigation. A link or `window.open` from the extension's page
+//! is reported as a cross-site load, which the approval page refuses like any
+//! other site's.
 //!
 //! On the WebSocket the extension presents the token as the subprotocol
 //! `freenet-grant.<token>` (`new WebSocket(url, ["freenet-grant." + token])`),
@@ -111,9 +119,11 @@
 //!   page. The page may not be framed.
 //! - The Apps and permissions list and revoke routes use the same loopback
 //!   gate, so the list is shown exactly where Revoke works.
-//! - On the WebSocket, a grant token is honoured only from the `Authorization`
-//!   header, only for a connection classified as local, only with a loopback
-//!   `Host`, and not when the upgrade request carries forwarding headers.
+//! - On the WebSocket, a native grant token is honoured only from the
+//!   `Authorization` header (an extension's only from the grant subprotocol,
+//!   and only with its own `Origin`), only for a connection classified as
+//!   local, only with a loopback `Host`, and not when the upgrade request
+//!   carries forwarding headers.
 //! - These routes sit behind the same router layers as the rest of the client
 //!   API (the LAN source filter on a non-loopback bind, and the `Host` checks),
 //!   and add their own loopback checks on top.
@@ -226,6 +236,11 @@ const MAX_CONCURRENT_POLLS: usize = 32;
 /// extension cannot take every [`MAX_PENDING_REQUESTS`] slot.
 const MAX_PENDING_PER_ORIGIN: usize = 2;
 
+/// Polls one browser extension origin may hold open at once, so a single
+/// extension cannot take every [`MAX_CONCURRENT_POLLS`] slot and keep other
+/// clients from collecting their answers.
+const MAX_POLLS_PER_ORIGIN: usize = 2;
+
 /// How long a browser may cache a preflight answer for the extension routes.
 const PREFLIGHT_MAX_AGE_SECS: u64 = 600;
 
@@ -276,6 +291,10 @@ struct Inner {
     live: Mutex<HashMap<GrantTokenHash, Vec<(u64, CancellationToken)>>>,
     next_live_id: AtomicU64,
     polls: AtomicUsize,
+    /// Open polls per browser extension origin, at most
+    /// [`MAX_POLLS_PER_ORIGIN`] each; an entry is removed when its count
+    /// drops to zero, so the map holds at most [`MAX_CONCURRENT_POLLS`].
+    extension_polls: Mutex<HashMap<String, usize>>,
     /// Test hook: when set, the next `resolve_connection` waits on it between
     /// registering the connection and reading the store, so a test can act in
     /// that window deterministically.
@@ -404,6 +423,7 @@ impl AppGrantState {
             live: Mutex::new(HashMap::new()),
             next_live_id: AtomicU64::new(0),
             polls: AtomicUsize::new(0),
+            extension_polls: Mutex::new(HashMap::new()),
             #[cfg(test)]
             read_gate: Mutex::new(None),
         }))
@@ -479,10 +499,10 @@ impl AppGrantState {
         }
         // The read, and the hourly last-used refresh it may do, off the
         // async workers.
-        match off_thread(move || caps.native_grant_for(hash)).await {
-            Some(Ok(Some(grant))) if grant.extension_origin.as_deref() != origin => {
-                GrantLookup::NotFound
-            }
+        // The binding is checked inside the read, so a refused presentation
+        // is not recorded as a use.
+        let origin = origin.map(str::to_string);
+        match off_thread(move || caps.native_grant_bound_to(hash, origin.as_deref())).await {
             Some(Ok(Some(grant))) => match grant.app {
                 AppIdentity::WebApp(contract_id) => {
                     // The client demonstrably holds the token: stop offering it
@@ -751,7 +771,8 @@ pub(crate) fn has_forwarding_headers(headers: &HeaderMap) -> bool {
 /// Whether a WebSocket upgrade's headers allow honouring a grant token on it:
 /// no forwarding headers and a loopback `Host`, the same header checks as the
 /// grant's own HTTP routes. The caller separately requires a local connection
-/// scope and a header (not query) token.
+/// scope and a header (not query) token, or for a browser extension the grant
+/// subprotocol.
 pub(crate) fn upgrade_may_use_grant(headers: &HeaderMap) -> bool {
     !has_forwarding_headers(headers) && host_is_loopback(headers)
 }
@@ -904,11 +925,16 @@ async fn extension_preflight(
     if !header("access-control-request-method").is_some_and(|m| m == "GET" || m == "POST") {
         return refuse(StatusCode::FORBIDDEN, "method not allowed");
     }
-    let only_content_type = header("access-control-request-headers").is_none_or(|h| {
-        h.split(',')
-            .map(str::trim)
-            .all(|n| n.is_empty() || n.eq_ignore_ascii_case("content-type"))
-    });
+    let only_content_type = headers
+        .get_all("access-control-request-headers")
+        .iter()
+        .all(|v| {
+            v.to_str().is_ok_and(|h| {
+                h.split(',')
+                    .map(str::trim)
+                    .all(|n| n.is_empty() || n.eq_ignore_ascii_case("content-type"))
+            })
+        });
     if !only_content_type {
         return refuse(StatusCode::FORBIDDEN, "header not allowed");
     }
@@ -1047,7 +1073,10 @@ async fn open_request(
         if let Some(origin) = &extension_origin {
             let from_origin = pending
                 .values()
-                .filter(|p| p.extension_origin.as_ref() == Some(origin))
+                .filter(|p| {
+                    p.extension_origin.as_ref() == Some(origin)
+                        && matches!(p.outcome, Outcome::Pending)
+                })
                 .count();
             if from_origin >= MAX_PENDING_PER_ORIGIN {
                 return refuse(
@@ -1089,6 +1118,41 @@ async fn open_request(
 
 /// Releases a poll slot on drop.
 struct PollSlot(AppGrantState);
+
+/// Releases one extension origin's poll slot on drop.
+struct ExtensionPollSlot {
+    state: AppGrantState,
+    origin: String,
+}
+
+impl ExtensionPollSlot {
+    /// Take one of `origin`'s [`MAX_POLLS_PER_ORIGIN`] slots, or `None` when
+    /// it already holds them all.
+    fn take(state: &AppGrantState, origin: &str) -> Option<Self> {
+        let mut polls = state.0.extension_polls.lock();
+        let count = polls.entry(origin.to_string()).or_default();
+        if *count >= MAX_POLLS_PER_ORIGIN {
+            return None;
+        }
+        *count += 1;
+        Some(Self {
+            state: state.clone(),
+            origin: origin.to_string(),
+        })
+    }
+}
+
+impl Drop for ExtensionPollSlot {
+    fn drop(&mut self) {
+        let mut polls = self.state.0.extension_polls.lock();
+        if let Some(count) = polls.get_mut(&self.origin) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                polls.remove(&self.origin);
+            }
+        }
+    }
+}
 
 impl Drop for PollSlot {
     fn drop(&mut self) {
@@ -1223,6 +1287,20 @@ async fn poll_extension_request(
 
 /// Long-poll a request after its route's gate has passed.
 async fn poll(state: &AppGrantState, request_id: &str, origin: Option<&str>) -> Response {
+    // Taken before the shared slot, so an extension at its own limit never
+    // holds a shared one.
+    let _origin_slot = match origin {
+        Some(origin) => match ExtensionPollSlot::take(state, origin) {
+            Some(slot) => Some(slot),
+            None => {
+                return refuse(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "this extension already has polls open",
+                );
+            }
+        },
+        None => None,
+    };
     if state.0.polls.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_POLLS {
         state.0.polls.fetch_sub(1, Ordering::AcqRel);
         return refuse(StatusCode::TOO_MANY_REQUESTS, "too many polls");

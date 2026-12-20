@@ -1291,6 +1291,7 @@ fn page_scripts_match_the_routes_and_body_keys() {
     for key in [
         "g.unreadable",
         "g.client_name",
+        "g.extension_origin",
         "g.app",
         "g.created_at_ms",
         "g.last_used_at_ms",
@@ -2115,4 +2116,77 @@ async fn extension_grants_are_listed_with_their_origin_and_revocable() {
         resolve_ext(&state, &token, FIREFOX).await,
         GrantLookup::NotFound
     ));
+}
+
+/// One extension cannot hold every shared poll slot: it gets at most
+/// `MAX_POLLS_PER_ORIGIN` open polls, and its slots come back when they end.
+#[tokio::test(start_paused = true)]
+async fn extension_polls_are_capped_per_origin() {
+    let (state, _) = new_state();
+    let r = router(&state);
+    let (request_id, _) = ext_create(&r, CHROME).await;
+    let (other_id, _) = ext_create(&r, FIREFOX).await;
+    let held: Vec<_> = (0..MAX_POLLS_PER_ORIGIN)
+        .map(|_| {
+            let r = r.clone();
+            let req = ext_poll_req(&request_id, CHROME);
+            tokio::spawn(async move { send_cors(&r, req).await })
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.0.polls.load(Ordering::SeqCst) < MAX_POLLS_PER_ORIGIN {
+        assert!(Instant::now() < deadline, "the polls are open");
+        tokio::task::yield_now().await;
+    }
+    let (status, acao, _) = send_cors(&r, ext_poll_req(&request_id, CHROME)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(acao.as_deref(), Some(CHROME));
+    assert_eq!(
+        state.0.polls.load(Ordering::SeqCst),
+        MAX_POLLS_PER_ORIGIN,
+        "a refused poll takes no shared slot"
+    );
+    // Another extension, and a native client, still poll.
+    let other = {
+        let r = r.clone();
+        let req = ext_poll_req(&other_id, FIREFOX);
+        tokio::spawn(async move { send_cors(&r, req).await })
+    };
+    let (native_id, _) = create(&r).await;
+    let native = {
+        let r = r.clone();
+        let req = poll_req(&native_id);
+        tokio::spawn(async move { send(&r, req).await })
+    };
+    for h in held {
+        assert_eq!(h.await.unwrap().0, StatusCode::ACCEPTED);
+    }
+    assert_eq!(other.await.unwrap().0, StatusCode::ACCEPTED);
+    assert_eq!(native.await.unwrap().0, StatusCode::ACCEPTED);
+    assert!(state.0.extension_polls.lock().is_empty(), "slots released");
+    assert_eq!(
+        send_cors(&r, ext_poll_req(&request_id, CHROME)).await.0,
+        StatusCode::ACCEPTED
+    );
+}
+
+/// Only requests still waiting for the user count against an extension's
+/// pending cap, so answering (here, denying) frees the slot at once.
+#[tokio::test]
+async fn answered_requests_do_not_count_against_the_per_origin_cap() {
+    let (state, _) = new_state();
+    let r = router(&state);
+    for _ in 0..MAX_PENDING_PER_ORIGIN + 1 {
+        let (_, approve_id) = ext_create(&r, CHROME).await;
+        let nonce = open_page(&r, &approve_id).await;
+        assert_eq!(
+            send(
+                &r,
+                approve_req(&approve_id, &nonce, false, Some(SELF_ORIGIN))
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
 }

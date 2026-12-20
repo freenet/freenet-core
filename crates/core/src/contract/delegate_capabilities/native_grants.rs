@@ -324,17 +324,32 @@ impl DelegateCapabilities {
         Ok(self.storage.all_native_grants()?.len())
     }
 
-    /// The grant a presented token names, if any. Refreshes `last_used_at`
-    /// at most once per [`LAST_USED_WRITE_INTERVAL_MS`].
+    /// The native (not extension-bound) grant a presented token names, if
+    /// any. See [`Self::native_grant_bound_to`].
+    #[cfg(test)]
+    pub(crate) fn native_grant_for(
+        &self,
+        token_hash: GrantTokenHash,
+    ) -> anyhow::Result<Option<NativeGrant>> {
+        self.native_grant_bound_to(token_hash, None)
+    }
+
+    /// The grant a presented token names, if its origin binding equals
+    /// `extension_origin` (`None`: a native grant; `Some`: a grant bound to
+    /// exactly that browser extension origin, #6861). A grant with another
+    /// binding reads as no grant and is not touched. Refreshes `last_used_at`
+    /// of a matching grant at most once per [`LAST_USED_WRITE_INTERVAL_MS`],
+    /// so a refused presentation never counts as a use.
     ///
     /// The refresh is a conditional update of the EXISTING row in one write
     /// transaction. It must never be a plain write of the record read above: a
     /// revocation landing between that read and the write would be undone, and
     /// the revoked token would work again. A failed refresh is logged and does
     /// not refuse the connection.
-    pub(crate) fn native_grant_for(
+    pub(crate) fn native_grant_bound_to(
         &self,
         token_hash: GrantTokenHash,
+        extension_origin: Option<&str>,
     ) -> anyhow::Result<Option<NativeGrant>> {
         let Some(bytes) = self.storage.get_native_grant(&token_hash.0)? else {
             return Ok(None);
@@ -346,6 +361,9 @@ impl DelegateCapabilities {
             tracing::warn!("Unreadable native app grant record");
             anyhow::bail!("unreadable native app grant record");
         };
+        if grant.extension_origin.as_deref() != extension_origin {
+            return Ok(None);
+        }
         let now = self.now_ms();
         if now.saturating_sub(grant.last_used_at_ms) >= LAST_USED_WRITE_INTERVAL_MS {
             let refreshed =
@@ -539,11 +557,17 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(
-            c.native_grant_for(t.hash())
+            c.native_grant_bound_to(t.hash(), Some(CHROME))
                 .unwrap()
                 .unwrap()
                 .extension_origin,
             Some(CHROME.to_string())
+        );
+        assert_eq!(c.native_grant_for(t.hash()).unwrap(), None, "not native");
+        assert_eq!(
+            c.native_grant_bound_to(t.hash(), Some(FIREFOX)).unwrap(),
+            None,
+            "not another extension's"
         );
     }
 
@@ -612,6 +636,38 @@ mod tests {
         c.native_grant_for(t.hash()).unwrap().unwrap();
         let g = &c.native_grants().unwrap()[0].1;
         assert!(g.last_used_at_ms > created, "{g:?}");
+    }
+
+    /// An extension grant's refresh keeps its origin binding (and record
+    /// version), and a presentation with the wrong binding is not a use.
+    #[test]
+    fn extension_grant_refresh_keeps_the_origin_and_ignores_refused_lookups() {
+        let (c, time) = mock_caps(Arc::new(MemoryCapabilityStorage::default()));
+        let t = GrantToken::generate();
+        assert!(
+            c.create_grant_bound_to(t.hash(), app(1), "x", Some(FIREFOX))
+                .unwrap()
+        );
+        let created = c.native_grants().unwrap()[0].1.created_at_ms;
+        time.advance_time(std::time::Duration::from_millis(
+            LAST_USED_WRITE_INTERVAL_MS + 1,
+        ));
+        assert_eq!(c.native_grant_for(t.hash()).unwrap(), None);
+        assert_eq!(
+            c.native_grant_bound_to(t.hash(), Some(CHROME)).unwrap(),
+            None
+        );
+        assert_eq!(
+            c.native_grants().unwrap()[0].1.last_used_at_ms,
+            created,
+            "a refused lookup is not a use"
+        );
+        c.native_grant_bound_to(t.hash(), Some(FIREFOX))
+            .unwrap()
+            .unwrap();
+        let g = &c.native_grants().unwrap()[0].1;
+        assert!(g.last_used_at_ms > created, "{g:?}");
+        assert_eq!(g.extension_origin.as_deref(), Some(FIREFOX));
     }
 
     /// A revocation landing between the lookup's read and its last-used
