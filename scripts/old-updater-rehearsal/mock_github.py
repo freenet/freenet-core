@@ -146,11 +146,31 @@ def build_handler(tag, assets_dir, asset_names, log_path, log_lock):
 
 class DualStackServer(ThreadingHTTPServer):
     daemon_threads = True
+    tls_ctx = None
+
+    def finish_request(self, request, client_address):
+        # Handshake here, in the per-connection thread: wrapping the listening
+        # socket instead handshakes inside accept(), so one stalled client
+        # would block every other connection.
+        request.settimeout(30)
+        try:
+            tls = self.tls_ctx.wrap_socket(request, server_side=True)
+        except (ssl.SSLError, OSError) as e:
+            print(f"mock: TLS handshake from {client_address} failed: {e}", file=sys.stderr)
+            return
+        try:
+            super().finish_request(tls, client_address)
+        finally:
+            try:
+                tls.close()
+            except OSError:
+                pass
 
 
 def serve(family, addr, port, handler, ctx, ready):
     class Server(DualStackServer):
         address_family = family
+        tls_ctx = ctx
 
     try:
         httpd = Server((addr, port), handler)
@@ -158,7 +178,6 @@ def serve(family, addr, port, handler, ctx, ready):
         print(f"mock: could not bind [{addr}]:{port}: {e}", file=sys.stderr)
         ready.append(("fail", addr))
         return
-    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
     ready.append(("ok", addr))
     httpd.serve_forever()
 

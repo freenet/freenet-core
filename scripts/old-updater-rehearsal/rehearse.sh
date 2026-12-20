@@ -19,8 +19,14 @@
 # Inputs (environment): OLD_VERSION (e.g. 0.2.172), TARGET_TAG (e.g. v0.2.178),
 # REHEARSAL_DIR (work dir holding assets/ and asset-names.txt), REHEARSAL_OUT.
 #
-# This script never reads a GitHub token and never talks to the GitHub API: the
-# target release's files are fetched by an earlier workflow step.
+# This script never talks to the GitHub API, and the workflow never gives it a
+# token: the target release's files are fetched by an earlier workflow step.
+#
+# The commit check reads the target's own log lines. Their wording is owned by
+# crates/core/src/bin/commands/rollback.rs (`commit_announcement` and the
+# "Auto-update probation passed" info!), and the marker file and pin names
+# (update_probation.json, known_bad_version) by the same file. A reword there
+# turns this rehearsal red, not falsely green.
 
 set -uo pipefail
 
@@ -30,6 +36,11 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 : "${REHEARSAL_DIR:?}"
 : "${REHEARSAL_OUT:=$REHEARSAL_DIR/out}"
 MOCK_HOSTS=(github.com api.github.com objects.githubusercontent.com release-assets.githubusercontent.com)
+# Released nodes up to 0.2.177 report central telemetry by default, and the
+# service does not inherit our environment. Pointing the collector's host at
+# loopback (where nothing listens on its port) keeps rehearsal nodes out of the
+# production telemetry on every OS without depending on per-OS config paths.
+BLACKHOLE_HOSTS=(telemetry.freenet.org)
 HOSTS_MARK="# old-updater-rehearsal"
 CA_CN="Freenet old-updater rehearsal throwaway CA"
 # Wall-clock budget for detect -> stage -> exit 42 -> install -> restart ->
@@ -140,6 +151,7 @@ CN = $CA_CN
 basicConstraints = critical,CA:TRUE,pathlen:0
 keyUsage = critical,keyCertSign,cRLSign
 subjectKeyIdentifier = hash
+nameConstraints = critical,permitted;DNS:github.com,permitted;DNS:githubusercontent.com
 EOF
   local san="" i=1
   for h in "${MOCK_HOSTS[@]}"; do san="${san}DNS.$i = $h"$'\n'; i=$((i + 1)); done
@@ -195,9 +207,9 @@ untrust_ca() {
       fi ;;
     macos)
       if [ -f "$REHEARSAL_DIR/tls/ca.crt" ]; then
-        bounded 30 $SUDO security remove-trusted-cert -d "$REHEARSAL_DIR/tls/ca.crt" 2>/dev/null || true
+        bounded 30 $SUDO security remove-trusted-cert -d "$REHEARSAL_DIR/tls/ca.crt" || true
       fi
-      bounded 30 $SUDO security delete-certificate -c "$CA_CN" /Library/Keychains/System.keychain 2>/dev/null || true ;;
+      bounded 30 $SUDO security delete-certificate -c "$CA_CN" /Library/Keychains/System.keychain || true ;;
     windows)
       bounded 30 certutil.exe -delstore Root "$CA_CN" >/dev/null 2>&1 || true ;;
   esac
@@ -211,10 +223,13 @@ redirect_hosts() {
     for h in "${MOCK_HOSTS[@]}"; do
       printf '127.0.0.1 %s %s\n' "$h" "$HOSTS_MARK"
       [ "$with_v6" = 1 ] && printf '::1 %s %s\n' "$h" "$HOSTS_MARK"
+    done
+    for h in "${BLACKHOLE_HOSTS[@]}"; do
+      printf '127.0.0.1 %s %s\n::1 %s %s\n' "$h" "$HOSTS_MARK" "$h" "$HOSTS_MARK"
     done; } >> "$tmp"
   $SUDO cp "$tmp" "$HOSTS_FILE" || fail "could not write $HOSTS_FILE"
   flush_dns
-  log "hosts redirect in place for ${MOCK_HOSTS[*]} (IPv6: $with_v6)"
+  log "hosts redirect in place for ${MOCK_HOSTS[*]} (IPv6: $with_v6); blackholed: ${BLACKHOLE_HOSTS[*]}"
 }
 
 restore_hosts() {
@@ -282,6 +297,17 @@ probe_redirect() {
   log "probe: $out"
   [ "$out" = "302 https://github.com/$REPO/releases/tag/$TARGET_TAG" ] \
     || fail "the hosts redirect does not reach the mock (got '$out')"
+  # Same request through the OS store alone (no --cacert), which is what the
+  # node reads. Linux curl uses the bundle update-ca-certificates writes and
+  # Windows curl uses schannel (the Root store). macOS curl is not built
+  # against the keychain, so there the node itself is the only check.
+  if [ "$OS" != macos ]; then
+    out="$(curl -sS ${extra[@]+"${extra[@]}"} -o /dev/null -w '%{http_code}' \
+      "https://github.com/$REPO/releases/latest" 2>&1)" \
+      || fail "the throwaway CA is not trusted through the OS store: $out"
+    [ "$out" = 302 ] || fail "OS-store probe got '$out', expected 302"
+    log "probe via the OS trust store: $out"
+  fi
   # The mock logs a request after writing the response, so allow it a moment.
   local i
   for i in $(seq 1 25); do
@@ -329,27 +355,36 @@ stop_service() {
   cat "$REHEARSAL_DIR/teardown.out" 2>/dev/null
 }
 
-marker_version() {
-  sed -n 's/.*"new_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$STATE_DIR/update_probation.json" 2>/dev/null | head -n 1
+marker_field() {
+  sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$STATE_DIR/update_probation.json" 2>/dev/null | head -n 1
 }
+marker_version() { marker_field new_version; }
 
-logs_contain() {
-  local needle="$1" d
+# Where the TARGET binary announced committing its probation, as "file: line".
+# Only text logs are searched: the state dir also holds known_good_binary, a
+# copy of the old executable whose string table contains both phrases. Each
+# match must name the target version, so no other version's line counts.
+commit_evidence() {
+  local target="$1" d hits="$REHEARSAL_DIR/commit-hits.txt"
+  : > "$hits"
   for d in "${LOG_DIRS[@]}"; do
-    [ -d "$d" ] && grep -rqaF -- "$needle" "$d" 2>/dev/null && return 0
+    [ -d "$d" ] && grep -rHaF --include='*.log' -- "Auto-update probation passed" "$d" >> "$hits" 2>/dev/null
   done
   if [ "$OS" = linux ]; then
     journalctl --user -u freenet --no-pager -o cat 2>/dev/null > "$REHEARSAL_DIR/journal.txt" || true
     $SUDO journalctl _UID="$(id -u)" --no-pager -o cat 2>/dev/null >> "$REHEARSAL_DIR/journal.txt" || true
-    grep -qaF -- "$needle" "$REHEARSAL_DIR/journal.txt" && return 0
+    grep -HaF -- "Freenet $target: post-update probation passed" "$REHEARSAL_DIR/journal.txt" >> "$hits" 2>/dev/null
   fi
-  return 1
+  # Tracing form carries version="X"; the stderr form names it in the text.
+  grep -aE -- "version=\"$target\"|Freenet $target: post-update" "$hits" 2>/dev/null | head -n 1
 }
 
 mock_served() {
   # 200 GET of a path under the target's download prefix.
-  grep -F "\"path\": \"/$REPO/releases/download/$TARGET_TAG/$1\"" "$REHEARSAL_DIR/requests.jsonl" \
-    | grep -qF '"status": 200'
+  local n
+  n="$(grep -F "\"path\": \"/$REPO/releases/download/$TARGET_TAG/$1\"" "$REHEARSAL_DIR/requests.jsonl" \
+    | grep -cF '"status": 200')"
+  [ "${n:-0}" -gt 0 ]
 }
 
 cmd_run() {
@@ -370,7 +405,12 @@ cmd_run() {
     v="$(marker_version)"
     if [ -n "$v" ]; then
       if [ "$v" = "$target" ]; then
-        [ $saw_marker = 0 ] && log "probation armed for $v ($((SECONDS))s)"
+        if [ $saw_marker = 0 ]; then
+          local prev; prev="$(marker_field previous_version)"
+          [ "$prev" = "$OLD_VERSION" ] \
+            || fail "probation marker records previous_version '$prev', expected $OLD_VERSION (the old binary did not perform this update)"
+          log "probation armed for $v by $prev ($((SECONDS))s)"
+        fi
         saw_marker=1
       else
         fail "probation marker names '$v', expected $target"
@@ -389,23 +429,22 @@ cmd_run() {
 
   # The marker is also deleted when a node discards a stale one, which is not a
   # commit: require the commit announcement itself.
-  local i committed=0
+  local i evidence=""
   for i in $(seq 1 12); do
-    if logs_contain "post-update probation passed" || logs_contain "Auto-update probation passed"; then
-      committed=1; break
-    fi
+    evidence="$(commit_evidence "$target")"
+    [ -n "$evidence" ] && break
     sleep 5
   done
-  [ $committed = 1 ] || fail "probation marker cleared but no commit announcement was logged"
+  [ -n "$evidence" ] || fail "probation marker cleared but $target logged no commit announcement"
+  log "commit announced: $evidence"
 
   local got; got="$("$BIN" --version 2>&1 | sed -n 's/^Freenet version: \([^ ]*\).*/\1/p' | head -n 1)"
   [ "$got" = "$target" ] || fail "installed binary reports '$got', expected $target"
   [ ! -f "$STATE_DIR/known_bad_version" ] || fail "known-bad pin present after the update"
 
-  local sigset_ok=0
   mock_served SHA256SUMS.txt && mock_served "$(archive_name)" || fail "the mock did not serve SHA256SUMS.txt and $(archive_name): the update did not come through it"
-  mock_served SHA256SUMS.txt.sigset && sigset_ok=1
-  mock_served SHA256SUMS.txt.sig || [ $sigset_ok = 1 ] || fail "no signature file was fetched from the mock"
+  # Every rehearsable release (0.2.172+) verifies the signature set.
+  mock_served SHA256SUMS.txt.sigset || fail "SHA256SUMS.txt.sigset was not fetched from the mock"
   grep -qF "\"path\": \"/repos/$REPO/releases/tags/$TARGET_TAG\"" "$REHEARSAL_DIR/requests.jsonl" \
     || log "note: the asset list was not fetched from the mocked API (staging may have used direct URLs only)"
 
@@ -433,10 +472,17 @@ cmd_teardown() {
 cmd_collect() {
   mkdir -p "$REHEARSAL_OUT"
   local d
+  local f dest
+  # Logs and small state files only: the state dir also holds a copy of the
+  # old binary, which is not worth uploading.
   for d in "${LOG_DIRS[@]}"; do
-    [ -d "$d" ] && cp -R "$d" "$REHEARSAL_OUT/$(basename "$(dirname "$d")")-$(basename "$d")" 2>/dev/null
+    [ -d "$d" ] || continue
+    dest="$REHEARSAL_OUT/$(basename "$(dirname "$d")")-$(basename "$d")"
+    mkdir -p "$dest"
+    find "$d" -maxdepth 2 -type f \( -name '*.log' -o -name '*.json' -o -name 'known_bad_version' \) \
+      -exec cp {} "$dest/" \; 2>/dev/null
   done
-  for f in requests.jsonl mock.out mock.ready service-install.out service-start.out service-status.out teardown.out journal.txt; do
+  for f in requests.jsonl mock.out mock.ready service-install.out service-start.out service-status.out teardown.out journal.txt commit-hits.txt; do
     [ -f "$REHEARSAL_DIR/$f" ] && cp "$REHEARSAL_DIR/$f" "$REHEARSAL_OUT/" 2>/dev/null
   done
   if [ "$OS" = linux ]; then

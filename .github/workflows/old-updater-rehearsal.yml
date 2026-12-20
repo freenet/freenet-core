@@ -34,38 +34,51 @@ name: Old-updater rehearsal
 #
 # Not covered: 0.2.157-0.2.171 (they trust only bundled roots and cannot be
 # redirected; they are refused up front), the macOS .app/DMG update path, the
-# real GitHub `latest` redirect, Docker and Nix wrappers.
+# real GitHub `latest` redirect and its hop to release-assets.githubusercontent
+# (the mock serves assets directly), Docker and Nix wrappers. The mock serves
+# only valid signed assets, so a release whose signature check were skipped
+# would still pass: this is not a negative test of verification.
 #
 # Safety: `permissions: contents: read` only. The token is passed to ONE step
 # (the asset download) and never to a step that runs a freenet binary, the
-# mock or the installer. Nothing here creates, edits, un-drafts or tags a
-# release, and the old binary cannot reach the real GitHub while the redirect
-# is in place. The node it runs is a normal peer for a few minutes.
+# mock or the installer, and runs only `gh` (no repository code). Nothing here
+# creates, edits, un-drafts or tags a release. While the hosts redirect is in
+# place, a binary that resolves names through the OS (as freenet does) reaches
+# the mock, not GitHub. The node it runs joins the live network as a normal
+# peer for a few minutes; its central telemetry is blackholed (rehearse.sh).
 #
 # LIMITATION, measured on the validation runs of #6866: the read-only workflow
 # token cannot see DRAFT releases (the draft count it reports is 0 while a
 # draft exists). So today this rehearses PUBLISHED targets only. Rehearsing a
 # 1.0.0 draft before un-draft needs a token that can read drafts, passed to the
 # download step only; that is a deliberate decision left to a maintainer, not
-# something this workflow does.
+# something this workflow does. A draft target would also put an unreleased
+# build on the live network for a few minutes per job; decide that explicitly
+# (or isolate the node) before enabling it.
 
 on:
   workflow_dispatch:
     inputs:
       target_tag:
-        description: "Release to update TO (published or draft), e.g. v0.2.178"
+        description: "PUBLISHED release to update TO, e.g. v0.2.178 (drafts are invisible to this token)"
         required: true
         default: "v0.2.178"
       old_versions:
         description: "Space-separated releases to update FROM (each >= 0.2.172)"
         required: true
         default: "0.2.172 0.2.177"
+  # TEMPORARY, for validating this workflow on its own PR (workflow_dispatch
+  # needs the file on main). Remove before merge.
+  pull_request:
+    paths:
+      - .github/workflows/old-updater-rehearsal.yml
+      - scripts/old-updater-rehearsal/**
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.target_tag || 'v0.2.178' }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.target_tag || 'v0.2.178' }}-${{ inputs.old_versions || 'default' }}
   cancel-in-progress: false
 
 jobs:
@@ -89,6 +102,8 @@ jobs:
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::target_tag must be vX.Y.Z, got '$tag'"; exit 1; }
           target="${tag#v}"
           json="["
+          seen=" "
+          set -f  # the loop splits on whitespace; never glob
           for v in $OLD_VERSIONS_IN; do
             [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::old version must be X.Y.Z, got '$v'"; exit 1; }
             # Releases before 0.2.172 ignore the OS trust store, so they cannot
@@ -100,8 +115,11 @@ jobs:
             if [ "$(printf '%s\n%s\n' "$v" "$target" | sort -V | tail -n1)" != "$target" ] || [ "$v" = "$target" ]; then
               echo "::error::old version $v is not older than $target"; exit 1
             fi
+            case "$seen" in *" $v "*) continue ;; esac
+            seen="$seen$v "
             json="$json\"$v\","
           done
+          set +f
           json="${json%,}]"
           [ "$json" != "[]" ] || { echo "::error::no old versions given"; exit 1; }
           echo "target_tag=$tag" >> "$GITHUB_OUTPUT"
@@ -137,21 +155,30 @@ jobs:
           echo "REHEARSAL_DIR=$tmp/rehearsal" >> "$GITHUB_ENV"
           echo "REHEARSAL_OUT=$tmp/rehearsal/out" >> "$GITHUB_ENV"
 
+      - name: Asset names for this platform (no token)
+        id: patterns
+        run: |
+          set -euo pipefail
+          p="$(bash scripts/old-updater-rehearsal/rehearse.sh asset-patterns)"
+          [ -n "$p" ] || { echo "::error::no asset patterns for this runner"; exit 1; }
+          { echo "list<<EOF"; echo "$p"; echo "EOF"; } >> "$GITHUB_OUTPUT"
+
       - name: Download the target release's assets (read-only token)
         env:
+          ASSET_PATTERNS: ${{ steps.patterns.outputs.list }}
           GH_TOKEN: ${{ github.token }} # coalesce-exempt: read-only release download; emits no downstream event
         run: |
           set -euo pipefail
           mkdir -p "$REHEARSAL_DIR/assets"
           if ! gh release view "$TARGET_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' \
             > "$REHEARSAL_DIR/asset-names.txt"; then
-            echo "::error::$TARGET_TAG is not visible to this token. A draft is invisible to the read-only workflow token (see the header)."
+            echo "::error::could not read release $TARGET_TAG (does not exist, a draft - invisible to the read-only workflow token, see the header - or an API error above)"
             exit 1
           fi
           echo "Target lists $(wc -l < "$REHEARSAL_DIR/asset-names.txt") assets"
           patterns=()
-          while IFS= read -r p; do patterns+=(--pattern "$p"); done \
-            < <(bash scripts/old-updater-rehearsal/rehearse.sh asset-patterns)
+          while IFS= read -r p; do if [ -n "$p" ]; then patterns+=(--pattern "$p"); fi; done <<< "$ASSET_PATTERNS"
+          [ ${#patterns[@]} -gt 0 ] || { echo "::error::empty asset pattern list"; exit 1; }
           gh release download "$TARGET_TAG" --repo "$GITHUB_REPOSITORY" \
             --dir "$REHEARSAL_DIR/assets" "${patterns[@]}"
           ls -la "$REHEARSAL_DIR/assets"
