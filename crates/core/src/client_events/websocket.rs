@@ -5169,6 +5169,14 @@ mod tests {
             (status, String::from_utf8_lossy(&body).into_owned())
         }
 
+        let max_len_proto = format!(
+            "{GRANT_SUBPROTOCOL_PREFIX}{}",
+            "a".repeat(MAX_SUBPROTOCOL_TOKEN_LEN)
+        );
+        let over_max_len_proto = format!(
+            "{GRANT_SUBPROTOCOL_PREFIX}{}",
+            "a".repeat(MAX_SUBPROTOCOL_TOKEN_LEN + 1)
+        );
         assert_eq!(
             call(&router, EXT_CHROME, &["freenet-grant.Abc123"], &[], "").await,
             (
@@ -5176,6 +5184,22 @@ mod tests {
                 format!("{EXT_CHROME}|freenet-grant.Abc123|false")
             ),
             "the token travels only in the extension upgrade, never as an auth token"
+        );
+        assert_eq!(
+            call(&router, EXT_CHROME, &["freenet-grant.a"], &[], "").await,
+            (
+                StatusCode::OK,
+                format!("{EXT_CHROME}|freenet-grant.a|false")
+            ),
+            "minimum 1-character grant token is accepted"
+        );
+        assert_eq!(
+            call(&router, EXT_CHROME, &[max_len_proto.as_str()], &[], "").await,
+            (
+                StatusCode::OK,
+                format!("{EXT_CHROME}|{max_len_proto}|false")
+            ),
+            "grant token of exactly MAX_SUBPROTOCOL_TOKEN_LEN (128) characters is accepted"
         );
         assert_eq!(
             call(
@@ -5205,6 +5229,12 @@ mod tests {
                 "",
             ),
             ("empty token", &["freenet-grant."][..], &[][..], ""),
+            (
+                "token over MAX_SUBPROTOCOL_TOKEN_LEN (129)",
+                &[over_max_len_proto.as_str()][..],
+                &[][..],
+                "",
+            ),
             ("not base58", &["freenet-grant.a_b"][..], &[][..], ""),
             (
                 "query-string token",
@@ -5225,6 +5255,26 @@ mod tests {
                 "{why}"
             );
         }
+        // Non-UTF-8 Sec-WebSocket-Protocol values are ignored (not parsed as
+        // a valid grant subprotocol) and rejected with 403.
+        let non_utf8_req = Request::builder()
+            .uri("/v1/contract/command?encodingProtocol=native")
+            .header("host", "127.0.0.1:7509")
+            .header("upgrade", "websocket")
+            .header("connection", "Upgrade")
+            .header("origin", EXT_CHROME)
+            .header(
+                axum::http::header::SEC_WEBSOCKET_PROTOCOL,
+                axum::http::HeaderValue::from_bytes(b"freenet-grant.\xff").unwrap(),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let non_utf8_resp = router.clone().oneshot(non_utf8_req).await.unwrap();
+        assert_eq!(
+            non_utf8_resp.status(),
+            StatusCode::FORBIDDEN,
+            "non-UTF-8 Sec-WebSocket-Protocol header must be refused"
+        );
         // Not an extension origin: the ordinary origin policy refuses it.
         assert_eq!(
             call(
