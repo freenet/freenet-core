@@ -381,7 +381,8 @@ Pattern (registration in wasmtime_engine.rs):
 
 Pattern (logic in native_api.rs):
   pub(super) fn host_function(id: i64, ptr: i64, len: i32) -> i64 {
-      // Use MEM_ADDR map to access instance memory
+      // Copy the bounds with mem_bounds(id); never hold a MEM_ADDR Ref
+      // across I/O or other slow work (#6881)
       // Validate args
       // Execute in controlled manner
       // Return result (not host memory pointer)

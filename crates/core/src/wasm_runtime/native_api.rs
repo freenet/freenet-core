@@ -1168,7 +1168,9 @@ pub(super) struct DelegateCallEnv {
 //     every `DelegateEnvGuard` install and drop on that shard for the length
 //     of the I/O. Hold no other map's guard across that I/O: `MEM_ADDR` is
 //     released before it (`mem_bounds`, #6881). The way to remove this
-//     guard from the I/O as well is #5604.
+//     guard from the I/O as well is #5604. Only nested READS are safe: a
+//     `get_mut`, `insert` or `remove` on a shard this thread already holds a
+//     `Ref` on still deadlocks the thread against itself.
 //
 //     THE CREATING THREAD MUST NOT TOUCH THE ENV WHILE A GUEST MAY STILL BE
 //     RUNNING. On the wall-clock-timeout path it returns with the guest still
@@ -1788,9 +1790,10 @@ struct MemBounds {
 ///
 /// Copying the bounds out is sound: the guard never protected the memory.
 /// The linear memory belongs to the `Store` that is executing this host call
-/// on this thread, so it cannot be freed or grown until the call returns,
-/// whether or not the entry is still recorded (a guest abandoned by the
-/// wall-clock backstop keeps its own `Store`). `create_delegate_impl` has
+/// on this thread (`call_typed_blocking` moves the `Store` into the guest
+/// job), so it cannot be freed or grown until the call returns, whether or
+/// not the entry is still recorded (a guest abandoned by the wall-clock
+/// backstop keeps its own `Store`). `create_delegate_impl` has
 /// copied the bounds out this way since it was written.
 fn mem_bounds(id: InstanceId) -> Option<MemBounds> {
     MEM_ADDR.get(&id).map(|info| MemBounds {
@@ -4724,6 +4727,11 @@ mod secret_read_memo_tests {
     /// the prober thread releases it; while it is blocked, a write lock on the
     /// instance's own `MEM_ADDR` entry must be obtainable. Fails if any of
     /// these host functions keeps its `MEM_ADDR` `Ref` across the store call.
+    ///
+    /// Only READS can be blocked this way: for `set_secret` it is the read of
+    /// the existing blob before the write, not the write or its `fsync`, and
+    /// `remove_secret` and the redb-backed `get_contract_state(_len)` are not
+    /// exercised. They take their bounds through the same `mem_bounds`.
     #[cfg(unix)]
     #[tokio::test]
     async fn secret_host_fns_release_mem_addr_during_disk_io() {
@@ -4732,9 +4740,12 @@ mod secret_read_memo_tests {
             Blob,
             Registry,
         }
-        let cases: [(&str, Blocked, HostCall); 4] = [
+        let cases: [(&str, Blocked, HostCall); 5] = [
             ("get_secret_len", Blocked::Blob, |k, _| {
                 delegate_secrets::get_secret_len(0, k.len() as i32)
+            }),
+            ("get_secret", Blocked::Blob, |k, v| {
+                delegate_secrets::get_secret(0, k.len() as i32, k.len() as i64, v.len() as i32)
             }),
             ("has_secret", Blocked::Blob, |k, _| {
                 delegate_secrets::has_secret(0, k.len() as i32)
@@ -4744,6 +4755,9 @@ mod secret_read_memo_tests {
                 delegate_secrets::list_secrets_len(0, 0)
             }),
         ];
+        // Every case runs before anything is asserted, so a failure names
+        // every host function that holds the guard, not just the first.
+        let mut failures = Vec::new();
         for (i, (name, blocked, call)) in cases.into_iter().enumerate() {
             let mut f = fixture().await;
             let key = format!("fifo-{name}").into_bytes();
@@ -4767,14 +4781,18 @@ mod secret_read_memo_tests {
             let mem = kv_mem(&key, &value);
             as_guest(&mut f, id, &mem, || call(&key, &value));
             match prober.join().unwrap() {
-                Probe::NeverRead => panic!("{name}: the host call never read the FIFO"),
-                Probe::Locked => panic!(
+                Probe::NeverRead => failures.push(format!("{name}: never read the FIFO")),
+                Probe::NotRecorded => {
+                    failures.push(format!("{name}: no MEM_ADDR entry while it ran"))
+                }
+                Probe::Locked => failures.push(format!(
                     "{name}: held the MEM_ADDR shard guard across disk I/O; \
                      instance creation on that shard would stall for the whole read"
-                ),
+                )),
                 Probe::Free => {}
             }
         }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[cfg(unix)]
@@ -4791,8 +4809,10 @@ mod secret_read_memo_tests {
         );
     }
 
+    #[cfg(unix)]
     enum Probe {
         NeverRead,
+        NotRecorded,
         Locked,
         Free,
     }
@@ -4820,7 +4840,24 @@ mod secret_read_memo_tests {
                 Err(e) if e.raw_os_error() == Some(libc::ENXIO) && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                Err(_) => return Probe::NeverRead,
+                Err(_) => {
+                    // Never leave the host call blocked with no writer: wake
+                    // an open already in flight (an O_RDWR open never blocks
+                    // on Linux), then replace the FIFO with a regular file so
+                    // a host call that reaches its read later reads a file.
+                    if let Ok(mut w) = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(fifo)
+                    {
+                        let _ = w.write_all(b"not a secret blob");
+                    }
+                    let plain = fifo.with_extension("plain");
+                    std::fs::write(&plain, b"not a secret blob").unwrap();
+                    std::fs::rename(&plain, fifo).unwrap();
+                    return Probe::NeverRead;
+                }
             }
         };
         // The reader cannot finish until `writer` is closed, so for the whole
@@ -4830,7 +4867,8 @@ mod secret_read_memo_tests {
         let probe_deadline = Instant::now() + Duration::from_secs(1);
         let outcome = loop {
             match MEM_ADDR.try_get_mut(&id) {
-                TryResult::Present(_) | TryResult::Absent => break Probe::Free,
+                TryResult::Present(_) => break Probe::Free,
+                TryResult::Absent => break Probe::NotRecorded,
                 TryResult::Locked if Instant::now() >= probe_deadline => break Probe::Locked,
                 TryResult::Locked => std::thread::sleep(Duration::from_millis(1)),
             }
