@@ -418,6 +418,13 @@ fn extract_fdev_from_zip(
 /// Add a directory to the user's PATH environment variable via the registry.
 /// Preserves the existing registry value type (REG_EXPAND_SZ) to avoid
 /// breaking PATH entries that use `%VARIABLE%` expansion.
+///
+/// Leaves PATH untouched and returns the error if the current value cannot
+/// be read for any reason other than it not existing (#6885).
+///
+/// Only the first-install wizard (`run_install`) calls this, and it treats an
+/// error as non-fatal. The in-place upgrade and `freenet update` never touch
+/// PATH.
 #[cfg(target_os = "windows")]
 fn add_to_user_path(dir: &Path) -> Result<()> {
     #[rustfmt::skip] // CI and local rustfmt disagree on ordering
@@ -426,18 +433,56 @@ fn add_to_user_path(dir: &Path) -> Result<()> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let env = hkcu.open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE)?;
 
-    // Read as raw value to preserve REG_EXPAND_SZ type
-    let raw_val = env
-        .get_raw_value("Path")
-        .unwrap_or_else(|_| winreg::RegValue {
-            bytes: std::borrow::Cow::Owned(Vec::new()),
-            vtype: REG_EXPAND_SZ,
-        });
+    // Read as raw value to preserve REG_EXPAND_SZ type. A missing value means
+    // the user has no PATH yet; a new one is created as REG_EXPAND_SZ.
+    let existing = registry_value_if_set(env.get_raw_value("Path"))
+        .context("Could not read the user PATH from the registry; leaving it unchanged")?;
+    let (current_bytes, vtype) = match existing {
+        Some(val) => (val.bytes.into_owned(), val.vtype),
+        None => (Vec::new(), REG_EXPAND_SZ),
+    };
 
+    let Some(new_bytes) = user_path_with_dir(&current_bytes, &dir.to_string_lossy()) else {
+        return Ok(());
+    };
+
+    env.set_raw_value(
+        "Path",
+        &winreg::RegValue {
+            bytes: std::borrow::Cow::Owned(new_bytes),
+            vtype, // preserve original type
+        },
+    )?;
+
+    // Broadcast WM_SETTINGCHANGE so running Explorer picks up the change
+    broadcast_environment_change();
+
+    Ok(())
+}
+
+/// Treat a registry read that failed because the value does not exist as
+/// "not set", and pass every other error through.
+///
+/// Only `NotFound` says the user has no `Path`. Access denied or a transient
+/// registry error says nothing about its contents, and writing back after one
+/// would replace the user's whole PATH with the Freenet directory (#6885).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn registry_value_if_set<T>(read: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Return the new raw value for a user `Path` whose current raw value is
+/// `current` (UTF-16LE, as stored in the registry), with `dir` appended as a
+/// new entry, or `None` if `dir` is already one of its entries.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn user_path_with_dir(current: &[u8], dir: &str) -> Option<Vec<u8>> {
     // Decode the wide string from the registry
     let current_path = String::from_utf16_lossy(
-        &raw_val
-            .bytes
+        &current
             .as_chunks::<2>()
             .0
             .iter()
@@ -447,25 +492,24 @@ fn add_to_user_path(dir: &Path) -> Result<()> {
     .trim_end_matches('\0')
     .to_string();
 
-    let dir_str = dir.to_string_lossy();
-
     // Check if already in PATH: compare individual entries, not substrings
     let already_present = current_path
         .split(';')
-        .any(|entry| entry.trim().eq_ignore_ascii_case(dir_str.as_ref()));
+        .any(|entry| entry.trim().eq_ignore_ascii_case(dir));
 
     if already_present {
-        return Ok(());
+        return None;
     }
 
     // Append to PATH
     let new_path = if current_path.is_empty() {
-        dir_str.to_string()
+        dir.to_string()
     } else {
-        format!("{current_path};{dir_str}")
+        format!("{current_path};{dir}")
     };
 
-    // Write back preserving the original value type (typically REG_EXPAND_SZ)
+    // Encode back, preserving the original value type at the call site
+    // (typically REG_EXPAND_SZ)
     let mut new_bytes: Vec<u8> = new_path
         .encode_utf16()
         .chain(Some(0)) // null terminator
@@ -473,19 +517,7 @@ fn add_to_user_path(dir: &Path) -> Result<()> {
         .collect();
     // Ensure double-null termination for REG_EXPAND_SZ
     new_bytes.extend_from_slice(&[0, 0]);
-
-    env.set_raw_value(
-        "Path",
-        &winreg::RegValue {
-            bytes: std::borrow::Cow::Owned(new_bytes),
-            vtype: raw_val.vtype, // preserve original type
-        },
-    )?;
-
-    // Broadcast WM_SETTINGCHANGE so running Explorer picks up the change
-    broadcast_environment_change();
-
-    Ok(())
+    Some(new_bytes)
 }
 
 /// Broadcast WM_SETTINGCHANGE so other processes pick up the PATH change.
@@ -1639,5 +1671,86 @@ mod tests {
                 "installer.rs must reuse {required}"
             );
         }
+    }
+
+    /// Encode `s` the way `RegQueryValueExW` returns a REG_EXPAND_SZ value:
+    /// UTF-16LE with a NUL terminator.
+    fn reg_sz(s: &str) -> Vec<u8> {
+        s.encode_utf16()
+            .chain(Some(0))
+            .flat_map(|c| c.to_le_bytes())
+            .collect()
+    }
+
+    /// #6885: a `Path` read that fails for any reason other than the value
+    /// not existing must be an error, so `add_to_user_path` returns before
+    /// writing a `Path` that holds only the Freenet directory.
+    #[test]
+    fn registry_read_error_other_than_not_found_is_not_treated_as_unset() {
+        use std::io::{Error, ErrorKind};
+
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::InvalidData,
+            ErrorKind::Interrupted,
+            ErrorKind::Other,
+        ] {
+            let err = registry_value_if_set::<Vec<u8>>(Err(Error::from(kind)))
+                .expect_err("a non-NotFound read error must propagate");
+            assert_eq!(err.kind(), kind);
+        }
+        // ERROR_ACCESS_DENIED, as winreg reports it on Windows.
+        #[cfg(target_os = "windows")]
+        assert!(registry_value_if_set::<Vec<u8>>(Err(Error::from_raw_os_error(5))).is_err());
+    }
+
+    #[test]
+    fn registry_read_not_found_means_unset_and_ok_passes_value_through() {
+        use std::io::{Error, ErrorKind};
+
+        assert_eq!(
+            registry_value_if_set::<Vec<u8>>(Err(Error::from(ErrorKind::NotFound))).unwrap(),
+            None
+        );
+        // ERROR_FILE_NOT_FOUND, which winreg returns for a missing value.
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            registry_value_if_set::<Vec<u8>>(Err(Error::from_raw_os_error(2))).unwrap(),
+            None
+        );
+        assert_eq!(
+            registry_value_if_set(Ok(vec![1u8, 2])).unwrap(),
+            Some(vec![1u8, 2])
+        );
+    }
+
+    #[test]
+    fn user_path_with_dir_appends_and_skips_existing_entry() {
+        let dir = r"C:\Users\u\AppData\Local\Freenet\bin";
+        let mut expected_new = reg_sz(dir);
+        expected_new.extend_from_slice(&[0, 0]);
+
+        // Unset or empty PATH: the new value holds just the directory.
+        assert_eq!(user_path_with_dir(&[], dir), Some(expected_new.clone()));
+        assert_eq!(user_path_with_dir(&reg_sz(""), dir), Some(expected_new));
+
+        // Existing entries are kept, including `%VAR%` references.
+        let current = r"%USERPROFILE%\bin;C:\Tools";
+        let mut expected = reg_sz(&format!("{current};{dir}"));
+        expected.extend_from_slice(&[0, 0]);
+        assert_eq!(user_path_with_dir(&reg_sz(current), dir), Some(expected));
+
+        // Already present (case-insensitive, whole entry): no write.
+        let present = format!("C:\\Tools; {} ;C:\\Other", dir.to_uppercase());
+        assert_eq!(user_path_with_dir(&reg_sz(&present), dir), None);
+
+        // The double-NUL value this function writes reads back as present, so
+        // a second install does not append the directory again.
+        let written = user_path_with_dir(&reg_sz(current), dir).unwrap();
+        assert_eq!(user_path_with_dir(&written, dir), None);
+
+        // A substring match is not an entry match.
+        let prefixed = format!("{dir}2");
+        assert!(user_path_with_dir(&reg_sz(&prefixed), dir).is_some());
     }
 }
