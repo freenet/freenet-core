@@ -333,7 +333,8 @@ through the `verify-signing-key` job), `docker/freenet-node/release-signing-key.
 `.github/workflows/cross-compile.yml` (plus syncing the mirrored copies of
 `install.sh` and `install.ps1` in `freenet/web` under `hugo-site/static/`;
 `.github/workflows/website-installers.yml` fails daily, and posts to the dev
-room, when freenet.org serves an installer more than a day behind main).
+room, when freenet.org serves an installer more than a day behind the latest
+release; sync from the release tag, not from main).
 Rotating the PQ seed means a new `release-keyset.bin` and a re-signed release
 fixture. A key set baked into a binary cannot be changed for nodes already
 running it: a release signed only with new key material is refused by every

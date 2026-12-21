@@ -1,22 +1,30 @@
 name: Website installers in sync
 
 # Daily check that the installers freenet.org serves (install.sh, install.ps1,
-# uninstall.sh, mirrored by hand into freenet/web hugo-site/static/) are not
-# more than a day behind scripts/ on main (scripts/check-website-installers.sh).
+# uninstall.sh, mirrored by hand into freenet/web hugo-site/static/) are the
+# latest release's copies, or at most a day behind them
+# (scripts/check-website-installers.sh).
 #
-# Why: a merged installer fix reaches nobody until the website copy is synced.
-# On 2026-12-20 https://freenet.org/install.sh was still the 2026-12-15
-# version, without the non-systemd and runit fixes (#6850, #6865), and nothing
-# noticed.
+# Why: a released installer fix reaches nobody until the website copy is
+# synced. On 2026-12-20 https://freenet.org/install.sh was still the
+# 2026-12-15 version, without the non-systemd and runit fixes (#6850, #6865),
+# and nothing noticed. The reference is the latest release, not main: the
+# installers download the latest release, and an installer change on main can
+# need a binary that is not released yet.
 #
-# A lag under a day passes (time for the sync PR to land and the site to
-# deploy). Being daily, a lag is reported between one and two days after the
-# core change. No push or pull_request trigger: the result depends on the live
-# site, not on the change being tested; the script's self-test runs in ci.yml.
+# A lag under a day from the release passes (time for the sync PR to land and
+# the site to deploy). Being daily, a lag is reported between one and two days
+# after the release. No push or pull_request trigger: the result depends on
+# the live site and the release tags, not on the change being tested; the
+# script's self-test runs in ci.yml.
 #
-# Runbook for a failure: copy each file the log names as STALE from scripts/
-# on main to hugo-site/static/ in freenet/web and merge that PR; freenet/web's
-# deploy.yml publishes it.
+# Runbook, by what the log says:
+#   STALE         copy scripts/<file> at the named release tag to
+#                 hugo-site/static/<file> in freenet/web and merge that PR;
+#                 freenet/web's deploy.yml publishes it.
+#   UNKNOWN       the site serves bytes that are no version of the file (a
+#                 hand edit, CRLF line endings, an error page): re-sync it.
+#   FETCH-FAILED  freenet.org did not serve the file: check the site.
 
 on:
   schedule:
@@ -35,9 +43,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: main
-          # The check dates the drift from scripts/ history; a shallow clone
-          # would make every older version look UNKNOWN. Blobless keeps it fast.
+          # The check needs the release tags and scripts/ history; a shallow
+          # clone would make every older version look UNKNOWN. Blobless keeps
+          # it fast: only commits and trees are read.
           fetch-depth: 0
           filter: blob:none
 
@@ -66,7 +74,7 @@ jobs:
           fi
       - uses: ./.github/actions/river-dev-notify
         with:
-          message: "freenet.org installers are more than a day behind freenet-core main; sync hugo-site/static/ in freenet/web - ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          message: "freenet.org installer check failed (stale, unknown or unreachable copy; see the log for which) - ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           bot-config: ${{ secrets.RIVER_DEV_BOT_CONFIG }}
           room-id: ${{ secrets.RIVER_DEV_ROOM_ID }}
           gateway-url: ${{ secrets.RIVER_GATEWAY_URL }}
