@@ -336,6 +336,12 @@ jobs:
       # skipping past the first hybrid-signed release + 1) and its wiring.
       - name: Self-test release key placeholder check
         run: bash scripts/check-release-keys_test.sh
+
+      # The daily freenet.org installer drift guard
+      # (.github/workflows/website-installers.yml) only runs on a schedule, so
+      # its logic is tested here.
+      - name: Self-test website installer drift check
+        run: bash scripts/check-website-installers_test.sh
       - name: Self-test previous-release signature gate
         run: bash scripts/release-sigset-gate_test.sh
 

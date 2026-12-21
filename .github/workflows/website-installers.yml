@@ -1,0 +1,72 @@
+name: Website installers in sync
+
+# Daily check that the installers freenet.org serves (install.sh, install.ps1,
+# uninstall.sh, mirrored by hand into freenet/web hugo-site/static/) are not
+# more than a day behind scripts/ on main (scripts/check-website-installers.sh).
+#
+# Why: a merged installer fix reaches nobody until the website copy is synced.
+# On 2026-12-20 https://freenet.org/install.sh was still the 2026-12-15
+# version, without the non-systemd and runit fixes (#6850, #6865), and nothing
+# noticed.
+#
+# A lag under a day passes (time for the sync PR to land and the site to
+# deploy). Being daily, a lag is reported between one and two days after the
+# core change. No push or pull_request trigger: the result depends on the live
+# site, not on the change being tested; the script's self-test runs in ci.yml.
+#
+# Runbook for a failure: copy each file the log names as STALE from scripts/
+# on main to hugo-site/static/ in freenet/web and merge that PR; freenet/web's
+# deploy.yml publishes it.
+
+on:
+  schedule:
+    # After freenet/web's daily rebuild at 18:17 UTC.
+    - cron: "47 19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: freenet.org installers match main
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          # The check dates the drift from scripts/ history; a shallow clone
+          # would make every older version look UNKNOWN. Blobless keeps it fast.
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Compare live installers with main
+        run: bash scripts/check-website-installers.sh
+
+  # Same channel as the other scheduled failures (rustsec-watch.yml).
+  notify-dev-room-failure:
+    name: Notify dev room on failure
+    runs-on: ubuntu-latest
+    needs: [check]
+    if: failure()
+    steps:
+      - uses: actions/checkout@v7
+      # river-dev-notify no-ops with a warning when secrets are missing; here
+      # a notification that cannot be delivered must turn this job red.
+      - name: Require notification secrets
+        env:
+          BOT: ${{ secrets.RIVER_DEV_BOT_CONFIG }}
+          ROOM: ${{ secrets.RIVER_DEV_ROOM_ID }}
+          GW: ${{ secrets.RIVER_GATEWAY_URL }}
+        run: |
+          if [ -z "$BOT" ] || [ -z "$ROOM" ] || [ -z "$GW" ]; then
+            echo "::error::dev-room notification secrets are not configured; the installer drift above was NOT announced"
+            exit 1
+          fi
+      - uses: ./.github/actions/river-dev-notify
+        with:
+          message: "freenet.org installers are more than a day behind freenet-core main; sync hugo-site/static/ in freenet/web - ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          bot-config: ${{ secrets.RIVER_DEV_BOT_CONFIG }}
+          room-id: ${{ secrets.RIVER_DEV_ROOM_ID }}
+          gateway-url: ${{ secrets.RIVER_GATEWAY_URL }}
