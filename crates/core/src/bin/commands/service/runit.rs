@@ -367,8 +367,9 @@ case "$status" in
         # one once before giving up; a node that gives up never checks
         # again. The stop status variable is passed EMPTY: with 47 in it the
         # updater skips the check, and an empty one still marks the run as the
-        # supervisor's, so an auto-update opt-out (#6664) and the download
-        # budget still apply. If a release went in, run it with a new streak;
+        # supervisor's, so the download budget and an auto-update opt-out
+        # (#6664) still apply; the opt-out record is written only by a start
+        # that held the port, so it covers an earlier such start. If a release went in, run it with a new streak;
         # its own 50th 47 checks again and finds nothing newer.
         if [ $((failures + 1)) -ge "$MAX_CONSECUTIVE_FAILURES" ]; then
             log "the client API port is used by another program; checking for a newer release before giving up"
@@ -1546,7 +1547,9 @@ mod tests {
     /// At the cap it now runs `freenet update` once with the post-stop status
     /// variable present but EMPTY: a 47 in it makes the updater skip the
     /// check, and its absence would make the run ignore an auto-update
-    /// opt-out (#6664) and the download budget.
+    /// opt-out (#6664) and the download budget. The fake `freenet` prints an
+    /// unset and an empty variable alike, so the `chpst` command line is what
+    /// checks that it is passed.
     #[test]
     fn finish_exit_47_at_the_cap_checks_for_a_release_before_giving_up() {
         for update_rc in [1, 2] {

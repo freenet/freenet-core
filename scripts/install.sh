@@ -1036,7 +1036,8 @@ has_runit_service() {
 # (#6842), and a loop that stopped at once left the node on that release for
 # good. That update gets FREENET_POST_STOP_EXIT_CODE set but empty: with 47
 # in it the updater skips the check, and an empty one still marks the run as
-# the supervisor's, so an auto-update opt-out (#6664) still applies. The
+# the supervisor's, so an auto-update opt-out (#6664) recorded by an earlier
+# start that held the port still applies. The
 # runit finish script does the same at its give-up cap; the systemd unit and
 # the other wrappers still never update on 47. The node catches TERM and INT
 # and exits 0, so `kill <pid>` ends the loop too. Any other exit, including
