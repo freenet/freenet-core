@@ -449,12 +449,40 @@ pub(super) enum InitialRequest {
 /// `log_as` says whether this selection is the one that routes, for the routing
 /// dataset: a pre-check whose network result is discarded passes `Unlogged`,
 /// and then writes no bypass lines either.
+/// Returns `true` when this node has an active upstream interest (`is_upstream`)
+/// for `key` on a currently connected peer.
+///
+/// Used instead of `ring.is_subscribed(key)` when deciding whether a hosted
+/// copy is linked to the subscription tree: `register_host` calls
+/// `ring.subscribe(key)` unconditionally even on unlinked local hits (so
+/// renewals can later re-link them), whereas `interest_manager` records
+/// `is_upstream = true` only when an upstream responder or originator peer
+/// actually holds the subscription edge (#6841).
+pub(crate) fn has_connected_upstream_interest(
+    op_manager: &OpManager,
+    key: &freenet_stdlib::prelude::ContractKey,
+) -> bool {
+    op_manager
+        .interest_manager
+        .get_interested_peers(key)
+        .into_iter()
+        .any(|(peer_key, interest)| {
+            interest.is_upstream
+                && op_manager
+                    .ring
+                    .connection_manager
+                    .get_peer_by_pub_key(&peer_key.0)
+                    .is_some()
+        })
+}
+
 pub(super) async fn prepare_initial_request(
     op_manager: &OpManager,
     id: Transaction,
     instance_id: ContractInstanceId,
     is_renewal: bool,
     first_hop: Option<PeerKeyLocation>,
+    excluded_peers: &[std::net::SocketAddr],
     log_as: crate::router::dataset::DecisionLog,
 ) -> Result<InitialRequest, OpError> {
     let own_addr = match op_manager.ring.connection_manager.peer_addr() {
@@ -492,6 +520,9 @@ pub(super) async fn prepare_initial_request(
     // Find a peer to forward the request to (needed even if we have contract locally)
     let mut visited = super::VisitedPeers::new(&id);
     visited.mark_visited(own_addr);
+    for &addr in excluded_peers {
+        visited.mark_visited(addr);
+    }
 
     // Set when the target is the bootstrap gateway of an empty ring (below).
     let mut via_bootstrap_gateway = false;

@@ -119,8 +119,10 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
   → SUBSCRIBE renewals: the originator labels neither its timeouts (its
     clamped renewal budget, not the peer) nor NotFounds (structural: the
     renewer hosts the contract and sits in the visited bloom). A RELAY
-    forwarding a renewal still labels a timeout: it waited the full
-    OPERATION_TTL for its hop.
+    forwarding a renewal still labels a timeout when it waited the full
+    OPERATION_TTL for its hop, whereas a relay capping its wait to
+    DEFERRED_LOCAL_HIT_FORWARD_TIMEOUT (5 s) while deferring an unlinked local
+    SUBSCRIBE hit (#6841) does not label a timeout failure.
   → Router labels are router-only (`Ring::record_route_failure`): a NotFound
     or an end-to-end timeout is not a reason to evict a connection.
   → Originator peer_health, topology and `NetEventLog::route_event` inputs are
