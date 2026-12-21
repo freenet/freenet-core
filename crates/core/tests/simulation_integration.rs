@@ -14645,7 +14645,7 @@ fn stranded_recovery_totals(result: &freenet::dev_tool::ControlledSimulationResu
 }
 
 // =============================================================================
-// #6841: a subscribe answered by a stranded host links it promptly
+// #6841: a subscribe answered by a stranded host re-roots it promptly
 // =============================================================================
 
 /// A writer subscribes through a host that is not linked toward the key: it
@@ -14668,13 +14668,130 @@ fn stranded_recovery_totals(result: &freenet::dev_tool::ControlledSimulationResu
 /// reach the key through a peer that does not host the contract.
 #[test_log::test]
 fn test_subscribe_through_stranded_host_reroots_it_promptly() {
-    const WRITER: usize = 7;
-    const STRANDED: usize = 6;
+    use freenet::dev_tool::{
+        Location, NodeLabel, ScheduledOperation, SimNetwork, SimOperation, register_crdt_contract,
+    };
+    use freenet::simulation::{FaultConfig, Partition};
+
+    const NAME: &str = "stranded-host-reroot-6841";
+    const SEED: u64 = 0x1520_0005;
     const READER: usize = 4;
+    const STRANDED: usize = 6;
+    const WRITER: usize = 7;
     const BRIDGE: usize = 8;
-    let (versions, bridge_hosts) =
-        run_stranded_host_scenario("stranded-host-reroot-6841", 0x1520_0005, false);
-    let version = |n: usize| versions[n - 1].1;
+
+    setup_deterministic_state(SEED);
+    let contract = SimOperation::create_test_contract(0x44);
+    let key = contract.key();
+    register_crdt_contract(*key.id());
+    let k = Location::from(&key).as_f64();
+    let at = |offset: f64| (k + offset).rem_euclid(1.0);
+    let locations = [
+        at(-0.010),
+        at(-0.004),
+        at(0.004),
+        at(0.010),
+        at(0.12),
+        at(0.25),
+        at(0.38),
+        at(0.18),
+        at(0.70),
+    ];
+
+    let rt = create_runtime();
+    let mut sim = rt.block_on(SimNetwork::new_with_node_locations(
+        NAME,
+        1,
+        locations.len(),
+        10,
+        7,
+        5,
+        2,
+        SEED,
+        &locations,
+    ));
+    let addr = |n: usize| {
+        sim.node_address(&NodeLabel::node(NAME, n))
+            .expect("node address")
+    };
+    let cluster: HashSet<SocketAddr> = (1..=4).map(addr).collect();
+    let off_cluster: HashSet<SocketAddr> = [addr(STRANDED), addr(WRITER)].into_iter().collect();
+    let writer_only: HashSet<SocketAddr> = [addr(WRITER)].into_iter().collect();
+    let near_relay: HashSet<SocketAddr> = [addr(5)].into_iter().collect();
+    sim.with_fault_injection(
+        FaultConfig::builder()
+            .partition(Partition::new(off_cluster, cluster).permanent(0))
+            .partition(Partition::new(writer_only, near_relay).permanent(0))
+            .build(),
+    );
+    sim.enable_seeded_host_advertisements();
+    sim.with_controlled_op_interval(Duration::from_secs(3));
+    sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
+
+    let v1 = SimOperation::create_crdt_state(1, 0x44);
+    let operations = vec![
+        ScheduledOperation::new(
+            NodeLabel::node(NAME, 1),
+            SimOperation::Put {
+                contract: contract.clone(),
+                state: v1.clone(),
+                subscribe: true,
+            },
+        ),
+        ScheduledOperation::new(
+            NodeLabel::node(NAME, READER),
+            SimOperation::Get {
+                contract_id: *key.id(),
+                return_contract_code: true,
+                subscribe: true,
+            },
+        ),
+        ScheduledOperation::new(
+            NodeLabel::node(NAME, STRANDED),
+            SimOperation::SeedDemandlessCopy {
+                contract: contract.clone(),
+                state: v1,
+            },
+        ),
+        ScheduledOperation::new(
+            NodeLabel::node(NAME, WRITER),
+            SimOperation::Get {
+                contract_id: *key.id(),
+                return_contract_code: true,
+                subscribe: true,
+            },
+        ),
+        ScheduledOperation::new(
+            NodeLabel::node(NAME, WRITER),
+            SimOperation::Update {
+                key,
+                data: SimOperation::create_crdt_state(42, 0x44),
+            },
+        ),
+    ];
+    // 45 s after the update: far below the ~6 min renewal that used to be the
+    // only thing re-rooting the stranded host, and below the ~5 min
+    // anti-entropy heartbeat.
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(600),
+        Duration::from_secs(45),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let version = |n: usize| {
+        result
+            .node_storages
+            .get(&NodeLabel::node(NAME, n))
+            .and_then(|s| s.get_stored_state(&key))
+            .map(|s| u64::from_le_bytes(s.as_ref()[..8].try_into().unwrap()))
+    };
+    let versions: Vec<_> = (1..=9).map(|n| (n, version(n))).collect();
     // Non-vacuity: the writer applied its update and the stranded host, the
     // writer's only co-host, received it.
     assert_eq!(
@@ -14697,198 +14814,9 @@ fn test_subscribe_through_stranded_host_reroots_it_promptly() {
     // The stranded host re-rooted through its closer neighbour, which is now a
     // host linking it toward the key.
     assert!(
-        bridge_hosts,
+        result.is_node_hosting(&NodeLabel::node(NAME, BRIDGE), &key),
         "node {BRIDGE} must host: the stranded host's re-root runs through it: {versions:?}"
     );
-}
-
-/// The two-hop island: the writer's host (node 6) sees a closer co-host
-/// (node 8), but both are unlinked transit copies and node 8 has no closer
-/// co-host of its own. Answering the writer stamps node 6 subscribed, so
-/// reconcile wants neither a re-root (a closer co-host exists) nor a subscribe
-/// (already subscribed); without an explicit check for a missing upstream
-/// link, node 6 never subscribes to node 8 before its lease renewal, node 8
-/// gains no demand and never re-roots, and the writer's update stays on the
-/// island (#6841).
-#[test_log::test]
-fn test_subscribe_through_two_hop_island_links_it_promptly() {
-    const WRITER: usize = 7;
-    const STRANDED: usize = 6;
-    const READER: usize = 4;
-    const BRIDGE: usize = 8;
-    let (versions, bridge_hosts) =
-        run_stranded_host_scenario("two-hop-island-6841", 0x1520_0005, true);
-    let version = |n: usize| versions[n - 1].1;
-    assert!(
-        bridge_hosts,
-        "node {BRIDGE} must host its seeded copy: {versions:?}"
-    );
-    assert_eq!(
-        version(WRITER),
-        Some(42),
-        "writer must hold its update: {versions:?}"
-    );
-    assert_eq!(
-        version(STRANDED),
-        Some(42),
-        "the writer's host must have received the update: {versions:?}"
-    );
-    assert_eq!(
-        version(READER),
-        Some(42),
-        "the reader near the key must see the writer's update within 45 s; the \
-         writer's host did not link to its closer unlinked co-host, so the island \
-         never re-rooted (#6841): {versions:?}"
-    );
-}
-
-/// Runs the stranded-host layout below and returns each node's stored version
-/// 45 s after the writer's update, plus whether the bridge (node 8) hosts.
-/// `seed_bridge` also seeds node 8 with an unlinked copy and keeps it off the
-/// key cluster, making a two-hop island.
-fn run_stranded_host_scenario(
-    name: &'static str,
-    seed: u64,
-    seed_bridge: bool,
-) -> (Vec<(usize, Option<u64>)>, bool) {
-    use freenet::dev_tool::{
-        Location, NodeLabel, ScheduledOperation, SimNetwork, SimOperation, register_crdt_contract,
-    };
-    use freenet::simulation::{FaultConfig, Partition};
-
-    const READER: usize = 4;
-    const STRANDED: usize = 6;
-    const WRITER: usize = 7;
-    const BRIDGE: usize = 8;
-
-    setup_deterministic_state(seed);
-    let contract = SimOperation::create_test_contract(0x44);
-    let key = contract.key();
-    register_crdt_contract(*key.id());
-    let k = Location::from(&key).as_f64();
-    let at = |offset: f64| (k + offset).rem_euclid(1.0);
-    let locations = [
-        at(-0.010),
-        at(-0.004),
-        at(0.004),
-        at(0.010),
-        at(0.12),
-        at(0.25),
-        at(0.38),
-        at(0.18),
-        at(0.70),
-    ];
-
-    let rt = create_runtime();
-    let mut sim = rt.block_on(SimNetwork::new_with_node_locations(
-        name,
-        1,
-        locations.len(),
-        10,
-        7,
-        5,
-        2,
-        seed,
-        &locations,
-    ));
-    let addr = |n: usize| {
-        sim.node_address(&NodeLabel::node(name, n))
-            .expect("node address")
-    };
-    let cluster: HashSet<SocketAddr> = (1..=4).map(addr).collect();
-    let off_cluster: HashSet<SocketAddr> = [addr(STRANDED), addr(WRITER)].into_iter().collect();
-    let writer_only: HashSet<SocketAddr> = [addr(WRITER)].into_iter().collect();
-    let near_relay: HashSet<SocketAddr> = [addr(5)].into_iter().collect();
-    sim.with_fault_injection(
-        FaultConfig::builder()
-            .partition(Partition::new(off_cluster, cluster).permanent(0))
-            .partition(Partition::new(writer_only, near_relay).permanent(0))
-            .build(),
-    );
-    sim.enable_seeded_host_advertisements();
-    sim.with_controlled_op_interval(Duration::from_secs(3));
-    sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
-
-    let v1 = SimOperation::create_crdt_state(1, 0x44);
-    let mut operations = vec![
-        ScheduledOperation::new(
-            NodeLabel::node(name, 1),
-            SimOperation::Put {
-                contract: contract.clone(),
-                state: v1.clone(),
-                subscribe: true,
-            },
-        ),
-        ScheduledOperation::new(
-            NodeLabel::node(name, READER),
-            SimOperation::Get {
-                contract_id: *key.id(),
-                return_contract_code: true,
-                subscribe: true,
-            },
-        ),
-        ScheduledOperation::new(
-            NodeLabel::node(name, STRANDED),
-            SimOperation::SeedDemandlessCopy {
-                contract: contract.clone(),
-                state: v1.clone(),
-            },
-        ),
-        ScheduledOperation::new(
-            NodeLabel::node(name, WRITER),
-            SimOperation::Get {
-                contract_id: *key.id(),
-                return_contract_code: true,
-                subscribe: true,
-            },
-        ),
-        ScheduledOperation::new(
-            NodeLabel::node(name, WRITER),
-            SimOperation::Update {
-                key,
-                data: SimOperation::create_crdt_state(42, 0x44),
-            },
-        ),
-    ];
-    if seed_bridge {
-        // A second unlinked copy between the stranded host and the key, so
-        // the writer's host sees a closer co-host and must subscribe to it.
-        operations.insert(
-            3,
-            ScheduledOperation::new(
-                NodeLabel::node(name, BRIDGE),
-                SimOperation::SeedHostedContract {
-                    contract: contract.clone(),
-                    state: v1,
-                },
-            ),
-        );
-    }
-    // 45 s after the update: far below the ~6 min renewal that used to be the
-    // only thing re-rooting the stranded host, and below the ~5 min
-    // anti-entropy heartbeat.
-    let result = sim.run_controlled_simulation(
-        seed,
-        operations,
-        Duration::from_secs(600),
-        Duration::from_secs(45),
-    );
-    assert!(
-        result.turmoil_result.is_ok(),
-        "simulation failed: {:?}",
-        result.turmoil_result.err()
-    );
-
-    let version = |n: usize| {
-        result
-            .node_storages
-            .get(&NodeLabel::node(name, n))
-            .and_then(|s| s.get_stored_state(&key))
-            .map(|s| u64::from_le_bytes(s.as_ref()[..8].try_into().unwrap()))
-    };
-    let versions: Vec<_> = (1..=9).map(|n| (n, version(n))).collect();
-    let bridge_hosts = result.is_node_hosting(&NodeLabel::node(name, BRIDGE), &key);
-    (versions, bridge_hosts)
 }
 
 /// §5d(b) recovery, the positive case (#5846): a far holder with real demand

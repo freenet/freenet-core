@@ -5117,6 +5117,131 @@ mod tests {
         assert!(op_manager.ring.can_request_subscription(&key));
     }
 
+    // ===== Local-hit re-root (#6841) =====
+
+    /// Connect a co-host strictly closer to the key than we are and register it
+    /// as hosting `key`, as in
+    /// `stranded_recovery_reroot_skips_when_a_closer_cohost_exists`.
+    fn add_closer_cohost(
+        op_manager: &OpManager,
+        key: &ContractKey,
+    ) -> crate::ring::interest::PeerKey {
+        let key_loc = crate::ring::Location::from(key);
+        let own_dist = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .expect("own location")
+            .distance(key_loc);
+        let cohost_addr = (35000u16..36000)
+            .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+            .find(|addr| crate::ring::Location::from_address(addr).distance(key_loc) < own_dist)
+            .expect("an address closer to the key");
+        let cohost = crate::transport::TransportKeypair::new();
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::from_address(&cohost_addr),
+            cohost_addr,
+            cohost.public().clone(),
+            false,
+        ));
+        register_hub_cohosting(op_manager, cohost.public(), &[*key.id()]);
+        assert!(
+            op_manager
+                .build_reconcile_inputs(key)
+                .expect("not distance-blind")
+                .computed_upstream
+                .is_some(),
+            "precondition: the co-host is our computed upstream"
+        );
+        crate::ring::interest::PeerKey::from(cohost.public().clone())
+    }
+
+    fn local_hit_requester(n: u8) -> std::net::SocketAddr {
+        std::net::SocketAddr::from(([10, 9, 0, n], 31337))
+    }
+
+    /// A local hit on a host that sees a closer co-host but holds no upstream
+    /// interest (both are unlinked copies, such as transit PUT stores) must
+    /// subscribe toward it now. Answering stamped the host subscribed, so
+    /// reconcile asks for neither a re-root nor a subscribe, and the recovery
+    /// gate alone skips it (two-hop island, review of #6841).
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_hit_reroot_links_a_host_below_an_unlinked_cohost() {
+        let (op_manager, _guards) = build_reroot_test_op_manager("local-hit-unlinked").await;
+        seed_location_and_one_connection(&op_manager);
+        let key = reroot_contract_key(0x62);
+        op_manager.ring.subscribe(key);
+        op_manager
+            .ring
+            .add_client_subscription(key.id(), crate::client_events::ClientId::FIRST);
+        add_closer_cohost(&op_manager, &key);
+
+        assert!(
+            !op_manager.spawn_stranded_recovery_reroot(key),
+            "control: the recovery gate skips a host with a closer co-host"
+        );
+        assert!(
+            op_manager.spawn_local_hit_reroot(key, local_hit_requester(1)),
+            "a local-hit host with no upstream link must subscribe toward its closer co-host"
+        );
+        assert!(
+            !op_manager.ring.can_request_subscription(&key),
+            "the subscribe must claim the per-contract slot"
+        );
+    }
+
+    /// A local-hit host already linked to its closer co-host (an upstream
+    /// interest is registered) has nothing to do.
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_hit_reroot_skips_a_host_linked_to_its_cohost() {
+        let (op_manager, _guards) = build_reroot_test_op_manager("local-hit-linked").await;
+        seed_location_and_one_connection(&op_manager);
+        let key = reroot_contract_key(0x63);
+        op_manager.ring.subscribe(key);
+        op_manager
+            .ring
+            .add_client_subscription(key.id(), crate::client_events::ClientId::FIRST);
+        let cohost = add_closer_cohost(&op_manager, &key);
+        op_manager
+            .interest_manager
+            .register_peer_interest(&key, cohost, None, true);
+
+        assert!(!op_manager.spawn_local_hit_reroot(key, local_hit_requester(1)));
+        assert!(op_manager.ring.can_request_subscription(&key));
+    }
+
+    /// One requester subscribing to many cached contracts cannot fan out a
+    /// re-root per contract: its bucket caps it, and another requester is
+    /// unaffected (review of #6841).
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_hit_reroot_is_rate_limited_per_requester() {
+        let (op_manager, _guards) = build_reroot_test_op_manager("local-hit-rate").await;
+        seed_location_and_one_connection(&op_manager);
+        let burst = crate::ring::stranded_recovery::PER_REQUESTER_BURST as u8;
+        let keys: Vec<_> = (0..burst + 2)
+            .map(|n| reroot_contract_key(0x70 + n))
+            .collect();
+        for key in &keys {
+            op_manager.ring.subscribe(*key);
+            op_manager
+                .ring
+                .add_client_subscription(key.id(), crate::client_events::ClientId::FIRST);
+        }
+        let spawned = keys[..burst as usize + 1]
+            .iter()
+            .filter(|key| op_manager.spawn_local_hit_reroot(**key, local_hit_requester(1)))
+            .count();
+        assert_eq!(
+            spawned, burst as usize,
+            "one requester is capped at its burst"
+        );
+        assert!(
+            op_manager.spawn_local_hit_reroot(keys[burst as usize + 1], local_hit_requester(2)),
+            "another requester is not starved by the first"
+        );
+    }
+
     /// With no connections there is nowhere to route a re-root.
     #[tokio::test(flavor = "current_thread")]
     async fn stranded_recovery_reroot_skips_with_no_connections() {

@@ -4148,7 +4148,7 @@ mod tests {
         );
         assert!(
             host.lines()
-                .any(|l| l.trim() == "op_manager.spawn_local_hit_reroot(key, upstream_addr);"),
+                .any(|l| l.trim() == "op_manager.spawn_stranded_recovery_reroot(key);"),
             "the new host must re-root toward the key (§5d(b): the process recurses), \
              as a statement, not in a comment"
         );
@@ -4232,7 +4232,7 @@ mod tests {
         assert!(
             body[announce..arm_end]
                 .lines()
-                .any(|l| l.trim() == "op_manager.spawn_stranded_recovery_reroot(key);"),
+                .any(|l| l.trim() == "op_manager.spawn_local_hit_reroot(key, upstream_addr);"),
             "the local-hit success arm must link a stranded host after the announce (#6841)"
         );
         // Forwarded: the downstream already answered, so `Subscribed` goes
@@ -7098,16 +7098,20 @@ mod relay_subscribe_admission_tests {
         }
         let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let log = sent.clone();
+        let tx = Transaction::new::<SubscribeMsg>();
         tokio::spawn(async move {
             let mut held = Vec::new();
             while let Some((reply_tx, msg, target)) = rx.recv().await {
-                if matches!(msg, NetMessage::V1(NetMessageV1::Subscribe(_))) {
+                // Only this request's own messages: a local hit may also start
+                // a prompt re-root of its own (#6841), a separate transaction.
+                if matches!(msg, NetMessage::V1(NetMessageV1::Subscribe(_)))
+                    && *crate::message::MessageStats::id(&msg) == tx
+                {
                     log.lock().push((msg, target));
                 }
                 held.push(reply_tx);
             }
         });
-        let tx = Transaction::new::<SubscribeMsg>();
         start_relay_subscribe(
             op_manager.clone(),
             tx,
