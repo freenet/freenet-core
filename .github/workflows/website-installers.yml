@@ -25,6 +25,8 @@ name: Website installers in sync
 #   UNKNOWN       the site serves bytes that are no version of the file (a
 #                 hand edit, CRLF line endings, an error page): re-sync it.
 #   FETCH-FAILED  freenet.org did not serve the file: check the site.
+#   AHEAD         (passes) the site serves main's newer copy; fine if it
+#                 needs nothing unreleased, and OK again after the release.
 
 on:
   schedule:
@@ -37,7 +39,7 @@ permissions:
 
 jobs:
   check:
-    name: freenet.org installers match main
+    name: freenet.org installers match the latest release
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -49,7 +51,7 @@ jobs:
           fetch-depth: 0
           filter: blob:none
 
-      - name: Compare live installers with main
+      - name: Compare live installers with the latest release
         run: bash scripts/check-website-installers.sh
 
   # Same channel as the other scheduled failures (rustsec-watch.yml).

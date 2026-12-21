@@ -50,35 +50,42 @@ expect() {
   else bad "$name (rc=$rc, want $want, want output containing '$frag'): $out"; fi
 }
 
-# The release history every main case uses:
-#   T0     install.sh v1, uninstall.sh u1          tag v0.0.1 at T0
+# The release history every main case uses, shaped like freenet-core's: a
+# release tag sits on a version-bump commit that branches off main and never
+# joins it, and versions must sort numerically (v0.10.0 > v0.9.0).
+#   T0     install.sh v1, uninstall.sh u1          tag v0.9.0 at T0
 #   T0+2d  install.sh v2
-#   T0+4d  an unrelated commit                     tag v0.1.0 at T0+5d
-#   T0+9d  install.sh v3 (main, unreleased)        tag v0.2.0-rc1 at T0+9d
-repo="$tmp/repo"; git init -q "$repo"
+#   T0+4d  an unrelated commit, the branch point
+#     T0+5d  bump commit off main                  tag v0.10.0 at T0+5d
+#   T0+9d  install.sh v3 (main, unreleased)        tag v0.10.1-rc1 at T0+9d
+repo="$tmp/repo"; git init -q -b main "$repo"
 printf '*.sh text eol=lf\n' > "$repo/.gitattributes"   # as in this repo
 g "$repo" add .gitattributes
 commit "$repo" "$T0" uninstall.sh u1
 commit "$repo" "$T0" install.sh v1
-release "$repo" "$T0" v0.0.1
+release "$repo" "$T0" v0.9.0
 commit "$repo" "$((T0 + 2 * DAY))" install.sh v2
 commit "$repo" "$((T0 + 4 * DAY))" other.txt x
-release "$repo" "$((T0 + 5 * DAY))" v0.1.0
+g "$repo" checkout -q -b release/v0.10.0
+printf '0.10.0\n' > "$repo/VERSION"; g "$repo" add VERSION
+at "$((T0 + 5 * DAY))" g "$repo" commit -q -m "bump versions to 0.10.0"
+release "$repo" "$((T0 + 5 * DAY))" v0.10.0
+g "$repo" checkout -q main
 commit "$repo" "$((T0 + 9 * DAY))" install.sh v3
-release "$repo" "$((T0 + 9 * DAY))" v0.2.0-rc1
+release "$repo" "$((T0 + 9 * DAY))" v0.10.1-rc1
 
 # 1. The site serves the latest release's copy: in sync, even though main and
-#    a pre-release have moved on.
+#    a pre-release have moved on, and v0.9.0 sorts after v0.10.0 as text.
 serve "$tmp/s1" install.sh v2
 expect 0 "$repo" "$tmp/s1" "latest release's copy passes" "OK: install.sh"
-expect 0 "$repo" "$tmp/s1" "pre-release tags are not the reference" "at v0.1.0"
+expect 0 "$repo" "$tmp/s1" "the reference is the highest release by version" "at v0.10.0"
 
 # 2. The 2026-12-20 incident: the site serves a copy older than the latest
 #    release. The lag is dated from the release that shipped the change
-#    (v0.1.0, five days ago), not from the commit (eight days ago).
+#    (v0.10.0, five days ago), not from the commit (eight days ago).
 serve "$tmp/s2" install.sh v1
 expect 1 "$repo" "$tmp/s2" "copy older than the release fails" "STALE: install.sh"
-expect 1 "$repo" "$tmp/s2" "lag is dated from the release that shipped the change" "released in v0.1.0 ("
+expect 1 "$repo" "$tmp/s2" "lag is dated from the release that shipped the change" "released in v0.10.0 ("
 expect 1 "$repo" "$tmp/s2" "lag is measured from the release tag date" "120h ago"
 
 # 3. The grace period: a lag of exactly GRACE_SECS is STALE, one second less
@@ -86,7 +93,8 @@ expect 1 "$repo" "$tmp/s2" "lag is measured from the release tag date" "120h ago
 expect 1 "$repo" "$tmp/s2" "lag equal to the grace period fails" "STALE: install.sh" GRACE_SECS=$((5 * DAY))
 expect 0 "$repo" "$tmp/s2" "lag just under the grace period passes" "PENDING: install.sh" GRACE_SECS=$((5 * DAY + 1))
 
-# 4. The site serves main's unreleased copy: passes, with a warning.
+# 4. The site serves main's unreleased copy, made after the release branched
+#    off: passes, with a warning.
 serve "$tmp/s4" install.sh v3
 expect 0 "$repo" "$tmp/s4" "copy newer than the release passes as AHEAD" "AHEAD: install.sh"
 
