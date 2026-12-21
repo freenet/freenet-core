@@ -195,11 +195,15 @@ log_event() {{
 # log through `logger`: the plist sends this script's own output to /dev/null,
 # so without this the reason would be lost.
 run_update() {{
+    POST_STOP_STATUS="$EXIT_CODE"
+    if [ $# -gt 0 ]; then
+        POST_STOP_STATUS="$1"
+    fi
     UPDATE_ERR="$(mktemp "${{TMPDIR:-/tmp}}/freenet-update.XXXXXX" 2>/dev/null)" || UPDATE_ERR=""
     if [ -n "$UPDATE_ERR" ]; then
-        {post_stop_env}=$EXIT_CODE "{binary}" update --quiet 2>"$UPDATE_ERR"
+        {post_stop_env}="$POST_STOP_STATUS" "{binary}" update --quiet 2>"$UPDATE_ERR"
     else
-        {post_stop_env}=$EXIT_CODE "{binary}" update --quiet
+        {post_stop_env}="$POST_STOP_STATUS" "{binary}" update --quiet
     fi
     RUN_UPDATE_RC=$?
     if [ -n "$UPDATE_ERR" ]; then
@@ -533,6 +537,7 @@ while true; do
     CHILD_RUNTIME=$(( $(date +%s) - CHILD_START ))
     if [ "$CHILD_RUNTIME" -ge "$MIN_HEALTHY_RUNTIME" ]; then
         CONSECUTIVE_FAILURES=0
+        PORT_CONFLICT_KILLS=0
         BACKOFF=10
     fi
 
@@ -605,14 +610,18 @@ while true; do
         log_event "Normal shutdown"
         exit 0
     else
+        IS_PORT_CONFLICT=0
         # Check if this looks like a port-already-in-use failure.
         if grep -q "already in use" "$HOME/Library/Logs/freenet/freenet.error.log.last" 2>/dev/null; then
+            IS_PORT_CONFLICT=1
             PORT_CONFLICT_KILLS=$((PORT_CONFLICT_KILLS + 1))
             if [ $PORT_CONFLICT_KILLS -le $MAX_PORT_CONFLICT_KILLS ]; then
                 log_event "Port conflict detected (attempt $PORT_CONFLICT_KILLS/$MAX_PORT_CONFLICT_KILLS) — reaping orphaned freenet process and retrying..."
                 reap_orphan_nodes || true
                 sleep 2
-                BACKOFF=10
+                # Preserve exponential backoff across 4-exit port-conflict cycles
+                # once CONSECUTIVE_FAILURES > 0 (#6877).
+                [ "$CONSECUTIVE_FAILURES" -eq 0 ] && BACKOFF=10
                 continue
             else
                 log_event "Port conflict persists after $MAX_PORT_CONFLICT_KILLS reap attempts (another supervised or non-orphan process may hold the port). Manual intervention may be required ('freenet service doctor' or stop the other node). Backing off..."
@@ -637,6 +646,26 @@ while true; do
         CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
         give_up_if_failing
         PORT_CONFLICT_KILLS=0
+        if [ "$IS_PORT_CONFLICT" -eq 1 ]; then
+            # #6877: check for a release update on the same bounded 3, 6, 12,
+            # 24, 48 schedule as the in-process wrapper, passing "" so
+            # FREENET_POST_STOP_EXIT_CODE is present (preserving --disable-auto-update
+            # and the supervised download budget) but empty (never counting a
+            # probation crash or triggering rollback).
+            case "$CONSECUTIVE_FAILURES" in
+                3|6|12|24|48)
+                    log_event "$CONSECUTIVE_FAILURES consecutive port-conflict failures; checking for an update before backing off..."
+                    if run_update ""; then
+                        log_event "Update installed during port-conflict loop; restarting..."
+                        CONSECUTIVE_FAILURES=0
+                        PORT_CONFLICT_KILLS=0
+                        BACKOFF=10
+                        sleep 2
+                        continue
+                    fi
+                    ;;
+            esac
+        fi
         log_event "Exited with code $EXIT_CODE, restarting after backoff..."
         sleep $BACKOFF
         BACKOFF=$((BACKOFF * 2))
@@ -2018,5 +2047,342 @@ esac
             vec!["4001", "4002", "5001", "5002", "5003", "5007"],
             "stop note must preserve prior Rust-written PIDs without concatenating onto the last line: {noted:?}"
         );
+    }
+
+    /// #6877: an "already in use" port-conflict loop (e.g. a regression or
+    /// stale holder that survives the 3 reap retries) must check for a release
+    /// update on the bounded 3, 6, 12, 24, 48 consecutive-failure schedule
+    /// rather than wedging until give-up with zero update checks, and must pass
+    /// FREENET_POST_STOP_EXIT_CODE="" (present in env for #6664 opt-out and
+    /// #5799 byte budget, empty so #4073 probation/rollback never counts a
+    /// crash).
+    #[test]
+    #[cfg(unix)]
+    fn macos_wrapper_port_conflict_loop_checks_update_on_bounded_schedule_with_empty_post_stop() {
+        let already_up_to_date = crate::commands::update::EXIT_CODE_ALREADY_UP_TO_DATE;
+        let post_var = super::super::super::rollback::POST_STOP_EXIT_CODE_ENV_VAR;
+        let fake = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = network ]; then\n\
+                 echo run >> \"$TEST_RUNS_LOG\"\n\
+                 echo 'Error: Address already in use (os error 48)' >&2\n\
+                 exit 1\n\
+             elif [ \"$1\" = update ]; then\n\
+                 runs=$(wc -l < \"$TEST_RUNS_LOG\" | tr -d ' ')\n\
+                 if [ \"${{{post_var}+present}}\" = present ]; then\n\
+                     echo \"runs=$runs:present=1:val=${{{post_var}}}\" >> \"$TEST_UPDATES_LOG\"\n\
+                 else\n\
+                     echo \"runs=$runs:present=0\" >> \"$TEST_UPDATES_LOG\"\n\
+                 fi\n\
+                 exit {already_up_to_date}\n\
+             fi\n\
+             exit 0\n"
+        );
+        let h = WrapperHarness::new(&fake, 1);
+        let status = h.run();
+        assert!(
+            status.success(),
+            "wrapper must still give up cleanly at MAX_CONSECUTIVE_FAILURES (50)"
+        );
+        assert_eq!(
+            h.run_lines().len(),
+            200,
+            "each consecutive failure in a persistent port-conflict loop takes 3 reap retries + 1 backoff exit (50 * 4 = 200 runs)"
+        );
+        assert_eq!(
+            h.update_lines(),
+            vec![
+                "runs=12:present=1:val=",
+                "runs=24:present=1:val=",
+                "runs=48:present=1:val=",
+                "runs=96:present=1:val=",
+                "runs=192:present=1:val=",
+            ],
+            "port-conflict loop must check for updates at consecutive failures 3, 6, 12, 24, 48 with empty-string post-stop env"
+        );
+        let backoff_sleeps: Vec<u64> = h.sleeps().into_iter().filter(|&s| s >= 10).collect();
+        assert_eq!(backoff_sleeps.len(), 49);
+        assert_eq!(
+            &backoff_sleeps[..6],
+            &[10, 20, 40, 80, 160, 300],
+            "persistent port-conflict cycles on macOS must double BACKOFF across 4-run cycles rather than resetting to 10s"
+        );
+        assert!(
+            backoff_sleeps[6..].iter().all(|&s| s == 300),
+            "later macOS port-conflict cycles must stay capped at MAX_BACKOFF=300"
+        );
+    }
+
+    /// #6877: when a periodic update check during an "already in use" loop
+    /// installs a release (exit 0), the macOS wrapper restarts immediately after
+    /// 2s with reset failure/kill/backoff counters so the fixed binary comes up.
+    #[test]
+    #[cfg(unix)]
+    fn macos_wrapper_port_conflict_update_success_restarts_and_recovers() {
+        let post_var = super::super::super::rollback::POST_STOP_EXIT_CODE_ENV_VAR;
+        // After the update installs at run 12, run 13 emits four fast port
+        // conflicts (3 KillAndRetry sleeps of 2s + 1 backoff of 10s, proving
+        // CONSECUTIVE_FAILURES, PORT_CONFLICT_KILLS, and BACKOFF all reset from
+        // 3 / 0 / 40 back to 0 / 0 / 10) before run 17 exits 0 cleanly.
+        let fake = format!(
+            "#!/bin/sh\n\
+             FIXED_FLAG=\"$(dirname \"$TEST_UPDATES_LOG\")/fixed\"\n\
+             POST_FIX_LOG=\"$(dirname \"$TEST_UPDATES_LOG\")/post_fix_runs\"\n\
+             if [ \"$1\" = network ]; then\n\
+                 echo run >> \"$TEST_RUNS_LOG\"\n\
+                 if [ -f \"$FIXED_FLAG\" ]; then\n\
+                     echo post >> \"$POST_FIX_LOG\"\n\
+                     post_count=$(wc -l < \"$POST_FIX_LOG\" | tr -d ' ')\n\
+                     if [ \"$post_count\" -le 4 ]; then\n\
+                         echo 'Error: Address already in use (os error 48)' >&2\n\
+                         exit 1\n\
+                     fi\n\
+                     exit 0\n\
+                 fi\n\
+                 echo 'Error: Address already in use (os error 48)' >&2\n\
+                 exit 1\n\
+             elif [ \"$1\" = update ]; then\n\
+                 echo \"present=${{{post_var}+1}}:val=${{{post_var}-unset}}\" >> \"$TEST_UPDATES_LOG\"\n\
+                 touch \"$FIXED_FLAG\"\n\
+                 exit 0\n\
+             fi\n\
+             exit 0\n"
+        );
+        let h = WrapperHarness::new(&fake, 1);
+        let status = h.run();
+        assert!(status.success());
+        assert_eq!(
+            h.update_lines(),
+            vec!["present=1:val="],
+            "first due port-conflict update check (at consecutive_failures=3, run 12) installs fix with empty post-stop env, and post-update failure 1 does not trigger another check"
+        );
+        assert_eq!(
+            h.run_lines().len(),
+            17,
+            "12 pre-update runs + 4 post-update port-conflict runs + 1 clean exit"
+        );
+        assert_eq!(
+            h.sleeps(),
+            vec![
+                2, 2, 2, 10, // cycle 1 (failure 1, backoff 10 -> 20)
+                2, 2, 2, 20, // cycle 2 (failure 2, backoff 20 -> 40)
+                2, 2, 2,
+                2, // cycle 3 (failure 3 -> update installed -> sleep 2 instead of backoff 40)
+                2, 2, 2,
+                10, // post-update cycle 1: proves BACKOFF reset to 10 (not 40/80) and PORT_CONFLICT_KILLS had all 3 retries
+            ],
+            "successful port-conflict update must sleep 2s (skipping 40s backoff) and reset BACKOFF/PORT_CONFLICT_KILLS/CONSECUTIVE_FAILURES"
+        );
+        let events = h.events();
+        assert!(
+            events.contains(
+                "3 consecutive port-conflict failures; checking for an update before backing off..."
+            ),
+            "missing pre-update port-conflict check event in:\n{events}"
+        );
+        assert!(
+            events.contains("Update installed during port-conflict loop; restarting..."),
+            "missing post-update restart event in:\n{events}"
+        );
+    }
+
+    /// #6877: verifies two state transitions on macOS launchd:
+    /// 1. Two port-conflict kills followed by a healthy runtime (>= 300s) reset
+    ///    `PORT_CONFLICT_KILLS=0`, so a later port-conflict episode gets a full
+    ///    3 `KillAndRetry` attempts before falling through.
+    /// 2. Two port-conflict kills followed immediately by a genuine non-port-conflict
+    ///    crash (`exit 7`) reset `IS_PORT_CONFLICT=0` and forward `7` (not `""`)
+    ///    in `FREENET_POST_STOP_EXIT_CODE` to `run_update`.
+    #[test]
+    #[cfg(unix)]
+    fn macos_wrapper_healthy_runtime_resets_port_kills_and_mixed_crash_forwards_exit_code() {
+        let already_up_to_date = crate::commands::update::EXIT_CODE_ALREADY_UP_TO_DATE;
+        let post_var = super::super::super::rollback::POST_STOP_EXIT_CODE_ENV_VAR;
+        // Run sequence:
+        // Runs 1..=2: fast port conflict (1s) -> 2 KillAndRetry (PORT_CONFLICT_KILLS=2)
+        // Run 3: healthy run (305s >= MIN_HEALTHY_RUNTIME) ending in port conflict ->
+        //        healthy runtime resets PORT_CONFLICT_KILLS=0 first, so run 3 is attempt 1/3!
+        // Runs 4..=5: fast port conflict (1s) -> attempts 2/3 and 3/3 (not fallthrough!)
+        // Run 6: fast genuine crash (`exit 7` without "already in use") ->
+        //        IS_PORT_CONFLICT=0, runs `run_update` with FREENET_POST_STOP_EXIT_CODE=7!
+        // Run 7: clean exit 0.
+        let fake = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = network ]; then\n\
+                 echo run >> \"$TEST_RUNS_LOG\"\n\
+                 n=$(wc -l < \"$TEST_RUNS_LOG\" | tr -d ' ')\n\
+                 now=$(cat \"$TEST_CLOCK_FILE\")\n\
+                 if [ \"$n\" -eq 3 ]; then\n\
+                     echo $((now + 305)) > \"$TEST_CLOCK_FILE\"\n\
+                 else\n\
+                     echo $((now + 1)) > \"$TEST_CLOCK_FILE\"\n\
+                 fi\n\
+                 if [ \"$n\" -le 5 ]; then\n\
+                     echo 'Error: Address already in use (os error 48)' >&2\n\
+                     exit 1\n\
+                 elif [ \"$n\" -eq 6 ]; then\n\
+                     echo 'thread main panicked at boom' >&2\n\
+                     exit 7\n\
+                 fi\n\
+                 exit 0\n\
+             elif [ \"$1\" = update ]; then\n\
+                 echo \"present=${{{post_var}+1}}:val=${{{post_var}-unset}}\" >> \"$TEST_UPDATES_LOG\"\n\
+                 exit {already_up_to_date}\n\
+             fi\n\
+             exit 0\n"
+        );
+        // Pass step=0 so the script itself controls clock advancement per run.
+        let h = WrapperHarness::new(&fake, 0);
+        let status = h.run();
+        assert!(status.success());
+        assert_eq!(h.run_lines().len(), 7);
+        assert_eq!(
+            h.update_lines(),
+            vec!["present=1:val=7"],
+            "genuine crash immediately after port-conflict retries must forward exit code 7 (not empty string)"
+        );
+        assert_eq!(
+            h.sleeps(),
+            vec![
+                2, 2, // runs 1..=2: attempts 1/3, 2/3
+                2, 2,
+                2, // runs 3..=5: healthy runtime on run 3 reset PORT_CONFLICT_KILLS=0, granting all 3 retries (1/3, 2/3, 3/3) with zero backoff fallthrough!
+                10, // run 6: genuine crash falls through to 10s backoff
+            ]
+        );
+    }
+
+    /// #6877 three-generation transition on macOS launchd (`v0.2.178` ->
+    /// `v0.2.179` with active probation `crash_count == 2` hitting an
+    /// "already in use" loop -> `v0.2.180` replacing the binary on disk at the
+    /// first periodic check):
+    /// - `v0.2.179` is never rolled back during the port-conflict loop because
+    ///   the wrapper passes `FREENET_POST_STOP_EXIT_CODE=""` (`post_stop_status_from`
+    ///   is `None`).
+    /// - The on-disk binary is atomically replaced with `v0.2.180` during run
+    ///   12's update check, and run 13 executes `v0.2.180` cleanly.
+    /// - Chained in-probation install (`prepare_known_good_for_install_at` +
+    ///   `begin_probation_at`) preserves `v0.2.178` as the committed known-good
+    ///   rollback target rather than snapshotting the unproven `v0.2.179`.
+    #[test]
+    #[cfg(unix)]
+    fn macos_wrapper_three_generation_transition_preserves_committed_known_good() {
+        use super::super::super::rollback;
+
+        let post_var = rollback::POST_STOP_EXIT_CODE_ENV_VAR;
+        // v0.2.179 hits "Address already in use" on `network`. On `update`, it
+        // records the exact FREENET_POST_STOP_EXIT_CODE passed by the wrapper,
+        // then atomically replaces itself on disk with v0.2.180.
+        let v179_script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = network ]; then\n\
+                 echo v0.2.179 >> \"$TEST_RUNS_LOG\"\n\
+                 echo 'Error: Address already in use (os error 48)' >&2\n\
+                 exit 1\n\
+             elif [ \"$1\" = update ]; then\n\
+                 if [ \"${{{post_var}+present}}\" = present ]; then\n\
+                     echo \"present=1:val=${{{post_var}}}\" >> \"$TEST_UPDATES_LOG\"\n\
+                 else\n\
+                     echo \"present=0\" >> \"$TEST_UPDATES_LOG\"\n\
+                 fi\n\
+                 cat > \"$0.new\" <<'EOF'\n\
+#!/bin/sh\n\
+if [ \"$1\" = network ]; then\n\
+    echo v0.2.180 >> \"$TEST_RUNS_LOG\"\n\
+    exit 0\n\
+fi\n\
+exit 0\n\
+EOF\n\
+                 chmod +x \"$0.new\"\n\
+                 mv \"$0.new\" \"$0\"\n\
+                 exit 0\n\
+             fi\n\
+             exit 0\n"
+        );
+
+        let h = WrapperHarness::new(&v179_script, 1);
+        let state_dir = h.home.join(".local/state/freenet");
+        let binary_path = h._tmp.path().join("freenet");
+
+        // Generation 1 (v0.2.178): committed known-good binary captured before
+        // installing v0.2.179.
+        let v178_src = h._tmp.path().join("freenet-v0.2.178");
+        let v178_bytes = b"#!/bin/sh\necho v0.2.178\n";
+        std::fs::write(&v178_src, v178_bytes).unwrap();
+        let (meta_178, prev_178) =
+            rollback::prepare_known_good_for_install_at(&state_dir, "0.2.178", &v178_src).unwrap();
+        assert_eq!(prev_178, "0.2.178");
+
+        // Generation 2 (v0.2.179): under active probation with 2 prior crashes
+        // (one crash below the 3-crash rollback threshold).
+        rollback::begin_probation_at(&state_dir, "0.2.179", &prev_178, &binary_path, &meta_178)
+            .unwrap();
+        assert!(matches!(
+            rollback::handle_post_stop_at(&state_dir, "1", "0.2.179", None),
+            rollback::PostStopOutcome::CrashRecorded { crash_count: 1 }
+        ));
+        assert!(matches!(
+            rollback::handle_post_stop_at(&state_dir, "1", "0.2.179", None),
+            rollback::PostStopOutcome::CrashRecorded { crash_count: 2 }
+        ));
+
+        // Run the macOS launchd wrapper through the v0.2.179 port-conflict loop
+        // into the v0.2.180 forward update.
+        let status = h.run();
+        assert!(status.success());
+        let updates = h.update_lines();
+        assert_eq!(updates, vec!["present=1:val="]);
+        let runs = h.run_lines();
+        assert_eq!(runs.len(), 13);
+        assert!(runs[..12].iter().all(|r| r == "v0.2.179"));
+        assert_eq!(runs[12], "v0.2.180");
+
+        // Causally feed the exact FREENET_POST_STOP_EXIT_CODE value captured
+        // from the wrapper subprocess into rollback::post_stop_status_from +
+        // handle_post_stop_at: if the wrapper had exported "1" instead of "",
+        // this call would trip 3/3 rollback and clear probation here.
+        let captured_raw = updates[0]
+            .strip_prefix("present=1:val=")
+            .expect("FREENET_POST_STOP_EXIT_CODE must be present in updater env");
+        if let Some(exit_status) = rollback::post_stop_status_from(Some(captured_raw)) {
+            let _ = rollback::handle_post_stop_at(&state_dir, &exit_status, "0.2.179", None);
+        }
+        let active = rollback::read_unexpired_probation_at(&state_dir).expect("probation intact");
+        assert_eq!(active.new_version, "0.2.179");
+        assert_eq!(active.crash_count, 2);
+        assert_eq!(rollback::read_known_bad_at(&state_dir), None);
+
+        // Generation 3 (v0.2.180) chained install preserves v0.2.178.
+        let (meta_for_180, prev_for_180) =
+            rollback::prepare_known_good_for_install_at(&state_dir, "0.2.179", &binary_path)
+                .unwrap();
+        assert_eq!(
+            prev_for_180, "0.2.178",
+            "chained install during v0.2.179 probation must keep committed v0.2.178 as rollback target"
+        );
+        rollback::begin_probation_at(
+            &state_dir,
+            "0.2.180",
+            &prev_for_180,
+            &binary_path,
+            &meta_for_180,
+        )
+        .unwrap();
+
+        // If v0.2.180 later crashes 3 times, rollback restores v0.2.178 directly.
+        let _ = rollback::handle_post_stop_at(&state_dir, "1", "0.2.180", None);
+        let _ = rollback::handle_post_stop_at(&state_dir, "1", "0.2.180", None);
+        let third = rollback::handle_post_stop_at(&state_dir, "1", "0.2.180", None);
+        assert!(
+            matches!(
+                third,
+                rollback::PostStopOutcome::RolledBack {
+                    ref restored_version,
+                    ref bad_version,
+                } if restored_version == "0.2.178" && bad_version == "0.2.180"
+            ),
+            "expected rollback from v0.2.180 to committed v0.2.178, got {third:?}"
+        );
+        assert_eq!(std::fs::read(&binary_path).unwrap(), v178_bytes);
     }
 }

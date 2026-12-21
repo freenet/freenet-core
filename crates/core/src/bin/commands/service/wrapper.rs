@@ -227,10 +227,10 @@ pub(super) enum WrapperAction {
 
 /// When the child that just exited ran long enough to have been healthy, clear
 /// the failure count toward `WRAPPER_MAX_CONSECUTIVE_FAILURES` (as the macOS
-/// launchd script does) and the backoff. Without it the count only reset on a
-/// successful update, so a node that runs for days and fails one update a day
-/// (a #3934 lockout retry, or an AV-locked binary) walked to the limit and the
-/// wrapper gave up for good.
+/// launchd script does), partial `port_conflict_kills`, and the backoff.
+/// Without it the count only reset on a successful update, so a node that runs
+/// for days and fails one update a day (a #3934 lockout retry, or an AV-locked
+/// binary) walked to the limit and the wrapper gave up for good.
 ///
 /// The identical-failure streak is deliberately LEFT ALONE: the same failure
 /// after every healthy run (a version that dies after ten minutes, the same
@@ -244,6 +244,7 @@ pub(super) enum WrapperAction {
 pub(super) fn note_child_runtime(state: &mut WrapperState, runtime_secs: u64) {
     if runtime_secs >= WRAPPER_MIN_HEALTHY_RUNTIME_SECS {
         state.consecutive_failures = 0;
+        state.port_conflict_kills = 0;
         state.backoff_secs = WRAPPER_INITIAL_BACKOFF_SECS;
     }
 }
@@ -265,24 +266,66 @@ pub(super) fn crash_update_due(consecutive_failures: u32) -> bool {
         && (consecutive_failures / CRASH_UPDATE_FIRST_AT).is_power_of_two()
 }
 
+/// What [`update_command`] puts in [`POST_STOP_EXIT_CODE_ENV_VAR`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PostStopEnv {
+    /// Unset: manual / tray "Check for Updates" runs, which are not
+    /// supervisor restarts (so `post_stop_status_present()` is false and
+    /// `--disable-auto-update` / the supervised byte budget do not apply,
+    /// and `post_stop_status_from_env()` is `None` so rollback is untouched).
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    Unset,
+    /// Set to `""` (empty string): a supervised periodic check during an
+    /// "already in use" port-conflict loop (#6877; same precedent as
+    /// `runit.rs` #6889 and `scripts/install.sh`). `post_stop_status_present()`
+    /// is true (preserving `--disable-auto-update` #6664 and the supervised
+    /// download budget #5799), while `post_stop_status_from_env()` is `None`
+    /// (skipping `handle_post_stop`, so probation/rollback is never charged
+    /// and the `PortInUse` early-return does not skip the release check).
+    SupervisedNoCrash,
+    /// Set to the child's exit code: post-stop auto-update (exit 42),
+    /// probation exit 46, probation crash, or ordinary crash-loop update.
+    ExitCode(i32),
+}
+
 /// Whether the backoff after this exit runs a crash-loop update attempt
-/// ([`crash_update_due`]). Never after an exit 42 or a probation crash, which
-/// already ran an update for this exit. Never after a port conflict: the
-/// attempt forwards the exit code so `freenet update` keeps the supervised
-/// download budget, and during probation that code would count as a crash, so
-/// a port held by a stale process after an update (#3967) could roll back and
-/// pin a good release.
+/// ([`crash_update_due`]), and what [`PostStopEnv`] it passes to
+/// `freenet update`.
+///
+/// Never after exit 0, exit 43 (already running), exit 42 (already ran its
+/// update), exit 47 (a non-Freenet holder on the client API port, which an
+/// update cannot dislodge), or a probation crash (already ran its rollback
+/// check).
+///
+/// On an "already in use" port-conflict loop (`is_port_conflict`, #6877),
+/// runs on the same bounded 3, 6, 12, 24, 48 schedule with
+/// [`PostStopEnv::SupervisedNoCrash`] (`FREENET_POST_STOP_EXIT_CODE=""`),
+/// keeping the supervised opt-out and download budget without counting a
+/// probation crash (#3967, #4073). On an ordinary crash, forwards
+/// [`PostStopEnv::ExitCode`].
 pub(super) fn crash_update_wanted(
     exit_code: i32,
     is_port_conflict: bool,
     probation_crash: bool,
     consecutive_failures: u32,
-) -> bool {
-    exit_code != WRAPPER_EXIT_UPDATE_NEEDED
-        && exit_code != WRAPPER_EXIT_PORT_IN_USE
-        && !is_port_conflict
-        && !probation_crash
-        && crash_update_due(consecutive_failures)
+) -> Option<PostStopEnv> {
+    if exit_code == 0
+        || exit_code == WRAPPER_EXIT_ALREADY_RUNNING
+        || exit_code == WRAPPER_EXIT_UPDATE_NEEDED
+        || exit_code == WRAPPER_EXIT_PORT_IN_USE
+        || probation_crash
+        || !crash_update_due(consecutive_failures)
+    {
+        return None;
+    }
+    if is_port_conflict {
+        Some(PostStopEnv::SupervisedNoCrash)
+    } else {
+        Some(PostStopEnv::ExitCode(exit_code))
+    }
 }
 
 /// The longest a crash-loop update attempt may hold the relaunch. Past it the
@@ -339,18 +382,20 @@ pub(super) fn crash_loop_update_next(
     }
 }
 
-/// One crash-loop update attempt ([`crash_update_due`]): claim the attempt
+/// One bounded loop update attempt ([`crash_update_due`]): claim the attempt
 /// as the node does (a locked-out node spends its daily retry here, even when
 /// no release is found, or skips if it is spent), run `freenet update` with
-/// the crash's exit code for at most [`CRASH_UPDATE_TIMEOUT`], and drive the
+/// `post_stop_env` (the crash's exit code on a crash loop, or
+/// [`PostStopEnv::SupervisedNoCrash`] on a port-conflict loop so probation is
+/// not charged, #6877) for at most [`CRASH_UPDATE_TIMEOUT`], and drive the
 /// failure counter as every other wrapper update path does. A failed, skipped
 /// or stopped attempt changes nothing else: the wrapper goes on with its
 /// backoff and relaunch. `updating` runs just before the update starts (the
 /// tray's "updating" status); a skipped attempt does not call it.
-fn crash_loop_update(
+pub(super) fn crash_loop_update(
     exe_path: &Path,
     log_dir: &Path,
-    exit_code: i32,
+    post_stop_env: PostStopEnv,
     failures: u32,
     updating: impl FnOnce(),
 ) -> BoundedUpdateRun {
@@ -368,7 +413,11 @@ fn crash_loop_update(
         log_dir,
         &format!("{failures} consecutive failures; checking for an update before relaunching..."),
     );
-    run_bounded_update(exe_path, log_dir, exit_code, "a crash loop", updating)
+    let after = match post_stop_env {
+        PostStopEnv::SupervisedNoCrash => "a port-conflict loop",
+        PostStopEnv::Unset | PostStopEnv::ExitCode(_) => "a crash loop",
+    };
+    run_bounded_update(exe_path, log_dir, post_stop_env, after, updating)
 }
 
 /// What a wrapper update run decided, and how long it took, which the caller
@@ -378,25 +427,26 @@ pub(super) struct BoundedUpdateRun {
     pub(super) took: std::time::Duration,
 }
 
-/// Run `freenet update` with the node's exit code forwarded, for at most
+/// Run `freenet update` with `post_stop_env`, for at most
 /// [`CRASH_UPDATE_TIMEOUT`], drive the failure counter as every other wrapper
 /// update path does, and say what the wrapper does next. Shared by the
-/// crash-loop attempt ([`crash_loop_update`]) and the exit-46 probation update
-/// ([`probation_update_after_task_end`]) so the two cannot drift. `after`
-/// names the path in the log ("a crash loop", "the update task ended").
+/// crash-loop / port-conflict attempt ([`crash_loop_update`]) and the exit-46
+/// probation update ([`probation_update_after_task_end`]) so the two cannot
+/// drift. `after` names the path in the log ("a crash loop", "the update task
+/// ended").
 ///
 /// `updating` runs first (the tray's "updating" status). The time the run
 /// took is returned for the caller to take off its backoff wait.
 fn run_bounded_update(
     exe_path: &Path,
     log_dir: &Path,
-    exit_code: i32,
+    post_stop_env: PostStopEnv,
     after: &str,
     updating: impl FnOnce(),
 ) -> BoundedUpdateRun {
     updating();
     let clock = RealTime::new();
-    let next = bounded_update_next(exe_path, log_dir, exit_code, after);
+    let next = bounded_update_next(exe_path, log_dir, post_stop_env, after);
     BoundedUpdateRun {
         next,
         took: clock.now(),
@@ -410,13 +460,13 @@ fn run_bounded_update(
 fn bounded_update_next(
     exe_path: &Path,
     log_dir: &Path,
-    exit_code: i32,
+    post_stop_env: PostStopEnv,
     after: &str,
 ) -> CrashLoopUpdateNext {
     let result = match spawn_update_command_bounded(
         exe_path,
         log_dir,
-        Some(exit_code),
+        post_stop_env,
         CRASH_UPDATE_TIMEOUT,
     ) {
         BoundedUpdate::Finished(result) => result,
@@ -519,7 +569,7 @@ fn probation_update_after_task_end(
     run_bounded_update(
         exe_path,
         log_dir,
-        exit_code,
+        PostStopEnv::ExitCode(exit_code),
         "the update task ended",
         updating,
     )
@@ -616,7 +666,12 @@ pub(super) fn next_wrapper_action(
             if is_port_conflict {
                 state.port_conflict_kills += 1;
                 if state.port_conflict_kills <= WRAPPER_MAX_PORT_CONFLICT_KILLS {
-                    state.backoff_secs = WRAPPER_INITIAL_BACKOFF_SECS;
+                    // Only reset a stale backoff when no tight failure streak is
+                    // active (e.g. after a tray Relaunch); once consecutive_failures > 0,
+                    // preserve exponential backoff across 4-exit port-conflict cycles (#6877).
+                    if state.consecutive_failures == 0 {
+                        state.backoff_secs = WRAPPER_INITIAL_BACKOFF_SECS;
+                    }
                     return WrapperAction::KillAndRetry;
                 }
                 // Fall through to normal crash backoff
@@ -968,19 +1023,20 @@ pub(super) fn run_wrapper(version: &str) -> Result<()> {
 /// failed is in that log instead of nowhere (#5244, #5799). Under systemd the
 /// same output reaches the journal.
 ///
-/// `post_stop_exit_code` is `Some(code)` ONLY when this update runs as part of
-/// the node's restart cycle (the node exited `code` and the wrapper is applying
-/// the update before relaunching). In that case the node's exit code is passed
-/// through [`POST_STOP_EXIT_CODE_ENV_VAR`] so `freenet update` can drive
-/// crash-loop auto-rollback (#4073). It MUST be `None` for tray / manual
-/// "Check for Updates" invocations, which are not crashes and must never be
-/// counted toward a rollback.
+/// `post_stop_env` controls [`POST_STOP_EXIT_CODE_ENV_VAR`]:
+/// - [`PostStopEnv::ExitCode`] when this update runs after a node exit whose
+///   code should drive crash-loop auto-rollback (#4073).
+/// - [`PostStopEnv::SupervisedNoCrash`] (`""`) for periodic port-conflict
+///   update checks (#6877), keeping supervised opt-out (#6664) and download
+///   budget (#5799) enforcement active without counting toward probation.
+/// - [`PostStopEnv::Unset`] for tray / manual "Check for Updates" invocations,
+///   which are operator-initiated and must never be counted toward a rollback.
 pub(super) fn spawn_update_command(
     exe_path: &Path,
     log_dir: &Path,
-    post_stop_exit_code: Option<i32>,
+    post_stop_env: PostStopEnv,
 ) -> std::io::Result<std::process::ExitStatus> {
-    update_command(exe_path, log_dir, post_stop_exit_code).status()
+    update_command(exe_path, log_dir, post_stop_env).status()
 }
 
 /// How a time-bounded `freenet update` ended ([`spawn_update_command_bounded`]).
@@ -1009,16 +1065,14 @@ pub(super) enum BoundedUpdate {
 pub(super) fn spawn_update_command_bounded(
     exe_path: &Path,
     log_dir: &Path,
-    post_stop_exit_code: Option<i32>,
+    post_stop_env: PostStopEnv,
     limit: std::time::Duration,
 ) -> BoundedUpdate {
     // The limit is read through the crate's `TimeSource` (`RealTime`, whose
     // epoch is its creation), as the DST rule requires; this supervisor runs
     // outside any simulation, so real time is what it should measure.
     let clock = RealTime::new();
-    spawn_update_command_until(exe_path, log_dir, post_stop_exit_code, || {
-        clock.now() >= limit
-    })
+    spawn_update_command_until(exe_path, log_dir, post_stop_env, || clock.now() >= limit)
 }
 
 /// [`spawn_update_command_bounded`] with the limit as a predicate, polled
@@ -1026,11 +1080,11 @@ pub(super) fn spawn_update_command_bounded(
 pub(super) fn spawn_update_command_until(
     exe_path: &Path,
     log_dir: &Path,
-    post_stop_exit_code: Option<i32>,
+    post_stop_env: PostStopEnv,
     stop_now: impl FnMut() -> bool,
 ) -> BoundedUpdate {
     let before = binary_identity(exe_path);
-    let child = match update_command(exe_path, log_dir, post_stop_exit_code).spawn() {
+    let child = match update_command(exe_path, log_dir, post_stop_env).spawn() {
         Ok(child) => child,
         Err(e) => return BoundedUpdate::Finished(Err(e)),
     };
@@ -1173,10 +1227,10 @@ pub(super) fn restore_binary_after_stop(
 
 /// The `freenet update` command every wrapper update path runs, with all three
 /// standard handles set explicitly (see [`spawn_update_command`]).
-fn update_command(
+pub(super) fn update_command(
     exe_path: &Path,
     log_dir: &Path,
-    post_stop_exit_code: Option<i32>,
+    post_stop_env: PostStopEnv,
 ) -> std::process::Command {
     let (stdout, stderr) = update_output_stdio(log_dir);
     let mut cmd = std::process::Command::new(exe_path);
@@ -1185,11 +1239,19 @@ fn update_command(
         .stdout(stdout)
         .stderr(stderr);
 
-    if let Some(code) = post_stop_exit_code {
-        cmd.env(
-            super::super::rollback::POST_STOP_EXIT_CODE_ENV_VAR,
-            code.to_string(),
-        );
+    match post_stop_env {
+        PostStopEnv::Unset => {
+            cmd.env_remove(super::super::rollback::POST_STOP_EXIT_CODE_ENV_VAR);
+        }
+        PostStopEnv::SupervisedNoCrash => {
+            cmd.env(super::super::rollback::POST_STOP_EXIT_CODE_ENV_VAR, "");
+        }
+        PostStopEnv::ExitCode(code) => {
+            cmd.env(
+                super::super::rollback::POST_STOP_EXIT_CODE_ENV_VAR,
+                code.to_string(),
+            );
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -1578,7 +1640,8 @@ fn run_wrapper_loop(
                             // Exit 2 means already up to date — no restart needed.
                             status_tx.send(WrapperStatus::Updating).ok();
                             // Manual tray check: not a crash, so no post-stop code.
-                            let result = spawn_update_command(&exe_path, log_dir, None);
+                            let result =
+                                spawn_update_command(&exe_path, log_dir, PostStopEnv::Unset);
                             match result {
                                 Ok(s) if s.success() => {
                                     log_wrapper_event(
@@ -1756,7 +1819,7 @@ fn run_wrapper_loop(
             }
         } else if probation_crash {
             log_wrapper_event(log_dir, &probation_stop_log_line(exit_code));
-            let result = spawn_update_command(&exe_path, log_dir, Some(exit_code));
+            let result = spawn_update_command(&exe_path, log_dir, PostStopEnv::ExitCode(exit_code));
             if matches!(
                 super::super::update::classify_update_subprocess(&result),
                 super::super::update::UpdateSubprocessOutcome::BinaryReplaced
@@ -1792,7 +1855,7 @@ fn run_wrapper_loop(
 
             // Post-stop auto-update: pass the node's exit code so `freenet
             // update` can drive crash-loop auto-rollback (#4073).
-            let result = spawn_update_command(&exe_path, log_dir, Some(exit_code));
+            let result = spawn_update_command(&exe_path, log_dir, PostStopEnv::ExitCode(exit_code));
             let outcome = super::super::update::classify_update_subprocess(&result);
 
             // Drive the persistent auto-update failure counter used by
@@ -1960,7 +2023,7 @@ fn run_wrapper_loop(
                 // itself, inside the backoff wait it was going to sleep
                 // anyway (`crash_update_wanted` says when not to).
                 let mut secs = secs.saturating_sub(probation_update_took.as_secs());
-                if crash_update_wanted(
+                if let Some(post_stop_env) = crash_update_wanted(
                     exit_code,
                     is_port_conflict,
                     probation_crash,
@@ -1969,7 +2032,7 @@ fn run_wrapper_loop(
                     let run = crash_loop_update(
                         &exe_path,
                         log_dir,
-                        exit_code,
+                        post_stop_env,
                         state.consecutive_failures,
                         || {
                             #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -1980,6 +2043,8 @@ fn run_wrapper_loop(
                     );
                     match run.next {
                         CrashLoopUpdateNext::RestartWrapper => {
+                            clear_stuck_status_file(log_dir);
+                            clear_stuck_streak_file(log_dir);
                             #[cfg(any(target_os = "windows", target_os = "macos"))]
                             if let Some((_, status_tx)) = tray {
                                 status_tx.send(WrapperStatus::UpdatedRestarting).ok();
@@ -1987,8 +2052,12 @@ fn run_wrapper_loop(
                             if spawn_new_wrapper(&exe_path, log_dir) {
                                 return Ok(());
                             }
+                            state = WrapperState::new();
+                            continue;
                         }
                         CrashLoopUpdateNext::ExitForBundleUpdater => {
+                            clear_stuck_status_file(log_dir);
+                            clear_stuck_streak_file(log_dir);
                             #[cfg(any(target_os = "windows", target_os = "macos"))]
                             if let Some((_, status_tx)) = tray {
                                 status_tx.send(WrapperStatus::UpdatedRestarting).ok();
@@ -2033,7 +2102,8 @@ fn run_wrapper_loop(
                                 status_tx.send(WrapperStatus::Updating).ok();
                                 // Manual "Check for Updates" during backoff: not
                                 // a crash, so no post-stop code (#4073).
-                                let result = spawn_update_command(&exe_path, log_dir, None);
+                                let result =
+                                    spawn_update_command(&exe_path, log_dir, PostStopEnv::Unset);
                                 let outcome =
                                     super::super::update::classify_update_subprocess(&result);
 
@@ -2579,7 +2649,7 @@ fn wait_while_stopped(
                 }
                 super::super::tray::TrayAction::CheckUpdate => {
                     status_tx.send(WrapperStatus::Updating).ok();
-                    let result = spawn_update_command(&exe_path, log_dir, None);
+                    let result = spawn_update_command(&exe_path, log_dir, PostStopEnv::Unset);
                     match result {
                         Ok(s) if s.success() => {
                             log_wrapper_event(

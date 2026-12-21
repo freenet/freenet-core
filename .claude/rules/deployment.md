@@ -116,6 +116,11 @@ only on a check that actually runs: the startup check claims AFTER its jitter,
 and the Windows/macOS run wrapper's crash-loop update (`crash_update_due`, at 3,
 6, 12, 24 and 48 consecutive failures, at most 10 minutes each) claims right
 before it runs `freenet update`. `freenet update` itself never claims (#6152).
+During an `"already in use"` port-conflict loop (not exit 43 or 47), both the
+in-process wrapper and the macOS launchd wrapper check on that same 3, 6, 12,
+24, 48 schedule with `FREENET_POST_STOP_EXIT_CODE=""` (`PostStopEnv::SupervisedNoCrash`),
+preserving `--disable-auto-update` and the supervised download budget without
+charging crash-loop probation (#6877).
 ```
 
 ### WHEN tightening security (sandbox, CSP, CORS)

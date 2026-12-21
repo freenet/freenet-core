@@ -4295,7 +4295,8 @@ echo "RC=$?"
         let measured = pos("let child_runtime_secs = child_started.elapsed().as_secs();");
         let noted = pos("note_child_runtime(&mut state, child_runtime_secs);");
         let sentinel = pos("if exit_code == SENTINEL_RESTART {");
-        let update = pos("spawn_update_command(&exe_path, log_dir, Some(exit_code))");
+        let update =
+            pos("spawn_update_command(&exe_path, log_dir, PostStopEnv::ExitCode(exit_code))");
         let decided = pos("next_wrapper_action(&mut state, exit_code, is_port_conflict");
         assert!(
             measured < update,
@@ -4425,28 +4426,168 @@ echo "RC=$?"
         assert!(!(0..3).any(crash_update_due), "not before the third crash");
     }
 
-    /// #6157 review: the crash-loop update runs only after an ordinary crash.
-    /// Not after an exit 42 or a probation crash (each already ran an update
-    /// for this exit), and not after a port conflict: the attempt forwards the
-    /// exit code, which during probation `freenet update` would count as a
-    /// crash, so a stale process holding the port after an update could roll
-    /// back and pin a good release.
+    /// #6157 / #6877: `crash_update_wanted` forwards `PostStopEnv::ExitCode`
+    /// on ordinary crashes, uses `PostStopEnv::SupervisedNoCrash` (`""`) on
+    /// `is_port_conflict` loops so probation never counts a crash while keeping
+    /// the supervised opt-out and download budget, and skips exit 0, exit 43,
+    /// exit 42, exit 47, and probation crashes.
     #[test]
-    fn the_crash_loop_update_skips_port_conflicts_and_exits_already_updated() {
-        assert!(
+    fn the_crash_loop_update_distinguishes_port_conflicts_crashes_and_skipped_exits() {
+        assert_eq!(
             crash_update_wanted(1, false, false, 3),
-            "an ordinary crash at 3"
+            Some(wrapper::PostStopEnv::ExitCode(1)),
+            "an ordinary crash at 3 forwards its exit code"
         );
-        assert!(
-            !crash_update_wanted(1, true, false, 3),
-            "a port conflict must not reach `freenet update` as a crash"
+        assert_eq!(
+            crash_update_wanted(1, true, false, 3),
+            Some(wrapper::PostStopEnv::SupervisedNoCrash),
+            "a port conflict must check for updates with SupervisedNoCrash, never ExitCode"
         );
-        assert!(!crash_update_wanted(1, false, true, 3), "a probation crash");
-        assert!(
-            !crash_update_wanted(WRAPPER_EXIT_UPDATE_NEEDED, false, false, 3),
+        assert_eq!(
+            crash_update_wanted(0, false, false, 3),
+            None,
+            "clean exit 0 never runs a crash-loop update"
+        );
+        assert_eq!(
+            crash_update_wanted(WRAPPER_EXIT_ALREADY_RUNNING, false, false, 3),
+            None,
+            "exit 43 already running never runs a crash-loop update"
+        );
+        assert_eq!(
+            crash_update_wanted(1, false, true, 3),
+            None,
+            "a probation crash already ran its rollback check"
+        );
+        assert_eq!(
+            crash_update_wanted(WRAPPER_EXIT_UPDATE_NEEDED, false, false, 3),
+            None,
             "an exit 42 already ran an update"
         );
-        assert!(!crash_update_wanted(1, false, false, 4), "not a due count");
+        assert_eq!(
+            crash_update_wanted(1, false, false, 4),
+            None,
+            "not a due count"
+        );
+    }
+
+    /// #6877: in a persistent port-conflict loop (`is_port_conflict == true`),
+    /// every 4th exit falls through `KillAndRetry` to `BackoffAndRelaunch` and
+    /// increments `consecutive_failures`, scheduling bounded update checks at
+    /// consecutive failures 3, 6, 12, 24, and 48 (exits 12, 24, 48, 96, 192)
+    /// before giving up at 50 consecutive failures (exit 200), even while an
+    /// unexpired probation marker exists (`is_probation_crash` is false for
+    /// port conflicts).
+    #[test]
+    fn port_conflict_loop_schedules_five_bounded_update_checks_before_give_up() {
+        let mut state = WrapperState::new();
+        let mut checks_at_failures = Vec::new();
+        let mut checks_at_exits = Vec::new();
+        let mut backoff_waits = Vec::new();
+        let mut gave_up_at_exit = None;
+        for exit_num in 1..=250u32 {
+            let probation_crash = is_probation_crash(1, true, /* probation_live */ true);
+            assert!(!probation_crash);
+            match next_wrapper_action(&mut state, 1, true, None) {
+                WrapperAction::KillAndRetry => {}
+                WrapperAction::BackoffAndRelaunch { secs } => {
+                    if state.consecutive_failures >= WRAPPER_MAX_CONSECUTIVE_FAILURES {
+                        gave_up_at_exit = Some(exit_num);
+                        break;
+                    }
+                    backoff_waits.push(secs);
+                    if let Some(env_mode) =
+                        crash_update_wanted(1, true, probation_crash, state.consecutive_failures)
+                    {
+                        assert_eq!(env_mode, wrapper::PostStopEnv::SupervisedNoCrash);
+                        checks_at_failures.push(state.consecutive_failures);
+                        checks_at_exits.push(exit_num);
+                    }
+                }
+                other @ (WrapperAction::Update | WrapperAction::Exit) => {
+                    panic!("exit {exit_num}: unexpected {other:?}")
+                }
+            }
+        }
+        assert_eq!(gave_up_at_exit, Some(200));
+        assert_eq!(checks_at_failures, vec![3, 6, 12, 24, 48]);
+        assert_eq!(checks_at_exits, vec![12, 24, 48, 96, 192]);
+        assert_eq!(
+            backoff_waits.len(),
+            (WRAPPER_MAX_CONSECUTIVE_FAILURES - 1) as usize
+        );
+        assert_eq!(
+            &backoff_waits[..6],
+            &[10, 20, 40, 80, 160, 300],
+            "persistent port-conflict cycles must double backoff rather than resetting to 10s on KillAndRetry"
+        );
+        assert!(
+            backoff_waits[6..]
+                .iter()
+                .all(|&s| s == WRAPPER_MAX_BACKOFF_SECS),
+            "later port-conflict cycles must stay capped at WRAPPER_MAX_BACKOFF_SECS"
+        );
+    }
+
+    #[test]
+    fn healthy_runtime_resets_partial_port_conflict_kills_and_restores_fresh_retry_budget() {
+        let mut state = WrapperState::new();
+        assert_eq!(
+            next_wrapper_action(&mut state, 1, true, None),
+            WrapperAction::KillAndRetry
+        );
+        assert_eq!(
+            next_wrapper_action(&mut state, 1, true, None),
+            WrapperAction::KillAndRetry
+        );
+        assert_eq!(state.port_conflict_kills, 2);
+
+        // Third launch succeeds and runs healthily (>= 300s) before later exiting.
+        note_child_runtime(&mut state, WRAPPER_MIN_HEALTHY_RUNTIME_SECS);
+        assert_eq!(
+            state.port_conflict_kills, 0,
+            "healthy runtime must clear partial port_conflict_kills so a later episode gets all 3 retries"
+        );
+        for expected_kills in 1..=WRAPPER_MAX_PORT_CONFLICT_KILLS {
+            assert_eq!(
+                next_wrapper_action(&mut state, 1, true, None),
+                WrapperAction::KillAndRetry
+            );
+            assert_eq!(state.port_conflict_kills, expected_kills);
+        }
+    }
+
+    /// #6877: `update_command` sets `FREENET_POST_STOP_EXIT_CODE` according to
+    /// `PostStopEnv`: removed on `Unset`, empty string on `SupervisedNoCrash`,
+    /// and the decimal exit code on `ExitCode`.
+    #[test]
+    fn update_command_sets_post_stop_env_for_each_mode() {
+        use std::ffi::OsStr;
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("freenet");
+        let var = OsStr::new(super::super::rollback::POST_STOP_EXIT_CODE_ENV_VAR);
+
+        let unset_cmd = wrapper::update_command(&exe, tmp.path(), wrapper::PostStopEnv::Unset);
+        let unset_entry = unset_cmd
+            .get_envs()
+            .find(|(k, _)| *k == var)
+            .expect("Unset must explicitly env_remove POST_STOP_EXIT_CODE_ENV_VAR");
+        assert_eq!(unset_entry.1, None);
+
+        let no_crash_cmd =
+            wrapper::update_command(&exe, tmp.path(), wrapper::PostStopEnv::SupervisedNoCrash);
+        let no_crash_entry = no_crash_cmd
+            .get_envs()
+            .find(|(k, _)| *k == var)
+            .expect("SupervisedNoCrash must set POST_STOP_EXIT_CODE_ENV_VAR");
+        assert_eq!(no_crash_entry.1, Some(OsStr::new("")));
+
+        let code_cmd =
+            wrapper::update_command(&exe, tmp.path(), wrapper::PostStopEnv::ExitCode(101));
+        let code_entry = code_cmd
+            .get_envs()
+            .find(|(k, _)| *k == var)
+            .expect("ExitCode must set POST_STOP_EXIT_CODE_ENV_VAR");
+        assert_eq!(code_entry.1, Some(OsStr::new("101")));
     }
 
     /// #6157 review: on the macOS app, `freenet update` exits 44 after staging
@@ -4595,7 +4736,7 @@ echo "RC=$?"
         let f = &f[..end];
         assert!(
             f.contains(
-                "run_bounded_update(exe_path,log_dir,exit_code,\"theupdatetaskended\",updating,)"
+                "run_bounded_update(exe_path,log_dir,PostStopEnv::ExitCode(exit_code),\"theupdatetaskended\",updating,)"
             ),
             "probation_update_after_task_end must use the shared bounded update: {f}"
         );
@@ -4627,10 +4768,10 @@ echo "RC=$?"
         };
         let give_up = at("Givingupafter");
         let gate = at(
-            "ifcrash_update_wanted(exit_code,is_port_conflict,probation_crash,state.consecutive_failures,){",
+            "ifletSome(post_stop_env)=crash_update_wanted(exit_code,is_port_conflict,probation_crash,state.consecutive_failures,){",
         );
         let call = at(
-            "letrun=crash_loop_update(&exe_path,log_dir,exit_code,state.consecutive_failures,||{",
+            "letrun=crash_loop_update(&exe_path,log_dir,post_stop_env,state.consecutive_failures,||{",
         );
         let updating = at("status_tx.send(WrapperStatus::Updating).ok();");
         let decide = at("matchrun.next{");
@@ -4671,12 +4812,29 @@ echo "RC=$?"
                 .unwrap_or(rest.len());
             &rest[..=end.min(rest.len() - 1)]
         };
+        let restart_arm = &body[restart..bundle];
+        assert!(
+            restart_arm.contains("clear_stuck_status_file(log_dir);")
+                && restart_arm.contains("clear_stuck_streak_file(log_dir);")
+                && restart_arm.ends_with("state=WrapperState::new();continue;}"),
+            "RestartWrapper clears stuck files and relaunches cleanly on failed re-exec: {restart_arm}"
+        );
+        assert!(
+            bundle_arm.contains("clear_stuck_status_file(log_dir);")
+                && bundle_arm.contains("clear_stuck_streak_file(log_dir);"),
+            "ExitForBundleUpdater clears stuck files before exiting: {bundle_arm}"
+        );
+
         let f = body_of("crash_loop_update");
         let claim = f
             .find("auto_update::claim_update_attempt()")
             .expect("crash_loop_update claims the attempt");
+        assert!(
+            f.contains("PostStopEnv::SupervisedNoCrash=>\"aport-conflictloop\""),
+            "crash_loop_update distinguishes port-conflict loop label: {f}"
+        );
         let run = f
-            .find("run_bounded_update(exe_path,log_dir,exit_code,\"acrashloop\",updating)")
+            .find("run_bounded_update(exe_path,log_dir,post_stop_env,after,updating)")
             .expect("crash_loop_update uses the shared bounded update");
         assert!(claim < run, "the claim comes before the update");
 
@@ -4684,7 +4842,7 @@ echo "RC=$?"
         let updating = f.find("updating();").expect("tells the tray first");
         let clock = f.find("letclock=RealTime::new();").expect("times the run");
         let next = f
-            .find("bounded_update_next(exe_path,log_dir,exit_code,after)")
+            .find("bounded_update_next(exe_path,log_dir,post_stop_env,after)")
             .expect("runs the update");
         let took = f.find("took:clock.now(),").expect("returns the time taken");
         assert!(updating < clock && clock < next && next < took);
@@ -4695,7 +4853,7 @@ echo "RC=$?"
                 .unwrap_or_else(|| panic!("bounded_update_next is missing `{needle}`"))
         };
         let spawn = at(
-            "spawn_update_command_bounded(exe_path,log_dir,Some(exit_code),CRASH_UPDATE_TIMEOUT,)",
+            "spawn_update_command_bounded(exe_path,log_dir,post_stop_env,CRASH_UPDATE_TIMEOUT,)",
         );
         let stopped = at("BoundedUpdate::Stopped{replaced}=>{");
         let after_stop = at("returncrash_loop_update_after_stop(replaced);");
@@ -4811,9 +4969,12 @@ echo "RC=$?"
             let mut tries = 0;
             let outcome = loop {
                 let started = std::time::Instant::now();
-                let outcome = spawn_update_command_until(&exe, tmp.path(), Some(1), || {
-                    marker.exists() || started.elapsed() > std::time::Duration::from_secs(60)
-                });
+                let outcome = spawn_update_command_until(
+                    &exe,
+                    tmp.path(),
+                    wrapper::PostStopEnv::ExitCode(1),
+                    || marker.exists() || started.elapsed() > std::time::Duration::from_secs(60),
+                );
                 match &outcome {
                     BoundedUpdate::Finished(Err(e))
                         if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 50 =>
@@ -5132,18 +5293,14 @@ echo "RC=$?"
     fn test_wrapper_exit_port_in_use_backs_off_without_kill_update_or_probation() {
         assert!(!is_probation_crash(WRAPPER_EXIT_PORT_IN_USE, false, true));
         assert!(!is_probation_crash(WRAPPER_EXIT_PORT_IN_USE, true, true));
-        assert!(!crash_update_wanted(
-            WRAPPER_EXIT_PORT_IN_USE,
-            false,
-            false,
-            3
-        ));
-        assert!(!crash_update_wanted(
-            WRAPPER_EXIT_PORT_IN_USE,
-            true,
-            false,
-            3
-        ));
+        assert_eq!(
+            crash_update_wanted(WRAPPER_EXIT_PORT_IN_USE, false, false, 3),
+            None
+        );
+        assert_eq!(
+            crash_update_wanted(WRAPPER_EXIT_PORT_IN_USE, true, false, 3),
+            None
+        );
 
         let mut state = WrapperState::new();
         // Even if stderr also contained "already in use", exit 47 must NOT
@@ -5585,12 +5742,12 @@ echo "RC=$?"
         ] {
             let body = body_of(spawner);
             assert!(
-                body.contains("update_command(exe_path, log_dir, post_stop_exit_code)")
+                body.contains("update_command(exe_path, log_dir, post_stop_env)")
                     && !body.contains("Command::new"),
                 "`{spawner}` must build its command with `update_command`"
             );
         }
-        let spawn = body_of("\nfn update_command(");
+        let spawn = body_of("pub(super) fn update_command(");
         for pattern in [
             "let (stdout, stderr) = update_output_stdio(log_dir);",
             ".stdin(std::process::Stdio::null())",
@@ -5707,9 +5864,11 @@ echo "RC=$?"
         // exported (only on the exit-42 update/crash branch), and bind the env
         // name from the rollback module's constant.
         assert!(
-            src.contains("{post_stop_env}=$EXIT_CODE \"{binary}\" update --quiet"),
-            "macOS wrapper must pass the node exit code to its post-stop \
-             `freenet update` for crash-loop auto-rollback (#4073)"
+            src.contains("POST_STOP_STATUS=\"$EXIT_CODE\"")
+                && src
+                    .contains("{post_stop_env}=\"$POST_STOP_STATUS\" \"{binary}\" update --quiet"),
+            "macOS wrapper must default POST_STOP_STATUS to $EXIT_CODE and pass it \
+             to `freenet update` for crash-loop auto-rollback (#4073, #6877)"
         );
         assert!(
             src.contains("post_stop_env = super::super::rollback::POST_STOP_EXIT_CODE_ENV_VAR"),
@@ -5762,7 +5921,7 @@ echo "RC=$?"
         let captured = tmp.path().join("logged");
         let harness = format!(
             "logger() {{ shift 2; [ \"$1\" = -f ] && cat \"$2\" >> '{log}'; }}\n\
-             EXIT_CODE=42\n{function}\nrun_update\necho \"rc=$?\"\n",
+             EXIT_CODE=42\n{function}\nrun_update\necho \"rc1=$?\"\nrun_update \"\"\necho \"rc2=$?\"\n",
             log = captured.display(),
         );
         let out = std::process::Command::new("sh")
@@ -5773,13 +5932,14 @@ echo "RC=$?"
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            stdout.contains("rc=3"),
-            "the updater's status survives: {stdout}"
+            stdout.contains("rc1=3") && stdout.contains("rc2=3"),
+            "the updater's status survives both default and empty post-stop runs: {stdout}"
         );
         let logged = std::fs::read_to_string(&captured).unwrap_or_default();
         assert!(
-            logged.contains("post-stop=42 args=update --quiet"),
-            "the updater's stderr reaches logger: {logged:?}"
+            logged.contains("post-stop=42 args=update --quiet")
+                && logged.contains("post-stop= args=update --quiet"),
+            "run_update forwards EXIT_CODE by default and empty string on `run_update \"\"`: {logged:?}"
         );
         let leftovers = std::fs::read_dir(tmp.path())
             .unwrap()
@@ -5805,20 +5965,23 @@ echo "RC=$?"
         // Counts, not presence: with two sites of each kind, a presence check
         // is satisfied by either one, so one regressing would go unnoticed.
         // The post-stop auto-update paths pass the node's exit code.
+        let flat: String = src.split_whitespace().collect();
         assert_eq!(
-            src.matches("spawn_update_command(&exe_path, log_dir, Some(exit_code))")
-                .count(),
+            flat.matches(
+                "spawn_update_command(&exe_path,log_dir,PostStopEnv::ExitCode(exit_code))"
+            )
+            .count(),
             2,
-            "the wrapper's post-stop auto-updates must pass Some(exit_code) so \
+            "the wrapper's post-stop auto-updates must pass PostStopEnv::ExitCode(exit_code) so \
              `freenet update` can drive crash-loop auto-rollback (#4073)"
         );
         // Manual / tray "Check for Updates" paths must NOT pass an exit code —
         // they are not crashes and must never be counted toward a rollback.
         assert_eq!(
-            src.matches("spawn_update_command(&exe_path, log_dir, None)")
+            flat.matches("spawn_update_command(&exe_path,log_dir,PostStopEnv::Unset)")
                 .count(),
             3,
-            "manual tray update paths must pass None so they are not counted as \
+            "manual tray update paths must pass PostStopEnv::Unset so they are not counted as \
              probation crashes (#4073)"
         );
         assert_eq!(
@@ -5826,20 +5989,16 @@ echo "RC=$?"
             2 + 3 + 1,
             "every call site is one of the forms above (plus the definition)"
         );
-        // The crash-loop update (#6152) is post-stop too: it runs because the
-        // node crashed, so it passes the crash's exit code (which also keeps
-        // `freenet update`'s supervised download budget). It is bounded in
-        // time, so it uses its own spawner, through `run_bounded_update`, which
-        // the probation update after an exit 46 (#5974) shares; that forwards
-        // 46 so `freenet update` reads it as not a crash.
-        let flat: String = src.split_whitespace().collect();
+        // The crash-loop / port-conflict update (#6152, #6877) and exit-46
+        // probation update (#5974) share `run_bounded_update`, which forwards
+        // `post_stop_env` (`PostStopEnv::ExitCode` or `PostStopEnv::SupervisedNoCrash`).
         assert_eq!(
             flat.matches(
-                "spawn_update_command_bounded(exe_path,log_dir,Some(exit_code),CRASH_UPDATE_TIMEOUT,)"
+                "spawn_update_command_bounded(exe_path,log_dir,post_stop_env,CRASH_UPDATE_TIMEOUT,)"
             )
             .count(),
             1,
-            "the shared bounded update must pass Some(exit_code) (#6152, #5974)"
+            "the shared bounded update must pass post_stop_env (#6152, #5974, #6877)"
         );
         assert_eq!(
             src.matches("spawn_update_command_bounded(").count(),
@@ -7396,5 +7555,176 @@ malformed line without numbers
             !strip_comments(purge).contains("pkill"),
             "purge.rs must use verified ps + libc::kill orphan reaping, not pkill (#6097)"
         );
+    }
+
+    /// #6877 three-generation transition for the in-process wrapper (Windows
+    /// service wrapper and macOS DMG app-bundle wrapper):
+    /// `v0.2.178` (committed known-good) -> `v0.2.179` (under active probation
+    /// at `crash_count == 2`, hitting an "already in use" port-conflict loop) ->
+    /// `v0.2.180` (installed on the 12th exit / `consecutive_failures == 3` via
+    /// `PostStopEnv::SupervisedNoCrash`, testing both direct binary install exit 0
+    /// and macOS DMG staged-bundle exit 44).
+    #[test]
+    #[cfg(unix)]
+    fn in_process_wrapper_three_generation_port_conflict_recovery_preserves_probation() {
+        use crate::commands::rollback;
+        use crate::commands::update::{EXIT_CODE_BUNDLE_UPDATE_STAGED, classify_update_subprocess};
+        use std::os::unix::fs::PermissionsExt;
+
+        for (install_exit_code, expected_next) in [
+            (0, CrashLoopUpdateNext::RestartWrapper),
+            (
+                EXIT_CODE_BUNDLE_UPDATE_STAGED,
+                CrashLoopUpdateNext::ExitForBundleUpdater,
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let state_dir = tmp.path().join("state");
+            let log_dir = tmp.path().join("logs");
+            std::fs::create_dir_all(&state_dir).unwrap();
+            std::fs::create_dir_all(&log_dir).unwrap();
+
+            let v178_src = tmp.path().join("freenet-v0.2.178");
+            std::fs::write(&v178_src, b"#!/bin/sh\necho v0.2.178\n").unwrap();
+            let exe = tmp.path().join("freenet");
+            let env_capture = tmp.path().join("captured-env");
+            let post_var = rollback::POST_STOP_EXIT_CODE_ENV_VAR;
+
+            // v0.2.179 updater script: records whether FREENET_POST_STOP_EXIT_CODE
+            // is present in the environment and its exact value, replaces the
+            // binary on disk with v0.2.180 when exit_code == 0, and exits with
+            // install_exit_code (0 for Windows/CLI binary replace, 44 for macOS DMG).
+            let script = format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" != update ] || [ \"$2\" != --quiet ]; then\n\
+                     exit 99\n\
+                 fi\n\
+                 if [ \"${{{post_var}+present}}\" = present ]; then\n\
+                     printf 'present=1:val=%s' \"${{{post_var}}}\" > '{}'\n\
+                 else\n\
+                     printf 'present=0' > '{}'\n\
+                 fi\n\
+                 if [ {install_exit_code} -eq 0 ]; then\n\
+                     printf '#!/bin/sh\\necho v0.2.180\\n' > \"$0.new\"\n\
+                     chmod +x \"$0.new\"\n\
+                     mv \"$0.new\" \"$0\"\n\
+                 fi\n\
+                 exit {install_exit_code}\n",
+                env_capture.display(),
+                env_capture.display(),
+            );
+            std::fs::write(&exe, script).unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            // Arm v0.2.179 under active probation over v0.2.178 with 2 crashes.
+            let (meta_178, prev_178) =
+                rollback::prepare_known_good_for_install_at(&state_dir, "0.2.178", &v178_src)
+                    .unwrap();
+            rollback::begin_probation_at(&state_dir, "0.2.179", &prev_178, &exe, &meta_178)
+                .unwrap();
+            let _ = rollback::handle_post_stop_at(&state_dir, "1", "0.2.179", None);
+            let _ = rollback::handle_post_stop_at(&state_dir, "1", "0.2.179", None);
+            assert_eq!(
+                rollback::read_unexpired_probation_at(&state_dir)
+                    .unwrap()
+                    .crash_count,
+                2
+            );
+
+            // Drive WrapperState through 12 "already in use" port-conflict exits
+            // (each consecutive_failures step takes 3 KillAndRetry attempts + 1 BackoffAndRelaunch).
+            let mut state = WrapperState::new();
+            let mut due_env = None;
+            for run_idx in 1..=12 {
+                let probation_active = rollback::read_unexpired_probation_at(&state_dir).is_some();
+                assert!(probation_active);
+                assert!(
+                    !is_probation_crash(1, true, probation_active),
+                    "run {run_idx}: port conflict must never be treated as a probation crash"
+                );
+                let action = next_wrapper_action(&mut state, 1, true, None);
+                if state.stuck_just_crossed {
+                    write_stuck_status_file(
+                        &log_dir,
+                        &StuckWrapperStatus::new(1, true, state.identical_failure_streak),
+                    );
+                }
+                if matches!(action, WrapperAction::BackoffAndRelaunch { .. }) {
+                    let wanted = crash_update_wanted(
+                        1,
+                        true,
+                        is_probation_crash(1, true, probation_active),
+                        state.consecutive_failures,
+                    );
+                    if run_idx < 12 {
+                        assert_eq!(
+                            wanted, None,
+                            "no update check before consecutive_failures == 3"
+                        );
+                    } else {
+                        due_env = wanted;
+                    }
+                }
+            }
+
+            assert_eq!(state.consecutive_failures, 3);
+            assert_eq!(due_env, Some(wrapper::PostStopEnv::SupervisedNoCrash));
+            assert!(
+                log_dir.join(STUCK_STATUS_FILE_NAME).exists(),
+                "stuck_status.json must be active before the periodic update rescues the loop"
+            );
+
+            // Spawn the real bounded update command (retrying ETXTBSY under parallel test forks).
+            let mut tries = 0;
+            let bounded = loop {
+                let started = std::time::Instant::now();
+                let res = spawn_update_command_until(&exe, &log_dir, due_env.unwrap(), || {
+                    started.elapsed() > std::time::Duration::from_secs(30)
+                });
+                match &res {
+                    BoundedUpdate::Finished(Err(e))
+                        if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 50 =>
+                    {
+                        tries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    BoundedUpdate::Finished(_) | BoundedUpdate::Stopped { .. } => break res,
+                }
+            };
+
+            let status = match bounded {
+                BoundedUpdate::Finished(res) => res,
+                BoundedUpdate::Stopped { .. } => panic!("update script timed out"),
+            };
+            let captured = std::fs::read_to_string(&env_capture).unwrap();
+            assert_eq!(
+                captured, "present=1:val=",
+                "in-process wrapper must pass empty FREENET_POST_STOP_EXIT_CODE on port-conflict update check"
+            );
+            let outcome = classify_update_subprocess(&status);
+            assert_eq!(crash_loop_update_next(Some(outcome)), expected_next);
+
+            // Causally feed the exact FREENET_POST_STOP_EXIT_CODE captured from
+            // the spawned updater subprocess into rollback::post_stop_status_from
+            // + handle_post_stop_at: had the wrapper passed "1", this call would
+            // trigger 3/3 rollback to v0.2.178 and wipe out active probation.
+            let captured_val = captured
+                .strip_prefix("present=1:val=")
+                .expect("FREENET_POST_STOP_EXIT_CODE must be present");
+            if let Some(code) = rollback::post_stop_status_from(Some(captured_val)) {
+                let _ = rollback::handle_post_stop_at(&state_dir, &code, "0.2.179", None);
+            }
+            let active =
+                rollback::read_unexpired_probation_at(&state_dir).expect("probation preserved");
+            assert_eq!(active.crash_count, 2);
+
+            // Probation remained at crash_count == 2, so chained install to v0.2.180
+            // preserves committed v0.2.178 as previous_version.
+            let (meta_180, prev_180) =
+                rollback::prepare_known_good_for_install_at(&state_dir, "0.2.179", &exe).unwrap();
+            assert_eq!(prev_180, "0.2.178");
+            rollback::begin_probation_at(&state_dir, "0.2.180", &prev_180, &exe, &meta_180)
+                .unwrap();
+        }
     }
 }
