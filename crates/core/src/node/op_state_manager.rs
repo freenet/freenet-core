@@ -5219,10 +5219,20 @@ mod tests {
             "precondition: not in use"
         );
 
-        assert!(!op_manager.spawn_local_hit_reroot(key, local_hit_requester(1)));
+        for _ in 0..10 {
+            assert!(!op_manager.spawn_local_hit_reroot(key, local_hit_requester(1)));
+        }
         assert!(
             op_manager.ring.can_request_subscription(&key),
             "a skipped link must not claim the slot"
+        );
+        // Skips are decided before the rate limit, so they spend no tokens.
+        assert!(
+            op_manager
+                .ring
+                .stranded_recovery_limiter
+                .try_admit_local_hit_reroot(local_hit_requester(1)),
+            "skipped local hits must not drain the requester's bucket"
         );
     }
 

@@ -4235,6 +4235,10 @@ mod tests {
                 .any(|l| l.trim() == "op_manager.spawn_local_hit_reroot(key, upstream_addr);"),
             "the local-hit success arm must link a stranded host after the announce (#6841)"
         );
+        assert!(
+            body[announce..arm_end].contains("if !originator_loopback && send_result.is_ok() {"),
+            "the local-hit link must skip a loopback (our own client) and a failed reply"
+        );
         // Forwarded: the downstream already answered, so `Subscribed` goes
         // upstream FIRST and the (possibly network-bound) fetch follows.
         let forwarded = body
