@@ -891,9 +891,10 @@ let selection = ring.descended_closest_potentially_hosting(
 ```
 Use `ring.has_strictly_closer_routable_peer` before deferring an unlinked local
 SUBSCRIBE hit so deferral matches the routable address check, and exclude
-`ring.downstream_subscriber_peers_by_id` when `most_keyward_routable_hosting_neighbor`
-selects a renewal `first_hop` so a host never renews directly through one of its
-own direct downstream subscribers.
+`ring.downstream_subscriber_peers_by_id` across `run_renewal_subscribe` (both
+`first_hop` and ring fallback `excluded_peers`), `has_connected_upstream_interest`,
+and `is_unlinked_relayed_update_host` so a host never treats its own direct
+downstream subscribers as an upstream link, renewal target, or closer co-host.
 
 ### Location Distance
 

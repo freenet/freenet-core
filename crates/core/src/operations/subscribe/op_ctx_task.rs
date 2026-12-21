@@ -12340,4 +12340,134 @@ mod not_found_backoff_driver_tests {
             "second subscribe must still defer and forward to closer_addr despite ring.is_subscribed"
         );
     }
+
+    /// Regression test (#6841): a peer that is both `is_upstream = true` in
+    /// `interest_manager` and a lease-valid downstream subscriber in
+    /// `downstream_subscribers` is a mutual A<->B cycle, not an independent
+    /// upstream link, so `has_connected_upstream_interest` must ignore it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn has_connected_upstream_interest_excludes_mutual_downstream_subscriber() {
+        use freenet_stdlib::prelude::{CodeHash, ContractKey};
+
+        let (op_manager, _rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("sub-mutual-downstream-6841", 0).await;
+        let instance_id = ContractInstanceId::new([0x6a; 32]);
+        let key = ContractKey::from_id_and_code(instance_id, CodeHash::new([0x21; 32]));
+        let contract = crate::ring::Location::from(&key);
+        let own_dist = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .unwrap()
+            .distance(contract)
+            .as_f64();
+
+        let mutual_addr = pick_addr_with_dist_sub(contract, 38, 32911, |d| d < own_dist * 0.4);
+        let real_up_addr = pick_addr_with_dist_sub(contract, 39, 32912, |d| d < own_dist * 0.3);
+        let mutual_kp = crate::transport::TransportKeypair::new();
+        let real_up_kp = crate::transport::TransportKeypair::new();
+        for (addr, kp) in [(mutual_addr, &mutual_kp), (real_up_addr, &real_up_kp)] {
+            assert!(op_manager.ring.connection_manager.add_connection(
+                crate::ring::Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            ));
+        }
+
+        op_manager.ring.host_contract(
+            key,
+            32,
+            crate::ring::AccessType::Subscribe,
+            crate::ring::HostingCause::Other,
+        );
+        let mutual_pk = crate::ring::interest::PeerKey(mutual_kp.public().clone());
+        assert!(!matches!(
+            op_manager
+                .ring
+                .add_downstream_subscriber(&key, mutual_pk.clone()),
+            crate::ring::AddSubscriberOutcome::Rejected
+        ));
+        op_manager
+            .interest_manager
+            .register_peer_interest(&key, mutual_pk, None, true);
+        assert!(
+            !crate::operations::subscribe::has_connected_upstream_interest(&op_manager, &key),
+            "mutual downstream subscriber must not satisfy upstream interest check"
+        );
+
+        op_manager.interest_manager.register_peer_interest(
+            &key,
+            crate::ring::interest::PeerKey(real_up_kp.public().clone()),
+            None,
+            true,
+        );
+        assert!(
+            crate::operations::subscribe::has_connected_upstream_interest(&op_manager, &key),
+            "non-downstream connected upstream peer must satisfy upstream interest check"
+        );
+    }
+
+    /// Regression test (#6841): when a non-root node hosts a contract locally
+    /// and every connected peer is an excluded downstream subscriber,
+    /// `run_renewal_subscribe` must return `Failed` rather than `Success` via
+    /// the isolated-node `LocallyComplete` fallback.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn run_renewal_subscribe_all_downstream_peers_reports_failed_not_success() {
+        use freenet_stdlib::prelude::WrappedState;
+
+        let id = "renewal-all-downstream-6841";
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store(id, 0).await;
+        let container = crate::operations::test_utils::make_test_contract(id.as_bytes());
+        let key = container.key();
+        crate::operations::route_attempt::driver_test_support::set_stored_contract(
+            id,
+            Some(container),
+        );
+        let instance_id = *key.id();
+        let contract = crate::ring::Location::from(&key);
+        let own_dist = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .unwrap()
+            .distance(contract)
+            .as_f64();
+
+        // Closer downstream subscriber makes this node non-root while leaving
+        // zero non-excluded remote peers.
+        let ds_addr = pick_addr_with_dist_sub(contract, 40, 32913, |d| d < own_dist * 0.3);
+        let ds_kp = crate::transport::TransportKeypair::new();
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::from_address(&ds_addr),
+            ds_addr,
+            ds_kp.public().clone(),
+            false,
+        ));
+        *store.lock() = Some((key, WrappedState::new(vec![1; 16])));
+        op_manager.ring.host_contract(
+            key,
+            16,
+            crate::ring::AccessType::Subscribe,
+            crate::ring::HostingCause::Other,
+        );
+        assert!(!matches!(
+            op_manager.ring.add_downstream_subscriber(
+                &key,
+                crate::ring::interest::PeerKey(ds_kp.public().clone()),
+            ),
+            crate::ring::AddSubscriberOutcome::Rejected
+        ));
+
+        let outcome =
+            run_renewal_subscribe(op_manager, instance_id, Transaction::new::<SubscribeMsg>())
+                .await;
+        assert!(
+            matches!(outcome, RenewalOutcome::Failed { .. }),
+            "all-downstream renewal must report Failed instead of LocallyComplete Success: {outcome:?}"
+        );
+    }
 }

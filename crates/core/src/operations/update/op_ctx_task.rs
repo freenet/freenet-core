@@ -1436,9 +1436,10 @@ async fn run_relay_broadcast_to(
 /// Decision tree:
 ///   - We host the contract → apply update locally; executor emits
 ///     `BroadcastStateChange` automatically. If this node is an unlinked host
-///     (not subscribed upstream and no strictly-closer connected co-host) and
-///     the apply changed state, also forward the merged state strictly keyward
-///     (#6841).
+///     (no non-downstream connected upstream interest and no non-downstream
+///     strictly-closer connected co-host), also forward the merged state
+///     strictly keyward (`recent_relay_update_requests` drops loops on the same
+///     `incoming_tx`) (#6841).
 ///   - We do NOT host the contract → forward `RequestUpdate` once via
 ///     `descended_closest_potentially_hosting`. No retry, no upstream reply.
 async fn drive_relay_request_update(
@@ -3269,7 +3270,10 @@ async fn run_relay_broadcast_to_streaming(
 /// 4. `update_contract` (state update — related contracts preserved).
 /// 5. Emit `update_success` telemetry.
 ///
-/// Network propagation is automatic via `BroadcastStateChange`.
+/// Network propagation is automatic via `BroadcastStateChange` (if not hosted
+/// locally, delegates to `drive_relay_request_update` to forward keyward; if
+/// hosted as an unlinked host, also forwards the merged state strictly keyward
+/// via `RequestUpdate`).
 async fn drive_relay_request_update_streaming(
     op_manager: &OpManager,
     incoming_tx: Transaction,
@@ -3568,8 +3572,9 @@ async fn drive_relay_request_update_streaming(
     Ok(())
 }
 
-/// Returns `true` when this node hosts `key` without a connected upstream
-/// interest or a routable strictly-closer co-host other than `sender_addr` (#6841).
+/// Returns `true` when this node hosts `key` without a non-downstream connected
+/// upstream interest or a routable strictly-closer non-downstream co-host other
+/// than `sender_addr` (#6841).
 fn is_unlinked_relayed_update_host(
     op_manager: &OpManager,
     key: &ContractKey,
@@ -3578,7 +3583,13 @@ fn is_unlinked_relayed_update_host(
     if crate::operations::subscribe::has_connected_upstream_interest(op_manager, key) {
         return false;
     }
-    let hosting_neighbors = op_manager.neighbor_hosting.neighbors_with_contract(key);
+    let downstream = op_manager.ring.downstream_subscriber_peers_by_id(key.id());
+    let hosting_neighbors: Vec<_> = op_manager
+        .neighbor_hosting
+        .neighbors_with_contract(key)
+        .into_iter()
+        .filter(|pk| !downstream.iter().any(|d| d.0 == *pk))
+        .collect();
     op_manager
         .ring
         .most_keyward_routable_hosting_neighbor(key.id(), &hosting_neighbors, Some(sender_addr))
@@ -12808,6 +12819,148 @@ mod relay_request_loop_tests {
                     sent.lock().as_slice(),
                     &[(Some(closer_addr), payload_state.as_ref().to_vec())],
                     "non-hosting streaming={is_streaming} relay must descend keyward to closer_addr"
+                );
+            }
+        }
+
+        /// Regression test (#6841): a closer co-host that is a downstream
+        /// subscriber of this node cannot satisfy the unlinked UPDATE check
+        /// (since `BroadcastStateChange` stops at downstream subscribers), so
+        /// `drive_relay_request_update` and `drive_relay_request_update_streaming`
+        /// must still forward `RequestUpdate` keyward.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn drive_relay_request_update_forwards_when_closer_cohost_is_downstream() {
+            let key = ContractKey::from_id_and_code(
+                ContractInstanceId::new([0x73; 32]),
+                CodeHash::new([0x23; 32]),
+            );
+            let contract = crate::ring::Location::from(&key);
+            let merged = WrappedState::new(vec![0xBC; 24]);
+
+            for is_streaming in [false, true] {
+                let id = if is_streaming {
+                    "relay-update-ds-cohost-6841-stream"
+                } else {
+                    "relay-update-ds-cohost-6841"
+                };
+                let (op_manager, rx, _guards) = build_update_success_node(id, merged.clone()).await;
+                let sent = capture_outbound_updates(rx);
+                let own_dist = op_manager
+                    .ring
+                    .connection_manager
+                    .own_location()
+                    .location()
+                    .unwrap()
+                    .distance(contract)
+                    .as_f64();
+
+                let sender_addr = pick_addr_with_dist(contract, 32, 33511, |d| d > own_dist * 1.1);
+                let ds_cohost_addr = pick_addr_with_dist(contract, 33, 33512, |d| {
+                    d >= own_dist * 0.3 && d < own_dist * 0.5
+                });
+                let closer_ring_addr =
+                    pick_addr_with_dist(contract, 34, 33513, |d| d < own_dist * 0.15);
+                let sender_kp = crate::transport::TransportKeypair::new();
+                let ds_cohost_kp = crate::transport::TransportKeypair::new();
+                let closer_ring_kp = crate::transport::TransportKeypair::new();
+                for (addr, kp) in [
+                    (sender_addr, &sender_kp),
+                    (ds_cohost_addr, &ds_cohost_kp),
+                    (closer_ring_addr, &closer_ring_kp),
+                ] {
+                    assert!(op_manager.ring.connection_manager.add_connection(
+                        crate::ring::Location::from_address(&addr),
+                        addr,
+                        kp.public().clone(),
+                        false,
+                    ));
+                }
+
+                op_manager.ring.host_contract(
+                    key,
+                    24,
+                    crate::ring::AccessType::Get,
+                    crate::ring::HostingCause::Other,
+                );
+                assert!(!matches!(
+                    op_manager.ring.add_downstream_subscriber(
+                        &key,
+                        crate::ring::interest::PeerKey(ds_cohost_kp.public().clone()),
+                    ),
+                    crate::ring::AddSubscriberOutcome::Rejected
+                ));
+                op_manager.neighbor_hosting.handle_message(
+                    ds_cohost_kp.public(),
+                    crate::message::NeighborHostingMessage::HostingAnnounce {
+                        added: vec![*key.id()],
+                        removed: Vec::new(),
+                        is_response: false,
+                    },
+                );
+
+                assert!(
+                    is_unlinked_relayed_update_host(&op_manager, &key, sender_addr),
+                    "closer downstream subscriber must not suppress unlinked UPDATE forwarding"
+                );
+
+                let tx = Transaction::new::<UpdateMsg>();
+                if is_streaming {
+                    let payload = UpdateStreamingPayload {
+                        related_contracts: RelatedContracts::default(),
+                        value: merged.clone(),
+                    };
+                    let wire = bincode::DefaultOptions::new()
+                        .with_fixint_encoding()
+                        .reject_trailing_bytes()
+                        .serialize(&payload)
+                        .expect("serialize");
+                    let sid = crate::transport::peer_connection::StreamId::next();
+                    let handle = crate::transport::peer_connection::streaming::StreamHandle::new(
+                        sid,
+                        wire.len() as u64,
+                    );
+                    let chunk_size =
+                        crate::transport::peer_connection::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
+                    for (i, chunk) in wire.chunks(chunk_size).enumerate() {
+                        handle
+                            .push_fragment((i + 1) as u32, bytes::Bytes::copy_from_slice(chunk))
+                            .expect("push fragment");
+                    }
+                    op_manager.orphan_stream_registry().register_test_orphan(
+                        sender_addr,
+                        sid,
+                        handle,
+                    );
+                    start_relay_request_update_streaming(
+                        op_manager.clone(),
+                        tx,
+                        key,
+                        sid,
+                        wire.len() as u64,
+                        sender_addr,
+                    )
+                    .await
+                    .expect("streaming relay starts");
+                } else {
+                    start_relay_request_update(
+                        op_manager.clone(),
+                        tx,
+                        key,
+                        RelatedContracts::default(),
+                        WrappedState::new(vec![0x01; 16]),
+                        sender_addr,
+                    )
+                    .await
+                    .expect("relay starts");
+                }
+
+                for _ in 0..30 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(
+                    sent.lock().as_slice(),
+                    &[(Some(closer_ring_addr), merged.as_ref().to_vec())],
+                    "streaming={is_streaming} must forward keyward when closer co-host is downstream"
                 );
             }
         }
