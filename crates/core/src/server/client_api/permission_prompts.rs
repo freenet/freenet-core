@@ -2142,7 +2142,7 @@ mod tests {
         allowed_source_cidrs: Option<AllowedSourceCidrs>,
     ) -> (axum::http::StatusCode, HeaderMap, serde_json::Value) {
         call_pending_full_with_policy_from(
-            loopback_connect_info(),
+            loopback_client_peer(),
             headers,
             pending,
             allowed_hosts,
@@ -2153,8 +2153,8 @@ mod tests {
 
     /// A loopback peer — the default for tests that model a legitimate
     /// same-host UI. Port is arbitrary.
-    fn loopback_connect_info() -> ClientPeer {
-        ClientPeer::Tcp(SocketAddr::from(([127, 0, 0, 1], 12345)))
+    fn loopback_client_peer() -> ClientPeer {
+        ClientPeer::tcp(SocketAddr::from(([127, 0, 0, 1], 12345)))
     }
 
     async fn call_pending_full_with_policy_from(
@@ -2475,7 +2475,7 @@ mod tests {
         // Answer A.
         let (status, _) = {
             let resp = permission_respond(
-                Some(loopback_connect_info()),
+                Some(loopback_client_peer()),
                 Path("a".to_string()),
                 trusted_header(),
                 None,
@@ -2507,7 +2507,7 @@ mod tests {
         // Responding to A again 404s — the shell JS treats this as "another
         // tab already answered" and hides its overlay card.
         let resp = permission_respond(
-            Some(loopback_connect_info()),
+            Some(loopback_client_peer()),
             Path("a".to_string()),
             trusted_header(),
             None,
@@ -2541,7 +2541,7 @@ mod tests {
         );
 
         let resp = permission_respond(
-            Some(loopback_connect_info()),
+            Some(loopback_client_peer()),
             Path("n".to_string()),
             trusted_header(),
             None,
@@ -2753,7 +2753,7 @@ mod tests {
             headers.insert("sec-fetch-site", s.parse().unwrap());
         }
         let resp = permission_events(
-            Some(loopback_connect_info()),
+            Some(loopback_client_peer()),
             headers,
             None,
             None,
@@ -3400,7 +3400,7 @@ mod tests {
         let mut rx = prompt_events().subscribe();
 
         let resp = permission_respond(
-            Some(loopback_connect_info()),
+            Some(loopback_client_peer()),
             Path(nonce.clone()),
             trusted_header(),
             None,
@@ -3475,7 +3475,7 @@ mod tests {
         let _rx = insert_prompt(&pending, "n", "m", vec!["OK"], "d", webapp_caller("c"));
 
         let resp = permission_respond(
-            Some(loopback_connect_info()),
+            Some(loopback_client_peer()),
             Path("n".to_string()),
             lan_browser_headers("192.168.1.42", 7509),
             None,
@@ -3504,7 +3504,7 @@ mod tests {
 
         let cidrs = allowed_cidrs_with(&["100.64.0.0/10"]);
         let resp = permission_respond(
-            Some(loopback_connect_info()),
+            Some(loopback_client_peer()),
             Path("n".to_string()),
             lan_browser_headers("100.64.0.1", 7509),
             None,
@@ -3531,7 +3531,7 @@ mod tests {
         headers.insert("host", "192.168.1.42:7509".parse().unwrap());
         headers.insert("origin", "https://evil.com".parse().unwrap());
         let resp = permission_respond(
-            Some(loopback_connect_info()),
+            Some(loopback_client_peer()),
             Path("n".to_string()),
             headers,
             None,
@@ -3557,7 +3557,7 @@ mod tests {
         headers.insert("host", "8.8.8.8:7509".parse().unwrap());
         headers.insert("origin", "http://8.8.8.8:7509".parse().unwrap());
         let resp = permission_respond(
-            Some(loopback_connect_info()),
+            Some(loopback_client_peer()),
             Path("n".to_string()),
             headers,
             None,
@@ -3583,7 +3583,7 @@ mod tests {
         headers.insert("host", "mynode.example.com:7509".parse().unwrap());
         headers.insert("origin", "http://mynode.example.com:7509".parse().unwrap());
         let resp = permission_respond(
-            Some(loopback_connect_info()),
+            Some(loopback_client_peer()),
             Path("n".to_string()),
             headers,
             Some(Extension(hosts)),
@@ -3613,7 +3613,7 @@ mod tests {
         headers.insert("host", "mynode.example.com:7509".parse().unwrap());
         headers.insert("origin", "https://evil.com".parse().unwrap());
         let resp = permission_respond(
-            Some(loopback_connect_info()),
+            Some(loopback_client_peer()),
             Path("n".to_string()),
             headers,
             Some(Extension(hosts)),
@@ -3638,7 +3638,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("host", "192.168.1.42:7509".parse().unwrap());
         let resp = permission_respond(
-            Some(loopback_connect_info()),
+            Some(loopback_client_peer()),
             Path("n".to_string()),
             headers,
             None,
@@ -3856,7 +3856,7 @@ mod tests {
         headers.insert("host", "100.64.1.5:7509".parse().unwrap());
         headers.insert("origin", "null".parse().unwrap());
         let resp = permission_respond(
-            Some(loopback_connect_info()),
+            Some(loopback_client_peer()),
             Path("n".to_string()),
             headers,
             None,
@@ -3910,7 +3910,7 @@ mod tests {
         use axum::response::IntoResponse;
         let pending = crate::contract::user_input::pending_prompts();
         let resp = permission_events(
-            Some(loopback_connect_info()),
+            Some(loopback_client_peer()),
             headers,
             allowed_hosts.map(Extension),
             allowed_source_cidrs.map(Extension),
@@ -4117,12 +4117,12 @@ mod tests {
     /// HTTP plumbing.
     #[test]
     fn test_peer_is_loopback_decision() {
-        let lo_v4 = ClientPeer::Tcp(SocketAddr::from(([127, 0, 0, 1], 1)));
-        let lo_v6 = ClientPeer::Tcp(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 1)));
-        let lan = ClientPeer::Tcp(SocketAddr::from(([192, 168, 1, 50], 1)));
-        let public = ClientPeer::Tcp(SocketAddr::from(([8, 8, 8, 8], 1)));
+        let lo_v4 = ClientPeer::tcp(SocketAddr::from(([127, 0, 0, 1], 1)));
+        let lo_v6 = ClientPeer::tcp(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 1)));
+        let lan = ClientPeer::tcp(SocketAddr::from(([192, 168, 1, 50], 1)));
+        let public = ClientPeer::tcp(SocketAddr::from(([8, 8, 8, 8], 1)));
         // IPv4-mapped loopback (::ffff:127.0.0.1) must count as loopback.
-        let mapped_lo = ClientPeer::Tcp(SocketAddr::from((
+        let mapped_lo = ClientPeer::tcp(SocketAddr::from((
             "127.0.0.1"
                 .parse::<std::net::Ipv4Addr>()
                 .unwrap()
@@ -6165,8 +6165,8 @@ mod tests {
     #[test]
     fn resolve_prompt_viewer_decisions() {
         use axum::http::StatusCode;
-        let lo = Some(ClientPeer::Tcp(SocketAddr::from(([127, 0, 0, 1], 40000))));
-        let lan = Some(ClientPeer::Tcp(SocketAddr::from(([192, 168, 1, 9], 40000))));
+        let lo = Some(ClientPeer::tcp(SocketAddr::from(([127, 0, 0, 1], 40000))));
+        let lan = Some(ClientPeer::tcp(SocketAddr::from(([192, 168, 1, 9], 40000))));
         let a = PromptViewer::User(uid(TOKEN_A));
 
         // Not hosted: always the node's own user, whatever is presented.
@@ -6530,11 +6530,11 @@ mod grant_endpoint_tests {
     use std::net::SocketAddr;
 
     fn loopback() -> ClientPeer {
-        ClientPeer::Tcp(SocketAddr::from(([127, 0, 0, 1], 12345)))
+        ClientPeer::tcp(SocketAddr::from(([127, 0, 0, 1], 12345)))
     }
 
     fn lan() -> ClientPeer {
-        ClientPeer::Tcp(SocketAddr::from(([192, 168, 1, 50], 12345)))
+        ClientPeer::tcp(SocketAddr::from(([192, 168, 1, 50], 12345)))
     }
 
     fn origin(o: &str) -> HeaderMap {
