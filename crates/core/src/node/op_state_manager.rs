@@ -2732,18 +2732,26 @@ impl OpManager {
             return skip("own location unknown");
         };
         let wants_reroot = reconcile::reconcile(&inputs).contains(&reconcile::Action::ReRootSearch);
-        // A local hit with a closer co-host still needs a link if we hold no
-        // upstream interest: answering stamped us subscribed, so reconcile sees
-        // `is_subscribed` and emits neither `Subscribe` nor `ReRootSearch`.
+        // A local hit with a closer co-host still needs a link if that co-host
+        // is not our upstream: answering stamped us subscribed, so reconcile
+        // sees `is_subscribed` and emits neither `Subscribe` nor `ReRootSearch`.
+        // Same demand gate as reconcile (`contract_in_use`: a local client,
+        // recent local access or a strictly farther downstream; a requester
+        // closer to the key is not demand) and the same holding guard.
         let unlinked_below_cohost = local_hit.is_some()
-            && inputs.computed_upstream.is_some()
+            && reconcile::contract_in_use(&inputs)
+            && (inputs.state_present || inputs.is_subscribed)
             && !inputs.is_verified_root
             && !inputs.actively_acquiring
-            && !self
-                .interest_manager
-                .get_interested_peers(&key)
-                .iter()
-                .any(|(_, interest)| interest.is_upstream);
+            && inputs.computed_upstream.as_ref().is_some_and(|upstream| {
+                !self
+                    .interest_manager
+                    .get_peer_interest(
+                        &key,
+                        &crate::ring::PeerKey::from(upstream.pub_key().clone()),
+                    )
+                    .is_some_and(|interest| interest.is_upstream)
+            });
         if !wants_reroot && !unlinked_below_cohost {
             // Root, or linked toward a closer co-host already.
             tracing::debug!(contract = %key, ?inputs, "stranded host re-root: reconcile inputs");
@@ -2765,7 +2773,7 @@ impl OpManager {
             contract = %key,
             ?local_hit,
             unlinked_below_cohost,
-            "stranded host re-root: hosting with a downstream and no link toward the key, re-rooting"
+            "stranded host re-root: in use with no link toward the key, linking (re-root, or subscribe to a closer unlinked co-host)"
         );
         crate::ring::Ring::spawn_renewal_subscribe_task(
             self.clone(),
@@ -5188,6 +5196,33 @@ mod tests {
         assert!(
             !op_manager.ring.can_request_subscription(&key),
             "the subscribe must claim the per-contract slot"
+        );
+    }
+
+    /// A local hit is not demand by itself: a requester closer to the key (or
+    /// one gone before we check) leaves the contract not in use, and a
+    /// demandless copy below a closer co-host must not subscribe toward it,
+    /// exactly as reconcile would not (review of #6841).
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_hit_reroot_skips_a_demandless_copy_below_a_cohost() {
+        let (op_manager, _guards) = build_reroot_test_op_manager("local-hit-idle").await;
+        seed_location_and_one_connection(&op_manager);
+        let key = reroot_contract_key(0x64);
+        op_manager.ring.subscribe(key);
+        add_closer_cohost(&op_manager, &key);
+        assert!(
+            !reconcile::contract_in_use(
+                &op_manager
+                    .build_reconcile_inputs(&key)
+                    .expect("not distance-blind")
+            ),
+            "precondition: not in use"
+        );
+
+        assert!(!op_manager.spawn_local_hit_reroot(key, local_hit_requester(1)));
+        assert!(
+            op_manager.ring.can_request_subscription(&key),
+            "a skipped link must not claim the slot"
         );
     }
 
