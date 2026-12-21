@@ -97,6 +97,14 @@ pub const EXIT_CODE_UPDATE_TASK_ENDED: i32 = 46;
 ///   `pkill` / `kill_stale_freenet_processes` or `freenet update` on 47; they
 ///   back off with a message pointing at the conflicting non-Freenet program.
 /// - The Nix and Docker wrappers skip `freenet update` and exit 47.
+/// - The runit `finish` script (service/runit.rs) and install.sh's hand-run
+///   loop are the exception: before they give up on 47 (runit at its
+///   failure cap, the loop at once) they run `freenet update` once with
+///   `FREENET_POST_STOP_EXIT_CODE` set but empty, and restart only if it
+///   installed a release. A release
+///   can cause a 47 itself (#6842), and a node that gives up never checks
+///   for the fix. A 47 in that variable makes the updater skip the check
+///   (`rollback::PostStopOutcome::PortInUse`).
 pub const EXIT_CODE_PORT_IN_USE: i32 = 47;
 
 /// Environment variable set by every Freenet supervisor (systemd unit, macOS

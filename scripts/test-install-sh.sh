@@ -2263,7 +2263,7 @@ case "$nosd_out" in
     *) fail "setup_service (no systemd): names the detected init system" "got: $nosd_out" ;;
 esac
 case "$nosd_out" in
-    *"FREENET_SUPERVISED=1 $FAKE_SVC_BIN network; s=\$?"*"0|43|47) break"*"FREENET_POST_STOP_EXIT_CODE=\$s $FAKE_SVC_BIN update --quiet"*) pass "setup_service (no systemd): shows how to run and update the node by hand" ;;
+    *"FREENET_SUPERVISED=1 $FAKE_SVC_BIN network; s=\$?"*"0|43) break"*"47) FREENET_POST_STOP_EXIT_CODE= $FAKE_SVC_BIN update --quiet || break"*"*) FREENET_POST_STOP_EXIT_CODE=\$s $FAKE_SVC_BIN update --quiet"*) pass "setup_service (no systemd): shows how to run and update the node by hand" ;;
     *) fail "setup_service (no systemd): shows how to run and update the node by hand" "got: $nosd_out" ;;
 esac
 case "$nosd_out" in
@@ -2370,7 +2370,9 @@ if [ "$1" = network ]; then
     # fails this test (an extra network line) instead of hanging it.
     case "$n" in 1) exit "${LOOP_FIRST_EXIT:-42}" ;; 2) exit 1 ;; 3) exit 43 ;; *) exit 0 ;; esac
 fi
-echo "update post=${FREENET_POST_STOP_EXIT_CODE:-} $*" >> "$d/log"
+# "unset" when the variable is absent: the update after a 47 must set it empty.
+echo "update post=${FREENET_POST_STOP_EXIT_CODE-unset} $*" >> "$d/log"
+exit "${LOOP_UPDATE_RC:-0}"
 EOF
 chmod +x "$LOOP_BIN"
 # shellcheck disable=SC2016
@@ -2380,20 +2382,28 @@ loop_src=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; warn
 sh -c 'sleep() { :; }; eval "$1"' _ "$loop_src"
 expected=$(printf 'network sup=1\nupdate post=42 update --quiet\nnetwork sup=1\nupdate post=1 update --quiet\nnetwork sup=1')
 check_eq "warn_no_systemd: printed loop updates with the stop status and stops on 43" "$expected" "$(cat "$TEST_TMP/loop bin/log")"
-# A clean exit 0, or 47 (a non-Freenet process holds the client API port),
-# stops the loop without updating, as the unit's ExecStopPost skips the
-# updater for 0|43|47. A signal the node does not catch (SIGKILL, 137) is a
+# A clean exit 0 stops the loop without updating, as the unit's ExecStopPost
+# skips the updater for 0. A signal the node does not catch (SIGKILL, 137) is a
 # stop like any other: update with that status and restart. (TERM and INT are
 # caught by the node, which then exits 0.)
-for first in 0 47 137; do
+# Exit 47 (a non-Freenet process holds the client API port) checks for a
+# release before the loop gives up, without the stop status, which would make
+# the updater skip the check. If a release was installed the loop restarts
+# the node on it; otherwise (2: nothing newer, or an update error) it stops.
+# Before this the loop stopped on 47 at once, so a release whose own bug
+# caused the 47 left the node on that release for good.
+for case_ in 0:0 47:0 47:2 47:1 137:0; do
+    first=${case_%:*}
     rm -f "$TEST_TMP/loop bin/log" "$TEST_TMP/loop bin/n"
     # shellcheck disable=SC2016
-    LOOP_FIRST_EXIT=$first sh -c 'sleep() { :; }; eval "$1"' _ "$loop_src"
-    case "$first" in
-        0|47) expected='network sup=1' ;;
+    LOOP_FIRST_EXIT=$first LOOP_UPDATE_RC=${case_#*:} sh -c 'sleep() { :; }; eval "$1"' _ "$loop_src"
+    case "$case_" in
+        0:0) expected='network sup=1' ;;
+        47:0) expected=$(printf 'network sup=1\nupdate post= update --quiet\nnetwork sup=1\nupdate post=1 update --quiet\nnetwork sup=1') ;;
+        47:*) expected=$(printf 'network sup=1\nupdate post= update --quiet') ;;
         *) expected=$(printf 'network sup=1\nupdate post=137 update --quiet\nnetwork sup=1\nupdate post=1 update --quiet\nnetwork sup=1') ;;
     esac
-    check_eq "warn_no_systemd: printed loop on first exit $first" "$expected" "$(cat "$TEST_TMP/loop bin/log")"
+    check_eq "warn_no_systemd: printed loop on first exit $first, update exit ${case_#*:}" "$expected" "$(cat "$TEST_TMP/loop bin/log")"
 done
 
 # The loop is POSIX sh, which fish and csh users cannot paste as is, and
