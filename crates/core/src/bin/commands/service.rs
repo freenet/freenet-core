@@ -2285,10 +2285,10 @@ mod tests {
     /// relaunching, while still deferring to a genuine current-version
     /// instance.
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     fn test_macos_wrapper_exit43_self_heals_stale_orphan() {
         let binary_path = PathBuf::from("/usr/local/bin/freenet");
-        let script = generate_wrapper_script(&binary_path);
+        let script = macos::generate_wrapper_script(&binary_path);
 
         // The exit-43 branch must invoke the self-heal routine BEFORE the
         // polite `exit 0`. Without the fix the branch was just a log + exit 0.
@@ -2297,11 +2297,13 @@ mod tests {
             "exit-43 path must call the stale-orphan self-heal routine"
         );
 
-        // It must detect the port holder. We reuse the existing user-scoped
-        // `freenet network` detection rather than needing the port plumbed in.
+        // It must detect the port holder (both standalone `freenet` and
+        // `.app` bundle `freenet-bin` installs, #6097).
         assert!(
             script.contains("holder_pids")
-                && script.contains("pgrep -f -u \"$(id -u)\" \"freenet network\""),
+                && script.contains(
+                    "pgrep -f -u \"$(id -u)\" '(^|/)freenet(-bin)? network($|[[:space:]])'"
+                ),
             "self-heal must enumerate the port holder process(es)"
         );
 
