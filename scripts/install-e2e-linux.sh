@@ -198,6 +198,7 @@ run_installer() {
         fail "install.sh exited $rc"
     fi
     check_no_raw_errors "install.sh ($version)" "$out"
+    expect "install.sh ($version)" "Release manifest signature verified." "$out"
 }
 
 binary_version() {
@@ -302,6 +303,10 @@ svc() {
 runit_downgrade() {
     out=$1
     run_installer "$FREENET_E2E_OLD_VERSION" "$out"
+    if [ "$(binary_version)" != "$FREENET_E2E_OLD_VERSION" ]; then
+        fail "re-install did not put $FREENET_E2E_OLD_VERSION on disk (found $(binary_version))"
+        return 1
+    fi
     expect "re-install message" "The Freenet runit service is installed. To run the new version now:" "$out"
     restart_cmd=$(printed_sudo_line "service restart" "$out")
     if [ -z "$restart_cmd" ]; then
@@ -389,16 +394,20 @@ test_runit() {
     log "Void: exit 47 (port held by another program) must not run the updater"
     svc stop || fail "service stop failed"
     wait_for 60 node_gone || fail "node still running after service stop"
-    updates_before=$(grep -c 'updated or rolled back' /var/log/freenet/current 2>/dev/null || true)
+    # Only lines logged from here on count.
+    log_lines=$(wc -l < /var/log/freenet/current 2>/dev/null || echo 0)
+    new_log() { tail -n "+$((log_lines + 1))" /var/log/freenet/current 2>/dev/null; }
     start_port_holder
-    svc start || fail "service start failed"
-    if ! wait_for 90 grep -q 'the client API port is used by another program' /var/log/freenet/current; then
+    # `sv up` does not wait: the node exits 47 at once, so a start command
+    # that waits for it to be running would report a failure.
+    sv up /var/service/freenet || fail "sv up failed"
+    if ! wait_for 90 sh -c "tail -n +$((log_lines + 1)) /var/log/freenet/current | grep -q 'the client API port is used by another program'"; then
         fail "runit finish did not report the port held by another program (exit 47)"
         diag
     fi
-    updates_after=$(grep -c 'updated or rolled back' /var/log/freenet/current 2>/dev/null || true)
-    if [ "$updates_after" != "$updates_before" ]; then
-        fail "exit 47 under runit ran the updater"
+    # Any of ./finish's updater outcomes (runit.rs) means it ran the updater.
+    if new_log | grep -E 'update exit|updated or rolled back|nothing to update|update after exit'; then
+        fail "exit 47 under runit ran the updater (lines above)"
     fi
     svc stop || true
     stop_port_holder
@@ -409,7 +418,10 @@ test_runit() {
         install -m 0755 -o "$E2E_USER" /e2e/freenet-under-test "$BIN"
     fi
     uninstall_cmd=$(printed_sudo_line uninstall "$out2")
-    [ -n "$uninstall_cmd" ] || uninstall_cmd="sudo $BIN uninstall"
+    if [ -z "$uninstall_cmd" ]; then
+        fail "install.sh did not print 'sudo ... uninstall' for the runit service"
+        uninstall_cmd="sudo $BIN uninstall"
+    fi
     un_out=/tmp/uninstall.log
     rc=0
     as_user sh -c "$uninstall_cmd" > "$un_out" 2>&1 || rc=$?
@@ -461,15 +473,13 @@ test_hand_run_loop() {
         fail "after a crash, the loop did not update to $FREENET_E2E_NEW_VERSION and restart the node"
         diag
     fi
-    # TERM: the node exits 0 and the loop ends. Only once it serves its
-    # client API: a TERM before it installs its handler ends it with 143,
-    # which the loop treats as a crash and runs the updater for.
-    wait_for 90 curl -s -o /dev/null http://127.0.0.1:7509/ || fail "the node's client API did not come up"
-    kill -TERM "$(node_pid)" 2>/dev/null || true
-    if ! wait_for 60 sh -c "! kill -0 $loop_pid 2>/dev/null"; then
-        fail "the loop did not end after the node exited 0"
-        kill "$loop_pid" 2>/dev/null || true
-    fi
+    # Stop the loop, then the node. Not by a TERM to the node: one that
+    # lands before the node installs its handler, which can be well after its
+    # client API answers, ends it with 143 and the loop runs the updater.
+    pkill -KILL -u "$E2E_USER" -f '/tmp/loop.sh' || true
+    kill "$loop_pid" 2>/dev/null || true
+    pkill -KILL -u "$E2E_USER" -f "$BIN network" || true
+    wait_for 30 node_gone || fail "could not stop the node started by the loop"
     cat /tmp/loop1.log
 
     # With the latest release installed by the crash test: an older node exits
@@ -480,14 +490,17 @@ test_hand_run_loop() {
     as_user timeout 180 sh -x /tmp/loop.sh > /tmp/loop47.log 2>&1 || rc=$?
     stop_port_holder
     cat /tmp/loop47.log
-    if [ "$rc" -eq 124 ]; then
-        fail "the loop did not end within 180s with the client API port held"
+    # A loop that breaks on 47 exits 0. GNU timeout exits 124 when it fires,
+    # BusyBox's (Alpine) 143.
+    if [ "$rc" -ne 0 ]; then
+        fail "the loop did not end by itself with the client API port held (exit $rc)"
         diag
     fi
     if ! grep -qE '^\+* *s=47$' /tmp/loop47.log; then
         fail "the node did not exit 47 with the client API port held"
     fi
-    if grep -E '^\+' /tmp/loop47.log | grep -q 'update --quiet'; then
+    # One grep: under pipefail, `grep -q` closing a pipe early fails it.
+    if grep -qE '^\+.*update --quiet' /tmp/loop47.log; then
         fail "exit 47 ran 'freenet update' in the loop"
     fi
 
@@ -505,7 +518,8 @@ test_hand_run_loop() {
 inner_main() {
     distro=$1
     case "$distro" in
-        # A step that cannot go on returns non-zero after recording why.
+        # A step that cannot go on returns non-zero after recording why. Called
+        # from `||`, so `set -e` is off inside: steps check their own results.
         void) test_runit || true ;;
         alpine) test_hand_run_loop alpine openrc || true ;;
         devuan) test_hand_run_loop devuan sysvinit || true ;;

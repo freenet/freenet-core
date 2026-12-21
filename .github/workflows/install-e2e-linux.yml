@@ -41,9 +41,11 @@ on:
       - "scripts/install-e2e-linux.sh"
       - "scripts/install.sh"
       - "scripts/uninstall.sh"
+      - "crates/core/src/bin/commands/service.rs"
       - "crates/core/src/bin/commands/service/linux.rs"
       - "crates/core/src/bin/commands/service/runit.rs"
       - "crates/core/src/bin/commands/uninstall.rs"
+      - "crates/core/src/bin/commands/update.rs"
 
 permissions:
   contents: read
@@ -61,6 +63,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # As everywhere else: PR runs must not evict the shared caches.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # A debug build: it only writes the runit service files and starts once;
       # the node runs real releases for the rest of the test.
       - name: Build freenet bin
@@ -71,19 +76,14 @@ jobs:
           path: target/debug/freenet
           retention-days: 3
 
-  linux-install-e2e:
-    name: install.sh on ${{ matrix.distro }}
+  runit-install-e2e:
+    name: install.sh on void (runit)
     needs: build-freenet
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        distro: [void, alpine, devuan]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
-        if: matrix.distro == 'void'
         with:
           name: freenet-linux-debug
           path: ${{ runner.temp }}/freenet-bin
@@ -92,5 +92,22 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           FREENET_E2E_NEW_VERSION: ${{ inputs.new_version }}
           FREENET_E2E_OLD_VERSION: ${{ inputs.old_version }}
-          FREENET_E2E_BINARY: ${{ matrix.distro == 'void' && format('{0}/freenet-bin/freenet', runner.temp) || '' }}
+          FREENET_E2E_BINARY: ${{ runner.temp }}/freenet-bin/freenet
+        run: scripts/install-e2e-linux.sh void
+
+  loop-install-e2e:
+    name: install.sh on ${{ matrix.distro }} (hand-run loop)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [alpine, devuan]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run install.sh end to end
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FREENET_E2E_NEW_VERSION: ${{ inputs.new_version }}
+          FREENET_E2E_OLD_VERSION: ${{ inputs.old_version }}
         run: scripts/install-e2e-linux.sh "${{ matrix.distro }}"
