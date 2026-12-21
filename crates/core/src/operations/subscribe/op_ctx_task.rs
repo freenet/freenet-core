@@ -2049,6 +2049,18 @@ async fn drive_relay_subscribe(
                     )
                     .await;
                     super::announce_local_host(op_manager, &key, pending).await;
+                    // The requester is now our downstream, which is demand.
+                    // Our copy may be a transit PUT store with no link toward
+                    // the key (design §5d(b)): link it now, by re-rooting or by
+                    // subscribing to a closer co-host, instead of waiting ~6 min
+                    // for this lease's renewal, during which every update the
+                    // requester sends stays on it and us (#6841). A no-op for
+                    // the root or a host that already has an upstream; rate
+                    // limited per requester and node-wide. A loopback is our
+                    // own client, handled by the client subscribe path.
+                    if !originator_loopback && send_result.is_ok() {
+                        op_manager.spawn_local_hit_reroot(key, upstream_addr);
+                    }
                     return send_result;
                 }
                 Err(cause @ super::UnadmittedCause::LaneOverload) if !originator_loopback => {
@@ -4208,6 +4220,24 @@ mod tests {
         assert!(
             body[local..reply].contains("Ok(pending) =>"),
             "the local-hit reply must be gated on a successful host formation"
+        );
+        // #6841: a host that answers from its local copy has just gained a
+        // downstream; if it is stranded it must re-root toward the key now, not
+        // at its lease renewal ~6 min later. The call sits in the success arm,
+        // after the announce, as a statement.
+        let arm_end = body[announce..]
+            .find("Err(cause @ super::UnadmittedCause::LaneOverload)")
+            .map(|o| announce + o)
+            .expect("the local-hit failure arms follow the success arm");
+        assert!(
+            body[announce..arm_end]
+                .lines()
+                .any(|l| l.trim() == "op_manager.spawn_local_hit_reroot(key, upstream_addr);"),
+            "the local-hit success arm must link a stranded host after the announce (#6841)"
+        );
+        assert!(
+            body[announce..arm_end].contains("if !originator_loopback && send_result.is_ok() {"),
+            "the local-hit link must skip a loopback (our own client) and a failed reply"
         );
         // Forwarded: the downstream already answered, so `Subscribed` goes
         // upstream FIRST and the (possibly network-bound) fetch follows.
@@ -7072,16 +7102,20 @@ mod relay_subscribe_admission_tests {
         }
         let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let log = sent.clone();
+        let tx = Transaction::new::<SubscribeMsg>();
         tokio::spawn(async move {
             let mut held = Vec::new();
             while let Some((reply_tx, msg, target)) = rx.recv().await {
-                if matches!(msg, NetMessage::V1(NetMessageV1::Subscribe(_))) {
+                // Only this request's own messages: a local hit may also start
+                // a prompt re-root of its own (#6841), a separate transaction.
+                if matches!(msg, NetMessage::V1(NetMessageV1::Subscribe(_)))
+                    && *crate::message::MessageStats::id(&msg) == tx
+                {
                     log.lock().push((msg, target));
                 }
                 held.push(reply_tx);
             }
         });
-        let tx = Transaction::new::<SubscribeMsg>();
         start_relay_subscribe(
             op_manager.clone(),
             tx,

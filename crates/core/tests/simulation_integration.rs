@@ -15013,6 +15013,181 @@ fn stranded_recovery_totals(result: &freenet::dev_tool::ControlledSimulationResu
         })
 }
 
+// =============================================================================
+// #6841: a subscribe answered by a stranded host re-roots it promptly
+// =============================================================================
+
+/// A writer subscribes through a host that is not linked toward the key: it
+/// holds the contract (a transit PUT copy) but none of its closer neighbours
+/// host it, so it has no upstream and is not the root (§5d(b)). Answering the
+/// subscribe gives it a downstream, which is real demand, so it must re-root
+/// toward the key at once, the way a stranded-holder recovery does. Before
+/// #6841 nothing re-rooted it until its new lease came due for renewal, about
+/// six minutes later, and every update the writer sent in that window stayed
+/// on the writer and that one host: a reader subscribed near the key never
+/// saw it. This is the release large-state failure where a 50 KB update the
+/// writer sent through its first relay did not reach the reader in 600 s.
+///
+/// Layout (offsets from the key): nodes 1..=4 sit on the key and node 4 is the
+/// subscribed reader; node 5 at +0.12 relays near the key; node 6 at +0.25 is
+/// the stranded host, seeded with a demandless copy; node 7 at +0.38 is the
+/// writer; node 8 at +0.18 is node 6's closer, non-hosting neighbour; node 9
+/// is far away. Partitions keep nodes 6 and 7 off the key cluster and node 7
+/// off node 5, so the writer's nearest host is node 6 and node 6 can only
+/// reach the key through a peer that does not host the contract.
+#[test_log::test]
+fn test_subscribe_through_stranded_host_reroots_it_promptly() {
+    use freenet::dev_tool::{
+        Location, NodeLabel, ScheduledOperation, SimNetwork, SimOperation, register_crdt_contract,
+    };
+    use freenet::simulation::{FaultConfig, Partition};
+
+    const NAME: &str = "stranded-host-reroot-6841";
+    const SEED: u64 = 0x1520_0005;
+    const READER: usize = 4;
+    const STRANDED: usize = 6;
+    const WRITER: usize = 7;
+    const BRIDGE: usize = 8;
+
+    setup_deterministic_state(SEED);
+    let contract = SimOperation::create_test_contract(0x44);
+    let key = contract.key();
+    register_crdt_contract(*key.id());
+    let k = Location::from(&key).as_f64();
+    let at = |offset: f64| (k + offset).rem_euclid(1.0);
+    let locations = [
+        at(-0.010),
+        at(-0.004),
+        at(0.004),
+        at(0.010),
+        at(0.12),
+        at(0.25),
+        at(0.38),
+        at(0.18),
+        at(0.70),
+    ];
+
+    let rt = create_runtime();
+    let mut sim = rt.block_on(SimNetwork::new_with_node_locations(
+        NAME,
+        1,
+        locations.len(),
+        10,
+        7,
+        5,
+        2,
+        SEED,
+        &locations,
+    ));
+    let addr = |n: usize| {
+        sim.node_address(&NodeLabel::node(NAME, n))
+            .expect("node address")
+    };
+    let cluster: HashSet<SocketAddr> = (1..=4).map(addr).collect();
+    let off_cluster: HashSet<SocketAddr> = [addr(STRANDED), addr(WRITER)].into_iter().collect();
+    let writer_only: HashSet<SocketAddr> = [addr(WRITER)].into_iter().collect();
+    let near_relay: HashSet<SocketAddr> = [addr(5)].into_iter().collect();
+    sim.with_fault_injection(
+        FaultConfig::builder()
+            .partition(Partition::new(off_cluster, cluster).permanent(0))
+            .partition(Partition::new(writer_only, near_relay).permanent(0))
+            .build(),
+    );
+    sim.enable_seeded_host_advertisements();
+    sim.with_controlled_op_interval(Duration::from_secs(3));
+    sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
+
+    let v1 = SimOperation::create_crdt_state(1, 0x44);
+    let operations = vec![
+        ScheduledOperation::new(
+            NodeLabel::node(NAME, 1),
+            SimOperation::Put {
+                contract: contract.clone(),
+                state: v1.clone(),
+                subscribe: true,
+            },
+        ),
+        ScheduledOperation::new(
+            NodeLabel::node(NAME, READER),
+            SimOperation::Get {
+                contract_id: *key.id(),
+                return_contract_code: true,
+                subscribe: true,
+            },
+        ),
+        ScheduledOperation::new(
+            NodeLabel::node(NAME, STRANDED),
+            SimOperation::SeedDemandlessCopy {
+                contract: contract.clone(),
+                state: v1,
+            },
+        ),
+        ScheduledOperation::new(
+            NodeLabel::node(NAME, WRITER),
+            SimOperation::Get {
+                contract_id: *key.id(),
+                return_contract_code: true,
+                subscribe: true,
+            },
+        ),
+        ScheduledOperation::new(
+            NodeLabel::node(NAME, WRITER),
+            SimOperation::Update {
+                key,
+                data: SimOperation::create_crdt_state(42, 0x44),
+            },
+        ),
+    ];
+    // 45 s after the update: far below the ~6 min renewal that used to be the
+    // only thing re-rooting the stranded host, and below the ~5 min
+    // anti-entropy heartbeat.
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(600),
+        Duration::from_secs(45),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let version = |n: usize| {
+        result
+            .node_storages
+            .get(&NodeLabel::node(NAME, n))
+            .and_then(|s| s.get_stored_state(&key))
+            .map(|s| u64::from_le_bytes(s.as_ref()[..8].try_into().unwrap()))
+    };
+    let versions: Vec<_> = (1..=9).map(|n| (n, version(n))).collect();
+    // Non-vacuity: the writer applied its update and the stranded host, the
+    // writer's only co-host, received it.
+    assert_eq!(
+        version(WRITER),
+        Some(42),
+        "writer must hold its update: {versions:?}"
+    );
+    assert_eq!(
+        version(STRANDED),
+        Some(42),
+        "the stranded host must have received the writer's update: {versions:?}"
+    );
+    assert_eq!(
+        version(READER),
+        Some(42),
+        "the reader near the key must see the writer's update within 45 s; the \
+         stranded host the writer subscribed through did not re-root toward the key \
+         (#6841): {versions:?}"
+    );
+    // The stranded host re-rooted through its closer neighbour, which is now a
+    // host linking it toward the key.
+    assert!(
+        result.is_node_hosting(&NodeLabel::node(NAME, BRIDGE), &key),
+        "node {BRIDGE} must host: the stranded host's re-root runs through it: {versions:?}"
+    );
+}
+
 /// §5d(b) recovery, the positive case (#5846): a far holder with real demand
 /// re-roots its contract near the key.
 ///
@@ -26438,18 +26613,17 @@ fn test_quic_native_broken_acceptor_is_rescued_and_others_stay_native() {
 /// must reach three rescues, and at least one must decide native after its
 /// second rescue, so a rule that demotes a node on its second rescue fails
 /// here. Measured in the `simulation_tests,testing` build, under this test's
-/// network name, re-swept for the client NotFound backoff (#6807), which
-/// changes the random traffic these runs carry (seeds
-/// 0x0059_40A5_0100..=0x01BF x nodes 2..=9, 1536 runs): 63 runs made 3 or
-/// more rescues, and 9 made a native decision after the second: 016C node 9,
-/// 0194 node 4 and 0199 node 2 (two each), and 0114 node 5, 014F node 2, 0156
-/// node 2, 015C node 5, 0176 node 8 and 017B node 7 (one each). Each pinned
-/// run alone shows the property, so a moved seed weakens the check rather
-/// than ending it.
+/// network name, re-swept for the local-hit re-root and co-host link
+/// changes (#6887), which change the random traffic these runs carry (seeds
+/// 0x0059_40A5_0100..=0x01BF x nodes 2..=9, 1536 runs): 73 runs made 3 or
+/// more rescues, and 6 made a native decision after the second: 010A node 2,
+/// 0114 node 7, 0124 node 3, 0145 node 5, 014D node 6 (4 rescues), and 0157
+/// node 3 (one each). Each pinned run alone shows the property, so a moved
+/// seed weakens the check rather than ending it.
 ///
 /// What this does NOT cover: a native decision after the third rescue (the
-/// sweep before #6807 found none, the mesh having settled by then; the #6807
-/// re-sweep did not count them), so a "demote on
+/// sweep before #6807 found none, the mesh having settled by then; later
+/// re-sweeps did not count them), so a "demote on
 /// the third rescue" rule passes here. `rescues_in_either_role_never_turn_
 /// native_off` (connection lifecycle) covers that at the state level: ten
 /// rescues with distinct peers per round, as acceptor, as joiner, from a
@@ -26457,11 +26631,11 @@ fn test_quic_native_broken_acceptor_is_rescued_and_others_stay_native() {
 #[test_log::test]
 fn test_quic_native_broken_acceptor_keeps_deciding_native() {
     const PINNED: [(u64, usize); 5] = [
-        (0x0059_40A5_0114, 5),
-        (0x0059_40A5_016C, 9),
-        (0x0059_40A5_0194, 4),
-        (0x0059_40A5_0199, 2),
-        (0x0059_40A5_014F, 2),
+        (0x0059_40A5_014D, 6),
+        (0x0059_40A5_010A, 2),
+        (0x0059_40A5_0114, 7),
+        (0x0059_40A5_0124, 3),
+        (0x0059_40A5_0145, 5),
     ];
     let runs = broken_acceptor_runs("native-broken-acceptor-pinned", PINNED);
     let rescues: Vec<usize> = runs.iter().map(|r| r.rescues).collect();
