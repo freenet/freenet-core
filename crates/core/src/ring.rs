@@ -4882,6 +4882,9 @@ impl Ring {
         }
     }
 
+    /// Collect deduplicated, non-transient connected candidates (with
+    /// not-yet-ready fallback) sorted deterministically for
+    /// [`Self::descended_k_closest_potentially_hosting`].
     fn gather_k_closest_candidates(
         &self,
         target_location: Location,
@@ -4988,6 +4991,12 @@ impl Ring {
         (candidates, skipped_not_ready, skipped_transient)
     }
 
+    /// Returns `true` when at least one routable candidate not in `skip_list`
+    /// has a socket address and is strictly closer to `contract_id` than `own`
+    /// (#6841).
+    ///
+    /// Requiring `socket_addr().is_some()` keeps this predicate aligned with
+    /// `drive_relay_subscribe`, which cannot forward to an addressless next hop.
     pub(crate) fn has_strictly_closer_routable_peer<K>(
         &self,
         contract_id: &K,
@@ -4999,9 +5008,9 @@ impl Ring {
     {
         let target_location = Location::from(contract_id);
         let (candidates, _, _) = self.gather_k_closest_candidates(target_location, &skip_list);
-        candidates
-            .iter()
-            .any(|p| is_strictly_closer(p.location(), own, target_location))
+        candidates.iter().any(|p| {
+            p.socket_addr().is_some() && is_strictly_closer(p.location(), own, target_location)
+        })
     }
 
     /// Select a strictly-closer peer for forwarding a relayed UPDATE after a
@@ -5024,6 +5033,8 @@ impl Ring {
 
     /// Get k best peers for hosting a contract, ranked by routing predictions.
     /// Accepts either &ContractKey or &ContractInstanceId (both implement From<&T> for Location).
+    /// Passes `descended_own = None` so GET and other non-descended callers keep
+    /// pure router-ranked behavior.
     pub fn k_closest_potentially_hosting<K>(
         &self,
         log_as: crate::router::dataset::DecisionLog,
@@ -5388,6 +5399,16 @@ impl Ring {
     /// strictly-farther filter.
     pub(crate) fn downstream_subscriber_peers(&self, contract: &ContractKey) -> Vec<PeerKey> {
         self.hosting_manager.downstream_subscriber_peers(contract)
+    }
+
+    /// Lease-valid downstream subscriber peer keys matching `instance_id`
+    /// (see [`hosting::HostingManager::downstream_subscriber_peers_by_id`]).
+    pub(crate) fn downstream_subscriber_peers_by_id(
+        &self,
+        instance_id: &ContractInstanceId,
+    ) -> Vec<PeerKey> {
+        self.hosting_manager
+            .downstream_subscriber_peers_by_id(instance_id)
     }
 
     /// Get all contracts with active subscriptions.
@@ -12578,7 +12599,6 @@ mod most_keyward_tests {
 
 #[cfg(test)]
 mod descended_k_closest_behavior_tests {
-    use std::net::SocketAddr;
     use std::time::Duration;
 
     use freenet_stdlib::prelude::{CodeHash, ContractInstanceId, ContractKey};
@@ -12590,16 +12610,7 @@ mod descended_k_closest_behavior_tests {
     use crate::router::{RouteEvent, RouteOutcome};
     use crate::transport::TransportKeypair;
 
-    fn pick_addr_with_dist(
-        contract: Location,
-        seed_port: u16,
-        pred: impl Fn(f64) -> bool,
-    ) -> SocketAddr {
-        (1..=250u8)
-            .flat_map(|a| (1..=250u8).map(move |b| SocketAddr::from(([10, a, b, 1], seed_port))))
-            .find(|addr| pred(Location::from_address(addr).distance(contract).as_f64()))
-            .expect("address satisfying distance predicate")
-    }
+    use crate::operations::test_utils::pick_addr_with_dist;
 
     #[tokio::test]
     async fn descended_k_closest_excludes_farther_fast_peers_when_closer_exists() {
@@ -12615,8 +12626,8 @@ mod descended_k_closest_behavior_tests {
         let own_dist = own.distance(contract).as_f64();
 
         // Pick one strictly-closer peer and one strictly-farther peer.
-        let closer_addr = pick_addr_with_dist(contract, 31001, |d| d < own_dist * 0.5);
-        let farther_addr = pick_addr_with_dist(contract, 31002, |d| d > own_dist * 1.2);
+        let closer_addr = pick_addr_with_dist(contract, 10, 31001, |d| d < own_dist * 0.5);
+        let farther_addr = pick_addr_with_dist(contract, 11, 31002, |d| d > own_dist * 1.2);
         let closer_kp = TransportKeypair::new();
         let farther_kp = TransportKeypair::new();
         assert!(ring.connection_manager.add_connection(
@@ -12719,11 +12730,12 @@ mod descended_k_closest_behavior_tests {
         let own = ring.connection_manager.own_location().location().unwrap();
         let own_dist = own.distance(contract).as_f64();
 
-        let closest_transient_addr = pick_addr_with_dist(contract, 31101, |d| d < own_dist * 0.25);
-        let mid_closer_addr = pick_addr_with_dist(contract, 31102, |d| {
+        let closest_transient_addr =
+            pick_addr_with_dist(contract, 10, 31101, |d| d < own_dist * 0.25);
+        let mid_closer_addr = pick_addr_with_dist(contract, 11, 31102, |d| {
             d >= own_dist * 0.25 && d < own_dist * 0.75
         });
-        let farther_addr = pick_addr_with_dist(contract, 31103, |d| d > own_dist * 1.2);
+        let farther_addr = pick_addr_with_dist(contract, 12, 31103, |d| d > own_dist * 1.2);
 
         let kp_transient = TransportKeypair::new();
         let kp_mid = TransportKeypair::new();
@@ -12768,6 +12780,26 @@ mod descended_k_closest_behavior_tests {
             )
             .is_none(),
             "skipping the only non-transient strictly-closer neighbor yields None"
+        );
+        assert!(
+            !ring.has_strictly_closer_routable_peer(key.id(), [mid_closer_addr].as_slice(), own),
+            "transient closer peer alone does not satisfy has_strictly_closer_routable_peer"
+        );
+
+        ring.host_contract(
+            key,
+            16,
+            crate::ring::AccessType::Subscribe,
+            crate::ring::HostingCause::Other,
+        );
+        let ds_pk = crate::ring::interest::PeerKey(kp_mid.public().clone());
+        assert!(!matches!(
+            ring.add_downstream_subscriber(&key, ds_pk.clone()),
+            crate::ring::hosting::AddSubscriberOutcome::Rejected
+        ));
+        assert_eq!(
+            ring.downstream_subscriber_peers_by_id(key.id()),
+            vec![ds_pk]
         );
     }
 }

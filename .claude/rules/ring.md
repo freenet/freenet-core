@@ -859,12 +859,27 @@ and fill bounds absorb.
 ### Peer Selection
 
 ```rust
-// Get k best peers for a contract location
+// Get k best peers for a contract location (pure router-ranked; used by GET/exploration)
 let peers = connection_manager.k_closest_potentially_hosting(
     contract_location,
     &visited_peers,  // Skip already visited
 );
+
+// Keyward-descent selection (used by SUBSCRIBE/UPDATE): keeps strictly-closer
+// candidates whenever any exist so router scores on farther peers never route
+// away from the key (#6841).
+let peers = ring.descended_k_closest_potentially_hosting(
+    DecisionLog::Unlogged,
+    &contract_id,
+    &visited_peers,
+    max_breadth,
+    own_loc,
+);
 ```
+Use `ring.has_strictly_closer_routable_peer` before deferring an unlinked local
+SUBSCRIBE hit so deferral matches the routable address check, and exclude
+`ring.downstream_subscriber_peers_by_id` when `most_keyward_routable_hosting_neighbor`
+selects a renewal `first_hop` so a host never renews through its own downstream.
 
 ### Location Distance
 

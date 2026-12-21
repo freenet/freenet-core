@@ -496,6 +496,26 @@ pub fn make_test_contract_with_params(code_bytes: &[u8], params: Vec<u8>) -> Con
     )))
 }
 
+/// Find a synthetic socket address `[first_octet, a, b, 1]:port` whose
+/// `Location::from_address` distance to `contract` satisfies `pred`.
+pub(crate) fn pick_addr_with_dist(
+    contract: crate::ring::Location,
+    first_octet: u8,
+    port: u16,
+    pred: impl Fn(f64) -> bool,
+) -> SocketAddr {
+    (1..=250u8)
+        .flat_map(|a| (1..=250u8).map(move |b| SocketAddr::from(([first_octet, a, b, 1], port))))
+        .find(|addr| {
+            pred(
+                crate::ring::Location::from_address(addr)
+                    .distance(contract)
+                    .as_f64(),
+            )
+        })
+        .expect("address satisfying distance predicate")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
