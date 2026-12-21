@@ -11,7 +11,10 @@
 //!   counterpart of the unit's `ExecStopPost`: every exit except 0, 43, 47 and
 //!   a stop signal runs `freenet update` with the stop status in
 //!   `FREENET_POST_STOP_EXIT_CODE`, so the 42 update exit is applied and
-//!   crash-loop rollback (#4073) still counts crashes. Like the unit, and
+//!   crash-loop rollback (#4073) still counts crashes. A run of 47s reaching
+//!   the give-up cap runs `freenet update` once first, with the stop status
+//!   variable empty (a 47 in it makes the updater skip the check), so a release
+//!   that itself causes the 47 does not strand the node (#6842). Like the unit, and
 //!   unlike the macOS and Windows run wrapper's `crash_update_due` schedule,
 //!   it runs the updater after every such exit. It also carries the restart
 //!   backoff and the give-up cap that systemd's `RestartSec` /
@@ -271,9 +274,10 @@ fail() {
     back_off "$1; failure $failures in a row"
 }
 
-# Apply an update or a rollback as the service account, with the stop status
-# the post-stop logic in `freenet update` classifies (#4073). Bounded, with a
-# KILL if TERM is ignored, where this host's timeout(1) supports -k.
+# Apply an update or a rollback as the service account. The arguments are
+# extra environment assignments: the post-stop runs pass the stop status that
+# `freenet update` classifies (#4073). Bounded, with a KILL if TERM is
+# ignored, where this host's timeout(1) supports -k.
 run_update() {
     t=
     if timeout -k 1 5 true >/dev/null 2>&1; then
@@ -283,7 +287,7 @@ run_update() {
     fi
     # shellcheck disable=SC2086  # $t is empty or several words
     $t chpst -u @USER@ env HOME=@HOME@ USER=@USER@ LOGNAME=@USER@ \
-        @POST_STOP@="$status" @BINARY@ update --quiet
+        "$@" @BINARY@ update --quiet
 }
 
 mkdir -p "$STATE"
@@ -359,6 +363,25 @@ case "$status" in
     @PORT_IN_USE@)
         # A non-Freenet program holds the client API port. Updating cannot
         # fix that; back off and retry.
+        # But a release can cause a 47 itself (#6842), so check for a newer
+        # one once before giving up; a node that gives up never checks
+        # again. The stop status variable is passed EMPTY: with 47 in it the
+        # updater skips the check, and an empty one still marks the run as the
+        # supervisor's, so the download budget and an auto-update opt-out
+        # (#6664) still apply; the opt-out record is written only by a start
+        # that held the port, so it covers an earlier such start. If a release went in, run it with a new streak;
+        # its own 50th 47 checks again and finds nothing newer.
+        if [ $((failures + 1)) -ge "$MAX_CONSECUTIVE_FAILURES" ]; then
+            log "the client API port is used by another program; checking for a newer release before giving up"
+            if run_update @POST_STOP@=; then
+                log "exit $status: installed a newer release; restarting"
+                failures=0
+                backoff=10
+                save
+                pause 2
+                exit 0
+            fi
+        fi
         fail "the client API port is used by another program"
         exit 0
         ;;
@@ -366,7 +389,7 @@ esac
 
 # Every other exit: the update exit 42, the fast crash 45, panics, signals and
 # startup errors all run the updater, as the unit's ExecStopPost does.
-run_update
+run_update @POST_STOP@="$status"
 update_rc=$?
 if [ "$update_rc" -eq 0 ]; then
     log "exit $status: updated or rolled back; restarting"
@@ -1516,6 +1539,72 @@ mod tests {
         rig.started(400);
         rig.finish("47", "0", 0);
         assert_eq!(rig.get("failures"), "1");
+    }
+
+    /// Exit 47 never runs the post-stop updater, so before this the service
+    /// gave up after 50 of them without ever checking for a release, and a
+    /// release whose own bug causes the 47 (#6842) stranded the node on it.
+    /// At the cap it now runs `freenet update` once with the post-stop status
+    /// variable present but EMPTY: a 47 in it makes the updater skip the
+    /// check, and its absence would make the run ignore an auto-update
+    /// opt-out (#6664) and the download budget. The fake `freenet` prints an
+    /// unset and an empty variable alike, so the `chpst` command line is what
+    /// checks that it is passed.
+    #[test]
+    fn finish_exit_47_at_the_cap_checks_for_a_release_before_giving_up() {
+        for update_rc in [1, 2] {
+            let rig = Rig::new();
+            rig.started(1);
+            rig.set("failures", "49");
+            rig.set("backoff", "300");
+            let log = rig.finish("47", "0", update_rc);
+            assert_eq!(
+                updates(&log),
+                ["freenet update --quiet status= home=/home/alice user=alice"],
+                "update exit {update_rc}"
+            );
+            assert!(
+                log.contains("LOGNAME=alice FREENET_POST_STOP_EXIT_CODE= "),
+                "{log}"
+            );
+            assert!(log.lines().any(|l| l == "sv down ."), "{log}");
+            assert_eq!(sleeps(&log), 0, "{log}");
+            assert_eq!(rig.get("failures"), "0");
+        }
+    }
+
+    #[test]
+    fn finish_exit_47_at_the_cap_restarts_when_a_release_was_installed() {
+        let rig = Rig::new();
+        rig.started(1);
+        rig.set("failures", "49");
+        rig.set("backoff", "300");
+        let log = rig.finish("47", "0", 0);
+        assert_eq!(
+            updates(&log),
+            ["freenet update --quiet status= home=/home/alice user=alice"]
+        );
+        assert!(
+            log.contains("LOGNAME=alice FREENET_POST_STOP_EXIT_CODE= "),
+            "{log}"
+        );
+        assert!(!log.contains("sv down"), "{log}");
+        // The new release gets a fresh streak, so it is not given up on
+        // after one 47.
+        assert_eq!(rig.get("failures"), "0");
+        assert_eq!(rig.get("backoff"), "10");
+        assert_eq!(sleeps(&log), 2);
+    }
+
+    #[test]
+    fn finish_exit_47_below_the_cap_still_skips_the_updater() {
+        let rig = Rig::new();
+        rig.started(1);
+        rig.set("failures", "48");
+        let log = rig.finish("47", "0", 0);
+        assert!(updates(&log).is_empty(), "{log}");
+        assert!(!log.contains("sv down"), "{log}");
+        assert_eq!(rig.get("failures"), "49");
     }
 
     #[test]

@@ -1029,9 +1029,17 @@ has_runit_service() {
 #   $1 = installed binary, $2 = detected init system (detect_init_system)
 # The printed loop follows the same contract as the systemd unit and
 # nix/freenet-node.sh: FREENET_SUPERVISED=1 tells the node a supervisor will
-# apply its update (#4580); exit 0, 43 (another node already holds the port)
-# or 47 (a non-Freenet process holds the client API port) stops without
-# updating, the unit's ExecStopPost skip set. The node catches TERM and INT
+# apply its update (#4580); exit 0 or 43 (another node already holds the port)
+# stops without updating, as the unit's ExecStopPost skips them. Exit 47 (a
+# non-Freenet process holds the client API port) checks for a newer release
+# and stops unless one was installed: a release can cause a 47 itself
+# (#6842), and a loop that stopped at once left the node on that release for
+# good. That update gets FREENET_POST_STOP_EXIT_CODE set but empty: with 47
+# in it the updater skips the check, and an empty one still marks the run as
+# the supervisor's, so an auto-update opt-out (#6664) recorded by an earlier
+# start that held the port still applies. The
+# runit finish script does the same at its give-up cap; the systemd unit and
+# the other wrappers still never update on 47. The node catches TERM and INT
 # and exits 0, so `kill <pid>` ends the loop too. Any other exit, including
 # a signal the node does not catch (KILL gives 137), runs `freenet update` with the stop status in FREENET_POST_STOP_EXIT_CODE so
 # crash-loop rollback still works. Ctrl-C at the terminal ends the whole loop.
@@ -1097,9 +1105,12 @@ warn_no_systemd() {
     echo "  while :; do"
     printf '    FREENET_SUPERVISED=1 %s network; s=$?\n' "$cmd"
     # shellcheck disable=SC2016  # $s is for the user's shell, not ours
-    echo '    case $s in 0|43|47) break ;; esac'
+    echo '    case $s in'
+    echo '      0|43) break ;;'
+    printf '      47) FREENET_POST_STOP_EXIT_CODE= %s update --quiet || break ;;\n' "$cmd"
     # shellcheck disable=SC2016  # $s is for the user's shell, not ours
-    printf '    FREENET_POST_STOP_EXIT_CODE=$s %s update --quiet\n' "$cmd"
+    printf '      *) FREENET_POST_STOP_EXIT_CODE=$s %s update --quiet ;;\n' "$cmd"
+    echo '    esac'
     echo "    sleep 10"
     echo "  done"
     echo "Start the loop again after a reboot; nothing restarts it for you."
