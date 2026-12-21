@@ -209,8 +209,13 @@ async fn drive_client_update(
     // Mirrors request_update's target selection at update.rs:1871-1995.
 
     let proximity_neighbors: Vec<_> = op_manager.neighbor_hosting.neighbors_with_contract(&key);
+    let keyward_proximity = op_manager.ring.most_keyward_routable_hosting_neighbor(
+        key.id(),
+        &proximity_neighbors,
+        Some(sender_addr),
+    );
 
-    let mut target_from_proximity: Option<PeerKeyLocation> = None;
+    let mut fallback_proximity: Option<PeerKeyLocation> = None;
     for pub_key in &proximity_neighbors {
         match op_manager
             .ring
@@ -218,14 +223,13 @@ async fn drive_client_update(
             .get_peer_by_pub_key(pub_key)
         {
             Some(peer) => {
-                if peer
-                    .socket_addr()
-                    .map(|a| a == sender_addr)
-                    .unwrap_or(false)
-                {
+                let Some(addr) = peer.socket_addr() else {
+                    continue;
+                };
+                if addr == sender_addr || op_manager.ring.connection_manager.is_transient(addr) {
                     continue;
                 }
-                target_from_proximity = Some(peer);
+                fallback_proximity = Some(peer);
                 break;
             }
             None => {
@@ -238,45 +242,70 @@ async fn drive_client_update(
         }
     }
 
-    let target = if let Some(proximity_neighbor) = target_from_proximity {
+    let own_loc = op_manager.ring.connection_manager.own_location().location();
+    let target = if let Some(proximity_neighbor) = keyward_proximity {
         tracing::debug!(
             %key,
             target = ?proximity_neighbor.socket_addr(),
             proximity_neighbors_found = proximity_neighbors.len(),
-            "update: using proximity cache neighbor as target"
+            "update: using keyward proximity cache neighbor as target"
         );
         Some(proximity_neighbor)
     } else {
-        op_manager
+        let ring_selection = op_manager
             .ring
-            .closest_potentially_hosting(
+            .descended_closest_potentially_hosting(
                 crate::router::dataset::DecisionLog::Unlogged,
                 &key,
                 [sender_addr].as_slice(),
+                own_loc,
             )
-            // Bootstrap fallback (#4361 / #4365): with an empty ring there
-            // is no routing candidate, so route the UPDATE via a configured
-            // gateway instead of handling it locally. In the hosting case
-            // the remote-target branch applies the update locally and
-            // forwards it to the gateway, so it actually propagates instead
-            // of broadcasting to an empty ring. In the not-hosting case the
-            // local apply fails with missing params and the client is asked
-            // to retry: the originator auto-fetch (#5809) needs the target
-            // in the connection manager, which a node with an empty ring
-            // usually lacks. Still better than the flat NoHostingPeers a
-            // fresh node would otherwise hit.
-            .or_else(|| {
-                bootstrap_gateway_target(op_manager, |addr| addr == sender_addr).map(
-                    |(gateway, gateway_addr)| {
-                        tracing::info!(
-                            %key,
-                            gateway = %gateway_addr,
-                            "update: ring empty — target falls back to configured gateway"
-                        );
-                        gateway
-                    },
+            .map(|sel| sel.peer);
+        let ring_is_closer = ring_selection.as_ref().is_some_and(|peer| {
+            own_loc.is_some_and(|own| {
+                crate::ring::is_strictly_closer(
+                    peer.location(),
+                    own,
+                    crate::ring::Location::from(&key),
                 )
             })
+        });
+        if ring_is_closer {
+            ring_selection
+        } else if let Some(proximity_neighbor) = fallback_proximity {
+            tracing::debug!(
+                %key,
+                target = ?proximity_neighbor.socket_addr(),
+                proximity_neighbors_found = proximity_neighbors.len(),
+                "update: using proximity cache neighbor as target"
+            );
+            Some(proximity_neighbor)
+        } else {
+            ring_selection
+        }
+        // Bootstrap fallback (#4361 / #4365): with an empty ring there
+        // is no routing candidate, so route the UPDATE via a configured
+        // gateway instead of handling it locally. In the hosting case
+        // the remote-target branch applies the update locally and
+        // forwards it to the gateway, so it actually propagates instead
+        // of broadcasting to an empty ring. In the not-hosting case the
+        // local apply fails with missing params and the client is asked
+        // to retry: the originator auto-fetch (#5809) needs the target
+        // in the connection manager, which a node with an empty ring
+        // usually lacks. Still better than the flat NoHostingPeers a
+        // fresh node would otherwise hit.
+        .or_else(|| {
+            bootstrap_gateway_target(op_manager, |addr| addr == sender_addr).map(
+                |(gateway, gateway_addr)| {
+                    tracing::info!(
+                        %key,
+                        gateway = %gateway_addr,
+                        "update: ring empty — target falls back to configured gateway"
+                    );
+                    gateway
+                },
+            )
+        })
     };
 
     match target {
@@ -1448,6 +1477,9 @@ async fn drive_relay_request_update(
         _ => None,
     };
 
+    let own_loc = op_manager.ring.connection_manager.own_location().location();
+    let mut unlinked_forward_value: Option<WrappedState> = None;
+
     // `'local_apply` is left early (`break 'local_apply`) when the contract
     // is evicted between the gate below and the merge (#5809): the request
     // then takes the forward path, as it would have had the eviction landed
@@ -1519,24 +1551,54 @@ async fn drive_relay_request_update(
                     "UPDATE relay: RequestUpdate succeeded, state changed"
                 );
             }
+
+            // If this node holds an unlinked copy (not subscribed upstream and
+            // no strictly-closer connected co-host to broadcast to), forward
+            // the merged update strictly keyward so an unsubscribed cache copy
+            // does not silently swallow the write (#6841).
+            if own_loc.is_some() && is_unlinked_relayed_update_host(op_manager, &key, sender_addr) {
+                unlinked_forward_value = Some(updated_value);
+                break 'local_apply;
+            }
             // No `Finished`/`ReceivedRequest` bookkeeping: relay driver owns
             // its lifetime; BroadcastStateChange fans out automatically.
             return Ok(());
         }
     }
 
-    // ── Forward path: contract not local ──────────────────────────────────
+    // ── Forward path: contract not local or unlinked keyward forward ──────
     let self_addr = op_manager.ring.connection_manager.peer_addr()?;
     let skip_list = vec![self_addr, sender_addr];
 
-    let next_target = op_manager.ring.closest_potentially_hosting(
-        crate::router::dataset::DecisionLog::Unlogged,
-        &key,
-        skip_list.as_slice(),
-    );
+    let next_target = op_manager
+        .ring
+        .descended_closest_potentially_hosting(
+            crate::router::dataset::DecisionLog::Unlogged,
+            &key,
+            skip_list.as_slice(),
+            own_loc,
+        )
+        .map(|sel| sel.peer);
 
     let forward_target = match next_target {
-        Some(t) => t,
+        Some(t)
+            if unlinked_forward_value.is_none()
+                || own_loc.is_some_and(|own| {
+                    crate::ring::is_strictly_closer(
+                        t.location(),
+                        own,
+                        crate::ring::Location::from(&key),
+                    )
+                }) =>
+        {
+            t
+        }
+        Some(_) => {
+            return Ok(());
+        }
+        None if unlinked_forward_value.is_some() => {
+            return Ok(());
+        }
         None => {
             // Mirrors update.rs:560-590: no peers + no local contract.
             let candidates = op_manager
@@ -1573,49 +1635,16 @@ async fn drive_relay_request_update(
         }
     };
 
-    let forward_addr = match forward_target.socket_addr() {
-        Some(addr) => addr,
-        None => {
-            tracing::error!(
-                tx = %incoming_tx,
-                %key,
-                target_pub_key = %forward_target.pub_key(),
-                "UPDATE relay: forward target has no socket address"
-            );
-            return Err(OpError::RingError(RingError::NoHostingPeers(*key.id())));
-        }
-    };
-
-    tracing::debug!(
-        tx = %incoming_tx,
-        %key,
-        next_peer = %forward_addr,
-        "UPDATE relay: forwarding to peer that might have contract"
-    );
-
-    // Telemetry: relay forwarding update request.
-    if let Some(event) =
-        NetEventLog::update_request(&incoming_tx, &op_manager.ring, key, forward_target.clone())
-    {
-        op_manager.ring.register_events(Either::Left(event)).await;
-    }
-
-    // Forward downstream. We use the INCOMING tx (end-to-end preservation).
-    //
-    // Slice A scope: this driver only handles the inbound non-streaming
-    // wire variant (the dispatch gate in node.rs filters out the
-    // streaming sibling). On relay forward we re-emit the same
-    // non-streaming variant regardless of payload size — the size-based
-    // upgrade to the streaming sibling on forward (legacy
-    // update.rs:518-535 checks `should_use_streaming`) is deferred to
-    // slice B together with the streaming-variant migration.
-    let request = NetMessage::from(UpdateMsg::RequestUpdate {
-        id: incoming_tx,
+    let forward_value = unlinked_forward_value.unwrap_or(value);
+    let (forward_addr, request) = prepare_relayed_update_forward(
+        op_manager,
+        &incoming_tx,
         key,
         related_contracts,
-        value,
-    });
-
+        forward_value,
+        forward_target,
+    )
+    .await?;
     let mut ctx = op_manager.op_ctx(incoming_tx);
     if let Err(err) = ctx.send_fire_and_forget(forward_addr, request).await {
         tracing::warn!(
@@ -1627,7 +1656,6 @@ async fn drive_relay_request_update(
         );
         return Err(err);
     }
-
     Ok(())
 }
 
@@ -3486,7 +3514,97 @@ async fn drive_relay_request_update_streaming(
         );
     }
 
+    if is_unlinked_relayed_update_host(op_manager, &key, sender_addr)
+        && let Some(own_loc) = op_manager.ring.connection_manager.own_location().location()
+        && let Ok(self_addr) = op_manager.ring.connection_manager.peer_addr()
+        && let Some(forward_target) =
+            op_manager
+                .ring
+                .strictly_closer_update_target(&key, &[self_addr, sender_addr], own_loc)
+    {
+        let (forward_addr, request) = prepare_relayed_update_forward(
+            op_manager,
+            &incoming_tx,
+            key,
+            related_contracts,
+            updated_value,
+            forward_target,
+        )
+        .await?;
+        let mut ctx = op_manager.op_ctx(incoming_tx);
+        if let Err(err) = ctx.send_fire_and_forget(forward_addr, request).await {
+            tracing::warn!(
+                tx = %incoming_tx,
+                %key,
+                target = %forward_addr,
+                error = %err,
+                "UPDATE relay: forward send failed"
+            );
+            return Err(err);
+        }
+        return Ok(());
+    }
+
     Ok(())
+}
+
+fn is_unlinked_relayed_update_host(
+    op_manager: &OpManager,
+    key: &ContractKey,
+    sender_addr: SocketAddr,
+) -> bool {
+    if op_manager.ring.is_subscribed(key) {
+        return false;
+    }
+    let hosting_neighbors = op_manager.neighbor_hosting.neighbors_with_contract(key);
+    op_manager
+        .ring
+        .most_keyward_routable_hosting_neighbor(key.id(), &hosting_neighbors, Some(sender_addr))
+        .is_none()
+}
+
+async fn prepare_relayed_update_forward(
+    op_manager: &OpManager,
+    incoming_tx: &Transaction,
+    key: ContractKey,
+    related_contracts: RelatedContracts<'static>,
+    value: WrappedState,
+    forward_target: PeerKeyLocation,
+) -> Result<(SocketAddr, NetMessage), OpError> {
+    let forward_addr = match forward_target.socket_addr() {
+        Some(addr) => addr,
+        None => {
+            tracing::error!(
+                tx = %incoming_tx,
+                %key,
+                target_pub_key = %forward_target.pub_key(),
+                "UPDATE relay: forward target has no socket address"
+            );
+            return Err(OpError::RingError(RingError::NoHostingPeers(*key.id())));
+        }
+    };
+
+    tracing::debug!(
+        tx = %incoming_tx,
+        %key,
+        next_peer = %forward_addr,
+        "UPDATE relay: forwarding to peer that might have contract"
+    );
+
+    if let Some(event) =
+        NetEventLog::update_request(incoming_tx, &op_manager.ring, key, forward_target.clone())
+    {
+        op_manager.ring.register_events(Either::Left(event)).await;
+    }
+
+    let request = NetMessage::from(UpdateMsg::RequestUpdate {
+        id: *incoming_tx,
+        key,
+        related_contracts,
+        value,
+    });
+
+    Ok((forward_addr, request))
 }
 
 /// Maximum serialized size of a `BroadcastStreamingPayload` stream (full state
@@ -11504,6 +11622,398 @@ mod relay_request_loop_tests {
                     .any(|l| l.starts_with("WARN") && l.contains("delta_apply_failed")),
                 "non-InvalidUpdate delta failure must log delta_apply_failed at WARN: {logs:#?}"
             );
+        }
+    }
+
+    mod keyward_update_routing_tests {
+        use super::*;
+        use bincode::Options;
+
+        fn pick_addr_with_dist(
+            contract: crate::ring::Location,
+            first_octet: u8,
+            port: u16,
+            pred: impl Fn(f64) -> bool,
+        ) -> SocketAddr {
+            (1..=250u8)
+                .flat_map(|a| {
+                    (1..=250u8).map(move |b| SocketAddr::from(([first_octet, a, b, 1], port)))
+                })
+                .find(|addr| {
+                    pred(
+                        crate::ring::Location::from_address(addr)
+                            .distance(contract)
+                            .as_f64(),
+                    )
+                })
+                .expect("address satisfying distance predicate")
+        }
+
+        async fn build_update_success_node(
+            id: &str,
+            merged_state: WrappedState,
+        ) -> (
+            Arc<OpManager>,
+            tokio::sync::mpsc::Receiver<crate::node::OpExecutionPayload>,
+            Box<dyn std::any::Any>,
+        ) {
+            let config_args = crate::config::ConfigArgs {
+                id: Some(id.to_string()),
+                mode: Some(crate::contract::OperationMode::Local),
+                ..Default::default()
+            };
+            let node_config =
+                crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                    .await
+                    .expect("build NodeConfig");
+            let (notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+            let (ops_ch_channel, mut ch_channel, wait_for_event) =
+                crate::contract::contract_handler_channel();
+            let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+            let (result_router_tx, result_router_rx) = tokio::sync::mpsc::channel(100);
+            let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+            let op_manager = Arc::new(
+                OpManager::new(
+                    notification_tx,
+                    ops_ch_channel,
+                    &node_config,
+                    crate::tracing::DynamicRegister::new(vec![]),
+                    connection_manager,
+                    result_router_tx,
+                    &task_monitor,
+                )
+                .expect("build OpManager"),
+            );
+            op_manager.ring.attach_op_manager(&op_manager);
+            op_manager
+                .ring
+                .connection_manager
+                .set_own_addr_local_for_test("127.0.0.1:12000".parse().unwrap());
+
+            let stored = merged_state.clone();
+            let handler = tokio::spawn(async move {
+                while let Ok((id, ev, _priority)) = ch_channel.recv_from_sender().await {
+                    #[allow(clippy::wildcard_enum_match_arm)]
+                    let response = match ev {
+                        ContractHandlerEvent::GetQuery { .. } => {
+                            ContractHandlerEvent::GetResponse {
+                                key: None,
+                                response: Ok(crate::contract::StoreResponse {
+                                    state: Some(stored.clone()),
+                                    contract: None,
+                                }),
+                            }
+                        }
+                        ContractHandlerEvent::GetSummaryQuery { key } => {
+                            ContractHandlerEvent::GetSummaryResponse {
+                                key,
+                                summary: Ok(StateSummary::from(vec![1u8, 2, 3])),
+                            }
+                        }
+                        ContractHandlerEvent::UpdateQuery { .. } => {
+                            ContractHandlerEvent::UpdateResponse {
+                                new_value: Ok(stored.clone()),
+                                state_changed: true,
+                            }
+                        }
+                        other => panic!("unexpected handler event in test: {other:?}"),
+                    };
+                    if ch_channel.send_to_sender(id, response).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let guards: Box<dyn std::any::Any> = Box::new((
+                notification_rx.notifications_receiver,
+                handler,
+                result_router_rx,
+                task_monitor,
+                wait_for_event,
+            ));
+            (op_manager, notification_rx.op_execution_receiver, guards)
+        }
+
+        type SentUpdates = Arc<parking_lot::Mutex<Vec<(Option<SocketAddr>, Vec<u8>)>>>;
+
+        fn capture_outbound_updates(
+            mut rx: tokio::sync::mpsc::Receiver<crate::node::OpExecutionPayload>,
+        ) -> SentUpdates {
+            let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let log = sent.clone();
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Some((reply_tx, msg, target)) = rx.recv().await {
+                    if let NetMessage::V1(crate::message::NetMessageV1::Update(
+                        UpdateMsg::RequestUpdate { value, .. },
+                    )) = msg
+                    {
+                        log.lock().push((target, value.as_ref().to_vec()));
+                    }
+                    held.push(reply_tx);
+                }
+            });
+            sent
+        }
+
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn drive_client_update_prefers_keyward_proximity_and_descended_ring() {
+            let key = ContractKey::from_id_and_code(
+                ContractInstanceId::new([0x6c; 32]),
+                CodeHash::new([0x13; 32]),
+            );
+            let contract = crate::ring::Location::from(&key);
+            let merged = WrappedState::new(vec![0xAB; 16]);
+
+            // Case 1: two connected co-hosts; farther is added first, closer second.
+            let (op_manager, rx, _guards) =
+                build_update_success_node("client-update-keyward-cohost-6841", merged.clone())
+                    .await;
+            let sent = capture_outbound_updates(rx);
+            let own_dist = op_manager
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .unwrap()
+                .distance(contract)
+                .as_f64();
+            let farther_cohost = pick_addr_with_dist(contract, 10, 33001, |d| d > own_dist * 1.2);
+            let closer_cohost = pick_addr_with_dist(contract, 11, 33002, |d| d < own_dist * 0.4);
+            let far_kp = crate::transport::TransportKeypair::new();
+            let close_kp = crate::transport::TransportKeypair::new();
+            assert!(op_manager.ring.connection_manager.add_connection(
+                crate::ring::Location::from_address(&farther_cohost),
+                farther_cohost,
+                far_kp.public().clone(),
+                false,
+            ));
+            assert!(op_manager.ring.connection_manager.add_connection(
+                crate::ring::Location::from_address(&closer_cohost),
+                closer_cohost,
+                close_kp.public().clone(),
+                false,
+            ));
+            op_manager.neighbor_hosting.handle_message(
+                far_kp.public(),
+                crate::message::NeighborHostingMessage::HostingAnnounce {
+                    added: vec![*key.id()],
+                    removed: Vec::new(),
+                    is_response: false,
+                },
+            );
+            op_manager.neighbor_hosting.handle_message(
+                close_kp.public(),
+                crate::message::NeighborHostingMessage::HostingAnnounce {
+                    added: vec![*key.id()],
+                    removed: Vec::new(),
+                    is_response: false,
+                },
+            );
+
+            let outcome = drive_client_update(
+                &op_manager,
+                Transaction::new::<UpdateMsg>(),
+                key,
+                UpdateData::State(State::from(vec![1u8; 8])),
+                RelatedContracts::default(),
+            )
+            .await
+            .expect("client update succeeds");
+            assert!(matches!(outcome, DriverOutcome::Publish(Ok(_))));
+            assert_eq!(
+                sent.lock().as_slice(),
+                &[(Some(closer_cohost), merged.as_ref().to_vec())],
+                "client update must pick the strictly-closer co-host over an earlier farther co-host"
+            );
+
+            // Case 2: only a farther co-host is in neighbor_hosting, while a
+            // strictly-closer peer is connected on the ring.
+            let (op_manager2, rx2, _guards2) =
+                build_update_success_node("client-update-descended-ring-6841", merged.clone())
+                    .await;
+            let sent2 = capture_outbound_updates(rx2);
+            let ring_closer = pick_addr_with_dist(contract, 12, 33003, |d| d < own_dist * 0.4);
+            let ring_kp = crate::transport::TransportKeypair::new();
+            assert!(op_manager2.ring.connection_manager.add_connection(
+                crate::ring::Location::from_address(&farther_cohost),
+                farther_cohost,
+                far_kp.public().clone(),
+                false,
+            ));
+            assert!(op_manager2.ring.connection_manager.add_connection(
+                crate::ring::Location::from_address(&ring_closer),
+                ring_closer,
+                ring_kp.public().clone(),
+                false,
+            ));
+            op_manager2.neighbor_hosting.handle_message(
+                far_kp.public(),
+                crate::message::NeighborHostingMessage::HostingAnnounce {
+                    added: vec![*key.id()],
+                    removed: Vec::new(),
+                    is_response: false,
+                },
+            );
+
+            let outcome2 = drive_client_update(
+                &op_manager2,
+                Transaction::new::<UpdateMsg>(),
+                key,
+                UpdateData::State(State::from(vec![1u8; 8])),
+                RelatedContracts::default(),
+            )
+            .await
+            .expect("client update succeeds");
+            assert!(matches!(outcome2, DriverOutcome::Publish(Ok(_))));
+            assert_eq!(
+                sent2.lock().as_slice(),
+                &[(Some(ring_closer), merged.as_ref().to_vec())],
+                "client update must prefer a strictly-closer ring peer over a farther proximity co-host"
+            );
+        }
+
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn drive_relay_request_update_and_streaming_forward_unlinked_merge_keyward() {
+            let key = ContractKey::from_id_and_code(
+                ContractInstanceId::new([0x6d; 32]),
+                CodeHash::new([0x14; 32]),
+            );
+            let contract = crate::ring::Location::from(&key);
+            let merged = WrappedState::new(vec![0xCD; 24]);
+
+            for is_streaming in [false, true] {
+                let id = if is_streaming {
+                    "relay-update-streaming-unlinked-6841"
+                } else {
+                    "relay-update-unlinked-6841"
+                };
+                let (op_manager, rx, _guards) = build_update_success_node(id, merged.clone()).await;
+                let sent = capture_outbound_updates(rx);
+                let own_dist = op_manager
+                    .ring
+                    .connection_manager
+                    .own_location()
+                    .location()
+                    .unwrap()
+                    .distance(contract)
+                    .as_f64();
+
+                let sender_addr = pick_addr_with_dist(contract, 20, 33101, |d| d < own_dist * 0.7);
+                let closer_addr = pick_addr_with_dist(contract, 21, 33102, |d| d < own_dist * 0.3);
+                let farther_addr = pick_addr_with_dist(contract, 22, 33103, |d| d > own_dist * 1.2);
+                let sender_kp = crate::transport::TransportKeypair::new();
+                let closer_kp = crate::transport::TransportKeypair::new();
+                let farther_kp = crate::transport::TransportKeypair::new();
+                for (addr, kp) in [
+                    (sender_addr, &sender_kp),
+                    (closer_addr, &closer_kp),
+                    (farther_addr, &farther_kp),
+                ] {
+                    assert!(op_manager.ring.connection_manager.add_connection(
+                        crate::ring::Location::from_address(&addr),
+                        addr,
+                        kp.public().clone(),
+                        false,
+                    ));
+                }
+
+                // Warm router to favor farther_addr over closer_addr so only
+                // keyward descent keeps the forward on closer_addr.
+                let farther_pkl = PeerKeyLocation::new(farther_kp.public().clone(), farther_addr);
+                let closer_pkl = PeerKeyLocation::new(closer_kp.public().clone(), closer_addr);
+                {
+                    let mut router = op_manager.ring.router.write();
+                    for _ in 0..40 {
+                        router.add_event(crate::router::RouteEvent {
+                            peer: farther_pkl.clone(),
+                            contract_location: contract,
+                            outcome: crate::router::RouteOutcome::Success {
+                                time_to_response_start: Duration::from_millis(2),
+                                payload_size: 1024,
+                                payload_transfer_time: Duration::ZERO,
+                            },
+                            op_type: Some(crate::node::network_status::OpType::Update),
+                        });
+                        router.add_event(crate::router::RouteEvent {
+                            peer: closer_pkl.clone(),
+                            contract_location: contract,
+                            outcome: crate::router::RouteOutcome::Failure,
+                            op_type: Some(crate::node::network_status::OpType::Update),
+                        });
+                    }
+                }
+
+                // Unlinked local host (Tier-0 GET cache, not subscribed, no other closer co-host).
+                op_manager.ring.host_contract(
+                    key,
+                    24,
+                    crate::ring::AccessType::Get,
+                    crate::ring::HostingCause::Other,
+                );
+                assert!(!op_manager.ring.is_subscribed(&key));
+
+                let tx = Transaction::new::<UpdateMsg>();
+                if is_streaming {
+                    let payload = UpdateStreamingPayload {
+                        related_contracts: RelatedContracts::default(),
+                        value: WrappedState::new(vec![0x01; 16]),
+                    };
+                    let wire = bincode::DefaultOptions::new()
+                        .with_fixint_encoding()
+                        .reject_trailing_bytes()
+                        .serialize(&payload)
+                        .expect("serialize");
+                    let sid = crate::transport::peer_connection::StreamId::next();
+                    let handle = crate::transport::peer_connection::streaming::StreamHandle::new(
+                        sid,
+                        wire.len() as u64,
+                    );
+                    let chunk_size =
+                        crate::transport::peer_connection::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
+                    for (i, chunk) in wire.chunks(chunk_size).enumerate() {
+                        handle
+                            .push_fragment((i + 1) as u32, bytes::Bytes::copy_from_slice(chunk))
+                            .expect("push fragment");
+                    }
+                    op_manager.orphan_stream_registry().register_test_orphan(
+                        sender_addr,
+                        sid,
+                        handle,
+                    );
+                    start_relay_request_update_streaming(
+                        op_manager.clone(),
+                        tx,
+                        key,
+                        sid,
+                        wire.len() as u64,
+                        sender_addr,
+                    )
+                    .await
+                    .expect("streaming relay starts");
+                } else {
+                    start_relay_request_update(
+                        op_manager.clone(),
+                        tx,
+                        key,
+                        RelatedContracts::default(),
+                        WrappedState::new(vec![0x01; 16]),
+                        sender_addr,
+                    )
+                    .await
+                    .expect("relay starts");
+                }
+
+                for _ in 0..30 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+
+                assert_eq!(
+                    sent.lock().as_slice(),
+                    [(Some(closer_addr), merged.as_ref().to_vec())],
+                    "streaming={is_streaming} unlinked relay merge must forward updated_value strictly keyward"
+                );
+            }
         }
     }
 }

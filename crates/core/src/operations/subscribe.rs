@@ -517,11 +517,13 @@ pub(super) async fn prepare_initial_request(
         }
         (holder, Vec::new())
     } else {
-        let mut candidates = op_manager.ring.k_closest_potentially_hosting(
+        let own_loc = op_manager.ring.connection_manager.own_location().location();
+        let mut candidates = op_manager.ring.descended_k_closest_potentially_hosting(
             log_as,
             &instance_id,
             &visited,
             MAX_BREADTH,
+            own_loc,
         );
 
         // First try the best candidates from k_closest_potentially_hosting.
