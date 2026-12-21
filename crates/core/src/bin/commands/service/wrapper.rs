@@ -884,12 +884,6 @@ pub(super) fn run_wrapper(version: &str) -> Result<()> {
         }
     };
 
-    // Kill stale freenet network processes from a previous wrapper instance.
-    // Runs AFTER the single-instance lock so we only ever kill orphans:
-    // any live peer wrapper holds the lock and would have blocked us
-    // above. Concurrent overlap cases exit silently before reaching here.
-    kill_stale_freenet_processes(&log_dir);
-
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         use super::super::tray::{TrayAction, WrapperStatus};
@@ -1381,6 +1375,18 @@ fn run_wrapper_loop(
     let exe_path = std::env::current_exe().context("Failed to get current executable")?;
 
     let mut state = WrapperState::new();
+
+    // Reap stale orphaned `freenet network` / `freenet-bin network` processes
+    // from a previous wrapper instance. Runs AFTER the single-instance lock in
+    // `run_wrapper` (so any live peer wrapper already caused us to exit before
+    // spawning this loop) and inside this background thread so the tray UI
+    // stays responsive and `TrayAction::Quit` can interrupt the wait (#6097).
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    if !kill_stale_freenet_processes(log_dir, tray.map(|(rx, _)| rx)) {
+        return Ok(()); // User requested Quit during orphan reap wait
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    kill_stale_freenet_processes(log_dir, None);
 
     // On first launch, wait for network connectivity before spawning the node.
     // This prevents the node from starting in a degraded state when the wrapper
@@ -1939,12 +1945,25 @@ fn run_wrapper_loop(
                 log_wrapper_event(
                     log_dir,
                     &format!(
-                        "Port conflict detected (attempt {}/{WRAPPER_MAX_PORT_CONFLICT_KILLS}) — killing stale process and retrying...",
+                        "Port conflict detected (attempt {}/{WRAPPER_MAX_PORT_CONFLICT_KILLS}) — reaping orphaned process and retrying...",
                         state.port_conflict_kills,
                     ),
                 );
-                kill_stale_freenet_processes(log_dir);
-                std::thread::sleep(std::time::Duration::from_secs(2));
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                {
+                    let action_rx = tray.map(|(rx, _)| rx);
+                    if !kill_stale_freenet_processes(log_dir, action_rx) {
+                        return Ok(());
+                    }
+                    if !sleep_interruptible(std::time::Duration::from_secs(2), action_rx) {
+                        return Ok(());
+                    }
+                }
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                {
+                    kill_stale_freenet_processes(log_dir, None);
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
             }
             WrapperAction::BackoffAndRelaunch { secs } => {
                 if state.consecutive_failures >= WRAPPER_MAX_CONSECUTIVE_FAILURES {
@@ -2453,32 +2472,76 @@ fn cleanup_old_wrapper_logs(log_dir: &Path) {
     }
 }
 
-/// Kill stale `freenet network` processes from a previous wrapper instance.
-/// Called at wrapper startup and on port-conflict retry.
-pub(super) fn kill_stale_freenet_processes(log_dir: &Path) {
+/// Drain pending tray actions and report whether `TrayAction::Quit` arrived
+/// (or the tray channel disconnected).
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn tray_quit_requested(rx: &std::sync::mpsc::Receiver<super::super::tray::TrayAction>) -> bool {
+    loop {
+        match rx.try_recv() {
+            Ok(super::super::tray::TrayAction::Quit) => return true,
+            Ok(_) => continue,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return true,
+        }
+    }
+}
+
+/// Sleep for `duration` in 200ms slices, returning `false` immediately if the
+/// tray requests Quit.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn sleep_interruptible(
+    duration: std::time::Duration,
+    action_rx: Option<&std::sync::mpsc::Receiver<super::super::tray::TrayAction>>,
+) -> bool {
+    let step = std::time::Duration::from_millis(200);
+    let mut remaining = duration;
+    while !remaining.is_zero() {
+        if action_rx.is_some_and(tray_quit_requested) {
+            return false;
+        }
+        let nap = remaining.min(step);
+        std::thread::sleep(nap);
+        remaining = remaining.saturating_sub(nap);
+    }
+    !action_rx.is_some_and(tray_quit_requested)
+}
+
+/// Reap stale orphaned `freenet network` / `freenet-bin network` processes
+/// from a previous wrapper instance. Called at wrapper loop startup and on
+/// port-conflict retry (#6097).
+///
+/// Returns `true` to continue, or `false` if the user requested Quit via the
+/// tray while waiting for orphans to exit.
+pub(super) fn kill_stale_freenet_processes(
+    log_dir: &Path,
+    #[cfg(any(target_os = "windows", target_os = "macos"))] action_rx: Option<
+        &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
+    >,
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))] _action_rx: Option<
+        &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
+    >,
+) -> bool {
     #[cfg(unix)]
     {
-        // Scope to current user to avoid killing other users' processes on shared machines.
-        // Mirrors the macOS wrapper script: pkill -f -u "$(id -u)" "freenet network"
-        let uid = std::process::Command::new("id")
-            .arg("-u")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .unwrap_or_default();
-        let uid = uid.trim();
-        let status = std::process::Command::new("pkill")
-            .args(["-f", "-u", uid, "freenet network"])
-            .status();
-        if let Ok(s) = status {
-            if s.success() {
-                log_wrapper_event(
-                    log_dir,
-                    "Killed stale freenet network process(es) on startup",
-                );
-                std::thread::sleep(std::time::Duration::from_secs(2));
-            }
+        #[cfg(target_os = "macos")]
+        let should_abort = || action_rx.is_some_and(tray_quit_requested);
+        #[cfg(not(target_os = "macos"))]
+        let should_abort = || false;
+
+        let summary =
+            super::purge::reap_orphan_freenet_processes(log_dir, "wrapper", &should_abort);
+        if summary.aborted {
+            return false;
         }
+        if summary.signaled > 0 && summary.escalated == 0 {
+            #[cfg(target_os = "macos")]
+            if !sleep_interruptible(std::time::Duration::from_secs(2), action_rx) {
+                return false;
+            }
+            #[cfg(not(target_os = "macos"))]
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        true
     }
 
     #[cfg(target_os = "windows")]
@@ -2489,7 +2552,8 @@ pub(super) fn kill_stale_freenet_processes(log_dir: &Path) {
                 log_dir,
                 "Killed stale freenet network process(es) on startup",
             );
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            return sleep_interruptible(std::time::Duration::from_secs(2), action_rx);
         }
+        true
     }
 }
