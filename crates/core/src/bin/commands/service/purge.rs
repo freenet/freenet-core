@@ -540,9 +540,14 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
         return ReapSummary::default();
     }
 
+    // Wall-clock time is required here: this is CLI/service-wrapper OS process
+    // reaping outside DST simulation, bounding real-time grace waits even when
+    // `ps`/`systemctl` polls are slow.
+    use std::time::Instant as WallClockInstant;
+
     let mut alive = signaled_victims.clone();
     let grace_steps = poll_steps(grace, poll_interval);
-    let grace_start = std::time::Instant::now();
+    let grace_start = WallClockInstant::now();
     for _ in 0..grace_steps {
         if grace_start.elapsed() >= grace {
             break;
@@ -602,7 +607,7 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
     if !killed_victims.is_empty() {
         let mut lingering = killed_victims.clone();
         let post_steps = poll_steps(post_kill_wait, poll_interval);
-        let post_start = std::time::Instant::now();
+        let post_start = WallClockInstant::now();
         for _ in 0..post_steps {
             if post_start.elapsed() >= post_kill_wait {
                 break;
@@ -662,7 +667,11 @@ pub(super) fn query_systemd_unit_main_pid_with(
         .spawn()
         .map_err(|_| ())?;
 
-    let deadline = std::time::Instant::now() + timeout;
+    // Wall-clock time is required here: bounds the real `systemctl` subprocess
+    // timeout in CLI/service-wrapper code outside DST simulation.
+    use std::time::Instant as WallClockInstant;
+
+    let deadline = WallClockInstant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -677,7 +686,7 @@ pub(super) fn query_systemd_unit_main_pid_with(
                 return Ok(parse_systemctl_main_pid(&stdout));
             }
             Ok(None) => {
-                if std::time::Instant::now() >= deadline {
+                if WallClockInstant::now() >= deadline {
                     drop(child.kill());
                     drop(child.wait());
                     return Err(());
