@@ -2588,9 +2588,12 @@ mod tests {
         .unwrap();
         chmod_x(&ondisk_bin);
 
-        // Holder binary: a DIFFERENT path whose version is env-controlled, so
-        // we can drive match vs mismatch independently of the on-disk binary.
-        let holder_bin = dir.join("holder-freenet");
+        // Holder binary: a DIFFERENT directory whose basename is still
+        // `freenet` (so `is_freenet_comm` accepts it) and whose version is
+        // env-controlled so we can drive match vs mismatch independently.
+        let holder_dir = dir.join("holder");
+        std::fs::create_dir(&holder_dir).unwrap();
+        let holder_bin = holder_dir.join("freenet");
         std::fs::write(
             &holder_bin,
             "#!/bin/sh\n[ \"$1\" = \"--version\" ] && echo \"Freenet version: ${HOLDER_VER}\"\nexit 0\n",
@@ -2650,17 +2653,21 @@ echo "RC=$?"
 
         // pgrep: emit the holder pid (env-overridable to test self-exclusion).
         write_shim("pgrep", "echo \"${PGREP_PID:-4242}\"\n".to_string());
-        // ps: -o ppid= -> $HOLDER_PPID ; -o command=/comm= -> the holder's full
-        // argv, which (like the real wrapper) is `<binary> network`. The
-        // $HOLDER_BIN env lets a case drive a spaced install path so the
-        // holder_exe sed-strip (not awk whitespace-split) is exercised. We emit
-        // the ` network` suffix so the strip has something to remove, mirroring
-        // production argv.
+        // ps: match real macOS `ps` columns:
+        // - ppid= -> $HOLDER_PPID
+        // - stat= -> S
+        // - lstart= -> fixed timestamp
+        // - comm= -> bare executable path ($HOLDER_COMM, defaulting to $HOLDER_BIN)
+        // - command= -> full argv (`$HOLDER_BIN network`) so holder_exe's
+        //   suffix-strip is exercised (including spaces in install paths).
         write_shim(
             "ps",
             "for a in \"$@\"; do case \"$a\" in \
              ppid=) echo \"$HOLDER_PPID\"; exit 0;; \
-             command=|comm=) echo \"$HOLDER_BIN network\"; exit 0;; esac; done\nexit 0\n"
+             stat=) echo \"S\"; exit 0;; \
+             lstart=) echo \"Mon Dec 21 12:00:00 2026\"; exit 0;; \
+             comm=) echo \"${HOLDER_COMM:-$HOLDER_BIN}\"; exit 0;; \
+             command=) echo \"$HOLDER_BIN network\"; exit 0;; esac; done\nexit 0\n"
                 .to_string(),
         );
         // readlink -f: map any /proc/PID/exe to the holder binary; passthrough.
@@ -2776,6 +2783,24 @@ echo "RC=$?"
             "old-version PPID==1 orphan at a space-containing install path must be \
              KILLED — holder_exe must recover the full path, not truncate at the \
              first space (NIT 2), got: {out_f}"
+        );
+
+        // (g) non-freenet executable comm must be DEFERRED even when PPID==1
+        // and argv matched pgrep (#6097).
+        std::fs::remove_file(&killed_marker).ok();
+        let out_g = std::process::Command::new("sh")
+            .arg(&harness_path)
+            .env("PATH", &path_env)
+            .env("HOLDER_VER", "0.9.0 (old)")
+            .env("HOLDER_PPID", "1")
+            .env("HOLDER_BIN", &default_holder_bin)
+            .env("HOLDER_COMM", "/bin/sh")
+            .output()
+            .expect("failed to run heal harness (non-freenet comm)");
+        let stdout_g = String::from_utf8_lossy(&out_g.stdout);
+        assert!(
+            stdout_g.contains("RC=1") && !killed_marker.exists(),
+            "non-freenet comm must be DEFERRED, not killed (#6097), got: {stdout_g}"
         );
     }
 
@@ -5889,8 +5914,8 @@ echo "RC=$?"
 
     #[test]
     fn ps_table_and_candidate_selection_spares_non_orphans_and_custom_instances_6097() {
-        let ps_output =
-            "  501  1001     1 /Applications/Freenet.app/Contents/MacOS/freenet-bin network
+        let ps_output = "\
+  501  1001     1 /Applications/Freenet.app/Contents/MacOS/freenet-bin network
   501  1002     1 /Users/Jane Doe/Freenet.app/Contents/MacOS/freenet-bin network
   501  1003     1 /usr/local/bin/freenet network --public-network-address 1.2.3.4
   501  1004   420 /Applications/Freenet.app/Contents/MacOS/freenet-bin network
@@ -5903,12 +5928,15 @@ echo "RC=$?"
   501  1011     1 /usr/local/bin/freenet network --data-dir=/var/lib/freenet-hosted
   501  1012     1 /usr/local/bin/freenet-helper network
   501  1013     1 /usr/local/bin/freenet network-tools
+  501  1014     1 /Applications/Freenet.app/Contents/MacOS/freenet-bin -psn_0_12345 network
+  501  1015     1 /Applications/Freenet.app/Contents/MacOS/freenet-bin -AppleLanguages (en) network
+  501  1016     1 /Applications/Freenet.app/Contents/MacOS/freenet-bin -AppleFoo network
   501  9999     1 /usr/local/bin/freenet network
   501     1     1 /usr/local/bin/freenet network
 malformed line without numbers
 ";
         let rows = parse_ps_table(ps_output);
-        assert_eq!(rows.len(), 15);
+        assert_eq!(rows.len(), 18);
         assert_eq!(
             rows[1].command,
             "/Users/Jane Doe/Freenet.app/Contents/MacOS/freenet-bin network"
@@ -5917,16 +5945,46 @@ malformed line without numbers
         let selected = select_orphan_candidates(&rows, 501, 9999);
         assert_eq!(
             selected,
-            vec![1001, 1002, 1003],
-            "only current-UID, PPID==1, non-self, non-PID-1, default-instance freenet/freenet-bin network orphans may be selected"
+            vec![1001, 1002, 1003, 1014, 1015],
+            "only current-UID, PPID==1, non-self, non-PID-1, default-instance freenet/freenet-bin network orphans (including macOS -psn_/-Apple* flags) may be selected"
         );
+    }
+
+    #[test]
+    fn linux_proc_safety_helpers_detect_custom_env_and_systemd_services_6097() {
+        assert!(!environ_has_custom_instance_var(
+            b"HOME=/home/ian\0PATH=/usr/bin\0"
+        ));
+        assert!(!environ_has_custom_instance_var(
+            b"WS_API_PORT=\0CONFIG_DIR=\0"
+        ));
+        assert!(environ_has_custom_instance_var(
+            b"HOME=/home/ian\0WS_API_PORT=7530\0"
+        ));
+        assert!(environ_has_custom_instance_var(
+            b"CONFIG_DIR=/var/lib/freenet-hosted\0"
+        ));
+        assert!(environ_has_custom_instance_var(
+            b"DATA_DIR=/var/lib/freenet-hosted\0"
+        ));
+
+        let cgroup = "0::/system.slice/freenet-hosted.service\n";
+        assert_eq!(cgroup_service_units(cgroup), vec!["freenet-hosted.service"]);
+        assert_eq!(
+            cgroup_service_units("0::/user.slice/user-1000.slice/session-1.scope\n"),
+            Vec::<String>::new()
+        );
+        assert_eq!(parse_systemctl_main_pid("MainPID=4242\n"), Some(4242));
+        assert_eq!(parse_systemctl_main_pid("MainPID=0\n"), Some(0));
+        assert_eq!(parse_systemctl_main_pid("unrelated\n"), None);
     }
 
     #[test]
     fn ps_verify_output_and_comm_zombie_helpers_handle_macos_and_linux_6097() {
         let mac_info = parse_ps_verify_output(
-            "  501     1 Ss   /Users/Jane Doe/Freenet.app/Contents/MacOS/freenet-bin
-",
+            "  501     1 Ss   /Users/Jane Doe/Freenet.app/Contents/MacOS/freenet-bin\n",
+            "/Users/Jane Doe/Freenet.app/Contents/MacOS/freenet-bin network\n",
+            Some("Mon Dec 21 12:00:00 2026".to_string()),
         )
         .expect("parse macOS full-path comm with spaces");
         assert_eq!(mac_info.uid, 501);
@@ -5935,12 +5993,40 @@ malformed line without numbers
         assert!(is_freenet_comm(&mac_info.comm));
         assert!(!is_zombie_stat(&mac_info.stat));
         assert!(is_verified_live_orphan(&mac_info, 501));
+        assert!(is_same_verified_orphan(
+            &mac_info,
+            501,
+            Some("Mon Dec 21 12:00:00 2026")
+        ));
+        assert!(!is_same_verified_orphan(
+            &mac_info,
+            501,
+            Some("Mon Dec 21 12:05:00 2026")
+        ));
 
-        let linux_info = parse_ps_verify_output("1000 1 Ssl freenet\n").expect("parse Linux comm");
+        let linux_info = parse_ps_verify_output(
+            "1000 1 Ssl freenet\n",
+            "/usr/local/bin/freenet network\n",
+            None,
+        )
+        .expect("parse Linux comm");
         assert!(is_verified_live_orphan(&linux_info, 1000));
         assert!(!is_verified_live_orphan(&linux_info, 1001));
 
-        let zombie = parse_ps_verify_output("1000 1 Z+ freenet\n").expect("parse zombie");
+        let custom_cmd = parse_ps_verify_output(
+            "1000 1 Ssl freenet\n",
+            "/usr/local/bin/freenet network --ws-api-port 7530\n",
+            None,
+        )
+        .expect("parse custom cmd");
+        assert!(!is_verified_live_orphan(&custom_cmd, 1000));
+
+        let zombie = parse_ps_verify_output(
+            "1000 1 Z+ freenet\n",
+            "/usr/local/bin/freenet network\n",
+            None,
+        )
+        .expect("parse zombie");
         assert!(is_zombie_stat(&zombie.stat));
         assert!(!is_verified_live_orphan(&zombie, 1000));
 
@@ -5966,12 +6052,19 @@ malformed line without numbers
             GracefulOnTerm,
             IgnoreTermDieOnKill,
             ReusePidAfterTerm,
+            /// Stays identical through the entire grace loop, then recycles
+            /// right before the pre-SIGKILL re-verification with a new `lstart`
+            /// (same binary name `freenet-bin network`).
+            ReuseSameNameBeforeSigkill {
+                inspect_calls_before_reuse: usize,
+            },
         }
 
         struct MockOps {
             rows: Option<Vec<PsRow>>,
             infos: RefCell<HashMap<u32, Option<PsProcessInfo>>>,
             behaviors: HashMap<u32, MockBehavior>,
+            inspect_counts: RefCell<HashMap<u32, usize>>,
             events: RefCell<Vec<String>>,
             abort_after_sleeps: Option<usize>,
             sleep_count: RefCell<usize>,
@@ -5982,6 +6075,28 @@ malformed line without numbers
                 self.rows.clone()
             }
             fn inspect_pid(&self, pid: u32) -> Option<PsProcessInfo> {
+                let count = {
+                    let mut m = self.inspect_counts.borrow_mut();
+                    let c = m.entry(pid).or_insert(0);
+                    *c += 1;
+                    *c
+                };
+                if let Some(MockBehavior::ReuseSameNameBeforeSigkill {
+                    inspect_calls_before_reuse,
+                }) = self.behaviors.get(&pid)
+                {
+                    if count > *inspect_calls_before_reuse {
+                        return Some(PsProcessInfo {
+                            uid: 501,
+                            ppid: 1,
+                            stat: "S".into(),
+                            comm: "/Applications/Freenet.app/Contents/MacOS/freenet-bin".into(),
+                            command: "/Applications/Freenet.app/Contents/MacOS/freenet-bin network"
+                                .into(),
+                            lstart: Some("Mon Dec 21 12:05:00 2026".into()),
+                        });
+                    }
+                }
                 self.infos.borrow().get(&pid).cloned().flatten()
             }
             fn send_sigterm(&self, pid: u32) -> bool {
@@ -5998,10 +6113,16 @@ malformed line without numbers
                                 ppid: 1,
                                 stat: "S".to_string(),
                                 comm: "/usr/bin/python3".to_string(),
+                                command: "/usr/bin/python3 server.py".to_string(),
+                                lstart: Some("Mon Dec 21 12:01:00 2026".to_string()),
                             }),
                         );
                     }
-                    Some(MockBehavior::IgnoreTermDieOnKill) | None => {}
+                    Some(
+                        MockBehavior::IgnoreTermDieOnKill
+                        | MockBehavior::ReuseSameNameBeforeSigkill { .. },
+                    )
+                    | None => {}
                 }
                 true
             }
@@ -6022,11 +6143,21 @@ malformed line without numbers
             }
         }
 
+        let make_info = |comm: &str, command: &str| PsProcessInfo {
+            uid: 501,
+            ppid: 1,
+            stat: "S".into(),
+            comm: comm.into(),
+            command: command.into(),
+            lstart: Some("Mon Dec 21 12:00:00 2026".into()),
+        };
+
         // Case 1: Fail-open when ps fails.
         let fail_open = MockOps {
             rows: None,
             infos: RefCell::new(HashMap::new()),
             behaviors: HashMap::new(),
+            inspect_counts: RefCell::new(HashMap::new()),
             events: RefCell::new(Vec::new()),
             abort_after_sleeps: None,
             sleep_count: RefCell::new(0),
@@ -6044,7 +6175,10 @@ malformed line without numbers
         );
         assert!(fail_open.events.borrow().is_empty());
 
-        // Case 2: Mixed victims — graceful exit, SIGTERM ignorer, PID reuse, and comm mismatch.
+        // Case 2: Mixed victims — graceful exit (2001), SIGTERM ignorer (2002),
+        // PID reused by python3 during grace wait (2003), spoofed argv comm
+        // mismatch (2004), and post-grace-loop PID reuse by a new freenet-bin
+        // with different `lstart` right before SIGKILL (2005).
         let rows = vec![
             PsRow {
                 uid: 501,
@@ -6070,54 +6204,62 @@ malformed line without numbers
                 ppid: 1,
                 command: "/usr/local/bin/freenet network".into(),
             },
+            PsRow {
+                uid: 501,
+                pid: 2005,
+                ppid: 1,
+                command: "/Applications/Freenet.app/Contents/MacOS/freenet-bin network".into(),
+            },
         ];
         let mut infos = HashMap::new();
         infos.insert(
             2001,
-            Some(PsProcessInfo {
-                uid: 501,
-                ppid: 1,
-                stat: "S".into(),
-                comm: "/Applications/Freenet.app/Contents/MacOS/freenet-bin".into(),
-            }),
+            Some(make_info(
+                "/Applications/Freenet.app/Contents/MacOS/freenet-bin",
+                "/Applications/Freenet.app/Contents/MacOS/freenet-bin network",
+            )),
         );
         infos.insert(
             2002,
-            Some(PsProcessInfo {
-                uid: 501,
-                ppid: 1,
-                stat: "S".into(),
-                comm: "/Applications/Freenet.app/Contents/MacOS/freenet-bin".into(),
-            }),
+            Some(make_info(
+                "/Applications/Freenet.app/Contents/MacOS/freenet-bin",
+                "/Applications/Freenet.app/Contents/MacOS/freenet-bin network",
+            )),
         );
         infos.insert(
             2003,
-            Some(PsProcessInfo {
-                uid: 501,
-                ppid: 1,
-                stat: "S".into(),
-                comm: "freenet".into(),
-            }),
+            Some(make_info("freenet", "/usr/local/bin/freenet network")),
         );
         // 2004 spoofed argv[0] — actual executable comm is python3, so must be skipped.
         infos.insert(
             2004,
-            Some(PsProcessInfo {
-                uid: 501,
-                ppid: 1,
-                stat: "S".into(),
-                comm: "python3".into(),
-            }),
+            Some(make_info("python3", "/usr/local/bin/freenet network")),
+        );
+        infos.insert(
+            2005,
+            Some(make_info(
+                "/Applications/Freenet.app/Contents/MacOS/freenet-bin",
+                "/Applications/Freenet.app/Contents/MacOS/freenet-bin network",
+            )),
         );
         let mut behaviors = HashMap::new();
         behaviors.insert(2001, MockBehavior::GracefulOnTerm);
         behaviors.insert(2002, MockBehavior::IgnoreTermDieOnKill);
         behaviors.insert(2003, MockBehavior::ReusePidAfterTerm);
+        // 1 initial inspect + 3 grace-step inspects = 4; on the 5th inspect
+        // (right before SIGKILL), 2005's lstart changes.
+        behaviors.insert(
+            2005,
+            MockBehavior::ReuseSameNameBeforeSigkill {
+                inspect_calls_before_reuse: 4,
+            },
+        );
 
         let ops = MockOps {
             rows: Some(rows.clone()),
             infos: RefCell::new(infos),
             behaviors,
+            inspect_counts: RefCell::new(HashMap::new()),
             events: RefCell::new(Vec::new()),
             abort_after_sleeps: None,
             sleep_count: RefCell::new(0),
@@ -6133,7 +6275,7 @@ malformed line without numbers
         assert_eq!(
             summary,
             ReapSummary {
-                signaled: 3,
+                signaled: 4,
                 escalated: 1,
                 aborted: false,
             }
@@ -6147,21 +6289,21 @@ malformed line without numbers
                 "TERM:2002",
                 "NOTE:2003",
                 "TERM:2003",
+                "NOTE:2005",
+                "TERM:2005",
                 "KILL:2002",
             ],
-            "QUIC stop note must precede each SIGTERM; 2004 (wrong comm) must be skipped; 2003 (PID reused) must NOT receive SIGKILL; only 2002 must escalate to SIGKILL"
+            "QUIC stop note must precede each SIGTERM; 2004 (wrong comm) must be skipped; 2003 and 2005 (PID reused) must NOT receive SIGKILL; only 2002 must escalate to SIGKILL"
         );
 
         // Case 3: Tray Quit aborts grace wait promptly without sending SIGKILL.
         let mut abort_infos = HashMap::new();
         abort_infos.insert(
             2002,
-            Some(PsProcessInfo {
-                uid: 501,
-                ppid: 1,
-                stat: "S".into(),
-                comm: "freenet-bin".into(),
-            }),
+            Some(make_info(
+                "freenet-bin",
+                "/Applications/Freenet.app/Contents/MacOS/freenet-bin network",
+            )),
         );
         let mut abort_behaviors = HashMap::new();
         abort_behaviors.insert(2002, MockBehavior::IgnoreTermDieOnKill);
@@ -6169,6 +6311,7 @@ malformed line without numbers
             rows: Some(vec![rows[1].clone()]),
             infos: RefCell::new(abort_infos),
             behaviors: abort_behaviors,
+            inspect_counts: RefCell::new(HashMap::new()),
             events: RefCell::new(Vec::new()),
             abort_after_sleeps: Some(1),
             sleep_count: RefCell::new(0),
@@ -6191,6 +6334,48 @@ malformed line without numbers
         );
         assert_eq!(*abort_ops.sleep_count.borrow(), 1);
         assert_eq!(*abort_ops.events.borrow(), vec!["NOTE:2002", "TERM:2002"]);
+    }
+
+    // Real-OS integration check for the `ps` invocations used by
+    // `UnixOrphanReapOps`: verifies the exact CLI flags work against this
+    // platform's `ps` binary (Linux procps and macOS BSD ps) and parse the
+    // current test process cleanly.
+    #[test]
+    #[cfg(unix)]
+    fn unix_orphan_reaper_real_ps_queries_parse_current_process_6097() {
+        let tmp = tempfile::tempdir().unwrap();
+        let never = || false;
+        let ops = UnixOrphanReapOps {
+            log_dir: tmp.path(),
+            #[cfg(target_os = "macos")]
+            quic_stop_note: tmp.path().join(freenet::QUIC_BREAKER_STOP_NOTE_FILE),
+            should_abort: &never,
+        };
+        let my_pid = std::process::id();
+        // SAFETY: `libc::getuid` is always safe and returns the current real UID.
+        let my_uid = unsafe { libc::getuid() };
+
+        let rows = ops
+            .list_processes()
+            .expect("real `ps -A -ww -o uid= -o pid= -o ppid= -o command=` must succeed");
+        let me = rows
+            .iter()
+            .find(|r| r.pid == my_pid)
+            .expect("current test PID must appear in real ps table");
+        assert_eq!(me.uid, my_uid);
+        assert!(!me.command.is_empty());
+
+        let info = ops
+            .inspect_pid_ps(my_pid)
+            .expect("real `ps -ww -o ... -p <self>` must succeed and parse");
+        assert_eq!(info.uid, my_uid);
+        assert!(!info.stat.is_empty());
+        assert!(!info.comm.is_empty());
+        assert!(!info.command.is_empty());
+        assert!(
+            info.lstart.as_deref().is_some_and(|s| !s.is_empty()),
+            "real `ps -o lstart=` must yield a non-empty timestamp for PID reuse checks"
+        );
     }
 
     // Behavioral regression for real OS signal escalation (#3967, #6097): a real
@@ -6224,7 +6409,7 @@ malformed line without numbers
             if !output.status.success() {
                 return None;
             }
-            let stat = String::from_utf8(output.stdout).ok()?.trim().to_string();
+            let stat = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if stat.is_empty() {
                 return None;
             }
@@ -6233,6 +6418,8 @@ malformed line without numbers
                 ppid: 1,
                 stat,
                 comm: "/Applications/Freenet.app/Contents/MacOS/freenet-bin".into(),
+                command: "/Applications/Freenet.app/Contents/MacOS/freenet-bin network".into(),
+                lstart: None,
             })
         }
         fn send_sigterm(&self, pid: u32) -> bool {
@@ -6254,19 +6441,34 @@ malformed line without numbers
     #[cfg(unix)]
     fn orphan_reaper_force_kills_real_sigterm_ignorer_6097() {
         use std::os::unix::process::ExitStatusExt;
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ready = tmp.path().join("ready");
 
         // SAFETY: `libc::getuid` is always safe and returns the current real UID.
         let self_uid = unsafe { libc::getuid() };
+        // Use a ready-file handshake so the SIGTERM trap is guaranteed installed
+        // before signaling, and loop with short sleeps so no background `sleep`
+        // grandchild outlives the killed shell.
         let mut child = std::process::Command::new("sh")
             .arg("-c")
-            .arg("trap '' TERM; sleep 60; :")
+            .arg(format!(
+                "trap '' TERM; : > '{}'; i=0; while [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done",
+                ready.display()
+            ))
             .spawn()
             .expect("spawn sigterm-ignoring child");
         let child_pid = child.id();
 
-        // Give sh time to install the SIGTERM trap.
-        std::thread::sleep(Duration::from_millis(300));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            ready.exists(),
+            "child did not reach ready handshake in time"
+        );
 
         let ops = RealChildReapOps {
             child_pid,
@@ -6299,18 +6501,30 @@ malformed line without numbers
     #[cfg(unix)]
     fn orphan_reaper_no_escalation_for_real_graceful_exit_6097() {
         use std::os::unix::process::ExitStatusExt;
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ready = tmp.path().join("ready");
 
         // SAFETY: `libc::getuid` is always safe and returns the current real UID.
         let self_uid = unsafe { libc::getuid() };
+        // `exec sleep 60` replaces the shell so SIGTERM terminates the process
+        // directly without leaving an orphaned sleep grandchild.
         let mut child = std::process::Command::new("sh")
             .arg("-c")
-            .arg("sleep 60; :")
+            .arg(format!(": > '{}'; exec sleep 60", ready.display()))
             .spawn()
             .expect("spawn graceful child");
         let child_pid = child.id();
 
-        std::thread::sleep(Duration::from_millis(200));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            ready.exists(),
+            "child did not reach ready handshake in time"
+        );
 
         let ops = RealChildReapOps {
             child_pid,
@@ -6337,6 +6551,45 @@ malformed line without numbers
             Some(libc::SIGTERM),
             "child must have exited from SIGTERM, not SIGKILL"
         );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn tray_quit_requested_treats_disconnect_as_false_and_preserves_other_actions_6097() {
+        use super::super::tray::TrayAction;
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+
+        // Disconnected channel (tray failed to initialize -> headless wrapper)
+        // must NOT be treated as Quit.
+        let (tx, rx) = std::sync::mpsc::channel::<TrayAction>();
+        drop(tx);
+        let pending = RefCell::new(VecDeque::new());
+        assert!(
+            !wrapper::tray_quit_requested((&rx, &pending)),
+            "disconnected tray channel must return false so headless wrapper keeps running"
+        );
+
+        // Non-Quit actions must be preserved in FIFO order while polling for Quit.
+        let (tx, rx) = std::sync::mpsc::channel::<TrayAction>();
+        let pending = RefCell::new(VecDeque::new());
+        tx.send(TrayAction::ViewLogs).unwrap();
+        tx.send(TrayAction::Stop).unwrap();
+        assert!(!wrapper::tray_quit_requested((&rx, &pending)));
+        assert!(matches!(
+            wrapper::next_tray_action(&rx, &pending),
+            Some(TrayAction::ViewLogs)
+        ));
+        assert!(matches!(
+            wrapper::next_tray_action(&rx, &pending),
+            Some(TrayAction::Stop)
+        ));
+        assert!(wrapper::next_tray_action(&rx, &pending).is_none());
+
+        // Quit must be detected immediately even after other queued actions.
+        tx.send(TrayAction::ViewLogs).unwrap();
+        tx.send(TrayAction::Quit).unwrap();
+        assert!(wrapper::tray_quit_requested((&rx, &pending)));
     }
 
     #[test]

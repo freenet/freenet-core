@@ -38,7 +38,7 @@ pub(super) const ORPHAN_REAP_SIGKILL_WAIT: std::time::Duration = std::time::Dura
 pub(super) const ORPHAN_REAP_POLL_INTERVAL: std::time::Duration =
     std::time::Duration::from_millis(200);
 
-/// One row parsed from `ps -A -ww -o uid=,pid=,ppid=,command=`.
+/// One row parsed from `ps -A -ww -o uid= -o pid= -o ppid= -o command=`.
 #[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PsRow {
@@ -48,7 +48,7 @@ pub(super) struct PsRow {
     pub command: String,
 }
 
-/// Per-PID verification snapshot parsed from `ps -o uid=,ppid=,stat=,comm= -p <pid>`.
+/// Per-PID verification snapshot parsed from targeted `ps -p <pid>` queries.
 #[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PsProcessInfo {
@@ -56,6 +56,8 @@ pub(super) struct PsProcessInfo {
     pub ppid: u32,
     pub stat: String,
     pub comm: String,
+    pub command: String,
+    pub lstart: Option<String>,
 }
 
 /// Result of a Unix orphan-reap pass.
@@ -83,7 +85,7 @@ fn split_next_ws_token(s: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// Parse lines emitted by `ps -A -ww -o uid=,pid=,ppid=,command=`.
+/// Parse lines emitted by `ps -A -ww -o uid= -o pid= -o ppid= -o command=`.
 ///
 /// Placing the three fixed numeric columns before the single trailing
 /// free-form `command=` column preserves spaces inside install paths such as
@@ -123,13 +125,18 @@ pub(super) fn parse_ps_table(output: &str) -> Vec<PsRow> {
     rows
 }
 
-/// Parse the output of `ps -o uid=,ppid=,stat=,comm= -p <pid>`.
+/// Parse the output of `ps -ww -o uid= -o ppid= -o stat= -o comm= -p <pid>`
+/// combined with the separately queried `command` and optional `lstart`.
 ///
 /// The first three columns (`uid`, `ppid`, `stat`) never contain whitespace, so
 /// the trailing `comm=` column is preserved intact even when macOS reports a
 /// full executable path containing spaces.
 #[cfg_attr(not(unix), allow(dead_code))]
-pub(super) fn parse_ps_verify_output(output: &str) -> Option<PsProcessInfo> {
+pub(super) fn parse_ps_verify_output(
+    output: &str,
+    command: &str,
+    lstart: Option<String>,
+) -> Option<PsProcessInfo> {
     let line = output.lines().find(|l| !l.trim().is_empty())?;
     let (uid_s, rest) = split_next_ws_token(line)?;
     let (ppid_s, rest) = split_next_ws_token(rest)?;
@@ -137,7 +144,8 @@ pub(super) fn parse_ps_verify_output(output: &str) -> Option<PsProcessInfo> {
     let uid = uid_s.parse::<u32>().ok()?;
     let ppid = ppid_s.parse::<u32>().ok()?;
     let comm = rest.trim();
-    if stat_s.is_empty() || comm.is_empty() {
+    let command = command.trim();
+    if stat_s.is_empty() || comm.is_empty() || command.is_empty() {
         return None;
     }
     Some(PsProcessInfo {
@@ -145,6 +153,10 @@ pub(super) fn parse_ps_verify_output(output: &str) -> Option<PsProcessInfo> {
         ppid,
         stat: stat_s.to_string(),
         comm: comm.to_string(),
+        command: command.to_string(),
+        lstart: lstart
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
     })
 }
 
@@ -177,9 +189,53 @@ pub(super) fn has_custom_instance_flag(command: &str) -> bool {
     })
 }
 
+/// Strip trailing macOS LaunchServices-injected flags (`-psn_*`, or
+/// `-Apple* <val>` / `-NS* <val>`) from the command prefix before `network`,
+/// matching `service::is_macos_app_launch`. Returns `None` if the prefix ends
+/// with an unconsumed `-Apple*` / `-NS*` flag (which means `network` itself was
+/// that flag's value, not the subcommand).
+#[cfg_attr(not(unix), allow(dead_code))]
+fn strip_trailing_macos_injected_args(mut prefix: &str) -> Option<&str> {
+    fn rsplit_last_ws_token(s: &str) -> Option<(&str, &str)> {
+        let s = s.trim_end_matches(|c: char| c.is_ascii_whitespace());
+        if s.is_empty() {
+            return None;
+        }
+        match s.rfind(|c: char| c.is_ascii_whitespace()) {
+            Some(idx) => Some((
+                s[..idx].trim_end_matches(|c: char| c.is_ascii_whitespace()),
+                &s[idx + 1..],
+            )),
+            None => Some(("", s)),
+        }
+    }
+
+    loop {
+        let (before_last, last) = rsplit_last_ws_token(prefix)?;
+        if last.starts_with("-Apple") || last.starts_with("-NS") {
+            return None;
+        }
+        if last.starts_with("-psn_") {
+            if before_last.is_empty() {
+                return None;
+            }
+            prefix = before_last;
+            continue;
+        }
+        if let Some((before_flag, prev)) = rsplit_last_ws_token(before_last) {
+            if (prev.starts_with("-Apple") || prev.starts_with("-NS")) && !before_flag.is_empty() {
+                prefix = before_flag;
+                continue;
+            }
+        }
+        return Some(prefix);
+    }
+}
+
 /// True iff `command` invokes `freenet network` or `freenet-bin network`
-/// (with optional trailing flags and optional path prefix, including spaces in
-/// parent directories).
+/// (with optional trailing flags, optional macOS LaunchServices flags like
+/// `-psn_*` / `-AppleLanguages (en)`, and optional path prefix including spaces
+/// in parent directories).
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(super) fn is_freenet_network_command(command: &str) -> bool {
     let bytes = command.as_bytes();
@@ -196,7 +252,10 @@ pub(super) fn is_freenet_network_command(command: &str) -> bool {
             continue;
         }
 
-        let prefix = command[..idx].trim_end_matches(|c: char| c.is_ascii_whitespace());
+        let raw_prefix = command[..idx].trim_end_matches(|c: char| c.is_ascii_whitespace());
+        let Some(prefix) = strip_trailing_macos_injected_args(raw_prefix) else {
+            continue;
+        };
         if prefix.is_empty() {
             continue;
         }
@@ -218,7 +277,7 @@ pub(super) fn is_freenet_network_command(command: &str) -> bool {
 /// Select orphan candidate PIDs from a `ps` snapshot:
 /// - owned by `self_uid`
 /// - neither `self_pid` nor PID 1
-/// - `ppid == 1` (init/launchd-adopted orphan, never a user-supervised shell child)
+/// - `ppid == 1` (init/launchd-adopted orphan; Linux additionally checks `/proc` environ and systemd `MainPID`)
 /// - `freenet network` or `freenet-bin network` command line
 /// - no custom `--ws-api-port` / `--config-dir` / `--data-dir` flag
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -239,12 +298,74 @@ pub(super) fn select_orphan_candidates(rows: &[PsRow], self_uid: u32, self_pid: 
     pids
 }
 
+/// Verify that `info` describes a live, non-zombie, same-UID, `PPID == 1`
+/// default-instance `freenet`/`freenet-bin network` orphan. When
+/// `expected_lstart` is `Some`, also requires the process start timestamp to
+/// match so a recycled PID is never signaled with `SIGKILL`.
 #[cfg_attr(not(unix), allow(dead_code))]
-pub(super) fn is_verified_live_orphan(info: &PsProcessInfo, self_uid: u32) -> bool {
+pub(super) fn is_same_verified_orphan(
+    info: &PsProcessInfo,
+    self_uid: u32,
+    expected_lstart: Option<&str>,
+) -> bool {
+    let lstart_ok = match expected_lstart {
+        Some(expected) => info.lstart.as_deref() == Some(expected),
+        None => true,
+    };
     info.uid == self_uid
         && info.ppid == 1
         && !is_zombie_stat(&info.stat)
         && is_freenet_comm(&info.comm)
+        && is_freenet_network_command(&info.command)
+        && !has_custom_instance_flag(&info.command)
+        && lstart_ok
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(super) fn is_verified_live_orphan(info: &PsProcessInfo, self_uid: u32) -> bool {
+    is_same_verified_orphan(info, self_uid, None)
+}
+
+/// True iff raw NUL-delimited `/proc/<pid>/environ` bytes set `WS_API_PORT`,
+/// `CONFIG_DIR`, or `DATA_DIR` (matching the Linux `ORPHAN_REAP_PREFLIGHT`
+/// guard so hosted or custom env-configured nodes are never reaped).
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(super) fn environ_has_custom_instance_var(environ: &[u8]) -> bool {
+    environ.split(|&b| b == 0).any(|entry| {
+        let Ok(s) = std::str::from_utf8(entry) else {
+            return false;
+        };
+        let Some((key, val)) = s.split_once('=') else {
+            return false;
+        };
+        !val.is_empty() && matches!(key, "WS_API_PORT" | "CONFIG_DIR" | "DATA_DIR")
+    })
+}
+
+/// Extract unique systemd `*.service` unit names from `/proc/<pid>/cgroup`.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(super) fn cgroup_service_units(cgroup: &str) -> Vec<String> {
+    let mut units = Vec::new();
+    for line in cgroup.lines() {
+        let path = line.rsplit(':').next().unwrap_or(line);
+        for seg in path.split('/') {
+            if seg.ends_with(".service") && !units.iter().any(|u| u == seg) {
+                units.push(seg.to_string());
+            }
+        }
+    }
+    units
+}
+
+/// Parse `MainPID=<n>` from `systemctl show -p MainPID <unit>`.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(super) fn parse_systemctl_main_pid(output: &str) -> Option<u32> {
+    for line in output.lines() {
+        if let Some(rest) = line.trim().strip_prefix("MainPID=") {
+            return rest.trim().parse::<u32>().ok();
+        }
+    }
+    None
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -307,11 +428,11 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
         return ReapSummary::default();
     }
 
-    let mut signaled_pids = Vec::new();
+    let mut signaled_victims: Vec<(u32, Option<String>)> = Vec::new();
     for pid in candidates {
         if ops.should_abort() {
             return ReapSummary {
-                signaled: signaled_pids.len(),
+                signaled: signaled_victims.len(),
                 escalated: 0,
                 aborted: true,
             };
@@ -324,20 +445,20 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
         }
         ops.record_deliberate_stop(pid);
         if ops.send_sigterm(pid) {
-            signaled_pids.push(pid);
+            signaled_victims.push((pid, info.lstart));
         }
     }
 
-    if signaled_pids.is_empty() {
+    if signaled_victims.is_empty() {
         return ReapSummary::default();
     }
 
-    let mut alive = signaled_pids.clone();
+    let mut alive = signaled_victims.clone();
     let grace_steps = poll_steps(grace, poll_interval);
     for _ in 0..grace_steps {
         if ops.should_abort() {
             return ReapSummary {
-                signaled: signaled_pids.len(),
+                signaled: signaled_victims.len(),
                 escalated: 0,
                 aborted: true,
             };
@@ -345,62 +466,64 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
         ops.sleep_step(poll_interval);
         if ops.should_abort() {
             return ReapSummary {
-                signaled: signaled_pids.len(),
+                signaled: signaled_victims.len(),
                 escalated: 0,
                 aborted: true,
             };
         }
-        alive.retain(|&pid| {
-            ops.inspect_pid(pid)
-                .is_some_and(|info| is_verified_live_orphan(&info, self_uid))
+        alive.retain(|(pid, expected_lstart)| {
+            ops.inspect_pid(*pid).is_some_and(|info| {
+                is_same_verified_orphan(&info, self_uid, expected_lstart.as_deref())
+            })
         });
         if alive.is_empty() {
             break;
         }
     }
 
-    let mut killed_pids = Vec::new();
-    for pid in alive {
+    let mut killed_victims: Vec<(u32, Option<String>)> = Vec::new();
+    for (pid, expected_lstart) in alive {
         if ops.should_abort() {
             return ReapSummary {
-                signaled: signaled_pids.len(),
-                escalated: killed_pids.len(),
+                signaled: signaled_victims.len(),
+                escalated: killed_victims.len(),
                 aborted: true,
             };
         }
         let Some(info) = ops.inspect_pid(pid) else {
             continue;
         };
-        if !is_verified_live_orphan(&info, self_uid) {
+        if !is_same_verified_orphan(&info, self_uid, expected_lstart.as_deref()) {
             continue;
         }
         if ops.send_sigkill(pid) {
-            killed_pids.push(pid);
+            killed_victims.push((pid, expected_lstart));
         }
     }
 
-    if !killed_pids.is_empty() {
-        let mut lingering = killed_pids.clone();
+    if !killed_victims.is_empty() {
+        let mut lingering = killed_victims.clone();
         let post_steps = poll_steps(post_kill_wait, poll_interval);
         for _ in 0..post_steps {
             if ops.should_abort() {
                 return ReapSummary {
-                    signaled: signaled_pids.len(),
-                    escalated: killed_pids.len(),
+                    signaled: signaled_victims.len(),
+                    escalated: killed_victims.len(),
                     aborted: true,
                 };
             }
             ops.sleep_step(poll_interval);
             if ops.should_abort() {
                 return ReapSummary {
-                    signaled: signaled_pids.len(),
-                    escalated: killed_pids.len(),
+                    signaled: signaled_victims.len(),
+                    escalated: killed_victims.len(),
                     aborted: true,
                 };
             }
-            lingering.retain(|&pid| {
-                ops.inspect_pid(pid)
-                    .is_some_and(|info| is_verified_live_orphan(&info, self_uid))
+            lingering.retain(|(pid, expected_lstart)| {
+                ops.inspect_pid(*pid).is_some_and(|info| {
+                    is_same_verified_orphan(&info, self_uid, expected_lstart.as_deref())
+                })
             });
             if lingering.is_empty() {
                 break;
@@ -409,17 +532,97 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
     }
 
     ReapSummary {
-        signaled: signaled_pids.len(),
-        escalated: killed_pids.len(),
+        signaled: signaled_victims.len(),
+        escalated: killed_victims.len(),
         aborted: false,
     }
 }
 
+/// Linux-specific extra safety guard matching `linux::ORPHAN_REAP_PREFLIGHT`:
+/// spares processes whose `/proc/<pid>/environ` configures a custom instance
+/// (`WS_API_PORT`, `CONFIG_DIR`, `DATA_DIR`) or that are the live `MainPID` of
+/// another systemd `.service` unit (under systemd system mode, every service's
+/// `MainPID` has `PPID == 1`). Fails open (returns `true` = protected) if
+/// `/proc` or `systemctl` cannot be inspected.
+#[cfg(target_os = "linux")]
+fn is_linux_protected_process(pid: u32) -> bool {
+    let Ok(environ) = std::fs::read(format!("/proc/{pid}/environ")) else {
+        return true;
+    };
+    if environ_has_custom_instance_var(&environ) {
+        return true;
+    }
+
+    let Ok(cg) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+        return true;
+    };
+    let my_cg = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    if cg.is_empty() {
+        return true;
+    }
+    if cg != my_cg {
+        for unit in cgroup_service_units(&cg) {
+            let output = std::process::Command::new("systemctl")
+                .args(["show", "-p", "MainPID", &unit])
+                .output();
+            match output {
+                Ok(out) if out.status.success() => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    match parse_systemctl_main_pid(&stdout) {
+                        Some(main_pid) if main_pid == pid => return true,
+                        Some(_) => {}
+                        None => return true,
+                    }
+                }
+                _ => return true,
+            }
+        }
+    }
+    false
+}
+
 #[cfg(unix)]
-struct UnixOrphanReapOps<'a> {
+pub(super) struct UnixOrphanReapOps<'a> {
+    pub(super) log_dir: &'a Path,
     #[cfg(target_os = "macos")]
-    quic_stop_note: PathBuf,
-    should_abort: &'a dyn Fn() -> bool,
+    pub(super) quic_stop_note: PathBuf,
+    pub(super) should_abort: &'a dyn Fn() -> bool,
+}
+
+#[cfg(unix)]
+impl UnixOrphanReapOps<'_> {
+    /// Query `ps` for a single PID without applying the Linux `/proc` guard.
+    pub(super) fn inspect_pid_ps(&self, pid: u32) -> Option<PsProcessInfo> {
+        let pid_str = pid.to_string();
+        let meta = std::process::Command::new("ps")
+            .args([
+                "-ww", "-o", "uid=", "-o", "ppid=", "-o", "stat=", "-o", "comm=", "-p", &pid_str,
+            ])
+            .output()
+            .ok()?;
+        if !meta.status.success() {
+            return None;
+        }
+        let cmd_out = std::process::Command::new("ps")
+            .args(["-ww", "-o", "command=", "-p", &pid_str])
+            .output()
+            .ok()?;
+        if !cmd_out.status.success() {
+            return None;
+        }
+        let lstart = std::process::Command::new("ps")
+            .env("LC_ALL", "C")
+            .args(["-o", "lstart=", "-p", &pid_str])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let meta_stdout = String::from_utf8_lossy(&meta.stdout);
+        let cmd_stdout = String::from_utf8_lossy(&cmd_out.stdout);
+        parse_ps_verify_output(&meta_stdout, &cmd_stdout, lstart)
+    }
 }
 
 #[cfg(unix)]
@@ -438,27 +641,47 @@ pub(super) fn send_unix_signal(pid: u32, signal: libc::c_int) -> bool {
 #[cfg(unix)]
 impl OrphanReapOps for UnixOrphanReapOps<'_> {
     fn list_processes(&self) -> Option<Vec<PsRow>> {
-        let output = std::process::Command::new("ps")
-            .args(["-A", "-ww", "-o", "uid=,pid=,ppid=,command="])
+        // Use separate `-o` arguments (POSIX and BSD unambiguous) and lossy
+        // UTF-8 decoding so one unrelated process with non-UTF-8 argv never
+        // disables reaping.
+        let output = match std::process::Command::new("ps")
+            .args([
+                "-A", "-ww", "-o", "uid=", "-o", "pid=", "-o", "ppid=", "-o", "command=",
+            ])
             .output()
-            .ok()?;
+        {
+            Ok(out) => out,
+            Err(e) => {
+                log_wrapper_event(
+                    self.log_dir,
+                    &format!("orphan reaper: failed to invoke ps: {e}"),
+                );
+                return None;
+            }
+        };
         if !output.status.success() {
+            log_wrapper_event(
+                self.log_dir,
+                &format!(
+                    "orphan reaper: ps process listing exited with status {}",
+                    output.status
+                ),
+            );
             return None;
         }
-        let stdout = String::from_utf8(output.stdout).ok()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
         Some(parse_ps_table(&stdout))
     }
 
     fn inspect_pid(&self, pid: u32) -> Option<PsProcessInfo> {
-        let output = std::process::Command::new("ps")
-            .args(["-o", "uid=,ppid=,stat=,comm=", "-p", &pid.to_string()])
-            .output()
-            .ok()?;
-        if !output.status.success() {
+        let info = self.inspect_pid_ps(pid)?;
+
+        #[cfg(target_os = "linux")]
+        if is_linux_protected_process(pid) {
             return None;
         }
-        let stdout = String::from_utf8(output.stdout).ok()?;
-        parse_ps_verify_output(&stdout)
+
+        Some(info)
     }
 
     fn send_sigterm(&self, pid: u32) -> bool {
@@ -497,6 +720,7 @@ pub(super) fn reap_orphan_freenet_processes(
     let self_uid = unsafe { libc::getuid() };
     let self_pid = std::process::id();
     let ops = UnixOrphanReapOps {
+        log_dir,
         #[cfg(target_os = "macos")]
         quic_stop_note: log_dir.join(freenet::QUIC_BREAKER_STOP_NOTE_FILE),
         should_abort,
@@ -555,8 +779,10 @@ fn reap_stale_freenet_processes_escalating(log_dir: &Path) -> usize {
 ///      stale orphan never runs — so an already-wedged install never adopts the
 ///      fix on its own. Idempotent on a healthy install.
 ///   2. Stop the managed service so launchd/systemd releases its child cleanly.
-///   3. Reap stale orphaned `freenet network` processes (PPID=1, holding the
-///      port on an old binary), escalating SIGTERM -> SIGKILL for holdouts.
+///   3. Reap stale orphaned default-instance `freenet`/`freenet-bin network`
+///      processes (PPID=1, sparing custom-flag instances and, on Linux, live
+///      systemd `MainPID` services and custom-env nodes), escalating
+///      SIGTERM -> SIGKILL for holdouts.
 ///   4. Start the service so the freshly-templated wrapper launches on a clean
 ///      port.
 ///
