@@ -12,8 +12,6 @@ use axum::extract::ConnectInfo;
 use axum::http::Extensions;
 use axum::http::request::Parts;
 
-use super::types::{ConnectionScope, is_loopback_source};
-
 /// The connection a client API request arrived on, as the transport recorded
 /// it.
 ///
@@ -23,8 +21,14 @@ use super::types::{ConnectionScope, is_loopback_source};
 /// installs the peer address for every connection, so it is absent only in
 /// test routers built without it. Every check on a peer treats an absent one
 /// as failing (it cannot be proven local).
+///
+/// The representation is private, so outside tests a peer can only come from
+/// the request: a handler cannot make one up from a header or a constant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClientPeer {
+pub(crate) struct ClientPeer(Transport);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Transport {
     /// A TCP connection, with the peer address the kernel recorded when it
     /// accepted the socket. Nothing off-host can forge a loopback address here.
     Tcp(SocketAddr),
@@ -36,7 +40,13 @@ impl ClientPeer {
     pub(crate) fn from_extensions(extensions: &Extensions) -> Option<Self> {
         extensions
             .get::<ConnectInfo<SocketAddr>>()
-            .map(|ConnectInfo(addr)| ClientPeer::Tcp(*addr))
+            .map(|ConnectInfo(addr)| Self(Transport::Tcp(*addr)))
+    }
+
+    /// A TCP peer at `addr`, for tests that call a gate directly.
+    #[cfg(test)]
+    pub(crate) const fn tcp(addr: SocketAddr) -> Self {
+        Self(Transport::Tcp(addr))
     }
 
     /// Whether the connection was made from this host: a loopback TCP peer
@@ -45,28 +55,52 @@ impl ClientPeer {
     ///
     /// This proves the host, not the user: another local account, a confined
     /// app that can open a localhost socket, and a reverse proxy on this host
-    /// are all the same host. See [`ConnectionScope::from_peer`].
+    /// are all the same host. See
+    /// [`ConnectionScope::from_peer`](super::types::ConnectionScope::from_peer).
     pub(crate) fn is_same_host(&self) -> bool {
-        match self {
-            ClientPeer::Tcp(addr) => is_loopback_source(addr.ip()),
+        match self.0 {
+            Transport::Tcp(addr) => is_loopback_source(addr.ip()),
         }
     }
 
-    /// The peer's IP address, for checks and limits that are about network
-    /// addresses (source CIDR allow-lists, the hosted per-source cap).
+    /// The peer's socket address, for logs.
+    pub(crate) fn socket_addr(&self) -> Option<SocketAddr> {
+        match self.0 {
+            Transport::Tcp(addr) => Some(addr),
+        }
+    }
+
+    /// The peer's IP address, for logs and for limits keyed by network address
+    /// (the hosted per-source cap).
+    ///
+    /// The source CIDR allow-list is the deliberate exception: the
+    /// `private_network_filter` middleware in `server.rs` matches IP ranges on
+    /// every request, and reads `ConnectInfo<SocketAddr>` itself.
     pub(crate) fn ip(&self) -> Option<IpAddr> {
-        match self {
-            ClientPeer::Tcp(addr) => Some(addr.ip()),
-        }
+        self.socket_addr().map(|addr| addr.ip())
     }
+}
 
-    /// Where this connection reached the node from, for delegate attestation.
-    pub(crate) fn scope(&self) -> ConnectionScope {
-        if self.is_same_host() {
-            ConnectionScope::Local
-        } else {
-            ConnectionScope::Remote
-        }
+/// Whether a source IP is loopback (`127.0.0.0/8`, `::1`), after normalizing an
+/// IPv4-mapped IPv6 source (`::ffff:127.0.0.1`) from a dual-stack socket.
+///
+/// Private on purpose: [`ClientPeer::is_same_host`] is the only way to ask, so
+/// every decision that trusts a local connection (honoring a durable per-user
+/// token, attesting an application identity, the owner-only routes) shares this
+/// ONE definition. Two copies of "is this local" would be free to drift, and a
+/// normalization fixed in one (the IPv4-mapped case) would silently not reach
+/// the other.
+///
+/// Anything off-host cannot forge a loopback source (the kernel sets it from
+/// the accepted socket), so it is a sound, non-spoofable signal that the
+/// connection did not cross the network.
+fn is_loopback_source(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.is_loopback(),
+            None => v6.is_loopback(),
+        },
     }
 }
 
@@ -87,47 +121,80 @@ impl<S: Send + Sync> axum::extract::OptionalFromRequestParts<S> for ClientPeer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use axum::extract::OptionalFromRequestParts;
 
-    fn tcp(ip: IpAddr) -> ClientPeer {
-        ClientPeer::Tcp(SocketAddr::new(ip, 40000))
+    fn tcp(ip: &str) -> ClientPeer {
+        ClientPeer::tcp(SocketAddr::new(ip.parse().unwrap(), 40000))
     }
 
     #[test]
     fn same_host_is_loopback_including_ipv4_mapped() {
         for ip in [
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V4(Ipv4Addr::new(127, 4, 5, 6)),
-            IpAddr::V6(Ipv6Addr::LOCALHOST),
-            IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+            "127.0.0.1",
+            "127.4.5.6",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:127.4.5.6",
         ] {
             assert!(tcp(ip).is_same_host(), "{ip} is this host");
-            assert_eq!(tcp(ip).scope(), ConnectionScope::Local, "{ip}");
         }
         for ip in [
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
-            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            IpAddr::V6(Ipv4Addr::new(192, 168, 1, 50).to_ipv6_mapped()),
+            "0.0.0.0",
+            "192.168.1.50",
+            "8.8.8.8",
+            "::",
+            "::ffff:0.0.0.0",
+            "::ffff:192.168.1.50",
+            "::ffff:8.8.8.8",
+            // The deprecated IPv4-compatible form is not IPv4-mapped, and no
+            // socket reports a loopback peer this way.
+            "::127.0.0.1",
+            "fe80::1",
+            "fc00::1",
+            "2001:db8::1",
         ] {
             assert!(!tcp(ip).is_same_host(), "{ip} is not this host");
-            assert_eq!(tcp(ip).scope(), ConnectionScope::Remote, "{ip}");
+        }
+    }
+
+    /// The address is reported exactly as the transport recorded it, with no
+    /// IPv4-mapped normalization: logs and the per-source cap get what they
+    /// got when they read `ConnectInfo` themselves.
+    #[test]
+    fn addresses_are_reported_as_recorded() {
+        for addr in ["203.0.113.7:443", "[::ffff:127.0.0.1]:5000", "[::1]:1"] {
+            let addr: SocketAddr = addr.parse().unwrap();
+            let peer = ClientPeer::tcp(addr);
+            assert_eq!(peer.socket_addr(), Some(addr));
+            assert_eq!(peer.ip(), Some(addr.ip()));
         }
     }
 
     /// The peer comes only from the connect-info extension the serve path
-    /// installs; a request without one has no peer, so every check on it
-    /// fails closed.
-    #[test]
-    fn peer_is_read_from_connect_info_only() {
+    /// installs, by either way of reading it. A request without one has no
+    /// peer (and the extractor does not reject it), so every check on it fails
+    /// closed. A bare `ClientPeer` extension is not a source.
+    #[tokio::test]
+    async fn peer_is_read_from_connect_info_only() {
+        async fn read(extensions: Extensions) -> Option<ClientPeer> {
+            let (mut parts, ()) = axum::http::Request::new(()).into_parts();
+            parts.extensions = extensions;
+            let Ok(extracted) =
+                <ClientPeer as OptionalFromRequestParts<()>>::from_request_parts(&mut parts, &())
+                    .await;
+            assert_eq!(extracted, ClientPeer::from_extensions(&parts.extensions));
+            extracted
+        }
+
+        assert_eq!(read(Extensions::new()).await, None);
+
         let mut ext = Extensions::new();
-        assert_eq!(ClientPeer::from_extensions(&ext), None);
-        assert_eq!(ConnectionScope::from_peer(None), ConnectionScope::Remote);
+        ext.insert(tcp("127.0.0.1"));
+        assert_eq!(read(ext).await, None);
+
         let addr = SocketAddr::from(([127, 0, 0, 1], 5000));
+        let mut ext = Extensions::new();
         ext.insert(ConnectInfo(addr));
-        assert_eq!(
-            ClientPeer::from_extensions(&ext),
-            Some(ClientPeer::Tcp(addr))
-        );
+        assert_eq!(read(ext).await, Some(ClientPeer::tcp(addr)));
     }
 }

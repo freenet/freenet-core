@@ -546,7 +546,7 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
     fn tcp(ip: IpAddr) -> ClientPeer {
-        ClientPeer::Tcp(SocketAddr::new(ip, 40000))
+        ClientPeer::tcp(SocketAddr::new(ip, 40000))
     }
 
     fn valid_key() -> String {

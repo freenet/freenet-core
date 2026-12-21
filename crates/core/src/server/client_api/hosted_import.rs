@@ -341,10 +341,9 @@ fn parse_key_kind(headers: &HeaderMap) -> Result<BundleKeyKind, (StatusCode, &'s
 /// this node's Local scope, live.
 ///
 /// Takes the whole `Request` (rather than typed extractors) so it can read the
-/// `ConnectInfo<SocketAddr>` source and the host/CIDR/origin-contract extensions
-/// from `extensions()` directly — the same approach the export handler uses, and
-/// necessary because this crate builds `axum` without the `ConnectInfo`
-/// extractor feature. The body is read AFTER the gate + readiness checks so an
+/// [`ClientPeer`] and the host/CIDR/origin-contract extensions from
+/// `extensions()` directly, the same approach the export handler uses. The body
+/// is read AFTER the gate + readiness checks so an
 /// unauthorized or not-ready request never makes the node buffer a large bundle.
 async fn import_handler(req: axum::extract::Request) -> Response {
     if let Some(refused) = refuse_on_hosted_node(req.extensions()) {
@@ -589,13 +588,13 @@ mod tests {
         }
     }
 
-    const LOOPBACK: Option<ClientPeer> = Some(ClientPeer::Tcp(SocketAddr::new(
+    const LOOPBACK: Option<ClientPeer> = Some(ClientPeer::tcp(SocketAddr::new(
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         40000,
     )));
 
     fn tcp(ip: IpAddr) -> ClientPeer {
-        ClientPeer::Tcp(SocketAddr::new(ip, 40000))
+        ClientPeer::tcp(SocketAddr::new(ip, 40000))
     }
     const LOCAL_ORIGIN: &str = "http://127.0.0.1:50509";
 

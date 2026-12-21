@@ -3724,7 +3724,6 @@ mod tests {
 
     // ---- refuse-plaintext-token secure-connection gate (#4381) ----
 
-    use crate::client_events::types::is_loopback_source;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     const LOOPBACK_V4: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST); // 127.0.0.1
@@ -3735,27 +3734,24 @@ mod tests {
 
     /// A TCP peer at `ip`, as the serve path records it.
     fn peer_at(ip: IpAddr) -> ClientPeer {
-        ClientPeer::Tcp(std::net::SocketAddr::new(ip, 40000))
+        ClientPeer::tcp(std::net::SocketAddr::new(ip, 40000))
     }
 
-    /// `is_loopback_source` accepts loopback v4/v6 and v4-mapped-v6 loopback,
+    /// `ClientPeer::is_same_host` accepts loopback v4/v6 and v4-mapped-v6 loopback,
     /// and rejects everything else — including a private-but-not-loopback LAN IP
     /// (loopback, not "private", is the trust anchor for the token gate).
     #[test]
     fn loopback_source_detection() {
-        assert!(is_loopback_source(LOOPBACK_V4));
-        assert!(is_loopback_source(LOOPBACK_V4_ALT));
-        assert!(is_loopback_source(LOOPBACK_V6));
+        let same_host = |ip| peer_at(ip).is_same_host();
+        assert!(same_host(LOOPBACK_V4));
+        assert!(same_host(LOOPBACK_V4_ALT));
+        assert!(same_host(LOOPBACK_V6));
         // ::ffff:127.0.0.1 (IPv4-mapped loopback from a dual-stack socket).
-        assert!(is_loopback_source(
-            "::ffff:127.0.0.1".parse::<IpAddr>().unwrap()
-        ));
-        assert!(!is_loopback_source(PUBLIC_V4));
-        assert!(!is_loopback_source(LAN_V4));
+        assert!(same_host("::ffff:127.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(!same_host(PUBLIC_V4));
+        assert!(!same_host(LAN_V4));
         // ::ffff:8.8.8.8 (mapped public) must not be treated as loopback.
-        assert!(!is_loopback_source(
-            "::ffff:8.8.8.8".parse::<IpAddr>().unwrap()
-        ));
+        assert!(!same_host("::ffff:8.8.8.8".parse::<IpAddr>().unwrap()));
     }
 
     /// Flag OFF: the gate is inert. A presented token over ANY source/XFP
@@ -4246,6 +4242,65 @@ mod tests {
             assert!(
                 response.text().await.unwrap().contains("Get Freenet"),
                 "{path}: the busy page"
+            );
+        }
+    }
+
+    /// GHSA-824h-7x5x-wfmf: the scope `connection_info` attaches to a request
+    /// follows the transport's peer address, through the real middleware. It is
+    /// what the upgrade path carries into the connection, so a wrong or
+    /// constant value here would attest an off-host client.
+    ///
+    /// Forwarding headers naming loopback must not make a remote peer local.
+    ///
+    /// FALSIFY: in `connection_info`, replace `ConnectionScope::from_peer(peer)`
+    /// with `ConnectionScope::Local` (the remote and missing arms fail) or with
+    /// `ConnectionScope::Remote` (the loopback arms fail).
+    #[tokio::test]
+    async fn middleware_attaches_the_scope_of_the_transport_peer() {
+        use axum::{Extension, Router, body::Body, http::Request, routing::get};
+        use std::net::SocketAddr;
+        use tower::ServiceExt;
+
+        async fn scope(Extension(scope): Extension<ConnectionScope>) -> String {
+            format!("{scope:?}")
+        }
+
+        for (peer, expected) in [
+            (Some("127.0.0.1:40000"), ConnectionScope::Local),
+            (Some("[::1]:40000"), ConnectionScope::Local),
+            (Some("[::ffff:127.0.0.1]:40000"), ConnectionScope::Local),
+            (Some("203.0.113.7:40000"), ConnectionScope::Remote),
+            (Some("192.168.1.50:40000"), ConnectionScope::Remote),
+            (Some("[::ffff:192.168.1.50]:40000"), ConnectionScope::Remote),
+            (None, ConnectionScope::Remote),
+        ] {
+            let router = Router::new()
+                .route("/", get(scope))
+                .layer(axum::middleware::from_fn(connection_info))
+                .layer(Extension(crate::server::HostedMode(false)))
+                .layer(Extension(crate::server::AllowedHosts::default()))
+                .layer(Extension(crate::server::AllowedSourceCidrs::default()));
+            let mut req = Request::builder()
+                .uri("/")
+                .header("x-forwarded-for", "127.0.0.1")
+                .header("x-freenet-client-ip", "127.0.0.1");
+            if let Some(peer) = peer {
+                let addr: SocketAddr = peer.parse().unwrap();
+                req = req.extension(axum::extract::ConnectInfo(addr));
+            }
+            let resp = router
+                .oneshot(req.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), axum::http::StatusCode::OK, "{peer:?}");
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&body),
+                format!("{expected:?}"),
+                "{peer:?}"
             );
         }
     }
@@ -7929,6 +7984,31 @@ mod tests {
         }
     }
 
+    /// The body of the column-0 free function starting with `signature`, for
+    /// source-scrape pins. Panics rather than widening if the function moved,
+    /// so a pin cannot match its own text further down this file. Same rules as
+    /// `fn_body` in `commands::auto_update`, which is in the binary crate.
+    fn fn_body<'a>(src: &'a str, signature: &str) -> &'a str {
+        let at = src
+            .find(&format!("\n{signature}"))
+            .unwrap_or_else(|| panic!("no column-0 definition of `{signature}`"));
+        let tests_at = src
+            .find("\n#[cfg(test)]\nmod ")
+            .expect("test module not located, so this guard cannot verify anything");
+        assert!(
+            at < tests_at,
+            "`{signature}` matched inside the test module"
+        );
+        let (body, _) = src[at + 1 + signature.len()..]
+            .split_once("\n}\n")
+            .unwrap_or_else(|| panic!("could not locate the end of `{signature}`"));
+        assert!(
+            !body.contains("\n#[cfg(test)]\nmod "),
+            "the region for `{signature}` escaped into the test module"
+        );
+        body
+    }
+
     /// GHSA-824h-7x5x-wfmf: the connection's scope must be captured in
     /// `connection_info`, from the kernel-observed peer address.
     ///
@@ -7940,26 +8020,12 @@ mod tests {
     /// introduced. Pin the placement and the input.
     #[test]
     fn connection_scope_is_classified_in_connection_info_from_the_peer_address() {
-        let src = include_str!("websocket.rs");
-        let body = src
-            .split("async fn connection_info(")
-            .nth(1)
-            .expect("connection_info must exist");
-        let body = body
-            .split("\nasync fn websocket_commands(")
-            .next()
-            .unwrap_or(body);
-        // Bound defensively in case the neighbouring fn is renamed.
-        let body = body
-            .split("\n#[allow(clippy::too_many_arguments)]")
-            .next()
-            .unwrap_or(body);
-        // Code lines only: a commented-out call must not satisfy the pin.
-        let body: String = body
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n");
+        // Bounded to the function, and code only: a commented-out call must not
+        // satisfy the pin.
+        let body = crate::contract::source_pin_util::strip_comments(fn_body(
+            include_str!("websocket.rs"),
+            "async fn connection_info(",
+        ));
 
         assert!(
             body.contains("let connection_scope = ConnectionScope::from_peer(peer);"),

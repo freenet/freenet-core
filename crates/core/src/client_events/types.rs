@@ -189,7 +189,7 @@ impl ConnectionScope {
         matches!(self, Self::Local)
     }
 
-    /// Classify a connection from its peer ([`ClientPeer::scope`]).
+    /// Classify a connection from its peer ([`ClientPeer::is_same_host`]).
     ///
     /// # Security scope — read before relying on this
     ///
@@ -209,35 +209,12 @@ impl ConnectionScope {
     /// that omit it) is `Remote`: we cannot prove loopback, so we must not
     /// attest.
     ///
-    /// [`ClientPeer::scope`]: super::client_peer::ClientPeer::scope
+    /// [`ClientPeer::is_same_host`]: super::client_peer::ClientPeer::is_same_host
     pub(crate) fn from_peer(peer: Option<super::client_peer::ClientPeer>) -> Self {
         match peer {
-            Some(peer) => peer.scope(),
-            None => Self::Remote,
+            Some(peer) if peer.is_same_host() => Self::Local,
+            Some(_) | None => Self::Remote,
         }
-    }
-}
-
-/// Whether a source IP is loopback (`127.0.0.0/8`, `::1`), after normalizing an
-/// IPv4-mapped IPv6 source (`::ffff:127.0.0.1`) from a dual-stack socket.
-///
-/// Loopback is the trust anchor for two distinct per-connection decisions —
-/// honoring a durable per-user token (`decide_user_token` (`client_events::websocket`))
-/// and attesting an application identity ([`ConnectionScope::from_peer`]).
-/// Both live on this ONE definition on purpose: two copies of "is this local"
-/// would be free to drift, and a normalization fixed in one (the IPv4-mapped
-/// case) would silently not reach the other.
-///
-/// Anything off-host cannot forge a loopback source — the kernel sets it from
-/// the accepted socket (`ConnectInfo<SocketAddr>`) — so it is a sound,
-/// non-spoofable signal that the connection did not cross the network.
-pub(crate) fn is_loopback_source(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => v4.is_loopback(),
-        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => v4.is_loopback(),
-            None => v6.is_loopback(),
-        },
     }
 }
 
@@ -328,7 +305,7 @@ mod connection_scope_tests {
     use std::net::IpAddr;
 
     fn tcp(ip: IpAddr) -> ClientPeer {
-        ClientPeer::Tcp(std::net::SocketAddr::new(ip, 40000))
+        ClientPeer::tcp(std::net::SocketAddr::new(ip, 40000))
     }
 
     /// GHSA-824h-7x5x-wfmf: the whole gate rests on this classification, so it

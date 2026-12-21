@@ -231,11 +231,10 @@ pub(crate) fn export_rate_limited(
 /// `GET /v{1,2}/hosted/export` — export this hosted user's per-user delegate
 /// secrets as an encrypted bundle download.
 ///
-/// Takes the whole `Request` (rather than typed `Extension`/`ConnectInfo`
-/// extractors) so it can read `HostedMode` and the `ConnectInfo<SocketAddr>`
-/// source from `extensions()` directly — the same approach `connection_info`
-/// uses, and necessary because this crate builds `axum` without the feature
-/// that provides the `ConnectInfo` extractor.
+/// Takes the whole `Request` (rather than typed extractors) so it can read
+/// `HostedMode` and the [`ClientPeer`] from `extensions()` directly, the same
+/// approach `connection_info` uses: a router composed without them reaches the
+/// gate, which fails closed, instead of rejecting the request earlier.
 ///
 /// PERFORMANCE / DoS (#4381 P5): the export is bounded (per-user secret-count /
 /// byte cap, returned here as 413) AND runs OFF the contract-handling loop on a
@@ -421,7 +420,6 @@ pub(crate) async fn run_export(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client_events::types::is_loopback_source;
     use axum::http::HeaderValue;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -436,13 +434,13 @@ mod tests {
         h
     }
 
-    const LOOPBACK: Option<ClientPeer> = Some(ClientPeer::Tcp(std::net::SocketAddr::new(
+    const LOOPBACK: Option<ClientPeer> = Some(ClientPeer::tcp(std::net::SocketAddr::new(
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         40000,
     )));
 
     fn tcp(ip: IpAddr) -> ClientPeer {
-        ClientPeer::Tcp(std::net::SocketAddr::new(ip, 40000))
+        ClientPeer::tcp(std::net::SocketAddr::new(ip, 40000))
     }
 
     #[test]
@@ -511,7 +509,7 @@ mod tests {
         let headers = headers_with(Some("tok-abc"), Some("https"));
         let addr = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
         let mapped = Some(tcp(addr));
-        assert!(is_loopback_source(addr));
+        assert!(tcp(addr).is_same_host());
         let (_, token) =
             export_user_context_or_reject(&headers, mapped, true).expect("mapped loopback honored");
         assert_eq!(token, b"tok-abc");

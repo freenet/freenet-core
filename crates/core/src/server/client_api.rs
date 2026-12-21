@@ -812,7 +812,7 @@ async fn render_shell_response(
         // raw path or the token itself).
         tracing::info!(
             contract_id = %instance_id,
-            peer_addr = ?peer.map(|ClientPeer::Tcp(addr)| addr),
+            peer_addr = ?peer.and_then(|p| p.socket_addr()),
             api_version = %api_version.prefix(),
             custom_domain = custom_domain.map(|c| c.host.as_str()),
             "Issued app-identity auth token for a contract shell page"
@@ -2718,7 +2718,7 @@ mod tests {
             // As the TLS proxy delivers it: from loopback, naming the client.
             let peer = client_ip.map(|ip| {
                 headers.insert(hosted_admission::CLIENT_IP_HEADER, ip.parse().unwrap());
-                ClientPeer::Tcp(std::net::SocketAddr::from(([127, 0, 0, 1], 40000)))
+                ClientPeer::tcp(std::net::SocketAddr::from(([127, 0, 0, 1], 40000)))
             });
             // What a browser sends: the shell is a document, the app frame an
             // iframe; an asset fetch is left without the header.
@@ -2987,6 +2987,88 @@ mod tests {
             run(Load::Root, true, &full, cookie(&mine)).await,
             Outcome::Busy(_)
         ));
+    }
+
+    /// The served v1 and v2 shell routes hand the transport's peer to the page
+    /// gate (#5773): behind the TLS proxy, a visitor at an address holding its
+    /// share of active users gets the busy page, and one at another address
+    /// reaches the node. The test above calls the handlers directly, so it
+    /// cannot see a route that drops the peer.
+    ///
+    /// FALSIFY: pass `None` for the peer in any of `web_home_v1`,
+    /// `web_subpages_v1`, `web_home_v2` or `web_subpages_v2` (that route is
+    /// named in the failure).
+    #[tokio::test]
+    async fn shell_routes_pass_the_peer_to_the_per_address_page_gate() {
+        use tower::ServiceExt;
+
+        let shared = hosted_admission::HostedAdmission::new(40).unwrap(); // share 4
+        let _office: Vec<_> = (1..=4u8)
+            .map(|n| {
+                shared
+                    .admit_connection(
+                        crate::wasm_runtime::UserId::new([n; 32]),
+                        Some("203.0.113.1".parse().unwrap()),
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let key = valid_contract_key_b58();
+
+        let mut wrong = Vec::new();
+        for uri in [
+            format!("/v1/contract/web/{key}/"),
+            format!("/v1/contract/web/{key}/page2"),
+            format!("/v2/contract/web/{key}/"),
+            format!("/v2/contract/web/{key}/page2"),
+        ] {
+            for (client_ip, busy_expected) in [("203.0.113.1", true), ("203.0.113.2", false)] {
+                let (tx, mut rx) = mpsc::channel(4);
+                let router = Router::new()
+                    .merge(v1::routes(localhost_config()))
+                    .merge(v2::routes(localhost_config()))
+                    .layer(Extension(HttpClientApiRequest::from_sender(tx)))
+                    .layer(Extension(crate::server::HostedMode(true)))
+                    .layer(Extension(shared.clone()));
+                let req = axum::http::Request::builder()
+                    .uri(&uri)
+                    .header(axum::http::header::HOST, "127.0.0.1:7509")
+                    .header("sec-fetch-dest", "document")
+                    .header(hosted_admission::CLIENT_IP_HEADER, client_ip)
+                    .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                        [127, 0, 0, 1],
+                        40000,
+                    ))))
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                let mut call = tokio::spawn(router.oneshot(req));
+                // Biased as above: a finished call also closes `rx`.
+                let busy = tokio::select! {
+                    biased;
+                    done = &mut call => {
+                        let status = done.unwrap().unwrap().status();
+                        assert_eq!(
+                            status,
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            "{uri} from {client_ip}"
+                        );
+                        true
+                    }
+                    reached = rx.recv() => {
+                        assert!(reached.is_some(), "{uri} from {client_ip}");
+                        call.abort();
+                        false
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
+                        panic!("{uri} from {client_ip}: neither a response nor a node request")
+                    }
+                };
+                if busy != busy_expected {
+                    wrong.push(format!("{uri} from {client_ip}: busy page = {busy}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// `request_host_trusted` applies the node's Host allowlist, and with no
