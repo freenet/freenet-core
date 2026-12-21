@@ -865,9 +865,10 @@ let peers = connection_manager.k_closest_potentially_hosting(
     &visited_peers,  // Skip already visited
 );
 
-// Keyward-descent selection (used by SUBSCRIBE/UPDATE): keeps strictly-closer
-// candidates whenever any exist so router scores on farther peers never route
-// away from the key (#6841).
+// Keyward-descent selection for SUBSCRIBE (pass `own_loc = None` for pure
+// router-ranked selection on GET): narrows candidates to addressed, strictly-closer
+// peers whenever any exist so router scores on farther peers never route away
+// from the key (#6841).
 let peers = ring.descended_k_closest_potentially_hosting(
     DecisionLog::Unlogged,
     &contract_id,
@@ -875,11 +876,24 @@ let peers = ring.descended_k_closest_potentially_hosting(
     max_breadth,
     own_loc,
 );
+
+// Single-hop keyward-descent selection for PUT (`is_put = true`) and UPDATE
+// (`is_put = false`): overrides a non-closer router pick with the best
+// strictly-closer peer when one exists (UPDATE unlinked forwards also use
+// `ring.strictly_closer_update_target` and `ring.most_keyward_routable_hosting_neighbor`).
+let selection = ring.descended_closest_potentially_hosting(
+    DecisionLog::Unlogged,
+    &contract_key,
+    &skip_list,
+    own_loc,
+    is_put,
+);
 ```
 Use `ring.has_strictly_closer_routable_peer` before deferring an unlinked local
 SUBSCRIBE hit so deferral matches the routable address check, and exclude
 `ring.downstream_subscriber_peers_by_id` when `most_keyward_routable_hosting_neighbor`
-selects a renewal `first_hop` so a host never renews through its own downstream.
+selects a renewal `first_hop` so a host never renews directly through one of its
+own direct downstream subscribers.
 
 ### Location Distance
 

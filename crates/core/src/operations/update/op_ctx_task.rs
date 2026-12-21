@@ -259,6 +259,7 @@ async fn drive_client_update(
                 &key,
                 [sender_addr].as_slice(),
                 own_loc,
+                false,
             )
             .map(|sel| sel.peer);
         let ring_is_closer = ring_selection.as_ref().is_some_and(|peer| {
@@ -270,7 +271,7 @@ async fn drive_client_update(
                 )
             })
         });
-        if ring_is_closer {
+        let selected = if ring_is_closer {
             ring_selection
         } else if let Some(proximity_neighbor) = fallback_proximity {
             tracing::debug!(
@@ -282,7 +283,7 @@ async fn drive_client_update(
             Some(proximity_neighbor)
         } else {
             ring_selection
-        }
+        };
         // Bootstrap fallback (#4361 / #4365): with an empty ring there
         // is no routing candidate, so route the UPDATE via a configured
         // gateway instead of handling it locally. In the hosting case
@@ -294,7 +295,7 @@ async fn drive_client_update(
         // in the connection manager, which a node with an empty ring
         // usually lacks. Still better than the flat NoHostingPeers a
         // fresh node would otherwise hit.
-        .or_else(|| {
+        selected.or_else(|| {
             bootstrap_gateway_target(op_manager, |addr| addr == sender_addr).map(
                 |(gateway, gateway_addr)| {
                     tracing::info!(
@@ -1585,6 +1586,7 @@ async fn drive_relay_request_update(
             &key,
             skip_list.as_slice(),
             own_loc,
+            false,
         )
         .map(|sel| sel.peer);
 
@@ -3587,6 +3589,10 @@ fn is_unlinked_relayed_update_host(
 
 /// Builds the outbound `RequestUpdate` message and logs telemetry for a
 /// relayed UPDATE forward target.
+///
+/// Always emits non-streaming `UpdateMsg::RequestUpdate` regardless of
+/// payload size; size-based upgrade to `RequestUpdateStreaming` on relay
+/// forward is deferred to a separate change.
 async fn prepare_relayed_update_forward(
     op_manager: &OpManager,
     incoming_tx: &Transaction,
@@ -11879,6 +11885,35 @@ mod relay_request_loop_tests {
                     is_response: false,
                 },
             );
+            let far_pkl2 = op_manager2
+                .ring
+                .connection_manager
+                .get_peer_by_addr(farther_cohost)
+                .unwrap();
+            let closer_pkl2 = op_manager2
+                .ring
+                .connection_manager
+                .get_peer_by_addr(ring_closer)
+                .unwrap();
+            crate::operations::test_utils::warm_router_to_prefer_farther_peer(
+                &op_manager2.ring,
+                contract,
+                &far_pkl2,
+                &[&closer_pkl2],
+                crate::node::network_status::OpType::Get,
+            );
+            assert_eq!(
+                op_manager2
+                    .ring
+                    .closest_potentially_hosting(
+                        crate::router::dataset::DecisionLog::Unlogged,
+                        &key,
+                        [].as_slice(),
+                    )
+                    .and_then(|p| p.socket_addr()),
+                Some(farther_cohost),
+                "precondition: without keyward descent, router prefers the warmed farther peer"
+            );
 
             let outcome2 = drive_client_update(
                 &op_manager2,
@@ -11894,6 +11929,128 @@ mod relay_request_loop_tests {
                 sent2.lock().as_slice(),
                 &[(Some(ring_closer), merged.as_ref().to_vec())],
                 "client update must prefer a strictly-closer ring peer over a farther proximity co-host"
+            );
+
+            // Case 3: no strictly-closer ring peer and no strictly-closer co-host;
+            // client update must fall back to the farther non-transient co-host
+            // even when the router prefers another farther non-hosting peer.
+            let (op_manager3, rx3, _guards3) =
+                build_update_success_node("client-update-fallback-cohost-6841", merged.clone())
+                    .await;
+            let sent3 = capture_outbound_updates(rx3);
+            let farther_nonhost = pick_addr_with_dist(contract, 13, 33004, |d| d > own_dist * 1.3);
+            let nonhost_kp = crate::transport::TransportKeypair::new();
+            assert!(op_manager3.ring.connection_manager.add_connection(
+                crate::ring::Location::from_address(&farther_cohost),
+                farther_cohost,
+                far_kp.public().clone(),
+                false,
+            ));
+            assert!(op_manager3.ring.connection_manager.add_connection(
+                crate::ring::Location::from_address(&farther_nonhost),
+                farther_nonhost,
+                nonhost_kp.public().clone(),
+                false,
+            ));
+            op_manager3.neighbor_hosting.handle_message(
+                far_kp.public(),
+                crate::message::NeighborHostingMessage::HostingAnnounce {
+                    added: vec![*key.id()],
+                    removed: Vec::new(),
+                    is_response: false,
+                },
+            );
+            let far_cohost_pkl3 = op_manager3
+                .ring
+                .connection_manager
+                .get_peer_by_addr(farther_cohost)
+                .unwrap();
+            let nonhost_pkl3 = op_manager3
+                .ring
+                .connection_manager
+                .get_peer_by_addr(farther_nonhost)
+                .unwrap();
+            crate::operations::test_utils::warm_router_to_prefer_farther_peer(
+                &op_manager3.ring,
+                contract,
+                &nonhost_pkl3,
+                &[&far_cohost_pkl3],
+                crate::node::network_status::OpType::Get,
+            );
+            let outcome3 = drive_client_update(
+                &op_manager3,
+                Transaction::new::<UpdateMsg>(),
+                key,
+                UpdateData::State(State::from(vec![1u8; 8])),
+                RelatedContracts::default(),
+            )
+            .await
+            .expect("client update succeeds");
+            assert!(matches!(outcome3, DriverOutcome::Publish(Ok(_))));
+            assert_eq!(
+                sent3.lock().as_slice(),
+                &[(Some(farther_cohost), merged.as_ref().to_vec())],
+                "client update must fall back to a farther non-transient co-host when no peer is closer"
+            );
+
+            // Case 4: a transient co-host must be skipped in fallback selection
+            // in favor of a non-transient co-host.
+            let (op_manager4, rx4, _guards4) = build_update_success_node(
+                "client-update-skip-transient-cohost-6841",
+                merged.clone(),
+            )
+            .await;
+            let sent4 = capture_outbound_updates(rx4);
+            let transient_cohost = pick_addr_with_dist(contract, 14, 33005, |d| {
+                d > own_dist * 1.1 && d < own_dist * 1.3
+            });
+            let transient_kp = crate::transport::TransportKeypair::new();
+            assert!(op_manager4.ring.connection_manager.add_connection(
+                crate::ring::Location::from_address(&transient_cohost),
+                transient_cohost,
+                transient_kp.public().clone(),
+                false,
+            ));
+            assert!(op_manager4.ring.connection_manager.try_register_transient(
+                transient_cohost,
+                Some(crate::ring::Location::from_address(&transient_cohost)),
+            ));
+            assert!(op_manager4.ring.connection_manager.add_connection(
+                crate::ring::Location::from_address(&farther_cohost),
+                farther_cohost,
+                far_kp.public().clone(),
+                false,
+            ));
+            op_manager4.neighbor_hosting.handle_message(
+                transient_kp.public(),
+                crate::message::NeighborHostingMessage::HostingAnnounce {
+                    added: vec![*key.id()],
+                    removed: Vec::new(),
+                    is_response: false,
+                },
+            );
+            op_manager4.neighbor_hosting.handle_message(
+                far_kp.public(),
+                crate::message::NeighborHostingMessage::HostingAnnounce {
+                    added: vec![*key.id()],
+                    removed: Vec::new(),
+                    is_response: false,
+                },
+            );
+            let outcome4 = drive_client_update(
+                &op_manager4,
+                Transaction::new::<UpdateMsg>(),
+                key,
+                UpdateData::State(State::from(vec![1u8; 8])),
+                RelatedContracts::default(),
+            )
+            .await
+            .expect("client update succeeds");
+            assert!(matches!(outcome4, DriverOutcome::Publish(Ok(_))));
+            assert_eq!(
+                sent4.lock().as_slice(),
+                &[(Some(farther_cohost), merged.as_ref().to_vec())],
+                "client update fallback must skip transient co-hosts"
             );
         }
 
@@ -12152,9 +12309,10 @@ mod relay_request_loop_tests {
             }
         }
 
-        /// Negative-path coverage (#6841): `drive_relay_request_update` must
-        /// not forward keyward when the host is already subscribed upstream, has
-        /// a closer connected co-host, or has only farther / transient peers.
+        /// Negative-path coverage (#6841): neither `drive_relay_request_update`
+        /// nor `drive_relay_request_update_streaming` may forward keyward when
+        /// the host is already subscribed upstream, has a closer connected
+        /// co-host, or has only farther / transient peers.
         #[tokio::test(flavor = "current_thread", start_paused = true)]
         async fn drive_relay_request_update_skips_unlinked_forward_on_negative_conditions() {
             #[derive(Clone, Copy)]
@@ -12172,108 +12330,157 @@ mod relay_request_loop_tests {
             let contract = crate::ring::Location::from(&key);
             let merged = WrappedState::new(vec![0xDE; 24]);
 
-            for case in [
-                Case::Subscribed,
-                Case::CloserCohost,
-                Case::OnlyFartherPeer,
-                Case::TransientCloserPeer,
-            ] {
-                let id = match case {
-                    Case::Subscribed => "relay-update-neg-subscribed-6841",
-                    Case::CloserCohost => "relay-update-neg-cohost-6841",
-                    Case::OnlyFartherPeer => "relay-update-neg-farther-6841",
-                    Case::TransientCloserPeer => "relay-update-neg-transient-6841",
-                };
-                let (op_manager, rx, _guards) = build_update_success_node(id, merged.clone()).await;
-                let sent = capture_outbound_updates(rx);
-                let own_dist = op_manager
-                    .ring
-                    .connection_manager
-                    .own_location()
-                    .location()
-                    .unwrap()
-                    .distance(contract)
-                    .as_f64();
+            for is_streaming in [false, true] {
+                for case in [
+                    Case::Subscribed,
+                    Case::CloserCohost,
+                    Case::OnlyFartherPeer,
+                    Case::TransientCloserPeer,
+                ] {
+                    let base = match case {
+                        Case::Subscribed => "relay-update-neg-subscribed-6841",
+                        Case::CloserCohost => "relay-update-neg-cohost-6841",
+                        Case::OnlyFartherPeer => "relay-update-neg-farther-6841",
+                        Case::TransientCloserPeer => "relay-update-neg-transient-6841",
+                    };
+                    let id = if is_streaming {
+                        format!("{base}-stream")
+                    } else {
+                        base.to_string()
+                    };
+                    let (op_manager, rx, _guards) =
+                        build_update_success_node(&id, merged.clone()).await;
+                    let sent = capture_outbound_updates(rx);
+                    let own_dist = op_manager
+                        .ring
+                        .connection_manager
+                        .own_location()
+                        .location()
+                        .unwrap()
+                        .distance(contract)
+                        .as_f64();
 
-                let sender_addr = pick_addr_with_dist(contract, 25, 33301, |d| d < own_dist * 0.7);
-                let sender_kp = crate::transport::TransportKeypair::new();
-                assert!(op_manager.ring.connection_manager.add_connection(
-                    crate::ring::Location::from_address(&sender_addr),
-                    sender_addr,
-                    sender_kp.public().clone(),
-                    false,
-                ));
+                    let sender_addr =
+                        pick_addr_with_dist(contract, 25, 33301, |d| d < own_dist * 0.7);
+                    let sender_kp = crate::transport::TransportKeypair::new();
+                    assert!(op_manager.ring.connection_manager.add_connection(
+                        crate::ring::Location::from_address(&sender_addr),
+                        sender_addr,
+                        sender_kp.public().clone(),
+                        false,
+                    ));
 
-                match case {
-                    Case::Subscribed | Case::CloserCohost | Case::TransientCloserPeer => {
-                        let closer_addr =
-                            pick_addr_with_dist(contract, 26, 33302, |d| d < own_dist * 0.3);
-                        let closer_kp = crate::transport::TransportKeypair::new();
-                        assert!(op_manager.ring.connection_manager.add_connection(
-                            crate::ring::Location::from_address(&closer_addr),
-                            closer_addr,
-                            closer_kp.public().clone(),
-                            false,
-                        ));
-                        if matches!(case, Case::CloserCohost) {
-                            op_manager.neighbor_hosting.handle_message(
-                                closer_kp.public(),
-                                crate::message::NeighborHostingMessage::HostingAnnounce {
-                                    added: vec![*key.id()],
-                                    removed: Vec::new(),
-                                    is_response: false,
-                                },
-                            );
-                        } else if matches!(case, Case::TransientCloserPeer) {
-                            assert!(op_manager.ring.connection_manager.try_register_transient(
+                    match case {
+                        Case::Subscribed | Case::CloserCohost | Case::TransientCloserPeer => {
+                            let closer_addr =
+                                pick_addr_with_dist(contract, 26, 33302, |d| d < own_dist * 0.3);
+                            let closer_kp = crate::transport::TransportKeypair::new();
+                            assert!(op_manager.ring.connection_manager.add_connection(
+                                crate::ring::Location::from_address(&closer_addr),
                                 closer_addr,
-                                Some(crate::ring::Location::from_address(&closer_addr)),
+                                closer_kp.public().clone(),
+                                false,
+                            ));
+                            if matches!(case, Case::CloserCohost) {
+                                op_manager.neighbor_hosting.handle_message(
+                                    closer_kp.public(),
+                                    crate::message::NeighborHostingMessage::HostingAnnounce {
+                                        added: vec![*key.id()],
+                                        removed: Vec::new(),
+                                        is_response: false,
+                                    },
+                                );
+                            } else if matches!(case, Case::TransientCloserPeer) {
+                                assert!(op_manager.ring.connection_manager.try_register_transient(
+                                    closer_addr,
+                                    Some(crate::ring::Location::from_address(&closer_addr)),
+                                ));
+                            }
+                        }
+                        Case::OnlyFartherPeer => {
+                            let farther_addr =
+                                pick_addr_with_dist(contract, 26, 33302, |d| d > own_dist * 1.2);
+                            let farther_kp = crate::transport::TransportKeypair::new();
+                            assert!(op_manager.ring.connection_manager.add_connection(
+                                crate::ring::Location::from_address(&farther_addr),
+                                farther_addr,
+                                farther_kp.public().clone(),
+                                false,
                             ));
                         }
                     }
-                    Case::OnlyFartherPeer => {
-                        let farther_addr =
-                            pick_addr_with_dist(contract, 26, 33302, |d| d > own_dist * 1.2);
-                        let farther_kp = crate::transport::TransportKeypair::new();
-                        assert!(op_manager.ring.connection_manager.add_connection(
-                            crate::ring::Location::from_address(&farther_addr),
-                            farther_addr,
-                            farther_kp.public().clone(),
-                            false,
-                        ));
+
+                    op_manager.ring.host_contract(
+                        key,
+                        24,
+                        crate::ring::AccessType::Get,
+                        crate::ring::HostingCause::Other,
+                    );
+                    if matches!(case, Case::Subscribed) {
+                        let _ = op_manager.ring.subscribe(key);
                     }
+
+                    let tx = Transaction::new::<UpdateMsg>();
+                    if is_streaming {
+                        let payload = UpdateStreamingPayload {
+                            related_contracts: RelatedContracts::default(),
+                            value: merged.clone(),
+                        };
+                        let wire = bincode::DefaultOptions::new()
+                            .with_fixint_encoding()
+                            .reject_trailing_bytes()
+                            .serialize(&payload)
+                            .expect("serialize");
+                        let sid = crate::transport::peer_connection::StreamId::next();
+                        let handle =
+                            crate::transport::peer_connection::streaming::StreamHandle::new(
+                                sid,
+                                wire.len() as u64,
+                            );
+                        let chunk_size = crate::transport::peer_connection::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
+                        for (i, chunk) in wire.chunks(chunk_size).enumerate() {
+                            handle
+                                .push_fragment((i + 1) as u32, bytes::Bytes::copy_from_slice(chunk))
+                                .expect("push fragment");
+                        }
+                        op_manager.orphan_stream_registry().register_test_orphan(
+                            sender_addr,
+                            sid,
+                            handle,
+                        );
+                        start_relay_request_update_streaming(
+                            op_manager.clone(),
+                            tx,
+                            key,
+                            sid,
+                            wire.len() as u64,
+                            sender_addr,
+                        )
+                        .await
+                        .expect("streaming relay starts");
+                    } else {
+                        start_relay_request_update(
+                            op_manager.clone(),
+                            tx,
+                            key,
+                            RelatedContracts::default(),
+                            WrappedState::new(vec![0x01; 16]),
+                            sender_addr,
+                        )
+                        .await
+                        .expect("relay starts");
+                    }
+
+                    for _ in 0..30 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+
+                    assert!(
+                        sent.lock().is_empty(),
+                        "negative case {id} (streaming={is_streaming}) must not forward unlinked update: {:?}",
+                        *sent.lock()
+                    );
                 }
-
-                op_manager.ring.host_contract(
-                    key,
-                    24,
-                    crate::ring::AccessType::Get,
-                    crate::ring::HostingCause::Other,
-                );
-                if matches!(case, Case::Subscribed) {
-                    let _ = op_manager.ring.subscribe(key);
-                }
-
-                start_relay_request_update(
-                    op_manager.clone(),
-                    Transaction::new::<UpdateMsg>(),
-                    key,
-                    RelatedContracts::default(),
-                    WrappedState::new(vec![0x01; 16]),
-                    sender_addr,
-                )
-                .await
-                .expect("relay starts");
-
-                for _ in 0..30 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-
-                assert!(
-                    sent.lock().is_empty(),
-                    "negative case {id} must not forward unlinked update: {:?}",
-                    *sent.lock()
-                );
             }
         }
     }

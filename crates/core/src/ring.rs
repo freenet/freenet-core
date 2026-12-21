@@ -4772,20 +4772,27 @@ impl Ring {
         contract_key: &ContractKey,
         skip_list: impl Contains<std::net::SocketAddr>,
     ) -> Option<PeerKeyLocation> {
-        self.descended_closest_potentially_hosting(log_as, contract_key, skip_list, None)
+        let is_put = matches!(
+            log_as,
+            crate::router::dataset::DecisionLog::Joinable(crate::node::network_status::OpType::Put)
+        );
+        self.descended_closest_potentially_hosting(log_as, contract_key, skip_list, None, is_put)
             .map(|selection| selection.peer)
     }
 
-    /// [`Self::closest_potentially_hosting`] for a PUT relay hop, with the PUT
-    /// stop rule applied inside the selection.
+    /// [`Self::closest_potentially_hosting`] with optional keyward descent
+    /// narrowing (used by PUT and UPDATE; #6841).
     ///
-    /// `descended_own` is this node's location when the PUT chain descended to
-    /// it (see `put_descended_own_loc`), `None` otherwise. When it is set and
-    /// the router's cost-ranked pick over all candidates is not strictly closer
-    /// to the key than this node, the router ranks only the ready,
-    /// non-transient, non-skipped connected peers that are strictly closer, and
-    /// the selection returns its pick (`overridden`). With no such peer the
-    /// unrestricted pick is returned unchanged, and the caller stops the PUT.
+    /// `descended_own` is this node's location when keyward descent applies
+    /// (PUT after descending via `put_descended_own_loc`, or UPDATE), `None`
+    /// otherwise. When it is set and the router's cost-ranked pick over all
+    /// candidates is not strictly closer to the key than this node, the router
+    /// ranks only the ready, non-transient, non-skipped connected peers that
+    /// are strictly closer, and the selection returns its pick (`overridden`).
+    /// With no such peer the unrestricted pick is returned unchanged.
+    ///
+    /// `is_put` gates the test-only `put_cost_pick_hook` so UPDATE selections
+    /// passing `descended_own = Some(own)` never activate PUT test hooks.
     ///
     /// The selection the router records (the routing dataset's decision and the
     /// peer-selection counts) is the one returned, so the outcome of the
@@ -4797,10 +4804,11 @@ impl Ring {
         contract_key: &ContractKey,
         skip_list: impl Contains<std::net::SocketAddr>,
         descended_own: Option<Location>,
+        is_put: bool,
     ) -> Option<HopSelection> {
         let routes = matches!(log_as, crate::router::dataset::DecisionLog::Joinable(_));
-        // Test-only hook scope: PUT selections.
-        let is_put = descended_own.is_some()
+        // Test-only hook scope: PUT selections only.
+        let is_put = is_put
             || matches!(
                 log_as,
                 crate::router::dataset::DecisionLog::Joinable(
@@ -5027,6 +5035,7 @@ impl Ring {
             key,
             skip_list,
             Some(own),
+            false,
         )?;
         is_strictly_closer(sel.peer.location(), own, target_location).then_some(sel.peer)
     }
@@ -5072,7 +5081,14 @@ impl Ring {
             self.gather_k_closest_candidates(target_location, &skip_list);
 
         if let Some(own) = descended_own {
-            let narrowed = strictly_closer_candidates(&candidates, own, target_location);
+            // Require a socket address so narrowing aligns with
+            // `has_strictly_closer_routable_peer` and never leaves only
+            // addressless candidates when addressed closer peers exist.
+            let narrowed: Vec<PeerKeyLocation> =
+                strictly_closer_candidates(&candidates, own, target_location)
+                    .into_iter()
+                    .filter(|p| p.socket_addr().is_some())
+                    .collect();
             if !narrowed.is_empty() {
                 candidates = narrowed;
             }
@@ -8287,8 +8303,8 @@ fn hop_probe<'a>(
     router.select_k_best_peers_unrecorded(candidates.iter(), target, 1)
 }
 
-/// A PUT hop's next-hop selection: the peer, and whether the PUT stop rule
-/// replaced the router's unrestricted pick with a strictly-closer peer.
+/// A hop's next-hop selection (PUT or UPDATE): the peer, and whether keyward
+/// descent replaced the router's unrestricted pick with a strictly-closer peer.
 #[derive(Debug, Clone)]
 pub(crate) struct HopSelection {
     pub peer: PeerKeyLocation,
@@ -9119,7 +9135,8 @@ mod k_closest_source_tests {
         let body = extract_fn_body(src, "fn gather_k_closest_candidates(");
         assert!(
             body.contains("is_transient(addr)"),
-            "k_closest_potentially_hosting must call is_transient(addr) on each \
+            "gather_k_closest_candidates (backing descended_k_closest_potentially_hosting) \
+             must call is_transient(addr) on each \
              candidate connection. If the filter was deliberately removed, also \
              update .claude/rules/ring.md (which documents the filter rule) and \
              this test. Issue #4222 / #3570."
@@ -9141,7 +9158,8 @@ mod k_closest_source_tests {
         let body = extract_fn_body(src, "fn gather_k_closest_candidates(");
         assert!(
             body.contains("not_ready_fallback"),
-            "k_closest_potentially_hosting must keep the not-yet-ready peer \
+            "gather_k_closest_candidates (backing descended_k_closest_potentially_hosting) \
+             must keep the not-yet-ready peer \
              fallback so cold-start nodes don't fail every GET with EmptyRing."
         );
     }
@@ -12599,7 +12617,6 @@ mod most_keyward_tests {
 
 #[cfg(test)]
 mod descended_k_closest_behavior_tests {
-    use std::time::Duration;
 
     use freenet_stdlib::prelude::{CodeHash, ContractInstanceId, ContractKey};
 
@@ -12607,7 +12624,6 @@ mod descended_k_closest_behavior_tests {
     use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
     use crate::ring::Location;
     use crate::router::dataset::DecisionLog;
-    use crate::router::{RouteEvent, RouteOutcome};
     use crate::transport::TransportKeypair;
 
     use crate::operations::test_utils::pick_addr_with_dist;
@@ -12653,27 +12669,13 @@ mod descended_k_closest_behavior_tests {
 
         // Warm the router past the 50-event gate so the farther peer looks much
         // faster than the closer peer: without descent, k_closest ranks farther first.
-        {
-            let mut router = ring.router.write();
-            for _ in 0..55 {
-                router.add_event(RouteEvent {
-                    peer: farther.clone(),
-                    contract_location: contract,
-                    outcome: RouteOutcome::Success {
-                        time_to_response_start: Duration::from_millis(2),
-                        payload_size: 1024,
-                        payload_transfer_time: Duration::ZERO,
-                    },
-                    op_type: Some(OpType::Get),
-                });
-                router.add_event(RouteEvent {
-                    peer: closer.clone(),
-                    contract_location: contract,
-                    outcome: RouteOutcome::Failure,
-                    op_type: Some(OpType::Get),
-                });
-            }
-        }
+        crate::operations::test_utils::warm_router_to_prefer_farther_peer(
+            ring,
+            contract,
+            &farther,
+            &[&closer],
+            OpType::Get,
+        );
 
         let undescended =
             ring.k_closest_potentially_hosting(DecisionLog::Unlogged, key.id(), [].as_slice(), 2);
@@ -14650,8 +14652,14 @@ pub(crate) mod candidate_log_wiring_tests {
         let ranks_before = rank_total();
         let overridden = {
             let _log = dataset::force_candidate_log(recorder.clone(), 1.0);
-            ring.descended_closest_potentially_hosting(put_log, &key, none.as_slice(), Some(own))
-                .expect("a selection")
+            ring.descended_closest_potentially_hosting(
+                put_log,
+                &key,
+                none.as_slice(),
+                Some(own),
+                true,
+            )
+            .expect("a selection")
         };
         assert!(overridden.overridden, "the cost pick was not closer");
         assert_eq!(
@@ -14677,7 +14685,7 @@ pub(crate) mod candidate_log_wiring_tests {
 
         // Not descended: the cost pick is used as it is.
         let plain = ring
-            .descended_closest_potentially_hosting(put_log, &key, none.as_slice(), None)
+            .descended_closest_potentially_hosting(put_log, &key, none.as_slice(), None, true)
             .expect("a selection");
         assert!(!plain.overridden);
         assert_eq!(plain.peer, s4);
@@ -14691,6 +14699,7 @@ pub(crate) mod candidate_log_wiring_tests {
                 &key,
                 none.as_slice(),
                 Some(nearest_own),
+                true,
             )
             .expect("a selection");
         assert!(!stop.overridden);
@@ -14699,7 +14708,7 @@ pub(crate) mod candidate_log_wiring_tests {
         // A skipped peer is not a candidate for the override.
         let skip: Vec<SocketAddr> = [s0.socket_addr().unwrap(), s1.socket_addr().unwrap()].to_vec();
         let skipped = ring
-            .descended_closest_potentially_hosting(put_log, &key, skip.as_slice(), Some(own))
+            .descended_closest_potentially_hosting(put_log, &key, skip.as_slice(), Some(own), true)
             .expect("a selection");
         assert!(
             !skipped.overridden,

@@ -441,8 +441,10 @@ pub(super) enum InitialRequest {
 ///
 /// When `first_hop` is `Some(holder)`, the ring-selection block (branches 2–4)
 /// is bypassed entirely and `holder` is used as the target directly (a directed
-/// subscribe, e.g. driven by a received `SubscribeHint`). The peer-not-joined
-/// check still applies. There are no alternatives in this mode.
+/// subscribe, e.g. driven by a received `SubscribeHint` or a co-host renewal).
+/// The peer-not-joined check still applies. There are no pre-populated
+/// alternatives in this mode (the retry loop falls back to ring selection via
+/// `advance_to_next_peer` if `holder` fails).
 ///
 /// `log_as` says whether this selection is the one that routes, for the routing
 /// dataset: a pre-check whose network result is discarded passes `Unlogged`,
@@ -494,9 +496,9 @@ pub(super) async fn prepare_initial_request(
     // Set when the target is the bootstrap gateway of an empty ring (below).
     let mut via_bootstrap_gateway = false;
 
-    // Directed subscribe: a caller (e.g. a received SubscribeHint) named the
-    // first hop explicitly. Bypass ring selection and target `holder` directly,
-    // with no alternatives.
+    // Directed subscribe: a caller named the first hop explicitly.
+    // Bypass ring selection and target `holder` directly with no pre-populated
+    // alternatives (the retry loop falls back to ring selection if it fails).
     let (target, candidates): (PeerKeyLocation, Vec<PeerKeyLocation>) = if let Some(holder) =
         first_hop
     {
@@ -504,6 +506,7 @@ pub(super) async fn prepare_initial_request(
             tx = %id,
             contract = %instance_id,
             target = ?holder.socket_addr(),
+            is_renewal,
             phase = "directed_first_hop",
             "Using caller-supplied first hop for subscription (bypassing ring selection)"
         );
