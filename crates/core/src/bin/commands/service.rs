@@ -715,18 +715,9 @@ mod tests {
         );
     }
 
-    /// Regression guard for the ordering invariant the single-instance
-    /// guard depends on: `acquire_wrapper_single_instance_lock` MUST run
-    /// before `kill_stale_freenet_processes` in `run_wrapper` (#5132) — a
-    /// second wrapper has to detect the first one is still alive BEFORE
-    /// force-killing what it (wrongly) assumes are only stale orphans. This
-    /// is a call-order invariant inside one function, not something a
-    /// behavioral unit test can exercise, so pin it textually — mirrors the
-    /// `windows_first_run_wiring_is_present` source-scrape pattern above and
-    /// runs on every platform even though the guarded code is
-    /// macOS/Windows-only.
     /// Extract the body of a top-level function from `signature` to its
-    /// matching closing `}`, per `AGENTS.md` source-scrape hygiene.
+    /// matching closing `}`, skipping string and char literals, per `AGENTS.md`
+    /// source-scrape hygiene.
     fn fn_body<'a>(src: &'a str, signature: &str) -> &'a str {
         let start = src
             .find(signature)
@@ -736,10 +727,13 @@ mod tests {
             .find('{')
             .unwrap_or_else(|| panic!("missing opening brace for: {signature}"));
         let bytes = after_sig.as_bytes();
+        let slice = &bytes[open_rel..];
         let mut depth = 0usize;
         let mut in_str = false;
         let mut escape = false;
-        for (i, &b) in bytes[open_rel..].iter().enumerate() {
+        let mut i = 0usize;
+        while i < slice.len() {
+            let b = slice[i];
             if in_str {
                 if escape {
                     escape = false;
@@ -748,7 +742,20 @@ mod tests {
                 } else if b == b'"' {
                     in_str = false;
                 }
+                i += 1;
                 continue;
+            }
+            // Skip char literals like `'"'`, `'{'`, `'}'`, `'\''` (without
+            // confusing Rust lifetime tokens like `'a`).
+            if b == b'\'' {
+                if i + 3 < slice.len() && slice[i + 1] == b'\\' && slice[i + 3] == b'\'' {
+                    i += 4;
+                    continue;
+                }
+                if i + 2 < slice.len() && slice[i + 2] == b'\'' {
+                    i += 3;
+                    continue;
+                }
             }
             match b {
                 b'"' => in_str = true,
@@ -761,10 +768,17 @@ mod tests {
                 }
                 _ => {}
             }
+            i += 1;
         }
         panic!("unterminated function body for: {signature}");
     }
 
+    /// Regression pin for the ordering invariant the single-instance guard
+    /// depends on (#5132, #6097): `acquire_wrapper_single_instance_lock` MUST
+    /// run before `run_wrapper_loop` (and its startup `kill_stale_freenet_processes`),
+    /// and `drain_pre_spawn_tray_actions` must honor any buffered Quit/Stop click
+    /// before marking `WrapperStatus::Running` and spawning the node. Mirrors
+    /// `windows_first_run_wiring_is_present` and runs on every platform.
     #[test]
     fn wrapper_lock_is_acquired_before_killing_stale_processes() {
         let wrapper = include_str!("service/wrapper.rs");
@@ -798,6 +812,17 @@ mod tests {
             loop_kill_pos < loop_main_pos,
             "startup kill_stale_freenet_processes must run at the start of \
              run_wrapper_loop before the first node spawn"
+        );
+        let main_loop = &loop_body[loop_main_pos..];
+        let drain_pos = main_loop
+            .find("drain_pre_spawn_tray_actions(")
+            .expect("run_wrapper_loop main loop must drain pre-spawn tray actions");
+        let running_pos = main_loop
+            .find("WrapperStatus::Running")
+            .expect("run_wrapper_loop main loop must notify WrapperStatus::Running");
+        assert!(
+            drain_pos < running_pos,
+            "drain_pre_spawn_tray_actions must run before WrapperStatus::Running and node spawn"
         );
     }
 
@@ -5400,15 +5425,28 @@ echo "RC=$?"
         let tmp = tempfile::tempdir().unwrap();
         let (tx, rx) = mpsc::channel::<super::super::tray::TrayAction>();
         // Pre-load Quit so it's found on the first channel check
+        let pending = std::cell::RefCell::new(std::collections::VecDeque::new());
+        tx.send(super::super::tray::TrayAction::Stop).unwrap();
         tx.send(super::super::tray::TrayAction::Quit).unwrap();
 
         // Use a non-resolvable address to force the retry loop.
-        // The function should find the Quit action after the first sleep
-        // and return false without waiting for the full timeout.
-        let result = wait_for_network_ready_inner(tmp.path(), "nonexistent.invalid:1", Some(&rx));
+        // The function should find the Quit action after the first sleep,
+        // buffer the earlier Stop action, and return false promptly.
+        let result = wait_for_network_ready_inner(
+            tmp.path(),
+            "nonexistent.invalid:1",
+            Some((&rx, &pending)),
+        );
         assert!(
             !result,
             "Should return false when Quit is received during wait"
+        );
+        assert!(
+            matches!(
+                pending.borrow().front(),
+                Some(super::super::tray::TrayAction::Stop)
+            ),
+            "Non-Quit actions before Quit must be preserved in pending buffer"
         );
     }
 
@@ -6429,11 +6467,9 @@ malformed line without numbers
 
     #[test]
     fn linux_protection_decision_protects_env_systemd_and_fail_safe_errors_6097() {
-        let my_cg = "0::/user.slice/user-1000.slice/session-1.scope
-";
-        let other_cg = "0::/system.slice/freenet-hosted.service
-";
-        let clean_env = b"HOME=/home/ian PATH=/usr/bin ";
+        let my_cg = "0::/user.slice/user-1000.slice/session-1.scope\n";
+        let other_cg = "0::/system.slice/freenet-hosted.service\n";
+        let clean_env = b"HOME=/home/ian\0PATH=/usr/bin\0";
 
         // Unreadable environ -> fail safe (protected)
         assert!(linux_protection_decision(
@@ -6446,9 +6482,9 @@ malformed line without numbers
 
         // Custom env vars -> protected
         for env in [
-            b"WS_API_PORT=7510 ".as_slice(),
-            b"CONFIG_DIR=/var/lib/freenet-hosted ".as_slice(),
-            b"DATA_DIR=/srv/freenet/data ".as_slice(),
+            b"WS_API_PORT=7510\0".as_slice(),
+            b"CONFIG_DIR=/var/lib/freenet-hosted\0".as_slice(),
+            b"DATA_DIR=/srv/freenet/data\0".as_slice(),
         ] {
             assert!(linux_protection_decision(
                 1234,
@@ -6462,7 +6498,7 @@ malformed line without numbers
         // Empty custom env var -> NOT protected by env
         assert!(!linux_protection_decision(
             1234,
-            Some(b"WS_API_PORT= HOME=/home/ian "),
+            Some(b"WS_API_PORT=\0HOME=/home/ian\0"),
             Some(my_cg),
             my_cg,
             |_| unreachable!("same cgroup must not query systemctl")
@@ -6941,6 +6977,25 @@ malformed line without numbers
             "child did not reach ready handshake in time"
         );
 
+        // Negative real-OS comm guard check: `UnixOrphanReapOps::inspect_pid_ps`
+        // on our real `sleep` child must report a non-freenet `comm` so
+        // `is_freenet_comm` and `is_verified_live_orphan` reject it on real OS `ps`.
+        let real_ops = purge::UnixOrphanReapOps {
+            log_dir: tmp.path(),
+            #[cfg(target_os = "macos")]
+            quic_stop_note: tmp.path().join("stop.note"),
+            should_abort: &|| false,
+        };
+        let real_info = real_ops
+            .inspect_pid_ps(child_pid)
+            .expect("real `ps` must inspect live test child");
+        assert!(
+            !is_freenet_comm(&real_info.comm),
+            "real child comm {:?} must not match freenet/freenet-bin",
+            real_info.comm
+        );
+        assert!(!is_verified_live_orphan(&real_info, self_uid));
+
         let ops = RealChildReapOps {
             child_pid,
             self_uid,
@@ -7146,15 +7201,188 @@ malformed line without numbers
     }
 
     #[test]
+    fn sleep_interruptible_aborts_on_quit_and_preserves_other_actions_6097() {
+        use super::super::tray::TrayAction;
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+        use std::time::{Duration, Instant};
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pending = RefCell::new(VecDeque::new());
+        tx.send(TrayAction::Stop).unwrap();
+        tx.send(TrayAction::Quit).unwrap();
+
+        let start = Instant::now();
+        let continued = wrapper::sleep_interruptible(Duration::from_secs(5), Some((&rx, &pending)));
+        assert!(!continued, "Quit must interrupt sleep_interruptible");
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "Quit must abort immediately instead of sleeping 5s"
+        );
+        assert!(matches!(pending.borrow().front(), Some(TrayAction::Stop)));
+
+        // Non-Quit actions alone do not abort, and stay buffered.
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let pending2 = RefCell::new(VecDeque::new());
+        tx2.send(TrayAction::ViewLogs).unwrap();
+        assert!(wrapper::sleep_interruptible(
+            Duration::from_millis(20),
+            Some((&rx2, &pending2))
+        ));
+        assert!(matches!(
+            pending2.borrow().front(),
+            Some(TrayAction::ViewLogs)
+        ));
+    }
+
+    #[test]
+    fn orphan_reaper_transient_ps_error_does_not_drop_live_victim_6097() {
+        use std::cell::RefCell;
+        use std::time::Duration;
+
+        struct GlitchyPollOps {
+            polls: RefCell<usize>,
+            events: RefCell<Vec<String>>,
+        }
+
+        impl OrphanReapOps for GlitchyPollOps {
+            fn list_processes(&self) -> Option<Vec<PsRow>> {
+                Some(vec![PsRow {
+                    uid: 501,
+                    pid: 4001,
+                    ppid: 1,
+                    command: "/Applications/Freenet.app/Contents/MacOS/freenet-bin network".into(),
+                }])
+            }
+            fn inspect_pid(&self, pid: u32) -> Option<PsProcessInfo> {
+                if pid != 4001 {
+                    return None;
+                }
+                Some(PsProcessInfo {
+                    uid: 501,
+                    ppid: 1,
+                    stat: "S".into(),
+                    comm: "/Applications/Freenet.app/Contents/MacOS/freenet-bin".into(),
+                    command: "/Applications/Freenet.app/Contents/MacOS/freenet-bin network".into(),
+                    lstart: Some("Mon Dec 21 12:00:00 2026".into()),
+                })
+            }
+            fn poll_pid(&self, pid: u32) -> PidPollStatus {
+                let mut n = self.polls.borrow_mut();
+                *n += 1;
+                if *n == 1 {
+                    // First poll hits transient ps failure; must NOT count as Gone!
+                    PidPollStatus::TransientError
+                } else {
+                    match self.inspect_pid(pid) {
+                        Some(info) => PidPollStatus::Alive(info),
+                        None => PidPollStatus::Gone,
+                    }
+                }
+            }
+            fn send_sigterm(&self, pid: u32) -> bool {
+                self.events.borrow_mut().push(format!("TERM:{pid}"));
+                true
+            }
+            fn send_sigkill(&self, pid: u32) -> bool {
+                self.events.borrow_mut().push(format!("KILL:{pid}"));
+                true
+            }
+            fn record_deliberate_stop(&self, pid: u32) {
+                self.events.borrow_mut().push(format!("NOTE:{pid}"));
+            }
+            fn sleep_step(&self, _duration: Duration) {}
+            fn should_abort(&self) -> bool {
+                false
+            }
+        }
+
+        let ops = GlitchyPollOps {
+            polls: RefCell::new(0),
+            events: RefCell::new(Vec::new()),
+        };
+        let summary = reap_orphan_freenet_processes_with_ops(
+            &ops,
+            501,
+            999,
+            Duration::from_millis(400),
+            Duration::ZERO,
+            Duration::from_millis(200),
+        );
+        assert_eq!(
+            summary,
+            ReapSummary {
+                signaled: 1,
+                escalated: 1,
+                aborted: false,
+            }
+        );
+        assert_eq!(
+            *ops.events.borrow(),
+            vec!["NOTE:4001", "TERM:4001", "KILL:4001"]
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn query_systemd_unit_main_pid_with_enforces_timeout_and_parses_output_6097() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let write_script = |name: &str, body: &str| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+            path
+        };
+
+        let ok_script = write_script("ok.sh", "echo MainPID=42");
+        assert_eq!(
+            query_systemd_unit_main_pid_with(
+                ok_script.as_os_str(),
+                "freenet.service",
+                Duration::from_secs(2)
+            ),
+            Ok(Some(42))
+        );
+
+        let fail_script = write_script("fail.sh", "exit 1");
+        assert_eq!(
+            query_systemd_unit_main_pid_with(
+                fail_script.as_os_str(),
+                "freenet.service",
+                Duration::from_secs(2)
+            ),
+            Err(())
+        );
+
+        let hang_script = write_script("hang.sh", "exec sleep 10");
+        let start = Instant::now();
+        assert_eq!(
+            query_systemd_unit_main_pid_with(
+                hang_script.as_os_str(),
+                "freenet.service",
+                Duration::from_millis(150)
+            ),
+            Err(())
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "wedged systemctl query must be killed at timeout, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
     fn unix_orphan_reapers_do_not_use_broad_pkill_f_6097() {
         let strip_comments = |s: &str| -> String {
             s.lines()
                 .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
                 .collect::<Vec<_>>()
-                .join(
-                    "
-",
-                )
+                .join("\n")
         };
         let wrapper = include_str!("service/wrapper.rs");
         let purge = include_str!("service/purge.rs");
@@ -7165,13 +7393,6 @@ malformed line without numbers
         assert!(
             !strip_comments(purge).contains("pkill"),
             "purge.rs must use verified ps + libc::kill orphan reaping, not pkill (#6097)"
-        );
-        // Startup orphan reap must run inside run_wrapper_loop (background thread,
-        // Quit-interruptible), NOT on the main tray thread in run_wrapper.
-        let run_wrapper_body = fn_body(wrapper, "pub(super) fn run_wrapper(");
-        assert!(
-            !run_wrapper_body.contains("kill_stale_freenet_processes("),
-            "startup kill_stale_freenet_processes must move out of run_wrapper into run_wrapper_loop (#6097)"
         );
     }
 }

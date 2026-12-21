@@ -786,17 +786,16 @@ pub(super) fn run_wrapper(version: &str) -> Result<()> {
 
     // Wrapper single-instance guard (macOS + Windows). MUST run before
     // `kill_stale_freenet_processes` and before anything user-visible.
-    // The kill helper matches the CURRENTLY-RUNNING backend child of a
-    // live wrapper, not just stale orphans; if we were to kill_stale
-    // before the single-instance check, a second wrapper would happily
-    // murder the first wrapper's backend, then see a free port/process
-    // slot, then proceed to build a duplicate tray — or, on Windows,
-    // race a freshly spawned `freenet network` against the first
-    // wrapper's own respawn of its just-killed child, both reading and
-    // (pre-#5132-fix) non-atomically rewriting config.toml. The guard is
-    // immune to that race because it inspects wrapper-level state (a
-    // lockfile on macOS, a named kernel mutex on Windows, held by the
-    // first wrapper process) rather than backend state.
+    // On Windows, `taskkill` matches the CURRENTLY-RUNNING backend child of a
+    // live wrapper, not just stale orphans; if we were to kill_stale before
+    // the single-instance check, a second wrapper would kill the first
+    // wrapper's backend and race a freshly spawned `freenet network` against
+    // the first wrapper's own respawn, both reading and (pre-#5132-fix)
+    // non-atomically rewriting config.toml. On macOS/Unix the orphan reaper
+    // already restricts reaping to PPID==1 orphans (#6097), so keeping the
+    // lock first is defense-in-depth and prevents duplicate trays. The guard
+    // inspects wrapper-level state (a lockfile on macOS, a named kernel mutex
+    // on Windows, held by the first wrapper process) rather than backend state.
     //
     // macOS: phase-1 smoke test on 2026-04-22 reproduced a duplicate
     // tray whenever launchd's RunAtLoad fired while the user's open-
@@ -1284,20 +1283,16 @@ const NETWORK_PROBE_ADDR: &str = "freenet.org:443";
 /// the wrapper loop starts.
 fn wait_for_network_ready(
     log_dir: &Path,
-    #[cfg(any(target_os = "windows", target_os = "macos"))] action_rx: Option<
-        &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
-    >,
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))] _action_rx: Option<
-        &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
-    >,
+    #[cfg(any(target_os = "windows", target_os = "macos"))] tray_inbox: Option<TrayInbox<'_>>,
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))] _tray_inbox: Option<()>,
 ) -> bool {
     wait_for_network_ready_inner(
         log_dir,
         NETWORK_PROBE_ADDR,
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        action_rx,
+        tray_inbox,
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        _action_rx,
+        _tray_inbox,
     )
 }
 
@@ -1305,12 +1300,8 @@ fn wait_for_network_ready(
 pub(super) fn wait_for_network_ready_inner(
     log_dir: &Path,
     probe_addr: &str,
-    #[cfg(any(target_os = "windows", target_os = "macos"))] action_rx: Option<
-        &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
-    >,
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))] _action_rx: Option<
-        &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
-    >,
+    #[cfg(any(target_os = "windows", target_os = "macos"))] tray_inbox: Option<TrayInbox<'_>>,
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))] _tray_inbox: Option<()>,
 ) -> bool {
     use std::net::ToSocketAddrs;
 
@@ -1335,12 +1326,12 @@ pub(super) fn wait_for_network_ready_inner(
         let jittered = jitter_secs(NETWORK_READINESS_CHECK_INTERVAL_SECS);
         std::thread::sleep(std::time::Duration::from_secs(jittered.max(1)));
 
-        // Allow the user to quit via the tray during the network wait
+        // Allow the user to quit via the tray during the network wait while
+        // preserving non-Quit actions (Stop, Start, ViewLogs, etc.) in the
+        // shared pending buffer so they are honored before spawning (#6097).
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if let Some(rx) = action_rx {
-            if let Ok(super::super::tray::TrayAction::Quit) = rx.try_recv() {
-                return false;
-            }
+        if tray_inbox.is_some_and(tray_quit_requested) {
+            return false;
         }
 
         if probe_addr.to_socket_addrs().is_ok() {
@@ -1400,7 +1391,7 @@ fn run_wrapper_loop(
     // This prevents the node from starting in a degraded state when the wrapper
     // is auto-started at login before the network stack is ready (see #3716).
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    if !wait_for_network_ready(log_dir, tray.map(|(rx, _)| rx)) {
+    if !wait_for_network_ready(log_dir, tray_inbox) {
         return Ok(()); // User requested Quit during network wait
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -2658,7 +2649,7 @@ pub(super) fn tray_quit_requested((rx, pending): TrayInbox<'_>) -> bool {
 
 /// Sleep for `duration` in 200ms slices, returning `false` immediately if the
 /// tray requests Quit (while preserving other tray actions in `pending`).
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub(super) fn sleep_interruptible(
     duration: std::time::Duration,
     tray_inbox: Option<TrayInbox<'_>>,

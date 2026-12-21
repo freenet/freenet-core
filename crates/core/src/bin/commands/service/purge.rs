@@ -23,6 +23,11 @@ pub(super) fn doctor_log_dir() -> PathBuf {
 
 /// Maximum time to wait after SIGTERM for orphaned nodes to drain before
 /// escalating to SIGKILL (#3967, #6097).
+///
+/// Intentionally shorter than `default_shutdown_drain_secs()` (30s) so a
+/// wedged desktop orphan does not stall app startup for half a minute; healthy
+/// idle orphans typically exit within 1-3s, and tray Quit interrupts the wait
+/// within one `ORPHAN_REAP_POLL_INTERVAL` slice.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(super) const ORPHAN_REAP_SIGTERM_GRACE: std::time::Duration =
     std::time::Duration::from_secs(12);
@@ -162,9 +167,10 @@ pub(super) fn parse_ps_verify_output(
 
 /// True iff `raw_comm`'s basename is exactly `freenet` or `freenet-bin`.
 ///
-/// Handles both Linux `ps -o comm=` (kernel task name basename, which also
-/// resists `argv[0]` spoofing) and macOS BSD `ps -ww -o comm=` (executable
-/// path / `argv[0]`, potentially containing spaces in parent directories).
+/// Handles both Linux procps `ps -o comm=` (15-byte kernel task name basename,
+/// which resists `argv[0]` spoofing) and macOS BSD `ps -ww -o comm=` (per
+/// macOS `ps(1)`, `comm` outputs the command path / `argv[0]`, potentially
+/// containing spaces in parent directories).
 /// On both platforms this rejects shell wrappers and search tools (e.g.
 /// `/bin/sh -c ... freenet network`, `grep`) whose executable basename is
 /// neither `freenet` nor `freenet-bin`.
@@ -284,6 +290,12 @@ pub(super) fn is_freenet_network_command(command: &str) -> bool {
 /// - `ppid == 1` (init/launchd-adopted orphan; Linux additionally checks `/proc` environ and systemd `MainPID`)
 /// - `freenet network` or `freenet-bin network` command line
 /// - no custom `--ws-api-port` / `--config-dir` / `--data-dir` flag
+///
+/// Known macOS limitation: `launchd` is PID 1, so a custom same-user
+/// LaunchAgent that invokes `freenet network` directly without CLI flags
+/// (configured solely via plist `EnvironmentVariables`) also has `ppid == 1`
+/// and is not distinguished from an orphan here. This is still strictly safer
+/// than the previous broad `pkill -f`.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(super) fn select_orphan_candidates(rows: &[PsRow], self_uid: u32, self_pid: u32) -> Vec<u32> {
     let mut pids = Vec::new();
@@ -330,9 +342,13 @@ pub(super) fn is_verified_live_orphan(info: &PsProcessInfo, self_uid: u32) -> bo
     is_same_verified_orphan(info, self_uid, None)
 }
 
-/// True iff raw NUL-delimited `/proc/<pid>/environ` bytes set `WS_API_PORT`,
-/// `CONFIG_DIR`, or `DATA_DIR` (matching the Linux `ORPHAN_REAP_PREFLIGHT`
-/// guard so hosted or custom env-configured nodes are never reaped).
+/// True iff raw NUL-delimited `/proc/<pid>/environ` bytes set a non-empty
+/// `WS_API_PORT`, `CONFIG_DIR`, or `DATA_DIR` so hosted or custom
+/// env-configured nodes are never reaped.
+///
+/// Compared to `linux::ORPHAN_REAP_PREFLIGHT`, this helper requires non-empty
+/// values (ignoring `WS_API_PORT=`), also spares `DATA_DIR` / `--data-dir`,
+/// and pairs with exact `comm` basename matching.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn environ_has_custom_instance_var(environ: &[u8]) -> bool {
     environ.split(|&b| b == 0).any(|entry| {
@@ -426,6 +442,18 @@ fn poll_steps(total: std::time::Duration, step: std::time::Duration) -> usize {
     total.as_millis().div_ceil(step_ms) as usize
 }
 
+/// Outcome of polling an already-signaled orphan during a grace or post-kill
+/// wait. Distinguishing `TransientError` from `Gone` prevents a single failed
+/// `ps` spawn from falsely concluding the orphan exited while it still holds
+/// the port (#6097).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(super) enum PidPollStatus {
+    Alive(PsProcessInfo),
+    Gone,
+    TransientError,
+}
+
 /// Process-table and signaling operations for [`reap_orphan_freenet_processes_with_ops`],
 /// abstracted so every safety invariant (PPID==1, comm check, PID-reuse guard,
 /// SIGTERM -> SIGKILL escalation, Quit interruption, QUIC stop note, fail-open
@@ -434,6 +462,16 @@ fn poll_steps(total: std::time::Duration, step: std::time::Duration) -> usize {
 pub(super) trait OrphanReapOps {
     fn list_processes(&self) -> Option<Vec<PsRow>>;
     fn inspect_pid(&self, pid: u32) -> Option<PsProcessInfo>;
+    /// Lightweight liveness poll used during grace/post-kill waits (skips slow
+    /// Linux `systemctl` protection checks that already ran pre-SIGTERM and
+    /// will run again pre-SIGKILL, and distinguishes `Gone` from transient
+    /// `ps` errors).
+    fn poll_pid(&self, pid: u32) -> PidPollStatus {
+        match self.inspect_pid(pid) {
+            Some(info) => PidPollStatus::Alive(info),
+            None => PidPollStatus::Gone,
+        }
+    }
     fn send_sigterm(&self, pid: u32) -> bool;
     fn send_sigkill(&self, pid: u32) -> bool;
     fn record_deliberate_stop(&self, pid: u32);
@@ -504,7 +542,11 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
 
     let mut alive = signaled_victims.clone();
     let grace_steps = poll_steps(grace, poll_interval);
+    let grace_start = std::time::Instant::now();
     for _ in 0..grace_steps {
+        if grace_start.elapsed() >= grace {
+            break;
+        }
         if ops.should_abort() {
             return ReapSummary {
                 signaled: signaled_victims.len(),
@@ -520,10 +562,12 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
                 aborted: true,
             };
         }
-        alive.retain(|(pid, expected_lstart)| {
-            ops.inspect_pid(*pid).is_some_and(|info| {
+        alive.retain(|(pid, expected_lstart)| match ops.poll_pid(*pid) {
+            PidPollStatus::Alive(info) => {
                 is_same_verified_orphan(&info, self_uid, expected_lstart.as_deref())
-            })
+            }
+            PidPollStatus::Gone => false,
+            PidPollStatus::TransientError => true,
         });
         if alive.is_empty() {
             break;
@@ -558,7 +602,11 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
     if !killed_victims.is_empty() {
         let mut lingering = killed_victims.clone();
         let post_steps = poll_steps(post_kill_wait, poll_interval);
+        let post_start = std::time::Instant::now();
         for _ in 0..post_steps {
+            if post_start.elapsed() >= post_kill_wait {
+                break;
+            }
             if ops.should_abort() {
                 return ReapSummary {
                     signaled: signaled_victims.len(),
@@ -574,10 +622,12 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
                     aborted: true,
                 };
             }
-            lingering.retain(|(pid, expected_lstart)| {
-                ops.inspect_pid(*pid).is_some_and(|info| {
+            lingering.retain(|(pid, expected_lstart)| match ops.poll_pid(*pid) {
+                PidPollStatus::Alive(info) => {
                     is_same_verified_orphan(&info, self_uid, expected_lstart.as_deref())
-                })
+                }
+                PidPollStatus::Gone => false,
+                PidPollStatus::TransientError => true,
             });
             if lingering.is_empty() {
                 break;
@@ -592,17 +642,19 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
     }
 }
 
-/// Query `systemctl show -p MainPID <unit>` with a bounded timeout so a wedged
+/// Query `<cmd> show -p MainPID <unit>` with a bounded timeout so a wedged
 /// D-Bus or systemd daemon cannot hang `freenet service doctor` or the wrapper.
-#[cfg(target_os = "linux")]
-fn query_systemd_unit_main_pid(
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn query_systemd_unit_main_pid_with(
+    cmd: &std::ffi::OsStr,
     unit: &str,
     timeout: std::time::Duration,
 ) -> Result<Option<u32>, ()> {
     use std::io::Read;
     use std::process::Stdio;
 
-    let mut child = std::process::Command::new("systemctl")
+    let mut child = std::process::Command::new(cmd)
         .args(["show", "-p", "MainPID", unit])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -653,7 +705,11 @@ fn is_linux_protected_process(pid: u32) -> bool {
     let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
     let my_cg = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
     linux_protection_decision(pid, environ.as_deref(), cg.as_deref(), &my_cg, |unit| {
-        query_systemd_unit_main_pid(unit, std::time::Duration::from_secs(5))
+        query_systemd_unit_main_pid_with(
+            std::ffi::OsStr::new("systemctl"),
+            unit,
+            std::time::Duration::from_secs(5),
+        )
     })
 }
 
@@ -717,6 +773,23 @@ pub(super) fn send_unix_signal(pid: u32, signal: libc::c_int) -> bool {
     unsafe { libc::kill(raw_pid, signal) == 0 }
 }
 
+/// Returns `true` if `pid` still exists in the kernel process table (`kill(pid, 0)`
+/// returns 0 or `EPERM`), or `false` if the kernel reports `ESRCH`.
+#[cfg(unix)]
+fn unix_pid_exists(pid: u32) -> bool {
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if raw_pid <= 1 {
+        return false;
+    }
+    // SAFETY: `raw_pid > 1` and signal 0 performs only an existence/permission check.
+    if unsafe { libc::kill(raw_pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 #[cfg(unix)]
 impl OrphanReapOps for UnixOrphanReapOps<'_> {
     fn list_processes(&self) -> Option<Vec<PsRow>> {
@@ -753,14 +826,23 @@ impl OrphanReapOps for UnixOrphanReapOps<'_> {
     }
 
     fn inspect_pid(&self, pid: u32) -> Option<PsProcessInfo> {
-        let info = self.inspect_pid_ps(pid)?;
-
+        // Run the slower Linux `/proc` + `systemctl` guard BEFORE taking the
+        // `ps` identity snapshot so a slow D-Bus query cannot widen the window
+        // between verifying `ps` identity and sending SIGTERM.
         #[cfg(target_os = "linux")]
         if is_linux_protected_process(pid) {
             return None;
         }
 
-        Some(info)
+        self.inspect_pid_ps(pid)
+    }
+
+    fn poll_pid(&self, pid: u32) -> PidPollStatus {
+        match self.inspect_pid_ps(pid) {
+            Some(info) => PidPollStatus::Alive(info),
+            None if unix_pid_exists(pid) => PidPollStatus::TransientError,
+            None => PidPollStatus::Gone,
+        }
     }
 
     fn send_sigterm(&self, pid: u32) -> bool {
@@ -869,7 +951,10 @@ fn reap_stale_freenet_processes_escalating(log_dir: &Path) -> ReapSummary {
 ///   3. Reap stale orphaned default-instance `freenet`/`freenet-bin network`
 ///      processes (PPID=1, sparing custom-flag instances and, on Linux, live
 ///      systemd `MainPID` services and custom-env nodes), escalating
-///      SIGTERM -> SIGKILL for holdouts.
+///      SIGTERM -> SIGKILL for holdouts. Note that on Linux desktops where
+///      `systemd --user` acts as a child subreaper, manually spawned nodes
+///      adopted by the user manager have `PPID != 1` and are intentionally
+///      spared here (matching `linux::ORPHAN_REAP_PREFLIGHT`).
 ///   4. Start the service so the freshly-templated wrapper launches on a clean
 ///      port.
 ///
@@ -901,11 +986,11 @@ pub(super) fn service_doctor(system: bool) -> Result<()> {
         let summary = reap_stale_freenet_processes_escalating(&log_dir);
         if summary.escalated > 0 {
             println!(
-                "    (reaped {} orphaned process(es); {} ignored SIGTERM and were force-killed)",
+                "    (signaled {} orphaned process(es); {} ignored SIGTERM and were force-killed)",
                 summary.signaled, summary.escalated
             );
         } else if summary.signaled > 0 {
-            println!("    (reaped {} orphaned process(es))", summary.signaled);
+            println!("    (signaled {} orphaned process(es))", summary.signaled);
         }
     }
     #[cfg(target_os = "windows")]

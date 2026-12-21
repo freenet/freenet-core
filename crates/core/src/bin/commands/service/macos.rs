@@ -262,10 +262,14 @@ holder_exe() {{
 
 # Return 0 if PID's `ps -ww -o comm=` basename is `freenet` or `freenet-bin`.
 # `-ww` prevents BSD `ps` from truncating long macOS bundle or AppTranslocation
-# paths when stdin is /dev/null under launchd. On macOS BSD `ps`, `comm=`
-# reflects the executable path / argv[0], rejecting shell wrappers and search
-# tools whose executable basename is not `freenet` or `freenet-bin`. Handles
-# both full paths (including spaces in directories) and bare basenames.
+# paths when stdin is /dev/null under launchd. Per macOS `ps(1)`, BSD `comm=`
+# outputs the command path / argv[0] (unlike Linux procps's 15-byte task name),
+# rejecting shell wrappers and search tools whose executable basename is not
+# `freenet` or `freenet-bin`. Handles both full paths (including spaces in
+# directories) and bare basenames.
+# Known macOS limitation: launchd is PID 1, so a custom same-user LaunchAgent
+# running `freenet network` directly without CLI flags (configured solely via
+# plist EnvironmentVariables) also has PPID==1; still strictly safer than pkill.
 is_freenet_comm() {{
     local comm base
     comm="$(ps -ww -o comm= -p "$1" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
