@@ -26244,18 +26244,17 @@ fn test_quic_native_broken_acceptor_is_rescued_and_others_stay_native() {
 /// must reach three rescues, and at least one must decide native after its
 /// second rescue, so a rule that demotes a node on its second rescue fails
 /// here. Measured in the `simulation_tests,testing` build, under this test's
-/// network name, re-swept for the client NotFound backoff (#6807), which
-/// changes the random traffic these runs carry (seeds
-/// 0x0059_40A5_0100..=0x01BF x nodes 2..=9, 1536 runs): 63 runs made 3 or
-/// more rescues, and 9 made a native decision after the second: 016C node 9,
-/// 0194 node 4 and 0199 node 2 (two each), and 0114 node 5, 014F node 2, 0156
-/// node 2, 015C node 5, 0176 node 8 and 017B node 7 (one each). Each pinned
-/// run alone shows the property, so a moved seed weakens the check rather
-/// than ending it.
+/// network name, re-swept for the local-hit re-root and co-host link
+/// changes (#6887), which change the random traffic these runs carry (seeds
+/// 0x0059_40A5_0100..=0x01BF x nodes 2..=9, 1536 runs): 73 runs made 3 or
+/// more rescues, and 6 made a native decision after the second: 010A node 2,
+/// 0114 node 7, 0124 node 3, 0145 node 5, 014D node 6 (4 rescues), and 0157
+/// node 3 (one each). Each pinned run alone shows the property, so a moved
+/// seed weakens the check rather than ending it.
 ///
 /// What this does NOT cover: a native decision after the third rescue (the
-/// sweep before #6807 found none, the mesh having settled by then; the #6807
-/// re-sweep did not count them), so a "demote on
+/// sweep before #6807 found none, the mesh having settled by then; later
+/// re-sweeps did not count them), so a "demote on
 /// the third rescue" rule passes here. `rescues_in_either_role_never_turn_
 /// native_off` (connection lifecycle) covers that at the state level: ten
 /// rescues with distinct peers per round, as acceptor, as joiner, from a
@@ -26263,11 +26262,11 @@ fn test_quic_native_broken_acceptor_is_rescued_and_others_stay_native() {
 #[test_log::test]
 fn test_quic_native_broken_acceptor_keeps_deciding_native() {
     const PINNED: [(u64, usize); 5] = [
-        (0x0059_40A5_0114, 5),
-        (0x0059_40A5_016C, 9),
-        (0x0059_40A5_0194, 4),
-        (0x0059_40A5_0199, 2),
-        (0x0059_40A5_014F, 2),
+        (0x0059_40A5_014D, 6),
+        (0x0059_40A5_010A, 2),
+        (0x0059_40A5_0114, 7),
+        (0x0059_40A5_0124, 3),
+        (0x0059_40A5_0145, 5),
     ];
     let runs = broken_acceptor_runs("native-broken-acceptor-pinned", PINNED);
     let rescues: Vec<usize> = runs.iter().map(|r| r.rescues).collect();
