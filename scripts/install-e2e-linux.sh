@@ -16,8 +16,11 @@
 #     (sysvinit);
 #   - the update path: a manual `freenet update`, and a crashed node that the
 #     supervisor updates to the LATEST release and restarts;
-#   - exit 47 (a non-Freenet program holds the client API port): the hand-run
-#     loop and the runit service stop or back off instead of updating;
+#   - exit 47 (a non-Freenet program holds the client API port): the runit
+#     service backs off without updating (below its give-up cap, where it
+#     checks once for a release; the run does not reach the cap); the
+#     hand-run loop checks once for a newer release (#6889) and, with the
+#     latest already installed, stops;
 #   - uninstalling with the command the installer prints.
 #
 # Inside the container runit is a runsvdir scanning /var/service (not runit as
@@ -391,7 +394,7 @@ test_runit() {
 
     # With the latest release installed: an older node exits 42 for its
     # update before it ever checks the port.
-    log "Void: exit 47 (port held by another program) must not run the updater"
+    log "Void: exit 47 (port held by another program) must not run the updater below the give-up cap"
     svc stop || fail "service stop failed"
     wait_for 60 node_gone || fail "node still running after service stop"
     # Only lines logged from here on count.
@@ -484,7 +487,7 @@ test_hand_run_loop() {
 
     # With the latest release installed by the crash test: an older node exits
     # 42 for its update before it ever checks the port.
-    log "$distro: exit 47 (port held by another program) must end the loop without updating"
+    log "$distro: exit 47 (port held by another program) must check for a release once, then end the loop"
     start_port_holder
     rc=0
     as_user timeout 180 sh -x /tmp/loop.sh > /tmp/loop47.log 2>&1 || rc=$?
@@ -499,9 +502,21 @@ test_hand_run_loop() {
     if ! grep -qE '^\+* *s=47$' /tmp/loop47.log; then
         fail "the node did not exit 47 with the client API port held"
     fi
-    # One grep: under pipefail, `grep -q` closing a pipe early fails it.
-    if grep -qE '^\+.*update --quiet' /tmp/loop47.log; then
-        fail "exit 47 ran 'freenet update' in the loop"
+    # Since #6889 the loop runs `freenet update` once on 47, without the stop
+    # status (a 47 there makes the updater skip the check), and stops unless
+    # it installed a release. The latest is installed, so: one update, no
+    # stop status in it, and no second start of the node.
+    # grep -c, not `grep -q` in a pipe: under pipefail an early close fails it.
+    updates=$(grep -cE '^\+.*update --quiet' /tmp/loop47.log || true)
+    if [ "$updates" -ne 1 ]; then
+        fail "exit 47 ran 'freenet update' $updates times in the loop, expected once"
+    fi
+    if grep -qE '^\+.*FREENET_POST_STOP_EXIT_CODE=[^ ]' /tmp/loop47.log; then
+        fail "the update after exit 47 got a stop status, so it skipped the release check"
+    fi
+    starts=$(grep -cE '^\+.* network$' /tmp/loop47.log || true)
+    if [ "$starts" -ne 1 ]; then
+        fail "with nothing newer to install, the loop started the node $starts times after exit 47, expected once"
     fi
 
     log "$distro: uninstall with the printed command"
