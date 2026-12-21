@@ -1,0 +1,96 @@
+name: Install E2E (Linux without systemd)
+
+# End-to-end test of scripts/install.sh on Linux distributions that systemd did
+# not boot: Void (runit), Alpine (OpenRC) and Devuan (sysvinit), each in a fresh
+# container, driven by scripts/install-e2e-linux.sh (read its header for what
+# each run checks). It installs real releases, runs the supervisor the
+# installer points to, crashes the node to exercise the update path, holds the
+# client API port to check exit 47 does not update, and uninstalls (#5125).
+#
+# A one-off run of the same journey by hand (2026-12-19) found five defects
+# that no CI job saw; this makes it repeatable.
+#
+# Not on every PR, to keep CI cost down: weekly, on manual dispatch, and on
+# PRs that change the installer or the Linux service code. Not a required
+# check (a path-filtered required check never reports on other PRs, #5451).
+#
+# The Void job installs the runit service with a freenet binary built from
+# this checkout, so a PR that changes the service code tests its own code.
+#
+# When OpenRC service support lands (#5125 phase 2), the Alpine job should run
+# the service instead of the hand-run loop.
+
+on:
+  schedule:
+    - cron: "17 9 * * 1"
+  workflow_dispatch:
+    inputs:
+      new_version:
+        description: 'Release the update path updates to (e.g. 0.2.179); empty = latest'
+        required: false
+        type: string
+        default: ""
+      old_version:
+        description: 'Older release to install first (e.g. 0.2.178); empty = the release before latest'
+        required: false
+        type: string
+        default: ""
+  pull_request:
+    paths:
+      - ".github/workflows/install-e2e-linux.yml"
+      - "scripts/install-e2e-linux.sh"
+      - "scripts/install.sh"
+      - "scripts/uninstall.sh"
+      - "crates/core/src/bin/commands/service/linux.rs"
+      - "crates/core/src/bin/commands/service/runit.rs"
+      - "crates/core/src/bin/commands/uninstall.rs"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-freenet:
+    name: Build freenet for the runit service
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # A debug build: it only writes the runit service files and starts once;
+      # the node runs real releases for the rest of the test.
+      - name: Build freenet bin
+        run: cargo build --locked -p freenet --bin freenet
+      - uses: actions/upload-artifact@v7
+        with:
+          name: freenet-linux-debug
+          path: target/debug/freenet
+          retention-days: 3
+
+  linux-install-e2e:
+    name: install.sh on ${{ matrix.distro }}
+    needs: build-freenet
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [void, alpine, devuan]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        if: matrix.distro == 'void'
+        with:
+          name: freenet-linux-debug
+          path: ${{ runner.temp }}/freenet-bin
+      - name: Run install.sh end to end
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FREENET_E2E_NEW_VERSION: ${{ inputs.new_version }}
+          FREENET_E2E_OLD_VERSION: ${{ inputs.old_version }}
+          FREENET_E2E_BINARY: ${{ matrix.distro == 'void' && format('{0}/freenet-bin/freenet', runner.temp) || '' }}
+        run: scripts/install-e2e-linux.sh "${{ matrix.distro }}"
