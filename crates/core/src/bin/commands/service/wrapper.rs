@@ -756,7 +756,7 @@ pub(super) fn run_wrapper(version: &str) -> Result<()> {
     //   - `open_log_file` notepad/open/xdg-open    (tray.rs)
     //   - `taskkill_pid` (nulls all three) and `list_freenet_processes`
     //     (`.output()` — fresh pipes, no stdin inherit), reached directly via
-    //     `kill_stale_freenet_processes` (called below) and via
+    //     `kill_stale_freenet_processes` (called in `run_wrapper_loop` after lock acquisition) and via
     //     `kill_freenet_service_processes` (the `update.rs` restart path)
     // Add any new child spawn in this module with null stdio by default.
     // See #3933 / #3934 and `.claude/rules/bug-prevention-patterns.md`
@@ -1376,7 +1376,7 @@ fn run_wrapper_loop(
 
     let mut state = WrapperState::new();
     // Non-Quit tray actions clicked while waiting on orphan reaping are
-    // buffered here so they are never silently discarded (#6097).
+    // buffered here so they are preserved across the reap wait (#6097).
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     let pending_tray_actions = std::cell::RefCell::new(std::collections::VecDeque::<
         super::super::tray::TrayAction,
@@ -1429,35 +1429,20 @@ fn run_wrapper_loop(
     let quic_stop_note = log_dir.join(freenet::QUIC_BREAKER_STOP_NOTE_FILE);
     loop {
         // Honor any tray actions buffered during orphan reaping before spawning
-        // the node (so a Quit exits immediately and a Stop enters the stopped
-        // state without launching a node the user asked to stop).
+        // the node (so Quit exits immediately, Stop enters the stopped state
+        // even if preceded by Start/Restart, and redundant pre-spawn Restart is
+        // consumed without killing the freshly launched node).
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         let skip_spawn_for_stop = {
-            let mut stop_requested = false;
-            let mut deferred = std::collections::VecDeque::new();
-            while let Some(action) = pending_tray_actions.borrow_mut().pop_front() {
-                match action {
-                    super::super::tray::TrayAction::Quit => return Ok(()),
-                    super::super::tray::TrayAction::Stop => {
-                        stop_requested = true;
-                        break;
-                    }
-                    super::super::tray::TrayAction::ViewLogs => {
-                        super::super::tray::open_log_file();
-                    }
-                    super::super::tray::TrayAction::OpenDashboard => {
-                        open_url_in_browser(DASHBOARD_URL);
-                    }
-                    other => deferred.push_back(other),
-                }
+            let plan = drain_pre_spawn_tray_actions(&mut pending_tray_actions.borrow_mut());
+            if plan.open_logs {
+                super::super::tray::open_log_file();
             }
-            if !deferred.is_empty() {
-                let mut q = pending_tray_actions.borrow_mut();
-                while let Some(item) = deferred.pop_back() {
-                    q.push_front(item);
-                }
+            match plan.outcome {
+                PreSpawnTrayOutcome::Quit => return Ok(()),
+                PreSpawnTrayOutcome::Stop => true,
+                PreSpawnTrayOutcome::Proceed => false,
             }
-            stop_requested
         };
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let skip_spawn_for_stop = false;
@@ -2474,15 +2459,97 @@ fn cleanup_old_wrapper_logs(log_dir: &Path) {
 
 /// Borrowed tray action channel plus a local buffer preserving non-Quit actions
 /// received during orphan reaping waits.
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub(super) type TrayInbox<'a> = (
     &'a std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
     &'a std::cell::RefCell<std::collections::VecDeque<super::super::tray::TrayAction>>,
 );
 
+/// Decision produced by [`drain_pre_spawn_tray_actions`] from tray actions
+/// buffered while the wrapper waited on startup or port-conflict reaping.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreSpawnTrayOutcome {
+    Proceed,
+    Stop,
+    Quit,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PreSpawnTrayPlan {
+    pub(super) outcome: PreSpawnTrayOutcome,
+    pub(super) open_logs: bool,
+}
+
+/// Resolve buffered tray actions before spawning the node.
+///
+/// - `Quit` takes immediate precedence and exits the wrapper.
+/// - `Start` / `Restart` vs `Stop` are resolved in click order (last wins),
+///   dropping pre-spawn `Start`/`Restart` so a `[Start, Stop]` sequence stays
+///   stopped and a pre-spawn `Restart` does not immediately kill the freshly
+///   launched node.
+/// - `ViewLogs` is reported via `open_logs`.
+/// - `CheckUpdate` is preserved in FIFO order in `pending`.
+/// - `OpenDashboard` is preserved in `pending` when proceeding (so it opens
+///   once the node starts) and cleared when stopping.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+pub(super) fn drain_pre_spawn_tray_actions(
+    pending: &mut std::collections::VecDeque<super::super::tray::TrayAction>,
+) -> PreSpawnTrayPlan {
+    use super::super::tray::TrayAction;
+
+    let mut stop_requested = false;
+    let mut open_logs = false;
+    let mut open_dashboard = false;
+    let mut deferred = std::collections::VecDeque::new();
+
+    while let Some(action) = pending.pop_front() {
+        match action {
+            TrayAction::Quit => {
+                pending.clear();
+                return PreSpawnTrayPlan {
+                    outcome: PreSpawnTrayOutcome::Quit,
+                    open_logs: false,
+                };
+            }
+            TrayAction::Stop => {
+                stop_requested = true;
+                open_dashboard = false;
+            }
+            TrayAction::Start | TrayAction::Restart => {
+                stop_requested = false;
+            }
+            TrayAction::ViewLogs => {
+                open_logs = true;
+            }
+            TrayAction::OpenDashboard => {
+                open_dashboard = true;
+            }
+            TrayAction::CheckUpdate => {
+                deferred.push_back(TrayAction::CheckUpdate);
+            }
+        }
+    }
+
+    if !stop_requested && open_dashboard {
+        deferred.push_back(TrayAction::OpenDashboard);
+    }
+    *pending = deferred;
+
+    PreSpawnTrayPlan {
+        outcome: if stop_requested {
+            PreSpawnTrayOutcome::Stop
+        } else {
+            PreSpawnTrayOutcome::Proceed
+        },
+        open_logs,
+    }
+}
+
 /// Pop the next buffered tray action, or poll `rx` without treating a
 /// disconnected channel as Quit (a tray-less wrapper keeps running headless).
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub(super) fn next_tray_action(
     rx: &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
     pending: &std::cell::RefCell<std::collections::VecDeque<super::super::tray::TrayAction>>,
@@ -2569,7 +2636,7 @@ fn wait_while_stopped(
 /// `tray.rs` drops `action_tx` so the wrapper continues running headless
 /// (rather than exiting 0 and causing launchd's `KeepAlive.SuccessfulExit=false`
 /// to leave the user with no node).
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub(super) fn tray_quit_requested((rx, pending): TrayInbox<'_>) -> bool {
     if pending
         .borrow()

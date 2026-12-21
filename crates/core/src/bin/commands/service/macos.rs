@@ -257,14 +257,15 @@ holder_pids() {{
 # is gone. (If the holder's argv ever stops ending in ` network` this yields the
 # full command line, which still drives the version comparison correctly.)
 holder_exe() {{
-    ps -o command= -p "$1" 2>/dev/null | sed 's/ network$//'
+    ps -ww -o command= -p "$1" 2>/dev/null | sed 's/ network$//'
 }}
 
-# Return 0 if PID's executable basename (`ps -ww -o comm=`) is `freenet` or
-# `freenet-bin`. `-ww` prevents BSD `ps` from truncating long macOS bundle or
-# AppTranslocation paths when stdin is /dev/null under launchd. Handles both
-# full paths (including spaces in directories) and bare basenames. Returns
-# non-zero if ps fails or comm differs.
+# Return 0 if PID's `ps -ww -o comm=` basename is `freenet` or `freenet-bin`.
+# `-ww` prevents BSD `ps` from truncating long macOS bundle or AppTranslocation
+# paths when stdin is /dev/null under launchd. On macOS BSD `ps`, `comm=`
+# reflects the executable path / argv[0], rejecting shell wrappers and search
+# tools whose executable basename is not `freenet` or `freenet-bin`. Handles
+# both full paths (including spaces in directories) and bare basenames.
 is_freenet_comm() {{
     local comm base
     comm="$(ps -ww -o comm= -p "$1" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
@@ -360,7 +361,9 @@ record_quic_stop_note() {{
 # Kill is SIGTERM, then SIGKILL (the original incident's orphan ignored SIGTERM
 # for >11s). Returns 0 = killed a stale orphan, relaunch; 1 = defer.
 heal_stale_orphan_or_defer() {{
-    local ondisk pid exe holder_ver ppid cur_ppid cur_args lstart cur_lstart version_mismatch killed=1
+    local my_uid ondisk pid exe holder_ver ppid cur_args lstart version_mismatch killed=1
+    my_uid="$(id -u 2>/dev/null)" || return 1
+    [ -n "$my_uid" ] || return 1
     ondisk="$(ondisk_version)"
     for pid in $(holder_pids); do
         # Never touch our own child (the instance we just ran in this loop).
@@ -381,32 +384,24 @@ heal_stale_orphan_or_defer() {{
             version_mismatch=0
         fi
         if [ "$ppid" = "1" ] && {{ [ "$version_mismatch" = "0" ] || [ -z "$holder_ver" ]; }}; then
-            # Re-verify identity after the potentially multi-second version probe
-            # to close the TOCTOU window before signaling.
-            cur_ppid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
-            cur_args="$(ps -ww -o command= -p "$pid" 2>/dev/null)"
-            if [ "$cur_ppid" != "1" ] || ! is_freenet_comm "$pid" || pid_is_zombie "$pid" || has_custom_instance_flag "$cur_args"; then
-                continue
-            fi
+            # Capture `lstart` before re-verifying full orphan identity after the
+            # potentially multi-second version probe to close the TOCTOU window.
             lstart="$(pid_lstart "$pid")"
+            is_verified_orphan_pid "$pid" "$my_uid" "" || continue
             record_quic_stop_note "$pid"
             log_event "Exit 43: port holder PID $pid is a STALE orphan (holder='$holder_ver' ondisk='$ondisk' ppid=$ppid). Killing and relaunching."
             kill -TERM "$pid" 2>/dev/null || true
-            # Wait up to ~12s for graceful exit, then escalate to SIGKILL.
+            # Wait up to ~12s for graceful exit, then escalate to SIGKILL only if
+            # full identity and non-empty `lstart` still match (fail safe against PID reuse).
             local waited=0
             while kill -0 "$pid" 2>/dev/null && ! pid_is_zombie "$pid" && [ $waited -lt 12 ]; do
                 sleep 1
                 waited=$((waited + 1))
             done
-            if kill -0 "$pid" 2>/dev/null && ! pid_is_zombie "$pid"; then
-                cur_ppid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
-                cur_args="$(ps -ww -o command= -p "$pid" 2>/dev/null)"
-                cur_lstart="$(pid_lstart "$pid")"
-                if [ "$cur_ppid" = "1" ] && is_freenet_comm "$pid" && ! has_custom_instance_flag "$cur_args" && {{ [ -z "$lstart" ] || [ "$cur_lstart" = "$lstart" ]; }}; then
-                    log_event "Exit 43: stale orphan PID $pid ignored SIGTERM after ${{waited}}s, sending SIGKILL"
-                    kill -KILL "$pid" 2>/dev/null || true
-                    sleep 1
-                fi
+            if kill -0 "$pid" 2>/dev/null && [ -n "$lstart" ] && is_verified_orphan_pid "$pid" "$my_uid" "$lstart"; then
+                log_event "Exit 43: stale orphan PID $pid ignored SIGTERM after ${{waited}}s, sending SIGKILL"
+                kill -KILL "$pid" 2>/dev/null || true
+                sleep 1
             fi
             killed=0
         else
@@ -434,8 +429,10 @@ reap_orphan_nodes() {{
         [ "$pid" = "$$" ] && continue
         [ "$pid" = "1" ] && continue
         [ -n "$WRAPPER_CHILD_PID" ] && [ "$pid" = "$WRAPPER_CHILD_PID" ] && continue
-        is_verified_orphan_pid "$pid" "$my_uid" "" || continue
+        # Capture `lstart` before identity verification so a recycled PID
+        # between the two calls mismatches on the pre-SIGKILL re-check.
         lstart="$(pid_lstart "$pid")"
+        is_verified_orphan_pid "$pid" "$my_uid" "" || continue
         record_quic_stop_note "$pid"
         log_event "Reaping orphaned freenet node PID $pid (PPID=1)"
         if kill -TERM "$pid" 2>/dev/null; then
@@ -463,7 +460,7 @@ reap_orphan_nodes() {{
 
     for pid in $victims; do
         eval "expected_lstart=\$victim_lstart_${{pid}}"
-        if kill -0 "$pid" 2>/dev/null && is_verified_orphan_pid "$pid" "$my_uid" "$expected_lstart"; then
+        if [ -n "$expected_lstart" ] && kill -0 "$pid" 2>/dev/null && is_verified_orphan_pid "$pid" "$my_uid" "$expected_lstart"; then
             log_event "Orphaned freenet node PID $pid ignored SIGTERM after ${{waited}}s, sending SIGKILL"
             if kill -KILL "$pid" 2>/dev/null; then
                 survivors="$survivors $pid"
@@ -1846,7 +1843,8 @@ mod tests {
         let state_dir = dir.path().join("state");
         std::fs::create_dir_all(&state_dir).unwrap();
 
-        // Mock harness:
+        // Mock harness (executed under `sh` / dash on Linux CI, which is
+        // stricter than macOS `#!/bin/bash`):
         // - PID 5001: PPID=1, comm=.../freenet-bin, dies on SIGTERM -> TERM only
         // - PID 5002: PPID=1, comm=.../freenet-bin, ignores SIGTERM -> TERM + KILL
         // - PID 5003: PPID=1, comm=freenet, PID reused by python3 after SIGTERM -> TERM only

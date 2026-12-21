@@ -483,9 +483,10 @@ pub(super) fn legacy_launchd_agent_present() -> bool {
 // disk (`~/.local/bin/freenet` by default, `/usr/local/bin/freenet`, etc.).
 //
 // When such a user installs the signed DMG, both auto-starts race for port
-// 7509 on every login: launchd respawns the legacy backend, the DMG wrapper's
-// `kill_stale_freenet_processes` pkills it, launchd respawns it again, and the
-// new wrapper's backend loses the port race and exits 43.
+// 7509 on every login: launchd keeps the legacy wrapper and backend running
+// (and `kill_stale_freenet_processes` only reaps PPID==1 orphans, sparing the
+// legacy wrapper's live child), so the new wrapper's backend loses the port
+// race and exits 43 unless the legacy migration boots out the old agent.
 //
 // On first DMG launch we migrate by removing the legacy plist (after booting
 // out its launchd agent) and the legacy CLI binaries, then letting the normal

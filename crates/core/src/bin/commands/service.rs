@@ -725,16 +725,50 @@ mod tests {
     /// `windows_first_run_wiring_is_present` source-scrape pattern above and
     /// runs on every platform even though the guarded code is
     /// macOS/Windows-only.
+    /// Extract the body of a top-level function from `signature` to its
+    /// matching closing `}`, per `AGENTS.md` source-scrape hygiene.
+    fn fn_body<'a>(src: &'a str, signature: &str) -> &'a str {
+        let start = src
+            .find(signature)
+            .unwrap_or_else(|| panic!("missing function signature: {signature}"));
+        let after_sig = &src[start..];
+        let open_rel = after_sig
+            .find('{')
+            .unwrap_or_else(|| panic!("missing opening brace for: {signature}"));
+        let bytes = after_sig.as_bytes();
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut escape = false;
+        for (i, &b) in bytes[open_rel..].iter().enumerate() {
+            if in_str {
+                if escape {
+                    escape = false;
+                } else if b == b'\\' {
+                    escape = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &after_sig[..open_rel + i + 1];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unterminated function body for: {signature}");
+    }
+
     #[test]
     fn wrapper_lock_is_acquired_before_killing_stale_processes() {
         let wrapper = include_str!("service/wrapper.rs");
-        let run_wrapper_start = wrapper
-            .find("pub(super) fn run_wrapper(")
-            .expect("run_wrapper must exist");
-        let run_wrapper_loop_start = wrapper
-            .find("fn run_wrapper_loop(")
-            .expect("run_wrapper_loop must exist");
-        let run_wrapper_body = &wrapper[run_wrapper_start..run_wrapper_loop_start];
+        let run_wrapper_body = fn_body(wrapper, "pub(super) fn run_wrapper(");
         let acquire_pos = run_wrapper_body
             .find("acquire_wrapper_single_instance_lock()")
             .expect("run_wrapper must call acquire_wrapper_single_instance_lock");
@@ -753,7 +787,7 @@ mod tests {
             "startup kill_stale_freenet_processes must run inside run_wrapper_loop \
              (after the single-instance lock and on the Quit-interruptible background thread)"
         );
-        let loop_body = &wrapper[run_wrapper_loop_start..];
+        let loop_body = fn_body(wrapper, "fn run_wrapper_loop(");
         let loop_kill_pos = loop_body
             .find("kill_stale_freenet_processes(log_dir,")
             .expect("run_wrapper_loop must call kill_stale_freenet_processes");
@@ -2618,6 +2652,8 @@ mod tests {
         // records SIGTERM/SIGKILL to a marker; `kill -0` reports the holder
         // alive until that marker exists (so the TERM->poll->KILL loop ends).
         let killed_marker = dir.join("killed");
+        let term_marker = dir.join("term_sent");
+        let sigkill_marker = dir.join("kill_sent");
         let harness = format!(
             r#"#!/bin/sh
 log_event() {{ :; }}
@@ -2627,7 +2663,16 @@ kill() {{
   case "$1" in -*) sig="$1"; shift;; esac
   case "$sig" in
     -0) [ -f "{marker}" ] && return 1; return 0;;
-    -TERM|-15|-KILL|-9) : > "{marker}"; return 0;;
+    -TERM|-15)
+      : > "{term_marker}"
+      if [ "${{IGNORE_TERM:-0}}" != "1" ]; then
+        : > "{marker}"
+      fi
+      return 0;;
+    -KILL|-9)
+      : > "{sigkill_marker}"
+      : > "{marker}"
+      return 0;;
     *) return 0;;
   esac
 }}
@@ -2636,7 +2681,9 @@ WRAPPER_CHILD_PID=999999
 heal_stale_orphan_or_defer
 echo "RC=$?"
 "#,
-            marker = killed_marker.display()
+            marker = killed_marker.display(),
+            term_marker = term_marker.display(),
+            sigkill_marker = sigkill_marker.display(),
         );
         let harness_path = dir.join("harness.sh");
         std::fs::write(&harness_path, harness).unwrap();
@@ -2662,13 +2709,16 @@ echo "RC=$?"
         //   suffix-strip is exercised (including spaces in install paths).
         write_shim(
             "ps",
-            "for a in \"$@\"; do case \"$a\" in \
-             ppid=) echo \"$HOLDER_PPID\"; exit 0;; \
-             stat=) echo \"S\"; exit 0;; \
-             lstart=) echo \"Mon Dec 21 12:00:00 2026\"; exit 0;; \
-             comm=) echo \"${HOLDER_COMM:-$HOLDER_BIN}\"; exit 0;; \
-             command=) echo \"$HOLDER_BIN network\"; exit 0;; esac; done\nexit 0\n"
-                .to_string(),
+            format!(
+                "for a in \"$@\"; do case \"$a\" in \
+                 uid=) id -u; exit 0;; \
+                 ppid=) echo \"$HOLDER_PPID\"; exit 0;; \
+                 stat=) echo \"S\"; exit 0;; \
+                 lstart=) if [ -f \"{term_marker}\" ] && [ -n \"${{LSTART_AFTER_TERM:-}}\" ]; then echo \"$LSTART_AFTER_TERM\"; else echo \"Mon Dec 21 12:00:00 2026\"; fi; exit 0;; \
+                 comm=) echo \"${{HOLDER_COMM:-$HOLDER_BIN}}\"; exit 0;; \
+                 command=) echo \"$HOLDER_BIN network${{HOLDER_EXTRA_ARGS:+ $HOLDER_EXTRA_ARGS}}\"; exit 0;; esac; done\nexit 0\n",
+                term_marker = term_marker.display(),
+            ),
         );
         // readlink -f: map any /proc/PID/exe to the holder binary; passthrough.
         write_shim(
@@ -2801,6 +2851,47 @@ echo "RC=$?"
         assert!(
             stdout_g.contains("RC=1") && !killed_marker.exists(),
             "non-freenet comm must be DEFERRED, not killed (#6097), got: {stdout_g}"
+        );
+
+        // (h) holder ignores SIGTERM and `lstart` changes after SIGTERM (PID
+        // reused by a new process) -> SIGTERM was sent, SIGKILL must NOT fire.
+        std::fs::remove_file(&killed_marker).ok();
+        std::fs::remove_file(&term_marker).ok();
+        std::fs::remove_file(&sigkill_marker).ok();
+        let out_h = std::process::Command::new("sh")
+            .arg(&harness_path)
+            .env("PATH", &path_env)
+            .env("HOLDER_VER", "0.9.0 (old)")
+            .env("HOLDER_PPID", "1")
+            .env("HOLDER_BIN", &default_holder_bin)
+            .env("IGNORE_TERM", "1")
+            .env("LSTART_AFTER_TERM", "Mon Dec 21 12:05:00 2026")
+            .output()
+            .expect("failed to run heal harness (lstart PID reuse)");
+        let stdout_h = String::from_utf8_lossy(&out_h.stdout);
+        assert!(
+            stdout_h.contains("RC=0") && term_marker.exists() && !sigkill_marker.exists(),
+            "reused PID (different lstart after SIGTERM) must NOT receive SIGKILL (#6097), got: {stdout_h}"
+        );
+
+        // (i) custom instance flag (`--ws-api-port 7510`) must be DEFERRED
+        // without signaling even when PPID==1 and version is stale (#6097).
+        std::fs::remove_file(&killed_marker).ok();
+        std::fs::remove_file(&term_marker).ok();
+        std::fs::remove_file(&sigkill_marker).ok();
+        let out_i = std::process::Command::new("sh")
+            .arg(&harness_path)
+            .env("PATH", &path_env)
+            .env("HOLDER_VER", "0.9.0 (old)")
+            .env("HOLDER_PPID", "1")
+            .env("HOLDER_BIN", &default_holder_bin)
+            .env("HOLDER_EXTRA_ARGS", "--ws-api-port 7510")
+            .output()
+            .expect("failed to run heal harness (custom instance flag)");
+        let stdout_i = String::from_utf8_lossy(&out_i.stdout);
+        assert!(
+            stdout_i.contains("RC=1") && !term_marker.exists() && !sigkill_marker.exists(),
+            "custom --ws-api-port holder must be DEFERRED without signaling (#6097), got: {stdout_i}"
         );
     }
 
@@ -6336,6 +6427,301 @@ malformed line without numbers
         assert_eq!(*abort_ops.events.borrow(), vec!["NOTE:2002", "TERM:2002"]);
     }
 
+    #[test]
+    fn linux_protection_decision_protects_env_systemd_and_fail_safe_errors_6097() {
+        let my_cg = "0::/user.slice/user-1000.slice/session-1.scope
+";
+        let other_cg = "0::/system.slice/freenet-hosted.service
+";
+        let clean_env = b"HOME=/home/ian PATH=/usr/bin ";
+
+        // Unreadable environ -> fail safe (protected)
+        assert!(linux_protection_decision(
+            1234,
+            None,
+            Some(my_cg),
+            my_cg,
+            |_| unreachable!("must short-circuit before systemctl")
+        ));
+
+        // Custom env vars -> protected
+        for env in [
+            b"WS_API_PORT=7510 ".as_slice(),
+            b"CONFIG_DIR=/var/lib/freenet-hosted ".as_slice(),
+            b"DATA_DIR=/srv/freenet/data ".as_slice(),
+        ] {
+            assert!(linux_protection_decision(
+                1234,
+                Some(env),
+                Some(my_cg),
+                my_cg,
+                |_| unreachable!("must short-circuit on custom env var")
+            ));
+        }
+
+        // Empty custom env var -> NOT protected by env
+        assert!(!linux_protection_decision(
+            1234,
+            Some(b"WS_API_PORT= HOME=/home/ian "),
+            Some(my_cg),
+            my_cg,
+            |_| unreachable!("same cgroup must not query systemctl")
+        ));
+
+        // Unreadable or empty cgroup -> fail safe (protected)
+        assert!(linux_protection_decision(
+            1234,
+            Some(clean_env),
+            None,
+            my_cg,
+            |_| unreachable!()
+        ));
+        assert!(linux_protection_decision(
+            1234,
+            Some(clean_env),
+            Some(""),
+            my_cg,
+            |_| unreachable!()
+        ));
+
+        // Different cgroup, live MainPID == pid -> protected
+        let mut queried = Vec::new();
+        assert!(linux_protection_decision(
+            1234,
+            Some(clean_env),
+            Some(other_cg),
+            my_cg,
+            |unit| {
+                queried.push(unit.to_string());
+                Ok(Some(1234))
+            }
+        ));
+        assert_eq!(queried, vec!["freenet-hosted.service"]);
+
+        // Different cgroup, stopped unit (MainPID=0) -> NOT protected
+        assert!(!linux_protection_decision(
+            1234,
+            Some(clean_env),
+            Some(other_cg),
+            my_cg,
+            |_| Ok(Some(0))
+        ));
+
+        // Different cgroup, different MainPID -> NOT protected
+        assert!(!linux_protection_decision(
+            1234,
+            Some(clean_env),
+            Some(other_cg),
+            my_cg,
+            |_| Ok(Some(9999))
+        ));
+
+        // systemctl failure / timeout -> fail safe (protected)
+        assert!(linux_protection_decision(
+            1234,
+            Some(clean_env),
+            Some(other_cg),
+            my_cg,
+            |_| Err(())
+        ));
+
+        // Unparseable systemctl output -> fail safe (protected)
+        assert!(linux_protection_decision(
+            1234,
+            Some(clean_env),
+            Some(other_cg),
+            my_cg,
+            |_| Ok(None)
+        ));
+    }
+
+    #[test]
+    fn orphan_reaper_state_machine_abort_and_failsafe_branches_6097() {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        struct BranchMockOps {
+            rows: Vec<PsRow>,
+            infos: RefCell<HashMap<u32, Option<PsProcessInfo>>>,
+            sigterm_result: bool,
+            abort_after_sigterms: Option<usize>,
+            abort_on_post_kill_sleep: bool,
+            sigterms_seen: RefCell<usize>,
+            sleeps_seen: RefCell<usize>,
+            events: RefCell<Vec<String>>,
+        }
+
+        impl OrphanReapOps for BranchMockOps {
+            fn list_processes(&self) -> Option<Vec<PsRow>> {
+                Some(self.rows.clone())
+            }
+            fn inspect_pid(&self, pid: u32) -> Option<PsProcessInfo> {
+                self.infos.borrow().get(&pid).cloned().flatten()
+            }
+            fn record_deliberate_stop(&self, pid: u32) {
+                self.events.borrow_mut().push(format!("NOTE:{pid}"));
+            }
+            fn send_sigterm(&self, pid: u32) -> bool {
+                self.events.borrow_mut().push(format!("TERM:{pid}"));
+                *self.sigterms_seen.borrow_mut() += 1;
+                self.sigterm_result
+            }
+            fn send_sigkill(&self, pid: u32) -> bool {
+                self.events.borrow_mut().push(format!("KILL:{pid}"));
+                true
+            }
+            fn sleep_step(&self, _duration: Duration) {
+                *self.sleeps_seen.borrow_mut() += 1;
+            }
+            fn should_abort(&self) -> bool {
+                if let Some(n) = self.abort_after_sigterms {
+                    if *self.sigterms_seen.borrow() >= n {
+                        return true;
+                    }
+                }
+                self.abort_on_post_kill_sleep && *self.sleeps_seen.borrow() >= 1
+            }
+        }
+
+        let make_row = |pid| PsRow {
+            uid: 501,
+            pid,
+            ppid: 1,
+            command: "/Applications/Freenet.app/Contents/MacOS/freenet-bin network".to_string(),
+        };
+        let make_info = |lstart: Option<&str>| PsProcessInfo {
+            uid: 501,
+            ppid: 1,
+            stat: "S".to_string(),
+            comm: "/Applications/Freenet.app/Contents/MacOS/freenet-bin".to_string(),
+            command: "/Applications/Freenet.app/Contents/MacOS/freenet-bin network".to_string(),
+            lstart: lstart.map(str::to_string),
+        };
+
+        // (a) Abort between candidates: 2nd candidate must never receive SIGTERM.
+        let ops_a = BranchMockOps {
+            rows: vec![make_row(3001), make_row(3002)],
+            infos: RefCell::new(HashMap::from([
+                (3001, Some(make_info(Some("Mon Dec 21 12:00:00 2026")))),
+                (3002, Some(make_info(Some("Mon Dec 21 12:00:00 2026")))),
+            ])),
+            sigterm_result: true,
+            abort_after_sigterms: Some(1),
+            abort_on_post_kill_sleep: false,
+            sigterms_seen: RefCell::new(0),
+            sleeps_seen: RefCell::new(0),
+            events: RefCell::new(Vec::new()),
+        };
+        let sum_a = reap_orphan_freenet_processes_with_ops(
+            &ops_a,
+            501,
+            999,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_millis(200),
+        );
+        assert_eq!(
+            sum_a,
+            ReapSummary {
+                signaled: 1,
+                escalated: 0,
+                aborted: true
+            }
+        );
+        assert_eq!(*ops_a.events.borrow(), vec!["NOTE:3001", "TERM:3001"]);
+
+        // (b) Abort during post-SIGKILL wait with zero grace: escalated=1, aborted=true.
+        let ops_b = BranchMockOps {
+            rows: vec![make_row(3003)],
+            infos: RefCell::new(HashMap::from([(
+                3003,
+                Some(make_info(Some("Mon Dec 21 12:00:00 2026"))),
+            )])),
+            sigterm_result: true,
+            abort_after_sigterms: None,
+            abort_on_post_kill_sleep: true,
+            sigterms_seen: RefCell::new(0),
+            sleeps_seen: RefCell::new(0),
+            events: RefCell::new(Vec::new()),
+        };
+        let sum_b = reap_orphan_freenet_processes_with_ops(
+            &ops_b,
+            501,
+            999,
+            Duration::ZERO,
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+        );
+        assert_eq!(
+            sum_b,
+            ReapSummary {
+                signaled: 1,
+                escalated: 1,
+                aborted: true
+            }
+        );
+        assert_eq!(*ops_b.sleeps_seen.borrow(), 1);
+        assert_eq!(
+            *ops_b.events.borrow(),
+            vec!["NOTE:3003", "TERM:3003", "KILL:3003"]
+        );
+
+        // (c) send_sigterm returns false -> not counted as signaled, no SIGKILL.
+        let ops_c = BranchMockOps {
+            rows: vec![make_row(3004)],
+            infos: RefCell::new(HashMap::from([(
+                3004,
+                Some(make_info(Some("Mon Dec 21 12:00:00 2026"))),
+            )])),
+            sigterm_result: false,
+            abort_after_sigterms: None,
+            abort_on_post_kill_sleep: false,
+            sigterms_seen: RefCell::new(0),
+            sleeps_seen: RefCell::new(0),
+            events: RefCell::new(Vec::new()),
+        };
+        let sum_c = reap_orphan_freenet_processes_with_ops(
+            &ops_c,
+            501,
+            999,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_millis(200),
+        );
+        assert_eq!(sum_c, ReapSummary::default());
+        assert_eq!(*ops_c.events.borrow(), vec!["NOTE:3004", "TERM:3004"]);
+
+        // (d) Missing initial lstart (`None`) -> fail safe: SIGTERM sent, SIGKILL skipped.
+        let ops_d = BranchMockOps {
+            rows: vec![make_row(3005)],
+            infos: RefCell::new(HashMap::from([(3005, Some(make_info(None)))])),
+            sigterm_result: true,
+            abort_after_sigterms: None,
+            abort_on_post_kill_sleep: false,
+            sigterms_seen: RefCell::new(0),
+            sleeps_seen: RefCell::new(0),
+            events: RefCell::new(Vec::new()),
+        };
+        let sum_d = reap_orphan_freenet_processes_with_ops(
+            &ops_d,
+            501,
+            999,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_millis(200),
+        );
+        assert_eq!(
+            sum_d,
+            ReapSummary {
+                signaled: 1,
+                escalated: 0,
+                aborted: false
+            }
+        );
+        assert_eq!(*ops_d.events.borrow(), vec!["NOTE:3005", "TERM:3005"]);
+    }
+
     // Real-OS integration check for the `ps` invocations used by
     // `UnixOrphanReapOps`: verifies the exact CLI flags work against this
     // platform's `ps` binary (Linux procps and macOS BSD ps) and parse the
@@ -6376,12 +6762,32 @@ malformed line without numbers
             info.lstart.as_deref().is_some_and(|s| !s.is_empty()),
             "real `ps -o lstart=` must yield a non-empty timestamp for PID reuse checks"
         );
+        // Also exercise the full `OrphanReapOps::inspect_pid` path (including
+        // the Linux `/proc/<pid>/environ` and `/proc/<pid>/cgroup` guard).
+        let has_custom_env = ["WS_API_PORT", "CONFIG_DIR", "DATA_DIR"]
+            .iter()
+            .any(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()));
+        let guarded = ops.inspect_pid(my_pid);
+        if has_custom_env {
+            #[cfg(target_os = "linux")]
+            assert!(
+                guarded.is_none(),
+                "current process with custom env var must be protected on Linux"
+            );
+        } else {
+            let guarded_info = guarded.expect(
+                "full inspect_pid on current test process (same cgroup, no custom env) must succeed",
+            );
+            assert_eq!(guarded_info.uid, my_uid);
+        }
     }
 
     // Behavioral regression for real OS signal escalation (#3967, #6097): a real
     // Unix child that traps and ignores SIGTERM must be force-killed with
     // SIGKILL via `reap_orphan_freenet_processes_with_ops` + `send_unix_signal`,
     // while a child that exits cleanly on SIGTERM must not be escalated.
+    // Intentionally scoped to `self.child_pid` (instead of scanning the host
+    // process table) so running tests never signals a developer's own nodes.
     #[cfg(unix)]
     struct RealChildReapOps {
         child_pid: u32,
@@ -6402,8 +6808,17 @@ malformed line without numbers
             if pid != self.child_pid {
                 return None;
             }
+            let pid_str = pid.to_string();
+            let lstart = std::process::Command::new("ps")
+                .env("LC_ALL", "C")
+                .args(["-o", "lstart=", "-p", &pid_str])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty());
             let output = std::process::Command::new("ps")
-                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .args(["-o", "stat=", "-p", &pid_str])
                 .output()
                 .ok()?;
             if !output.status.success() {
@@ -6419,7 +6834,7 @@ malformed line without numbers
                 stat,
                 comm: "/Applications/Freenet.app/Contents/MacOS/freenet-bin".into(),
                 command: "/Applications/Freenet.app/Contents/MacOS/freenet-bin network".into(),
-                lstart: None,
+                lstart,
             })
         }
         fn send_sigterm(&self, pid: u32) -> bool {
@@ -6554,7 +6969,6 @@ malformed line without numbers
     }
 
     #[test]
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
     fn tray_quit_requested_treats_disconnect_as_false_and_preserves_other_actions_6097() {
         use super::super::tray::TrayAction;
         use std::cell::RefCell;
@@ -6593,6 +7007,116 @@ malformed line without numbers
     }
 
     #[test]
+    fn drain_pre_spawn_tray_actions_honors_stop_order_and_drops_stale_restart_6097() {
+        use super::super::tray::TrayAction;
+        use std::collections::VecDeque;
+        use wrapper::{PreSpawnTrayOutcome, PreSpawnTrayPlan, drain_pre_spawn_tray_actions};
+
+        // [Quit] -> immediate Quit
+        let mut q = VecDeque::from([TrayAction::Quit]);
+        assert_eq!(
+            drain_pre_spawn_tray_actions(&mut q),
+            PreSpawnTrayPlan {
+                outcome: PreSpawnTrayOutcome::Quit,
+                open_logs: false
+            }
+        );
+
+        // [Stop] -> stays stopped, no spawn
+        let mut q = VecDeque::from([TrayAction::Stop]);
+        assert_eq!(
+            drain_pre_spawn_tray_actions(&mut q),
+            PreSpawnTrayPlan {
+                outcome: PreSpawnTrayOutcome::Stop,
+                open_logs: false
+            }
+        );
+        assert!(q.is_empty());
+
+        // [Start, Stop] -> user's last click was Stop; Start must NOT remain
+        // buffered to wake wait_while_stopped back up!
+        let mut q = VecDeque::from([TrayAction::Start, TrayAction::Stop]);
+        assert_eq!(
+            drain_pre_spawn_tray_actions(&mut q),
+            PreSpawnTrayPlan {
+                outcome: PreSpawnTrayOutcome::Stop,
+                open_logs: false
+            }
+        );
+        assert!(q.is_empty());
+
+        // [Restart, Stop] -> stays stopped, Restart dropped
+        let mut q = VecDeque::from([TrayAction::Restart, TrayAction::Stop]);
+        assert_eq!(
+            drain_pre_spawn_tray_actions(&mut q),
+            PreSpawnTrayPlan {
+                outcome: PreSpawnTrayOutcome::Stop,
+                open_logs: false
+            }
+        );
+        assert!(q.is_empty());
+
+        // [Stop, Start] -> proceeds to spawn, Stop superseded
+        let mut q = VecDeque::from([TrayAction::Stop, TrayAction::Start]);
+        assert_eq!(
+            drain_pre_spawn_tray_actions(&mut q),
+            PreSpawnTrayPlan {
+                outcome: PreSpawnTrayOutcome::Proceed,
+                open_logs: false
+            }
+        );
+        assert!(q.is_empty());
+
+        // [Restart] -> proceeds to spawn without leaving Restart queued to
+        // SIGKILL the freshly spawned node
+        let mut q = VecDeque::from([TrayAction::Restart]);
+        assert_eq!(
+            drain_pre_spawn_tray_actions(&mut q),
+            PreSpawnTrayPlan {
+                outcome: PreSpawnTrayOutcome::Proceed,
+                open_logs: false
+            }
+        );
+        assert!(q.is_empty());
+
+        // [ViewLogs, CheckUpdate] -> ViewLogs flagged, CheckUpdate preserved
+        let mut q = VecDeque::from([TrayAction::ViewLogs, TrayAction::CheckUpdate]);
+        assert_eq!(
+            drain_pre_spawn_tray_actions(&mut q),
+            PreSpawnTrayPlan {
+                outcome: PreSpawnTrayOutcome::Proceed,
+                open_logs: true
+            }
+        );
+        assert_eq!(q.len(), 1);
+        assert!(matches!(q.pop_front(), Some(TrayAction::CheckUpdate)));
+
+        // [OpenDashboard, Stop] -> Stop clears OpenDashboard so browser does
+        // not open for a stopped node
+        let mut q = VecDeque::from([TrayAction::OpenDashboard, TrayAction::Stop]);
+        assert_eq!(
+            drain_pre_spawn_tray_actions(&mut q),
+            PreSpawnTrayPlan {
+                outcome: PreSpawnTrayOutcome::Stop,
+                open_logs: false
+            }
+        );
+        assert!(q.is_empty());
+
+        // [OpenDashboard] -> preserved in pending to open after node spawns
+        let mut q = VecDeque::from([TrayAction::OpenDashboard]);
+        assert_eq!(
+            drain_pre_spawn_tray_actions(&mut q),
+            PreSpawnTrayPlan {
+                outcome: PreSpawnTrayOutcome::Proceed,
+                open_logs: false
+            }
+        );
+        assert_eq!(q.len(), 1);
+        assert!(matches!(q.pop_front(), Some(TrayAction::OpenDashboard)));
+    }
+
+    #[test]
     fn service_command_needs_config_paths_matches_variants() {
         assert!(
             !ServiceCommand::Install {
@@ -6623,25 +7147,28 @@ malformed line without numbers
 
     #[test]
     fn unix_orphan_reapers_do_not_use_broad_pkill_f_6097() {
+        let strip_comments = |s: &str| -> String {
+            s.lines()
+                .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+                .collect::<Vec<_>>()
+                .join(
+                    "
+",
+                )
+        };
         let wrapper = include_str!("service/wrapper.rs");
         let purge = include_str!("service/purge.rs");
         assert!(
-            !wrapper.contains(r#"Command::new("pkill")"#),
-            "wrapper.rs must delegate Unix reaping to shared orphan reaper, not pkill -f (#6097)"
+            !strip_comments(wrapper).contains("pkill"),
+            "wrapper.rs must delegate Unix reaping to shared orphan reaper, not pkill (#6097)"
         );
         assert!(
-            !purge.contains(r#"Command::new("pkill")"#),
-            "purge.rs must use verified ps + libc::kill orphan reaping, not pkill -f (#6097)"
+            !strip_comments(purge).contains("pkill"),
+            "purge.rs must use verified ps + libc::kill orphan reaping, not pkill (#6097)"
         );
         // Startup orphan reap must run inside run_wrapper_loop (background thread,
         // Quit-interruptible), NOT on the main tray thread in run_wrapper.
-        let run_wrapper_start = wrapper
-            .find("pub(super) fn run_wrapper(")
-            .expect("run_wrapper must exist");
-        let run_wrapper_loop_start = wrapper
-            .find("fn run_wrapper_loop(")
-            .expect("run_wrapper_loop must exist");
-        let run_wrapper_body = &wrapper[run_wrapper_start..run_wrapper_loop_start];
+        let run_wrapper_body = fn_body(wrapper, "pub(super) fn run_wrapper(");
         assert!(
             !run_wrapper_body.contains("kill_stale_freenet_processes("),
             "startup kill_stale_freenet_processes must move out of run_wrapper into run_wrapper_loop (#6097)"

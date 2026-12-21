@@ -162,8 +162,12 @@ pub(super) fn parse_ps_verify_output(
 
 /// True iff `raw_comm`'s basename is exactly `freenet` or `freenet-bin`.
 ///
-/// Handles both Linux `ps -o comm=` (basename) and macOS `ps -o comm=` (full
-/// executable path, potentially containing spaces in parent directories).
+/// Handles both Linux `ps -o comm=` (kernel task name basename, which also
+/// resists `argv[0]` spoofing) and macOS BSD `ps -ww -o comm=` (executable
+/// path / `argv[0]`, potentially containing spaces in parent directories).
+/// On both platforms this rejects shell wrappers and search tools (e.g.
+/// `/bin/sh -c ... freenet network`, `grep`) whose executable basename is
+/// neither `freenet` nor `freenet-bin`.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(super) fn is_freenet_comm(raw_comm: &str) -> bool {
     let base = raw_comm.trim().rsplit('/').next().unwrap_or("");
@@ -329,7 +333,7 @@ pub(super) fn is_verified_live_orphan(info: &PsProcessInfo, self_uid: u32) -> bo
 /// True iff raw NUL-delimited `/proc/<pid>/environ` bytes set `WS_API_PORT`,
 /// `CONFIG_DIR`, or `DATA_DIR` (matching the Linux `ORPHAN_REAP_PREFLIGHT`
 /// guard so hosted or custom env-configured nodes are never reaped).
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn environ_has_custom_instance_var(environ: &[u8]) -> bool {
     environ.split(|&b| b == 0).any(|entry| {
         let Ok(s) = std::str::from_utf8(entry) else {
@@ -343,7 +347,7 @@ pub(super) fn environ_has_custom_instance_var(environ: &[u8]) -> bool {
 }
 
 /// Extract unique systemd `*.service` unit names from `/proc/<pid>/cgroup`.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn cgroup_service_units(cgroup: &str) -> Vec<String> {
     let mut units = Vec::new();
     for line in cgroup.lines() {
@@ -358,7 +362,7 @@ pub(super) fn cgroup_service_units(cgroup: &str) -> Vec<String> {
 }
 
 /// Parse `MainPID=<n>` from `systemctl show -p MainPID <unit>`.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn parse_systemctl_main_pid(output: &str) -> Option<u32> {
     for line in output.lines() {
         if let Some(rest) = line.trim().strip_prefix("MainPID=") {
@@ -366,6 +370,51 @@ pub(super) fn parse_systemctl_main_pid(output: &str) -> Option<u32> {
         }
     }
     None
+}
+
+/// Pure decision function for [`is_linux_protected_process`].
+///
+/// Returns `true` (protected, do not signal) when:
+/// - `/proc/<pid>/environ` is unreadable (`None`) or sets `WS_API_PORT`,
+///   `CONFIG_DIR`, or `DATA_DIR`;
+/// - `/proc/<pid>/cgroup` is unreadable (`None`) or empty;
+/// - `pid` is in a different cgroup from `my_cgroup` and any `*.service` unit
+///   in its cgroup either reports `MainPID == pid` or fails to resolve
+///   (`Err(())` or `Ok(None)`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn linux_protection_decision<F>(
+    pid: u32,
+    environ: Option<&[u8]>,
+    cgroup: Option<&str>,
+    my_cgroup: &str,
+    mut query_unit_main_pid: F,
+) -> bool
+where
+    F: FnMut(&str) -> Result<Option<u32>, ()>,
+{
+    let Some(environ) = environ else {
+        return true;
+    };
+    if environ_has_custom_instance_var(environ) {
+        return true;
+    }
+
+    let Some(cg) = cgroup else {
+        return true;
+    };
+    if cg.is_empty() {
+        return true;
+    }
+    if cg != my_cgroup {
+        for unit in cgroup_service_units(cg) {
+            match query_unit_main_pid(&unit) {
+                Ok(Some(main_pid)) if main_pid == pid => return true,
+                Ok(Some(_)) => {}
+                Ok(None) | Err(()) => return true,
+            }
+        }
+    }
+    false
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -490,10 +539,15 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
                 aborted: true,
             };
         }
+        let Some(expected) = expected_lstart.as_deref() else {
+            // Without an initial `lstart` timestamp we cannot rule out PID reuse
+            // across the grace window, so fail safe and skip SIGKILL.
+            continue;
+        };
         let Some(info) = ops.inspect_pid(pid) else {
             continue;
         };
-        if !is_same_verified_orphan(&info, self_uid, expected_lstart.as_deref()) {
+        if !is_same_verified_orphan(&info, self_uid, Some(expected)) {
             continue;
         }
         if ops.send_sigkill(pid) {
@@ -538,47 +592,69 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
     }
 }
 
+/// Query `systemctl show -p MainPID <unit>` with a bounded timeout so a wedged
+/// D-Bus or systemd daemon cannot hang `freenet service doctor` or the wrapper.
+#[cfg(target_os = "linux")]
+fn query_systemd_unit_main_pid(
+    unit: &str,
+    timeout: std::time::Duration,
+) -> Result<Option<u32>, ()> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = std::process::Command::new("systemctl")
+        .args(["show", "-p", "MainPID", unit])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| ())?;
+
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Err(());
+                }
+                let mut buf = Vec::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    stdout.read_to_end(&mut buf).map_err(|_| ())?;
+                }
+                let stdout = String::from_utf8_lossy(&buf);
+                return Ok(parse_systemctl_main_pid(&stdout));
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    drop(child.kill());
+                    drop(child.wait());
+                    return Err(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(_) => {
+                drop(child.kill());
+                drop(child.wait());
+                return Err(());
+            }
+        }
+    }
+}
+
 /// Linux-specific extra safety guard matching `linux::ORPHAN_REAP_PREFLIGHT`:
 /// spares processes whose `/proc/<pid>/environ` configures a custom instance
 /// (`WS_API_PORT`, `CONFIG_DIR`, `DATA_DIR`) or that are the live `MainPID` of
 /// another systemd `.service` unit (under systemd system mode, every service's
-/// `MainPID` has `PPID == 1`). Fails open (returns `true` = protected) if
-/// `/proc` or `systemctl` cannot be inspected.
+/// `MainPID` has `PPID == 1`). Fails safe (returns `true` = protected) if
+/// `/proc` or `systemctl` cannot be inspected or times out.
 #[cfg(target_os = "linux")]
 fn is_linux_protected_process(pid: u32) -> bool {
-    let Ok(environ) = std::fs::read(format!("/proc/{pid}/environ")) else {
-        return true;
-    };
-    if environ_has_custom_instance_var(&environ) {
-        return true;
-    }
-
-    let Ok(cg) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
-        return true;
-    };
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok();
+    let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
     let my_cg = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-    if cg.is_empty() {
-        return true;
-    }
-    if cg != my_cg {
-        for unit in cgroup_service_units(&cg) {
-            let output = std::process::Command::new("systemctl")
-                .args(["show", "-p", "MainPID", &unit])
-                .output();
-            match output {
-                Ok(out) if out.status.success() => {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    match parse_systemctl_main_pid(&stdout) {
-                        Some(main_pid) if main_pid == pid => return true,
-                        Some(_) => {}
-                        None => return true,
-                    }
-                }
-                _ => return true,
-            }
-        }
-    }
-    false
+    linux_protection_decision(pid, environ.as_deref(), cg.as_deref(), &my_cg, |unit| {
+        query_systemd_unit_main_pid(unit, std::time::Duration::from_secs(5))
+    })
 }
 
 #[cfg(unix)]
@@ -594,6 +670,17 @@ impl UnixOrphanReapOps<'_> {
     /// Query `ps` for a single PID without applying the Linux `/proc` guard.
     pub(super) fn inspect_pid_ps(&self, pid: u32) -> Option<PsProcessInfo> {
         let pid_str = pid.to_string();
+        // Capture `lstart` BEFORE querying identity columns so if the PID is
+        // recycled between queries, the recorded `lstart` belongs to the older
+        // process and will mismatch on the pre-SIGKILL re-verification.
+        let lstart = std::process::Command::new("ps")
+            .env("LC_ALL", "C")
+            .args(["-o", "lstart=", "-p", &pid_str])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
         let meta = std::process::Command::new("ps")
             .args([
                 "-ww", "-o", "uid=", "-o", "ppid=", "-o", "stat=", "-o", "comm=", "-p", &pid_str,
@@ -610,14 +697,6 @@ impl UnixOrphanReapOps<'_> {
         if !cmd_out.status.success() {
             return None;
         }
-        let lstart = std::process::Command::new("ps")
-            .env("LC_ALL", "C")
-            .args(["-o", "lstart=", "-p", &pid_str])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty());
 
         let meta_stdout = String::from_utf8_lossy(&meta.stdout);
         let cmd_stdout = String::from_utf8_lossy(&cmd_out.stdout);
@@ -734,11 +813,11 @@ pub(super) fn reap_orphan_freenet_processes(
         ORPHAN_REAP_POLL_INTERVAL,
     );
     if summary.signaled > 0 {
-        if summary.escalated > 0 {
+        if summary.aborted && summary.escalated > 0 {
             log_wrapper_event(
                 log_dir,
                 &format!(
-                    "{context}: reaped {} orphaned freenet network process(es) ({} ignored SIGTERM and required SIGKILL)",
+                    "{context}: aborted orphan reap wait after signaling {} process(es) ({} ignored SIGTERM and required SIGKILL)",
                     summary.signaled, summary.escalated
                 ),
             );
@@ -748,6 +827,14 @@ pub(super) fn reap_orphan_freenet_processes(
                 &format!(
                     "{context}: aborted orphan reap wait after signaling {} process(es)",
                     summary.signaled
+                ),
+            );
+        } else if summary.escalated > 0 {
+            log_wrapper_event(
+                log_dir,
+                &format!(
+                    "{context}: reaped {} orphaned freenet network process(es) ({} ignored SIGTERM and required SIGKILL)",
+                    summary.signaled, summary.escalated
                 ),
             );
         } else {
@@ -766,8 +853,8 @@ pub(super) fn reap_orphan_freenet_processes(
 /// Reap stale orphaned `freenet network` / `freenet-bin network` processes for
 /// `freenet service doctor`, escalating SIGTERM -> SIGKILL for holdouts.
 #[cfg(unix)]
-fn reap_stale_freenet_processes_escalating(log_dir: &Path) -> usize {
-    reap_orphan_freenet_processes(log_dir, "doctor", &|| false).escalated
+fn reap_stale_freenet_processes_escalating(log_dir: &Path) -> ReapSummary {
+    reap_orphan_freenet_processes(log_dir, "doctor", &|| false)
 }
 
 /// Recover a wedged service install (issue #3967). Orchestrates the manual
@@ -811,9 +898,14 @@ pub(super) fn service_doctor(system: bool) -> Result<()> {
     {
         let log_dir = doctor_log_dir();
         println!("  - Reaping stale 'freenet network' processes...");
-        let escalated = reap_stale_freenet_processes_escalating(&log_dir);
-        if escalated > 0 {
-            println!("    ({escalated} process(es) ignored SIGTERM and were force-killed)");
+        let summary = reap_stale_freenet_processes_escalating(&log_dir);
+        if summary.escalated > 0 {
+            println!(
+                "    (reaped {} orphaned process(es); {} ignored SIGTERM and were force-killed)",
+                summary.signaled, summary.escalated
+            );
+        } else if summary.signaled > 0 {
+            println!("    (reaped {} orphaned process(es))", summary.signaled);
         }
     }
     #[cfg(target_os = "windows")]
