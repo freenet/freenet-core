@@ -56,7 +56,9 @@ expect() {
 #   T0     install.sh v1, uninstall.sh u1          tag v0.9.0 at T0
 #   T0+2d  install.sh v2
 #   T0+4d  an unrelated commit, the branch point
-#     T0+5d  bump commit off main                  tag v0.10.0 at T0+5d
+#     T0+4.5d  bump commit off main                tag v0.10.0 at T0+5d
+# The tag is dated half a day after the commit it tags, so a lag dated from
+# the tagged commit (132h) cannot pass for one dated from the tag (120h).
 #   T0+9d  install.sh v3 (main, unreleased)        tag v0.10.1-rc1 at T0+9d
 repo="$tmp/repo"; git init -q -b main "$repo"
 printf '*.sh text eol=lf\n' > "$repo/.gitattributes"   # as in this repo
@@ -68,7 +70,7 @@ commit "$repo" "$((T0 + 2 * DAY))" install.sh v2
 commit "$repo" "$((T0 + 4 * DAY))" other.txt x
 g "$repo" checkout -q -b release/v0.10.0
 printf '0.10.0\n' > "$repo/VERSION"; g "$repo" add VERSION
-at "$((T0 + 5 * DAY))" g "$repo" commit -q -m "bump versions to 0.10.0"
+at "$((T0 + 4 * DAY + DAY / 2))" g "$repo" commit -q -m "bump versions to 0.10.0"
 release "$repo" "$((T0 + 5 * DAY))" v0.10.0
 g "$repo" checkout -q main
 commit "$repo" "$((T0 + 9 * DAY))" install.sh v3
