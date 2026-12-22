@@ -994,8 +994,9 @@ pub(crate) fn reclaim_evicted_contract(
         crate::contract::Priority::NetworkRelay,
     );
     if !queued {
-        // The control lane is full (#3333). The hosting-cache entry is already
-        // gone, so only the periodic sweep's retry can still reclaim the disk.
+        // The control lane is full (#3333), or the node is shutting down. The
+        // hosting-cache entry is already gone, so only the periodic sweep's
+        // retry can still reclaim the disk.
         op_manager
             .ring
             .pending_reclamation_add(key, expected_generation);

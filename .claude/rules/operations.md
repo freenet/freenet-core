@@ -335,7 +335,9 @@ shared `contract_code_cache` lock-free and offloads cold `.wasm` disk reads via
 **Admission lanes in front of the fair queue (ANT-2026-K0YQ8CG4).** Events
 reach `contract_handling` over four channels, chosen by `handler::Lane::of`:
 control (`ClientDisconnect`, `EvictContract`, by event type and whatever
-their priority; unbounded, never refused), client (`ClientLocal`, 2048),
+their priority; 65,536, a memory bound far above any expected backlog, and a
+refused `EvictContract` must go to `Ring::pending_reclamation_add`, #3333),
+client (`ClientLocal`, 2048),
 relay (`NetworkRelay`, 1024) and background (`Background`, 256). Every send
 into them is non-blocking (`try_send`); NEVER add a `.send().await` there
 (pinned by `no_send_into_the_lanes_waits`). A full bounded lane answers the

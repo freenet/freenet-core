@@ -657,8 +657,7 @@ mod tests {
     #[tokio::test]
     async fn a_stalled_client_event_loop_does_not_grow_the_response_queue_past_its_capacity() {
         use crate::contract::{
-            CLIENT_RESPONSES_CAPACITY, client_responses_channel, client_responses_dropped,
-            client_responses_peak,
+            CLIENT_RESPONSES_CAPACITY, client_responses_channel, fill_queue_router_snapshot,
         };
 
         const OVER: usize = 10;
@@ -689,7 +688,9 @@ mod tests {
         let (_session_tx, session_rx) = mpsc::channel(1);
         let (mut responses, responses_tx) = client_responses_channel();
         let mut actor = SessionActor::new(session_rx, responses_tx);
-        let dropped_before = client_responses_dropped();
+        let mut snapshot = crate::router::Router::new(&[]).snapshot();
+        fill_queue_router_snapshot(&mut snapshot);
+        let dropped_before = snapshot.client_responses_dropped_total.unwrap();
 
         let first = answer(&mut actor, false).await;
         tokio::time::timeout(Duration::from_secs(60), async {
@@ -702,8 +703,9 @@ mod tests {
 
         assert_eq!(responses.len(), CLIENT_RESPONSES_CAPACITY);
         // Not exact counts: the counters are process-global.
-        assert!(client_responses_dropped() >= dropped_before + OVER as u64);
-        assert!(client_responses_peak() >= CLIENT_RESPONSES_CAPACITY as u64);
+        fill_queue_router_snapshot(&mut snapshot);
+        assert!(snapshot.client_responses_dropped_total >= Some(dropped_before + OVER as u64));
+        assert!(snapshot.client_response_queue_peak >= Some(CLIENT_RESPONSES_CAPACITY as u64));
 
         // The oldest responses are the ones kept, and delivery resumes.
         let (_, request_id, _) = responses.recv().await.expect("queued");

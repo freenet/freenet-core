@@ -1144,10 +1144,11 @@ pub(crate) struct HostingManager {
     /// Two skip points add entries here (both close narrow disk-leak
     /// edge cases — see PR #4212 review round 7):
     ///
-    /// 1. **Queue-full drop**: when the per-contract fair queue rejects
-    ///    an `EvictContract` event (queue-full), the hosting-cache
-    ///    entry is already gone so no later sweep would re-emit. The
-    ///    pending entry lets the periodic sweep retry.
+    /// 1. **Queue-full drop**: when the handler's control lane (#3333) or
+    ///    the per-contract fair queue refuses an `EvictContract` event
+    ///    (queue-full), the hosting-cache entry is already gone so no
+    ///    later sweep would re-emit. The pending entry lets the periodic
+    ///    sweep retry.
     /// 2. **In-use-then-subscriber-expires**: when
     ///    `RuntimePool::remove_contract` skips reclamation because
     ///    `contract_in_use` is true (a subscriber appeared between

@@ -56,10 +56,7 @@ pub use executor::{ContractQueueFull, Executor, ExecutorError, OperationMode};
 pub use handler::reset_event_id_counter;
 #[cfg(test)]
 pub(crate) use handler::{CLIENT_RESPONSES_CAPACITY, CONTROL_CHANNEL_CAPACITY};
-pub(crate) use handler::{
-    Lane, RELAY_CHANNEL_CAPACITY, client_responses_dropped, client_responses_peak,
-    control_lane_peak, lane_refusals,
-};
+pub(crate) use handler::{Lane, RELAY_CHANNEL_CAPACITY, fill_queue_router_snapshot, lane_refusals};
 pub(crate) use state_size_metrics::{
     StateSizeRejectionStage, record_state_size_rejection, state_size_rejection_snapshot,
 };

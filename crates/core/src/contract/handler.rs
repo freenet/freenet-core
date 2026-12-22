@@ -36,31 +36,29 @@ use crate::wasm_runtime::UserSecretContext;
 /// Operation results queued between the session actor and the client event
 /// loop, across every client of the node (#3333).
 ///
-/// The client event loop takes each response with a non-blocking hand-off to
-/// the client's own bounded queue, so this queue only fills if that loop stops
-/// running. The capacity is set well above any backlog a running loop leaves:
-/// it holds everything both 1000-deep queues feeding the session actor can
-/// release at once, twice over, and the busiest gateway peaked at 36 responses
-/// a second when it was chosen.
+/// The client event loop passes each response on without waiting (to the
+/// combinator's queue for the client's transport), so this queue only fills if
+/// that loop stops running. The capacity is set well above any backlog a
+/// running loop leaves: the busiest gateway peaked at 36 responses a second
+/// when it was chosen (2026-12-22), and the two queues that feed the session
+/// actor hold 1000 results each.
 ///
-/// It bounds the COUNT, not the bytes. A queued GET response shares its state
-/// (`WrappedState` is an `Arc`) with the session actor's `pending_results`
-/// cache, which keeps the latest 2048 results for a minute either way, so the
-/// queue only adds payloads of its own once it is deeper than that cache.
+/// It bounds the COUNT of responses, not their bytes: a stalled loop can still
+/// hold this many contract states.
 pub(crate) const CLIENT_RESPONSES_CAPACITY: usize = 4096;
 
 /// Responses dropped because the queue above was full.
 static CLIENT_RESPONSES_DROPPED: AtomicU64 = AtomicU64::new(0);
 static CLIENT_RESPONSES_PEAK: PeakDepth = PeakDepth::new("client responses");
 
-/// Client responses dropped so far because the response queue was full.
-pub(crate) fn client_responses_dropped() -> u64 {
-    CLIENT_RESPONSES_DROPPED.load(Ordering::Relaxed)
-}
-
-/// The deepest the client response queue has been since the process started.
-pub(crate) fn client_responses_peak() -> u64 {
-    CLIENT_RESPONSES_PEAK.get()
+/// Fill the router snapshot's fields for the client response queue and the
+/// control lane (#3333).
+pub(crate) fn fill_queue_router_snapshot(snapshot: &mut crate::router::RouterSnapshotInfo) {
+    snapshot.client_responses_dropped_total =
+        Some(CLIENT_RESPONSES_DROPPED.load(Ordering::Relaxed));
+    snapshot.client_response_queue_peak = Some(CLIENT_RESPONSES_PEAK.get());
+    snapshot.contract_lane_refused_control_total = Some(lane_refusals(Lane::Control));
+    snapshot.contract_control_lane_peak = Some(CONTROL_LANE_PEAK.get());
 }
 
 /// The deepest a queue has been since the process started, so that telemetry
@@ -399,27 +397,23 @@ pub(crate) const BACKGROUND_CHANNEL_CAPACITY: usize = 256;
 /// loop empties this lane on every iteration, so it only builds up while one
 /// iteration is stuck, by one small event per client that leaves or contract
 /// that is evicted meanwhile. The capacity is far above that, because these
-/// events are cleanup that should not be refused; at the limit the lane holds
-/// tens of megabytes (#3333).
+/// events are cleanup that should not be refused. A full lane holds about
+/// 65 MB, at 1 KB per event (#3333).
 pub(crate) const CONTROL_CHANNEL_CAPACITY: usize = 65_536;
 
 static CONTROL_LANE_PEAK: PeakDepth = PeakDepth::new("contract handler control lane");
-
-/// The deepest the control lane has been since the process started.
-pub(crate) fn control_lane_peak() -> u64 {
-    CONTROL_LANE_PEAK.get()
-}
 
 /// Which admission channel an event travels on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lane {
     /// `ClientDisconnect` and `EvictContract`, whatever their priority, so a
     /// full lane of other work never refuses them. They are cleanup, so its
-    /// capacity is a memory bound rather than admission control, and a refusal
-    /// still loses nothing for good: a refused eviction is queued for the
-    /// periodic reclamation retry (`operations::reclaim_evicted_contract`),
-    /// and the notification channels of a client whose disconnect was refused
-    /// are closed, so the executor drops them at the contract's next update.
+    /// capacity is a memory bound rather than admission control. A refused
+    /// eviction is queued for the periodic reclamation retry
+    /// (`operations::reclaim_evicted_contract`). A refused disconnect is not
+    /// retried: the client's notification channels are closed, so the executor
+    /// drops each one at that contract's next update, and until then it still
+    /// counts toward the contract's subscriber limit.
     /// Its events still take their own priority once in the fair queue.
     Control,
     Client,
@@ -2657,22 +2651,49 @@ pub mod test {
         for _ in 0..CONTROL_CHANNEL_CAPACITY {
             send.send_to_handler_fire_and_forget(disconnect())?;
         }
-        // Not exact counts: the counters are process-global.
-        assert!(control_lane_peak() >= CONTROL_CHANNEL_CAPACITY as u64);
         let before = lane_refusals(Lane::Control);
         assert!(
             send.send_to_handler_fire_and_forget(disconnect()).is_err(),
             "a full control lane refuses"
         );
-        assert!(lane_refusals(Lane::Control) > before);
+        // Not exact counts: the counters are process-global.
+        let mut snapshot = crate::router::Router::new(&[]).snapshot();
+        fill_queue_router_snapshot(&mut snapshot);
+        assert!(snapshot.contract_lane_refused_control_total > Some(before));
+        assert!(snapshot.contract_control_lane_peak >= Some(CONTROL_CHANNEL_CAPACITY as u64));
         assert_eq!(rcv.lane_len(Lane::Control), CONTROL_CHANNEL_CAPACITY);
 
         assert!(rcv.try_recv_lane(Lane::Control)?.is_some());
         send.send_to_handler_fire_and_forget(disconnect())?;
 
-        let full = CONTROL_CHANNEL_CAPACITY * std::mem::size_of::<InternalCHEvent>();
-        assert!(full <= 64 * 1024 * 1024, "a full lane holds {full} bytes");
+        // Each event also keeps its response oneshot alive, which has room for
+        // the response and some bookkeeping.
+        let per_event = std::mem::size_of::<InternalCHEvent>()
+            + std::mem::size_of::<(EventId, ContractHandlerEvent)>()
+            + 128;
+        assert!(
+            CONTROL_CHANNEL_CAPACITY * per_event <= 128 * 1024 * 1024,
+            "a full control lane holds {per_event} bytes per event"
+        );
         Ok(())
+    }
+
+    /// The recorded peak is the deepest the queue has been, not its depth now,
+    /// so a burst between two telemetry snapshots still shows.
+    #[test]
+    fn peak_depth_survives_a_drain() {
+        let peak = PeakDepth::new("test");
+        let (tx, mut rx) = mpsc::channel(4);
+        assert_eq!(peak.get(), 0);
+        for depth in 1..=3 {
+            tx.try_send(()).unwrap();
+            peak.record(&tx);
+            assert_eq!(peak.get(), depth);
+        }
+        while rx.try_recv().is_ok() {}
+        tx.try_send(()).unwrap();
+        peak.record(&tx);
+        assert_eq!(peak.get(), 3);
     }
 
     /// The delegate lane's forwarder never waits on a full contract lane: it

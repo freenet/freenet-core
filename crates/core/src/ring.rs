@@ -2562,15 +2562,7 @@ impl Ring {
                     Some(crate::contract::lane_refusals(Lane::Relay));
                 snapshot.contract_lane_refused_background_total =
                     Some(crate::contract::lane_refusals(Lane::Background));
-                // Depth and drops of the contract handler's other two queues
-                // (#3333).
-                snapshot.contract_lane_refused_control_total =
-                    Some(crate::contract::lane_refusals(Lane::Control));
-                snapshot.contract_control_lane_peak = Some(crate::contract::control_lane_peak());
-                snapshot.client_responses_dropped_total =
-                    Some(crate::contract::client_responses_dropped());
-                snapshot.client_response_queue_peak =
-                    Some(crate::contract::client_responses_peak());
+                crate::contract::fill_queue_router_snapshot(&mut snapshot);
                 let (refused, overload_not_found) =
                     crate::operations::relay_admission::telemetry_counts();
                 snapshot.relay_admission_refused_total = Some(refused);
@@ -4128,9 +4120,10 @@ impl Ring {
                 }
             }
 
-            // Retry pending reclamations queued by the two skip points
-            // (fair-queue rejection of `EvictContract` and the
-            // `contract_in_use` skip in `RuntimePool::remove_contract`).
+            // Retry pending reclamations queued by the skip points
+            // (refusal of `EvictContract` by a full control lane or by the
+            // fair queue, and the `contract_in_use` skip in
+            // `RuntimePool::remove_contract`).
             // The snapshot iterates without holding the DashMap shard
             // guards. Each retry routes through
             // `reclaim_evicted_contract`, which re-checks
@@ -5746,9 +5739,9 @@ impl Ring {
     }
 
     /// Add `contract` to the pending-reclamation retry queue with the
-    /// captured `expected_generation`. Called from the two skip points
-    /// that drop an `EvictContract` event before it can complete (fair
-    /// queue rejection, `contract_in_use` skip in `RuntimePool::remove_contract`).
+    /// captured `expected_generation`. Called from the skip points
+    /// that drop an `EvictContract` event before it can complete (refusal by
+    /// a full control lane or by the fair queue, `contract_in_use` skip in `RuntimePool::remove_contract`).
     /// See `HostingManager::pending_reclamation_add` for the queue's
     /// invariants and how the periodic sweep retries entries.
     pub(crate) fn pending_reclamation_add(&self, contract: ContractKey, expected_generation: u64) {
