@@ -4259,6 +4259,32 @@ impl Config {
     }
 }
 
+/// `-h` text for `--max-number-of-connections`.
+fn max_connections_help_summary() -> String {
+    format!(
+        "Maximum allowed connections for the ring topology. \
+         Default: {DEFAULT_MAX_CONNECTIONS} for regular peers, \
+         {DEFAULT_GATEWAY_MAX_CONNECTIONS} for gateways"
+    )
+}
+
+/// `--help` text for `--max-number-of-connections`.
+fn max_connections_long_help() -> String {
+    format!(
+        "{summary}.\n\n\
+         While this node carries data on QUIC (`transport-quic` prefer with a \
+         data share above 0), it is lowered to what QUIC's per-connection memory \
+         fits in an eighth of the node's effective QUIC memory limit (about 48 at \
+         1 GiB, 80 at 2 GiB, 161 at 4 GiB; desktop peers cap effective QUIC \
+         memory at 2 GiB so {DEFAULT_MAX_CONNECTIONS} is kept on >=2 GiB machines \
+         while explicit values above 80 are capped at 80; gateways and hosted-mode \
+         servers scale with full RAM, keeping {DEFAULT_GATEWAY_MAX_CONNECTIONS} \
+         from about 5 GiB up), with a line in the log, but never below \
+         min-number-of-connections. The configured value is kept.",
+        summary = max_connections_help_summary()
+    )
+}
+
 #[derive(clap::Parser, Debug, Default, Clone, Serialize, Deserialize)]
 pub struct NetworkArgs {
     /// Address to bind to for the network event listener, default is :: (dual-stack)
@@ -4411,26 +4437,34 @@ pub struct NetworkArgs {
     #[serde(rename = "transient-ttl-secs", skip_serializing_if = "Option::is_none")]
     pub transient_ttl_secs: Option<u64>,
 
-    /// Minimum desired connections for the ring topology. Defaults to 10.
-    #[arg(long = "min-number-of-connections", env = "MIN_NUMBER_OF_CONNECTIONS")]
+    /// Minimum desired connections for the ring topology. Defaults to
+    /// [`DEFAULT_MIN_CONNECTIONS`].
+    // The help text is built from the constant so it cannot drift from it (#6133).
+    #[arg(
+        long = "min-number-of-connections",
+        env = "MIN_NUMBER_OF_CONNECTIONS",
+        help = format!(
+            "Minimum desired connections for the ring topology. \
+             Defaults to {DEFAULT_MIN_CONNECTIONS}"
+        )
+    )]
     #[serde(
         rename = "min-number-of-connections",
         skip_serializing_if = "Option::is_none"
     )]
     pub min_connections: Option<usize>,
 
-    /// Maximum allowed connections for the ring topology.
-    /// Default: 64 for regular peers, 200 for gateways.
-    ///
-    /// While this node carries data on QUIC (`transport-quic` prefer with a
-    /// data share above 0), it is lowered to what QUIC's per-connection memory
-    /// fits in an eighth of the node's effective QUIC memory limit (about 48 at
-    /// 1 GiB, 80 at 2 GiB, 161 at 4 GiB; desktop peers cap effective QUIC
-    /// memory at 2 GiB so 64 is kept on >=2 GiB machines while explicit values
-    /// above 80 are capped at 80; gateways and hosted-mode servers scale with
-    /// full RAM, keeping 200 from about 5 GiB up), with a line in the log, but
-    /// never below min-number-of-connections. The configured value is kept.
-    #[arg(long = "max-number-of-connections", env = "MAX_NUMBER_OF_CONNECTIONS")]
+    /// Maximum allowed connections for the ring topology. Defaults to
+    /// [`DEFAULT_MAX_CONNECTIONS`] for regular peers and
+    /// [`DEFAULT_GATEWAY_MAX_CONNECTIONS`] for gateways, and may be lowered
+    /// while QUIC carries data.
+    // The help text is built from the constants so it cannot drift from them.
+    #[arg(
+        long = "max-number-of-connections",
+        env = "MAX_NUMBER_OF_CONNECTIONS",
+        help = max_connections_help_summary(),
+        long_help = max_connections_long_help()
+    )]
     #[serde(
         rename = "max-number-of-connections",
         skip_serializing_if = "Option::is_none"
@@ -15531,6 +15565,43 @@ shutdown-drain-secs = 42
                 !out.contains(seeded_value),
                 "`{seeded_value}` survived:\n{out}"
             );
+        }
+    }
+
+    /// The connection-count help must state the defaults the node runs with
+    /// (#6133: `--min-number-of-connections` said 10 while the node used 25).
+    #[test]
+    fn connection_count_help_states_the_default_constants() {
+        use clap::CommandFactory;
+
+        let command = NetworkArgs::command();
+        for (flag, default_sentence) in [
+            (
+                "min-number-of-connections",
+                format!("Defaults to {DEFAULT_MIN_CONNECTIONS}"),
+            ),
+            (
+                "max-number-of-connections",
+                format!(
+                    "Default: {DEFAULT_MAX_CONNECTIONS} for regular peers, \
+                     {DEFAULT_GATEWAY_MAX_CONNECTIONS} for gateways"
+                ),
+            ),
+        ] {
+            let arg = command
+                .get_arguments()
+                .find(|arg| arg.get_long() == Some(flag))
+                .expect("flag exists");
+            let short = arg.get_help().expect("-h text").to_string();
+            let long = arg
+                .get_long_help()
+                .map_or_else(|| short.clone(), ToString::to_string);
+            for help in [short, long] {
+                assert!(
+                    help.contains(&default_sentence),
+                    "--{flag} help must say {default_sentence:?}: {help}"
+                );
+            }
         }
     }
 
