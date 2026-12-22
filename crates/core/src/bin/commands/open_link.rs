@@ -432,13 +432,22 @@ pub(crate) fn candidate_addrs(address: IpAddr, port: u16) -> Vec<SocketAddr> {
 /// Probe `addrs` until [`select_answering_addr_with`] picks one or `wait` has
 /// elapsed (at least one attempt is always made).
 pub fn find_answering_addr(addrs: &[SocketAddr], wait: Duration) -> Option<SocketAddr> {
+    find_answering_addr_with(addrs, wait, is_local_ip, probe_version_on)
+}
+
+fn find_answering_addr_with(
+    addrs: &[SocketAddr],
+    wait: Duration,
+    is_local: impl Fn(IpAddr) -> bool,
+    mut probe: impl FnMut(SocketAddr) -> FreenetVersionMatch,
+) -> Option<SocketAddr> {
     poll_until_some(wait, Duration::from_millis(500), || {
         // A configured address this machine no longer holds (a laptop that
         // changed networks) may now be another host.
-        if !addrs.first().is_some_and(|a| is_local_ip(a.ip())) {
+        if !addrs.first().is_some_and(|a| is_local(a.ip())) {
             return None;
         }
-        select_answering_addr_with(addrs, probe_version_on)
+        select_answering_addr_with(addrs, &mut probe)
     })
 }
 
@@ -454,8 +463,9 @@ fn is_local_ip(ip: IpAddr) -> bool {
 /// companion alone may be another node, e.g. an `ssh -L` forward.
 ///
 /// Not covered: a forward holding the primary itself while the local node is
-/// stopped, and, for a wildcard primary on macOS or Windows, a later bind of the
-/// specific loopback address.
+/// stopped; for a wildcard primary on macOS or Windows, a bind of the specific
+/// loopback address (on Windows, even one made before the node started); and
+/// Linux with `ip_nonlocal_bind=1`, where [`is_local_ip`] accepts any address.
 fn select_answering_addr_with(
     addrs: &[SocketAddr],
     mut probe: impl FnMut(SocketAddr) -> FreenetVersionMatch,
@@ -1220,10 +1230,18 @@ impl OpenCommand {
                 // a browser-launched handler usually ends up in the journal.
                 let (address, port) = configured_endpoint(config_dir);
                 let checked = candidate_addrs(address, port)[0];
-                eprintln!(
-                    "Freenet is not running (nothing answered on {checked}). Start it \
-                     with `freenet service start`, then open the link again."
-                );
+                if is_local_ip(checked.ip()) {
+                    eprintln!(
+                        "Freenet is not running (nothing answered on {checked}). Start it \
+                         with `freenet service start`, then open the link again."
+                    );
+                } else {
+                    eprintln!(
+                        "Freenet was not contacted: this machine does not have the \
+                         configured address {}. Check `ws-api-address` in config.toml.",
+                        checked.ip()
+                    );
+                }
                 std::process::exit(1);
             }
             HandleOutcome::Invalid(e) => {
@@ -1643,6 +1661,14 @@ mod tests {
         assert!(is_local_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
         // TEST-NET-1 (RFC 5737) is never assigned to an interface.
         assert!(!is_local_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
+    }
+
+    #[test]
+    fn an_address_this_machine_does_not_hold_is_never_probed() {
+        let addr: SocketAddr = "192.0.2.1:7509".parse().unwrap();
+        let found =
+            find_answering_addr_with(&[addr], Duration::ZERO, |_| false, |a| panic!("probed {a}"));
+        assert_eq!(found, None);
     }
 
     #[test]

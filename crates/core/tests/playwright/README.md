@@ -31,10 +31,10 @@ standalone node that is not hosted, restarts the same data directory in hosted
 mode, puts `hosted-tls-proxy.mjs` in front of it (https with the test
 certificate in `crates/core/tests/data/tls_native_roots/`, adding
 `X-Forwarded-Proto: https` as a same-host TLS proxy does), and runs
-`npx playwright test --grep @hosted`. The first harness test runs every other
-spec except `@ipv6-loopback`, which
-`ipv6_loopback_shell_via_playwright` runs against a node on `[::1]`. Without `FREENET_PLAYWRIGHT=1` the hosted
-test returns before booting any node.
+`npx playwright test --grep @hosted`. The first harness test runs every spec
+that has no special-pass tag. `@ipv6-loopback` specs run in
+`ipv6_loopback_shell_via_playwright`, against a node on `[::1]`. Without
+`FREENET_PLAYWRIGHT=1` the hosted test returns before booting any node.
 
 The Playwright step is opt-in: the harness only launches the browser when
 `FREENET_PLAYWRIGHT=1`. A plain `cargo test`/`cargo nextest` run publishes the

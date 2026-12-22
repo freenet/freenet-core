@@ -119,9 +119,10 @@ can read and modify contract state, identities and key material. Never publish
 it on `0.0.0.0`, and put an authenticating reverse proxy in front of it if it has
 to leave the machine.
 
-To open `freenet://` links on the host against this container, also set
-`ws-api-address = "127.0.0.1"` in the host's Freenet `config.toml`. The link
-handler defaults to `[::1]`, which the mapping above does not publish.
+`freenet://` links on the host need Freenet installed there, to register the
+link handler. The handler defaults to `[::1]`, which the mapping above does not
+publish, so also set `ws-api-address = "127.0.0.1"` in the host's Freenet
+`config.toml` (on Linux `~/.config/freenet/config.toml`; create it if missing).
 
 ## Ports
 
