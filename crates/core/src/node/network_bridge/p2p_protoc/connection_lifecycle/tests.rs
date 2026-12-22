@@ -5906,7 +5906,8 @@ async fn a_newer_native_connection_replaces_the_held_one() {
 
 /// #4166: a failed dial to a configured gateway is recorded for client GETs, a
 /// failed native attempt (its UDP fallback follows) or one to another peer is
-/// not, and any established connection clears it.
+/// not. A dial that starts clears it (one refused by the redial backoff did not
+/// start), and so does any established connection.
 #[tokio::test]
 async fn gateway_dial_outcomes_reach_the_not_connected_check() {
     use crate::operations::connect::native::DialTransport;
@@ -5920,7 +5921,11 @@ async fn gateway_dial_outcomes_reach_the_not_connected_check() {
             .push(crate::node::InitPeerNode::new(configured, location));
     })
     .await;
-    let all_failed = |h: &Harness| h.mgr.bridge.op_manager.gateway_dials.all_failed(None);
+    let start = tokio::time::Instant::now();
+    let all_failed = |h: &Harness| {
+        let dials = &h.mgr.bridge.op_manager.gateway_dials;
+        dials.all_failed_since(start)
+    };
     for (peer, transport, expected) in [
         (&other, DialTransport::Udp, false),
         (&gw, DialTransport::native_now(), false),
@@ -5939,6 +5944,22 @@ async fn gateway_dial_outcomes_reach_the_not_connected_check() {
         .await;
         assert_eq!(all_failed(&h), expected, "{peer} over {transport:?}");
     }
+    let gw_addr = gw.socket_addr().unwrap();
+    assert!(h.state.peer_backoff.is_in_backoff(gw_addr), "premise");
+    let _refused = pending_connect_peer_over(&mut h, gw.clone(), DialTransport::Udp).await;
+    assert!(
+        all_failed(&h),
+        "a dial refused by the backoff changes nothing"
+    );
+    h.state.peer_backoff.record_success(gw_addr);
+    let _redial = pending_connect_peer_over(&mut h, gw.clone(), DialTransport::Udp).await;
+    assert!(!all_failed(&h), "a running redial may still succeed");
+    h.mgr
+        .bridge
+        .op_manager
+        .gateway_dials
+        .record_failure(gw_addr);
+    assert!(all_failed(&h));
     h.handshake_event(Arrival::OutboundUdp.event(&other, false))
         .await;
     assert!(!all_failed(&h), "a connection to anyone clears it");

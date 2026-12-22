@@ -1454,6 +1454,13 @@ impl P2pConnManager {
             }
         }
 
+        // From here on the address is dialled, or a dial to it is already
+        // running, so its last failure is no longer news (#4166).
+        self.bridge
+            .op_manager
+            .gateway_dials
+            .record_started(peer_addr);
+
         // A UDP dial to an address with a native dial pending runs beside it
         // (`EventListenerState::udp_beside_native`), and a later UDP dial
         // joins the one already beside it.

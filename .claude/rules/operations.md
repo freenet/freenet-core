@@ -186,13 +186,14 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     NotFound once its forward is cut.
   → A client GET on a node with NO connection answers "not connected"
     (`ErrorKind::EmptyRing`), never NotFound (#4166). It ends early only when
-    `bootstrap::wait_until_not_connected` resolves: no ring and no transient
-    connection, and the last dial to EVERY configured gateway failed
+    `bootstrap::ConnectionWatch::until_not_connected` resolves: no connection
+    of any kind, and EVERY configured gateway dialled and failed since both the
+    GET's start and the last connection, with no dial running
     (`OpManager::gateway_dials`, written by the event loop, cleared by any
-    established connection), for a grace period longer than one dial. Keep it
-    failing open: a node that is only slow to connect must go on retrying. A
-    node with no gateway but itself still answers NotFound, and sub-op GETs
-    are not cut short.
+    established connection). Keep it failing open: a node that is only slow to
+    connect must go on retrying, so an old failure, or a gateway in backoff,
+    is not evidence. A node with no gateway but itself still answers NotFound,
+    and sub-op GETs are not cut short.
   → Every router label carries its routing-dataset source (#5648): the
     recorder passes its `AttemptOrigin` to the sink, and relay-observed
     events (recorder relay labels, legacy relay `SuccessUntimed`,

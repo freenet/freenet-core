@@ -516,10 +516,11 @@ pub(crate) trait RetryDriver {
 
     /// Resolves when the operation should end now rather than wait for the
     /// attempt in flight: the loop then calls [`Self::on_given_up`] and
-    /// exhausts, blaming no hop. A reply that is already in wins. Asked once
-    /// per non-streaming attempt. Default: never (a client GET on a node with
-    /// no connection overrides it, #4166).
-    fn give_up(&self) -> futures::future::BoxFuture<'_, ()> {
+    /// exhausts, blaming no hop. Asked anew for each non-streaming attempt;
+    /// the future is dropped when the attempt ends, so what must outlive the
+    /// attempt belongs in the driver. Default: never (a client GET on a node
+    /// with no connection overrides it, #4166).
+    fn give_up(&mut self) -> futures::future::BoxFuture<'_, ()> {
         Box::pin(std::future::pending())
     }
 
@@ -917,6 +918,7 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
             // fixed-deadline `tokio::time::timeout`, cut short only by a
             // driver that overrides `give_up`.
             None => tokio::select! {
+                // The reply first: one that is already in must win.
                 biased;
                 round_trip =
                     tokio::time::timeout(attempt_timeout, ctx.send_and_await(request)) =>
@@ -962,7 +964,8 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
         // does not count it as an attempt on it (#5660).
         let infra_retry = matches!(round_trip, Ok(Err(OpError::NotificationError)))
             && infra_retries < MAX_INFRA_RETRIES;
-        if !infra_retry {
+        // Nor does an attempt the driver itself gave up on.
+        if !infra_retry && !given_up {
             driver.on_attempt_hop(attempt_hop.as_ref());
         }
 

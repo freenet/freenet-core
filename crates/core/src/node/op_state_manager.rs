@@ -351,7 +351,7 @@ pub(crate) struct OpManager {
     /// Used by connection_maintenance to directly attempt gateway connections
     /// when the node has zero ring connections (#3219).
     pub configured_gateways: Arc<Vec<PeerKeyLocation>>,
-    /// Whether the last dial to each configured gateway failed; lets a client
+    /// When the last dial to each configured gateway failed; lets a client
     /// GET say "not connected" instead of waiting out its retries (#4166).
     pub(crate) gateway_dials: Arc<crate::operations::bootstrap::GatewayDials>,
     /// Tracks contracts for which a self-healing GET has been triggered
@@ -1111,6 +1111,7 @@ impl OpManager {
                 .map(|a| Arc::new(a.clone())),
             gateway_dials: Arc::new(crate::operations::bootstrap::GatewayDials::new(
                 &configured_gateways,
+                config.key_pair.public(),
             )),
             configured_gateways: Arc::new(configured_gateways),
             pending_contract_fetches,

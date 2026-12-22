@@ -2438,7 +2438,15 @@ async fn handle_get_response(
         Ok(Some(HostCallbackResult::Result {
             result: Err(err), ..
         })) => {
-            tracing::error!("error getting contract `{}`: {err}", instance_id.encode());
+            // Expected on a node that is offline or still joining (#4166).
+            if matches!(err.kind(), ErrorKind::EmptyRing | ErrorKind::PeerNotJoined) {
+                tracing::info!(
+                    "not connected; cannot get contract `{}`: {err}",
+                    instance_id.encode()
+                );
+            } else {
+                tracing::error!("error getting contract `{}`: {err}", instance_id.encode());
+            }
             Err(WebSocketApiError::AxumError {
                 error: err.kind().clone(),
             })
