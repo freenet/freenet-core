@@ -78,6 +78,10 @@ pub(super) struct ReapSummary {
     pub escalated: usize,
     /// True if `should_abort` fired before the reap finished (e.g. tray Quit).
     pub aborted: bool,
+    /// True if the macOS `launchctl list` guard failed/timed out while at
+    /// least one candidate existed so callers (e.g. exit 43) can back off
+    /// rather than mistaking an indeterminate check for a legitimate holder.
+    pub launchd_query_failed: bool,
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -479,6 +483,13 @@ pub(super) trait OrphanReapOps {
     fn record_deliberate_stop(&self, pid: u32);
     fn sleep_step(&self, duration: std::time::Duration);
     fn should_abort(&self) -> bool;
+    /// Refresh any per-phase OS supervisor snapshot (e.g. macOS `launchctl list`)
+    /// once before candidate inspection and once before SIGKILL escalation.
+    fn begin_reap_phase(&self) {}
+    /// Whether the supervisor guard failed during candidate inspection.
+    fn launchd_query_failed(&self) -> bool {
+        false
+    }
 }
 
 /// Core shared orphan-reaping state machine (#6097):
@@ -517,6 +528,8 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
         return ReapSummary::default();
     }
 
+    ops.begin_reap_phase();
+
     let mut signaled_victims: Vec<(u32, Option<String>)> = Vec::new();
     for pid in candidates {
         if ops.should_abort() {
@@ -524,6 +537,7 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
                 signaled: signaled_victims.len(),
                 escalated: 0,
                 aborted: true,
+                launchd_query_failed: ops.launchd_query_failed(),
             };
         }
         let Some(info) = ops.inspect_pid(pid) else {
@@ -539,7 +553,10 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
     }
 
     if signaled_victims.is_empty() {
-        return ReapSummary::default();
+        return ReapSummary {
+            launchd_query_failed: ops.launchd_query_failed(),
+            ..Default::default()
+        };
     }
 
     // Wall-clock time is required here: this is CLI/service-wrapper OS process
@@ -559,6 +576,7 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
                 signaled: signaled_victims.len(),
                 escalated: 0,
                 aborted: true,
+                launchd_query_failed: ops.launchd_query_failed(),
             };
         }
         ops.sleep_step(poll_interval);
@@ -567,6 +585,7 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
                 signaled: signaled_victims.len(),
                 escalated: 0,
                 aborted: true,
+                launchd_query_failed: ops.launchd_query_failed(),
             };
         }
         alive.retain(|(pid, expected_lstart)| match ops.poll_pid(*pid) {
@@ -581,6 +600,10 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
         }
     }
 
+    if !alive.is_empty() {
+        ops.begin_reap_phase();
+    }
+
     let mut killed_victims: Vec<(u32, Option<String>)> = Vec::new();
     for (pid, expected_lstart) in alive {
         if ops.should_abort() {
@@ -588,6 +611,7 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
                 signaled: signaled_victims.len(),
                 escalated: killed_victims.len(),
                 aborted: true,
+                launchd_query_failed: ops.launchd_query_failed(),
             };
         }
         let Some(expected) = expected_lstart.as_deref() else {
@@ -619,6 +643,7 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
                     signaled: signaled_victims.len(),
                     escalated: killed_victims.len(),
                     aborted: true,
+                    launchd_query_failed: ops.launchd_query_failed(),
                 };
             }
             ops.sleep_step(poll_interval);
@@ -627,6 +652,7 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
                     signaled: signaled_victims.len(),
                     escalated: killed_victims.len(),
                     aborted: true,
+                    launchd_query_failed: ops.launchd_query_failed(),
                 };
             }
             lingering.retain(|(pid, expected_lstart)| match ops.poll_pid(*pid) {
@@ -646,6 +672,7 @@ pub(super) fn reap_orphan_freenet_processes_with_ops<O: OrphanReapOps>(
         signaled: signaled_victims.len(),
         escalated: killed_victims.len(),
         aborted: false,
+        launchd_query_failed: ops.launchd_query_failed(),
     }
 }
 
@@ -725,25 +752,31 @@ fn is_linux_protected_process(pid: u32) -> bool {
 }
 
 /// Parse live PIDs from column 1 of macOS `launchctl list` output
-/// (`PID\tStatus\tLabel`), ignoring header lines, `-` (not running), and
-/// PID <= 1 (#5577).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(super) fn parse_launchctl_list_pids(stdout: &str) -> Vec<u32> {
-    stdout
-        .lines()
+/// (`PID\tStatus\tLabel`), ignoring `-` (not running) and PID <= 1 (#5577).
+/// Returns `Err(())` if stdout is empty or does not start with the `PID`
+/// header (fail-closed: legacy `launchctl` can exit 0 after printing an error
+/// to stderr).
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(super) fn parse_launchctl_list_pids(stdout: &str) -> Result<Vec<u32>, ()> {
+    let mut lines = stdout.lines().filter(|l| !l.trim().is_empty());
+    let header = lines.next().ok_or(())?;
+    if header.split_whitespace().next() != Some("PID") {
+        return Err(());
+    }
+    let pids = lines
         .filter_map(|line| {
             let first = line.split_whitespace().next()?;
             let pid = first.parse::<u32>().ok()?;
             (pid > 1).then_some(pid)
         })
-        .collect()
+        .collect();
+    Ok(pids)
 }
 
-/// Query `<cmd> list` (macOS `launchctl list`) with a bounded timeout and
-/// background stdout drain so large job tables cannot deadlock the OS pipe
-/// buffer (#5577).
+/// Query `<cmd> list` (macOS `launchctl list`) with a bounded wall-clock
+/// deadline and background stdout drain so neither large job tables nor a
+/// descendant holding stdout open can block past `timeout` (#5577).
 #[cfg(unix)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn query_launchctl_list_pids_with(
     cmd: &std::ffi::OsStr,
     timeout: std::time::Duration,
@@ -760,9 +793,11 @@ pub(super) fn query_launchctl_list_pids_with(
         .map_err(|_| ())?;
 
     let mut stdout_pipe = child.stdout.take().ok_or(())?;
-    let reader = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
-        stdout_pipe.read_to_end(&mut buf).map(|_| buf)
+        let res = stdout_pipe.read_to_end(&mut buf).map(|_| buf);
+        drop(tx.send(res));
     });
 
     // Wall-clock time is required here: bounds the real `launchctl` subprocess
@@ -774,12 +809,15 @@ pub(super) fn query_launchctl_list_pids_with(
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
-                    drop(reader.join());
                     return Err(());
                 }
-                let buf = reader.join().map_err(|_| ())?.map_err(|_| ())?;
+                let remaining = deadline.saturating_duration_since(WallClockInstant::now());
+                let buf = rx
+                    .recv_timeout(remaining)
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
                 let stdout = String::from_utf8_lossy(&buf);
-                return Ok(parse_launchctl_list_pids(&stdout));
+                return parse_launchctl_list_pids(&stdout);
             }
             Ok(None) => {
                 if WallClockInstant::now() >= deadline {
@@ -800,34 +838,92 @@ pub(super) fn query_launchctl_list_pids_with(
 
 /// Decide whether `pid` is protected on macOS because it is a live direct
 /// LaunchAgent job in `launchctl list` (#5577). Fails safe (returns `true` =
-/// protected) if `launchctl list` fails or times out.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(super) fn macos_protection_decision(pid: u32, launchd_pids: Result<&[u32], ()>) -> bool {
+/// protected) when `launchd_pids` is `None` (`launchctl list` failed, timed
+/// out, or returned headerless output).
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(super) fn macos_protection_decision(pid: u32, launchd_pids: Option<&[u32]>) -> bool {
     match launchd_pids {
-        Ok(pids) => pids.contains(&pid),
-        Err(()) => true,
+        Some(pids) => pids.contains(&pid),
+        None => true,
     }
-}
-
-/// macOS-specific extra safety guard matching `macos.rs`'s
-/// `is_direct_launchd_job`: spares processes whose PID is a live job in
-/// `launchctl list` (direct LaunchAgents have `PPID == 1` by construction),
-/// failing safe if `launchctl list` fails or times out (#5577).
-#[cfg(target_os = "macos")]
-fn is_macos_protected_process(pid: u32) -> bool {
-    let pids = query_launchctl_list_pids_with(
-        std::ffi::OsStr::new("launchctl"),
-        std::time::Duration::from_secs(5),
-    );
-    macos_protection_decision(pid, pids.as_deref())
 }
 
 #[cfg(unix)]
 pub(super) struct UnixOrphanReapOps<'a> {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) log_dir: &'a Path,
     #[cfg(target_os = "macos")]
     pub(super) quic_stop_note: PathBuf,
     pub(super) should_abort: &'a dyn Fn() -> bool,
+    /// macOS `launchctl` command for direct LaunchAgent protection (`Some("launchctl")`
+    /// on macOS; `None` on non-macOS unless injected by a test).
+    macos_launchctl_cmd: Option<&'a std::ffi::OsStr>,
+    /// Snapshot of live PIDs from `launchctl list` for the current reap phase
+    /// (`Some(Ok(pids))` = succeeded, `Some(Err(()))` = query failed, `None` = not yet queried).
+    launchd_snapshot: std::cell::RefCell<Option<Result<Vec<u32>, ()>>>,
+    /// Latched to `true` if `launchctl list` failed while checking a candidate.
+    launchd_failed: std::cell::Cell<bool>,
+}
+
+#[cfg(unix)]
+impl<'a> UnixOrphanReapOps<'a> {
+    pub(super) fn new(log_dir: &'a Path, should_abort: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            log_dir,
+            #[cfg(target_os = "macos")]
+            quic_stop_note: log_dir.join(freenet::QUIC_BREAKER_STOP_NOTE_FILE),
+            should_abort,
+            #[cfg(target_os = "macos")]
+            macos_launchctl_cmd: Some(std::ffi::OsStr::new("launchctl")),
+            #[cfg(not(target_os = "macos"))]
+            macos_launchctl_cmd: None,
+            launchd_snapshot: std::cell::RefCell::new(None),
+            launchd_failed: std::cell::Cell::new(false),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_macos_launchctl_cmd(
+        log_dir: &'a Path,
+        should_abort: &'a dyn Fn() -> bool,
+        cmd: &'a std::ffi::OsStr,
+    ) -> Self {
+        Self {
+            log_dir,
+            #[cfg(target_os = "macos")]
+            quic_stop_note: log_dir.join(freenet::QUIC_BREAKER_STOP_NOTE_FILE),
+            should_abort,
+            macos_launchctl_cmd: Some(cmd),
+            launchd_snapshot: std::cell::RefCell::new(None),
+            launchd_failed: std::cell::Cell::new(false),
+        }
+    }
+
+    fn refresh_launchd_snapshot(&self) {
+        if let Some(cmd) = self.macos_launchctl_cmd {
+            let res = query_launchctl_list_pids_with(cmd, std::time::Duration::from_secs(5));
+            *self.launchd_snapshot.borrow_mut() = Some(res);
+        }
+    }
+
+    /// Check whether `pid` is protected by the macOS `launchctl list` guard.
+    /// Compiled on all Unix targets so Linux CI type-checks and unit-tests the
+    /// exact production wiring (#5577).
+    fn is_macos_launchd_protected(&self, pid: u32) -> bool {
+        let Some(cmd) = self.macos_launchctl_cmd else {
+            return false;
+        };
+        if self.launchd_snapshot.borrow().is_none() {
+            let res = query_launchctl_list_pids_with(cmd, std::time::Duration::from_secs(5));
+            *self.launchd_snapshot.borrow_mut() = Some(res);
+        }
+        let guard = self.launchd_snapshot.borrow();
+        let pids_opt = guard.as_ref().and_then(|r| r.as_deref().ok());
+        if pids_opt.is_none() {
+            self.launchd_failed.set(true);
+        }
+        macos_protection_decision(pid, pids_opt)
+    }
 }
 
 #[cfg(unix)]
@@ -943,8 +1039,7 @@ impl OrphanReapOps for UnixOrphanReapOps<'_> {
             return None;
         }
 
-        #[cfg(target_os = "macos")]
-        if is_macos_protected_process(pid) {
+        if self.is_macos_launchd_protected(pid) {
             return None;
         }
 
@@ -981,10 +1076,19 @@ impl OrphanReapOps for UnixOrphanReapOps<'_> {
     fn should_abort(&self) -> bool {
         (self.should_abort)()
     }
+
+    fn begin_reap_phase(&self) {
+        self.refresh_launchd_snapshot();
+    }
+
+    fn launchd_query_failed(&self) -> bool {
+        self.launchd_failed.get()
+    }
 }
 
-/// Shared Unix orphan reaper used by both `wrapper.rs` (startup and
-/// port-conflict recovery) and `service_doctor` (#6097).
+/// Shared Unix orphan reaper used by `wrapper.rs` (startup, exit-43
+/// port-holder recovery, and generic port-conflict recovery) and
+/// `service_doctor` (#5577, #6097).
 #[cfg(unix)]
 pub(super) fn reap_orphan_freenet_processes(
     log_dir: &Path,
@@ -994,12 +1098,7 @@ pub(super) fn reap_orphan_freenet_processes(
     // SAFETY: `libc::getuid` is always safe and returns the current real UID.
     let self_uid = unsafe { libc::getuid() };
     let self_pid = std::process::id();
-    let ops = UnixOrphanReapOps {
-        log_dir,
-        #[cfg(target_os = "macos")]
-        quic_stop_note: log_dir.join(freenet::QUIC_BREAKER_STOP_NOTE_FILE),
-        should_abort,
-    };
+    let ops = UnixOrphanReapOps::new(log_dir, should_abort);
     let summary = reap_orphan_freenet_processes_with_ops(
         &ops,
         self_uid,
@@ -1063,12 +1162,15 @@ fn reap_stale_freenet_processes_escalating(log_dir: &Path) -> ReapSummary {
 ///      fix on its own. Idempotent on a healthy install.
 ///   2. Stop the managed service so launchd/systemd releases its child cleanly.
 ///   3. Reap stale orphaned default-instance `freenet`/`freenet-bin network`
-///      processes (PPID=1, sparing custom-flag instances and, on Linux, live
-///      systemd `MainPID` services and custom-env nodes), escalating
-///      SIGTERM -> SIGKILL for holdouts. Note that on Linux desktops where
+///      processes (PPID=1, sparing custom-flag instances, on Linux live
+///      systemd `MainPID` services and custom-env nodes, and on macOS live
+///      direct LaunchAgents reported by `launchctl list` in the caller's
+///      domain), waiting up to 45s for graceful drain before escalating to
+///      SIGKILL for holdouts (#5577). Note that on Linux desktops where
 ///      `systemd --user` acts as a child subreaper, manually spawned nodes
 ///      adopted by the user manager have `PPID != 1` and are intentionally
-///      spared here (matching `linux::ORPHAN_REAP_PREFLIGHT`).
+///      spared here (matching `linux::ORPHAN_REAP_PREFLIGHT`), while detached
+///      `nohup`/`disown` default-instance nodes adopted by PID 1 are reaped.
 ///   4. Start the service so the freshly-templated wrapper launches on a clean
 ///      port.
 ///
@@ -1096,7 +1198,10 @@ pub(super) fn service_doctor(system: bool) -> Result<()> {
     #[cfg(unix)]
     {
         let log_dir = doctor_log_dir();
-        println!("  - Reaping stale 'freenet network' processes...");
+        println!(
+            "  - Reaping stale 'freenet network' processes (waiting up to {}s for graceful drain)...",
+            ORPHAN_REAP_SIGTERM_GRACE.as_secs()
+        );
         let summary = reap_stale_freenet_processes_escalating(&log_dir);
         if summary.escalated > 0 {
             println!(

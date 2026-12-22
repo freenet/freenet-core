@@ -2326,8 +2326,14 @@ mod tests {
         // #5577: SIGTERM drain grace must be 45s (matching systemd
         // TimeoutStopSec=45 and default_shutdown_drain_secs()=30s + headroom).
         assert!(
-            script.contains("ORPHAN_REAP_SIGTERM_GRACE_SECS=45"),
-            "macOS orphan reaper must wait 45s on SIGTERM before SIGKILL (#5577)"
+            script.contains(
+                "ORPHAN_REAP_SIGTERM_GRACE_SECS=\"${ORPHAN_REAP_SIGTERM_GRACE_SECS:-45}\""
+            ),
+            "macOS orphan reaper must default SIGTERM grace to 45s while allowing env override (#5577)"
+        );
+        assert!(
+            script.contains("STOP_REQUESTED") && script.contains("WRAPPER_CHILD_PID=\"\""),
+            "macOS wrapper must clear WRAPPER_CHILD_PID after wait and abort reap/loop on SIGTERM (#5577)"
         );
 
         // Escalation: SIGTERM, poll, then SIGKILL.
@@ -2359,9 +2365,14 @@ mod tests {
         let continue_idx = exit43_block
             .find("continue")
             .expect("exit-43 path must relaunch (continue) after reaping an orphan");
-        let exit0_idx = exit43_block
-            .find("exit 0")
-            .expect("exit-43 path must still defer (exit 0) for a supervised or user-run instance");
+        // The earlier `exit 0` is the stop-requested abort; check the deferral one.
+        let defer_idx = exit43_block
+            .find("Another supervised or user-run instance")
+            .expect("exit-43 path must still defer for a supervised or user-run instance");
+        let exit0_idx = defer_idx
+            + exit43_block[defer_idx..]
+                .find("exit 0")
+                .expect("the deferral must exit 0");
         assert!(
             continue_idx < exit0_idx,
             "relaunch (continue) must come before the polite exit 0 in the exit-43 branch"
@@ -2695,11 +2706,16 @@ echo "RC=$?"
         write_shim("pgrep", "echo \"${PGREP_PID:-4242}\"\n".to_string());
         write_shim(
             "launchctl",
-            "if [ \"${LAUNCHCTL_FAIL:-0}\" = \"1\" ]; then exit 1; fi\n\
-             printf 'PID\\tStatus\\tLabel\\n'\n\
-             if [ -n \"${LAUNCHD_PID:-}\" ]; then printf '%s\\t0\\tcom.user.custom-freenet\\n' \"$LAUNCHD_PID\"; fi\n\
-             exit 0\n"
-                .to_string(),
+            format!(
+                "if [ \"${{LAUNCHCTL_FAIL:-0}}\" = \"1\" ]; then exit 1; fi\n\
+                 if [ -f \"{term_marker}\" ] && [ \"${{LAUNCHCTL_FAIL_AFTER_TERM:-0}}\" = \"1\" ]; then exit 1; fi\n\
+                 if [ \"${{LAUNCHCTL_EMPTY:-0}}\" = \"1\" ]; then exit 0; fi\n\
+                 printf 'PID\\tStatus\\tLabel\\n'\n\
+                 if [ -n \"${{LAUNCHD_PID:-}}\" ]; then printf '%s\\t0\\tcom.user.custom-freenet\\n' \"$LAUNCHD_PID\"; fi\n\
+                 if [ -f \"{term_marker}\" ] && [ -n \"${{LAUNCHD_PID_AFTER_TERM:-}}\" ]; then printf '%s\\t0\\tcom.user.custom-freenet\\n' \"$LAUNCHD_PID_AFTER_TERM\"; fi\n\
+                 exit 0\n",
+                term_marker = term_marker.display(),
+            ),
         );
         write_shim(
             "ps",
@@ -2763,11 +2779,19 @@ echo "RC=$?"
             "direct LaunchAgent in launchctl list must be SPARED (#5577), got: {out_c}"
         );
 
-        // (d) `launchctl list` failure -> fail-safe SPARED (RC=1).
+        // (d) `launchctl list` failure -> fail-safe SPARED with RC=2 so exit 43
+        // backs off instead of permanently exiting 0 (#5577).
         let out_d = run_case(&[("LAUNCHCTL_FAIL", "1")]);
         assert!(
-            out_d.contains("RC=1") && !term_marker.exists() && !sigkill_marker.exists(),
-            "failing launchctl list must fail safe and SPARE candidate (#5577), got: {out_d}"
+            out_d.contains("RC=2") && !term_marker.exists() && !sigkill_marker.exists(),
+            "failing launchctl list must fail safe (RC=2) and SPARE candidate (#5577), got: {out_d}"
+        );
+
+        // (d2) `launchctl list` exits 0 with empty/headerless stdout -> fail-closed RC=2.
+        let out_d2 = run_case(&[("LAUNCHCTL_EMPTY", "1")]);
+        assert!(
+            out_d2.contains("RC=2") && !term_marker.exists() && !sigkill_marker.exists(),
+            "empty headerless launchctl list output must fail closed (RC=2), got: {out_d2}"
         );
 
         // (e) User-parented (PPID!=1) holder -> SPARED (RC=1).
@@ -2835,6 +2859,29 @@ echo "RC=$?"
         assert_eq!(
             sleep_ticks, 45,
             "SIGTERM drain grace before SIGKILL must be 45s (#5577), got {sleep_ticks}s"
+        );
+
+        // (l) Pre-SIGKILL launchd re-check: PID appears in `launchctl list` after
+        // SIGTERM -> TERM sent, SIGKILL NOT sent (regression for M3).
+        let out_l = run_case(&[("IGNORE_TERM", "1"), ("LAUNCHD_PID_AFTER_TERM", "4242")]);
+        assert!(
+            out_l.contains("RC=0") && term_marker.exists() && !sigkill_marker.exists(),
+            "PID listed in launchctl list before SIGKILL must NOT receive SIGKILL, got: {out_l}"
+        );
+
+        // (m) Pre-SIGKILL launchd re-check: `launchctl list` fails after SIGTERM
+        // -> fail-safe skips SIGKILL.
+        let out_m = run_case(&[("IGNORE_TERM", "1"), ("LAUNCHCTL_FAIL_AFTER_TERM", "1")]);
+        assert!(
+            out_m.contains("RC=0") && term_marker.exists() && !sigkill_marker.exists(),
+            "failed launchctl list before SIGKILL must fail safe and skip SIGKILL, got: {out_m}"
+        );
+
+        // (n) STOP_REQUESTED=1 aborts cleanly with RC=3 and zero signals.
+        let out_n = run_case(&[("STOP_REQUESTED", "1")]);
+        assert!(
+            out_n.contains("RC=3") && !term_marker.exists() && !sigkill_marker.exists(),
+            "STOP_REQUESTED=1 must abort reap cleanly with RC=3, got: {out_n}"
         );
     }
 
@@ -6484,6 +6531,7 @@ malformed line without numbers
         assert_eq!(
             summary,
             ReapSummary {
+                launchd_query_failed: false,
                 signaled: 4,
                 escalated: 1,
                 aborted: false,
@@ -6536,6 +6584,7 @@ malformed line without numbers
         assert_eq!(
             abort_summary,
             ReapSummary {
+                launchd_query_failed: false,
                 signaled: 1,
                 escalated: 0,
                 aborted: true,
@@ -6740,6 +6789,7 @@ malformed line without numbers
         assert_eq!(
             sum_a,
             ReapSummary {
+                launchd_query_failed: false,
                 signaled: 1,
                 escalated: 0,
                 aborted: true
@@ -6772,6 +6822,7 @@ malformed line without numbers
         assert_eq!(
             sum_b,
             ReapSummary {
+                launchd_query_failed: false,
                 signaled: 1,
                 escalated: 1,
                 aborted: true
@@ -6830,6 +6881,7 @@ malformed line without numbers
         assert_eq!(
             sum_d,
             ReapSummary {
+                launchd_query_failed: false,
                 signaled: 1,
                 escalated: 0,
                 aborted: false
@@ -6847,12 +6899,7 @@ malformed line without numbers
     fn unix_orphan_reaper_real_ps_queries_parse_current_process_6097() {
         let tmp = tempfile::tempdir().unwrap();
         let never = || false;
-        let ops = UnixOrphanReapOps {
-            log_dir: tmp.path(),
-            #[cfg(target_os = "macos")]
-            quic_stop_note: tmp.path().join(freenet::QUIC_BREAKER_STOP_NOTE_FILE),
-            should_abort: &never,
-        };
+        let ops = UnixOrphanReapOps::new(tmp.path(), &never);
         let my_pid = std::process::id();
         // SAFETY: `libc::getuid` is always safe and returns the current real UID.
         let my_uid = unsafe { libc::getuid() };
@@ -7060,12 +7107,7 @@ malformed line without numbers
         // Negative real-OS comm guard check: `UnixOrphanReapOps::inspect_pid_ps`
         // on our real `sleep` child must report a non-freenet `comm` so
         // `is_freenet_comm` and `is_verified_live_orphan` reject it on real OS `ps`.
-        let real_ops = purge::UnixOrphanReapOps {
-            log_dir: tmp.path(),
-            #[cfg(target_os = "macos")]
-            quic_stop_note: tmp.path().join("stop.note"),
-            should_abort: &|| false,
-        };
+        let real_ops = purge::UnixOrphanReapOps::new(tmp.path(), &|| false);
         let real_info = real_ops
             .inspect_pid_ps(child_pid)
             .expect("real `ps` must inspect live test child");
@@ -7392,6 +7434,7 @@ malformed line without numbers
         assert_eq!(
             summary,
             ReapSummary {
+                launchd_query_failed: false,
                 signaled: 1,
                 escalated: 1,
                 aborted: false,
@@ -7648,10 +7691,11 @@ malformed line without numbers
     }
 
     /// #5577: `parse_launchctl_list_pids` extracts live job PIDs from column 1
-    /// of macOS `launchctl list` output while ignoring headers, `-`, and PID <= 1.
+    /// of macOS `launchctl list` output while ignoring `-` and PID <= 1, and
+    /// fails closed (`Err(())`) on empty or headerless output.
     #[test]
     #[cfg(unix)]
-    fn parse_launchctl_list_pids_extracts_live_pids() {
+    fn parse_launchctl_list_pids_extracts_live_pids_and_requires_header() {
         let sample = "\
 PID\tStatus\tLabel\n\
 -\t0\tcom.apple.Finder\n\
@@ -7662,22 +7706,33 @@ PID\tStatus\tLabel\n\
 garbage line\n";
         assert_eq!(
             purge::parse_launchctl_list_pids(sample),
-            vec![4242, 5009, 7777]
+            Ok(vec![4242, 5009, 7777])
+        );
+        assert_eq!(
+            purge::parse_launchctl_list_pids("PID\tStatus\tLabel\n"),
+            Ok(vec![])
+        );
+        assert_eq!(purge::parse_launchctl_list_pids(""), Err(()));
+        assert_eq!(purge::parse_launchctl_list_pids("   \n\n"), Err(()));
+        assert_eq!(
+            purge::parse_launchctl_list_pids("4242\t0\tno-header-present\n"),
+            Err(())
         );
     }
 
     /// #5577: `macos_protection_decision` protects PIDs present in `launchctl list`
-    /// and fails safe (`true`) when `launchctl list` fails or times out.
+    /// and fails safe (`true`) when `launchctl list` failed (`None`).
     #[test]
     #[cfg(unix)]
     fn macos_protection_decision_spares_direct_launchd_and_fails_safe() {
-        assert!(purge::macos_protection_decision(5009, Ok(&[4242, 5009])));
-        assert!(!purge::macos_protection_decision(5001, Ok(&[4242, 5009])));
-        assert!(purge::macos_protection_decision(5001, Err(())));
+        assert!(purge::macos_protection_decision(5009, Some(&[4242, 5009])));
+        assert!(!purge::macos_protection_decision(5001, Some(&[4242, 5009])));
+        assert!(purge::macos_protection_decision(5001, None));
     }
 
-    /// #5577: `query_launchctl_list_pids_with` handles success, non-zero exit,
-    /// timeout, and large (>128 KiB) stdout without pipe-buffer deadlock.
+    /// #5577: `query_launchctl_list_pids_with` handles large (>128 KiB) stdout
+    /// without pipe deadlock, non-zero exit, headerless exit-0 output, direct
+    /// hang timeout, and a child exiting while a descendant keeps stdout open.
     #[test]
     #[cfg(unix)]
     fn query_launchctl_list_pids_with_handles_large_output_failure_and_timeout() {
@@ -7691,8 +7746,6 @@ garbage line\n";
             path
         };
 
-        // Large (>128 KiB) `launchctl list` output to prove the background
-        // reader prevents any OS pipe-buffer deadlock before `try_wait`.
         let large_cmd = write_exe(
             "launchctl_large",
             "#!/bin/sh\n\
@@ -7721,6 +7774,15 @@ garbage line\n";
             Err(())
         );
 
+        let empty_cmd = write_exe("launchctl_empty", "#!/bin/sh\nexit 0\n");
+        assert_eq!(
+            purge::query_launchctl_list_pids_with(
+                empty_cmd.as_os_str(),
+                std::time::Duration::from_secs(5),
+            ),
+            Err(())
+        );
+
         let hang_cmd = write_exe("launchctl_hang", "#!/bin/sh\nsleep 30\n");
         let start = std::time::Instant::now();
         assert_eq!(
@@ -7734,21 +7796,153 @@ garbage line\n";
             start.elapsed() < std::time::Duration::from_secs(5),
             "timed-out launchctl must be killed promptly"
         );
+
+        // Child exits 0 immediately while a background descendant keeps stdout open;
+        // `recv_timeout` must enforce the deadline rather than blocking forever.
+        let leaky_cmd = write_exe(
+            "launchctl_leaky",
+            "#!/bin/sh\nprintf 'PID\\tStatus\\tLabel\\n'\nsleep 5 &\nexit 0\n",
+        );
+        let start2 = std::time::Instant::now();
+        assert_eq!(
+            purge::query_launchctl_list_pids_with(
+                leaky_cmd.as_os_str(),
+                std::time::Duration::from_millis(200),
+            ),
+            Err(())
+        );
+        assert!(
+            start2.elapsed() < std::time::Duration::from_secs(3),
+            "descendant holding stdout open must not bypass launchctl timeout"
+        );
     }
 
-    /// #5577: in-process wrapper exit-43 state machine reaps orphans up to
-    /// `WRAPPER_MAX_PORT_CONFLICT_KILLS` times, then transitions to exponential
-    /// backoff (preserving backoff across cycles once `consecutive_failures > 0`)
-    /// and never runs crash-loop updates, while deferring cleanly (`Exit`) when
-    /// no eligible orphan was found.
+    /// #5577: `UnixOrphanReapOps::inspect_pid` actually invokes the macOS
+    /// `launchctl list` guard, sparing listed PIDs and failing safe with
+    /// `launchd_query_failed == true` when `launchctl` fails. Runs on every
+    /// Unix host so Linux CI type-checks and verifies the real macOS wiring.
     #[test]
-    fn wrapper_exit_43_orphan_reap_is_bounded_and_defers_without_orphan() {
-        // Case 1: no eligible orphan (user-run or supervised holder) -> immediate Exit.
-        let mut s_defer = WrapperState::new();
-        assert!(wrapper::should_reap_orphan_on_exit_43(&s_defer));
+    #[cfg(unix)]
+    fn unix_orphan_reap_ops_wires_macos_launchctl_guard() {
+        use purge::OrphanReapOps;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let my_pid = std::process::id();
+        let write_exe = |name: &str, body: String| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        // 1. Listed in launchctl -> inspect_pid returns None (spared), query did not fail.
+        let listed = write_exe(
+            "lctl_listed",
+            format!(
+                "#!/bin/sh\nprintf 'PID\\tStatus\\tLabel\\n{my_pid}\\t0\\tcom.user.custom-freenet\\n'\n"
+            ),
+        );
+        let ops_listed = purge::UnixOrphanReapOps::with_macos_launchctl_cmd(
+            tmp.path(),
+            &|| false,
+            listed.as_os_str(),
+        );
+        ops_listed.begin_reap_phase();
+        assert!(
+            ops_listed.inspect_pid(my_pid).is_none(),
+            "PID listed in launchctl list must be spared by UnixOrphanReapOps::inspect_pid"
+        );
+        assert!(!ops_listed.launchd_query_failed());
+
+        // 2. Failing launchctl -> inspect_pid returns None AND sets launchd_query_failed.
+        let failed = write_exe("lctl_fail", "#!/bin/sh\nexit 1\n".to_string());
+        let ops_failed = purge::UnixOrphanReapOps::with_macos_launchctl_cmd(
+            tmp.path(),
+            &|| false,
+            failed.as_os_str(),
+        );
+        ops_failed.begin_reap_phase();
+        assert!(
+            ops_failed.inspect_pid(my_pid).is_none(),
+            "failing launchctl must fail safe and spare candidate"
+        );
+        assert!(ops_failed.launchd_query_failed());
+
+        // 3. Unlisted PID in valid launchctl output -> inspect_pid proceeds past
+        // the launchd guard (does not mark query failed).
+        let other_only = write_exe(
+            "lctl_other",
+            "#!/bin/sh\nprintf 'PID\\tStatus\\tLabel\\n999999\\t0\\torg.freenet.node\\n'\n"
+                .to_string(),
+        );
+        let ops_other = purge::UnixOrphanReapOps::with_macos_launchctl_cmd(
+            tmp.path(),
+            &|| false,
+            other_only.as_os_str(),
+        );
+        ops_other.begin_reap_phase();
+        assert!(
+            ops_other.inspect_pid(my_pid).is_some(),
+            "unlisted PID must pass through the macOS launchd guard to ps inspection"
+        );
+        assert!(!ops_other.launchd_query_failed());
+    }
+
+    /// #5577 (M2 regression): Rust Unix orphan reaper SIGTERM drain grace must
+    /// be 45s, matching systemd `TimeoutStopSec=45` and macOS
+    /// `ORPHAN_REAP_SIGTERM_GRACE_SECS=45` and leaving headroom past the 30s
+    /// default shutdown drain.
+    #[test]
+    #[cfg(unix)]
+    fn rust_orphan_reaper_sigterm_grace_is_45s_and_exceeds_30s_drain() {
         assert_eq!(
-            wrapper::next_wrapper_action_after_exit_43(&mut s_defer, false),
-            WrapperAction::Exit
+            purge::ORPHAN_REAP_SIGTERM_GRACE,
+            std::time::Duration::from_secs(45),
+            "ORPHAN_REAP_SIGTERM_GRACE must be 45s (#5577)"
+        );
+        // Pin against the Config default (30s) so raising the drain default
+        // without revisiting the reaper grace fails this test.
+        let default_drain = freenet::config::DEFAULT_SHUTDOWN_DRAIN_SECS;
+        assert!(
+            purge::ORPHAN_REAP_SIGTERM_GRACE > std::time::Duration::from_secs(default_drain),
+            "ORPHAN_REAP_SIGTERM_GRACE ({:?}) must exceed default shutdown drain ({default_drain}s)",
+            purge::ORPHAN_REAP_SIGTERM_GRACE
+        );
+    }
+
+    /// #5577 (M1, M4, M5 regression): in-process wrapper exit-43 orchestration
+    /// reaps orphans up to `WRAPPER_MAX_PORT_CONFLICT_KILLS` times, backs off
+    /// on `GuardFailed` or budget exhaustion without re-invoking the reaper,
+    /// aborts on tray Quit, defers cleanly (`Exit`) without an orphan, isolates
+    /// its retry counter from generic `port_conflict_kills`, and wires stuck-
+    /// streak persistence and status classification cleanly in `run_wrapper_loop`.
+    #[test]
+    fn wrapper_exit_43_orphan_reap_wiring_and_state_machine_5577() {
+        use wrapper::{
+            Exit43ReapOutcome, resolve_exit_43_action, should_persist_exit_43_streak,
+            stuck_status_for_exit,
+        };
+
+        // 1. Reaped -> RetryAfterOrphanReap; NoOrphan -> Exit; Aborted -> None.
+        let mut s = WrapperState::new();
+        assert_eq!(
+            resolve_exit_43_action(&mut s, || Exit43ReapOutcome::Reaped),
+            Some(WrapperAction::RetryAfterOrphanReap)
+        );
+        assert_eq!(s.exit_43_reap_attempts, 1);
+
+        let mut s_abort = WrapperState::new();
+        assert_eq!(
+            resolve_exit_43_action(&mut s_abort, || Exit43ReapOutcome::Aborted),
+            None,
+            "tray Quit abort during exit-43 reap must return None so loop exits cleanly"
+        );
+
+        let mut s_defer = WrapperState::new();
+        assert_eq!(
+            resolve_exit_43_action(&mut s_defer, || Exit43ReapOutcome::NoOrphan),
+            Some(WrapperAction::Exit)
         );
         assert_eq!(
             s_defer.last_failure_signature,
@@ -7758,15 +7952,42 @@ garbage line\n";
             })
         );
 
-        // Case 2: persistent orphan on exit 43 -> 3 RetryAfterOrphanReap + 1 BackoffAndRelaunch,
-        // repeating with exponential backoff up to WRAPPER_MAX_CONSECUTIVE_FAILURES.
+        // 2. GuardFailed (`launchctl list` error) -> BackoffAndRelaunch, NOT Exit!
+        let mut s_guard = WrapperState::new();
+        assert_eq!(
+            resolve_exit_43_action(&mut s_guard, || Exit43ReapOutcome::GuardFailed),
+            Some(WrapperAction::BackoffAndRelaunch { secs: 10 })
+        );
+        assert_eq!(s_guard.consecutive_failures, 1);
+
+        // 3. Separate counter: exhausting generic `port_conflict_kills` must NOT
+        // prevent exit 43 from attempting a reap or deferring cleanly without an orphan.
+        let mut s_sep = WrapperState::new();
+        s_sep.port_conflict_kills = WRAPPER_MAX_PORT_CONFLICT_KILLS;
+        let mut reap_called = false;
+        let action = resolve_exit_43_action(&mut s_sep, || {
+            reap_called = true;
+            Exit43ReapOutcome::NoOrphan
+        });
+        assert!(
+            reap_called,
+            "exit 43 must use its own reap budget independent of port_conflict_kills"
+        );
+        assert_eq!(action, Some(WrapperAction::Exit));
+
+        // 4. Budget exhaustion: 3 reaps, then 4th call skips closure and backs off,
+        // repeating with exponential backoff up to 300s cap.
         let mut state = WrapperState::new();
         let mut backoffs = Vec::new();
         let mut stuck_fires = 0;
         let mut reaps = 0;
+        let mut closure_calls = 0;
         for _ in 0..25 {
-            let can_reap = wrapper::should_reap_orphan_on_exit_43(&state);
-            let action = wrapper::next_wrapper_action_after_exit_43(&mut state, can_reap);
+            let action = resolve_exit_43_action(&mut state, || {
+                closure_calls += 1;
+                Exit43ReapOutcome::Reaped
+            })
+            .expect("non-aborted exit 43 must yield an action");
             if state.stuck_just_crossed {
                 stuck_fires += 1;
             }
@@ -7778,11 +7999,99 @@ garbage line\n";
                 | WrapperAction::KillAndRetry) => panic!("unexpected exit-43 action: {other:?}"),
             }
         }
-        assert_eq!(reaps, 19); // 6 full cycles * 3 + 1 into cycle 7
+        assert_eq!(reaps, 19);
+        assert_eq!(
+            closure_calls, 19,
+            "reap closure must not be called when budget is exhausted"
+        );
         assert_eq!(backoffs, vec![10, 20, 40, 80, 160, 300]);
         assert_eq!(
             stuck_fires, 1,
             "identical exit-43 streak must fire stuck notification once at threshold"
+        );
+
+        // 5. Unix ReapSummary classification maps every branch accurately (catches M1).
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                wrapper::classify_exit_43_reap_summary(&purge::ReapSummary {
+                    signaled: 1,
+                    escalated: 0,
+                    aborted: false,
+                    launchd_query_failed: false,
+                }),
+                Exit43ReapOutcome::Reaped
+            );
+            assert_eq!(
+                wrapper::classify_exit_43_reap_summary(&purge::ReapSummary {
+                    signaled: 0,
+                    escalated: 0,
+                    aborted: false,
+                    launchd_query_failed: false,
+                }),
+                Exit43ReapOutcome::NoOrphan
+            );
+            assert_eq!(
+                wrapper::classify_exit_43_reap_summary(&purge::ReapSummary {
+                    signaled: 0,
+                    escalated: 0,
+                    aborted: false,
+                    launchd_query_failed: true,
+                }),
+                Exit43ReapOutcome::GuardFailed
+            );
+            assert_eq!(
+                wrapper::classify_exit_43_reap_summary(&purge::ReapSummary {
+                    signaled: 1,
+                    escalated: 0,
+                    aborted: true,
+                    launchd_query_failed: false,
+                }),
+                Exit43ReapOutcome::Aborted
+            );
+        }
+
+        // 6. Cross-process streak persistence only fires on WrapperAction::Exit
+        // and does not double-notify when in-process stuck already crossed (catches M4).
+        assert!(should_persist_exit_43_streak(
+            WRAPPER_EXIT_ALREADY_RUNNING,
+            &WrapperAction::Exit,
+            false,
+        ));
+        assert!(!should_persist_exit_43_streak(
+            WRAPPER_EXIT_ALREADY_RUNNING,
+            &WrapperAction::RetryAfterOrphanReap,
+            false,
+        ));
+        assert!(!should_persist_exit_43_streak(
+            WRAPPER_EXIT_ALREADY_RUNNING,
+            &WrapperAction::BackoffAndRelaunch { secs: 10 },
+            false,
+        ));
+        assert!(!should_persist_exit_43_streak(
+            WRAPPER_EXIT_ALREADY_RUNNING,
+            &WrapperAction::Exit,
+            true,
+        ));
+
+        // 7. In-process stuck status classifies exit 43 as port conflict even
+        // when child stderr lacked "already in use" (catches M5).
+        let st43 = stuck_status_for_exit(WRAPPER_EXIT_ALREADY_RUNNING, false, 3);
+        assert!(st43.is_port_conflict);
+        let st1 = stuck_status_for_exit(1, false, 3);
+        assert!(!st1.is_port_conflict);
+
+        // 8. Source-wiring guard: `run_wrapper_loop` must call the tested
+        // helpers directly so they cannot drift out of the live loop.
+        let wrapper_src = include_str!("service/wrapper.rs");
+        assert!(
+            wrapper_src.contains("resolve_exit_43_action(&mut state,")
+                && wrapper_src.contains("classify_exit_43_reap_summary(&summary)")
+                && wrapper_src.contains(
+                    "should_persist_exit_43_streak(exit_code, &action, state.stuck_just_crossed)"
+                )
+                && wrapper_src.contains("stuck_status_for_exit("),
+            "run_wrapper_loop must stay wired to the tested exit-43 and stuck-status helpers"
         );
     }
 }

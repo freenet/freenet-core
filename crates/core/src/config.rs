@@ -2872,9 +2872,12 @@ fn first_warning(warned: &AtomicBool) -> bool {
     !warned.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Default graceful-shutdown drain window.
+/// Default graceful-shutdown drain window, in seconds. Public so the service
+/// wrappers' orphan-reap grace can be tested against it (#5577).
+pub const DEFAULT_SHUTDOWN_DRAIN_SECS: u64 = 30;
+
 fn default_shutdown_drain_secs() -> u64 {
-    30
+    DEFAULT_SHUTDOWN_DRAIN_SECS
 }
 
 /// Per-node resident memory profile.
