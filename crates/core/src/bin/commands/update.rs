@@ -4130,10 +4130,10 @@ fn updater_runtime_dir() -> Result<PathBuf> {
     Ok(bundle_updater_cache_root()?.join("updater"))
 }
 
-/// The bundle updater's log. It exists once an update has got as far as
-/// swapping the bundle, which is how `service::cli_symlinks` knows a launch may
-/// be the updater's rather than the user's (#5321). Earlier releases write the
-/// same path, so do not move it.
+/// The bundle updater's log. The updater creates it as it starts, before it
+/// swaps and reopens the app, which is how `service::cli_symlinks` knows a
+/// launch may be the updater's rather than the user's (#5321). Earlier releases
+/// write the same path, so do not move it.
 #[cfg(target_os = "macos")]
 pub(super) fn bundle_updater_log_path() -> Result<PathBuf> {
     Ok(updater_runtime_dir()?.join("updater.log"))

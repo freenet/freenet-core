@@ -394,7 +394,6 @@ stop_app
 # 5. The administrator password dialog (#5321). It appears only when
 # /usr/local/bin needs root, so make that so whatever the runner image does.
 sudo mkdir -p /usr/local/bin
-sudo rm -f /usr/local/bin/freenet /usr/local/bin/fdev
 sudo chown root:wheel /usr/local/bin
 sudo chmod 755 /usr/local/bin
 [[ ! -w /usr/local/bin ]] || fail "/usr/local/bin is still writable, so nothing would need a password"
@@ -416,38 +415,60 @@ wait_for() { # <seconds> <command...>
     done
     return 1
 }
+node_answers() {
+    curl -fsS --max-time 5 -o /dev/null http://127.0.0.1:7509/
+}
+no_dialog() {
+    ! pgrep -f "$PASSWORD_DIALOG"
+}
+# A dialog left open would be blamed on the next launch, and links left behind
+# would leave it nothing to ask about.
+reset_cli_setup() {
+    pkill -f "$PASSWORD_DIALOG" 2>/dev/null || true
+    wait_for 10 no_dialog || fail "could not close the password dialog"
+    sudo rm -f /usr/local/bin/freenet /usr/local/bin/fdev
+}
 
-# 5a. A new install asks, which shows that 5b can detect the dialog. The node
-# must not wait for the answer.
-pkill -f "$PASSWORD_DIALOG" 2>/dev/null || true # one left open by step 2b
+# 5a. A new install asks, which shows that 5b can observe it. The node must not
+# wait for the answer.
+reset_cli_setup
 rm -f "$STATE/.first-run-complete" "$STATE/.cli-symlinks-setup-attempted" "$UPDATER_LOG" \
     "$LOG_DIR"/freenet-wrapper.*.log
 click_link "$APP"
 wait_for 60 wrapper_logged "$ASKED" || fail "a new install did not offer to put freenet on PATH"
-wait_for 120 curl -fsS -o /dev/null http://127.0.0.1:7509/ \
-    || fail "the node did not start while the password dialog was open"
-echo "ok - a new install asks for an administrator password, and its node starts regardless"
-pkill -f "$PASSWORD_DIALOG" 2>/dev/null || true
+wait_for 120 node_answers || fail "the node did not start after asking for a password"
+# The log line comes just before the dialog, so on its own it does not show that
+# the dialog was still open here. Whether it stays open is up to the runner.
+if no_dialog >/dev/null; then
+    echo "note - this runner closed the password dialog by itself, so nothing showed that the node starts while it is open" >&2
+    echo "ok - a new install asks for an administrator password, and its node starts"
+else
+    echo "ok - a new install asks for an administrator password, and its node starts with the dialog open"
+fi
 stop_app
 
 # 5b. Replace the running app with the updater script the node uses, unchanged
 # since the first release that could show the dialog, so this is what an update
-# from any of them does. Once for a user who has finished onboarding, and once
-# for one whose dashboard never opened, where only the updater's log shows that
-# this is not a new install.
+# from any of them does. Two passes, each leaving only one sign that this is not
+# a new install: onboarding has finished (the updater logs elsewhere), or the
+# updater's log exists (the dashboard never opened).
 for onboarded in true false; do
     mkdir -p "$STATE" "$(dirname "$UPDATER_LOG")"
     touch "$STATE/.cli-symlinks-setup-attempted"
     click_link "$APP"
-    wait_for 60 pgrep -f "$NODE" || fail "the app to be updated did not start"
+    # The wrapper can wait 60s for the network before it starts the node.
+    wait_for 120 pgrep -f "$NODE" || fail "the app to be updated did not start"
 
     # As left by a release from before the dialog existed.
-    rm -f "$STATE/.cli-symlinks-setup-attempted" "$LOG_DIR"/freenet-wrapper.*.log
+    reset_cli_setup
+    rm -f "$STATE/.cli-symlinks-setup-attempted" "$UPDATER_LOG" "$LOG_DIR"/freenet-wrapper.*.log
+    log="$UPDATER_LOG"
+    if $onboarded; then log="$OUT/updater.log"; fi
     staged="$HOME/Applications/.Freenet.app.staging.$$"
     ditto "$OUT/Freenet.app" "$staged"
-    /bin/bash "$REPO/crates/core/scripts/macos-bundle-updater.sh" "$APP" "$staged" "$UPDATER_LOG" &
+    /bin/bash "$REPO/crates/core/scripts/macos-bundle-updater.sh" "$APP" "$staged" "$log" &
     updater=$!
-    wait_for 30 grep -q 'Updater started' "$UPDATER_LOG" || fail "the updater did not start"
+    wait_for 30 grep -q 'Updater started' "$log" || fail "the updater did not start"
     # Not stop_app: its repeated kills could hit the relaunched app.
     pkill -f "$RUN_WRAPPER" || true
     pkill -f "$NODE" || true
@@ -456,7 +477,16 @@ for onboarded in true false; do
     else
         rm -f "$STATE/.first-run-complete"
     fi
-    wait "$updater" || { cat "$UPDATER_LOG" >&2; fail "the updater failed"; }
+    updater_exit=0
+    wait "$updater" || updater_exit=$?
+    if [[ "$updater_exit" -eq 4 ]] && grep -q -- '-600' "$log"; then
+        # Swapped, but `open` hit the error click_link retries.
+        echo "note - the updater's open failed with -600, reopening the app" >&2
+        click_link "$APP"
+    elif [[ "$updater_exit" -ne 0 ]]; then
+        cat "$log" >&2
+        fail "the updater failed with exit code $updater_exit"
+    fi
 
     wait_for 60 wrapper_logged "$NOT_ASKED" \
         || fail "the updated app did not decide against the password dialog (onboarded=$onboarded)"
@@ -464,7 +494,7 @@ for onboarded in true false; do
     # have made the difference.
     pgrep -f 'Freenet.app/Contents/MacOS/freenet-bin$' >/dev/null \
         || fail "the updated app was not started through LaunchServices"
-    wait_for 120 curl -fsS -o /dev/null http://127.0.0.1:7509/ \
+    wait_for 120 node_answers \
         || fail "the updated app did not start its node (onboarded=$onboarded)"
     if wrapper_logged "$ASKED" || pgrep -fl "$PASSWORD_DIALOG" >&2; then
         fail "the updated app asked for an administrator password (onboarded=$onboarded)"
