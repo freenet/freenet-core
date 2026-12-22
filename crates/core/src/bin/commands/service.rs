@@ -325,9 +325,10 @@ pub(super) fn legacy_migration_marker_path() -> Option<PathBuf> {
 /// `/usr/local/bin`). Same reasoning as `legacy_migration_marker_path`: a
 /// user who already onboarded via an older DMG has the first-run marker set
 /// but never got a CLI symlink, so this cannot be gated on onboarding state
-/// either. Its own one-shot marker, so the (possibly password-prompting)
-/// symlink setup runs exactly once per install, whether the user is on their
-/// very first launch or upgrading from a build that predates this feature.
+/// either. Its own one-shot marker, so the symlink setup runs exactly once per
+/// install, whether the user is on their very first launch (the only one that
+/// may ask for a password, #5321) or upgrading from a build that predates this
+/// feature.
 /// See `service::cli_symlinks`.
 #[allow(dead_code)]
 pub(super) fn cli_symlinks_marker_path() -> Option<PathBuf> {

@@ -4141,6 +4141,15 @@ fn updater_runtime_dir() -> Result<PathBuf> {
     Ok(bundle_updater_cache_root()?.join("updater"))
 }
 
+/// The bundle updater's log. The updater creates it as it starts, before it
+/// swaps and reopens the app, which is how `service::cli_symlinks` knows a
+/// launch may be the updater's rather than the user's (#5321). Earlier releases
+/// write the same path, so do not move it.
+#[cfg(target_os = "macos")]
+pub(super) fn bundle_updater_log_path() -> Result<PathBuf> {
+    Ok(updater_runtime_dir()?.join("updater.log"))
+}
+
 /// Lockfile-backed exclusion for concurrent update attempts. Returns a
 /// guard that holds the flock until dropped. Concurrent `freenet update`
 /// invocations (e.g. tray-triggered racing with auto-update-on-exit-42)
@@ -4255,7 +4264,7 @@ fn write_updater_script() -> Result<PathBuf> {
 fn spawn_detached_updater(script: &Path, current_app: &Path, staged_app: &Path) -> Result<()> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    let log_path = updater_runtime_dir()?.join("updater.log");
+    let log_path = bundle_updater_log_path()?;
     let mut cmd = Command::new("/bin/bash");
     cmd.arg(script)
         .arg(current_app)

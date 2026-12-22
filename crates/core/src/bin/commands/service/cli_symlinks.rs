@@ -10,12 +10,18 @@
 //! `launch_at_login.rs`): a user who already onboarded via an older DMG still
 //! needs this to run once, on their next launch after upgrading.
 //!
+//! That next launch is usually the auto-updater reopening the app with nobody
+//! at the screen, so the administrator password dialog is reserved for the
+//! first launch of a new install (#5321, `may_ask_for_admin_password`). Every
+//! other launch links what it can without a password and otherwise writes the
+//! Terminal command to the wrapper log.
+//!
 //! Split into a pure decision core (testable on every CI platform) and a
 //! macOS-only execution wrapper, following the `first_run_marker_*` /
 //! `compute_menu_state` pattern documented in `.claude/rules/deployment.md`.
 
 use std::path::Path;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 use std::path::PathBuf;
 
 /// Directory the symlinks are installed into. On the default `PATH` for
@@ -178,6 +184,60 @@ fn applescript_quoted_form_of(path: &str) -> String {
     )
 }
 
+/// What is known about how this wrapper was started. Gather it before anything
+/// in this process can change it: the first-run marker is written as soon as
+/// the dashboard answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) struct LaunchEvidence {
+    /// LaunchServices started the app (Finder, Dock, a link, or `open`), as
+    /// opposed to launchd at login or another wrapper.
+    pub app_launch: bool,
+    /// Onboarding has never completed for this user.
+    pub first_run: bool,
+    /// The bundle updater has run for this user at some point.
+    pub updated_before: bool,
+}
+
+/// Whether this launch may show the administrator password dialog.
+///
+/// Only the first launch of a new install may: someone has just opened the
+/// app. A later launch cannot be told apart from an unattended one, because
+/// the updater reopens the app with `/usr/bin/open`, which looks exactly like
+/// a double-click, and the updater that installs this version is the PREVIOUS
+/// release's, so it cannot be taught to say so (#5321).
+///
+/// `updated_before` covers a first launch that never finished onboarding (the
+/// dashboard never answered) and was then auto-updated.
+///
+/// Two kinds of attended launch lose the dialog and get the logged command
+/// instead: a later manual launch, and the launch from /Applications after a
+/// first run straight from the disk image. That is the safe way to be wrong.
+#[allow(dead_code)]
+pub(super) fn may_ask_for_admin_password(launch: LaunchEvidence) -> bool {
+    launch.app_launch && launch.first_run && !launch.updated_before
+}
+
+/// The Terminal command that does by hand what the elevated script would.
+#[allow(dead_code)]
+pub(super) fn manual_symlink_command(pairs: &[(&str, &str)]) -> String {
+    let mut command = format!("sudo mkdir -p {CLI_BIN_DIR}");
+    for (target, link) in pairs {
+        command.push_str(&format!(
+            " && sudo ln -sf {} {}",
+            shell_quote(target),
+            shell_quote(link)
+        ));
+    }
+    command
+}
+
+/// Single-quote `s` for a POSIX shell.
+#[allow(dead_code)]
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
 /// True if `path` is under Gatekeeper's App Translocation mount
 /// (`/private/var/folders/.../AppTranslocation/<uuid>/d/...`). macOS
 /// translocates a quarantined `.app` to a randomized, ephemeral path whenever
@@ -222,24 +282,33 @@ fn notify_cli_symlink_declined() {
         .spawn();
 }
 
+/// How this wrapper was started, for [`may_ask_for_admin_password`]. A path
+/// that cannot be resolved counts as evidence against asking.
+#[cfg(target_os = "macos")]
+pub(super) fn launch_evidence() -> LaunchEvidence {
+    let argv: Vec<_> = std::env::args_os().collect();
+    LaunchEvidence {
+        app_launch: super::is_macos_app_launch(&argv),
+        first_run: super::first_run_marker_path()
+            .is_some_and(|marker| super::is_first_run_at(&marker)),
+        updated_before: super::super::update::bundle_updater_log_path()
+            .map_or(true, |log| log.exists()),
+    }
+}
+
 /// Best-effort, one-shot: ensure `freenet` and `fdev` are symlinked into
 /// [`CLI_BIN_DIR`] so they're on `PATH` from Terminal. No-ops after the first
-/// attempt (success, decline, or nothing-to-do) via
-/// `super::cli_symlinks_marker_path`. Runs on its own background thread (see
-/// call site in `wrapper.rs`) so a slow or declined administrator-privileges
-/// prompt never delays the tray icon appearing.
+/// attempt, whatever its outcome, via `super::cli_symlinks_marker_path`. Runs
+/// on its own background thread (see call site in `wrapper.rs`) so a slow or
+/// declined administrator-privileges prompt never delays the tray icon or the
+/// node.
 #[cfg(target_os = "macos")]
-pub(super) fn macos_ensure_cli_symlinks(log_dir: &Path) {
+pub(super) fn macos_ensure_cli_symlinks(log_dir: &Path, launch: LaunchEvidence) {
     use super::wrapper::log_wrapper_event;
-    use super::{cli_symlinks_marker_path, mark_first_run_complete_at};
 
-    let Some(marker) = cli_symlinks_marker_path() else {
+    let Some(marker) = super::cli_symlinks_marker_path() else {
         return;
     };
-    if marker.exists() {
-        return;
-    }
-
     let Ok(exe) = std::env::current_exe() else {
         log_wrapper_event(
             log_dir,
@@ -247,12 +316,49 @@ pub(super) fn macos_ensure_cli_symlinks(log_dir: &Path) {
         );
         return;
     };
-    if is_translocated_path(&exe) {
+    ensure_cli_symlinks(
+        &exe,
+        Path::new(CLI_BIN_DIR),
+        &marker,
+        launch,
+        |message| log_wrapper_event(log_dir, message),
+        |script| {
+            // Null all three handles: the wrapper has detached from its console
+            // (see the FreeConsole cross-reference in wrapper.rs::run_wrapper).
+            std::process::Command::new("osascript")
+                .arg("-e")
+                .arg(script)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|status| status.success())
+        },
+        notify_cli_symlink_declined,
+    );
+}
+
+/// The body of [`macos_ensure_cli_symlinks`], with everything macOS-specific
+/// passed in so the tests can run it on Linux. `run_elevated` shows the
+/// password dialog and returns whether the script succeeded.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn ensure_cli_symlinks(
+    exe: &Path,
+    bin_dir: &Path,
+    marker: &Path,
+    launch: LaunchEvidence,
+    log: impl Fn(&str),
+    run_elevated: impl FnOnce(&str) -> std::io::Result<bool>,
+    notify_declined: impl FnOnce(),
+) {
+    if marker.exists() {
+        return;
+    }
+    if is_translocated_path(exe) {
         // Do NOT write the marker: this is not a permanent state. The next
         // launch (e.g. after the user drags the app to /Applications, or
         // even a later re-translocated launch) gets another chance.
-        log_wrapper_event(
-            log_dir,
+        log(
             "CLI symlink setup skipped: app is running from Gatekeeper's App \
              Translocation mount (launched directly from the DMG rather than \
              /Applications). Will retry on a future non-translocated launch.",
@@ -264,12 +370,10 @@ pub(super) fn macos_ensure_cli_symlinks(log_dir: &Path) {
     };
 
     let mut needs_repair: Vec<(PathBuf, PathBuf)> = Vec::new(); // (target, link)
-    let mut skipped_foreign: Vec<PathBuf> = Vec::new();
-
     for tool in MANAGED_TOOLS {
         let target = macos_dir.join(tool.bundle_binary_name);
         let bundle_binary_exists = target.exists();
-        let link = PathBuf::from(CLI_BIN_DIR).join(tool.link_name);
+        let link = bin_dir.join(tool.link_name);
         let (link_exists, link_is_symlink, link_target) = match std::fs::symlink_metadata(&link) {
             Ok(meta) => {
                 let is_symlink = meta.file_type().is_symlink();
@@ -291,125 +395,86 @@ pub(super) fn macos_ensure_cli_symlinks(log_dir: &Path) {
         ) {
             CliSymlinkAction::NoOp => {}
             CliSymlinkAction::CreateOrRepair => needs_repair.push((target, link)),
-            CliSymlinkAction::SkipForeignOccupant => skipped_foreign.push(link),
-        }
-    }
-
-    for link in &skipped_foreign {
-        log_wrapper_event(
-            log_dir,
-            &format!(
+            CliSymlinkAction::SkipForeignOccupant => log(&format!(
                 "CLI symlink setup: {} already exists and isn't managed by Freenet; leaving it \
                  alone. Run manually if you want the Freenet CLI on PATH there.",
                 link.display()
-            ),
-        );
-    }
-
-    if needs_repair.is_empty() {
-        if let Err(e) = mark_first_run_complete_at(&marker) {
-            log_wrapper_event(log_dir, &format!("Failed to write CLI symlink marker: {e}"));
+            )),
         }
-        return;
     }
 
-    // Attempt 1: unprivileged. Works when CLI_BIN_DIR is already
-    // user-writable (e.g. Homebrew created it earlier, or a stale symlink we
-    // own is being repointed and its containing directory is writable).
+    // Attempt 1: unprivileged. Works when bin_dir is already user-writable
+    // (e.g. Homebrew created it earlier, or a stale symlink we own is being
+    // repointed and its containing directory is writable).
     let mut still_needed: Vec<(PathBuf, PathBuf)> = Vec::new();
-    if std::fs::create_dir_all(CLI_BIN_DIR).is_ok() {
-        for (target, link) in &needs_repair {
-            let _ = std::fs::remove_file(link); // fine if absent
-            match std::os::unix::fs::symlink(target, link) {
-                Ok(()) => log_wrapper_event(
-                    log_dir,
-                    &format!(
-                        "CLI symlink setup: linked {} -> {}",
-                        link.display(),
-                        target.display()
-                    ),
-                ),
-                Err(_) => still_needed.push((target.clone(), link.clone())),
+    if !needs_repair.is_empty() && std::fs::create_dir_all(bin_dir).is_ok() {
+        for (target, link) in needs_repair {
+            std::fs::remove_file(&link).ok(); // fine if absent
+            match std::os::unix::fs::symlink(&target, &link) {
+                Ok(()) => log(&format!(
+                    "CLI symlink setup: linked {} -> {}",
+                    link.display(),
+                    target.display()
+                )),
+                Err(_) => still_needed.push((target, link)),
             }
         }
     } else {
         still_needed = needs_repair;
     }
 
-    // Attempt 2: elevated, ONE administrator-privileges prompt covering
-    // everything attempt 1 couldn't do unprivileged. Tracks whether osascript
-    // itself failed to even RUN (as opposed to running and the user
-    // declining, or the shell command failing) — that distinction decides
-    // whether the one-shot marker below gets written: a transient inability
-    // to spawn osascript (e.g. momentary resource exhaustion) must not
-    // permanently disable this feature the way a deliberate user decline
-    // reasonably should.
-    let mut osascript_spawn_failed = false;
-    if !still_needed.is_empty() {
-        let pairs: Vec<(&str, &str)> = still_needed
-            .iter()
-            .map(|(t, l)| {
-                (
-                    t.to_str().unwrap_or_default(),
-                    l.to_str().unwrap_or_default(),
-                )
-            })
-            .collect();
-        let script = build_elevated_symlink_script(&pairs);
-        // Null all three handles: the wrapper has detached from its console
-        // (see the FreeConsole cross-reference in wrapper.rs::run_wrapper).
-        match std::process::Command::new("osascript")
-            .arg("-e")
-            .arg(&script)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-        {
-            Ok(status) if status.success() => log_wrapper_event(
-                log_dir,
-                "CLI symlink setup: installed via administrator privileges",
-            ),
-            Ok(_) => {
-                log_wrapper_event(
-                    log_dir,
-                    &format!(
-                        "CLI symlink setup: declined or failed under administrator privileges. \
-                         Run manually, e.g.: sudo ln -sf <bundle-binary> <link> for: {}",
-                        still_needed
-                            .iter()
-                            .map(|(_, l)| l.display().to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                );
-                // The log line above is invisible to a GUI menu-bar app user
-                // with no terminal open, and the one-shot marker means this
-                // is the only signal they get that freenet/fdev did NOT end
-                // up on PATH — so also surface it as a desktop notification.
-                notify_cli_symlink_declined();
-            }
-            Err(e) => {
-                osascript_spawn_failed = true;
-                log_wrapper_event(
-                    log_dir,
-                    &format!(
-                        "CLI symlink setup: failed to run osascript ({e}); will retry on next launch."
-                    ),
-                );
-            }
+    // One-shot, whatever happens below. Written BEFORE the dialog, which can
+    // sit unanswered while the app is updated or quits: the next launch must
+    // not ask again.
+    let marked = match super::mark_first_run_complete_at(marker) {
+        Ok(()) => true,
+        Err(e) => {
+            log(&format!("Failed to write CLI symlink marker: {e}"));
+            false
         }
-    }
-
-    if osascript_spawn_failed {
+    };
+    if still_needed.is_empty() {
         return;
     }
 
-    // One-shot for everything else — never auto-prompt again. A user who
-    // declines can still run the manual command logged above; a later launch
-    // will not nag them a second time.
-    if let Err(e) = mark_first_run_complete_at(&marker) {
-        log_wrapper_event(log_dir, &format!("Failed to write CLI symlink marker: {e}"));
+    // Attempt 2: elevated, ONE administrator-privileges prompt covering
+    // everything attempt 1 couldn't do unprivileged, and only on a launch
+    // where someone is there to answer it.
+    let pairs: Vec<(&str, &str)> = still_needed
+        .iter()
+        .map(|(t, l)| {
+            (
+                t.to_str().unwrap_or_default(),
+                l.to_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let command = manual_symlink_command(&pairs);
+    if !marked || !may_ask_for_admin_password(launch) {
+        log(&format!(
+            "CLI symlink setup: not asking for an administrator password on this launch. To use \
+             freenet from Terminal, run: {command}"
+        ));
+        return;
+    }
+    log("CLI symlink setup: asking for an administrator password (first launch)");
+    match run_elevated(&build_elevated_symlink_script(&pairs)) {
+        Ok(true) => log("CLI symlink setup: installed via administrator privileges"),
+        Ok(false) => {
+            log(&format!(
+                "CLI symlink setup: declined or failed under administrator privileges. To use \
+                 freenet from Terminal, run: {command}"
+            ));
+            // The log line above is invisible to a GUI menu-bar app user
+            // with no terminal open, and the one-shot marker means this
+            // is the only signal they get that freenet/fdev did NOT end
+            // up on PATH, so also surface it as a desktop notification.
+            notify_declined();
+        }
+        Err(e) => log(&format!(
+            "CLI symlink setup: failed to run osascript ({e}). To use freenet from Terminal, \
+             run: {command}"
+        )),
     }
 }
 
@@ -632,5 +697,204 @@ mod tests {
         assert!(!is_translocated_path(Path::new(
             "/Applications/Freenet.app/Contents/MacOS/freenet-bin"
         )));
+    }
+
+    #[test]
+    fn manual_command_quotes_paths_for_the_shell() {
+        assert_eq!(
+            manual_symlink_command(&[(
+                "/Users/o'neil/My Apps/Freenet.app/Contents/MacOS/freenet-bin",
+                "/usr/local/bin/freenet",
+            )]),
+            r"sudo mkdir -p /usr/local/bin && sudo ln -sf '/Users/o'\''neil/My Apps/Freenet.app/Contents/MacOS/freenet-bin' '/usr/local/bin/freenet'"
+        );
+    }
+
+    #[test]
+    fn only_the_first_launch_of_a_new_install_may_ask_for_a_password() {
+        for app_launch in [false, true] {
+            for first_run in [false, true] {
+                for updated_before in [false, true] {
+                    let launch = LaunchEvidence {
+                        app_launch,
+                        first_run,
+                        updated_before,
+                    };
+                    let new_install = launch == NEW_INSTALL;
+                    assert_eq!(
+                        may_ask_for_admin_password(launch),
+                        new_install,
+                        "{launch:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    const NEW_INSTALL: LaunchEvidence = LaunchEvidence {
+        app_launch: true,
+        first_run: true,
+        updated_before: false,
+    };
+    /// The updater reopening the app of a user who has been running it.
+    #[cfg(unix)]
+    const UPDATE_RELAUNCH: LaunchEvidence = LaunchEvidence {
+        app_launch: true,
+        first_run: false,
+        updated_before: true,
+    };
+
+    #[cfg(unix)]
+    struct Setup {
+        dir: tempfile::TempDir,
+        exe: PathBuf,
+        marker: PathBuf,
+    }
+
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct Outcome {
+        prompts: usize,
+        notifications: usize,
+        log: String,
+    }
+
+    #[cfg(unix)]
+    impl Setup {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let macos_dir = dir.path().join("Freenet.app/Contents/MacOS");
+            std::fs::create_dir_all(&macos_dir).unwrap();
+            for tool in MANAGED_TOOLS {
+                std::fs::write(macos_dir.join(tool.bundle_binary_name), "").unwrap();
+            }
+            // A regular file, so nothing under it can be created, not even by
+            // root (which ignores directory permissions).
+            std::fs::write(dir.path().join("locked"), "").unwrap();
+            Self {
+                exe: macos_dir.join("freenet-bin"),
+                marker: dir.path().join("data/.cli-symlinks-setup-attempted"),
+                dir,
+            }
+        }
+
+        fn locked_bin_dir(&self) -> PathBuf {
+            self.dir.path().join("locked/bin")
+        }
+
+        /// One launch. `answer` is what the password dialog returns; it also
+        /// checks that the one-shot marker is already on disk by then.
+        fn launch(
+            &self,
+            bin_dir: &Path,
+            launch: LaunchEvidence,
+            answer: std::io::Result<bool>,
+        ) -> Outcome {
+            let log = std::cell::RefCell::new(String::new());
+            let (mut prompts, mut notifications) = (0, 0);
+            ensure_cli_symlinks(
+                &self.exe,
+                bin_dir,
+                &self.marker,
+                launch,
+                |message| {
+                    log.borrow_mut().push_str(message);
+                    log.borrow_mut().push('\n');
+                },
+                |script| {
+                    assert!(script.contains("with administrator privileges"));
+                    assert!(
+                        self.marker.exists(),
+                        "a dialog left open must not be repeated by the next launch"
+                    );
+                    prompts += 1;
+                    answer
+                },
+                || notifications += 1,
+            );
+            Outcome {
+                prompts,
+                notifications,
+                log: log.into_inner(),
+            }
+        }
+    }
+
+    /// #5321: an auto-update reopened the app days after install, and a
+    /// password dialog appeared on an unattended Mac.
+    #[cfg(unix)]
+    #[test]
+    fn update_relaunch_logs_the_command_instead_of_asking_for_a_password() {
+        let setup = Setup::new();
+        let outcome = setup.launch(&setup.locked_bin_dir(), UPDATE_RELAUNCH, Ok(true));
+        assert_eq!(outcome.prompts, 0, "{outcome:?}");
+        assert_eq!(outcome.notifications, 0, "{outcome:?}");
+        assert!(outcome.log.contains("sudo ln -sf"), "{outcome:?}");
+        assert!(outcome.log.contains("locked/bin/freenet'"), "{outcome:?}");
+        assert!(outcome.log.contains("locked/bin/fdev'"), "{outcome:?}");
+        assert!(setup.marker.exists(), "the message must not repeat");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_relaunch_still_links_when_no_password_is_needed() {
+        let setup = Setup::new();
+        let bin_dir = setup.dir.path().join("bin");
+        let outcome = setup.launch(&bin_dir, UPDATE_RELAUNCH, Ok(true));
+        assert_eq!(outcome.prompts, 0, "{outcome:?}");
+        assert_eq!(
+            std::fs::read_link(bin_dir.join("freenet")).unwrap(),
+            setup.exe
+        );
+        assert!(bin_dir.join("fdev").exists());
+        assert!(setup.marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_install_asks_once_and_never_again() {
+        let setup = Setup::new();
+        let bin_dir = setup.locked_bin_dir();
+        assert_eq!(setup.launch(&bin_dir, NEW_INSTALL, Ok(true)).prompts, 1);
+        assert_eq!(setup.launch(&bin_dir, NEW_INSTALL, Ok(true)).prompts, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn declining_or_failing_to_ask_logs_the_command() {
+        for (answer, notifications) in [
+            (Ok(false), 1),
+            (Err(std::io::Error::other("no osascript")), 0),
+        ] {
+            let setup = Setup::new();
+            let outcome = setup.launch(&setup.locked_bin_dir(), NEW_INSTALL, answer);
+            assert_eq!(outcome.prompts, 1, "{outcome:?}");
+            assert_eq!(outcome.notifications, notifications, "{outcome:?}");
+            assert!(outcome.log.contains("sudo ln -sf"), "{outcome:?}");
+            assert!(setup.marker.exists());
+        }
+    }
+
+    /// Without the marker nothing would stop the next launch asking again.
+    #[cfg(unix)]
+    #[test]
+    fn does_not_ask_when_the_marker_cannot_be_written() {
+        let mut setup = Setup::new();
+        setup.marker = setup.dir.path().join("locked/marker");
+        let outcome = setup.launch(&setup.locked_bin_dir(), NEW_INSTALL, Ok(true));
+        assert_eq!(outcome.prompts, 0, "{outcome:?}");
+        assert!(outcome.log.contains("sudo ln -sf"), "{outcome:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn translocated_launch_does_nothing_and_leaves_no_marker() {
+        let mut setup = Setup::new();
+        setup.exe = PathBuf::from(
+            "/private/var/folders/zz/T/AppTranslocation/1/d/Freenet.app/Contents/MacOS/freenet-bin",
+        );
+        let outcome = setup.launch(&setup.locked_bin_dir(), NEW_INSTALL, Ok(true));
+        assert_eq!(outcome.prompts, 0, "{outcome:?}");
+        assert!(!setup.marker.exists());
     }
 }
