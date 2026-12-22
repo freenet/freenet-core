@@ -10064,12 +10064,13 @@ mod tests {
             "terminal-event attempts must come from driver.requests_sent, not \
              driver.retries + 1 (retries overcounts by one on exhaustion)"
         );
-        // attempts is wired from requests_sent (1 client-Done local + the 3
-        // direct emit-site args = 4 occurrences of `driver.requests_sent`).
+        // attempts is wired from requests_sent (1 client-Done local + the 4
+        // direct emit-site args, `report_not_connected`'s included = 5
+        // occurrences of `driver.requests_sent`).
         let count = src.matches("driver.requests_sent").count();
         assert_eq!(
-            count, 4,
-            "the four driver terminal-event attempts values must all come from \
+            count, 5,
+            "the five driver terminal-event attempts values must all come from \
              driver.requests_sent (found {count})"
         );
     }

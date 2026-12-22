@@ -7,6 +7,8 @@
 // crates consume them.
 
 mod first_hops_log;
+#[cfg(all(test, feature = "simulation_tests"))]
+mod not_connected_sim_e2e_tests;
 pub(crate) mod op_ctx_task;
 pub(crate) mod piped_code;
 
