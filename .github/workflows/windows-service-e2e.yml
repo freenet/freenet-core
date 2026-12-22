@@ -1,0 +1,63 @@
+name: Windows service E2E
+
+# Runs scripts/windows-service-disable-e2e.ps1 (#5133): `freenet service
+# disable` / `enable` / `status` / `report` against the real autostart entry,
+# wrapper, tray and node on Windows, and an update onto and off the build under
+# test. `Windows Service Unit` in ci.yml cannot cover this: its debug binary has
+# no default config directory, which is exactly what #5133 got wrong.
+#
+# Not a required check, so it may have a path filter (a required one must not:
+# see .github/scripts/check_required_check_path_filters.py). It installs the
+# latest published release and joins the live network as an ordinary peer for a
+# few minutes, so it needs github.com to be reachable.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/windows-service-e2e.yml"
+      - "scripts/windows-service-disable-e2e.ps1"
+      - "crates/core/src/config.rs"
+      - "crates/core/src/bin/commands/daemon_control.rs"
+      - "crates/core/src/bin/commands/service.rs"
+      - "crates/core/src/bin/commands/service/windows.rs"
+      - "crates/core/src/bin/commands/service/wrapper.rs"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  service-disable:
+    name: Windows service disable E2E
+    runs-on: windows-latest
+    # The cold build takes about 25 minutes, the script about 10.
+    timeout-minutes: 75
+    env:
+      # Reported as a modified build, so the node does not update itself before
+      # the script tells it to.
+      FREENET_GIT_IS_DIRTY: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+
+      # Debug assertions off for this crate only: the default directories are
+      # then the ones a release uses, without paying for a release build.
+      - name: Build freenet with release default directories
+        run: cargo build --locked -p freenet --bin freenet --config 'profile.dev.package.freenet.debug-assertions=false'
+
+      - name: Service disable, enable, report and update
+        shell: pwsh
+        run: ./scripts/windows-service-disable-e2e.ps1 -Exe target\debug\freenet.exe
