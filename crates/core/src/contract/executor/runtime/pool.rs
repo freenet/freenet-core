@@ -2001,7 +2001,7 @@ impl ContractExecutor for RuntimePool {
     /// Cleans up both notification channels and stored summaries across all contracts.
     /// Without this, disconnected clients leak entries in shared_summaries and
     /// shared_notifications indefinitely.
-    fn remove_client(&self, client_id: ClientId) {
+    fn remove_client(&mut self, client_id: ClientId) {
         remove_shared_client(
             &self.shared_notifications,
             &self.shared_summaries,
@@ -2061,6 +2061,66 @@ impl ContractExecutor for RuntimePool {
     }
 }
 
+/// Takes one disconnected client out of every contract's subscriber entries.
+///
+/// The pool's shared maps and a standalone executor's own maps differ only in
+/// type (`DashMap`, `HashMap`), so both pass the two `retain_*` methods to
+/// their map's `retain` and then call [`Self::finish`].
+pub(super) struct ClientRemoval {
+    client_id: ClientId,
+    notifications: usize,
+    summaries: usize,
+}
+
+impl ClientRemoval {
+    pub(super) fn new(client_id: ClientId) -> Self {
+        Self {
+            client_id,
+            notifications: 0,
+            summaries: 0,
+        }
+    }
+
+    /// Remove the client's channel from one contract's sorted list, which
+    /// closes its notification stream. False if that leaves the list empty.
+    pub(super) fn retain_channels(
+        &mut self,
+        channels: &mut Vec<(ClientId, tokio::sync::mpsc::Sender<HostResult>)>,
+    ) -> bool {
+        if let Ok(i) = channels.binary_search_by_key(&self.client_id, |(id, _)| *id) {
+            channels.remove(i);
+            self.notifications += 1;
+        }
+        !channels.is_empty()
+    }
+
+    /// Remove the client's summary for one contract. False if that leaves the
+    /// contract with none.
+    pub(super) fn retain_summaries(
+        &mut self,
+        summaries: &mut HashMap<ClientId, Option<StateSummary<'static>>>,
+    ) -> bool {
+        if summaries.remove(&self.client_id).is_some() {
+            self.summaries += 1;
+        }
+        !summaries.is_empty()
+    }
+
+    /// Log the removal. Returns whether the client was subscribed to anything,
+    /// in which case the caller must drop its subscription count.
+    pub(super) fn finish(self) -> bool {
+        if self.notifications > 0 || self.summaries > 0 {
+            tracing::info!(
+                client = %self.client_id,
+                removed_notifications = self.notifications,
+                removed_summaries = self.summaries,
+                "Cleaned up subscriptions for disconnected client"
+            );
+        }
+        self.notifications > 0
+    }
+}
+
 /// The pool's removal of everything a disconnected client holds, over the
 /// three maps the pool shares between its executors. A free function so it can
 /// be tested without constructing a `RuntimePool`.
@@ -2070,37 +2130,11 @@ pub(in crate::contract::executor) fn remove_shared_client(
     client_counts: &SharedClientCounts,
     client_id: ClientId,
 ) {
-    let mut removed_notifications = 0usize;
-    let mut removed_summaries = 0usize;
-
-    // DashMap::retain gives &mut V per entry
-    notifications.retain(|_contract, channels| {
-        if let Ok(i) = channels.binary_search_by_key(&&client_id, |(id, _)| id) {
-            channels.remove(i);
-            removed_notifications += 1;
-        }
-        !channels.is_empty()
-    });
-
-    // Update per-client subscription counter
-    if removed_notifications > 0 {
+    let mut removal = ClientRemoval::new(client_id);
+    notifications.retain(|_contract, channels| removal.retain_channels(channels));
+    summaries.retain(|_contract, summaries| removal.retain_summaries(summaries));
+    if removal.finish() {
         client_counts.remove(&client_id);
-    }
-
-    summaries.retain(|_contract, client_summaries| {
-        if client_summaries.remove(&client_id).is_some() {
-            removed_summaries += 1;
-        }
-        !client_summaries.is_empty()
-    });
-
-    if removed_notifications > 0 || removed_summaries > 0 {
-        tracing::info!(
-            client = %client_id,
-            removed_notifications,
-            removed_summaries,
-            "Cleaned up subscriptions for disconnected client"
-        );
     }
 }
 

@@ -1681,6 +1681,18 @@ where
         Ok(())
     }
 
+    /// Standalone twin of `RuntimePool::remove_client`.
+    pub(in crate::contract::executor) fn bridged_remove_client(&mut self, cli_id: ClientId) {
+        let mut removal = super::pool::ClientRemoval::new(cli_id);
+        self.update_notifications
+            .retain(|_contract, channels| removal.retain_channels(channels));
+        self.subscriber_summaries
+            .retain(|_contract, summaries| removal.retain_summaries(summaries));
+        if removal.finish() {
+            self.client_subscription_counts.remove(&cli_id);
+        }
+    }
+
     /// Standalone twin of `RuntimePool::remove_client_subscription`.
     pub(in crate::contract::executor) fn bridged_remove_client_subscription(
         &mut self,
@@ -3733,10 +3745,11 @@ where
                         // The normal sign of a client that left (#6070): its
                         // receiver drops with its connection, before its
                         // Disconnect reaches this executor, so an update
-                        // queued ahead of the Disconnect lands here on every
-                        // page reload. Not a fault, hence DEBUG; release
-                        // builds compile that out, and the counter above is
-                        // what stays visible there.
+                        // queued ahead of the Disconnect lands here. The
+                        // Disconnect then removes whatever else the client
+                        // was subscribed to (`remove_client`). Not a fault,
+                        // hence DEBUG; release builds compile that out, and
+                        // the counter above is what stays visible there.
                         tracing::debug!(
                             client = %peer_key,
                             contract = %key,
@@ -3917,7 +3930,11 @@ where
                             op_manager.ring.record_notification_dropped_channel_closed();
                         }
                         // DEBUG because this is a client that left, not a
-                        // fault: see the shared arm (#6070).
+                        // fault: see the shared arm (#6070). That holds only
+                        // because `freenet local` removes a client on its
+                        // Disconnect too (`node::serve_local_clients`);
+                        // while it did not, every client that had ever left
+                        // was found here by the next update.
                         tracing::debug!(
                             client = %peer_key,
                             contract = %key,

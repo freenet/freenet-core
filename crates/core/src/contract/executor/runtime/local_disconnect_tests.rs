@@ -1,0 +1,231 @@
+//! A disconnected client leaves no subscription behind in `freenet local`.
+//!
+//! Local mode has no contract-handling loop: `node::serve_local_clients` calls
+//! a standalone `Executor` directly, so nothing the network node does on a
+//! `Disconnect` happens there unless that loop does it. These tests drive the
+//! real loop and a real executor.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+use freenet_stdlib::client_api::{
+    ClientError, ClientRequest, ContractRequest, ContractResponse, ErrorKind, HostResponse,
+};
+use freenet_stdlib::prelude::*;
+use futures::FutureExt;
+use futures::future::BoxFuture;
+
+use super::unregister_tests::fixture;
+use crate::client_events::{ClientEventsProxy, ClientId, HostIncomingMsg, OpenRequest};
+use crate::contract::executor::{Executor, SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE};
+use crate::wasm_runtime::Runtime;
+
+/// Yields the queued requests in order, then fails, which ends the loop.
+struct ScriptedClients {
+    requests: VecDeque<OpenRequest<'static>>,
+    responses: Vec<Result<HostResponse, ClientError>>,
+}
+
+impl ClientEventsProxy for ScriptedClients {
+    fn recv(&mut self) -> BoxFuture<'_, HostIncomingMsg> {
+        let next = self.requests.pop_front();
+        async move { next.ok_or_else(|| ErrorKind::ChannelClosed.into()) }.boxed()
+    }
+
+    fn send(
+        &mut self,
+        _id: ClientId,
+        response: Result<HostResponse, ClientError>,
+    ) -> BoxFuture<'_, Result<(), ClientError>> {
+        self.responses.push(response);
+        async { Ok(()) }.boxed()
+    }
+}
+
+/// A proxy whose clients never say anything.
+struct NoClients;
+
+impl ClientEventsProxy for NoClients {
+    fn recv(&mut self) -> BoxFuture<'_, HostIncomingMsg> {
+        std::future::pending().boxed()
+    }
+
+    fn send(
+        &mut self,
+        id: ClientId,
+        _response: Result<HostResponse, ClientError>,
+    ) -> BoxFuture<'_, Result<(), ClientError>> {
+        panic!("client {id} did not come from this proxy")
+    }
+}
+
+/// Run `requests` through local mode's request loop and return the answers,
+/// all of which must be successes.
+async fn run_locally(
+    executor: &mut Executor<Runtime>,
+    requests: Vec<OpenRequest<'static>>,
+) -> Vec<HostResponse> {
+    let mut clients = ScriptedClients {
+        requests: requests.into(),
+        responses: Vec::new(),
+    };
+    crate::node::serve_local_clients(executor, &mut NoClients, &mut clients)
+        .await
+        .expect_err("the loop ends when the scripted clients run out");
+    assert!(clients.requests.is_empty(), "the loop stopped early");
+    clients
+        .responses
+        .into_iter()
+        .map(|response| response.expect("request must succeed"))
+        .collect()
+}
+
+fn op(client: ClientId, request: ContractRequest<'static>) -> OpenRequest<'static> {
+    OpenRequest::new(client, Box::new(ClientRequest::ContractOp(request)))
+}
+
+fn contract(code: &[u8], params: u8) -> ContractContainer {
+    ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+        Arc::new(ContractCode::from(code.to_vec())),
+        Parameters::from(vec![params]),
+    )))
+}
+
+/// The clients the executor holds a notification channel and a summary for,
+/// per contract, and every client's subscription count.
+fn assert_only_subscriber(
+    executor: &Executor<Runtime>,
+    client: ClientId,
+    contracts: &[ContractKey],
+    when: &str,
+) {
+    let expected: HashMap<ContractInstanceId, HashSet<ClientId>> = contracts
+        .iter()
+        .map(|key| (*key.id(), HashSet::from([client])))
+        .collect();
+    let channels: HashMap<_, HashSet<_>> = executor
+        .update_notifications
+        .iter()
+        .map(|(id, subs)| (*id, subs.iter().map(|(client, _)| *client).collect()))
+        .collect();
+    let summaries: HashMap<_, HashSet<_>> = executor
+        .subscriber_summaries
+        .iter()
+        .map(|(id, subs)| (*id, subs.keys().copied().collect()))
+        .collect();
+    assert_eq!(channels, expected, "{when}: notification channels");
+    assert_eq!(summaries, expected, "{when}: summaries");
+    assert_eq!(
+        executor.client_subscription_counts,
+        HashMap::from([(client, contracts.len())]),
+        "{when}: per-client counts"
+    );
+}
+
+/// Regression for #6070, reported against `freenet local`: a page being
+/// reloaded is a new client each time, and local mode ignored the `Disconnect`
+/// of the old one. It stayed subscribed until an update failed to reach it, or
+/// for good on a contract that is never updated, using up that contract's
+/// `MAX_SUBSCRIBERS_PER_CONTRACT` slots.
+///
+/// One client stays connected throughout. It proves that subscriptions are
+/// registered at all, and must keep its own.
+///
+/// FALSIFY by dropping the `remove_client` call from the `Disconnect` arm of
+/// `serve_local_clients`: every client that left is still subscribed.
+#[tokio::test(flavor = "multi_thread")]
+async fn clients_that_disconnect_in_local_mode_leave_no_subscriptions() {
+    const RECONNECTS: usize = 16;
+
+    let code = crate::wasm_runtime::tests::get_test_module_release("test_contract_mock_aligned")
+        .expect("build the test contract");
+    let updated = contract(&code, 1);
+    let never_updated = contract(&code, 2);
+    let keys = [updated.key(), never_updated.key()];
+    let mut f = fixture().await;
+
+    let staying = ClientId::next();
+    let mut requests = Vec::new();
+    for contract in [&updated, &never_updated] {
+        requests.push(op(
+            staying,
+            ContractRequest::Put {
+                contract: contract.clone(),
+                state: WrappedState::new(vec![0]),
+                related_contracts: RelatedContracts::default(),
+                subscribe: false,
+                blocking_subscribe: false,
+            },
+        ));
+    }
+    // Receivers are kept until the end: a client is removed because it
+    // disconnected, not because its channel was found closed.
+    let mut receivers = Vec::new();
+    let mut subscribe = |requests: &mut Vec<OpenRequest<'static>>, client| {
+        for key in &keys {
+            let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+            receivers.push((client, *key, rx));
+            requests.push(
+                op(
+                    client,
+                    ContractRequest::Subscribe {
+                        key: *key.id(),
+                        summary: None,
+                    },
+                )
+                .with_notification(tx),
+            );
+        }
+    };
+    subscribe(&mut requests, staying);
+    for _ in 0..RECONNECTS {
+        let client = ClientId::next();
+        subscribe(&mut requests, client);
+        requests.push(OpenRequest::new(
+            client,
+            Box::new(ClientRequest::Disconnect { cause: None }),
+        ));
+    }
+
+    let responses = run_locally(&mut f.executor, requests).await;
+    assert_eq!(
+        responses
+            .iter()
+            .filter(|r| matches!(
+                r,
+                HostResponse::ContractResponse(ContractResponse::SubscribeResponse {
+                    subscribed: true,
+                    ..
+                })
+            ))
+            .count(),
+        keys.len() * (RECONNECTS + 1),
+        "every subscribe must succeed: {responses:?}"
+    );
+    assert_only_subscriber(&f.executor, staying, &keys, "after the reconnects");
+
+    // The next update reaches the client that stayed, and only that one.
+    let update = op(
+        staying,
+        ContractRequest::Update {
+            key: updated.key(),
+            data: UpdateData::State(State::from(vec![1])),
+        },
+    );
+    run_locally(&mut f.executor, vec![update]).await;
+    for (client, key, rx) in &mut receivers {
+        assert_eq!(
+            rx.try_recv().is_ok(),
+            *client == staying && *key == updated.key(),
+            "client {client}, contract {key}: wrong notification"
+        );
+    }
+    assert_only_subscriber(&f.executor, staying, &keys, "after an update");
+
+    // When the last client leaves, nothing at all remains.
+    let disconnect = OpenRequest::new(staying, Box::new(ClientRequest::Disconnect { cause: None }));
+    run_locally(&mut f.executor, vec![disconnect]).await;
+    assert!(f.executor.update_notifications.is_empty());
+    assert!(f.executor.subscriber_summaries.is_empty());
+    assert!(f.executor.client_subscription_counts.is_empty());
+}

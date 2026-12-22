@@ -333,6 +333,55 @@ async fn test_unsubscribe_leaves_other_clients_subscribed() {
     assert_eq!(infos[0].client_id, staying);
 }
 
+/// A standalone executor drops everything a disconnected client holds, on every
+/// contract, and nothing of anyone else's (#6070). It used to inherit the
+/// trait's no-op.
+#[tokio::test(flavor = "current_thread")]
+async fn remove_client_drops_all_of_one_clients_subscriptions() {
+    let mut executor = create_executor().await;
+    let shared = store_contract(&mut executor, b"remove_client_shared").await;
+    let own = store_contract(&mut executor, b"remove_client_own").await;
+    let leaving = ClientId::next();
+    let staying = ClientId::next();
+
+    let mut receivers = Vec::new();
+    for (key, client) in [(shared, leaving), (own, leaving), (shared, staying)] {
+        let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        executor
+            .register_contract_notifier(*key.id(), client, tx, None)
+            .unwrap();
+        receivers.push(rx);
+    }
+
+    executor.remove_client(leaving);
+    // A client that holds nothing, such as one already removed, is a no-op.
+    executor.remove_client(leaving);
+
+    assert_eq!(
+        receivers
+            .iter()
+            .map(|rx| rx.is_closed())
+            .collect::<Vec<_>>(),
+        [true, true, false],
+        "only the leaving client's streams must end"
+    );
+    assert_eq!(executor.update_notifications.len(), 1);
+    let channels = &executor.update_notifications[shared.id()];
+    assert_eq!(channels.len(), 1);
+    assert_eq!(channels[0].0, staying);
+    assert_eq!(
+        executor.subscriber_summaries,
+        std::collections::HashMap::from([(
+            *shared.id(),
+            std::collections::HashMap::from([(staying, None)])
+        )])
+    );
+    assert_eq!(
+        executor.client_subscription_counts,
+        std::collections::HashMap::from([(staying, 1)])
+    );
+}
+
 /// Regression test for raising `MAX_SUBSCRIPTIONS_PER_CLIENT` from 50 to 500
 /// (2026-08-22). Registers a client to more subscriptions than the FORMER cap of 50
 /// allowed; before the raise this would have failed partway through with a
@@ -802,9 +851,9 @@ async fn send_update_notification_empty_shared_snapshot_emits_warn() {
 /// reporting node logged 22,413 lines in a day, 96.6% for one contract.
 ///
 /// The loss is worth at most one line here (it is already reported per-client
-/// at DEBUG, and counted, at the point of loss), so the entry is dropped when it goes empty and
-/// every subsequent update reads as ABSENT (DEBUG). Two committed updates must
-/// therefore produce ONE WARN, not two.
+/// at DEBUG, and counted, at the point of loss), so the entry is dropped when
+/// it goes empty and every subsequent update reads as ABSENT (DEBUG). Two
+/// committed updates must therefore produce ONE WARN, not two.
 #[cfg(feature = "trace")]
 #[tokio::test(flavor = "current_thread")]
 async fn empty_shared_snapshot_warns_once_not_on_every_update() {
@@ -1002,6 +1051,7 @@ async fn closed_subscriber_channel_drops_entry_at_point_of_loss_local() {
         instance_id,
         std::collections::HashMap::from([(client_id, None)]),
     );
+    executor.client_subscription_counts.insert(client_id, 1);
 
     let (messages, guard) = install_log_capture();
 
@@ -1046,6 +1096,10 @@ async fn closed_subscriber_channel_drops_entry_at_point_of_loss_local() {
     assert!(
         !executor.subscriber_summaries.contains_key(&instance_id),
         "the local summaries sibling must be removed alongside it"
+    );
+    assert!(
+        executor.client_subscription_counts.is_empty(),
+        "the lost subscription must be given back to the client's limit"
     );
 }
 

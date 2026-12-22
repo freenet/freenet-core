@@ -3,6 +3,8 @@ mod contract_ops;
 mod delegate_hop_context_tests;
 mod delegates;
 mod executor_impl;
+#[cfg(test)]
+mod local_disconnect_tests;
 mod pool;
 mod reapply_probe;
 mod subscriptions;
@@ -348,6 +350,10 @@ impl ContractExecutor for Executor<Runtime> {
         summary: Option<StateSummary<'_>>,
     ) -> Result<(), Box<RequestError>> {
         self.bridged_register_contract_notifier(instance_id, cli_id, notification_ch, summary)
+    }
+
+    fn remove_client(&mut self, client_id: ClientId) {
+        self.bridged_remove_client(client_id)
     }
 
     fn remove_client_subscription(

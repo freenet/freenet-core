@@ -6927,6 +6927,19 @@ async fn run_local_node_impl(
         );
     }
 
+    serve_local_clients(&mut executor, &mut gw, &mut ws_proxy).await
+}
+
+/// Local mode's request loop: hands each client request to `executor` and the
+/// answer back to the proxy it came from, until a proxy fails. Separate from
+/// [`run_local_node_impl`] so a test can drive it without a client-API server.
+pub(crate) async fn serve_local_clients(
+    executor: &mut Executor,
+    gw: &mut (impl ClientEventsProxy + Send),
+    ws_proxy: &mut (impl ClientEventsProxy + Send),
+) -> anyhow::Result<()> {
+    use crate::contract::ContractExecutor as _;
+
     // TODO: use combinator instead
     // let mut all_clients =
     //    ClientEventsCombinator::new([Box::new(ws_handle), Box::new(http_handle)]);
@@ -7013,6 +7026,11 @@ async fn run_local_node_impl(
                         "disconnecting"
                     );
                 }
+                // What the contract loop does for a network node's
+                // `ClientDisconnect`. The rest of that node's cleanup is for
+                // ring and operation state, which local mode does not have.
+                executor.remove_client(id);
+                crate::contract::delegate_app_registry::remove_client(id);
                 continue;
             }
             ClientRequest::Authenticate { .. }

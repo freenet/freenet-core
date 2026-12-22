@@ -1352,7 +1352,7 @@ pub(crate) trait ContractExecutor: Send + 'static {
     /// Remove all subscriptions for a disconnected client.
     ///
     /// Default implementation is a no-op (for mock executors that don't track subscriptions).
-    fn remove_client(&self, _client_id: ClientId) {}
+    fn remove_client(&mut self, _client_id: ClientId) {}
 
     /// Remove one client's subscription to one contract (the client's
     /// `ContractRequest::Unsubscribe`): drop its notification channel and
