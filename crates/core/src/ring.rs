@@ -7120,6 +7120,8 @@ impl Ring {
                 );
                 self.reset_all_connection_backoff();
                 op_manager.gateway_backoff.lock().clear();
+                // Dials that failed before the suspend say nothing now (#4166).
+                op_manager.gateway_dials.reset();
                 let gateway_addrs: Vec<_> = op_manager
                     .configured_gateways
                     .iter()

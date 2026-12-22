@@ -1353,6 +1353,10 @@ pub(crate) enum GetExhaustionReason {
     /// insertion-side invariant is what would make this variant live —
     /// nothing on the GET side needs to change.
     AddresslessCandidate,
+    /// The search ended with this node having no connection at all, and the
+    /// client was told so (`ErrorKind::EmptyRing`) rather than `NotFound`
+    /// (#4166). A LOCAL connectivity signal: it says nothing about the key.
+    NotConnected,
 }
 
 impl GetExhaustionReason {
@@ -1362,6 +1366,7 @@ impl GetExhaustionReason {
             GetExhaustionReason::RetryBudget => "retry_budget",
             GetExhaustionReason::NoRoutingCandidates => "no_routing_candidates",
             GetExhaustionReason::AddresslessCandidate => "addressless_candidate",
+            GetExhaustionReason::NotConnected => "not_connected",
         }
     }
 }

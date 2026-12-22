@@ -96,7 +96,10 @@ impl IntoResponse for WebSocketApiError {
         // Check for errors that indicate the peer is still connecting to the network
         if let WebSocketApiError::AxumError { ref error } = self {
             if matches!(error, ErrorKind::EmptyRing | ErrorKind::PeerNotJoined) {
-                return (StatusCode::SERVICE_UNAVAILABLE, Html(connecting_page())).into_response();
+                let mut response =
+                    (StatusCode::SERVICE_UNAVAILABLE, Html(connecting_page())).into_response();
+                set_retry_headers(&mut response);
+                return response;
             }
         }
 
@@ -199,23 +202,27 @@ impl IntoResponse for WebSocketApiError {
             Html(html_escape(&error_message))
         };
 
-        // Prevent intermediaries/service-workers from pinning a stale retry
-        // page, and signal the client when it may retry.
         let mut response = (status, body).into_response();
         if is_transient || is_not_found_yet {
-            response.headers_mut().insert(
-                axum::http::header::CACHE_CONTROL,
-                axum::http::HeaderValue::from_static("no-store"),
-            );
-            response.headers_mut().insert(
-                axum::http::header::RETRY_AFTER,
-                axum::http::HeaderValue::from_str(&RETRY_REFRESH_SECS.to_string())
-                    .unwrap_or(axum::http::HeaderValue::from_static("60")),
-            );
+            set_retry_headers(&mut response);
         }
 
         response
     }
+}
+
+/// Prevent intermediaries/service-workers from pinning a stale retry page, and
+/// signal the client when it may retry.
+fn set_retry_headers(response: &mut Response) {
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        axum::http::HeaderValue::from_str(&RETRY_REFRESH_SECS.to_string())
+            .unwrap_or(axum::http::HeaderValue::from_static("60")),
+    );
 }
 
 /// Returns a short HTML page that redirects to the dashboard while the peer connects.
@@ -381,6 +388,13 @@ mod tests {
         };
         let response = err.into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // Like the not-found-yet page a cut-off node used to serve (#4166).
+        for header in [
+            axum::http::header::CACHE_CONTROL,
+            axum::http::header::RETRY_AFTER,
+        ] {
+            assert!(response.headers().contains_key(&header), "{header}");
+        }
     }
 
     #[test]

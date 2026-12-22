@@ -186,6 +186,16 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     rule closing the path to a silent single host: its other retries go to
     peers whose paths to that host are closing too, and each answers
     NotFound once its forward is cut.
+  → A client GET on a node with NO connection answers "not connected"
+    (`ErrorKind::EmptyRing`), never NotFound (#4166). It ends early only when
+    `bootstrap::ConnectionWatch::until_not_connected` resolves: no connection
+    of any kind, and a dial to EVERY configured gateway failed since both the
+    GET's start and the last connection, with no gateway dial running
+    (`OpManager::gateway_dials`, written by the event loop, cleared by any
+    established connection). Keep it failing open: a node that is only slow to
+    connect must go on retrying until one fresh round of dials has failed, so
+    an old failure, or a gateway in backoff, is not evidence. A node with no gateway but itself still answers NotFound,
+    and sub-op GETs are not cut short.
   → Every router label carries its routing-dataset source (#5648): the
     recorder passes its `AttemptOrigin` to the sink, and relay-observed
     events (recorder relay labels, legacy relay `SuccessUntimed`,

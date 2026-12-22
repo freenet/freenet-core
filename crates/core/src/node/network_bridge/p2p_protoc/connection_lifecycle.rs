@@ -1454,6 +1454,13 @@ impl P2pConnManager {
             }
         }
 
+        // From here on the address is dialled, or a dial to it is already
+        // running, so its last failure is no longer news (#4166).
+        self.bridge
+            .op_manager
+            .gateway_dials
+            .record_started(peer_addr);
+
         // A UDP dial to an address with a native dial pending runs beside it
         // (`EventListenerState::udp_beside_native`), and a later UDP dial
         // joins the one already beside it.
@@ -2305,6 +2312,10 @@ impl P2pConnManager {
                     && !peer_addr.ip().is_unspecified()
                 {
                     state.peer_backoff.record_failure(peer_addr);
+                    self.bridge
+                        .op_manager
+                        .gateway_dials
+                        .record_failure(peer_addr);
                 }
 
                 let pending_txs = state
@@ -3000,6 +3011,9 @@ impl P2pConnManager {
         origin_tx: Option<Transaction>,
     ) -> anyhow::Result<()> {
         let mut broadcast_ready: Option<bool> = None;
+        // The network is reachable, whoever this is: a client GET must not be
+        // told "not connected" on the strength of earlier failed dials (#4166).
+        self.bridge.op_manager.gateway_dials.reset();
         let connection_manager = &self.bridge.op_manager.ring.connection_manager;
         // For transient connections, we may not know the peer's identity yet - use connection's remote_addr
         let peer_addr = peer_id

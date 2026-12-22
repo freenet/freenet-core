@@ -1121,6 +1121,22 @@ pub(crate) mod driver_test_support {
         (op_manager, rx, guards, store)
     }
 
+    /// A node with `peers` ring connections and `gateways` configured (#4166).
+    pub(crate) async fn op_manager_with_peers_and_gateways(
+        id: &str,
+        peers: usize,
+        gateways: &[PeerKeyLocation],
+    ) -> (
+        Arc<OpManager>,
+        tokio::sync::mpsc::Receiver<OpExecutionPayload>,
+        Vec<PeerKeyLocation>,
+        Box<dyn std::any::Any>,
+    ) {
+        let (op_manager, rx, peers, guards, _store) =
+            build_op_manager(id, peers, None, gateways).await;
+        (op_manager, rx, peers, guards)
+    }
+
     // The stub contract handler answers two events and leaves every other
     // variant unanswered on purpose, so its wildcard arm is the point.
     #[allow(clippy::wildcard_enum_match_arm)]
