@@ -2996,7 +2996,7 @@ mod tests {
             ),
             (
                 "VERSION_PROBE_MAX_BYTES",
-                "read cap on one `/v1/version` probe response in the `freenet://` link handler, a short-lived CLI process rather than node memory",
+                "transient read cap on one `/v1/version` probe response in the `freenet://` link handler, which runs in the `freenet open` CLI or the macOS tray/wrapper process, never in the node",
             ),
             (
                 "SMALL_LEG_BYTES",
