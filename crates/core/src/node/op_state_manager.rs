@@ -351,6 +351,9 @@ pub(crate) struct OpManager {
     /// Used by connection_maintenance to directly attempt gateway connections
     /// when the node has zero ring connections (#3219).
     pub configured_gateways: Arc<Vec<PeerKeyLocation>>,
+    /// Whether the last dial to each configured gateway failed; lets a client
+    /// GET say "not connected" instead of waiting out its retries (#4166).
+    pub(crate) gateway_dials: Arc<crate::operations::bootstrap::GatewayDials>,
     /// Tracks contracts for which a self-healing GET has been triggered
     /// (e.g., when an UPDATE broadcast fails due to missing contract parameters).
     /// Maps contract instance ID to the timestamp (ms since epoch via GlobalSimulationTime)
@@ -525,6 +528,7 @@ impl Clone for OpManager {
             bootstrap_pacer: self.bootstrap_pacer.clone(),
             blocked_addresses: self.blocked_addresses.clone(),
             configured_gateways: self.configured_gateways.clone(),
+            gateway_dials: self.gateway_dials.clone(),
             pending_contract_fetches: self.pending_contract_fetches.clone(),
             // The SAME node, so the same identity. A fresh id here would make
             // one node look like two to the delegate-interest hold map.
@@ -1019,6 +1023,11 @@ impl OpManager {
             "update_propagation_summary",
             update_propagation_stats.clone().start_summary_task(),
         );
+        let configured_gateways: Vec<PeerKeyLocation> = config
+            .gateways
+            .iter()
+            .map(|gw| gw.peer_key_location.clone())
+            .collect();
         let bootstrap_pacer = Arc::new(Mutex::new(
             crate::operations::connect::bootstrap::BootstrapPacer::new(
                 ring.connection_manager.transient_ttl(),
@@ -1100,13 +1109,10 @@ impl OpManager {
                 .blocked_addresses
                 .as_ref()
                 .map(|a| Arc::new(a.clone())),
-            configured_gateways: Arc::new(
-                config
-                    .gateways
-                    .iter()
-                    .map(|gw| gw.peer_key_location.clone())
-                    .collect(),
-            ),
+            gateway_dials: Arc::new(crate::operations::bootstrap::GatewayDials::new(
+                &configured_gateways,
+            )),
+            configured_gateways: Arc::new(configured_gateways),
             pending_contract_fetches,
             node_identity,
             active_relay_get_txs,

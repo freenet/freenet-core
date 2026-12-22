@@ -10,7 +10,12 @@
 //! selection core out of GET so PUT, UPDATE, and SUBSCRIBE reuse exactly the
 //! same rule at their own decision points (#4365).
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use tokio::time::Instant;
 
 use crate::node::OpManager;
 use crate::ring::PeerKeyLocation;
@@ -84,9 +89,10 @@ pub(crate) fn select_bootstrap_gateway(
 /// each attempt waits its full per-attempt timeout before advancing,
 /// where the pre-fallback behavior failed instantly. The instant
 /// failure was a false answer (a false "contract absent" for GET, a
-/// false "success" for PUT), so slower but honest is preferred; a
-/// distinct fail-fast "not bootstrapped / unreachable" client error is
-/// #4166's scope.
+/// false "success" for PUT), so slower but honest is preferred. A client
+/// GET does not wait that out: it ends with a "not connected" error once
+/// [`wait_until_not_connected`] resolves (#4166). The other operations
+/// still do.
 pub(crate) fn bootstrap_gateway_target(
     op_manager: &OpManager,
     is_excluded: impl Fn(SocketAddr) -> bool,
@@ -99,9 +105,144 @@ pub(crate) fn bootstrap_gateway_target(
     )
 }
 
+/// How long a node must be seen without any connection, every gateway dial
+/// having failed, before a client GET is told so (#4166).
+///
+/// Longer than one gateway dial (`OUTBOUND_CONNECT_TIMEOUT`, 10 s), so a
+/// redial already running when the GET arrives can still succeed and clear
+/// the state: a node that is only slow to connect keeps retrying.
+const NOT_CONNECTED_GRACE: Duration = Duration::from_secs(15);
+
+/// How often [`wait_until_not_connected`] looks.
+const NOT_CONNECTED_POLL: Duration = Duration::from_millis(500);
+
+/// Whether the last dial to each configured gateway failed, with no
+/// connection of any kind made since (#4166).
+///
+/// Written by the event loop, read by client GETs. Holds the configured
+/// gateways only, so it cannot grow.
+#[derive(Debug)]
+pub(crate) struct GatewayDials {
+    failed: Mutex<HashMap<SocketAddr, bool>>,
+}
+
+impl GatewayDials {
+    pub(crate) fn new(configured_gateways: &[PeerKeyLocation]) -> Self {
+        Self {
+            failed: Mutex::new(
+                configured_gateways
+                    .iter()
+                    .filter_map(|gw| gw.socket_addr())
+                    .map(|addr| (crate::transport::normalize_mapped_addr(addr), false))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// A dial to `addr` failed. Ignored unless `addr` is a configured gateway.
+    pub(crate) fn record_failure(&self, addr: SocketAddr) {
+        if let Some(failed) = self
+            .failed
+            .lock()
+            .get_mut(&crate::transport::normalize_mapped_addr(addr))
+        {
+            *failed = true;
+        }
+    }
+
+    /// Forget every failure. Called when any connection is established, to a
+    /// gateway or not (the network is reachable, so earlier failures say
+    /// nothing), and when the host resumes from suspend.
+    pub(crate) fn reset(&self) {
+        self.failed.lock().values_mut().for_each(|f| *f = false);
+    }
+
+    /// Whether a gateway other than this node is configured.
+    fn has_remote_gateway(&self, own_addr: Option<SocketAddr>) -> bool {
+        let own = own_addr.map(crate::transport::normalize_mapped_addr);
+        self.failed.lock().keys().any(|addr| Some(*addr) != own)
+    }
+
+    /// Whether a remote gateway is configured and the last dial to every one
+    /// of them failed. A gateway not dialled yet counts as reachable.
+    pub(crate) fn all_failed(&self, own_addr: Option<SocketAddr>) -> bool {
+        let own = own_addr.map(crate::transport::normalize_mapped_addr);
+        let failed = self.failed.lock();
+        let mut remote = failed
+            .iter()
+            .filter(|(addr, _)| Some(**addr) != own)
+            .peekable();
+        remote.peek().is_some() && remote.all(|(_, failed)| *failed)
+    }
+}
+
+/// Whether this node has gateways to join through and currently no connection
+/// at all, neither in the ring nor transient (#4166). It says nothing about
+/// how long that has been so, nor whether it is about to end.
+///
+/// `false` for a node with no gateway but itself: an isolated or
+/// single-gateway network has nobody to connect to, and its answers are final.
+pub(crate) fn has_no_connection(op_manager: &OpManager) -> bool {
+    let connections = &op_manager.ring.connection_manager;
+    connections.connection_count() == 0
+        && connections.transient_count() == 0
+        && op_manager
+            .gateway_dials
+            .has_remote_gateway(connections.get_own_addr())
+}
+
+/// Resolves once this node has, for [`NOT_CONNECTED_GRACE`] without a break,
+/// had no connection and seen its last dial to every configured gateway fail
+/// (#4166). Pends for as long as that is not so: while any gateway has yet to
+/// be dialled, or any connection is open, a node may just be slow to join.
+pub(crate) async fn wait_until_not_connected(op_manager: &OpManager) {
+    let mut since: Option<Instant> = None;
+    loop {
+        let unreachable = has_no_connection(op_manager)
+            && op_manager
+                .gateway_dials
+                .all_failed(op_manager.ring.connection_manager.get_own_addr());
+        if !unreachable {
+            since = None;
+        } else if since.get_or_insert_with(Instant::now).elapsed() >= NOT_CONNECTED_GRACE {
+            return;
+        }
+        tokio::time::sleep(NOT_CONNECTED_POLL).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #4166: "every gateway failed" needs a failed dial to each remote
+    /// gateway; this node's own address and unknown addresses do not count,
+    /// and one connection clears it.
+    #[test]
+    fn gateway_dials_all_failed_needs_every_remote_gateway() {
+        let (own, a, b) = (gw(4001), gw(4002), gw(4003));
+        let addr = |p: &PeerKeyLocation| p.socket_addr().unwrap();
+        let own_addr = own.socket_addr();
+        let dials = GatewayDials::new(&[own.clone(), a.clone(), b.clone()]);
+        assert!(!dials.all_failed(own_addr), "nothing dialled yet");
+        dials.record_failure(addr(&a));
+        dials.record_failure(addr(&gw(4999)));
+        assert!(!dials.all_failed(own_addr), "b was not dialled");
+        let SocketAddr::V4(b_v4) = addr(&b) else {
+            unreachable!("gw() builds IPv4")
+        };
+        dials.record_failure(SocketAddr::from((b_v4.ip().to_ipv6_mapped(), b_v4.port())));
+        assert!(dials.all_failed(own_addr));
+        assert!(!dials.all_failed(None), "own address unknown: fail open");
+        dials.reset();
+        assert!(!dials.all_failed(own_addr));
+
+        for none in [vec![], vec![own]] {
+            let dials = GatewayDials::new(&none);
+            assert!(!dials.has_remote_gateway(own_addr));
+            assert!(!dials.all_failed(own_addr), "no remote gateway");
+        }
+    }
 
     fn gw(port: u16) -> PeerKeyLocation {
         let key = crate::transport::TransportPublicKey::from_bytes([port as u8; 32]);

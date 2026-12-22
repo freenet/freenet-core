@@ -514,6 +514,18 @@ pub(crate) trait RetryDriver {
         OPERATION_TTL
     }
 
+    /// Resolves when the operation should end now rather than wait for the
+    /// attempt in flight: the loop then calls [`Self::on_given_up`] and
+    /// exhausts, blaming no hop. A reply that is already in wins. Asked once
+    /// per non-streaming attempt. Default: never (a client GET on a node with
+    /// no connection overrides it, #4166).
+    fn give_up(&self) -> futures::future::BoxFuture<'_, ()> {
+        Box::pin(std::future::pending())
+    }
+
+    /// Called when [`Self::give_up`] ended the operation. Default: ignore.
+    fn on_given_up(&mut self) {}
+
     /// Whether a timed-out attempt is blamed on its hop. `false` for an
     /// attempt whose timeout this driver cut short for its own reasons, so a
     /// hop is not recorded as failing for a deadline it was never given
@@ -899,12 +911,24 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
         // the `Err` arm models "attempt timed out" (fixed deadline OR streaming
         // stall/ceiling) so the downstream match arms below are shared by both
         // paths, while still naming WHICH condition fired for the log.
+        let mut given_up = false;
         let round_trip = match driver.stream_progress() {
             // Non-streaming path (GET / SUBSCRIBE / non-streaming PUT):
-            // UNCHANGED fixed-deadline `tokio::time::timeout`.
-            None => tokio::time::timeout(attempt_timeout, ctx.send_and_await(request))
-                .await
-                .map_err(|_| TimeoutCause::Deadline),
+            // fixed-deadline `tokio::time::timeout`, cut short only by a
+            // driver that overrides `give_up`.
+            None => tokio::select! {
+                biased;
+                round_trip =
+                    tokio::time::timeout(attempt_timeout, ctx.send_and_await(request)) =>
+                {
+                    round_trip.map_err(|_| TimeoutCause::Deadline)
+                }
+                () = driver.give_up() => {
+                    given_up = true;
+                    // Never read: `given_up` returns before the match below.
+                    Err(TimeoutCause::Deadline)
+                }
+            },
             // Streaming PUT path (#4001): replace the fixed deadline with a
             // stream-inactivity timeout driven by real per-fragment progress,
             // bounded by the STREAMING_ATTEMPT_TIMEOUT_CAP hard ceiling.
@@ -946,6 +970,15 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
         // of outcome. Without this, slots are only reclaimed by the
         // 60s periodic sweep.
         op_manager.release_pending_op_slot(attempt_tx).await;
+
+        if given_up {
+            driver.on_given_up();
+            let peer_attempts = attempt_count.saturating_sub(infra_retries);
+            return RetryLoopOutcome::Exhausted(format!(
+                "{op_label} given up during peer attempt {peer_attempts} \
+                 ({infra_retries} infra-retries on same peer)"
+            ));
+        }
 
         let reply = match round_trip {
             Ok(Ok(reply)) => reply,
@@ -3195,7 +3228,7 @@ mod tests {
         assert!(
             none_body
                 .contains("tokio::time::timeout(attempt_timeout, ctx.send_and_await(request))"),
-            "the None arm MUST remain the unchanged fixed-deadline \
+            "the None arm MUST keep the fixed-deadline \
              tokio::time::timeout path; non-streaming ops must not regress"
         );
     }

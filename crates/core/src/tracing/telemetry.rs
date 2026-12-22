@@ -8511,6 +8511,7 @@ mod tests {
 
         let json = event_kind_to_json(&event);
         assert_eq!(json["exhaustion_reason"], "addressless_candidate");
+        assert_eq!(GetExhaustionReason::NotConnected.as_str(), "not_connected");
     }
 
     /// A terminal that reached a real reply (success) never carries an
