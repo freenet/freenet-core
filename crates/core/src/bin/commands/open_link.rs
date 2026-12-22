@@ -17,9 +17,9 @@
 //!   (#5726 follow-up). Change a rule on both sides together with the file.
 //! * The output URL is a fixed `http://<answering-addr>/v1/contract/web/` prefix
 //!   from the node's own configured endpoint plus the validated id and rest.
-//!   Nothing in the input can choose the scheme, host, port or contract. When
-//!   the operator configures a specific non-loopback `ws-api-address`, only
-//!   that address is probed and opened over HTTP per the operator's config.
+//!   Nothing in the input can choose the scheme, host, port or contract. A
+//!   configured `ws-api-address` other than `::1`, `127.0.0.1` or a wildcard is
+//!   the only address probed and opened, and only while this machine holds it.
 //! * The URL is handed to the browser opener as a single argument (`xdg-open`,
 //!   `open`) or wide string (`ShellExecuteW`), never through a shell.
 //! * The OS registrations put the link after a literal `--`
@@ -47,8 +47,8 @@
 //! (default `7509`) in the node's config (`--config-dir` / `CONFIG_DIR` if
 //! given, else the default config directory). Wildcards map to their family's
 //! loopback and dual-stack loopback/wildcard configs include the other-family
-//! companion. A link opens only once the configured primary answers, preferring
-//! an `x-freenet-node: true` header but accepting a legacy `/v1/version` reply.
+//! companion. A link opens only once the configured primary answers, with either
+//! a verified (`x-freenet-node: true`) or a legacy `/v1/version` reply.
 //! IPv4 loopback is opened in place of an IPv6 primary when both report the same
 //! `x-freenet-instance` id, because browsers reject `[::1]` in CSP sources.
 
@@ -60,8 +60,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Default HTTP/WebSocket API address, used when the user's config does not set
-/// `ws-api-address`. Mirrors `default_local_address()` in the library config.
-pub const DEFAULT_ADDRESS: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
+/// `ws-api-address`.
+pub const DEFAULT_ADDRESS: IpAddr = freenet::config::default_local_address();
 
 /// Default HTTP/WebSocket API port, used when the user's config does not set
 /// `ws-api-port`. Mirrors `default_ws_api_port()` in the library config.
@@ -429,20 +429,33 @@ pub(crate) fn candidate_addrs(address: IpAddr, port: u16) -> Vec<SocketAddr> {
     addrs
 }
 
-/// Probe `addrs` until a Freenet node answers or `wait` has elapsed (at least
-/// one attempt is always made).
+/// Probe `addrs` until [`select_answering_addr_with`] picks one or `wait` has
+/// elapsed (at least one attempt is always made).
 pub fn find_answering_addr(addrs: &[SocketAddr], wait: Duration) -> Option<SocketAddr> {
     poll_until_some(wait, Duration::from_millis(500), || {
+        // A configured address this machine no longer holds (a laptop that
+        // changed networks) may now be another host.
+        if !addrs.first().is_some_and(|a| is_local_ip(a.ip())) {
+            return None;
+        }
         select_answering_addr_with(addrs, probe_version_on)
     })
+}
+
+fn is_local_ip(ip: IpAddr) -> bool {
+    std::net::UdpSocket::bind((ip, 0)).is_ok()
 }
 
 /// Pick the address to open from `addrs` (configured primary first), or `None`
 /// while the primary does not answer as Freenet.
 ///
-/// A running node always holds its primary (a failed bind is fatal) but only
-/// best-effort its other-family companion, so whatever answers on the companion
-/// alone may be another node, e.g. an `ssh -L` forward.
+/// A running node always holds its configured primary (a failed bind is fatal)
+/// but only best-effort its other-family companion, so whatever answers on the
+/// companion alone may be another node, e.g. an `ssh -L` forward.
+///
+/// Not covered: a forward holding the primary itself while the local node is
+/// stopped, and, for a wildcard primary on macOS or Windows, a later bind of the
+/// specific loopback address.
 fn select_answering_addr_with(
     addrs: &[SocketAddr],
     mut probe: impl FnMut(SocketAddr) -> FreenetVersionMatch,
@@ -485,7 +498,7 @@ fn poll_until_some<T>(
 }
 
 /// Whether a partial non-EOF response is already a complete non-Freenet reply,
-/// so the probe can move on to the next candidate without waiting for EOF.
+/// so the probe can return without waiting for EOF.
 fn is_definitive_non_freenet(response: &[u8]) -> bool {
     let text = String::from_utf8_lossy(response);
     if text.starts_with("HTTP/") {
@@ -1623,6 +1636,13 @@ mod tests {
             candidate_addrs(specific_v6, 7509),
             vec![SocketAddr::new(specific_v6, 7509)]
         );
+    }
+
+    #[test]
+    fn is_local_ip_rejects_an_address_this_machine_does_not_hold() {
+        assert!(is_local_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        // TEST-NET-1 (RFC 5737) is never assigned to an interface.
+        assert!(!is_local_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
     }
 
     #[test]

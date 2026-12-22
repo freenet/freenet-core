@@ -270,8 +270,11 @@ fn not_running_node_gets_the_explanatory_page() {
     let squatter = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = squatter.local_addr().expect("addr").port();
     for dir in config_dirs(&sb.root) {
-        std::fs::write(dir.join("config.toml"), format!("ws-api-port = {port}\n"))
-            .expect("write config");
+        std::fs::write(
+            dir.join("config.toml"),
+            format!("ws-api-address = \"127.0.0.1\"\nws-api-port = {port}\n"),
+        )
+        .expect("write config");
     }
     let out = sb.open(&format!("freenet://{RIVER}/#invite=SECRET-TOKEN"));
     drop(squatter);
@@ -290,7 +293,7 @@ fn not_running_node_gets_the_explanatory_page() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("SECRET-TOKEN"), "{stderr}");
     assert!(!stderr.contains(RIVER), "{stderr}");
-    assert!(stderr.contains(&format!("[::1]:{port}")), "{stderr}");
+    assert!(stderr.contains(&format!("127.0.0.1:{port}")), "{stderr}");
 }
 
 /// The Windows argument-injection surface, exercised for real: register, read
