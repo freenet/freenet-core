@@ -479,6 +479,9 @@ fn supervised_no_crash_post_stop_reaches_github_and_preserves_live_probation() {
     let run_post_stop = |post_stop_val: &str| -> Output {
         let mut cmd = Command::new(freenet_bin());
         cmd.args(["update", "--quiet"])
+            // The asserted "Update check deferred" line is a warn! event, and
+            // CI runs the suite with RUST_LOG=error, which would hide it.
+            .env("RUST_LOG", "warn")
             .env("FREENET_POST_STOP_EXIT_CODE", post_stop_val)
             .env("HOME", tmp.path())
             .env("FREENET_TELEMETRY_ENABLED", "false")
@@ -597,6 +600,9 @@ fn supervised_no_crash_post_stop_honours_opt_out_unlike_unset() {
     let run_update = |post_stop: Option<&str>| -> Output {
         let mut cmd = Command::new(freenet_bin());
         cmd.args(["update", "--quiet"])
+            // The asserted "Update check deferred" line is a warn! event, and
+            // CI runs the suite with RUST_LOG=error, which would hide it.
+            .env("RUST_LOG", "warn")
             .env("HOME", tmp.path())
             .env("FREENET_TELEMETRY_ENABLED", "false")
             .env("HTTPS_PROXY", "http://127.0.0.1:9")
