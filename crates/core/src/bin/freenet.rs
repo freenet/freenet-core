@@ -2162,7 +2162,7 @@ fn classify_http_probe_response(response: &[u8], saw_eof: bool, hit_cap: bool) -
     }
     let text = String::from_utf8_lossy(response);
     match classify_freenet_version_response(&text, saw_eof) {
-        FreenetVersionMatch::Verified => return HttpProbeResult::FreenetVerified,
+        FreenetVersionMatch::Verified { .. } => return HttpProbeResult::FreenetVerified,
         FreenetVersionMatch::Legacy => return HttpProbeResult::FreenetLegacy,
         FreenetVersionMatch::NoMatch => {}
     }

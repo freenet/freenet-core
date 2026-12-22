@@ -38,6 +38,18 @@ fn spawn_fake_node_on(listener: TcpListener, verified: bool) {
     } else {
         b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nContent-Length: 18\r\nconnection: close\r\n\r\n{\"version\":\"test\"}"
     };
+    serve(listener, response);
+}
+
+/// A verified stand-in node reporting `instance` as its process id.
+fn spawn_fake_instance_on(listener: TcpListener, instance: u64) {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nx-freenet-node: true\r\nx-freenet-instance: {instance:016x}\r\nContent-Length: 18\r\nconnection: close\r\n\r\n{{\"version\":\"test\"}}"
+    );
+    serve(listener, response.into_bytes().leak());
+}
+
+fn serve(listener: TcpListener, response: &'static [u8]) {
     std::thread::spawn(move || {
         use std::io::{Read, Write};
         for conn in listener.incoming() {
@@ -475,6 +487,29 @@ fn dual_stack_and_wildcard_configs_prefer_ipv4_loopback_over_ipv6() {
             "{config}"
         );
     }
+}
+
+/// The other half of #6872: an `ssh -L` forward on `127.0.0.1` is a genuine
+/// Freenet node, so only its instance id tells it apart from the local one.
+#[test]
+fn another_node_on_ipv4_does_not_hijack_the_ipv6_node() {
+    if !Sandbox::port_is_controllable() {
+        return;
+    }
+    let Some((v6, v4, port)) = bind_dual_loopback_pair() else {
+        eprintln!("skipped: IPv6 loopback unavailable on this host");
+        return;
+    };
+    spawn_fake_instance_on(v6, 1);
+    spawn_fake_instance_on(v4, 2);
+
+    let sb = Sandbox::with_config(port, &format!("ws-api-port = {port}\n"));
+    let out = sb.open(&format!("freenet://{RIVER}/"));
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        stdout(&out),
+        format!("http://[::1]:{port}/v1/contract/web/{RIVER}/")
+    );
 }
 
 #[test]

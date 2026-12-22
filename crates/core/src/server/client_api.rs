@@ -197,7 +197,7 @@ pub(crate) mod hosted_migrate;
 mod permission_prompts;
 pub(crate) mod telemetry;
 mod v1;
-pub use v1::FREENET_NODE_HEADER;
+pub use v1::{FREENET_INSTANCE_HEADER, FREENET_NODE_HEADER};
 mod v2;
 
 pub(crate) use permission_prompts::is_origin_trusted;

@@ -47,11 +47,11 @@
 //! (default `7509`) in the node's config (`--config-dir` / `CONFIG_DIR` if
 //! given, else the default config directory). Wildcards map to their family's
 //! loopback and dual-stack loopback/wildcard configs include the other-family
-//! companion; IPv4 loopback is tried before IPv6 loopback so contract webapps
-//! load cleanly under browser CSP3 (including WebKit) and share origin-scoped
-//! browser state with the rest of Freenet. Each polling pass prefers an
-//! `x-freenet-node: true` verified responder over a legacy `/v1/version`
-//! responder, and builds the URL from whichever address answered.
+//! companion. Every candidate is probed and `x-freenet-node: true` responders
+//! beat legacy `/v1/version` ones. When both loopbacks are the same node (equal
+//! `x-freenet-instance` ids), IPv4 is opened, because browsers reject `[::1]` in
+//! CSP sources. A different id on `127.0.0.1` is another node (e.g. an `ssh -L`
+//! forward), so the configured primary wins.
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -416,22 +416,15 @@ fn connectable_ip(ip: IpAddr) -> IpAddr {
 
 /// Ordered candidate socket addresses for the local node: maps wildcards to
 /// their family's loopback and includes the dual-stack companion when
-/// `server::companion_bind_addr` adds one. When both IPv4 and IPv6 loopbacks
-/// are candidates, `127.0.0.1` is placed first so contract webapps load cleanly
-/// across all browsers under CSP3 (and preserve origin-scoped browser state),
-/// falling back to `[::1]` when IPv4 is unavailable, squatted, or legacy.
-/// Never returns an empty `Vec`.
+/// `server::companion_bind_addr` adds one. The configured primary comes first;
+/// [`select_answering_addr_with`] relies on that. Never returns an empty `Vec`.
 pub(crate) fn candidate_addrs(address: IpAddr, port: u16) -> Vec<SocketAddr> {
     let primary = SocketAddr::new(connectable_ip(address), port);
     let mut addrs = vec![primary];
     if let Some(companion) = freenet::server::companion_bind_addr(address) {
         let companion_addr = SocketAddr::new(connectable_ip(companion), port);
         if companion_addr != primary {
-            if companion_addr.is_ipv4() && primary.is_ipv6() {
-                addrs.insert(0, companion_addr);
-            } else {
-                addrs.push(companion_addr);
-            }
+            addrs.push(companion_addr);
         }
     }
     addrs
@@ -445,25 +438,34 @@ pub fn find_answering_addr(addrs: &[SocketAddr], wait: Duration) -> Option<Socke
     })
 }
 
-/// Probe `addrs` in order, returning the first `Verified` responder if any,
-/// otherwise the first `Legacy` responder.
+/// Probe every address in `addrs` (configured primary first) and pick the one
+/// to open. `Verified` responders beat `Legacy` ones.
 fn select_answering_addr_with(
     addrs: &[SocketAddr],
     mut probe: impl FnMut(SocketAddr) -> FreenetVersionMatch,
 ) -> Option<SocketAddr> {
+    let mut verified = Vec::new();
     let mut first_legacy = None;
     for &addr in addrs {
         match probe(addr) {
-            FreenetVersionMatch::Verified => return Some(addr),
+            FreenetVersionMatch::Verified { instance } => verified.push((addr, instance)),
             FreenetVersionMatch::Legacy => {
-                if first_legacy.is_none() {
-                    first_legacy = Some(addr);
-                }
+                first_legacy.get_or_insert(addr);
             }
             FreenetVersionMatch::NoMatch => {}
         }
     }
-    first_legacy
+    let Some(&(first, instance)) = verified.first() else {
+        return first_legacy;
+    };
+    // Browsers reject `[::1]` in CSP sources, so open IPv4 when it is the same
+    // node. A different instance id is a different node (e.g. an `ssh -L`
+    // forward): keep the configured primary. Nodes predating the id report
+    // none and compare equal, which keeps opening IPv4 as before.
+    let same_node_ipv4 = verified
+        .iter()
+        .find(|(addr, other)| addr.is_ipv4() && *other == instance);
+    Some(same_node_ipv4.map_or(first, |&(addr, _)| addr))
 }
 
 /// Call `probe` until it returns `Some` or `wait` has elapsed, sleeping
@@ -760,7 +762,8 @@ pub(crate) fn complete_http_body_with_eof<'a>(
 pub(crate) enum FreenetVersionMatch {
     /// HTTP 200 with a complete `{"version": "<non-empty>"}` JSON body AND
     /// the product-specific `x-freenet-node: true` response header.
-    Verified,
+    /// `instance` is the node's per-process `x-freenet-instance` id, if sent.
+    Verified { instance: Option<u64> },
     /// HTTP 200 with a complete `{"version": "<non-empty>"}` JSON body,
     /// without `x-freenet-node: true` (older Freenet builds prior to the
     /// identity header, or an unrelated server with a generic `/v1/version`).
@@ -776,6 +779,19 @@ fn has_freenet_node_header(head: &str) -> bool {
                 .eq_ignore_ascii_case(freenet::server::FREENET_NODE_HEADER)
                 && value.trim().eq_ignore_ascii_case("true")
         })
+    })
+}
+
+fn freenet_instance_id(head: &str) -> Option<u64> {
+    head.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if !name
+            .trim()
+            .eq_ignore_ascii_case(freenet::server::FREENET_INSTANCE_HEADER)
+        {
+            return None;
+        }
+        u64::from_str_radix(value.trim(), 16).ok()
     })
 }
 
@@ -804,7 +820,9 @@ pub(crate) fn classify_freenet_version_response(response: &str, eof: bool) -> Fr
         return FreenetVersionMatch::NoMatch;
     }
     if has_freenet_node_header(head) {
-        FreenetVersionMatch::Verified
+        FreenetVersionMatch::Verified {
+            instance: freenet_instance_id(head),
+        }
     } else {
         FreenetVersionMatch::Legacy
     }
@@ -1582,17 +1600,17 @@ mod tests {
     }
 
     #[test]
-    fn candidate_addrs_prefers_ipv4_loopback_over_ipv6() {
+    fn candidate_addrs_lists_the_primary_first() {
         let v6_lo: SocketAddr = "[::1]:7509".parse().unwrap();
         let v4_lo: SocketAddr = "127.0.0.1:7509".parse().unwrap();
 
         assert_eq!(
             candidate_addrs(IpAddr::V6(Ipv6Addr::LOCALHOST), 7509),
-            vec![v4_lo, v6_lo]
+            vec![v6_lo, v4_lo]
         );
         assert_eq!(
             candidate_addrs(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 7509),
-            vec![v4_lo, v6_lo]
+            vec![v6_lo, v4_lo]
         );
         assert_eq!(
             candidate_addrs(IpAddr::V4(Ipv4Addr::LOCALHOST), 7509),
@@ -1620,14 +1638,22 @@ mod tests {
         let v6: SocketAddr = "[::1]:7509".parse().unwrap();
         let addrs = [v4, v6];
 
-        // Verified first candidate short-circuits without probing second.
-        let mut probed = Vec::new();
-        let picked = select_answering_addr_with(&addrs, |a| {
-            probed.push(a);
-            FreenetVersionMatch::Verified
-        });
-        assert_eq!(picked, Some(v4));
-        assert_eq!(probed, vec![v4]);
+        // Same node (or no ids) on both: IPv4, even when it is not the primary.
+        for instance in [None, Some(7)] {
+            let picked = select_answering_addr_with(&[v6, v4], |_| FreenetVersionMatch::Verified {
+                instance,
+            });
+            assert_eq!(picked, Some(v4));
+        }
+
+        // A different node on IPv4 loses to the configured primary.
+        for (primary_id, other_id) in [(Some(1), Some(2)), (Some(1), None), (None, Some(2))] {
+            let picked = select_answering_addr_with(&[v6, v4], |a| {
+                let instance = if a == v6 { primary_id } else { other_id };
+                FreenetVersionMatch::Verified { instance }
+            });
+            assert_eq!(picked, Some(v6), "{primary_id:?} {other_id:?}");
+        }
 
         // Verified second candidate beats Legacy first candidate.
         let mut probed = Vec::new();
@@ -1636,7 +1662,7 @@ mod tests {
             if a == v4 {
                 FreenetVersionMatch::Legacy
             } else {
-                FreenetVersionMatch::Verified
+                FreenetVersionMatch::Verified { instance: None }
             }
         });
         assert_eq!(picked, Some(v6));
@@ -1659,7 +1685,7 @@ mod tests {
         // Second answers when first does not.
         let picked = select_answering_addr_with(&addrs, |a| {
             if a == v6 {
-                FreenetVersionMatch::Verified
+                FreenetVersionMatch::Verified { instance: None }
             } else {
                 FreenetVersionMatch::NoMatch
             }
@@ -1780,7 +1806,10 @@ mod tests {
                     ));
                 }
             });
-            assert_eq!(probe_version_on(addr), FreenetVersionMatch::Verified);
+            assert_eq!(
+                probe_version_on(addr),
+                FreenetVersionMatch::Verified { instance: None }
+            );
             server.join().unwrap();
         }
     }
@@ -1854,7 +1883,7 @@ mod tests {
         let verified = "HTTP/1.1 200 OK\r\nx-freenet-node: true\r\nContent-Length: 21\r\n\r\n{\"version\":\"0.2.139\"}";
         assert_eq!(
             classify_freenet_version_response(verified, false),
-            FreenetVersionMatch::Verified
+            FreenetVersionMatch::Verified { instance: None }
         );
     }
 
