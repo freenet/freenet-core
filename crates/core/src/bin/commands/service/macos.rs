@@ -551,6 +551,12 @@ reap_orphan_nodes() {{
     return 0
 }}
 
+# Sleep $BACKOFF with +/-20% jitter; a TERM interrupts the wait.
+sleep_backoff_jittered() {{
+    sleep "$((BACKOFF * (80 + RANDOM % 41) / 100))" &
+    wait $!
+}}
+
 # Forward a SIGTERM (sent by launchd on stop / restart) to the node so it can
 # run its graceful drain, and set STOP_REQUESTED so any in-progress orphan
 # reap or wrapper loop exits cleanly instead of relaunching a new child (#5577).
@@ -678,7 +684,7 @@ while true; do
                 CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
                 give_up_if_failing
                 log_event "launchctl list failed while checking port holder on exit 43 (attempt $CONSECUTIVE_FAILURES); sparing candidate and backing off $BACKOFF seconds..."
-                sleep "$BACKOFF" & wait $!
+                sleep_backoff_jittered
                 BACKOFF=$((BACKOFF * 2))
                 [ $BACKOFF -gt $MAX_BACKOFF ] && BACKOFF=$MAX_BACKOFF
                 continue
@@ -690,7 +696,7 @@ while true; do
         give_up_if_failing
         EXIT_43_REAP_ATTEMPTS=0
         log_event "Exit 43 persists after $MAX_PORT_CONFLICT_KILLS orphan reap attempts (attempt $CONSECUTIVE_FAILURES); backing off $BACKOFF seconds..."
-        sleep "$BACKOFF" & wait $!
+        sleep_backoff_jittered
         BACKOFF=$((BACKOFF * 2))
         [ $BACKOFF -gt $MAX_BACKOFF ] && BACKOFF=$MAX_BACKOFF
         continue
@@ -2648,7 +2654,7 @@ esac
                 &format!(
                     "#!/bin/sh\necho \"$1\" >> \"$TEST_SLEEPS_LOG\"\n\
                      if [ {stop} = 1 ] && [ \"$(grep -cx 1 \"$TEST_SLEEPS_LOG\")\" = 5 ]; then kill -TERM \"$PPID\"; fi\n\
-                     if [ {backoff} = 1 ] && [ \"$1\" -ge 10 ]; then /bin/sleep 1; kill -TERM \"$PPID\"; /bin/sleep 5; : > \"$TEST_SLEEPS_LOG.done\"; fi\n",
+                     if [ {backoff} = 1 ] && [ \"$1\" -ge 8 ]; then /bin/sleep 1; kill -TERM \"$PPID\"; /bin/sleep 5; : > \"$TEST_SLEEPS_LOG.done\"; fi\n",
                     stop = u8::from(sc.stop_during_wait),
                     backoff = u8::from(sc.stop_in_backoff),
                 ),
@@ -2761,6 +2767,16 @@ source "{wrapper}"
             )
         };
 
+        // Backoffs double from 10s to the 300s cap, each with +/-20% jitter.
+        let assert_jittered = |got: &[u64]| {
+            for (&s, base) in got.iter().zip([10u64, 20, 40, 80, 160, 300]) {
+                assert!(
+                    (base * 8 / 10..=base * 12 / 10).contains(&s),
+                    "backoff {s}s outside {base}s +/-20%: {got:?}"
+                );
+            }
+        };
+
         // (1) Same-version PPID==1 orphan (not listed in `launchctl list`)
         // ignoring SIGTERM: wrapper must reap it (TERM -> 45s drain grace ->
         // KILL) and relaunch cleanly instead of deferring with exit 0.
@@ -2840,9 +2856,9 @@ source "{wrapper}"
             "failed launchctl list must send zero signals (fail-safe): {sigs3:?}"
         );
         assert!(upd3.is_empty(), "exit 43 must never run crash-loop update");
-        let sc3_backoffs: Vec<u64> = sleeps3.into_iter().filter(|&s| s >= 10).collect();
+        let sc3_backoffs: Vec<u64> = sleeps3.into_iter().filter(|&s| s >= 8).collect();
         assert_eq!(sc3_backoffs.len(), 49);
-        assert_eq!(&sc3_backoffs[..6], &[10, 20, 40, 80, 160, 300]);
+        assert_jittered(&sc3_backoffs[..6]);
         assert!(
             events3
                 .iter()
@@ -2903,9 +2919,9 @@ source "{wrapper}"
             upd4.is_empty(),
             "exit 43 must never trigger crash-loop freenet update"
         );
-        let backoff_sleeps: Vec<u64> = sleeps4.into_iter().filter(|&s| s >= 10).collect();
+        let backoff_sleeps: Vec<u64> = sleeps4.into_iter().filter(|&s| s >= 8).collect();
         assert_eq!(backoff_sleeps.len(), 49);
-        assert_eq!(&backoff_sleeps[..6], &[10, 20, 40, 80, 160, 300]);
+        assert_jittered(&backoff_sleeps[..6]);
 
         // (5) Exit 43 has its own reap budget: exhausting the port-conflict
         // kills first must not stop it reaping the orphan straight away.
@@ -2925,7 +2941,7 @@ source "{wrapper}"
             "3 conflicts, exit 43, relaunch: {events5:?}"
         );
         assert_eq!(sigs5, vec!["TERM 5001"]);
-        assert!(sleeps5.iter().all(|&s| s < 10), "no backoff: {sleeps5:?}");
+        assert!(sleeps5.iter().all(|&s| s < 8), "no backoff: {sleeps5:?}");
 
         // (6) SIGTERM during the drain grace: exit at once, without SIGKILL
         // and without relaunching.

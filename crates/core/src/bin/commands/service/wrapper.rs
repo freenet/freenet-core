@@ -658,6 +658,7 @@ pub(super) fn next_wrapper_action_after_exit_43(
             state.backoff_secs = (state.backoff_secs * 2).min(WRAPPER_MAX_BACKOFF_SECS);
             WrapperAction::BackoffAndRelaunch { secs }
         }
+        // `resolve_exit_43_action` returns early on `Aborted`; listed for exhaustiveness.
         (Exit43ReapOutcome::NoOrphan | Exit43ReapOutcome::Aborted, true) => WrapperAction::Exit,
     }
 }
