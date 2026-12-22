@@ -221,6 +221,8 @@ pub(super) enum WrapperAction {
     Exit,
     /// Kill stale processes and retry immediately.
     KillAndRetry,
+    /// An orphaned node was already reaped on exit 43; wait briefly and relaunch (#5577).
+    RetryAfterOrphanReap,
     /// Wait (with jitter) then relaunch.
     BackoffAndRelaunch { secs: u64 },
 }
@@ -577,6 +579,56 @@ fn probation_update_after_task_end(
 
 /// Pure function: given current state and exit info, determine the next action
 /// and update the state. Testable without spawning processes.
+/// Whether the Unix wrapper loop should attempt an orphan reap on exit 43
+/// (`WRAPPER_EXIT_ALREADY_RUNNING`) before deciding to exit or back off
+/// (#5577). Bounded by `WRAPPER_MAX_PORT_CONFLICT_KILLS` so a perpetually
+/// respawning or unkillable orphan cannot spin without backoff.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(super) fn should_reap_orphan_on_exit_43(state: &WrapperState) -> bool {
+    state.port_conflict_kills < WRAPPER_MAX_PORT_CONFLICT_KILLS
+}
+
+/// Pure state-machine transition for child exit 43 (`WRAPPER_EXIT_ALREADY_RUNNING`),
+/// mirroring the macOS launchd wrapper (#3967, #5577):
+/// - Records `FailureSignature { exit_code: 43, is_port_conflict: true }`.
+/// - If an init-adopted orphan was reaped and `port_conflict_kills` is below
+///   `WRAPPER_MAX_PORT_CONFLICT_KILLS`, increments `port_conflict_kills`,
+///   resets initial backoff when `consecutive_failures == 0`, and returns
+///   [`WrapperAction::RetryAfterOrphanReap`].
+/// - If `port_conflict_kills` has already reached `WRAPPER_MAX_PORT_CONFLICT_KILLS`
+///   (persistent exit-43 loop after 3 orphan reaps), increments
+///   `consecutive_failures`, resets `port_conflict_kills`, and backs off
+///   exponentially via [`WrapperAction::BackoffAndRelaunch`].
+/// - Otherwise (no eligible orphan was found: a user-run or supervised node
+///   holds the port), defers cleanly via [`WrapperAction::Exit`].
+pub(super) fn next_wrapper_action_after_exit_43(
+    state: &mut WrapperState,
+    orphan_reaped: bool,
+) -> WrapperAction {
+    state.stuck_just_crossed = false;
+    state.signature_changed = false;
+    let sig = FailureSignature {
+        exit_code: WRAPPER_EXIT_ALREADY_RUNNING,
+        is_port_conflict: true,
+    };
+    state.stuck_just_crossed = state.record_failure_signature(sig);
+    if orphan_reaped && state.port_conflict_kills < WRAPPER_MAX_PORT_CONFLICT_KILLS {
+        state.port_conflict_kills += 1;
+        if state.consecutive_failures == 0 {
+            state.backoff_secs = WRAPPER_INITIAL_BACKOFF_SECS;
+        }
+        return WrapperAction::RetryAfterOrphanReap;
+    }
+    if state.port_conflict_kills >= WRAPPER_MAX_PORT_CONFLICT_KILLS {
+        state.consecutive_failures += 1;
+        state.port_conflict_kills = 0;
+        let secs = state.backoff_secs;
+        state.backoff_secs = (state.backoff_secs * 2).min(WRAPPER_MAX_BACKOFF_SECS);
+        return WrapperAction::BackoffAndRelaunch { secs };
+    }
+    WrapperAction::Exit
+}
+
 pub(super) fn next_wrapper_action(
     state: &mut WrapperState,
     exit_code: i32,
@@ -613,27 +665,7 @@ pub(super) fn next_wrapper_action(
             }
         }
         code if code == WRAPPER_EXIT_ALREADY_RUNNING => {
-            // The child's pre-flight check_for_existing_process() saw a live
-            // node already answering on the WS/dashboard port and exited 43
-            // (#3967 stale-orphan signature). The child returns AlreadyRunning
-            // *without* printing "already in use", so the stderr-derived
-            // `is_port_conflict` is false here — but conceptually this IS a
-            // port conflict (a stale orphan holding the port), so force the
-            // flag in the recorded signature for honest messaging.
-            //
-            // The in-process streak alone never reaches the threshold here:
-            // exit 43 returns Exit and the process terminates, so on macOS
-            // launchd relaunches a fresh wrapper with a reset in-memory streak.
-            // The loop therefore ALSO persists this signature to disk (see
-            // persistent_streak_action) so consecutive exit-43 *relaunches*
-            // across processes are what actually surface the signal. We still
-            // record in-process for the rare same-process repeat.
-            let sig = FailureSignature {
-                exit_code,
-                is_port_conflict: true,
-            };
-            state.stuck_just_crossed = state.record_failure_signature(sig);
-            WrapperAction::Exit
+            next_wrapper_action_after_exit_43(state, false)
         }
         code if code == WRAPPER_EXIT_PORT_IN_USE => {
             // Another (non-Freenet) program holds the dashboard/client API port.
@@ -1912,16 +1944,40 @@ fn run_wrapper_loop(
             None
         };
 
-        // Use the tested state machine to determine next action
-        let action = next_wrapper_action(&mut state, exit_code, is_port_conflict, update_succeeded);
+        // Use the tested state machine to determine next action. On Unix, exit
+        // 43 attempts a bounded version-blind orphan reap (#5577) before
+        // deciding whether to relaunch, back off, or defer cleanly.
+        let action = if exit_code == WRAPPER_EXIT_ALREADY_RUNNING {
+            #[cfg(unix)]
+            let orphan_reaped = if should_reap_orphan_on_exit_43(&state) {
+                #[cfg(target_os = "macos")]
+                let should_abort = || tray_inbox.is_some_and(tray_quit_requested);
+                #[cfg(not(target_os = "macos"))]
+                let should_abort = || false;
+                let summary = super::purge::reap_orphan_freenet_processes(
+                    log_dir,
+                    "wrapper exit 43",
+                    &should_abort,
+                );
+                if summary.aborted {
+                    return Ok(());
+                }
+                summary.signaled > 0
+            } else {
+                false
+            };
+            #[cfg(not(unix))]
+            let orphan_reaped = false;
+            next_wrapper_action_after_exit_43(&mut state, orphan_reaped)
+        } else {
+            next_wrapper_action(&mut state, exit_code, is_port_conflict, update_succeeded)
+        };
 
-        // #4382 (cross-process): an exit-43 stale-orphan relaunch — the DOMINANT
-        // #3967 manifestation — terminates this process, so the in-memory streak
-        // never accumulates (launchd relaunches `service run-wrapper` fresh each
-        // cycle). Persist the streak to disk so consecutive exit-43 relaunches
-        // surface the signal. This is the *only* path that reaches the threshold
-        // for the stable-orphan-on-port case.
-        if exit_code == WRAPPER_EXIT_ALREADY_RUNNING {
+        // #4382 (cross-process): when exit 43 terminates this wrapper process,
+        // the in-memory streak resets on relaunch, so persist the streak to
+        // disk. In-process exit-43 retries/backoffs are tracked by the
+        // in-process streak below instead of double-counting.
+        if exit_code == WRAPPER_EXIT_ALREADY_RUNNING && matches!(action, WrapperAction::Exit) {
             handle_persistent_stuck_relaunch(log_dir, exit_code, /* is_port_conflict */ true);
         }
 
@@ -1939,7 +1995,7 @@ fn run_wrapper_loop(
             StuckLoopAction::Write => {
                 let status = StuckWrapperStatus::new(
                     exit_code,
-                    is_port_conflict,
+                    is_port_conflict || exit_code == WRAPPER_EXIT_ALREADY_RUNNING,
                     state.identical_failure_streak,
                 );
                 log_wrapper_event(log_dir, &status.log_line());
@@ -2009,6 +2065,21 @@ fn run_wrapper_loop(
                     kill_stale_freenet_processes(log_dir, None);
                     std::thread::sleep(std::time::Duration::from_secs(2));
                 }
+            }
+            WrapperAction::RetryAfterOrphanReap => {
+                log_wrapper_event(
+                    log_dir,
+                    &format!(
+                        "Reaped orphaned freenet node holding the port on exit 43 (attempt {}/{WRAPPER_MAX_PORT_CONFLICT_KILLS}), relaunching...",
+                        state.port_conflict_kills,
+                    ),
+                );
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                if !sleep_interruptible(std::time::Duration::from_secs(2), tray_inbox) {
+                    return Ok(());
+                }
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                std::thread::sleep(std::time::Duration::from_secs(2));
             }
             WrapperAction::BackoffAndRelaunch { secs } => {
                 if state.consecutive_failures >= WRAPPER_MAX_CONSECUTIVE_FAILURES {

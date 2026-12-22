@@ -2291,11 +2291,19 @@ mod tests {
         let binary_path = PathBuf::from("/usr/local/bin/freenet");
         let script = macos::generate_wrapper_script(&binary_path);
 
-        // The exit-43 branch must invoke the self-heal routine BEFORE the
-        // polite `exit 0`. Without the fix the branch was just a log + exit 0.
+        // #5577: Exit-43 must unify onto version-blind `reap_orphan_nodes`
+        // rather than version-gating with `heal_stale_orphan_or_defer` /
+        // `ondisk_version` (which spared same-version PPID==1 orphans and
+        // caused launchd to exit 0 and stop supervising the node).
         assert!(
-            script.contains("heal_stale_orphan_or_defer"),
-            "exit-43 path must call the stale-orphan self-heal routine"
+            script.contains("reap_orphan_nodes"),
+            "exit-43 path must call version-blind reap_orphan_nodes"
+        );
+        assert!(
+            !script.contains("heal_stale_orphan_or_defer")
+                && !script.contains("ondisk_version")
+                && !script.contains("version_line"),
+            "version-gating exit-43 helpers must be removed (#5577)"
         );
 
         // It must detect the port holder (both standalone `freenet` and
@@ -2305,89 +2313,67 @@ mod tests {
                 && script.contains(
                     "pgrep -f -u \"$(id -u)\" '(^|/)freenet(-bin)? network($|[[:space:]])'"
                 ),
-            "self-heal must enumerate the port holder process(es)"
+            "reap_orphan_nodes must enumerate the port holder process(es)"
         );
 
-        // It must compare versions: query the holder binary's --version and
-        // the on-disk binary's --version, matching the `Freenet version:` line.
+        // #5577: Direct LaunchAgent jobs have PPID==1 by construction; guard
+        // against reaping them via `launchctl list`.
         assert!(
-            script.contains("--version") && script.contains("Freenet version:"),
-            "self-heal must compare holder vs on-disk `Freenet version:` lines"
-        );
-        assert!(
-            script.contains("ondisk_version"),
-            "self-heal must compute the on-disk binary version for comparison"
+            script.contains("is_direct_launchd_job") && script.contains("launchctl list"),
+            "macOS orphan reaper must guard direct LaunchAgent jobs via launchctl list (#5577)"
         );
 
-        // MUST-FIX #3: the kill is gated on the holder being an init-adopted
-        // ORPHAN (PPID==1). A user-run `freenet network` (PPID!=1) is never
-        // killed even on a version mismatch. The decision is `[ "$ppid" = "1" ]
-        // && { mismatch || no-holder-version }`, so PPID==1 is a REQUIRED
-        // conjunct, not a mere fallback.
+        // #5577: SIGTERM drain grace must be 45s (matching systemd
+        // TimeoutStopSec=45 and default_shutdown_drain_secs()=30s + headroom).
         assert!(
-            script.contains("[ \"$ppid\" = \"1\" ] && {"),
-            "self-heal must REQUIRE PPID==1 (orphan) before killing, not just as a fallback"
+            script.contains("ORPHAN_REAP_SIGTERM_GRACE_SECS=45"),
+            "macOS orphan reaper must wait 45s on SIGTERM before SIGKILL (#5577)"
         );
 
-        // MUST-FIX #4: an unreadable on-disk version ($ondisk empty) must NOT
-        // make every holder look mismatched. version_mismatch is only set when
-        // ondisk is non-empty AND holder_ver is non-empty AND they differ.
-        assert!(
-            script.contains(
-                "[ -n \"$ondisk\" ] && [ -n \"$holder_ver\" ] && [ \"$holder_ver\" != \"$ondisk\" ]"
-            ),
-            "version-mismatch kill signal must require a readable on-disk version (#4 guard)"
-        );
-
-        // Escalation: SIGTERM, wait, then SIGKILL (the incident's orphan
-        // ignored SIGTERM for >11s and needed -9).
+        // Escalation: SIGTERM, poll, then SIGKILL.
         assert!(
             script.contains("kill -TERM") && script.contains("kill -KILL"),
-            "self-heal must escalate SIGTERM -> SIGKILL"
+            "reap_orphan_nodes must escalate SIGTERM -> SIGKILL"
         );
         assert!(
             script.contains("kill -0"),
-            "self-heal must poll for liveness between SIGTERM and SIGKILL"
+            "reap_orphan_nodes must poll for liveness between SIGTERM and SIGKILL"
         );
 
-        // On a detected stale orphan it must RELAUNCH (continue), not exit 0.
-        assert!(
-            script.contains("if heal_stale_orphan_or_defer; then"),
-            "exit-43 path must branch on the self-heal result"
-        );
+        // Exit-43 branch must bound reap retries with MAX_PORT_CONFLICT_KILLS,
+        // back off + call give_up_if_failing if exit 43 persists, and still
+        // defer cleanly (`exit 0`) when no eligible orphan exists.
         let exit43_idx = script
             .find("EXIT_CODE -eq 43")
             .expect("exit-43 branch must exist");
-        let exit43_block = &script[exit43_idx..];
+        let port_in_use_idx = script[exit43_idx..]
+            .find("EXIT_CODE -eq 47")
+            .expect("port-in-use branch must follow exit-43");
+        let exit43_block = &script[exit43_idx..exit43_idx + port_in_use_idx];
+        assert!(
+            exit43_block.contains("reap_orphan_nodes")
+                && exit43_block.contains("MAX_PORT_CONFLICT_KILLS")
+                && exit43_block.contains("give_up_if_failing"),
+            "exit-43 branch must call reap_orphan_nodes bounded by MAX_PORT_CONFLICT_KILLS and give_up_if_failing"
+        );
         let continue_idx = exit43_block
             .find("continue")
-            .expect("exit-43 path must relaunch (continue) on a killed stale orphan");
+            .expect("exit-43 path must relaunch (continue) after reaping an orphan");
         let exit0_idx = exit43_block
             .find("exit 0")
-            .expect("exit-43 path must still defer (exit 0) for a current-version instance");
+            .expect("exit-43 path must still defer (exit 0) for a supervised or user-run instance");
         assert!(
             continue_idx < exit0_idx,
             "relaunch (continue) must come before the polite exit 0 in the exit-43 branch"
         );
 
-        // Negative assertion (polite path preserved): a current-version holder,
-        // a user-supervised holder, or one whose version can't be determined
-        // still defers. The routine logs a defer and the branch falls through
-        // to `exit 0`.
-        assert!(
-            script.contains("deferring to port holder PID"),
-            "a current-version / user-supervised holder must still be deferred to (polite path preserved)"
-        );
-
-        // The own-child guard prevents mistaking our just-exited child for an
-        // orphan: the wrapper tracks WRAPPER_CHILD_PID and skips it.
+        // Own-child exclusion guard preserved.
         assert!(
             script.contains("WRAPPER_CHILD_PID"),
-            "self-heal must skip the wrapper's own child to avoid false positives"
+            "reap_orphan_nodes must skip the wrapper's own child to avoid false positives"
         );
 
         // Load-bearing: the generated script must be syntactically valid bash.
-        // If our heredoc escaping is wrong this catches it.
         let tmp = tempfile::tempdir().unwrap();
         let script_path = tmp.path().join("wrapper.sh");
         std::fs::write(&script_path, &script).unwrap();
@@ -2608,27 +2594,26 @@ mod tests {
         }
     }
 
-    /// Behavioral regression for the exit-43 self-heal DECISION (#3967). The
-    /// render/`sh -n` tests prove the script PARSES; this proves it DECIDES
-    /// correctly. We extract the heal routine from the generated wrapper, point
-    /// it at a REAL on-disk fake binary (so `ondisk_version` is non-empty), and
-    /// shim `pgrep`/`ps`/`kill`/`readlink`/`timeout` plus a separate holder
-    /// binary via PATH. Cases:
-    ///   (a) version-mismatched PPID==1 orphan      -> KILLED (relaunch),
-    ///   (b) same-version PPID==1 holder            -> DEFERRED (polite path),
-    ///   (c) version-mismatched but PPID!=1 holder  -> DEFERRED (MUST-FIX #3:
-    ///       never SIGKILL a hand-run / supervised node),
-    ///   (d) version-mismatched orphan but UNREADABLE on-disk version
-    ///       -> DEFERRED (MUST-FIX #4: don't cull a healthy node mid-update),
-    ///   (e) the holder pid == our own child       -> SKIPPED / DEFERRED.
-    ///
-    /// macOS-only because it extracts the heal helpers from the macOS wrapper
-    /// (`generate_wrapper_script`); the systemd inline path is covered by the
-    /// render + `sh -n` test above.
+    /// Behavioral regression for the macOS orphan-reap DECISION (#3967, #5577).
+    /// Extracts the rendered helper functions directly from
+    /// `macos::generate_wrapper_script` and executes `reap_orphan_nodes` with
+    /// shimmed `pgrep`/`ps`/`id`/`launchctl`/`sleep`/`kill`. Runs on every
+    /// Unix host (`#[cfg(unix)]`), matching Linux's
+    /// `test_systemd_execstartpre_kills_same_version_orphan`:
+    ///   (a) old-version PPID==1 orphan (not in `launchctl list`)     -> REAPED,
+    ///   (b) SAME-version PPID==1 orphan (not in `launchctl list`)    -> REAPED (#5577),
+    ///   (c) direct LaunchAgent (PPID==1 AND in `launchctl list`)     -> SPARED (#5577),
+    ///   (d) `launchctl list` fails (non-zero exit)                   -> SPARED (fail-safe),
+    ///   (e) user-parented (PPID!=1) holder                           -> SPARED,
+    ///   (f) holder PID == WRAPPER_CHILD_PID                          -> SPARED,
+    ///   (g) install path containing a space                          -> REAPED,
+    ///   (h) non-freenet comm (`/bin/sh`)                             -> SPARED,
+    ///   (i) PID reused (`lstart` changes after SIGTERM)              -> TERM only, no KILL,
+    ///   (j) custom instance flag (`--ws-api-port 7510`)              -> SPARED,
+    ///   (k) victim ignoring SIGTERM waits 45s before SIGKILL         -> 45 sleep-1 ticks.
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     fn test_exit43_heal_decision_behavior() {
-        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -2638,54 +2623,33 @@ mod tests {
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
 
-        // Real on-disk binary baked into the wrapper. Prints a FIXED version.
-        // Its readability is toggled per-case via the ONDISK_READABLE env that
-        // the script consults (see wrapper-version override below); when the
-        // file itself is non-executable, ondisk_version() returns empty.
         let ondisk_bin = dir.join("freenet");
-        std::fs::write(
-            &ondisk_bin,
-            "#!/bin/sh\n[ \"$1\" = \"--version\" ] && echo \"Freenet version: 1.0.0 (current)\"\nexit 0\n",
-        )
-        .unwrap();
+        std::fs::write(&ondisk_bin, "#!/bin/sh\nexit 0\n").unwrap();
         chmod_x(&ondisk_bin);
 
-        // Holder binary: a DIFFERENT directory whose basename is still
-        // `freenet` (so `is_freenet_comm` accepts it) and whose version is
-        // env-controlled so we can drive match vs mismatch independently.
         let holder_dir = dir.join("holder");
         std::fs::create_dir(&holder_dir).unwrap();
         let holder_bin = holder_dir.join("freenet");
-        std::fs::write(
-            &holder_bin,
-            "#!/bin/sh\n[ \"$1\" = \"--version\" ] && echo \"Freenet version: ${HOLDER_VER}\"\nexit 0\n",
-        )
-        .unwrap();
+        std::fs::write(&holder_bin, "#!/bin/sh\nexit 0\n").unwrap();
         chmod_x(&holder_bin);
 
-        // Extract the heal helpers from the REAL generated wrapper so the test
-        // exercises rendered logic, not a copy. The wrapper bakes in the
-        // on-disk binary path, so ondisk_version() points at `ondisk_bin`.
-        let wrapper = generate_wrapper_script(&ondisk_bin);
+        let wrapper = macos::generate_wrapper_script(&ondisk_bin);
         let start = wrapper
-            .find("version_line() {")
-            .expect("wrapper must define version_line");
+            .find("holder_pids() {")
+            .expect("wrapper must define holder_pids");
         let end_marker = "# Kill any stale freenet network processes before starting.";
         let end = wrapper.find(end_marker).expect("wrapper layout changed");
         let helpers = &wrapper[start..end];
 
-        // `kill` and `sleep` are shell builtins, so a PATH shim wouldn't be
-        // consulted. Override them as shell FUNCTIONS (functions beat builtins)
-        // so we can observe the kill and skip the real up-to-12s wait. `kill`
-        // records SIGTERM/SIGKILL to a marker; `kill -0` reports the holder
-        // alive until that marker exists (so the TERM->poll->KILL loop ends).
         let killed_marker = dir.join("killed");
         let term_marker = dir.join("term_sent");
         let sigkill_marker = dir.join("kill_sent");
+        let sleeps_log = dir.join("sleeps.log");
         let harness = format!(
             r#"#!/bin/sh
+HOME="{home}"
 log_event() {{ :; }}
-sleep() {{ :; }}
+sleep() {{ echo "$1" >> "{sleeps_log}"; }}
 kill() {{
   sig=""
   case "$1" in -*) sig="$1"; shift;; esac
@@ -2706,9 +2670,11 @@ kill() {{
 }}
 WRAPPER_CHILD_PID=999999
 {helpers}
-heal_stale_orphan_or_defer
+reap_orphan_nodes
 echo "RC=$?"
 "#,
+            home = dir.display(),
+            sleeps_log = sleeps_log.display(),
             marker = killed_marker.display(),
             term_marker = term_marker.display(),
             sigkill_marker = sigkill_marker.display(),
@@ -2717,7 +2683,6 @@ echo "RC=$?"
         std::fs::write(&harness_path, harness).unwrap();
         chmod_x(&harness_path);
 
-        // PATH shims. Holder pid fixed at 4242 (unless overridden by PGREP_PID).
         let bin = dir.join("bin");
         std::fs::create_dir(&bin).unwrap();
         let write_shim = |name: &str, body: String| {
@@ -2726,20 +2691,21 @@ echo "RC=$?"
             chmod_x(&p);
         };
 
-        // pgrep: emit the holder pid (env-overridable to test self-exclusion).
+        write_shim("id", "echo 501\n".to_string());
         write_shim("pgrep", "echo \"${PGREP_PID:-4242}\"\n".to_string());
-        // ps: match real macOS `ps` columns:
-        // - ppid= -> $HOLDER_PPID
-        // - stat= -> S
-        // - lstart= -> fixed timestamp
-        // - comm= -> bare executable path ($HOLDER_COMM, defaulting to $HOLDER_BIN)
-        // - command= -> full argv (`$HOLDER_BIN network`) so holder_exe's
-        //   suffix-strip is exercised (including spaces in install paths).
+        write_shim(
+            "launchctl",
+            "if [ \"${LAUNCHCTL_FAIL:-0}\" = \"1\" ]; then exit 1; fi\n\
+             printf 'PID\\tStatus\\tLabel\\n'\n\
+             if [ -n \"${LAUNCHD_PID:-}\" ]; then printf '%s\\t0\\tcom.user.custom-freenet\\n' \"$LAUNCHD_PID\"; fi\n\
+             exit 0\n"
+                .to_string(),
+        );
         write_shim(
             "ps",
             format!(
                 "for a in \"$@\"; do case \"$a\" in \
-                 uid=) id -u; exit 0;; \
+                 uid=) echo 501; exit 0;; \
                  ppid=) echo \"$HOLDER_PPID\"; exit 0;; \
                  stat=) echo \"S\"; exit 0;; \
                  lstart=) if [ -f \"{term_marker}\" ] && [ -n \"${{LSTART_AFTER_TERM:-}}\" ]; then echo \"$LSTART_AFTER_TERM\"; else echo \"Mon Dec 21 12:00:00 2026\"; fi; exit 0;; \
@@ -2748,178 +2714,127 @@ echo "RC=$?"
                 term_marker = term_marker.display(),
             ),
         );
-        // readlink -f: map any /proc/PID/exe to the holder binary; passthrough.
-        write_shim(
-            "readlink",
-            format!(
-                "last=\"\"; for a in \"$@\"; do last=\"$a\"; done; \
-                 case \"$last\" in */proc/*/exe) echo \"{}\";; *) echo \"$last\";; esac\n",
-                holder_bin.display()
-            ),
-        );
-        // timeout: drop the leading duration arg and exec the rest.
         write_shim("timeout", "shift\nexec \"$@\"\n".to_string());
 
         let path_env = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-
-        // Returns (stdout, holder_was_killed). `holder_bin_override` lets a case
-        // point the holder at a DIFFERENT (e.g. space-containing) install path
-        // so we exercise `holder_exe`'s suffix-strip; defaults to `holder_bin`.
         let default_holder_bin = holder_bin.display().to_string();
-        let run = |holder_ver: &str,
-                   holder_ppid: &str,
-                   pgrep_pid: Option<&str>,
-                   holder_bin_override: Option<&str>|
-         -> (String, bool) {
+        let ondisk_bin_str = ondisk_bin.display().to_string();
+
+        let reset_markers = || {
             std::fs::remove_file(&killed_marker).ok();
+            std::fs::remove_file(&term_marker).ok();
+            std::fs::remove_file(&sigkill_marker).ok();
+            std::fs::remove_file(&sleeps_log).ok();
+        };
+
+        let run_case = |envs: &[(&str, &str)]| -> String {
+            reset_markers();
             let mut cmd = std::process::Command::new("sh");
             cmd.arg(&harness_path)
                 .env("PATH", &path_env)
-                .env("HOLDER_VER", holder_ver)
-                .env("HOLDER_PPID", holder_ppid)
-                .env(
-                    "HOLDER_BIN",
-                    holder_bin_override.unwrap_or(&default_holder_bin),
-                );
-            if let Some(p) = pgrep_pid {
-                cmd.env("PGREP_PID", p);
+                .env("HOLDER_PPID", "1")
+                .env("HOLDER_BIN", &default_holder_bin);
+            for &(k, v) in envs {
+                cmd.env(k, v);
             }
-            let out = cmd.output().expect("failed to run heal harness");
-            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-            (stdout, killed_marker.exists())
+            let out = cmd.output().expect("failed to run reap harness");
+            String::from_utf8_lossy(&out.stdout).to_string()
         };
 
-        // (a) orphan (PPID==1) on an OLD version vs the current on-disk 1.0.0.
-        // NOTE: holder_bin is a DIFFERENT path from the on-disk binary, so this
-        // also locks the round-2 RE-REVIEW invariant: a holder whose resolved
-        // exe path differs from the unit's on-disk binary is STILL a kill target
-        // when it is an old-version PPID==1 orphan (the systemd exe==bin anchor
-        // wrongly skipped exactly this case).
-        let (out_a, killed_a) = run("0.9.0 (old)", "1", None, None);
+        // (a) Different-binary PPID==1 orphan -> REAPED (RC=0).
+        let out_a = run_case(&[]);
         assert!(
-            out_a.contains("RC=0") && killed_a,
-            "version-mismatched PPID==1 orphan must be KILLED + relaunch (RC=0), got: {out_a}"
+            out_a.contains("RC=0") && killed_marker.exists(),
+            "PPID==1 orphan must be REAPED (RC=0), got: {out_a}"
         );
 
-        // (b) orphan (PPID==1) running the SAME current version -> defer.
-        let (out_b, killed_b) = run("1.0.0 (current)", "1", None, None);
+        // (b) SAME-binary / same-version PPID==1 orphan (not in launchctl list)
+        // -> REAPED (RC=0), matching Linux `test_systemd_execstartpre_kills_same_version_orphan` (#5577).
+        let out_b = run_case(&[("HOLDER_BIN", &ondisk_bin_str)]);
         assert!(
-            out_b.contains("RC=1") && !killed_b,
-            "same-version holder must be DEFERRED, not killed (polite path), got: {out_b}"
+            out_b.contains("RC=0") && killed_marker.exists(),
+            "same-version PPID==1 orphan must be REAPED (#5577), got: {out_b}"
         );
 
-        // (c) MUST-FIX #3: version-mismatched but USER-parented (PPID!=1) -> defer.
-        let (out_c, killed_c) = run("0.9.0 (old)", "4321", None, None);
+        // (c) Direct LaunchAgent (PPID==1 AND listed in `launchctl list`) -> SPARED (RC=1).
+        let out_c = run_case(&[("LAUNCHD_PID", "4242")]);
         assert!(
-            out_c.contains("RC=1") && !killed_c,
-            "version-mismatched but user-parented (PPID!=1) holder must be DEFERRED (#3967 MUST-FIX 3), got: {out_c}"
+            out_c.contains("RC=1") && !term_marker.exists() && !sigkill_marker.exists(),
+            "direct LaunchAgent in launchctl list must be SPARED (#5577), got: {out_c}"
         );
 
-        // (d) MUST-FIX #4: same mismatch + orphan, but on-disk version UNREADABLE.
-        // Make the baked-in binary non-executable so ondisk_version() is empty;
-        // the mismatch signal must then be suppressed and a readable holder
-        // deferred to (don't cull a healthy node mid-update).
-        std::fs::set_permissions(&ondisk_bin, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let (out_d, killed_d) = run("0.9.0 (old)", "1", None, None);
+        // (d) `launchctl list` failure -> fail-safe SPARED (RC=1).
+        let out_d = run_case(&[("LAUNCHCTL_FAIL", "1")]);
         assert!(
-            out_d.contains("RC=1") && !killed_d,
-            "unreadable on-disk version must suppress the mismatch kill signal (#3967 MUST-FIX 4), got: {out_d}"
-        );
-        chmod_x(&ondisk_bin); // restore
-
-        // (e) self-exclusion: the only holder pid IS our own child -> skip/defer.
-        let (out_e, killed_e) = run("0.9.0 (old)", "1", Some("999999"), None);
-        assert!(
-            out_e.contains("RC=1") && !killed_e,
-            "the routine must never target its own child PID (#3967), got: {out_e}"
+            out_d.contains("RC=1") && !term_marker.exists() && !sigkill_marker.exists(),
+            "failing launchctl list must fail safe and SPARE candidate (#5577), got: {out_d}"
         );
 
-        // (f) NIT 2 regression: an install path that contains a SPACE must still
-        // resolve cleanly so version comparison works. `holder_exe` strips the
-        // trailing ` network` argv rather than awk-splitting on whitespace; the
-        // old `awk '{print $1}'` would have truncated this to `/Some` and made
-        // the holder version unreadable. We place a real old-version binary at a
-        // spaced path and assert the orphan is still KILLED (its version is read
-        // and seen to differ), proving the path was recovered intact.
+        // (e) User-parented (PPID!=1) holder -> SPARED (RC=1).
+        let out_e = run_case(&[("HOLDER_PPID", "4321")]);
+        assert!(
+            out_e.contains("RC=1") && !killed_marker.exists(),
+            "user-parented (PPID!=1) holder must be SPARED, got: {out_e}"
+        );
+
+        // (f) Self-exclusion: holder PID == WRAPPER_CHILD_PID -> SPARED (RC=1).
+        let out_f = run_case(&[("PGREP_PID", "999999")]);
+        assert!(
+            out_f.contains("RC=1") && !killed_marker.exists(),
+            "own child PID must be SPARED, got: {out_f}"
+        );
+
+        // (g) Space-containing install path -> REAPED (RC=0).
         let spaced_dir = dir.join("Some User").join("bin");
         std::fs::create_dir_all(&spaced_dir).unwrap();
         let spaced_holder = spaced_dir.join("freenet");
-        std::fs::write(
-            &spaced_holder,
-            "#!/bin/sh\n[ \"$1\" = \"--version\" ] && echo \"Freenet version: 0.9.0 (old)\"\nexit 0\n",
-        )
-        .unwrap();
+        std::fs::write(&spaced_holder, "#!/bin/sh\nexit 0\n").unwrap();
         chmod_x(&spaced_holder);
-        let (out_f, killed_f) = run(
-            "ignored-uses-real-binary",
-            "1",
-            None,
-            Some(&spaced_holder.display().to_string()),
-        );
+        let spaced_str = spaced_holder.display().to_string();
+        let out_g = run_case(&[("HOLDER_BIN", &spaced_str)]);
         assert!(
-            out_f.contains("RC=0") && killed_f,
-            "old-version PPID==1 orphan at a space-containing install path must be \
-             KILLED — holder_exe must recover the full path, not truncate at the \
-             first space (NIT 2), got: {out_f}"
+            out_g.contains("RC=0") && killed_marker.exists(),
+            "PPID==1 orphan at a space-containing path must be REAPED, got: {out_g}"
         );
 
-        // (g) non-freenet executable comm must be DEFERRED even when PPID==1
-        // and argv matched pgrep (#6097).
-        std::fs::remove_file(&killed_marker).ok();
-        let out_g = std::process::Command::new("sh")
-            .arg(&harness_path)
-            .env("PATH", &path_env)
-            .env("HOLDER_VER", "0.9.0 (old)")
-            .env("HOLDER_PPID", "1")
-            .env("HOLDER_BIN", &default_holder_bin)
-            .env("HOLDER_COMM", "/bin/sh")
-            .output()
-            .expect("failed to run heal harness (non-freenet comm)");
-        let stdout_g = String::from_utf8_lossy(&out_g.stdout);
+        // (h) Non-freenet comm (`/bin/sh`) -> SPARED (RC=1).
+        let out_h = run_case(&[("HOLDER_COMM", "/bin/sh")]);
         assert!(
-            stdout_g.contains("RC=1") && !killed_marker.exists(),
-            "non-freenet comm must be DEFERRED, not killed (#6097), got: {stdout_g}"
+            out_h.contains("RC=1") && !killed_marker.exists(),
+            "non-freenet comm must be SPARED (#6097), got: {out_h}"
         );
 
-        // (h) holder ignores SIGTERM and `lstart` changes after SIGTERM (PID
-        // reused by a new process) -> SIGTERM was sent, SIGKILL must NOT fire.
-        std::fs::remove_file(&killed_marker).ok();
-        std::fs::remove_file(&term_marker).ok();
-        std::fs::remove_file(&sigkill_marker).ok();
-        let out_h = std::process::Command::new("sh")
-            .arg(&harness_path)
-            .env("PATH", &path_env)
-            .env("HOLDER_VER", "0.9.0 (old)")
-            .env("HOLDER_PPID", "1")
-            .env("HOLDER_BIN", &default_holder_bin)
-            .env("IGNORE_TERM", "1")
-            .env("LSTART_AFTER_TERM", "Mon Dec 21 12:05:00 2026")
-            .output()
-            .expect("failed to run heal harness (lstart PID reuse)");
-        let stdout_h = String::from_utf8_lossy(&out_h.stdout);
+        // (i) PID reused (`lstart` changes after SIGTERM) -> TERM only, no SIGKILL.
+        let out_i = run_case(&[
+            ("IGNORE_TERM", "1"),
+            ("LSTART_AFTER_TERM", "Mon Dec 21 12:05:00 2026"),
+        ]);
         assert!(
-            stdout_h.contains("RC=0") && term_marker.exists() && !sigkill_marker.exists(),
-            "reused PID (different lstart after SIGTERM) must NOT receive SIGKILL (#6097), got: {stdout_h}"
+            out_i.contains("RC=0") && term_marker.exists() && !sigkill_marker.exists(),
+            "reused PID (different lstart after SIGTERM) must NOT receive SIGKILL (#6097), got: {out_i}"
         );
 
-        // (i) custom instance flag (`--ws-api-port 7510`) must be DEFERRED
-        // without signaling even when PPID==1 and version is stale (#6097).
-        std::fs::remove_file(&killed_marker).ok();
-        std::fs::remove_file(&term_marker).ok();
-        std::fs::remove_file(&sigkill_marker).ok();
-        let out_i = std::process::Command::new("sh")
-            .arg(&harness_path)
-            .env("PATH", &path_env)
-            .env("HOLDER_VER", "0.9.0 (old)")
-            .env("HOLDER_PPID", "1")
-            .env("HOLDER_BIN", &default_holder_bin)
-            .env("HOLDER_EXTRA_ARGS", "--ws-api-port 7510")
-            .output()
-            .expect("failed to run heal harness (custom instance flag)");
-        let stdout_i = String::from_utf8_lossy(&out_i.stdout);
+        // (j) Custom instance flag (`--ws-api-port 7510`) -> SPARED (RC=1).
+        let out_j = run_case(&[("HOLDER_EXTRA_ARGS", "--ws-api-port 7510")]);
         assert!(
-            stdout_i.contains("RC=1") && !term_marker.exists() && !sigkill_marker.exists(),
-            "custom --ws-api-port holder must be DEFERRED without signaling (#6097), got: {stdout_i}"
+            out_j.contains("RC=1") && !term_marker.exists() && !sigkill_marker.exists(),
+            "custom --ws-api-port holder must be SPARED without signaling (#6097), got: {out_j}"
+        );
+
+        // (k) Victim ignoring SIGTERM waits 45s (45 `sleep 1` ticks) before SIGKILL (#5577).
+        let out_k = run_case(&[("IGNORE_TERM", "1")]);
+        let sleep_ticks = std::fs::read_to_string(&sleeps_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.trim() == "1")
+            .count();
+        assert!(
+            out_k.contains("RC=0") && term_marker.exists() && sigkill_marker.exists(),
+            "stubborn orphan ignoring SIGTERM must escalate to SIGKILL: {out_k}"
+        );
+        assert_eq!(
+            sleep_ticks, 45,
+            "SIGTERM drain grace before SIGKILL must be 45s (#5577), got {sleep_ticks}s"
         );
     }
 
@@ -4410,7 +4325,8 @@ echo "RC=$?"
                 WrapperAction::BackoffAndRelaunch { .. } => {}
                 other @ (WrapperAction::Update
                 | WrapperAction::Exit
-                | WrapperAction::KillAndRetry) => {
+                | WrapperAction::KillAndRetry
+                | WrapperAction::RetryAfterOrphanReap) => {
                     panic!("crash {crash}: {other:?}")
                 }
             }
@@ -4504,7 +4420,9 @@ echo "RC=$?"
                         checks_at_exits.push(exit_num);
                     }
                 }
-                other @ (WrapperAction::Update | WrapperAction::Exit) => {
+                other @ (WrapperAction::Update
+                | WrapperAction::Exit
+                | WrapperAction::RetryAfterOrphanReap) => {
                     panic!("exit {exit_num}: unexpected {other:?}")
                 }
             }
@@ -7727,5 +7645,144 @@ malformed line without numbers
             rollback::begin_probation_at(&state_dir, "0.2.180", &prev_180, &exe, &meta_180)
                 .unwrap();
         }
+    }
+
+    /// #5577: `parse_launchctl_list_pids` extracts live job PIDs from column 1
+    /// of macOS `launchctl list` output while ignoring headers, `-`, and PID <= 1.
+    #[test]
+    #[cfg(unix)]
+    fn parse_launchctl_list_pids_extracts_live_pids() {
+        let sample = "\
+PID\tStatus\tLabel\n\
+-\t0\tcom.apple.Finder\n\
+1\t0\tcom.apple.launchd\n\
+4242\t0\torg.freenet.node\n\
+5009\t-\tcom.user.custom-freenet\n\
+  7777   0   homebrew.mxcl.freenet\n\
+garbage line\n";
+        assert_eq!(
+            purge::parse_launchctl_list_pids(sample),
+            vec![4242, 5009, 7777]
+        );
+    }
+
+    /// #5577: `macos_protection_decision` protects PIDs present in `launchctl list`
+    /// and fails safe (`true`) when `launchctl list` fails or times out.
+    #[test]
+    #[cfg(unix)]
+    fn macos_protection_decision_spares_direct_launchd_and_fails_safe() {
+        assert!(purge::macos_protection_decision(5009, Ok(&[4242, 5009])));
+        assert!(!purge::macos_protection_decision(5001, Ok(&[4242, 5009])));
+        assert!(purge::macos_protection_decision(5001, Err(())));
+    }
+
+    /// #5577: `query_launchctl_list_pids_with` handles success, non-zero exit,
+    /// timeout, and large (>128 KiB) stdout without pipe-buffer deadlock.
+    #[test]
+    #[cfg(unix)]
+    fn query_launchctl_list_pids_with_handles_large_output_failure_and_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let write_exe = |name: &str, body: &str| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        // Large (>128 KiB) `launchctl list` output to prove the background
+        // reader prevents any OS pipe-buffer deadlock before `try_wait`.
+        let large_cmd = write_exe(
+            "launchctl_large",
+            "#!/bin/sh\n\
+             [ \"$1\" = \"list\" ] || exit 2\n\
+             printf 'PID\\tStatus\\tLabel\\n'\n\
+             i=0\n\
+             while [ \"$i\" -lt 3000 ]; do\n\
+               printf '-\\t0\\tcom.apple.placeholder.service.padding.entry.%05d\\n' \"$i\"\n\
+               i=$((i + 1))\n\
+             done\n\
+             printf '5009\\t0\\tcom.user.custom-freenet\\n'\n",
+        );
+        let pids = purge::query_launchctl_list_pids_with(
+            large_cmd.as_os_str(),
+            std::time::Duration::from_secs(5),
+        )
+        .expect("large launchctl output must succeed without pipe deadlock");
+        assert_eq!(pids, vec![5009]);
+
+        let fail_cmd = write_exe("launchctl_fail", "#!/bin/sh\nexit 1\n");
+        assert_eq!(
+            purge::query_launchctl_list_pids_with(
+                fail_cmd.as_os_str(),
+                std::time::Duration::from_secs(5),
+            ),
+            Err(())
+        );
+
+        let hang_cmd = write_exe("launchctl_hang", "#!/bin/sh\nsleep 30\n");
+        let start = std::time::Instant::now();
+        assert_eq!(
+            purge::query_launchctl_list_pids_with(
+                hang_cmd.as_os_str(),
+                std::time::Duration::from_millis(200),
+            ),
+            Err(())
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "timed-out launchctl must be killed promptly"
+        );
+    }
+
+    /// #5577: in-process wrapper exit-43 state machine reaps orphans up to
+    /// `WRAPPER_MAX_PORT_CONFLICT_KILLS` times, then transitions to exponential
+    /// backoff (preserving backoff across cycles once `consecutive_failures > 0`)
+    /// and never runs crash-loop updates, while deferring cleanly (`Exit`) when
+    /// no eligible orphan was found.
+    #[test]
+    fn wrapper_exit_43_orphan_reap_is_bounded_and_defers_without_orphan() {
+        // Case 1: no eligible orphan (user-run or supervised holder) -> immediate Exit.
+        let mut s_defer = WrapperState::new();
+        assert!(wrapper::should_reap_orphan_on_exit_43(&s_defer));
+        assert_eq!(
+            wrapper::next_wrapper_action_after_exit_43(&mut s_defer, false),
+            WrapperAction::Exit
+        );
+        assert_eq!(
+            s_defer.last_failure_signature,
+            Some(FailureSignature {
+                exit_code: WRAPPER_EXIT_ALREADY_RUNNING,
+                is_port_conflict: true,
+            })
+        );
+
+        // Case 2: persistent orphan on exit 43 -> 3 RetryAfterOrphanReap + 1 BackoffAndRelaunch,
+        // repeating with exponential backoff up to WRAPPER_MAX_CONSECUTIVE_FAILURES.
+        let mut state = WrapperState::new();
+        let mut backoffs = Vec::new();
+        let mut stuck_fires = 0;
+        let mut reaps = 0;
+        for _ in 0..25 {
+            let can_reap = wrapper::should_reap_orphan_on_exit_43(&state);
+            let action = wrapper::next_wrapper_action_after_exit_43(&mut state, can_reap);
+            if state.stuck_just_crossed {
+                stuck_fires += 1;
+            }
+            match action {
+                WrapperAction::RetryAfterOrphanReap => reaps += 1,
+                WrapperAction::BackoffAndRelaunch { secs } => backoffs.push(secs),
+                other @ (WrapperAction::Update
+                | WrapperAction::Exit
+                | WrapperAction::KillAndRetry) => panic!("unexpected exit-43 action: {other:?}"),
+            }
+        }
+        assert_eq!(reaps, 19); // 6 full cycles * 3 + 1 into cycle 7
+        assert_eq!(backoffs, vec![10, 20, 40, 80, 160, 300]);
+        assert_eq!(
+            stuck_fires, 1,
+            "identical exit-43 streak must fire stuck notification once at threshold"
+        );
     }
 }

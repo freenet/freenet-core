@@ -22,15 +22,17 @@ pub(super) fn doctor_log_dir() -> PathBuf {
 }
 
 /// Maximum time to wait after SIGTERM for orphaned nodes to drain before
-/// escalating to SIGKILL (#3967, #6097).
+/// escalating to SIGKILL (#3967, #5577, #6097).
 ///
-/// Intentionally shorter than `default_shutdown_drain_secs()` (30s) so a
-/// wedged desktop orphan does not stall app startup for half a minute; healthy
-/// idle orphans typically exit within 1-3s, and tray Quit interrupts the wait
-/// within one `ORPHAN_REAP_POLL_INTERVAL` slice.
+/// Matches `linux.rs` (`TimeoutStopSec=45`) and `macos.rs`
+/// (`ORPHAN_REAP_SIGTERM_GRACE_SECS=45`), giving a live node's 30s
+/// `default_shutdown_drain_secs()` 15s of headroom so in-flight client
+/// operations finish draining instead of being aborted mid-drain. Idle orphans
+/// still exit within 1-3s, and tray Quit interrupts the wait within one
+/// `ORPHAN_REAP_POLL_INTERVAL` slice.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(super) const ORPHAN_REAP_SIGTERM_GRACE: std::time::Duration =
-    std::time::Duration::from_secs(12);
+    std::time::Duration::from_secs(45);
 
 /// Maximum time to wait after SIGKILL for the kernel to reap the process and
 /// release its sockets before restarting.
@@ -722,6 +724,104 @@ fn is_linux_protected_process(pid: u32) -> bool {
     })
 }
 
+/// Parse live PIDs from column 1 of macOS `launchctl list` output
+/// (`PID\tStatus\tLabel`), ignoring header lines, `-` (not running), and
+/// PID <= 1 (#5577).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn parse_launchctl_list_pids(stdout: &str) -> Vec<u32> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let first = line.split_whitespace().next()?;
+            let pid = first.parse::<u32>().ok()?;
+            (pid > 1).then_some(pid)
+        })
+        .collect()
+}
+
+/// Query `<cmd> list` (macOS `launchctl list`) with a bounded timeout and
+/// background stdout drain so large job tables cannot deadlock the OS pipe
+/// buffer (#5577).
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn query_launchctl_list_pids_with(
+    cmd: &std::ffi::OsStr,
+    timeout: std::time::Duration,
+) -> Result<Vec<u32>, ()> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = std::process::Command::new(cmd)
+        .arg("list")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| ())?;
+
+    let mut stdout_pipe = child.stdout.take().ok_or(())?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stdout_pipe.read_to_end(&mut buf).map(|_| buf)
+    });
+
+    // Wall-clock time is required here: bounds the real `launchctl` subprocess
+    // timeout in CLI/service-wrapper code outside DST simulation.
+    use std::time::Instant as WallClockInstant;
+
+    let deadline = WallClockInstant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    drop(reader.join());
+                    return Err(());
+                }
+                let buf = reader.join().map_err(|_| ())?.map_err(|_| ())?;
+                let stdout = String::from_utf8_lossy(&buf);
+                return Ok(parse_launchctl_list_pids(&stdout));
+            }
+            Ok(None) => {
+                if WallClockInstant::now() >= deadline {
+                    drop(child.kill());
+                    drop(child.wait());
+                    return Err(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(_) => {
+                drop(child.kill());
+                drop(child.wait());
+                return Err(());
+            }
+        }
+    }
+}
+
+/// Decide whether `pid` is protected on macOS because it is a live direct
+/// LaunchAgent job in `launchctl list` (#5577). Fails safe (returns `true` =
+/// protected) if `launchctl list` fails or times out.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn macos_protection_decision(pid: u32, launchd_pids: Result<&[u32], ()>) -> bool {
+    match launchd_pids {
+        Ok(pids) => pids.contains(&pid),
+        Err(()) => true,
+    }
+}
+
+/// macOS-specific extra safety guard matching `macos.rs`'s
+/// `is_direct_launchd_job`: spares processes whose PID is a live job in
+/// `launchctl list` (direct LaunchAgents have `PPID == 1` by construction),
+/// failing safe if `launchctl list` fails or times out (#5577).
+#[cfg(target_os = "macos")]
+fn is_macos_protected_process(pid: u32) -> bool {
+    let pids = query_launchctl_list_pids_with(
+        std::ffi::OsStr::new("launchctl"),
+        std::time::Duration::from_secs(5),
+    );
+    macos_protection_decision(pid, pids.as_deref())
+}
+
 #[cfg(unix)]
 pub(super) struct UnixOrphanReapOps<'a> {
     pub(super) log_dir: &'a Path,
@@ -835,11 +935,16 @@ impl OrphanReapOps for UnixOrphanReapOps<'_> {
     }
 
     fn inspect_pid(&self, pid: u32) -> Option<PsProcessInfo> {
-        // Run the slower Linux `/proc` + `systemctl` guard BEFORE taking the
-        // `ps` identity snapshot so a slow D-Bus query cannot widen the window
+        // Run the slower OS supervisor guard BEFORE taking the `ps` identity
+        // snapshot so a slow D-Bus / launchd query cannot widen the window
         // between verifying `ps` identity and sending SIGTERM.
         #[cfg(target_os = "linux")]
         if is_linux_protected_process(pid) {
+            return None;
+        }
+
+        #[cfg(target_os = "macos")]
+        if is_macos_protected_process(pid) {
             return None;
         }
 
