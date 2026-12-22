@@ -93,7 +93,10 @@ fn bind_dual_loopback_pair() -> Option<(TcpListener, TcpListener, u16)> {
 impl Sandbox {
     fn new() -> Self {
         let port = spawn_fake_node();
-        Self::with_config(port, &format!("ws-api-port = {port}\n"))
+        Self::with_config(
+            port,
+            &format!("ws-api-port = {port}\nws-api-address = \"127.0.0.1\"\n"),
+        )
     }
 
     fn with_config(port: u16, config: &str) -> Self {
@@ -287,7 +290,6 @@ fn not_running_node_gets_the_explanatory_page() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("SECRET-TOKEN"), "{stderr}");
     assert!(!stderr.contains(RIVER), "{stderr}");
-    assert!(stderr.contains(&format!("127.0.0.1:{port}")), "{stderr}");
     assert!(stderr.contains(&format!("[::1]:{port}")), "{stderr}");
 }
 
@@ -468,8 +470,8 @@ fn dual_stack_and_wildcard_configs_prefer_ipv4_loopback_over_ipv6() {
         eprintln!("skipped: ::1 unavailable on this host");
         return;
     };
-    spawn_fake_node_on(v6, true);
-    spawn_fake_node_on(v4, true);
+    spawn_fake_instance_on(v6, 1);
+    spawn_fake_instance_on(v4, 1);
 
     for config in [
         format!("ws-api-port = {port}\n"),
@@ -509,6 +511,29 @@ fn another_node_on_ipv4_does_not_hijack_the_ipv6_node() {
     assert_eq!(
         stdout(&out),
         format!("http://[::1]:{port}/v1/contract/web/{RIVER}/")
+    );
+}
+
+/// With the local node stopped or still starting, a verified node forwarded
+/// onto `127.0.0.1` must not receive the link.
+#[test]
+fn another_node_on_ipv4_does_not_stand_in_for_a_stopped_node() {
+    if !Sandbox::port_is_controllable() {
+        return;
+    }
+    let Some((v6, v4, port)) = bind_dual_loopback_pair() else {
+        eprintln!("skipped: IPv6 loopback unavailable on this host");
+        return;
+    };
+    drop(v6);
+    spawn_fake_instance_on(v4, 2);
+
+    let sb = Sandbox::with_config(port, &format!("ws-api-port = {port}\n"));
+    let out = sb.open(&format!("freenet://{RIVER}/"));
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        !stdout(&out).contains(&format!("127.0.0.1:{port}")),
+        "{out:?}"
     );
 }
 

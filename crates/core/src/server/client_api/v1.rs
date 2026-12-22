@@ -48,8 +48,9 @@ struct RuntimeVersion {
 pub const FREENET_NODE_HEADER: &str = "x-freenet-node";
 
 /// Response header on `/v1/version` carrying a random per-process id (hex), so
-/// `freenet open-link` can tell whether two loopback addresses are served by
-/// the same node or by a second one (e.g. an `ssh -L` forward, #6872).
+/// `freenet open` can tell whether two loopback addresses are served by
+/// the same node or by a second one (e.g. an `ssh -L` forward, #6872). It is
+/// not authentication: any local process can echo it.
 pub const FREENET_INSTANCE_HEADER: &str = "x-freenet-instance";
 
 fn instance_id() -> &'static str {

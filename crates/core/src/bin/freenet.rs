@@ -106,7 +106,7 @@ enum Command {
     ///
     /// This is what the operating system runs when you click a freenet:// link
     /// (for example "Open in Freenet" on freenet.org/open). It opens
-    /// http://[::1]:<port>/v1/contract/web/<contract-id>/... (or 127.0.0.1 /
+    /// http://127.0.0.1:<port>/v1/contract/web/<contract-id>/... (or [::1] /
     /// your configured ws-api-address) using the endpoint from your Freenet
     /// config, or a page explaining that Freenet isn't running.
     Open(OpenCommand),
@@ -5887,6 +5887,22 @@ mod tests {
                 "probe_http_occupant must recognize real Freenet client API with verified header on {addr}"
             );
         }
+
+        // `freenet open` parses the real server's instance id on both sockets.
+        use super::commands::open_link::{FreenetVersionMatch, probe_version_on};
+        let [v4, v6] = tokio::task::spawn_blocking(move || {
+            [
+                probe_version_on(SocketAddr::from((Ipv4Addr::LOCALHOST, port))),
+                probe_version_on(SocketAddr::from((Ipv6Addr::LOCALHOST, port))),
+            ]
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(v4, FreenetVersionMatch::Verified { instance: Some(_) }),
+            "{v4:?}"
+        );
+        assert_eq!(v4, v6);
     }
 
     #[test]
