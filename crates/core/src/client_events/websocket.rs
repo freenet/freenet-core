@@ -158,6 +158,25 @@ fn grant_outcome(lookup: GrantLookup) -> Result<LiveGrant, TokenCheck> {
 /// overhead.
 const WEBSOCKET_PING_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How long a client may leave a ping unanswered, sending nothing else either,
+/// before the node closes the connection (#5922).
+///
+/// Browsers and tungstenite clients answer pings by themselves while they are
+/// reading, so this only ends connections whose client is gone, hung or
+/// suspended. A client the OS suspended for longer reconnects when it resumes.
+/// The deadline is checked when a ping is due, so the close comes up to one
+/// [`WEBSOCKET_PING_INTERVAL`] later.
+///
+/// It is ten pings, not two or three, because of large uploads. Browsers send a
+/// WebSocket message as one frame, a pong cannot be sent in the middle of a
+/// frame, and the node sees nothing of a frame until all of it has arrived. A
+/// client uploading a big contract over a slow link therefore looks idle until
+/// it finishes. Five minutes, the same allowance [`WS_STREAM_TIMEOUT`] gives a
+/// large response, lets the largest message the node accepts
+/// ([`WEBSOCKET_MAX_MESSAGE_SIZE`]) through at about 3 Mbit/s.
+const WEBSOCKET_CLIENT_IDLE_DEADLINE: Duration =
+    Duration::from_secs(10 * WEBSOCKET_PING_INTERVAL.as_secs());
+
 /// Most bytes one read syscall on a client WebSocket takes, and so the most
 /// tungstenite zero-fills before each read attempt (see `configure_upgrade`).
 /// 16 KiB holds any ordinary request in one read; larger frames just take more
@@ -1771,6 +1790,31 @@ fn configure_upgrade(ws: WebSocketUpgrade) -> WebSocketUpgrade {
         .read_buffer_size(WEBSOCKET_READ_BUFFER_SIZE)
 }
 
+/// Whether the client has left a ping unanswered for
+/// [`WEBSOCKET_CLIENT_IDLE_DEADLINE`]. `unanswered_ping` is when the oldest ping
+/// with no frame from the client since was sent.
+///
+/// The connection loop reads nothing while it is busy with one request or
+/// response, which can take minutes. Two things keep that time from counting
+/// against a live client: the clock starts at a ping rather than at the
+/// client's last frame, so a client that was never asked is never late, and a
+/// frame that has arrived but was not read yet counts as an answer. The peek
+/// leaves that frame in place for the loop to read.
+fn client_ignored_pings<S>(
+    client_stream: &mut futures::stream::Peekable<S>,
+    unanswered_ping: Option<tokio::time::Instant>,
+) -> bool
+where
+    S: futures::Stream + Unpin,
+{
+    unanswered_ping.is_some_and(|sent| sent.elapsed() >= WEBSOCKET_CLIENT_IDLE_DEADLINE)
+        // `unconstrained`: a spent tokio coop budget would make a waiting frame
+        // look absent.
+        && tokio::task::unconstrained(std::pin::Pin::new(client_stream).peek())
+            .now_or_never()
+            .is_none()
+}
+
 /// Send a synthetic Disconnect to the node so subscription cleanup always runs.
 async fn notify_disconnect(
     request_sender: &WebSocketRequest,
@@ -1831,7 +1875,9 @@ async fn websocket_interface(
 ) -> anyhow::Result<()> {
     let (mut response_rx, client_id, evicted) =
         new_client_connection(&request_sender, auth_token.clone()).await?;
-    let (mut server_sink, mut client_stream) = ws.split();
+    let (mut server_sink, client_stream) = ws.split();
+    // Peekable for `client_ignored_pings`.
+    let mut client_stream = client_stream.peekable();
 
     // Stamp last-activity on CONNECT (#4561, inactive-user TTL): a fresh
     // connection from a hosted user is activity, so refresh their `.last_seen`
@@ -1966,6 +2012,9 @@ async fn websocket_interface(
     let mut ping_interval = tokio::time::interval(WEBSOCKET_PING_INTERVAL);
     // Don't send ping immediately on connection, wait for first interval
     ping_interval.tick().await;
+    // When the oldest ping the client has not reacted to was sent. Any frame
+    // from the client clears it, not only a pong.
+    let mut unanswered_ping: Option<tokio::time::Instant> = None;
 
     loop {
         // IMPORTANT: Only cancellation-safe futures (recv, next, tick) go inside the
@@ -1998,6 +2047,7 @@ async fn websocket_interface(
                     }
                     Ok(v) => v,
                 };
+                unanswered_ping = None;
                 // The select is unbiased, so a request already pipelined behind
                 // a revocation or slow-reader eviction can win the race. Never
                 // act on it.
@@ -2154,8 +2204,24 @@ async fn websocket_interface(
                 close_revoked_grant(&mut server_sink).await;
                 return Ok(());
             }
-            // Send periodic pings to keep connection alive and prevent idle timeout
+            // Send periodic pings to keep connection alive and prevent idle
+            // timeout, and close the connection of a client that has stopped
+            // answering them (#5922). Checked here rather than in a timer
+            // branch of its own, which would add wake-ups (#5795).
             _ = ping_interval.tick() => {
+                if client_ignored_pings(&mut client_stream, unanswered_ping) {
+                    tracing::info!(
+                        %client_id,
+                        deadline_secs = WEBSOCKET_CLIENT_IDLE_DEADLINE.as_secs(),
+                        "Closing a WebSocket connection whose client stopped answering pings"
+                    );
+                    notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
+                    if let Err(e) = send_ws_close(&mut server_sink, None).await {
+                        tracing::debug!(error = %e, "Failed to send WebSocket close frame to an unresponsive client");
+                    }
+                    return Ok(());
+                }
+                unanswered_ping.get_or_insert_with(tokio::time::Instant::now);
                 tracing::trace!(%client_id, "sending WebSocket ping to keep connection alive");
                 if let Err(err) = send_ws_frame(&mut server_sink, Message::Ping(vec![].into()), &evicted, &grant_revoked).await {
                     tracing::debug!(%client_id, %err, "ping failed, connection dead");
@@ -7622,6 +7688,115 @@ mod tests {
             disconnect_seen,
             "the node must be told the client disconnected"
         );
+    }
+
+    /// Regression for #5922: a client whose TCP connection stays up but which
+    /// stops reading, and so never answers a ping, is disconnected once
+    /// `WEBSOCKET_CLIENT_IDLE_DEADLINE` has passed: its listeners are dropped,
+    /// the node is told, and the socket is closed.
+    #[tokio::test]
+    async fn client_that_never_answers_pings_is_disconnected() {
+        let mut h = start_ws_harness().await;
+        let sub = h.subscribe("contract-unresponsive");
+        // Prove the listener is live in the connection's map first.
+        sub.send(tagged_notification("before-silence"))
+            .await
+            .unwrap();
+        assert!(h.next_notification().await.contains("before-silence"));
+
+        // From here on nobody polls `h.client`, so it reads nothing and answers
+        // no ping. Paused only now, because auto-advance could otherwise fire
+        // the setup's timeouts while its loopback IO is in flight.
+        tokio::time::pause();
+        let silent_since = tokio::time::Instant::now();
+        tokio::time::timeout(
+            WEBSOCKET_CLIENT_IDLE_DEADLINE + 3 * WEBSOCKET_PING_INTERVAL,
+            sub.closed(),
+        )
+        .await
+        .expect("a client that answers no pings must be disconnected");
+        assert!(
+            silent_since.elapsed() >= WEBSOCKET_CLIENT_IDLE_DEADLINE,
+            "disconnected too early, after {:?}",
+            silent_since.elapsed()
+        );
+        tokio::time::resume();
+
+        let request = tokio::time::timeout(WS_STEP, h.forwarded.recv())
+            .await
+            .expect("timed out waiting for the Disconnect");
+        assert!(
+            matches!(request, Some(ClientRequest::Disconnect { .. })),
+            "the node must be told the client is gone, got {request:?}"
+        );
+        // The client finds the pings it ignored, then the end of the
+        // connection. Answering one of those pings can turn that end into a
+        // reset, so any kind of end will do.
+        tokio::time::timeout(WS_STEP, async {
+            while let Some(Ok(frame)) = h.client.next().await {
+                if frame.is_close() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the socket must be closed");
+    }
+
+    /// Time the connection loop spends busy, reading nothing, does not count
+    /// against the client: one that answered while the loop was busy, or that
+    /// was never pinged, is not taken for a dead one.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_connection_loop_does_not_make_a_live_client_look_idle() {
+        let (tx, rx) = mpsc::channel::<&str>(1);
+        let mut stream = tokio_stream::wrappers::ReceiverStream::new(rx).peekable();
+        let pinged = Some(tokio::time::Instant::now());
+
+        tokio::time::advance(WEBSOCKET_CLIENT_IDLE_DEADLINE - Duration::from_secs(1)).await;
+        assert!(!client_ignored_pings(&mut stream, pinged), "too early");
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(client_ignored_pings(&mut stream, pinged));
+        assert!(!client_ignored_pings(&mut stream, None), "never pinged");
+
+        tx.try_send("pong").unwrap();
+        assert!(!client_ignored_pings(&mut stream, pinged), "pong unread");
+        assert_eq!(stream.next().await, Some("pong"), "the peek ate a frame");
+    }
+
+    /// The control for `client_that_never_answers_pings_is_disconnected`: a client that sends no requests but
+    /// keeps reading, so its pings are answered, stays connected well past the
+    /// deadline.
+    #[tokio::test]
+    async fn quiet_client_that_answers_pings_stays_connected() {
+        let mut h = start_ws_harness().await;
+        let sub = h.subscribe("contract-quiet");
+        sub.send(tagged_notification("before-quiet")).await.unwrap();
+        assert!(h.next_notification().await.contains("before-quiet"));
+
+        tokio::time::pause();
+        let quiet = tokio::time::sleep(3 * WEBSOCKET_CLIENT_IDLE_DEADLINE);
+        tokio::pin!(quiet);
+        let mut pings = 0;
+        loop {
+            tokio::select! {
+                () = &mut quiet => break,
+                frame = h.client.next() => {
+                    let frame = frame.expect("connection open").expect("ws frame");
+                    assert!(frame.is_ping(), "unexpected frame: {frame:?}");
+                    pings += 1;
+                }
+            }
+        }
+        tokio::time::resume();
+
+        assert!(pings > 20, "the client must have been pinged, got {pings}");
+        assert!(
+            h.forwarded.try_recv().is_err(),
+            "a client that answers pings must not be disconnected"
+        );
+        sub.send(tagged_notification("after-quiet")).await.unwrap();
+        assert!(h.next_notification().await.contains("after-quiet"));
     }
 
     /// The same for a client that vanishes WITHOUT a close frame, as when its

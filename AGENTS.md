@@ -150,9 +150,11 @@ Any condition that exempts an entry from garbage collection
 A condition the entry can renew for itself (re-sending a request,
 refreshing a lease) does not bound it.
 
-A connection that is held open indefinitely is not yet bounded at the
-connection level (#5922). An entry bounded only by connection close inherits that
-gap; say so where the entry is defined.
+A client WebSocket connection is closed once its client has left pings
+unanswered for WEBSOCKET_CLIENT_IDLE_DEADLINE (#5922). A client that keeps
+answering, and a peer connection, can still be held open indefinitely. An
+entry bounded only by connection close inherits that; say so where the entry
+is defined.
 
 WHY: Unbounded exemptions create permanent GC blind spots.
 This is a recurring meta-pattern where a fix introduces cleanup with

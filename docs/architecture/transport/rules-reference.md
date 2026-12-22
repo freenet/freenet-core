@@ -1161,7 +1161,7 @@ dropped.
 The QUIC endpoint holds one permit per connection until quinn reports the
 connection closed, whatever closed it, and dropping its connection handle
 closes it; an address on the set is bounded by its connection's life, which
-inherits the #5922 gap for a connection held open indefinitely. Each
+has no time bound if the peer holds that connection open indefinitely. Each
 QUIC-class datagram is counted as `quic_ingress_forwarded`, `_not_allowed`,
 `_queue_full`, `_source_full`, `_reserve_full` (refused at the quiet
 reserve, below) or `_no_ingress` (no ingress enabled, its

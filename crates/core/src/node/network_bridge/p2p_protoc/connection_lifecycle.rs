@@ -3755,8 +3755,8 @@ impl P2pConnManager {
                         // The held entry is exempt from age expiry and
                         // bounded only by the connection closing (zombie
                         // sweep or transport idle timeout), which is not
-                        // guaranteed for a connection kept open indefinitely
-                        // (#5922); eviction at the budget limits how many
+                        // guaranteed for a connection kept open
+                        // indefinitely; eviction at the budget limits how many
                         // slots such entries can take.
                         connection_manager.hold_transient(peer_addr);
                         if !already_transient {
@@ -3796,7 +3796,7 @@ impl P2pConnManager {
                                     // connection closes (zombie sweep or
                                     // transport idle timeout), which is not
                                     // guaranteed for one kept open
-                                    // indefinitely (#5922).
+                                    // indefinitely.
                                     tracing::info!(
                                         %peer_addr,
                                         "Transient connection past its TTL unpromoted \
