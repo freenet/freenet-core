@@ -3534,10 +3534,10 @@ where
             //   relays/gateways) ... a follow-up could rate-limit it if it
             //   proves noisy").
             //
-            // * PRESENT but EMPTY — a subscriber's channel closed without a
-            //   Disconnect reaching the handler, so the failure `retain` below
-            //   emptied the vec in place. That loss is already reported at the
-            //   point of loss (one ERROR per closed channel, naming the client),
+            // * PRESENT but EMPTY: a subscriber's channel closed before its
+            //   Disconnect reached the handler, so the failure `retain` below
+            //   emptied the vec in place. That loss is already recorded at the
+            //   point of loss (counted, and one DEBUG line naming the client),
             //   so this is a backstop: it is reported ONCE and the stale entry
             //   (with its already-emptied summaries sibling) is dropped, rather
             //   than re-warning on every committed update forever. The `retain`
@@ -3594,7 +3594,7 @@ where
                             registered_contracts,
                             "send_update_notification: no subscriber snapshot for contract \
                              (shared storage); stale entry dropped — the subscriber was \
-                             lost on an earlier update (see the prior channel-closed ERROR)"
+                             lost on an earlier update, when its channel was found closed"
                         );
                     } else {
                         // The removal DECLINED: a client registered between the
@@ -3730,7 +3730,14 @@ where
                         if let Some(op_manager) = self.op_manager.as_ref() {
                             op_manager.ring.record_notification_dropped_channel_closed();
                         }
-                        tracing::error!(
+                        // The normal sign of a client that left (#6070): its
+                        // receiver drops with its connection, before its
+                        // Disconnect reaches this executor, so an update
+                        // queued ahead of the Disconnect lands here on every
+                        // page reload. Not a fault, hence DEBUG; release
+                        // builds compile that out, and the counter above is
+                        // what stays visible there.
+                        tracing::debug!(
                             client = %peer_key,
                             contract = %key,
                             phase = "notification_send_failed_shared",
@@ -3769,7 +3776,7 @@ where
                 // remove_client` from any client), so until then every
                 // committed update re-warned on it and it inflated the
                 // `registered_contracts` count in that warning. The loss
-                // itself is already reported above, one ERROR per closed
+                // itself is already reported above, one DEBUG line per closed
                 // channel. Separate statement so the `get_mut` guards above are
                 // released before `remove_if` takes the same shard lock.
                 //
@@ -3909,7 +3916,9 @@ where
                         if let Some(op_manager) = self.op_manager.as_ref() {
                             op_manager.ring.record_notification_dropped_channel_closed();
                         }
-                        tracing::error!(
+                        // DEBUG because this is a client that left, not a
+                        // fault: see the shared arm (#6070).
+                        tracing::debug!(
                             client = %peer_key,
                             contract = %key,
                             phase = "notification_send_failed",
@@ -3955,7 +3964,7 @@ where
             // absent-vs-empty split (see the rationale there). Reached when the
             // entry is absent (no local subscriber — the ordinary case, and not
             // a drop) OR present-but-empty (a subscriber was lost, already
-            // reported per-client as an ERROR above). The emptied entry and its
+            // reported per-client at DEBUG above). The emptied entry and its
             // summaries sibling are removed together — the fan-out arm above
             // indexes `subscriber_summaries` on the strength of
             // `update_notifications` having an entry, so the two must stay

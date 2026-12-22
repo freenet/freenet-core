@@ -20,6 +20,8 @@ pub(in crate::contract::executor) use delegates::resolve_message_origin;
 #[cfg(test)]
 pub(in crate::contract::executor) use executor_impl::LocalVerdict;
 pub use pool::RuntimePool;
+#[cfg(all(test, feature = "trace"))]
+pub(in crate::contract::executor) use pool::remove_shared_client;
 pub(crate) use pool::{ExportAdmission, ExportDone, MAX_CONCURRENT_EXPORTS};
 #[cfg(test)]
 pub(crate) use reapply_probe::{IdenticalIsNoOp, REAPPLY_PROBE_TIME_BUDGET};

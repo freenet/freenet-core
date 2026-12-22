@@ -2002,39 +2002,12 @@ impl ContractExecutor for RuntimePool {
     /// Without this, disconnected clients leak entries in shared_summaries and
     /// shared_notifications indefinitely.
     fn remove_client(&self, client_id: ClientId) {
-        let mut removed_notifications = 0usize;
-        let mut removed_summaries = 0usize;
-
-        // Clean shared_notifications (DashMap::retain gives &mut V per entry)
-        self.shared_notifications.retain(|_contract, channels| {
-            if let Ok(i) = channels.binary_search_by_key(&&client_id, |(id, _)| id) {
-                channels.remove(i);
-                removed_notifications += 1;
-            }
-            !channels.is_empty()
-        });
-
-        // Update per-client subscription counter
-        if removed_notifications > 0 {
-            self.shared_client_counts.remove(&client_id);
-        }
-
-        // Clean shared_summaries
-        self.shared_summaries.retain(|_contract, client_summaries| {
-            if client_summaries.remove(&client_id).is_some() {
-                removed_summaries += 1;
-            }
-            !client_summaries.is_empty()
-        });
-
-        if removed_notifications > 0 || removed_summaries > 0 {
-            tracing::info!(
-                client = %client_id,
-                removed_notifications,
-                removed_summaries,
-                "Cleaned up subscriptions for disconnected client"
-            );
-        }
+        remove_shared_client(
+            &self.shared_notifications,
+            &self.shared_summaries,
+            &self.shared_client_counts,
+            client_id,
+        );
     }
 
     /// Remove one client's subscription to one contract.
@@ -2085,6 +2058,49 @@ impl ContractExecutor for RuntimePool {
 
     fn take_delegate_notification_rx(&mut self) -> Option<super::DelegateNotificationReceiver> {
         self.delegate_notification_rx.take()
+    }
+}
+
+/// The pool's removal of everything a disconnected client holds, over the
+/// three maps the pool shares between its executors. A free function so it can
+/// be tested without constructing a `RuntimePool`.
+pub(in crate::contract::executor) fn remove_shared_client(
+    notifications: &SharedNotifications,
+    summaries: &SharedSummaries,
+    client_counts: &SharedClientCounts,
+    client_id: ClientId,
+) {
+    let mut removed_notifications = 0usize;
+    let mut removed_summaries = 0usize;
+
+    // DashMap::retain gives &mut V per entry
+    notifications.retain(|_contract, channels| {
+        if let Ok(i) = channels.binary_search_by_key(&&client_id, |(id, _)| id) {
+            channels.remove(i);
+            removed_notifications += 1;
+        }
+        !channels.is_empty()
+    });
+
+    // Update per-client subscription counter
+    if removed_notifications > 0 {
+        client_counts.remove(&client_id);
+    }
+
+    summaries.retain(|_contract, client_summaries| {
+        if client_summaries.remove(&client_id).is_some() {
+            removed_summaries += 1;
+        }
+        !client_summaries.is_empty()
+    });
+
+    if removed_notifications > 0 || removed_summaries > 0 {
+        tracing::info!(
+            client = %client_id,
+            removed_notifications,
+            removed_summaries,
+            "Cleaned up subscriptions for disconnected client"
+        );
     }
 }
 

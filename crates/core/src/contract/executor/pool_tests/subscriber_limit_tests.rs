@@ -776,7 +776,7 @@ async fn send_update_notification_empty_shared_snapshot_emits_warn() {
     );
     // The corrected wording is part of the fix: the old text claimed a delivery
     // was being dropped at this instant, when the subscriber was actually lost
-    // on an earlier update and already reported by the per-client ERROR. Pinned
+    // on an earlier update and already reported per-client at DEBUG. Pinned
     // so a revert to the misleading phrasing fails.
     assert!(
         logs.iter()
@@ -801,8 +801,8 @@ async fn send_update_notification_empty_shared_snapshot_emits_warn() {
 /// sustained update traffic with no local subscriber that is unbounded: the
 /// reporting node logged 22,413 lines in a day, 96.6% for one contract.
 ///
-/// The loss is worth exactly one line — it is already reported per-client as an
-/// ERROR at the point of loss — so the entry is dropped when it goes empty and
+/// The loss is worth at most one line here (it is already reported per-client
+/// at DEBUG, and counted, at the point of loss), so the entry is dropped when it goes empty and
 /// every subsequent update reads as ABSENT (DEBUG). Two committed updates must
 /// therefore produce ONE WARN, not two.
 #[cfg(feature = "trace")]
@@ -877,14 +877,27 @@ async fn empty_shared_snapshot_warns_once_not_on_every_update() {
     );
 }
 
+/// Captured lines at `level` reporting a subscriber lost to a closed channel.
+#[cfg(feature = "trace")]
+fn channel_closed_lines(logs: &[String], level: &str) -> usize {
+    logs.iter()
+        .filter(|l| {
+            l.starts_with(level)
+                && l.contains("update notification")
+                && l.contains("channel closed")
+        })
+        .count()
+}
+
 /// Regression for #5040, source half: the entry is dropped AS it empties, in
 /// the channel-closed `retain` itself, not merely when a later update happens
 /// to observe it.
 ///
-/// This is the path that actually creates the empty entry in production (a
-/// subscriber's receiver goes away without a Disconnect reaching the handler).
-/// The loss is worth exactly one line and already has one: the per-client
-/// ERROR at the point of loss. Dropping the entry there means no subsequent
+/// This is the path that actually creates the empty entry in production: a
+/// client's receiver goes away as its connection ends, and an update already
+/// queued ahead of its Disconnect finds the channel closed. That is how a
+/// client normally leaves (every page reload, #6070), so it is reported once,
+/// at DEBUG, never as an ERROR. Dropping the entry there means no subsequent
 /// update warns about it at all.
 #[cfg(feature = "trace")]
 #[tokio::test(flavor = "current_thread")]
@@ -930,13 +943,17 @@ async fn closed_subscriber_channel_drops_entry_at_point_of_loss() {
     drop(guard);
 
     let logs = messages.lock().unwrap();
-    // The loss is reported once, at the point of loss, naming the client.
+    // A client that left is not a fault (#6070)...
     assert_eq!(
-        logs.iter()
-            .filter(|l| l.starts_with("ERROR") && l.contains("channel closed"))
-            .count(),
+        channel_closed_lines(&logs, "ERROR"),
+        0,
+        "a closed subscriber channel must not be an ERROR; captured: {logs:?}"
+    );
+    // ...but the loss is still reported once, at the point of loss.
+    assert_eq!(
+        channel_closed_lines(&logs, "DEBUG"),
         1,
-        "a closed subscriber channel must be reported once as an ERROR; \
+        "a closed subscriber channel must be reported once at DEBUG; \
          captured: {logs:?}"
     );
     // The second update must not warn: the entry was already dropped.
@@ -1004,11 +1021,15 @@ async fn closed_subscriber_channel_drops_entry_at_point_of_loss_local() {
 
     let logs = messages.lock().unwrap();
     assert_eq!(
-        logs.iter()
-            .filter(|l| l.starts_with("ERROR") && l.contains("channel closed"))
-            .count(),
+        channel_closed_lines(&logs, "ERROR"),
+        0,
+        "a closed subscriber channel must not be an ERROR on the local branch \
+         either; captured: {logs:?}"
+    );
+    assert_eq!(
+        channel_closed_lines(&logs, "DEBUG"),
         1,
-        "a closed subscriber channel must be reported once as an ERROR on the \
+        "a closed subscriber channel must be reported once at DEBUG on the \
          local branch too; captured: {logs:?}"
     );
     assert!(
@@ -1025,6 +1046,115 @@ async fn closed_subscriber_channel_drops_entry_at_point_of_loss_local() {
     assert!(
         !executor.subscriber_summaries.contains_key(&instance_id),
         "the local summaries sibling must be removed alongside it"
+    );
+}
+
+/// Regression for #6070: a client that reconnects over and over (a page being
+/// reloaded) leaves nothing behind, whichever side of its Disconnect the next
+/// update lands on.
+///
+/// Every cycle is a new `ClientId` subscribing to the same contract and
+/// receiving one update, after which its receiver goes away. In odd cycles
+/// another update is handled BEFORE the client's Disconnect, which is the race
+/// that logged an ERROR per reload; in even cycles the Disconnect comes first.
+/// The Disconnect is the pool's own `remove_shared_client`.
+#[cfg(feature = "trace")]
+#[tokio::test(flavor = "current_thread")]
+async fn reconnecting_clients_leave_no_stale_subscriptions() {
+    use crate::contract::executor::runtime::remove_shared_client;
+
+    const RECONNECTS: u32 = 16;
+
+    async fn put(
+        executor: &mut Executor<MockWasmRuntime, MockStateStorage>,
+        contract: &ContractContainer,
+        version: &mut u32,
+    ) {
+        *version += 1;
+        executor
+            .upsert_contract_state(
+                contract.key(),
+                either::Either::Left(WrappedState::new(version.to_be_bytes().to_vec())),
+                RelatedContracts::default(),
+                Some(contract.clone()),
+            )
+            .await
+            .expect("store contract");
+    }
+
+    let mut executor = create_executor().await;
+    let shared_notifications = std::sync::Arc::new(dashmap::DashMap::new());
+    let shared_summaries = std::sync::Arc::new(dashmap::DashMap::new());
+    let shared_client_counts = std::sync::Arc::new(dashmap::DashMap::new());
+    executor.set_shared_notifications(
+        shared_notifications.clone(),
+        shared_summaries.clone(),
+        shared_client_counts.clone(),
+    );
+    let contract = test_contract(b"reconnect_6070");
+    let instance_id = *contract.key().id();
+    let mut version = 0u32;
+
+    let (messages, guard) = install_log_capture();
+
+    for cycle in 0..RECONNECTS {
+        // What `RuntimePool::register_contract_notifier` writes.
+        let client_id = ClientId::next();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        shared_notifications
+            .entry(instance_id)
+            .or_insert_with(Vec::new)
+            .push((client_id, tx));
+        shared_summaries
+            .entry(instance_id)
+            .or_insert_with(std::collections::HashMap::new)
+            .insert(client_id, None);
+        shared_client_counts.insert(client_id, 1);
+
+        put(&mut executor, &contract, &mut version).await;
+        assert!(
+            matches!(rx.try_recv(), Ok(Ok(_))),
+            "cycle {cycle}: the connected client must receive the update"
+        );
+
+        drop(rx);
+        if cycle % 2 == 1 {
+            put(&mut executor, &contract, &mut version).await;
+        }
+        remove_shared_client(
+            &shared_notifications,
+            &shared_summaries,
+            &shared_client_counts,
+            client_id,
+        );
+
+        assert!(
+            shared_notifications.is_empty(),
+            "cycle {cycle}: stale notification sender"
+        );
+        assert!(shared_summaries.is_empty(), "cycle {cycle}: stale summary");
+        assert!(
+            shared_client_counts.is_empty(),
+            "cycle {cycle}: stale per-client count"
+        );
+    }
+    put(&mut executor, &contract, &mut version).await;
+
+    drop(guard);
+
+    let logs = messages.lock().unwrap();
+    // Every odd cycle really did hit the closed channel, so the absence of an
+    // ERROR below is not because the race never happened.
+    assert_eq!(
+        channel_closed_lines(&logs, "DEBUG") + channel_closed_lines(&logs, "ERROR"),
+        RECONNECTS as usize / 2,
+        "each racing update must find one closed channel; captured: {logs:?}"
+    );
+    assert!(
+        !logs
+            .iter()
+            .any(|l| l.starts_with("ERROR") || l.starts_with("WARN")),
+        "a client leaving must log neither an ERROR nor a WARN; captured: {logs:?}"
     );
 }
 

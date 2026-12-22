@@ -3613,6 +3613,8 @@ mod disconnect_and_refusal_tests {
         wait_for_event: ContractHandlerChannel<WaitingResolution>,
         /// One `()` per `RegisterSubscriberListener` the handler has received.
         got_rx: mpsc::UnboundedReceiver<()>,
+        /// The client of each `ClientDisconnect` the handler has received.
+        handler_disconnects: mpsc::UnboundedReceiver<ClientId>,
         /// A gated handler holds its reply until a permit is added.
         go: Arc<tokio::sync::Semaphore>,
         /// The node events the code under test emits (`ChangeInterests`).
@@ -3679,6 +3681,7 @@ mod disconnect_and_refusal_tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
 
         let (got_tx, got_rx) = mpsc::unbounded_channel();
+        let (disconnect_tx, handler_disconnects) = mpsc::unbounded_channel();
         let go = Arc::new(tokio::sync::Semaphore::new(0));
         let handler_go = go.clone();
         tokio::spawn(async move {
@@ -3686,6 +3689,11 @@ mod disconnect_and_refusal_tests {
             // there was one, as the executor does.
             let mut listeners = std::collections::HashSet::new();
             while let Ok((event_id, ev, _priority)) = ch_channel.recv_from_sender().await {
+                if let ContractHandlerEvent::ClientDisconnect { client_id } = ev {
+                    listeners.retain(|(_, client)| *client != client_id);
+                    disconnect_tx.send(client_id).ok();
+                    continue;
+                }
                 if let ContractHandlerEvent::UnregisterSubscriberListener { key, client_id } = ev {
                     let was_subscribed = listeners.remove(&(key, client_id));
                     ch_channel
@@ -3761,6 +3769,7 @@ mod disconnect_and_refusal_tests {
             session_rx,
             wait_for_event,
             got_rx,
+            handler_disconnects,
             go,
             result_rx: result_router_rx,
             notifications: notification_rx,
@@ -4214,6 +4223,43 @@ mod disconnect_and_refusal_tests {
             .expect("disconnect is handled");
         assert!(!h.op_manager.ring.has_client_subscriptions(&contract_key()));
         assert!(!has_local_interest(&h));
+    }
+
+    /// Regression for #6070: a client that reconnects over and over (a page
+    /// being reloaded), each time as a new `ClientId`, leaves no subscription
+    /// or interest in the ring, and the contract handler is told to drop each
+    /// one's notification channel.
+    #[tokio::test(flavor = "current_thread")]
+    async fn repeated_reconnects_leave_no_subscriptions() {
+        let mut h = harness("reconnects-leave-nothing", false, false, false).await;
+        for cycle in 0..16 {
+            h.op_manager.ring.subscribe(contract_key());
+            let client = ClientId::next();
+            let _listener = register(&h, client).await;
+            complete_client_subscribe(&h).await;
+            assert!(
+                h.op_manager.ring.has_client_subscriptions(&contract_key())
+                    && has_local_interest(&h),
+                "cycle {cycle}: the client must be subscribed while connected"
+            );
+
+            process_open_request(disconnect(client), h.op_manager.clone(), None)
+                .await
+                .await
+                .expect("disconnect is handled");
+            assert!(
+                !h.op_manager.ring.has_client_subscriptions(&contract_key()),
+                "cycle {cycle}: stale client subscription"
+            );
+            assert!(!has_local_interest(&h), "cycle {cycle}: stale interest");
+            let told = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                h.handler_disconnects.recv(),
+            )
+            .await
+            .expect("the contract handler was never told of the disconnect");
+            assert_eq!(told, Some(client), "cycle {cycle}");
+        }
     }
 
     /// An `Unsubscribe` issued while the same client's registration is still
