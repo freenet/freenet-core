@@ -400,3 +400,270 @@ fn post_stop_update_skips_network_on_exit_47() {
         "stderr must not contain stray runs of spaces; got:\n{stderr}"
     );
 }
+
+/// #6877: periodic port-conflict update checks pass `FREENET_POST_STOP_EXIT_CODE=""`
+/// (`PostStopEnv::SupervisedNoCrash`). Unlike `=47` (which skips the GitHub check)
+/// and unlike `=1` (which charges crash-loop probation and triggers rollback at
+/// 3 crashes), `=""` must:
+/// 1. Proceed past post-stop handling to the GitHub check across all 5 bounded
+///    schedule runs (3, 6, 12, 24, 48 consecutive failures).
+/// 2. Leave a live probation marker at `crash_count = 2` (one crash below the
+///    3-crash rollback threshold) untouched, without restoring `known_good_binary`
+///    or writing `known_bad_version`.
+///
+/// Non-vacuity proof: after the 5 `=""` runs, a single real crash post-stop
+/// (`FREENET_POST_STOP_EXIT_CODE="1"`) against the exact same `HOME` and state
+/// directory trips the 3/3 rollback threshold, restores `known_good_binary` over
+/// `target_binary`, pins `known_bad_version`, and clears `update_probation.json`.
+#[test]
+fn supervised_no_crash_post_stop_reaches_github_and_preserves_live_probation() {
+    use sha2::{Digest, Sha256};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join(".local/state/freenet");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_secs();
+
+    // Arm the GitHub rate-limit cooldown in the near future so a run that
+    // reaches the GitHub release probe defers deterministically offline with
+    // "Update check deferred" and EXIT_CODE_ALREADY_UP_TO_DATE (2).
+    std::fs::write(
+        state_dir.join("github_ratelimit_cooldown"),
+        (now_unix + 600).to_string(),
+    )
+    .unwrap();
+
+    // Prepare a real known-good snapshot + scratch target_binary so a live
+    // rollback restores over scratch storage rather than CARGO_BIN_EXE_freenet.
+    let known_good_bytes = b"#!/bin/sh\necho v0.2.178-known-good\n";
+    let rollback_binary = state_dir.join("known_good_binary");
+    std::fs::write(&rollback_binary, known_good_bytes).unwrap();
+    let mut hasher = Sha256::new();
+    hasher.update(known_good_bytes);
+    let rollback_sha256 = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let target_binary = bin_dir.join("freenet");
+    let probationary_bytes = b"v-current-under-probation";
+    std::fs::write(&target_binary, probationary_bytes).unwrap();
+
+    let current_version = env!("CARGO_PKG_VERSION");
+    let probation_path = state_dir.join("update_probation.json");
+    let known_bad_path = state_dir.join("known_bad_version");
+    let probation_json = serde_json::json!({
+        "new_version": current_version,
+        "previous_version": "0.2.178",
+        "rollback_binary": rollback_binary,
+        "target_binary": target_binary,
+        "rollback_size": known_good_bytes.len() as u64,
+        "rollback_sha256": rollback_sha256,
+        "installed_at_unix": now_unix,
+        "crash_count": 2,
+    });
+    std::fs::write(
+        &probation_path,
+        serde_json::to_vec_pretty(&probation_json).unwrap(),
+    )
+    .unwrap();
+
+    let run_post_stop = |post_stop_val: &str| -> Output {
+        let mut cmd = Command::new(freenet_bin());
+        cmd.args(["update", "--quiet"])
+            // The asserted "Update check deferred" line is a warn! event, and
+            // CI runs the suite with RUST_LOG=error, which would hide it.
+            .env("RUST_LOG", "warn")
+            .env("FREENET_POST_STOP_EXIT_CODE", post_stop_val)
+            .env("HOME", tmp.path())
+            .env("FREENET_TELEMETRY_ENABLED", "false")
+            .env("HTTPS_PROXY", "http://127.0.0.1:9")
+            .env("https_proxy", "http://127.0.0.1:9")
+            .env("HTTP_PROXY", "http://127.0.0.1:9")
+            .env("http_proxy", "http://127.0.0.1:9")
+            .env("ALL_PROXY", "http://127.0.0.1:9")
+            .env("all_proxy", "http://127.0.0.1:9")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env_remove("STATE_DIRECTORY")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME");
+        run_with_timeout(&mut cmd, CHILD_EXIT_TIMEOUT, "freenet update --quiet")
+    };
+
+    // All 5 periodic checks (3, 6, 12, 24, 48) pass FREENET_POST_STOP_EXIT_CODE="".
+    for attempt in 1..=5 {
+        let out = run_post_stop("");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(EXIT_CODE_ALREADY_UP_TO_DATE),
+            "attempt {attempt}: empty post-stop update check must exit {EXIT_CODE_ALREADY_UP_TO_DATE}; stderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("Update check deferred"),
+            "attempt {attempt}: empty post-stop update check must reach GitHub probe; stderr:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("skipping post-stop update") && !stderr.contains("Rolled back"),
+            "attempt {attempt}: empty post-stop update check must neither skip nor roll back; stderr:\n{stderr}"
+        );
+    }
+
+    // Verify probation remained at crash_count == 2 and nothing rolled back.
+    let after_five: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&probation_path).expect("probation marker intact"))
+            .unwrap();
+    assert_eq!(
+        after_five["crash_count"].as_u64(),
+        Some(2),
+        "5 empty post-stop update checks must not increment crash_count"
+    );
+    assert!(
+        !known_bad_path.exists(),
+        "empty post-stop update checks must not pin known_bad_version"
+    );
+    assert_eq!(
+        std::fs::read(&target_binary).unwrap(),
+        probationary_bytes,
+        "target_binary must remain untouched while no newer release is installed"
+    );
+
+    // Non-vacuity proof: one real crash post-stop ("1") against the exact same
+    // state immediately hits 3/3 and rolls target_binary back to known_good_binary.
+    let crash_out = run_post_stop("1");
+    let crash_stderr = String::from_utf8_lossy(&crash_out.stderr);
+    assert_eq!(
+        crash_out.status.code(),
+        Some(0),
+        "real crash post-stop must trigger 3/3 rollback and exit 0; stderr:\n{crash_stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&target_binary).unwrap(),
+        known_good_bytes,
+        "real crash post-stop must restore known_good_binary over target_binary"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&known_bad_path).unwrap().trim(),
+        current_version,
+        "real crash post-stop must pin current_version in known_bad_version"
+    );
+    assert!(
+        !probation_path.exists(),
+        "rollback must remove update_probation.json"
+    );
+}
+
+/// #6877 + #6664: `FREENET_POST_STOP_EXIT_CODE=""` (`PostStopEnv::SupervisedNoCrash`)
+/// must stay distinct from `PostStopEnv::Unset`:
+/// - When `FREENET_POST_STOP_EXIT_CODE=""` is present in the environment,
+///   `post_stop_status_present()` is true so `freenet update --quiet` honours
+///   `auto_update_opt_out.json` (`--disable-auto-update`) and refuses before
+///   reaching the GitHub release probe.
+/// - When `FREENET_POST_STOP_EXIT_CODE` is unset (manual / tray check),
+///   `freenet update --quiet` bypasses the supervised opt-out record and reaches
+///   the GitHub release probe (`Update check deferred`).
+#[test]
+fn supervised_no_crash_post_stop_honours_opt_out_unlike_unset() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join(".local/state/freenet");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_secs();
+    std::fs::write(
+        state_dir.join("github_ratelimit_cooldown"),
+        (now_unix + 600).to_string(),
+    )
+    .unwrap();
+
+    let canon_bin = std::fs::canonicalize(freenet_bin()).expect("canonicalize freenet_bin");
+    std::fs::write(
+        state_dir.join("auto_update_opt_out.json"),
+        serde_json::json!({ "exes": [canon_bin] }).to_string(),
+    )
+    .unwrap();
+
+    let run_update = |post_stop: Option<&str>| -> Output {
+        let mut cmd = Command::new(freenet_bin());
+        cmd.args(["update", "--quiet"])
+            // The asserted "Update check deferred" line is a warn! event, and
+            // CI runs the suite with RUST_LOG=error, which would hide it.
+            .env("RUST_LOG", "warn")
+            .env("HOME", tmp.path())
+            .env("FREENET_TELEMETRY_ENABLED", "false")
+            .env("HTTPS_PROXY", "http://127.0.0.1:9")
+            .env("https_proxy", "http://127.0.0.1:9")
+            .env("HTTP_PROXY", "http://127.0.0.1:9")
+            .env("http_proxy", "http://127.0.0.1:9")
+            .env("ALL_PROXY", "http://127.0.0.1:9")
+            .env("all_proxy", "http://127.0.0.1:9")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env_remove("STATE_DIRECTORY")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME");
+        match post_stop {
+            Some(val) => {
+                cmd.env("FREENET_POST_STOP_EXIT_CODE", val);
+            }
+            None => {
+                cmd.env_remove("FREENET_POST_STOP_EXIT_CODE");
+            }
+        }
+        run_with_timeout(&mut cmd, CHILD_EXIT_TIMEOUT, "freenet update --quiet")
+    };
+
+    // SupervisedNoCrash ("") must honour --disable-auto-update opt-out.
+    let supervised = run_update(Some(""));
+    let sup_stderr = String::from_utf8_lossy(&supervised.stderr);
+    assert_eq!(
+        supervised.status.code(),
+        Some(EXIT_CODE_ALREADY_UP_TO_DATE),
+        "empty post-stop update check must exit {EXIT_CODE_ALREADY_UP_TO_DATE} on opt-out; stderr:\n{sup_stderr}"
+    );
+    assert!(
+        sup_stderr.contains("auto-update is disabled"),
+        "empty post-stop update check must refuse when opted out; stderr:\n{sup_stderr}"
+    );
+    assert!(
+        !sup_stderr.contains("Update check deferred"),
+        "opted-out supervised run must stop before GitHub probe; stderr:\n{sup_stderr}"
+    );
+
+    // Unset (manual / tray run) against the exact same HOME bypasses opt-out
+    // and reaches the GitHub probe (unless this binary itself is GIT_DIRTY, in
+    // which case the dirty-build gate refuses before probing GitHub).
+    let ver_out = Command::new(freenet_bin())
+        .arg("--version")
+        .output()
+        .unwrap();
+    let is_dirty = String::from_utf8_lossy(&ver_out.stdout).contains("-dirty)");
+    if !is_dirty {
+        let manual = run_update(None);
+        let man_stderr = String::from_utf8_lossy(&manual.stderr);
+        assert_eq!(
+            manual.status.code(),
+            Some(EXIT_CODE_ALREADY_UP_TO_DATE),
+            "unset post-stop update check must reach cooldown deferral; stderr:\n{man_stderr}"
+        );
+        assert!(
+            man_stderr.contains("Update check deferred"),
+            "unset post-stop update check must bypass supervised opt-out and reach GitHub probe; stderr:\n{man_stderr}"
+        );
+    }
+}
