@@ -241,9 +241,10 @@ ondisk_version() {{
     version_line "{binary}"
 }}
 
-# Enumerate PIDs of `freenet network` processes owned by the current user.
+# Enumerate PIDs of `freenet network` / `freenet-bin network` processes owned
+# by the current user (#6097).
 holder_pids() {{
-    pgrep -f -u "$(id -u)" "freenet network" 2>/dev/null
+    pgrep -f -u "$(id -u)" '(^|/)freenet(-bin)? network($|[[:space:]])' 2>/dev/null
 }}
 
 # Resolve a PID's executable path on macOS. `ps -o command=` yields the full
@@ -256,7 +257,85 @@ holder_pids() {{
 # is gone. (If the holder's argv ever stops ending in ` network` this yields the
 # full command line, which still drives the version comparison correctly.)
 holder_exe() {{
-    ps -o command= -p "$1" 2>/dev/null | sed 's/ network$//'
+    ps -ww -o command= -p "$1" 2>/dev/null | sed 's/ network$//'
+}}
+
+# Return 0 if PID's `ps -ww -o comm=` basename is `freenet` or `freenet-bin`.
+# `-ww` prevents BSD `ps` from truncating long macOS bundle or AppTranslocation
+# paths when stdin is /dev/null under launchd. Per macOS `ps(1)`, BSD `comm=`
+# outputs the command path / argv[0] (unlike Linux procps's 15-byte task name),
+# rejecting shell wrappers and search tools whose executable basename is not
+# `freenet` or `freenet-bin`. Handles both full paths (including spaces in
+# directories) and bare basenames.
+# Known macOS limitation: launchd is PID 1, so a custom same-user LaunchAgent
+# running `freenet network` directly without CLI flags (configured solely via
+# plist EnvironmentVariables) also has PPID==1; still strictly safer than pkill.
+is_freenet_comm() {{
+    local comm base
+    comm="$(ps -ww -o comm= -p "$1" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    base="${{comm##*/}}"
+    [ "$base" = "freenet" ] || [ "$base" = "freenet-bin" ]
+}}
+
+# Return 0 if PID is a zombie (`Z*` in `ps -o stat=`), 1 otherwise.
+pid_is_zombie() {{
+    case "$(ps -o stat= -p "$1" 2>/dev/null | tr -d '[:space:]')" in
+        Z*) return 0 ;;
+        *) return 1 ;;
+    esac
+}}
+
+# Return 0 if the command line specifies a custom instance flag (`--ws-api-port`,
+# `--config-dir`, or `--data-dir`) on token boundaries, matching the Rust reaper.
+has_custom_instance_flag() {{
+    case " $1 " in
+        *" --ws-api-port "*|*" --ws-api-port="*|*" --config-dir "*|*" --config-dir="*|*" --data-dir "*|*" --data-dir="*)
+            return 0 ;;
+        *) return 1 ;;
+    esac
+}}
+
+# Read the locale-invariant process start timestamp (`lstart`) for PID reuse checks.
+pid_lstart() {{
+    LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}}
+
+# Return 0 if PID is a live, non-zombie, same-UID, PPID==1 default-instance
+# `freenet`/`freenet-bin network` orphan. When $3 (expected_lstart) is non-empty,
+# also requires `pid_lstart` to match so a recycled PID is never signaled.
+is_verified_orphan_pid() {{
+    local pid="$1" my_uid="$2" expected_lstart="$3" cur_uid cur_ppid cur_args cur_lstart
+    cur_uid="$(ps -o uid= -p "$pid" 2>/dev/null | tr -d '[:space:]')"
+    [ "$cur_uid" = "$my_uid" ] || return 1
+    cur_ppid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d '[:space:]')"
+    [ "$cur_ppid" = "1" ] || return 1
+    is_freenet_comm "$pid" || return 1
+    pid_is_zombie "$pid" && return 1
+    cur_args="$(ps -ww -o command= -p "$pid" 2>/dev/null)"
+    [ -n "$cur_args" ] || return 1
+    printf '%s\n' "$cur_args" | grep -qE '(^|/)freenet(-bin)? network($|[[:space:]])' || return 1
+    has_custom_instance_flag "$cur_args" && return 1
+    if [ -n "$expected_lstart" ]; then
+        cur_lstart="$(pid_lstart "$pid")"
+        [ "$cur_lstart" = "$expected_lstart" ] || return 1
+    fi
+    return 0
+}}
+
+# Record a PID in the QUIC breaker deliberate-stop note before signaling it, so
+# the next node start does not misread an intentional orphan reap as a QUIC
+# crash (#5940, #6097). Best effort, atomic rename, bounded to 32 PIDs.
+# Note format: newline-separated numeric PIDs (Rust's `record_deliberate_stop`
+# writes `lines.join("\n")` without a trailing newline, so we always insert a
+# newline after reading any existing file before appending).
+record_quic_stop_note() {{
+    local note_dir="$HOME/Library/Logs/freenet"
+    local note="$note_dir/{quic_stop_note_file}"
+    local tmp="$note.tmp.$$"
+    mkdir -p "$note_dir" 2>/dev/null || return 0
+    {{ if [ -s "$note" ]; then cat "$note" 2>/dev/null; printf '\n'; fi; printf '%s\n' "$1"; }} \
+        | grep -E '^[0-9]+$' | tail -n 32 > "$tmp" 2>/dev/null \
+        && mv -f "$tmp" "$note" 2>/dev/null || rm -f "$tmp" 2>/dev/null
 }}
 
 # Stale-orphan self-heal for exit 43.
@@ -286,11 +365,16 @@ holder_exe() {{
 # Kill is SIGTERM, then SIGKILL (the original incident's orphan ignored SIGTERM
 # for >11s). Returns 0 = killed a stale orphan, relaunch; 1 = defer.
 heal_stale_orphan_or_defer() {{
-    local ondisk pid exe holder_ver ppid version_mismatch killed=1
+    local my_uid ondisk pid exe holder_ver ppid cur_args lstart version_mismatch killed=1
+    my_uid="$(id -u 2>/dev/null)" || return 1
+    [ -n "$my_uid" ] || return 1
     ondisk="$(ondisk_version)"
     for pid in $(holder_pids); do
         # Never touch our own child (the instance we just ran in this loop).
         [ "$pid" = "$WRAPPER_CHILD_PID" ] && continue
+        is_freenet_comm "$pid" || continue
+        cur_args="$(ps -ww -o command= -p "$pid" 2>/dev/null)"
+        has_custom_instance_flag "$cur_args" && continue
         ppid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
         exe="$(holder_exe "$pid")"
         holder_ver=""
@@ -304,15 +388,21 @@ heal_stale_orphan_or_defer() {{
             version_mismatch=0
         fi
         if [ "$ppid" = "1" ] && {{ [ "$version_mismatch" = "0" ] || [ -z "$holder_ver" ]; }}; then
+            # Capture `lstart` before re-verifying full orphan identity after the
+            # potentially multi-second version probe to close the TOCTOU window.
+            lstart="$(pid_lstart "$pid")"
+            is_verified_orphan_pid "$pid" "$my_uid" "" || continue
+            record_quic_stop_note "$pid"
             log_event "Exit 43: port holder PID $pid is a STALE orphan (holder='$holder_ver' ondisk='$ondisk' ppid=$ppid). Killing and relaunching."
             kill -TERM "$pid" 2>/dev/null || true
-            # Wait up to ~12s for graceful exit, then escalate to SIGKILL.
+            # Wait up to ~12s for graceful exit, then escalate to SIGKILL only if
+            # full identity and non-empty `lstart` still match (fail safe against PID reuse).
             local waited=0
-            while kill -0 "$pid" 2>/dev/null && [ $waited -lt 12 ]; do
+            while kill -0 "$pid" 2>/dev/null && ! pid_is_zombie "$pid" && [ $waited -lt 12 ]; do
                 sleep 1
                 waited=$((waited + 1))
             done
-            if kill -0 "$pid" 2>/dev/null; then
+            if kill -0 "$pid" 2>/dev/null && [ -n "$lstart" ] && is_verified_orphan_pid "$pid" "$my_uid" "$lstart"; then
                 log_event "Exit 43: stale orphan PID $pid ignored SIGTERM after ${{waited}}s, sending SIGKILL"
                 kill -KILL "$pid" 2>/dev/null || true
                 sleep 1
@@ -325,12 +415,88 @@ heal_stale_orphan_or_defer() {{
     return $killed
 }}
 
+# Reap orphaned `freenet network` / `freenet-bin network` processes owned by the
+# current user (#6097). Only targets init-adopted orphans (PPID==1) verified by
+# executable basename (`freenet` or `freenet-bin`) and command line, excluding
+# custom `--ws-api-port` / `--config-dir` / `--data-dir` instances. Records each
+# PID in the QUIC breaker stop note, sends SIGTERM, waits up to 12s, re-verifies
+# UID, PPID==1, comm, command, and process start time (`lstart`) before
+# escalating to SIGKILL, then waits up to 2s for port release. Returns 0 if at
+# least one orphan was signaled, 1 otherwise.
+reap_orphan_nodes() {{
+    local my_uid pid lstart expected_lstart victims="" survivors="" alive waited kw
+    my_uid="$(id -u 2>/dev/null)" || return 1
+    [ -n "$my_uid" ] || return 1
+
+    for pid in $(holder_pids); do
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        [ "$pid" = "$$" ] && continue
+        [ "$pid" = "1" ] && continue
+        [ -n "$WRAPPER_CHILD_PID" ] && [ "$pid" = "$WRAPPER_CHILD_PID" ] && continue
+        # Capture `lstart` before identity verification so a recycled PID
+        # between the two calls mismatches on the pre-SIGKILL re-check.
+        lstart="$(pid_lstart "$pid")"
+        is_verified_orphan_pid "$pid" "$my_uid" "" || continue
+        record_quic_stop_note "$pid"
+        log_event "Reaping orphaned freenet node PID $pid (PPID=1)"
+        if kill -TERM "$pid" 2>/dev/null; then
+            eval "victim_lstart_${{pid}}=\$lstart"
+            victims="$victims $pid"
+        fi
+    done
+
+    [ -n "$victims" ] || return 1
+
+    waited=0
+    while [ "$waited" -lt 12 ]; do
+        alive=""
+        for pid in $victims; do
+            eval "expected_lstart=\$victim_lstart_${{pid}}"
+            if kill -0 "$pid" 2>/dev/null && is_verified_orphan_pid "$pid" "$my_uid" "$expected_lstart"; then
+                alive="$alive $pid"
+            fi
+        done
+        [ -n "$alive" ] || return 0
+        victims="$alive"
+        sleep 1
+        waited=$((waited + 1))
+    done
+
+    for pid in $victims; do
+        eval "expected_lstart=\$victim_lstart_${{pid}}"
+        if [ -n "$expected_lstart" ] && kill -0 "$pid" 2>/dev/null && is_verified_orphan_pid "$pid" "$my_uid" "$expected_lstart"; then
+            log_event "Orphaned freenet node PID $pid ignored SIGTERM after ${{waited}}s, sending SIGKILL"
+            if kill -KILL "$pid" 2>/dev/null; then
+                survivors="$survivors $pid"
+            fi
+        fi
+    done
+
+    if [ -n "$survivors" ]; then
+        kw=0
+        while [ "$kw" -lt 2 ]; do
+            alive=""
+            for pid in $survivors; do
+                eval "expected_lstart=\$victim_lstart_${{pid}}"
+                if kill -0 "$pid" 2>/dev/null && is_verified_orphan_pid "$pid" "$my_uid" "$expected_lstart"; then
+                    alive="$alive $pid"
+                fi
+            done
+            [ -n "$alive" ] || break
+            survivors="$alive"
+            sleep 1
+            kw=$((kw + 1))
+        done
+    fi
+    return 0
+}}
+
 # Kill any stale freenet network processes before starting.
 # This handles the case where a previous launch daemon restart left a child
 # process still holding the port (e.g. port 7509).
-# Scoped to the current user to avoid killing processes owned by other users.
-if pkill -f -u "$(id -u)" "freenet network" 2>/dev/null; then
-    log_event "Killed stale freenet network process(es) on startup"
+# Only targets PPID==1 orphans verified by executable basename, scoped to the current user.
+if reap_orphan_nodes; then
+    log_event "Reaped orphaned freenet network process(es) on startup"
     sleep 2
 fi
 
@@ -443,13 +609,13 @@ while true; do
         if grep -q "already in use" "$HOME/Library/Logs/freenet/freenet.error.log.last" 2>/dev/null; then
             PORT_CONFLICT_KILLS=$((PORT_CONFLICT_KILLS + 1))
             if [ $PORT_CONFLICT_KILLS -le $MAX_PORT_CONFLICT_KILLS ]; then
-                log_event "Port conflict detected (attempt $PORT_CONFLICT_KILLS/$MAX_PORT_CONFLICT_KILLS) — killing stale freenet process and retrying..."
-                pkill -f -u "$(id -u)" "freenet network" 2>/dev/null || true
+                log_event "Port conflict detected (attempt $PORT_CONFLICT_KILLS/$MAX_PORT_CONFLICT_KILLS) — reaping orphaned freenet process and retrying..."
+                reap_orphan_nodes || true
                 sleep 2
                 BACKOFF=10
                 continue
             else
-                log_event "Port conflict persists after $MAX_PORT_CONFLICT_KILLS kill attempts. Manual intervention may be required ('pkill freenet'). Backing off..."
+                log_event "Port conflict persists after $MAX_PORT_CONFLICT_KILLS reap attempts (another supervised or non-orphan process may hold the port). Manual intervention may be required ('freenet service doctor' or stop the other node). Backing off..."
             fi
         else
             # #4073 crash-loop rollback / self-heal: a genuine non-graceful crash
@@ -484,6 +650,7 @@ done
         fast_crash_marker = super::super::auto_update::SYSTEMD_FAST_CRASH_ENV_VAR,
         post_stop_env = super::super::rollback::POST_STOP_EXIT_CODE_ENV_VAR,
         already_up_to_date = super::super::update::EXIT_CODE_ALREADY_UP_TO_DATE,
+        quic_stop_note_file = freenet::QUIC_BREAKER_STOP_NOTE_FILE,
     )
 }
 
@@ -1157,6 +1324,20 @@ mod tests {
                 Some(1),
                 "stub pkill must be executable and exit 1"
             );
+            let pgrep_check = std::process::Command::new("bash")
+                .args(["-c", "command -v pgrep"])
+                .env("PATH", &test_path)
+                .env_remove("BASH_ENV")
+                .output()
+                .expect("check stub pgrep resolution");
+            let resolved_pgrep = String::from_utf8_lossy(&pgrep_check.stdout)
+                .trim()
+                .to_string();
+            assert_eq!(
+                resolved_pgrep,
+                self.bin_dir.join("pgrep").to_string_lossy(),
+                "stub pgrep must shadow host pgrep (is TMPDIR mounted noexec?)"
+            );
 
             std::process::Command::new("bash")
                 .arg(&self.wrapper_path)
@@ -1445,8 +1626,9 @@ mod tests {
             "expected non-Freenet port conflict log event: {events}"
         );
         assert!(
-            !events.contains("killing stale freenet process"),
-            "exit 47 must never run pkill against freenet: {events}"
+            !events.contains("killing stale freenet process")
+                && !events.contains("reaping orphaned freenet process"),
+            "exit 47 must never reap freenet: {events}"
         );
         assert!(
             events.contains("Giving up after 50 consecutive failures"),
@@ -1503,12 +1685,338 @@ mod tests {
         );
         let events = h.events();
         assert!(
-            !events.contains("killing stale freenet process"),
-            "older wrapper must NOT pkill freenet on new PortInUseError stderr: {events}"
+            !events.contains("killing stale freenet process")
+                && !events.contains("reaping orphaned freenet process"),
+            "older wrapper must NOT reap freenet on new PortInUseError stderr: {events}"
         );
         assert!(
             !events.contains("Post-crash update/rollback applied"),
             "older wrapper must NOT treat exit-47 post-stop update skip (EXIT_CODE_ALREADY_UP_TO_DATE) as an applied update: {events}"
+        );
+    }
+
+    #[test]
+    fn macos_wrapper_script_reaps_orphans_without_pkill_f_6097() {
+        let script = super::generate_wrapper_script(std::path::Path::new(
+            "/Applications/Freenet.app/Contents/MacOS/freenet-bin",
+        ));
+        assert!(
+            !script.contains("pkill -f"),
+            "wrapper must not use broad pkill -f (#6097): matches arbitrary processes and misses freenet-bin"
+        );
+        assert!(
+            script.contains("freenet(-bin)? network"),
+            "holder_pids must match both freenet and freenet-bin network (#6097)"
+        );
+        assert!(
+            script.contains("is_freenet_comm()"),
+            "wrapper must verify process comm basename is freenet or freenet-bin (#6097)"
+        );
+        assert!(
+            script.contains("record_quic_stop_note()"),
+            "wrapper must record QUIC breaker stop note before signaling orphans (#6097)"
+        );
+        assert!(
+            script.contains("reap_orphan_nodes()"),
+            "wrapper must define reap_orphan_nodes (#6097)"
+        );
+        assert!(
+            script.contains("if reap_orphan_nodes; then"),
+            "wrapper startup path must call reap_orphan_nodes (#6097)"
+        );
+        assert!(
+            script.contains("reap_orphan_nodes || true"),
+            "wrapper port-conflict path must call reap_orphan_nodes (#6097)"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn macos_wrapper_holder_pids_regex_matches_expected_commands_6097() {
+        let script = super::generate_wrapper_script(std::path::Path::new(
+            "/Applications/Freenet.app/Contents/MacOS/freenet-bin",
+        ));
+        // Extract the exact regex passed to `pgrep -f` in `holder_pids()`.
+        let start = script
+            .find("holder_pids() {")
+            .expect("wrapper must define holder_pids");
+        let end = script[start..]
+            .find("\n}")
+            .map(|rel| start + rel)
+            .expect("holder_pids must close");
+        let body = &script[start..end];
+        let pattern_prefix = "pgrep -f -u \"$(id -u)\" '";
+        let pat_start = body
+            .find(pattern_prefix)
+            .expect("holder_pids must invoke pgrep -f -u \"$(id -u)\" '...'")
+            + pattern_prefix.len();
+        let pat_end = body[pat_start..]
+            .find('\'')
+            .map(|rel| pat_start + rel)
+            .expect("holder_pids regex must end with single quote");
+        let regex = &body[pat_start..pat_end];
+
+        let grep_matches = |line: &str| -> bool {
+            let mut child = std::process::Command::new("grep")
+                .args(["-qE", regex])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn grep -qE");
+            {
+                use std::io::Write;
+                let stdin = child.stdin.as_mut().unwrap();
+                writeln!(stdin, "{line}").unwrap();
+            }
+            child.wait().unwrap().success()
+        };
+
+        for should_match in [
+            "freenet network",
+            "/usr/local/bin/freenet network",
+            "/Applications/Freenet.app/Contents/MacOS/freenet-bin network",
+            "/Users/Jane Doe/Freenet.app/Contents/MacOS/freenet-bin network --foo bar",
+        ] {
+            assert!(
+                grep_matches(should_match),
+                "holder_pids regex `{regex}` must match `{should_match}`"
+            );
+        }
+        for should_not_match in [
+            "/usr/local/bin/freenet-helper network",
+            "/usr/local/bin/freenet network-tools",
+            "/usr/local/bin/freenet service run-wrapper",
+            "/usr/local/bin/myfreenet network",
+        ] {
+            assert!(
+                !grep_matches(should_not_match),
+                "holder_pids regex `{regex}` must NOT match `{should_not_match}`"
+            );
+        }
+
+        // Also validate the regex is accepted by the real `pgrep -f` binary on
+        // this host (exit 0 = match, exit 1 = no match; exit 2 = syntax error).
+        let pgrep_out = std::process::Command::new("pgrep")
+            .args(["-f", regex])
+            .output()
+            .expect("run real pgrep -f");
+        assert!(
+            matches!(pgrep_out.status.code(), Some(0 | 1)),
+            "real pgrep -f rejected regex `{regex}`: status={:?} stderr={}",
+            pgrep_out.status,
+            String::from_utf8_lossy(&pgrep_out.stderr)
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn macos_wrapper_reap_orphan_nodes_behavior_6097() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let log_dir = home.join("Library/Logs/freenet");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        // Pre-seed the QUIC breaker stop note WITHOUT a trailing newline,
+        // matching Rust's `record_deliberate_stop` (`lines.join("\n")`).
+        // Regression test: shell `cat "$note"` without an intervening newline
+        // previously glued the last existing PID to the newly appended PID.
+        let note_path = log_dir.join(freenet::QUIC_BREAKER_STOP_NOTE_FILE);
+        std::fs::write(&note_path, "4001\n4002").unwrap();
+
+        let write_exe = |path: &std::path::Path, body: &str| {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let fake_bin = dir.path().join("freenet-bin");
+        write_exe(&fake_bin, "#!/bin/sh\nexit 0\n");
+
+        let script = super::generate_wrapper_script(&fake_bin);
+        let start = script
+            .find("version_line() {")
+            .expect("wrapper must define version_line");
+        let end = script
+            .find("# Kill any stale freenet network processes before starting.")
+            .expect("wrapper must contain startup reap header");
+        let helpers = &script[start..end];
+
+        let signals_log = dir.path().join("signals.log");
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        // Mock harness (executed under `sh` / dash on Linux CI, which is
+        // stricter than macOS `#!/bin/bash`):
+        // - PID 5001: PPID=1, comm=.../freenet-bin, dies on SIGTERM -> TERM only
+        // - PID 5002: PPID=1, comm=.../freenet-bin, ignores SIGTERM -> TERM + KILL
+        // - PID 5003: PPID=1, comm=freenet, PID reused by python3 after SIGTERM -> TERM only
+        // - PID 5004: PPID=4242 (user shell), comm=freenet-bin -> SPARED
+        // - PID 5005: PPID=1, comm=/bin/sh (shell mentioning freenet network) -> SPARED
+        // - PID 5006: PPID=1, comm=freenet, args have --ws-api-port 7530 -> SPARED
+        // - PID 5007: PPID=1, comm=.../freenet-bin, PID reused by a NEW freenet-bin
+        //             with a different `lstart` after SIGTERM -> TERM only (no KILL!)
+        // - PID 5008: PPID=1, comm=freenet, args have --data-dir=/tmp/hosted -> SPARED
+        let harness = format!(
+            r#"#!/bin/sh
+HOME="{home}"
+WRAPPER_CHILD_PID=999999
+log_event() {{ :; }}
+sleep() {{ :; }}
+kill() {{
+  sig=""
+  case "$1" in -*) sig="$1"; shift;; esac
+  pid="$1"
+  case "$sig" in
+    -0)
+      [ -f "{state}/dead.$pid" ] && return 1
+      return 0
+      ;;
+    -TERM|-15)
+      echo "TERM $pid" >> "{signals}"
+      if [ "$pid" = "5001" ]; then
+        : > "{state}/dead.$pid"
+      elif [ "$pid" = "5003" ] || [ "$pid" = "5007" ]; then
+        : > "{state}/reused.$pid"
+      fi
+      return 0
+      ;;
+    -KILL|-9)
+      echo "KILL $pid" >> "{signals}"
+      : > "{state}/dead.$pid"
+      return 0
+      ;;
+    *) return 0 ;;
+  esac
+}}
+{helpers}
+reap_orphan_nodes
+echo "RC=$?"
+"#,
+            home = home.display(),
+            state = state_dir.display(),
+            signals = signals_log.display(),
+        );
+        let harness_path = dir.path().join("reap_harness.sh");
+        write_exe(&harness_path, &harness);
+
+        write_exe(&bin_dir.join("id"), "#!/bin/sh\necho 501\n");
+        write_exe(
+            &bin_dir.join("pgrep"),
+            "#!/bin/sh\nprintf '5001\\n5002\\n5003\\n5004\\n5005\\n5006\\n5007\\n5008\\n'\n",
+        );
+        write_exe(
+            &bin_dir.join("ps"),
+            &format!(
+                r#"#!/bin/sh
+field=""
+pid=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then field="$a"; prev=""; continue; fi
+  if [ "$prev" = "-p" ]; then pid="$a"; prev=""; continue; fi
+  case "$a" in -o|-p) prev="$a" ;; esac
+done
+[ -f "{state}/dead.$pid" ] && exit 1
+case "$field" in
+  uid=) echo "501" ;;
+  ppid=)
+    case "$pid" in
+      5004) echo "4242" ;;
+      *) echo "1" ;;
+    esac
+    ;;
+  stat=) echo "S" ;;
+  lstart=)
+    if [ "$pid" = "5007" ] && [ -f "{state}/reused.5007" ]; then
+      echo "Mon Dec 21 12:05:00 2026"
+    else
+      echo "Mon Dec 21 12:00:00 2026"
+    fi
+    ;;
+  comm=)
+    if [ "$pid" = "5003" ] && [ -f "{state}/reused.5003" ]; then
+      echo "/usr/bin/python3"
+    else
+      case "$pid" in
+        5001|5002|5004|5007) echo "/Applications/Freenet.app/Contents/MacOS/freenet-bin" ;;
+        5003|5006|5008) echo "freenet" ;;
+        5005) echo "/bin/sh" ;;
+      esac
+    fi
+    ;;
+  command=)
+    case "$pid" in
+      5001|5002|5004|5007) echo "/Applications/Freenet.app/Contents/MacOS/freenet-bin network" ;;
+      5003) echo "/usr/local/bin/freenet network" ;;
+      5005) echo "/bin/sh -c 'echo freenet network'" ;;
+      5006) echo "/usr/local/bin/freenet network --ws-api-port 7530" ;;
+      5008) echo "/usr/local/bin/freenet network --data-dir=/tmp/hosted" ;;
+    esac
+    ;;
+esac
+"#,
+                state = state_dir.display(),
+            ),
+        );
+
+        let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+        let test_path = format!("{}:{sys_path}", bin_dir.display());
+        let out = std::process::Command::new("sh")
+            .arg(&harness_path)
+            .env("PATH", test_path)
+            .output()
+            .expect("run reap harness");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let signals = std::fs::read_to_string(&signals_log).unwrap_or_default();
+
+        assert!(
+            stdout.contains("RC=0"),
+            "expected reap_orphan_nodes RC=0; stdout={stdout} stderr={stderr} signals={signals}"
+        );
+        let sig_lines: Vec<&str> = signals.lines().collect();
+        assert!(sig_lines.contains(&"TERM 5001"), "5001 TERM: {sig_lines:?}");
+        assert!(
+            !sig_lines.contains(&"KILL 5001"),
+            "5001 no KILL: {sig_lines:?}"
+        );
+        assert!(sig_lines.contains(&"TERM 5002"), "5002 TERM: {sig_lines:?}");
+        assert!(sig_lines.contains(&"KILL 5002"), "5002 KILL: {sig_lines:?}");
+        assert!(sig_lines.contains(&"TERM 5003"), "5003 TERM: {sig_lines:?}");
+        assert!(
+            !sig_lines.contains(&"KILL 5003"),
+            "5003 reused no KILL: {sig_lines:?}"
+        );
+        assert!(sig_lines.contains(&"TERM 5007"), "5007 TERM: {sig_lines:?}");
+        assert!(
+            !sig_lines.contains(&"KILL 5007"),
+            "5007 PID reused with new lstart must NOT get KILL: {sig_lines:?}"
+        );
+        assert!(
+            !signals.contains("5004"),
+            "user-supervised 5004 spared: {sig_lines:?}"
+        );
+        assert!(
+            !signals.contains("5005"),
+            "non-freenet comm 5005 spared: {sig_lines:?}"
+        );
+        assert!(
+            !signals.contains("5006"),
+            "custom --ws-api-port 5006 spared: {sig_lines:?}"
+        );
+        assert!(
+            !signals.contains("5008"),
+            "custom --data-dir= 5008 spared: {sig_lines:?}"
+        );
+
+        let stop_note = std::fs::read_to_string(&note_path).unwrap_or_default();
+        let noted: Vec<&str> = stop_note.lines().collect();
+        assert_eq!(
+            noted,
+            vec!["4001", "4002", "5001", "5002", "5003", "5007"],
+            "stop note must preserve prior Rust-written PIDs without concatenating onto the last line: {noted:?}"
         );
     }
 }

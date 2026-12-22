@@ -756,7 +756,7 @@ pub(super) fn run_wrapper(version: &str) -> Result<()> {
     //   - `open_log_file` notepad/open/xdg-open    (tray.rs)
     //   - `taskkill_pid` (nulls all three) and `list_freenet_processes`
     //     (`.output()` — fresh pipes, no stdin inherit), reached directly via
-    //     `kill_stale_freenet_processes` (called below) and via
+    //     `kill_stale_freenet_processes` (called in `run_wrapper_loop` after lock acquisition) and via
     //     `kill_freenet_service_processes` (the `update.rs` restart path)
     // Add any new child spawn in this module with null stdio by default.
     // See #3933 / #3934 and `.claude/rules/bug-prevention-patterns.md`
@@ -786,17 +786,16 @@ pub(super) fn run_wrapper(version: &str) -> Result<()> {
 
     // Wrapper single-instance guard (macOS + Windows). MUST run before
     // `kill_stale_freenet_processes` and before anything user-visible.
-    // The kill helper matches the CURRENTLY-RUNNING backend child of a
-    // live wrapper, not just stale orphans; if we were to kill_stale
-    // before the single-instance check, a second wrapper would happily
-    // murder the first wrapper's backend, then see a free port/process
-    // slot, then proceed to build a duplicate tray — or, on Windows,
-    // race a freshly spawned `freenet network` against the first
-    // wrapper's own respawn of its just-killed child, both reading and
-    // (pre-#5132-fix) non-atomically rewriting config.toml. The guard is
-    // immune to that race because it inspects wrapper-level state (a
-    // lockfile on macOS, a named kernel mutex on Windows, held by the
-    // first wrapper process) rather than backend state.
+    // On Windows, `taskkill` matches the CURRENTLY-RUNNING backend child of a
+    // live wrapper, not just stale orphans; if we were to kill_stale before
+    // the single-instance check, a second wrapper would kill the first
+    // wrapper's backend and race a freshly spawned `freenet network` against
+    // the first wrapper's own respawn, both reading and (pre-#5132-fix)
+    // non-atomically rewriting config.toml. On macOS/Unix the orphan reaper
+    // already restricts reaping to PPID==1 orphans (#6097), so keeping the
+    // lock first is defense-in-depth and prevents duplicate trays. The guard
+    // inspects wrapper-level state (a lockfile on macOS, a named kernel mutex
+    // on Windows, held by the first wrapper process) rather than backend state.
     //
     // macOS: phase-1 smoke test on 2026-04-22 reproduced a duplicate
     // tray whenever launchd's RunAtLoad fired while the user's open-
@@ -883,12 +882,6 @@ pub(super) fn run_wrapper(version: &str) -> Result<()> {
             None
         }
     };
-
-    // Kill stale freenet network processes from a previous wrapper instance.
-    // Runs AFTER the single-instance lock so we only ever kill orphans:
-    // any live peer wrapper holds the lock and would have blocked us
-    // above. Concurrent overlap cases exit silently before reaching here.
-    kill_stale_freenet_processes(&log_dir);
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
@@ -1290,20 +1283,16 @@ const NETWORK_PROBE_ADDR: &str = "freenet.org:443";
 /// the wrapper loop starts.
 fn wait_for_network_ready(
     log_dir: &Path,
-    #[cfg(any(target_os = "windows", target_os = "macos"))] action_rx: Option<
-        &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
-    >,
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))] _action_rx: Option<
-        &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
-    >,
+    #[cfg(any(target_os = "windows", target_os = "macos"))] tray_inbox: Option<TrayInbox<'_>>,
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))] _tray_inbox: Option<()>,
 ) -> bool {
     wait_for_network_ready_inner(
         log_dir,
         NETWORK_PROBE_ADDR,
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        action_rx,
+        tray_inbox,
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        _action_rx,
+        _tray_inbox,
     )
 }
 
@@ -1311,12 +1300,8 @@ fn wait_for_network_ready(
 pub(super) fn wait_for_network_ready_inner(
     log_dir: &Path,
     probe_addr: &str,
-    #[cfg(any(target_os = "windows", target_os = "macos"))] action_rx: Option<
-        &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
-    >,
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))] _action_rx: Option<
-        &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
-    >,
+    #[cfg(any(target_os = "windows", target_os = "macos"))] tray_inbox: Option<TrayInbox<'_>>,
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))] _tray_inbox: Option<()>,
 ) -> bool {
     use std::net::ToSocketAddrs;
 
@@ -1341,12 +1326,12 @@ pub(super) fn wait_for_network_ready_inner(
         let jittered = jitter_secs(NETWORK_READINESS_CHECK_INTERVAL_SECS);
         std::thread::sleep(std::time::Duration::from_secs(jittered.max(1)));
 
-        // Allow the user to quit via the tray during the network wait
+        // Allow the user to quit via the tray during the network wait while
+        // preserving non-Quit actions (Stop, Start, ViewLogs, etc.) in the
+        // shared pending buffer so they are honored before spawning (#6097).
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if let Some(rx) = action_rx {
-            if let Ok(super::super::tray::TrayAction::Quit) = rx.try_recv() {
-                return false;
-            }
+        if tray_inbox.is_some_and(tray_quit_requested) {
+            return false;
         }
 
         if probe_addr.to_socket_addrs().is_ok() {
@@ -1381,12 +1366,32 @@ fn run_wrapper_loop(
     let exe_path = std::env::current_exe().context("Failed to get current executable")?;
 
     let mut state = WrapperState::new();
+    // Non-Quit tray actions clicked while waiting on orphan reaping are
+    // buffered here so they are preserved across the reap wait (#6097).
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let pending_tray_actions = std::cell::RefCell::new(std::collections::VecDeque::<
+        super::super::tray::TrayAction,
+    >::new());
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let tray_inbox = tray.map(|(rx, _)| (rx, &pending_tray_actions));
+
+    // Reap stale orphaned `freenet network` / `freenet-bin network` processes
+    // from a previous wrapper instance. Runs AFTER the single-instance lock in
+    // `run_wrapper` (so any live peer wrapper already caused us to exit before
+    // spawning this loop) and inside this background thread so the tray UI
+    // stays responsive and `TrayAction::Quit` can interrupt the wait (#6097).
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    if !kill_stale_freenet_processes(log_dir, tray_inbox) {
+        return Ok(()); // User requested Quit during orphan reap wait
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    kill_stale_freenet_processes(log_dir, None);
 
     // On first launch, wait for network connectivity before spawning the node.
     // This prevents the node from starting in a degraded state when the wrapper
     // is auto-started at login before the network stack is ready (see #3716).
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    if !wait_for_network_ready(log_dir, tray.map(|(rx, _)| rx)) {
+    if !wait_for_network_ready(log_dir, tray_inbox) {
         return Ok(()); // User requested Quit during network wait
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -1414,6 +1419,41 @@ fn run_wrapper_loop(
     #[cfg(target_os = "macos")]
     let quic_stop_note = log_dir.join(freenet::QUIC_BREAKER_STOP_NOTE_FILE);
     loop {
+        // Honor any tray actions buffered during orphan reaping before spawning
+        // the node (so Quit exits immediately, Stop enters the stopped state
+        // even if preceded by Start/Restart, and redundant pre-spawn Restart is
+        // consumed without killing the freshly launched node).
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        let skip_spawn_for_stop = {
+            let plan = drain_pre_spawn_tray_actions(&mut pending_tray_actions.borrow_mut());
+            if plan.open_logs {
+                super::super::tray::open_log_file();
+            }
+            match plan.outcome {
+                PreSpawnTrayOutcome::Quit => return Ok(()),
+                PreSpawnTrayOutcome::Stop => true,
+                PreSpawnTrayOutcome::Proceed => false,
+            }
+        };
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let skip_spawn_for_stop = false;
+
+        if skip_spawn_for_stop {
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            if let Some((action_rx, status_tx)) = tray {
+                if !wait_while_stopped(
+                    log_dir,
+                    &exe_path,
+                    action_rx,
+                    &pending_tray_actions,
+                    status_tx,
+                ) {
+                    return Ok(());
+                }
+            }
+            continue;
+        }
+
         // Notify tray that we're starting
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if let Some((_, status_tx)) = tray {
@@ -1490,7 +1530,7 @@ fn run_wrapper_loop(
             // Process tray actions while child is running
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             if let Some((action_rx, status_tx)) = tray {
-                if let Ok(action) = action_rx.try_recv() {
+                if let Some(action) = next_tray_action(action_rx, &pending_tray_actions) {
                     match action {
                         super::super::tray::TrayAction::Quit => {
                             #[cfg(target_os = "macos")]
@@ -1627,71 +1667,14 @@ fn run_wrapper_loop(
         if exit_code == SENTINEL_STOP {
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             if let Some((action_rx, status_tx)) = tray {
-                status_tx.send(WrapperStatus::Stopped).ok();
-                loop {
-                    if let Ok(action) = action_rx.try_recv() {
-                        match action {
-                            super::super::tray::TrayAction::Start
-                            | super::super::tray::TrayAction::Restart => {
-                                log_wrapper_event(log_dir, "Start requested via tray");
-                                break; // exit stopped loop, outer loop will relaunch
-                            }
-                            super::super::tray::TrayAction::Quit => {
-                                return Ok(());
-                            }
-                            super::super::tray::TrayAction::ViewLogs => {
-                                super::super::tray::open_log_file();
-                            }
-                            super::super::tray::TrayAction::CheckUpdate => {
-                                // Allow checking for updates even while stopped
-                                status_tx.send(WrapperStatus::Updating).ok();
-                                // Manual tray check: not a crash, so no post-stop code.
-                                let result = spawn_update_command(&exe_path, log_dir, None);
-                                match result {
-                                    Ok(s) if s.success() => {
-                                        log_wrapper_event(
-                                            log_dir,
-                                            "Update installed while stopped, restarting wrapper...",
-                                        );
-                                        status_tx.send(WrapperStatus::UpdatedRestarting).ok();
-                                        if spawn_new_wrapper(&exe_path, log_dir) {
-                                            return Ok(());
-                                        }
-                                        // Spawn failed. Exit stopped state and
-                                        // relaunch child with the current wrapper.
-                                        break;
-                                    }
-                                    Ok(s)
-                                        if s.code()
-                                            == Some(
-                                                super::super::update::EXIT_CODE_BUNDLE_UPDATE_STAGED,
-                                            ) =>
-                                    {
-                                        log_wrapper_event(
-                                            log_dir,
-                                            "Bundle update staged while stopped; exiting for updater",
-                                        );
-                                        status_tx.send(WrapperStatus::UpdatedRestarting).ok();
-                                        return Ok(());
-                                    }
-                                    Ok(_) => {
-                                        log_wrapper_event(log_dir, "No update available");
-                                        status_tx.send(WrapperStatus::UpToDate).ok();
-                                    }
-                                    Err(e) => {
-                                        log_wrapper_event(
-                                            log_dir,
-                                            &format!("Update check failed: {e}"),
-                                        );
-                                    }
-                                }
-                            }
-                            // These actions are no-ops while the node is stopped.
-                            super::super::tray::TrayAction::OpenDashboard
-                            | super::super::tray::TrayAction::Stop => {}
-                        }
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(250));
+                if !wait_while_stopped(
+                    log_dir,
+                    &exe_path,
+                    action_rx,
+                    &pending_tray_actions,
+                    status_tx,
+                ) {
+                    return Ok(());
                 }
             }
             continue;
@@ -1939,12 +1922,24 @@ fn run_wrapper_loop(
                 log_wrapper_event(
                     log_dir,
                     &format!(
-                        "Port conflict detected (attempt {}/{WRAPPER_MAX_PORT_CONFLICT_KILLS}) — killing stale process and retrying...",
+                        "Port conflict detected (attempt {}/{WRAPPER_MAX_PORT_CONFLICT_KILLS}) — reaping orphaned process and retrying...",
                         state.port_conflict_kills,
                     ),
                 );
-                kill_stale_freenet_processes(log_dir);
-                std::thread::sleep(std::time::Duration::from_secs(2));
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                {
+                    if !kill_stale_freenet_processes(log_dir, tray_inbox) {
+                        return Ok(());
+                    }
+                    if !sleep_interruptible(std::time::Duration::from_secs(2), tray_inbox) {
+                        return Ok(());
+                    }
+                }
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                {
+                    kill_stale_freenet_processes(log_dir, None);
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
             }
             WrapperAction::BackoffAndRelaunch { secs } => {
                 if state.consecutive_failures >= WRAPPER_MAX_CONSECUTIVE_FAILURES {
@@ -2453,32 +2448,257 @@ fn cleanup_old_wrapper_logs(log_dir: &Path) {
     }
 }
 
-/// Kill stale `freenet network` processes from a previous wrapper instance.
-/// Called at wrapper startup and on port-conflict retry.
-pub(super) fn kill_stale_freenet_processes(log_dir: &Path) {
-    #[cfg(unix)]
-    {
-        // Scope to current user to avoid killing other users' processes on shared machines.
-        // Mirrors the macOS wrapper script: pkill -f -u "$(id -u)" "freenet network"
-        let uid = std::process::Command::new("id")
-            .arg("-u")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .unwrap_or_default();
-        let uid = uid.trim();
-        let status = std::process::Command::new("pkill")
-            .args(["-f", "-u", uid, "freenet network"])
-            .status();
-        if let Ok(s) = status {
-            if s.success() {
-                log_wrapper_event(
-                    log_dir,
-                    "Killed stale freenet network process(es) on startup",
-                );
-                std::thread::sleep(std::time::Duration::from_secs(2));
+/// Borrowed tray action channel plus a local buffer preserving non-Quit actions
+/// received during orphan reaping waits.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+pub(super) type TrayInbox<'a> = (
+    &'a std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
+    &'a std::cell::RefCell<std::collections::VecDeque<super::super::tray::TrayAction>>,
+);
+
+/// Decision produced by [`drain_pre_spawn_tray_actions`] from tray actions
+/// buffered while the wrapper waited on startup or port-conflict reaping.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreSpawnTrayOutcome {
+    Proceed,
+    Stop,
+    Quit,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PreSpawnTrayPlan {
+    pub(super) outcome: PreSpawnTrayOutcome,
+    pub(super) open_logs: bool,
+}
+
+/// Resolve buffered tray actions before spawning the node.
+///
+/// - `Quit` takes immediate precedence and exits the wrapper.
+/// - `Start` / `Restart` vs `Stop` are resolved in click order (last wins),
+///   dropping pre-spawn `Start`/`Restart` so a `[Start, Stop]` sequence stays
+///   stopped and a pre-spawn `Restart` does not immediately kill the freshly
+///   launched node.
+/// - `ViewLogs` is reported via `open_logs`.
+/// - `CheckUpdate` is preserved in FIFO order in `pending`.
+/// - `OpenDashboard` is preserved in `pending` when proceeding (so it opens
+///   once the node starts) and cleared when stopping.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+pub(super) fn drain_pre_spawn_tray_actions(
+    pending: &mut std::collections::VecDeque<super::super::tray::TrayAction>,
+) -> PreSpawnTrayPlan {
+    use super::super::tray::TrayAction;
+
+    let mut stop_requested = false;
+    let mut open_logs = false;
+    let mut open_dashboard = false;
+    let mut deferred = std::collections::VecDeque::new();
+
+    while let Some(action) = pending.pop_front() {
+        match action {
+            TrayAction::Quit => {
+                pending.clear();
+                return PreSpawnTrayPlan {
+                    outcome: PreSpawnTrayOutcome::Quit,
+                    open_logs: false,
+                };
+            }
+            TrayAction::Stop => {
+                stop_requested = true;
+                open_dashboard = false;
+            }
+            TrayAction::Start | TrayAction::Restart => {
+                stop_requested = false;
+            }
+            TrayAction::ViewLogs => {
+                open_logs = true;
+            }
+            TrayAction::OpenDashboard => {
+                open_dashboard = true;
+            }
+            TrayAction::CheckUpdate => {
+                deferred.push_back(TrayAction::CheckUpdate);
             }
         }
+    }
+
+    if !stop_requested && open_dashboard {
+        deferred.push_back(TrayAction::OpenDashboard);
+    }
+    *pending = deferred;
+
+    PreSpawnTrayPlan {
+        outcome: if stop_requested {
+            PreSpawnTrayOutcome::Stop
+        } else {
+            PreSpawnTrayOutcome::Proceed
+        },
+        open_logs,
+    }
+}
+
+/// Pop the next buffered tray action, or poll `rx` without treating a
+/// disconnected channel as Quit (a tray-less wrapper keeps running headless).
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+pub(super) fn next_tray_action(
+    rx: &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
+    pending: &std::cell::RefCell<std::collections::VecDeque<super::super::tray::TrayAction>>,
+) -> Option<super::super::tray::TrayAction> {
+    if let Some(action) = pending.borrow_mut().pop_front() {
+        return Some(action);
+    }
+    rx.try_recv().ok()
+}
+
+/// Wait in the tray-stopped state until Start/Restart (returns `true`) or
+/// Quit / staged bundle update / wrapper relaunch (returns `false`).
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn wait_while_stopped(
+    log_dir: &Path,
+    exe_path: &Path,
+    action_rx: &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
+    pending: &std::cell::RefCell<std::collections::VecDeque<super::super::tray::TrayAction>>,
+    status_tx: &std::sync::mpsc::Sender<super::super::tray::WrapperStatus>,
+) -> bool {
+    use super::super::tray::WrapperStatus;
+    let exe_path = exe_path.to_path_buf();
+    status_tx.send(WrapperStatus::Stopped).ok();
+    loop {
+        if let Some(action) = next_tray_action(action_rx, pending) {
+            match action {
+                super::super::tray::TrayAction::Start | super::super::tray::TrayAction::Restart => {
+                    log_wrapper_event(log_dir, "Start requested via tray");
+                    return true;
+                }
+                super::super::tray::TrayAction::Quit => {
+                    return false;
+                }
+                super::super::tray::TrayAction::ViewLogs => {
+                    super::super::tray::open_log_file();
+                }
+                super::super::tray::TrayAction::CheckUpdate => {
+                    status_tx.send(WrapperStatus::Updating).ok();
+                    let result = spawn_update_command(&exe_path, log_dir, None);
+                    match result {
+                        Ok(s) if s.success() => {
+                            log_wrapper_event(
+                                log_dir,
+                                "Update installed while stopped, restarting wrapper...",
+                            );
+                            status_tx.send(WrapperStatus::UpdatedRestarting).ok();
+                            if spawn_new_wrapper(&exe_path, log_dir) {
+                                return false;
+                            }
+                            return true;
+                        }
+                        Ok(s)
+                            if s.code()
+                                == Some(super::super::update::EXIT_CODE_BUNDLE_UPDATE_STAGED) =>
+                        {
+                            log_wrapper_event(
+                                log_dir,
+                                "Bundle update staged while stopped; exiting for updater",
+                            );
+                            status_tx.send(WrapperStatus::UpdatedRestarting).ok();
+                            return false;
+                        }
+                        Ok(_) => {
+                            log_wrapper_event(log_dir, "No update available");
+                            status_tx.send(WrapperStatus::UpToDate).ok();
+                        }
+                        Err(e) => {
+                            log_wrapper_event(log_dir, &format!("Update check failed: {e}"));
+                        }
+                    }
+                }
+                super::super::tray::TrayAction::OpenDashboard
+                | super::super::tray::TrayAction::Stop => {}
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+/// Check whether `TrayAction::Quit` arrived while preserving all other tray
+/// actions in `pending`.
+///
+/// A disconnected tray channel returns `false`: if tray startup fails,
+/// `tray.rs` drops `action_tx` so the wrapper continues running headless
+/// (rather than exiting 0 and causing launchd's `KeepAlive.SuccessfulExit=false`
+/// to leave the user with no node).
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+pub(super) fn tray_quit_requested((rx, pending): TrayInbox<'_>) -> bool {
+    if pending
+        .borrow()
+        .iter()
+        .any(|a| matches!(a, super::super::tray::TrayAction::Quit))
+    {
+        return true;
+    }
+    loop {
+        match rx.try_recv() {
+            Ok(super::super::tray::TrayAction::Quit) => return true,
+            Ok(other) => pending.borrow_mut().push_back(other),
+            Err(
+                std::sync::mpsc::TryRecvError::Empty | std::sync::mpsc::TryRecvError::Disconnected,
+            ) => return false,
+        }
+    }
+}
+
+/// Sleep for `duration` in 200ms slices, returning `false` immediately if the
+/// tray requests Quit (while preserving other tray actions in `pending`).
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+pub(super) fn sleep_interruptible(
+    duration: std::time::Duration,
+    tray_inbox: Option<TrayInbox<'_>>,
+) -> bool {
+    let step = std::time::Duration::from_millis(200);
+    let mut remaining = duration;
+    while !remaining.is_zero() {
+        if tray_inbox.is_some_and(tray_quit_requested) {
+            return false;
+        }
+        let nap = remaining.min(step);
+        std::thread::sleep(nap);
+        remaining = remaining.saturating_sub(nap);
+    }
+    !tray_inbox.is_some_and(tray_quit_requested)
+}
+
+/// Reap stale orphaned `freenet network` / `freenet-bin network` processes
+/// from a previous wrapper instance. Called at wrapper loop startup and on
+/// port-conflict retry (#6097).
+///
+/// Returns `true` to continue, or `false` if the user requested Quit via the
+/// tray while waiting for orphans to exit.
+pub(super) fn kill_stale_freenet_processes(
+    log_dir: &Path,
+    #[cfg(any(target_os = "windows", target_os = "macos"))] tray_inbox: Option<TrayInbox<'_>>,
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))] _tray_inbox: Option<()>,
+) -> bool {
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "macos")]
+        let should_abort = || tray_inbox.is_some_and(tray_quit_requested);
+        #[cfg(not(target_os = "macos"))]
+        let should_abort = || false;
+
+        let summary =
+            super::purge::reap_orphan_freenet_processes(log_dir, "wrapper", &should_abort);
+        if summary.aborted {
+            return false;
+        }
+        if summary.signaled > 0 && summary.escalated == 0 {
+            #[cfg(target_os = "macos")]
+            if !sleep_interruptible(std::time::Duration::from_secs(2), tray_inbox) {
+                return false;
+            }
+            #[cfg(not(target_os = "macos"))]
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        true
     }
 
     #[cfg(target_os = "windows")]
@@ -2489,7 +2709,9 @@ pub(super) fn kill_stale_freenet_processes(log_dir: &Path) {
                 log_dir,
                 "Killed stale freenet network process(es) on startup",
             );
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            sleep_interruptible(std::time::Duration::from_secs(2), tray_inbox)
+        } else {
+            true
         }
     }
 }
