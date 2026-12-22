@@ -586,7 +586,11 @@ while true; do
     "{binary}" network 2>"$HOME/Library/Logs/freenet/freenet.error.log.last" &
     WRAPPER_CHILD_PID=$!
     # A stop that arrived before the PID was known has not reached the node.
-    if [ "$STOP_REQUESTED" -eq 1 ]; then kill -TERM "$WRAPPER_CHILD_PID" 2>/dev/null || true; fi
+    # macOS bash 3.2 loses a TERM sent before the child has exec'd, so wait first.
+    if [ "$STOP_REQUESTED" -eq 1 ]; then
+        /bin/sleep 1
+        kill -TERM "$WRAPPER_CHILD_PID" 2>/dev/null || true
+    fi
     # `wait` is interrupted by the trapped TERM; re-wait so we collect the
     # child's real exit status after it finishes draining.
     wait $WRAPPER_CHILD_PID
@@ -2527,6 +2531,10 @@ EOF\n\
             port_conflicts_first: usize,
             // Send the wrapper a real SIGTERM partway through the drain grace.
             stop_during_wait: bool,
+            // Send SIGTERM just before the node launches, before its PID is known.
+            stop_at_launch: bool,
+            // Send SIGTERM while the wrapper is in an exit-43 backoff.
+            stop_in_backoff: bool,
         }
 
         let run_scenario = |sc: Exit43Scenario<'_>| {
@@ -2555,6 +2563,12 @@ if [ "$1" = "--version" ]; then
     exit 0
 elif [ "$1" = "network" ]; then
     echo run >> "$TEST_RUNS_LOG"
+    if [ "{stop_at_launch}" = "1" ]; then
+        i=0
+        while [ $i -lt 100 ]; do /bin/sleep 0.1; i=$((i + 1)); done
+        echo ran-out >> "$TEST_RUNS_LOG"
+        exit 0
+    fi
     if [ "$(wc -l < "$TEST_RUNS_LOG")" -le {conflicts} ]; then
         echo "Address already in use" >&2
         exit 1
@@ -2576,6 +2590,7 @@ exit 0
                 perpetual = if sc.perpetual_orphan { "1" } else { "0" },
                 state = state_dir.display(),
                 conflicts = sc.port_conflicts_first,
+                stop_at_launch = u8::from(sc.stop_at_launch),
             );
             write_exe(&fake_freenet, &fake_body);
 
@@ -2632,8 +2647,10 @@ esac
                 &bin_dir.join("sleep"),
                 &format!(
                     "#!/bin/sh\necho \"$1\" >> \"$TEST_SLEEPS_LOG\"\n\
-                     if [ {stop} = 1 ] && [ \"$(grep -cx 1 \"$TEST_SLEEPS_LOG\")\" = 5 ]; then kill -TERM \"$PPID\"; fi\n",
+                     if [ {stop} = 1 ] && [ \"$(grep -cx 1 \"$TEST_SLEEPS_LOG\")\" = 5 ]; then kill -TERM \"$PPID\"; fi\n\
+                     if [ {backoff} = 1 ] && [ \"$1\" -ge 10 ]; then /bin/sleep 1; kill -TERM \"$PPID\"; /bin/sleep 5; : > \"$TEST_SLEEPS_LOG.done\"; fi\n",
                     stop = u8::from(sc.stop_during_wait),
+                    backoff = u8::from(sc.stop_in_backoff),
                 ),
             );
             write_exe(
@@ -2644,6 +2661,7 @@ esac
                 &bin_dir.join("date"),
                 "#!/bin/sh\n\
                  if [ \"$1\" != \"+%s\" ]; then echo 1000; exit 0; fi\n\
+                 if [ -n \"${TEST_STOP_AT_LAUNCH:-}\" ]; then kill -TERM \"$TEST_WRAPPER_PID\"; fi\n\
                  now=$(cat \"$TEST_CLOCK_FILE\" 2>/dev/null || echo 1000)\n\
                  echo \"$now\"\n\
                  echo $((now + 1)) > \"$TEST_CLOCK_FILE\"\n",
@@ -2683,6 +2701,7 @@ kill() {{
     *) return 0 ;;
   esac
 }}
+export TEST_WRAPPER_PID=$$
 source "{wrapper}"
 "#,
                 ignore_term = if sc.ignore_term { "1" } else { "0" },
@@ -2707,6 +2726,10 @@ source "{wrapper}"
                 .env("TEST_RUNS_LOG", &runs_log)
                 .env("TEST_UPDATES_LOG", &updates_log)
                 .env_remove("BASH_ENV")
+                .env(
+                    "TEST_STOP_AT_LAUNCH",
+                    if sc.stop_at_launch { "1" } else { "" },
+                )
                 .env_remove(super::super::super::auto_update::SYSTEMD_FAST_CRASH_ENV_VAR)
                 .status()
                 .expect("run exit-43 scenario");
@@ -2722,6 +2745,11 @@ source "{wrapper}"
                 .into_iter()
                 .filter_map(|l| l.trim().parse::<u64>().ok())
                 .collect();
+
+            assert!(
+                !tmp.path().join("sleeps.log.done").exists(),
+                "a stop must interrupt the backoff instead of waiting it out"
+            );
 
             (
                 status,
@@ -2742,6 +2770,8 @@ source "{wrapper}"
             perpetual_orphan: false,
             port_conflicts_first: 0,
             stop_during_wait: false,
+            stop_at_launch: false,
+            stop_in_backoff: false,
         });
         assert!(st1.success(), "scenario 1 must exit cleanly after recovery");
         assert_eq!(
@@ -2769,6 +2799,8 @@ source "{wrapper}"
             perpetual_orphan: false,
             port_conflicts_first: 0,
             stop_during_wait: false,
+            stop_at_launch: false,
+            stop_in_backoff: false,
         });
         assert!(st2.success(), "scenario 2 must exit 0 cleanly");
         assert_eq!(
@@ -2791,6 +2823,8 @@ source "{wrapper}"
             perpetual_orphan: false,
             port_conflicts_first: 0,
             stop_during_wait: false,
+            stop_at_launch: false,
+            stop_in_backoff: false,
         });
         assert!(
             st3.success(),
@@ -2824,6 +2858,8 @@ source "{wrapper}"
             perpetual_orphan: false,
             port_conflicts_first: 0,
             stop_during_wait: false,
+            stop_at_launch: false,
+            stop_in_backoff: false,
         });
         assert!(st3b.success());
         assert_eq!(
@@ -2846,6 +2882,8 @@ source "{wrapper}"
             perpetual_orphan: true,
             port_conflicts_first: 0,
             stop_during_wait: false,
+            stop_at_launch: false,
+            stop_in_backoff: false,
         });
         assert!(
             st4.success(),
@@ -2877,6 +2915,8 @@ source "{wrapper}"
             perpetual_orphan: false,
             port_conflicts_first: 3,
             stop_during_wait: false,
+            stop_at_launch: false,
+            stop_in_backoff: false,
         });
         assert!(st5.success());
         assert_eq!(
@@ -2895,10 +2935,41 @@ source "{wrapper}"
             perpetual_orphan: false,
             port_conflicts_first: 0,
             stop_during_wait: true,
+            stop_at_launch: false,
+            stop_in_backoff: false,
         });
         assert!(st6.success(), "stop must exit 0: {events6:?}");
         assert_eq!(runs6.len(), 1, "no relaunch after stop: {events6:?}");
         assert_eq!(sigs6, vec!["TERM 5001"], "no SIGKILL after stop");
         assert_eq!(sleeps6.iter().filter(|&&s| s == 1).count(), 5);
+
+        // (7) SIGTERM before the node's PID is known must still reach the node.
+        let (st7, runs7, ..) = run_scenario(Exit43Scenario {
+            launchctl_body: "#!/bin/sh\nexit 1\n",
+            ignore_term: false,
+            perpetual_orphan: false,
+            port_conflicts_first: 0,
+            stop_during_wait: false,
+            stop_at_launch: true,
+            stop_in_backoff: false,
+        });
+        assert!(st7.success());
+        assert!(
+            !runs7.iter().any(|r| r == "ran-out"),
+            "node ran on unsignaled after a stop: {runs7:?}"
+        );
+
+        // (8) SIGTERM during the exit-43 backoff ends the wrapper at once.
+        let (st8, runs8, ..) = run_scenario(Exit43Scenario {
+            launchctl_body: "#!/bin/sh\nexit 1\n",
+            ignore_term: false,
+            perpetual_orphan: false,
+            port_conflicts_first: 0,
+            stop_during_wait: false,
+            stop_at_launch: false,
+            stop_in_backoff: true,
+        });
+        assert!(st8.success());
+        assert_eq!(runs8.len(), 1, "no relaunch after a stop in backoff");
     }
 }
