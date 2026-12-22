@@ -30,37 +30,69 @@ struct Sandbox {
     port: u16,
 }
 
-/// Serve `{"version":"test"}` to every connection, for the life of the test
-/// process.
-fn spawn_fake_node() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a stand-in node");
-    let port = listener.local_addr().expect("local addr").port();
+/// Serve `/v1/version` (optionally with `x-freenet-node: true`) to every
+/// connection, for the life of the test process.
+fn spawn_fake_node_on(listener: TcpListener, verified: bool) {
+    let response: &'static [u8] = if verified {
+        b"HTTP/1.1 200 OK\r\nx-freenet-node: true\r\ncontent-type: application/json\r\nContent-Length: 18\r\nconnection: close\r\n\r\n{\"version\":\"test\"}"
+    } else {
+        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nContent-Length: 18\r\nconnection: close\r\n\r\n{\"version\":\"test\"}"
+    };
     std::thread::spawn(move || {
         use std::io::{Read, Write};
         for conn in listener.incoming() {
             let Ok(mut conn) = conn else { continue };
             let mut buf = [0u8; 2048];
             drop(conn.read(&mut buf));
-            drop(conn.write_all(
-                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{\"version\":\"test\"}",
-            ));
+            drop(conn.write_all(response));
         }
     });
+}
+
+/// Serve `{"version":"test"}` on `127.0.0.1` to every connection, for the life
+/// of the test process.
+fn spawn_fake_node() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a stand-in node");
+    let port = listener.local_addr().expect("local addr").port();
+    spawn_fake_node_on(listener, false);
     port
+}
+
+/// Bind listeners on both `[::1]:port` and `127.0.0.1:port` sharing a port.
+/// Returns `None` if IPv6 loopback is unavailable on this host.
+fn bind_dual_loopback_pair() -> Option<(TcpListener, TcpListener, u16)> {
+    if TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_err() {
+        return None;
+    }
+    for _ in 0..16 {
+        let Ok(v6) = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)) else {
+            continue;
+        };
+        let Ok(port) = v6.local_addr().map(|a| a.port()) else {
+            continue;
+        };
+        if let Ok(v4) = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
+            return Some((v6, v4, port));
+        }
+    }
+    panic!("could not find a port free on both ::1 and 127.0.0.1");
 }
 
 impl Sandbox {
     fn new() -> Self {
+        let port = spawn_fake_node();
+        Self::with_config(port, &format!("ws-api-port = {port}\n"))
+    }
+
+    fn with_config(port: u16, config: &str) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
-        let port = spawn_fake_node();
-        let config = format!("ws-api-port = {port}\n");
         // Debug builds read `<temp>/freenet/config.toml`; release builds read
         // the platform config dir, which HOME / XDG_CONFIG_HOME redirect on
         // Unix. Write both.
         for dir in config_dirs(&root) {
             std::fs::create_dir_all(&dir).expect("config dir");
-            std::fs::write(dir.join("config.toml"), &config).expect("write config");
+            std::fs::write(dir.join("config.toml"), config).expect("write config");
         }
         Sandbox {
             _dir: dir,
@@ -344,4 +376,106 @@ fn windows_registered_command_line_resists_argument_injection() {
         .output()
         .expect("reg query");
     assert!(!gone.status.success(), "key still present after unregister");
+}
+
+#[test]
+fn ipv6_only_node_on_default_loopback_opens_ipv6_url() {
+    if !Sandbox::port_is_controllable() {
+        return;
+    }
+    let Ok(listener) = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)) else {
+        eprintln!("skipped: ::1 unavailable on this host");
+        return;
+    };
+    let port = listener.local_addr().expect("addr").port();
+    spawn_fake_node_on(listener, true);
+
+    let sb = Sandbox::with_config(port, &format!("ws-api-port = {port}\n"));
+    let out = sb.open(&format!("freenet://{RIVER}/a?b=c#d"));
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        stdout(&out),
+        format!("http://[::1]:{port}/v1/contract/web/{RIVER}/a?b=c#d")
+    );
+}
+
+#[test]
+fn ipv4_squatter_does_not_block_or_hijack_ipv6_node() {
+    if !Sandbox::port_is_controllable() {
+        return;
+    }
+    let Some((v6_http_squat, v4_http_squat, port_a)) = bind_dual_loopback_pair() else {
+        eprintln!("skipped: ::1 unavailable on this host");
+        return;
+    };
+    // Case 1: unrelated HTTP server holds 127.0.0.1 while Freenet is on [::1].
+    spawn_fake_node_on(v6_http_squat, true);
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for conn in v4_http_squat.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let mut buf = [0u8; 2048];
+            drop(conn.read(&mut buf));
+            drop(conn.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nconnection: close\r\n\r\n",
+            ));
+        }
+    });
+    let sb_a = Sandbox::with_config(port_a, &format!("ws-api-port = {port_a}\n"));
+    let out_a = sb_a.open(&format!("freenet://{RIVER}/"));
+    assert_eq!(out_a.status.code(), Some(0), "{out_a:?}");
+    assert_eq!(
+        stdout(&out_a),
+        format!("http://[::1]:{port_a}/v1/contract/web/{RIVER}/")
+    );
+
+    // Case 2: legacy /v1/version responder (e.g. ssh -L to older node) holds
+    // 127.0.0.1 while verified Freenet is on [::1] (default primary).
+    let Some((v6_verified, v4_legacy, port_b)) = bind_dual_loopback_pair() else {
+        return;
+    };
+    spawn_fake_node_on(v6_verified, true);
+    spawn_fake_node_on(v4_legacy, false);
+    let sb_b = Sandbox::with_config(port_b, &format!("ws-api-port = {port_b}\n"));
+    let out_b = sb_b.open(&format!("freenet://{RIVER}/"));
+    assert_eq!(out_b.status.code(), Some(0), "{out_b:?}");
+    assert_eq!(
+        stdout(&out_b),
+        format!("http://[::1]:{port_b}/v1/contract/web/{RIVER}/")
+    );
+}
+
+#[test]
+fn explicit_ws_api_address_prefers_configured_address() {
+    if !Sandbox::port_is_controllable() {
+        return;
+    }
+    let Some((v6, v4, port)) = bind_dual_loopback_pair() else {
+        eprintln!("skipped: ::1 unavailable on this host");
+        return;
+    };
+    spawn_fake_node_on(v6, true);
+    spawn_fake_node_on(v4, true);
+
+    let sb_v4 = Sandbox::with_config(
+        port,
+        &format!("ws-api-port = {port}\nws-api-address = \"127.0.0.1\"\n"),
+    );
+    let out_v4 = sb_v4.open(&format!("freenet://{RIVER}/"));
+    assert_eq!(out_v4.status.code(), Some(0), "{out_v4:?}");
+    assert_eq!(
+        stdout(&out_v4),
+        format!("http://127.0.0.1:{port}/v1/contract/web/{RIVER}/")
+    );
+
+    let sb_v6 = Sandbox::with_config(
+        port,
+        &format!("ws-api-port = {port}\nws-api-address = \"::1\"\n"),
+    );
+    let out_v6 = sb_v6.open(&format!("freenet://{RIVER}/"));
+    assert_eq!(out_v6.status.code(), Some(0), "{out_v6:?}");
+    assert_eq!(
+        stdout(&out_v6),
+        format!("http://[::1]:{port}/v1/contract/web/{RIVER}/")
+    );
 }

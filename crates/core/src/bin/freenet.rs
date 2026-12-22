@@ -106,9 +106,9 @@ enum Command {
     ///
     /// This is what the operating system runs when you click a freenet:// link
     /// (for example "Open in Freenet" on freenet.org/open). It opens
-    /// http://127.0.0.1:<port>/v1/contract/web/<contract-id>/... using the port
-    /// from your Freenet config, or a page explaining that Freenet isn't
-    /// running.
+    /// http://[::1]:<port>/v1/contract/web/<contract-id>/... (or 127.0.0.1 /
+    /// your configured ws-api-address) using the endpoint from your Freenet
+    /// config, or a page explaining that Freenet isn't running.
     Open(OpenCommand),
     /// Manage the node KEK (key encryption key) backend.
     ///
@@ -2095,13 +2095,13 @@ fn pid_process_name(_pid: u32) -> Option<String> {
 }
 
 /// Overall wall-clock budget for probing `GET /v1/version` on an occupied port.
-/// Matches `commands::open_link::freenet_answers_on` (1500 ms) so a loaded
+/// Matches `commands::open_link::probe_version_on` (1500 ms) so a loaded
 /// Freenet node has time to reply while a trickle/tarpit listener cannot stall
 /// startup past this bound.
 const HTTP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// Maximum response bytes read during the `/v1/version` probe (matches
-/// `commands::open_link::freenet_answers_on`).
+/// `commands::open_link::probe_version_on`).
 const HTTP_PROBE_MAX_BYTES: usize = 8192;
 
 /// Send a bounded `GET /v1/version` request to `addr` to determine whether the
