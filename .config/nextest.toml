@@ -184,14 +184,22 @@ filter = "test(graceful_shutdown_on_sigterm_exits_zero)"
 retries = 0
 slow-timeout = { period = "300s", terminate-after = 2 }
 
-# #5176: three simulation tests run 138-147s on CI against the default 240s
+# #4601 / #5564: 200 contracts on one node of a 9-node simulation, two seeds
+# of ~450s virtual time each. The count must exceed the renewal cap (167) for
+# the cap to be exercised. Measured ~90s wall-clock per seed on nova while it
+# was also compiling.
+[[profile.ci.overrides]]
+filter = "test(test_subscription_renewal_load_stays_bounded)"
+slow-timeout = { period = "300s", terminate-after = 2 }
+
+# #5176: two simulation tests run 138-147s on CI against the default 240s
 # cap (~1.6x headroom, measured over nine runs). Their spread is 1-16%, so they
 # are stable rather than erratic — the risk is a systematically slower runner
-# breaching the cap for all of them at once, not intermittent flakiness. The
+# breaching the cap for both of them at once, not intermittent flakiness. The
 # `Simulation` job runs on `merge_group` as well as `pull_request`, so a
 # breach stalls the whole merge queue, not just one PR.
 [[profile.ci.overrides]]
-filter = "test(test_subscription_renewal_load_stays_bounded) | test(test_connection_growth_plateau_diagnostic) | test(test_connection_growth_stall_regression)"
+filter = "test(test_connection_growth_plateau_diagnostic) | test(test_connection_growth_stall_regression)"
 slow-timeout = { period = "150s", terminate-after = 2 }
 
 # The post-update probation tests (#5232) spawn the real `freenet` binary and

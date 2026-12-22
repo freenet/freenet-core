@@ -836,7 +836,8 @@ pub enum ReconcileShadowSite {
     /// by the recovery loop). **FLIPPED (keystone sub-task 3, #4642):** this site
     /// no longer records a shadow — it DRIVES (`OpManager::reconcile_wants_renewal`
     /// gates the renewal spawn). The counter is retained but its meaning shifted:
-    /// `comparisons` now counts renewal-gate decisions and `divergences`/`renew`
+    /// `comparisons` now counts renewal-gate decisions, one per due contract per
+    /// tick (before #5564, at most one batch per tick), and `divergences`/`renew`
     /// count the times the STRICT-farther interest gate SUPPRESSED a renewal the
     /// old ANY-downstream set would have done — the "renewal tracks active demand,
     /// not cache size" ship-gate falsifier (design §5a / #3763), not a divergence.

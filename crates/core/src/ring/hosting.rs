@@ -1038,6 +1038,13 @@ pub(crate) struct HostingManager {
     /// (`UnadmittedCause`), at most one per request. Monotonic per-node
     /// scalars, visible in release builds.
     subscribe_unadmitted: [AtomicU64; 3],
+    /// Subscription leases that expired while something still depended on them
+    /// (#5564). Until the contract is re-subscribed its upstream sends it no
+    /// UPDATEs. Monotonic per-node scalar.
+    subscription_leases_lapsed: AtomicU64,
+    /// Eligible renewals a tick left for the next one because its batch or
+    /// its channel headroom ran out (#5564). Monotonic per-node scalar.
+    subscription_renewals_deferred: AtomicU64,
     /// Local `UpdateNotification` delivery outcomes (#4681). PER-NODE, not
     /// process-global: the simulation harness runs many nodes as tasks inside
     /// ONE process, so a `static` counter here would report the aggregate
@@ -1289,6 +1296,8 @@ impl HostingManager {
             local_get_serves: AtomicU64::new(0),
             local_get_forwards: AtomicU64::new(0),
             subscribe_unadmitted: [const { AtomicU64::new(0) }; 3],
+            subscription_leases_lapsed: AtomicU64::new(0),
+            subscription_renewals_deferred: AtomicU64::new(0),
             notifications_dropped_channel_full: AtomicU64::new(0),
             notifications_dropped_channel_closed: AtomicU64::new(0),
             notifications_no_local_subscriber: AtomicU64::new(0),
@@ -2548,6 +2557,13 @@ impl HostingManager {
             .get(contract)
             .map(|lease| lease.expires_at > self.time_source.now())
             .unwrap_or(false)
+    }
+
+    /// When the contract's subscription lease expires, or `None` without one.
+    pub(crate) fn subscription_expires_at(&self, contract: &ContractKey) -> Option<Instant> {
+        self.active_subscriptions
+            .get(contract)
+            .map(|lease| lease.expires_at)
     }
 
     /// Get all contracts with active subscriptions.
@@ -4006,6 +4022,31 @@ impl HostingManager {
     /// evicted during registration]`.
     pub(crate) fn subscribe_unadmitted_totals(&self) -> [u64; 3] {
         std::array::from_fn(|i| self.subscribe_unadmitted[i].load(Ordering::Relaxed))
+    }
+
+    /// Add `count` leases that expired while still in demand (#5564) and
+    /// return the new total.
+    pub(crate) fn record_subscription_leases_lapsed(&self, count: u64) -> u64 {
+        self.subscription_leases_lapsed
+            .fetch_add(count, Ordering::Relaxed)
+            + count
+    }
+
+    /// Monotonic count of leases that expired while still in demand.
+    pub(crate) fn subscription_leases_lapsed_total(&self) -> u64 {
+        self.subscription_leases_lapsed.load(Ordering::Relaxed)
+    }
+
+    /// Add `count` eligible renewals one tick left for the next (#5564).
+    pub(crate) fn record_subscription_renewals_deferred(&self, count: u64) {
+        self.subscription_renewals_deferred
+            .fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Monotonic count of eligible renewals left for a later tick. One left
+    /// over by several ticks counts once per tick.
+    pub(crate) fn subscription_renewals_deferred_total(&self) -> u64 {
+        self.subscription_renewals_deferred.load(Ordering::Relaxed)
     }
 
     /// Monotonic count of local-client GETs served from local hosted state.
@@ -7074,9 +7115,9 @@ mod tests {
     }
 
     /// Verify that hosted contracts are included in renewal and the renewal
-    /// system handles scale (200 hosted contracts). The batch limit in
-    /// renew_subscriptions_task (MAX_RECOVERY_ATTEMPTS_PER_INTERVAL = 10)
-    /// prevents subscription storms by processing at most 10 per cycle.
+    /// system handles scale (200 hosted contracts). Leaving them out of the set
+    /// is what prevents subscription storms (#3763); the per-tick batch limit
+    /// (`Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL`) only bounds the burst.
     #[test]
     fn test_hosted_contracts_not_renewed_at_scale() {
         let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);

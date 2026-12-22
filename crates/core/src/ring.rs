@@ -606,16 +606,34 @@ pub(crate) enum OpManagerState<T> {
     Detached,
 }
 
+/// Due leases that go ahead of each contract without a lease in a renewal
+/// tick's order. A due lease still delivers updates and loses them if it
+/// waits, so most positions are for leases. A contract without one is already
+/// missing updates, so it keeps every fourth position however many leases are
+/// due.
+const LEASED_RENEWALS_PER_LEASELESS: usize = 3;
+
+// One renewal tick fits in the relay slots a neighbour gives one source. A
+// module-level const, because an unused associated const is never evaluated.
+const _: () = assert!(
+    Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL < crate::operations::relay_admission::PER_SOURCE_CAP
+);
+
 /// Order one renewal tick's (already shuffled) candidates: at most
 /// `provisional_slots` provisional leases (#2524) first, then every ordinary
 /// candidate, then the remaining provisional ones. The loop spends its batch
 /// from the front, so provisional leases get priority without ever taking more
 /// than `provisional_slots` slots from ordinary renewals that need them; when
 /// there are too few ordinary candidates the rest fall to provisional ones.
-/// Order within each group is preserved.
+///
+/// Ordinary candidates with a lease go soonest-expiring first (#5564), with
+/// one candidate without a lease after every
+/// [`LEASED_RENEWALS_PER_LEASELESS`]. Otherwise the shuffled order is kept, so
+/// the same failing contracts do not always go first.
 fn order_renewal_candidates(
     candidates: Vec<ContractKey>,
     is_provisional: impl Fn(&ContractKey) -> bool,
+    expires_at: impl Fn(&ContractKey) -> Option<Instant>,
     provisional_slots: usize,
 ) -> Vec<ContractKey> {
     let (provisional, ordinary): (Vec<_>, Vec<_>) =
@@ -623,7 +641,24 @@ fn order_renewal_candidates(
     let split = provisional_slots.min(provisional.len());
     let mut ordered = Vec::with_capacity(provisional.len() + ordinary.len());
     ordered.extend_from_slice(&provisional[..split]);
-    ordered.extend(ordinary);
+
+    let mut leased = Vec::new();
+    let mut leaseless = Vec::new();
+    for key in ordinary {
+        match expires_at(&key) {
+            Some(at) => leased.push((at, key)),
+            None => leaseless.push(key),
+        }
+    }
+    leased.sort_by_key(|(at, _)| *at); // stable: ties keep the shuffled order
+    let mut leaseless = leaseless.into_iter();
+    for group in leased.chunks(LEASED_RENEWALS_PER_LEASELESS) {
+        ordered.extend(group.iter().map(|(_, key)| *key));
+        if group.len() == LEASED_RENEWALS_PER_LEASELESS {
+            ordered.extend(leaseless.next());
+        }
+    }
+    ordered.extend(leaseless);
     ordered.extend_from_slice(&provisional[split..]);
     ordered
 }
@@ -714,7 +749,7 @@ fn most_keyward_among(
 // (`renewal_shadow_actual` + `record_renewal_shadow`) were REMOVED when the
 // renewal site was flipped from record-only shadow to actually DRIVING the
 // controller's decision. The drive lives in `OpManager::reconcile_wants_renewal`
-// (built from a fresh at-emission snapshot) and is consulted inline in the
+// (read fresh from the live maps) and is consulted inline in the
 // renewal loop; the RENEWAL reconcile counter now measures the flip's
 // interest-gate suppression rate rather than a shadow divergence.
 
@@ -2401,6 +2436,10 @@ impl Ring {
             snapshot.subscribe_unadmitted_overload_total = Some(overload);
             snapshot.subscribe_unadmitted_cannot_host_total = Some(cannot_host);
             snapshot.subscribe_unadmitted_evicted_total = Some(evicted);
+            snapshot.subscription_leases_lapsed_total =
+                Some(ring.subscription_leases_lapsed_total());
+            snapshot.subscription_renewals_deferred_total =
+                Some(ring.subscription_renewals_deferred_total());
             // Local-client GET hit-rate (#4642 A3): served-locally vs routed to
             // the network. Driven by the real serve/forward decision in the
             // client GET handler, so it is read from the manager counters (not
@@ -3110,15 +3149,42 @@ impl Ring {
         }
     }
 
-    /// Maximum renewal tasks spawned per tick.
+    /// Ticks in which a lease that falls due can still be renewed in time: the
+    /// ticks in the renewal window (120 s / 30 s = 4) less the last one, which
+    /// is too close to expiry for the spawn jitter (up to 15 s) plus a slow
+    /// attempt.
+    const RENEWAL_TICKS_BEFORE_EXPIRY: usize = (hosting::SUBSCRIPTION_RENEWAL_INTERVAL.as_secs()
+        / Self::SUBSCRIPTION_RECOVERY_INTERVAL.as_secs())
+        as usize
+        - 1;
+
+    /// Maximum renewal tasks spawned per tick (167).
     ///
-    /// At 30s intervals, this yields up to 20 renewals/minute. Since
-    /// `contracts_needing_renewal()` returns contracts expiring within the
-    /// 2-minute renewal window, this effectively handles ~40 concurrent
-    /// subscriptions before renewals can't keep up. The mid-cycle channel
-    /// capacity check (RENEWAL_STOP_CAPACITY_FRACTION) provides backpressure
-    /// if the network can't absorb this many.
-    const MAX_RECOVERY_ATTEMPTS_PER_INTERVAL: usize = 10;
+    /// Sized so that the largest set of leases one client may hold
+    /// (`MAX_SUBSCRIPTIONS_PER_CLIENT`, 500), all subscribed together and so
+    /// all due together, is renewed before it expires if nothing else is due.
+    /// Two such clients at once, or a large backlog of contracts without a
+    /// lease, still exceed it; `subscription_leases_lapsed_total` then shows
+    /// the leases that expired. Leases spread evenly
+    /// over time are due about once in 6 minutes (12 ticks), so the cap
+    /// sustains about 2,000 of them. It was 10, which let 40 leases through a
+    /// burst and lapsed the rest (#5564).
+    ///
+    /// This is a ceiling, not a rate: a tick spawns only the renewals that are
+    /// due, spread over 15 s by `spawn_renewal_subscribe_task`, so a full tick
+    /// sends about 11 SUBSCRIBEs per second. The storm protection is the
+    /// interest gate (#3763): only contracts something depends on are due at
+    /// all. The channel-capacity checks below cut the batch when the event loop
+    /// is already congested at the tick; they do not see the tick's own load.
+    ///
+    /// It stays under the relay slots a neighbour gives one source
+    /// (`relay_admission::PER_SOURCE_CAP`, asserted at `LEASED_RENEWALS_PER_LEASELESS`), so one tick cannot
+    /// use them all up. Two ticks could, if they all went through one
+    /// neighbour whose next hop hangs; it then answers `NotFound` and the
+    /// renewals back off.
+    const MAX_RECOVERY_ATTEMPTS_PER_INTERVAL: usize =
+        crate::contract::executor::MAX_SUBSCRIPTIONS_PER_CLIENT
+            .div_ceil(Self::RENEWAL_TICKS_BEFORE_EXPIRY);
 
     /// Maximum phantom repair fetches (#4612) spawned per recovery tick.
     ///
@@ -3303,6 +3369,26 @@ impl Ring {
                     "Expired {} stale subscriptions",
                     expired.len()
                 );
+                // Count the ones something still depended on (#5564): until
+                // re-subscribed, their upstream sends them no UPDATEs.
+                if let Some(op_manager) = ring.upgrade_op_manager() {
+                    let lapsed = expired
+                        .iter()
+                        .filter(|contract| op_manager.lapsed_lease_was_needed(contract))
+                        .count();
+                    if lapsed > 0 {
+                        let lapsed_total = ring
+                            .hosting_manager
+                            .record_subscription_leases_lapsed(lapsed as u64);
+                        tracing::warn!(
+                            lapsed,
+                            lapsed_total,
+                            open_connections = ring.open_connections(),
+                            "Subscription leases expired while still in use; these \
+                             contracts miss updates until re-subscribed"
+                        );
+                    }
+                }
             }
 
             // Expire stale downstream subscribers and decrement interest manager
@@ -3438,6 +3524,8 @@ impl Ring {
             // Shuffle to prevent starvation: without this, the same failing contracts
             // (first N in iteration order) would always be tried first, blocking later
             // contracts from ever being attempted when they hit the batch limit.
+            // `order_renewal_batch` below then sorts the leased ones by expiry; a
+            // failing one does not hold the front, because its backoff leaves it out.
             GlobalRng::shuffle(&mut contracts_needing_renewal);
 
             // Get op_manager to spawn subscription requests
@@ -3472,64 +3560,15 @@ impl Ring {
                     Self::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL
                 };
 
-            // Provisional leases (#2524) get up to half of this tick's slots
-            // first: their upstream could not register us, so they get no
-            // UPDATEs until renewed. The cap keeps near-expiry ordinary leases,
-            // which lapse if starved, from losing every slot to them.
-            let contracts_needing_renewal =
-                ring.order_renewal_batch(contracts_needing_renewal, batch_limit);
-
-            let mut attempted = 0;
+            // Keep the candidates this tick may renew, before any of them is
+            // given a slot (#5564). A refused candidate stays due until its
+            // lease expires, so leaving it in the queue would let it hold a
+            // slot on every tick. All three checks read only in-memory state,
+            // so they run for every candidate.
+            let mut eligible = Vec::with_capacity(contracts_needing_renewal.len());
             let mut skipped = 0;
-            // Per-tick budget on the number of interest-gate EVALUATIONS
-            // (`OpManager::reconcile_wants_renewal`) we run. Each evaluation builds
-            // a FRESH `ReconcileInputs` snapshot: a synchronous redb
-            // `get_state_size` read plus an `is_subscription_root` neighbor-map
-            // scan. The `attempted >= batch_limit` break below counts only SPAWNED
-            // renewals; a gate-SUPPRESSED candidate does `continue` WITHOUT
-            // advancing `attempted`, so on a high-hosting peer (every peer, now
-            // that every-hop placement is live) a single ~30s tick could otherwise
-            // build hundreds-to-thousands of these snapshots when the gate
-            // suppresses most candidates. Counting every gate evaluation against
-            // this budget restores the pre-flip `shadow_budget` bound: at most
-            // `batch_limit` snapshots per tick regardless of how many are
-            // suppressed. (Codex P2, #4725.)
-            let mut evaluated = 0;
-
-            // Reconcile-controller FLIP (keystone sub-task 3, #4642), RENEWAL
-            // site. The controller no longer records a shadow divergence here; it
-            // DRIVES: for each candidate the loop calls
-            // `OpManager::reconcile_wants_renewal`, which builds a FRESH
-            // `ReconcileInputs` snapshot AT EMISSION time and renews only while the
-            // controller wants the contract's place in the mesh maintained. Each
-            // snapshot is a redb state-store read plus an `is_subscription_root`
-            // neighbor scan, so the per-tick cost is bounded by the `evaluated`
-            // budget below (at most `batch_limit` gate evaluations per tick),
-            // mirroring the old shadow sample budget. The `attempted >=
-            // batch_limit` break bounds only the SPAWNED renewals and must NOT be
-            // relied on to bound the evaluations, because a gate-suppressed
-            // candidate does not advance `attempted`.
+            let mut suppressed = 0;
             for contract in contracts_needing_renewal {
-                // Limit concurrent renewal attempts to avoid overwhelming the network
-                if attempted >= batch_limit {
-                    tracing::debug!(
-                        limit = batch_limit,
-                        "Reached max renewal attempts for this interval, remaining will be tried next cycle"
-                    );
-                    break;
-                }
-
-                // Stop early if the channel is filling from our own spawns.
-                let remaining_now = sender.capacity();
-                if remaining_now < channel_max / Self::RENEWAL_STOP_CAPACITY_FRACTION {
-                    tracing::warn!(
-                        channel_remaining = remaining_now,
-                        attempted,
-                        "Notification channel >75% full during renewal spawning, stopping early"
-                    );
-                    break;
-                }
-
                 // Phase 7 egress gate (#4373). Don't renew a subscription
                 // for a contract we have banned: a renewal re-registers
                 // interest via the same outbound-SUBSCRIBE machinery as a
@@ -3557,48 +3596,19 @@ impl Ring {
                     continue;
                 }
 
-                // Per-tick evaluation budget (Codex P2, #4725): stop building
-                // expensive `ReconcileInputs` snapshots once we've run
-                // `batch_limit` interest-gate evaluations this tick, whether they
-                // led to a spawn or a suppression. This is the bound that keeps a
-                // high-hosting peer from building hundreds-to-thousands of
-                // snapshots per tick when the gate suppresses most candidates (the
-                // `attempted >= batch_limit` break above does NOT cover this,
-                // because a suppressed candidate never advances `attempted`).
-                // Remaining candidates are retried next cycle.
-                if evaluated >= batch_limit {
-                    tracing::debug!(
-                        limit = batch_limit,
-                        attempted,
-                        skipped,
-                        "Reached max renewal-gate evaluations for this interval, \
-                         remaining will be tried next cycle"
-                    );
-                    break;
-                }
-                evaluated += 1;
-                // A provisional lease (#2524) is due early at most once per
-                // PROVISIONAL_RETRY_INTERVAL, whatever comes of this
-                // evaluation: a suppressed, failed or non-repairing renewal
-                // keeps the mark but cannot re-arm it on every tick.
-                ring.record_provisional_renewal_attempt(&contract);
-
-                // FLIP (#4642 keystone): interest-gated renewal DRIVEN by the
-                // reconcile controller's interest gate (design §5a
-                // `contract_in_use`). Build a FRESH snapshot at emission time and
-                // renew iff a local client, a STRICTLY-farther downstream
-                // subscriber (piece D), OR recent local GET/PUT access (invariant
-                // 3: reads/PUTs are permanent demand — a read-only / PUT-only
-                // contract stays renewed without a subscription) depends on this
-                // peer hosting. When it goes false — no longer in use — SKIP: the lease
-                // lapses and the chain collapses inward (non-renewal is the collapse
-                // primitive; the #3763 storm fix). The gate narrows the
-                // ANY-downstream candidate set that `contracts_needing_renewal`
-                // built to the strict gate; the suppression is recorded on the
-                // RENEWAL reconcile counter (post-flip that counter measures the
-                // flip's effect — the "renewal tracks active demand, not cache size"
-                // ship-gate falsifier — not a shadow divergence).
+                // The reconcile controller's interest gate (#4642, design §5a
+                // `contract_in_use`) DRIVES renewal: renew iff a local client, a
+                // STRICTLY-farther downstream subscriber (piece D), or recent local
+                // GET/PUT access (invariant 3) depends on this peer hosting.
+                // Otherwise the lease lapses and the chain collapses inward
+                // (non-renewal is the collapse primitive; the #3763 storm fix).
+                // The gate narrows the ANY-downstream set that
+                // `contracts_needing_renewal` built; the RENEWAL reconcile counter
+                // records how often it does.
                 if !op_manager.reconcile_wants_renewal(&contract) {
+                    // A refused provisional lease (#2524) keeps its mark and
+                    // is due again after PROVISIONAL_RETRY_INTERVAL.
+                    ring.record_provisional_renewal_attempt(&contract);
                     tracing::debug!(
                         %contract,
                         "renewal skipped: reconcile interest gate says not in use \
@@ -3612,16 +3622,57 @@ impl Ring {
                             ..Default::default()
                         },
                     );
-                    skipped += 1;
+                    suppressed += 1;
                     continue;
                 }
-                // Renewal proceeds: record a non-divergent renewal-gate evaluation
-                // so the counter's denominator (`comparisons`) tracks total gate
-                // decisions and the suppression ratio stays legible.
+                // Record a non-divergent evaluation too, so the counter's
+                // denominator (`comparisons`) tracks total gate decisions.
                 crate::node::network_status::record_reconcile_shadow_comparison(
                     crate::node::network_status::ReconcileShadowSite::Renewal,
                     crate::ring::reconcile::ReconcileActionDivergence::default(),
                 );
+                eligible.push(contract);
+            }
+
+            // Provisional leases (#2524) get up to half of this tick's slots
+            // first: their upstream could not register us, so they get no
+            // UPDATEs until renewed. The cap keeps near-expiry ordinary leases,
+            // which lapse if starved, from losing every slot to them. Those
+            // follow, soonest-expiring first (#5564).
+            let eligible = ring.order_renewal_batch(eligible, batch_limit);
+
+            let mut attempted = 0;
+            // Eligible renewals this tick has not started; whatever is left
+            // when the loop breaks waits for the next tick (#5564).
+            let mut deferred = eligible.len();
+            for contract in eligible {
+                // Limit concurrent renewal attempts to avoid overwhelming the network
+                if attempted >= batch_limit {
+                    tracing::debug!(
+                        limit = batch_limit,
+                        "Reached max renewal attempts for this interval, remaining will be tried next cycle"
+                    );
+                    break;
+                }
+
+                // Stop if the channel is filling up. This sees other traffic,
+                // not this tick's own renewals: those start after their jitter.
+                let remaining_now = sender.capacity();
+                if remaining_now < channel_max / Self::RENEWAL_STOP_CAPACITY_FRACTION {
+                    tracing::warn!(
+                        channel_remaining = remaining_now,
+                        attempted,
+                        "Notification channel >75% full during renewal spawning, stopping early"
+                    );
+                    break;
+                }
+                deferred -= 1;
+
+                // A provisional lease (#2524) is due early at most once per
+                // PROVISIONAL_RETRY_INTERVAL, whatever comes of this attempt: a
+                // failed or non-repairing renewal keeps the mark but cannot
+                // re-arm it on every tick. One cut off above stays due.
+                ring.record_provisional_renewal_attempt(&contract);
 
                 // Mark as pending and spawn subscription request
                 if ring.mark_subscription_pending(contract) {
@@ -3642,14 +3693,21 @@ impl Ring {
                 }
                 // `mark_subscription_pending` returning false (a renewal for this
                 // contract is already in flight) needs no separate handling: the
-                // controller drive + counter above already ran for this contract
+                // gate and its counter above already ran for this contract
                 // this tick, and the in-flight guard is the per-contract dedup.
             }
 
-            if attempted > 0 || skipped > 0 {
+            if deferred > 0 {
+                ring.hosting_manager
+                    .record_subscription_renewals_deferred(deferred as u64);
+            }
+
+            if attempted > 0 || skipped > 0 || suppressed > 0 || deferred > 0 {
                 tracing::info!(
                     attempted,
                     skipped_rate_limited = skipped,
+                    suppressed,
+                    deferred,
                     "Subscription renewal cycle complete"
                 );
             }
@@ -3675,7 +3733,7 @@ impl Ring {
 
     /// Order one renewal tick's candidates for a batch of `batch_limit`:
     /// provisional leases (#2524) take up to half of the front positions
-    /// first (see [`order_renewal_candidates`]).
+    /// first, then due leases by expiry (see [`order_renewal_candidates`]).
     fn order_renewal_batch(
         &self,
         candidates: Vec<ContractKey>,
@@ -3684,6 +3742,7 @@ impl Ring {
         order_renewal_candidates(
             candidates,
             |key| self.is_subscription_provisional(key),
+            |key| self.hosting_manager.subscription_expires_at(key),
             (batch_limit / 2).max(1),
         )
     }
@@ -4386,6 +4445,16 @@ impl Ring {
     /// Expected 0; see `HostingManager::in_use_unhosted_count`.
     pub fn in_use_unhosted_count(&self) -> u64 {
         self.hosting_manager.in_use_unhosted_count()
+    }
+
+    /// Leases that expired while still in demand (#5564).
+    pub(crate) fn subscription_leases_lapsed_total(&self) -> u64 {
+        self.hosting_manager.subscription_leases_lapsed_total()
+    }
+
+    /// Eligible renewals a tick left for a later one (#5564).
+    pub(crate) fn subscription_renewals_deferred_total(&self) -> u64 {
+        self.hosting_manager.subscription_renewals_deferred_total()
     }
 
     /// Record a relayed SUBSCRIBE that registered no downstream subscriber.
@@ -9561,12 +9630,8 @@ mod k_closest_source_tests {
     /// ordinary candidates the provisional ones use the free positions.
     #[test]
     fn renewal_order_caps_provisional_leases_at_half_the_batch() {
-        use super::{Ring, order_renewal_candidates};
-        let batch = Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL;
-        assert!(
-            (4..100).contains(&batch),
-            "test sizes assume a 4..100 batch"
-        );
+        use super::order_renewal_candidates;
+        let batch = 10;
         let slots = (batch / 2).max(1);
         // More provisional than a whole batch, and enough ordinary to fill
         // the rest of it, interleaved as a shuffle leaves them.
@@ -9588,7 +9653,7 @@ mod k_closest_source_tests {
             n_provisional
         );
 
-        let ordered = order_renewal_candidates(mixed.clone(), provisional, slots);
+        let ordered = order_renewal_candidates(mixed.clone(), provisional, |_| None, slots);
         assert_eq!(ordered.len(), mixed.len());
         assert_eq!(
             ordered[..batch].iter().filter(|k| provisional(k)).count(),
@@ -9617,7 +9682,7 @@ mod k_closest_source_tests {
             .map(renewal_key)
             .collect();
         assert_eq!(
-            order_renewal_candidates(only.clone(), provisional, slots),
+            order_renewal_candidates(only.clone(), provisional, |_| None, slots),
             only
         );
     }
@@ -9636,7 +9701,7 @@ mod k_closest_source_tests {
             )
             .await;
         let ring = &op_manager.ring;
-        let batch = super::Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL;
+        let batch = 10;
         let slots = (batch / 2).max(1);
         let (n_provisional, n_ordinary) = (batch + 2, batch - 2);
         let ordinary: Vec<ContractKey> = (0..n_ordinary as u8).map(renewal_key).collect();
@@ -9675,9 +9740,9 @@ mod k_closest_source_tests {
     }
 
     /// Source pin (#2524): the loop stamps a provisional lease's retry cadence
-    /// only once it actually evaluates it, i.e. after the evaluation-budget
-    /// break, so a lease cut off by `evaluated >= batch_limit` stays due for
-    /// the next tick instead of waiting a whole retry interval unevaluated.
+    /// when the interest gate refuses it and when it spends a slot on it, so a
+    /// lease the batch limit cuts off stays due for the next tick instead of
+    /// waiting a whole retry interval.
     #[test]
     fn renewal_loop_stamps_provisional_cadence_only_when_evaluating() {
         let src = production_source();
@@ -9685,25 +9750,21 @@ mod k_closest_source_tests {
             src,
             "async fn recover_orphaned_subscriptions(",
         ));
-        let budget_break = loop_body
-            .find("if evaluated >= batch_limit {")
-            .expect("the evaluation-budget break");
-        let counted = loop_body
-            .find("evaluated += 1;")
-            .expect("the evaluation count");
-        let stamp = loop_body
-            .find("ring.record_provisional_renewal_attempt(&contract);")
-            .expect("the loop stamps provisional evaluations");
-        assert_eq!(
-            loop_body
-                .matches("record_provisional_renewal_attempt(")
-                .count(),
-            1,
-            "one stamp site"
+        let at = |needle: &str| loop_body.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        let stamps: Vec<usize> = loop_body
+            .match_indices("ring.record_provisional_renewal_attempt(&contract);")
+            .map(|(offset, _)| offset)
+            .collect();
+        assert_eq!(stamps.len(), 2, "one stamp per outcome: refused, attempted");
+        assert!(
+            at("if !op_manager.reconcile_wants_renewal(&contract)") < stamps[0]
+                && stamps[0] < at("eligible.push(contract)"),
+            "the first stamp is for a refused lease"
         );
         assert!(
-            budget_break < counted && counted < stamp,
-            "stamp only after the budget break and the evaluation count"
+            at("if attempted >= batch_limit {") < stamps[1]
+                && stamps[1] < at("mark_subscription_pending(contract)"),
+            "the second stamp comes after the batch-limit break"
         );
     }
 
@@ -9718,10 +9779,10 @@ mod k_closest_source_tests {
             "async fn recover_orphaned_subscriptions(",
         ));
         let order = loop_body
-            .find("ring.order_renewal_batch(contracts_needing_renewal, batch_limit)")
+            .find("ring.order_renewal_batch(eligible, batch_limit)")
             .expect("the renewal loop must order its candidates with order_renewal_batch");
         let spend = loop_body
-            .find("for contract in contracts_needing_renewal")
+            .find("for contract in eligible")
             .expect("the loop spends the ordered candidates");
         assert!(
             order < spend,
@@ -9810,147 +9871,27 @@ mod k_closest_source_tests {
         );
     }
 
-    /// Regression pin for the per-tick renewal-gate EVALUATION budget (Codex P2,
-    /// #4725). The interest gate `OpManager::reconcile_wants_renewal` builds a
-    /// fresh `ReconcileInputs` snapshot (a redb `get_state_size` read + an
-    /// `is_subscription_root` neighbor scan) on EVERY call. The pre-fix loop
-    /// bounded only SPAWNED renewals via `attempted >= batch_limit`, but a
-    /// gate-suppressed candidate `continue`s WITHOUT advancing `attempted`, so on
-    /// a high-hosting peer (every peer, now that every-hop placement is live) one
-    /// ~30s maintenance tick could evaluate the gate for the whole renewal set —
-    /// hundreds-to-thousands of snapshots instead of the intended ~`batch_limit`.
-    /// This pins that a DISTINCT evaluation budget (`evaluated`) breaks the loop
-    /// BEFORE the expensive gate runs, and is advanced on every gate evaluation
-    /// (not only on spawn, which is what `attempted` counts). A refactor that
-    /// drops the budget or reverts to an `attempted`-only bound fails CI here.
+    /// Pin for the per-tick cost of the renewal gate (#4725). The gate runs for
+    /// every due candidate, which on a high-hosting peer is hundreds to
+    /// thousands per tick, so it must not build a `ReconcileInputs` snapshot (a
+    /// redb read plus an `is_subscription_root` neighbor scan) as it once did.
+    /// It used to be bounded by an evaluation budget instead, which refused
+    /// leases could use up (#5564); that they no longer do is tested in
+    /// `renewal_capacity_tests`.
     #[test]
-    fn renewal_gate_evaluations_bounded_before_gate() {
-        let src = production_source();
-        let body = extract_fn_body(src, "async fn recover_orphaned_subscriptions(");
-
-        let budget_break = body.find("if evaluated >= batch_limit").expect(
-            "the renewal loop must bound the number of interest-gate evaluations \
-             per tick with `if evaluated >= batch_limit { break }` (Codex P2, \
-             #4725) — otherwise a gate-suppressed candidate never advances \
-             `attempted` and the loop builds an unbounded number of \
-             ReconcileInputs snapshots per tick",
-        );
-        let gate = body
-            .find("reconcile_wants_renewal(&contract)")
-            .expect("renewal loop must consult the reconcile interest gate");
-        assert!(
-            budget_break < gate,
-            "the evaluation-budget break (offset {budget_break}) must run BEFORE \
-             the expensive reconcile_wants_renewal gate (offset {gate}) so the \
-             per-snapshot cost is bounded by batch_limit"
-        );
-
-        // The budget must advance on every gate evaluation (between the break and
-        // the gate), which is what distinguishes it from the `attempted` spawn cap.
-        let increment = body.find("evaluated += 1").expect(
-            "the evaluation budget `evaluated` must be incremented per gate \
-             evaluation, not only when a renewal is spawned",
-        );
-        assert!(
-            budget_break < increment && increment < gate,
-            "`evaluated += 1` (offset {increment}) must sit between the budget \
-             break (offset {budget_break}) and the gate (offset {gate}) so every \
-             gate evaluation is counted toward the per-tick bound"
-        );
-    }
-
-    /// Behavioral regression for the per-tick evaluation budget (Codex P2,
-    /// #4725). Models the renewal loop's exact two-counter structure and asserts
-    /// the number of expensive interest-gate evaluations stays bounded by
-    /// `batch_limit` regardless of how many candidates the gate suppresses. The
-    /// pre-fix `attempted`-only bound (encoded in `simulate_attempted_only`)
-    /// evaluated the WHOLE candidate set when the gate suppressed everything —
-    /// this is the unbounded-per-heartbeat-read cost the fix removes.
-    #[test]
-    fn renewal_gate_evaluation_count_is_bounded_when_suppressed() {
-        // Faithful model of the loop's per-tick counting: `attempted` is the
-        // spawn cap (advanced only on a spawn) and `evaluated` is the evaluation
-        // budget (advanced on every gate call). Returns (evaluations, spawns).
-        fn simulate(
-            candidates: usize,
-            batch_limit: usize,
-            gate: impl Fn(usize) -> bool,
-        ) -> (usize, usize) {
-            let mut attempted = 0usize;
-            let mut evaluated = 0usize;
-            for i in 0..candidates {
-                if attempted >= batch_limit {
-                    break; // spawn cap
-                }
-                if evaluated >= batch_limit {
-                    break; // evaluation budget (the fix)
-                }
-                evaluated += 1;
-                if !gate(i) {
-                    continue; // suppressed: does NOT advance `attempted`
-                }
-                attempted += 1;
-            }
-            (evaluated, attempted)
+    fn renewal_gate_reads_no_storage() {
+        let gate = crate::contract::source_pin_util::strip_comments(extract_fn_body(
+            include_str!("node/op_state_manager.rs"),
+            "pub(crate) fn reconcile_wants_renewal(",
+        ));
+        assert!(gate.contains("reconcile::in_demand("), "{gate}");
+        for costly in [
+            "build_reconcile_inputs",
+            "contract_state_present",
+            "is_subscription_root",
+        ] {
+            assert!(!gate.contains(costly), "the gate must not call {costly}");
         }
-
-        // The pre-fix model: only the `attempted` spawn cap bounds the loop.
-        fn simulate_attempted_only(
-            candidates: usize,
-            batch_limit: usize,
-            gate: impl Fn(usize) -> bool,
-        ) -> usize {
-            let mut attempted = 0usize;
-            let mut evaluated = 0usize;
-            for i in 0..candidates {
-                if attempted >= batch_limit {
-                    break;
-                }
-                evaluated += 1;
-                if !gate(i) {
-                    continue;
-                }
-                attempted += 1;
-            }
-            evaluated
-        }
-
-        let batch_limit = 10usize;
-        let many = 5_000usize;
-
-        // Pathological case: the gate suppresses every candidate. Evaluations
-        // must still be capped at `batch_limit`, and nothing spawns.
-        let (evaluated, attempted) = simulate(many, batch_limit, |_| false);
-        assert!(
-            evaluated <= batch_limit,
-            "gate evaluations ({evaluated}) must be bounded by batch_limit \
-             ({batch_limit}) even when every candidate is suppressed"
-        );
-        assert_eq!(
-            attempted, 0,
-            "no renewals spawn when every candidate is suppressed"
-        );
-
-        // Demonstrates the bug the budget fixes: the old attempted-only bound
-        // evaluated the WHOLE set when the gate suppressed everything.
-        let unbounded = simulate_attempted_only(many, batch_limit, |_| false);
-        assert_eq!(
-            unbounded, many,
-            "sanity: without the evaluation budget an all-suppressing gate builds \
-             a snapshot for every candidate — the unbounded cost the fix removes"
-        );
-
-        // Happy path: the gate wants every candidate. The evaluation budget must
-        // NOT reduce throughput below the spawn cap.
-        let (evaluated, attempted) = simulate(many, batch_limit, |_| true);
-        assert_eq!(
-            attempted, batch_limit,
-            "the spawn cap is still reached in the happy path"
-        );
-        assert!(
-            evaluated <= batch_limit,
-            "evaluations never exceed batch_limit"
-        );
     }
 
     /// Hardening pin (keystone step-2 completion, #4642): the
@@ -10091,6 +10032,357 @@ mod k_closest_source_tests {
             "no hand-written per-arm window_delta call may remain — that is the \
              shape in which one arm gets differenced against another's previous value"
         );
+    }
+}
+
+/// Renewal capacity, order and lapse accounting (#5564).
+#[cfg(test)]
+mod renewal_capacity_tests {
+    use super::*;
+    use crate::client_events::ClientId;
+    use crate::contract::executor::MAX_SUBSCRIPTIONS_PER_CLIENT;
+    use crate::message::{NetMessage, NetMessageV1};
+    use crate::operations::route_attempt::driver_test_support::{
+        Answer, LocalStore, Step, op_manager_with_peers, op_manager_with_peers_and_store,
+        serve_attempts,
+    };
+    use crate::operations::subscribe::{SubscribeMsg, SubscribeMsgResult};
+    use freenet_stdlib::prelude::{CodeHash, WrappedState};
+    use hosting::{SUBSCRIPTION_LEASE_DURATION, SUBSCRIPTION_RENEWAL_INTERVAL};
+
+    fn key(i: u16) -> ContractKey {
+        let mut id = [7u8; 32];
+        id[..2].copy_from_slice(&i.to_be_bytes());
+        ContractKey::from_id_and_code(ContractInstanceId::new(id), CodeHash::new([1; 32]))
+    }
+
+    /// Answer every SUBSCRIBE request `Subscribed`, and record when each
+    /// contract was first requested.
+    fn answer_every_request(
+        op_manager: &Arc<OpManager>,
+        rx: tokio::sync::mpsc::Receiver<crate::node::OpExecutionPayload>,
+        store: LocalStore,
+    ) -> Arc<Mutex<HashMap<ContractInstanceId, Instant>>> {
+        let requested = Arc::new(Mutex::new(HashMap::new()));
+        let log = requested.clone();
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            TransactionType::Subscribe,
+            move |_, msg, _target| {
+                let answer = match msg {
+                    NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request {
+                        id,
+                        instance_id,
+                        ..
+                    })) => {
+                        let key =
+                            ContractKey::from_id_and_code(*instance_id, CodeHash::new([1; 32]));
+                        log.lock().entry(*instance_id).or_insert_with(Instant::now);
+                        *store.lock() = Some((key, WrappedState::new(vec![1])));
+                        Answer::Reply(NetMessage::from(SubscribeMsg::Response {
+                            id: *id,
+                            instance_id: *instance_id,
+                            result: SubscribeMsgResult::Subscribed { key },
+                            hop_count: 1,
+                        }))
+                    }
+                    _ => Answer::DropWaiter,
+                };
+                Step { hop: None, answer }
+            },
+        );
+        requested
+    }
+
+    /// Our location and the peer's, for picking contracts nearer to either.
+    fn locations(op_manager: &OpManager, peer: &PeerKeyLocation) -> (Location, Location) {
+        let mine = op_manager.ring.connection_manager.own_location();
+        (
+            mine.location().expect("own location"),
+            peer.location().expect("peer location"),
+        )
+    }
+
+    /// The #5564 shape, through the node's own renewal loop: one client
+    /// subscribes to as many contracts as it may, all at once, so every lease
+    /// falls due together. Each must be renewed before it expires, and no tick
+    /// may start more than the cap.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn one_client_at_its_subscription_limit_keeps_every_lease() {
+        let (op_manager, rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store("renewal-burst", 1).await;
+        let ring = &op_manager.ring;
+        let requested = answer_every_request(&op_manager, rx, store);
+        let client = ClientId::next();
+        let leased_at = Instant::now();
+        for i in 0..MAX_SUBSCRIPTIONS_PER_CLIENT as u16 {
+            ring.subscribe(key(i));
+            ring.add_client_subscription(key(i).id(), client);
+        }
+
+        // The first tick that finds the leases due. Its tasks start within
+        // their 15 s jitter; the next tick is 30 s after it.
+        while requested.lock().is_empty() {
+            assert!(leased_at.elapsed() < SUBSCRIPTION_LEASE_DURATION);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(leased_at.elapsed() >= SUBSCRIPTION_LEASE_DURATION - SUBSCRIPTION_RENEWAL_INTERVAL);
+        tokio::time::sleep(Duration::from_millis(14_900)).await;
+        let first_tick = requested.lock().len();
+        assert!(
+            first_tick <= Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL,
+            "one tick started {first_tick} renewals, over the cap"
+        );
+        assert!(
+            first_tick * 10 >= Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL * 9,
+            "the cap must be what limits this tick: only {first_tick} started"
+        );
+        assert_eq!(
+            ring.subscription_renewals_deferred_total(),
+            (MAX_SUBSCRIPTIONS_PER_CLIENT - Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL) as u64,
+            "every candidate past the cap is counted as deferred"
+        );
+
+        // One recovery interval past expiry: the sweep has run.
+        tokio::time::sleep_until(
+            leased_at + SUBSCRIPTION_LEASE_DURATION + Ring::SUBSCRIPTION_RECOVERY_INTERVAL,
+        )
+        .await;
+        assert_eq!(
+            ring.subscription_leases_lapsed_total(),
+            0,
+            "leases expired under a live client"
+        );
+        assert_eq!(requested.lock().len(), MAX_SUBSCRIPTIONS_PER_CLIENT);
+        // The sweep runs every 30 s, so a lease renewed just after it expired
+        // is not counted as lapsed; check the times too.
+        assert!(
+            requested
+                .lock()
+                .values()
+                .all(|at| *at < leased_at + SUBSCRIPTION_LEASE_DURATION),
+            "a lease was renewed only after it expired"
+        );
+    }
+
+    /// A lease that expires under a client or a strictly farther downstream
+    /// subscriber counts as a lapse. One held only by a closer co-host, or by
+    /// nobody, is meant to expire and does not, nor does a banned contract's.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn only_leases_still_in_demand_count_as_lapsed() {
+        // Requests queue in `_rx` unanswered, so no lease is renewed.
+        let (op_manager, _rx, peers, _guards) = op_manager_with_peers("renewal-lapse", 1).await;
+        let ring = &op_manager.ring;
+        let peer = &peers[0];
+        let (mine, theirs) = locations(&op_manager, peer);
+        let distances = |k: &ContractKey| {
+            let at = Location::from(k);
+            (mine.distance(at), theirs.distance(at))
+        };
+        let peer_is_farther = (0..)
+            .map(key)
+            .find(|k| {
+                let (us, them) = distances(k);
+                them > us
+            })
+            .expect("a contract nearer to us");
+        let peer_is_closer = (0..)
+            .map(key)
+            .find(|k| {
+                let (us, them) = distances(k);
+                them < us
+            })
+            .expect("a contract nearer to the peer");
+        let (client_held, unwanted, banned) = (key(60_000), key(60_001), key(60_002));
+
+        let leased_at = Instant::now();
+        for k in [
+            peer_is_farther,
+            peer_is_closer,
+            client_held,
+            unwanted,
+            banned,
+        ] {
+            ring.subscribe(k);
+        }
+        ring.add_client_subscription(client_held.id(), ClientId::next());
+        ring.add_client_subscription(banned.id(), ClientId::next());
+        ring.contract_ban_list.ban(
+            *banned.id(),
+            leased_at + SUBSCRIPTION_LEASE_DURATION * 2,
+            contract_ban_list::BanReason::AutoMad,
+        );
+        // The downstream registrations are renewed later than our lease, so
+        // they are still valid when it expires.
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        let downstream = interest::PeerKey::from(peer.pub_key().clone());
+        ring.add_downstream_subscriber(&peer_is_farther, downstream.clone());
+        ring.add_downstream_subscriber(&peer_is_closer, downstream);
+        assert_eq!(ring.subscription_leases_lapsed_total(), 0);
+
+        // One recovery interval past expiry: the sweep has run.
+        tokio::time::sleep_until(
+            leased_at + SUBSCRIPTION_LEASE_DURATION + Ring::SUBSCRIPTION_RECOVERY_INTERVAL,
+        )
+        .await;
+        assert_eq!(
+            ring.subscription_leases_lapsed_total(),
+            2,
+            "the client-held lease and the one with a farther downstream"
+        );
+        assert!(op_manager.lapsed_lease_was_needed(&client_held));
+        assert!(op_manager.lapsed_lease_was_needed(&peer_is_farther));
+        assert!(!op_manager.lapsed_lease_was_needed(&peer_is_closer));
+        assert!(!op_manager.lapsed_lease_was_needed(&unwanted));
+        assert!(!op_manager.lapsed_lease_was_needed(&banned));
+    }
+
+    /// Leases the interest gate refuses (their only downstream is a closer
+    /// co-host) are due until they expire. More of them than a batch, expiring
+    /// just before a client's leases, must not use up the slots those need.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn leases_the_interest_gate_refuses_do_not_hold_back_wanted_ones() {
+        let (op_manager, rx, peers, _guards, store) =
+            op_manager_with_peers_and_store("renewal-refused", 1).await;
+        let ring = &op_manager.ring;
+        let requested = answer_every_request(&op_manager, rx, store);
+        let (mine, theirs) = locations(&op_manager, &peers[0]);
+        let refused: Vec<ContractKey> = (0..50_000)
+            .map(key)
+            .filter(|k| theirs.distance(Location::from(k)) < mine.distance(Location::from(k)))
+            .take(4 * Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL)
+            .collect();
+        assert!(refused.len() > Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL);
+        for k in &refused {
+            ring.subscribe(*k);
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let client = ClientId::next();
+        let leased_at = Instant::now();
+        let wanted: Vec<ContractKey> = (60_000..60_100).map(key).collect();
+        for k in &wanted {
+            ring.subscribe(*k);
+            ring.add_client_subscription(k.id(), client);
+        }
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        let downstream = interest::PeerKey::from(peers[0].pub_key().clone());
+        for k in &refused {
+            ring.add_downstream_subscriber(k, downstream.clone());
+        }
+        assert!(!op_manager.reconcile_wants_renewal(&refused[0]));
+        assert!(op_manager.reconcile_wants_renewal(&wanted[0]));
+
+        tokio::time::sleep_until(
+            leased_at + SUBSCRIPTION_LEASE_DURATION + Ring::SUBSCRIPTION_RECOVERY_INTERVAL,
+        )
+        .await;
+        assert_eq!(
+            ring.subscription_leases_lapsed_total(),
+            0,
+            "wanted leases expired"
+        );
+        assert_eq!(
+            requested.lock().keys().copied().collect::<HashSet<_>>(),
+            wanted.iter().map(|k| *k.id()).collect::<HashSet<_>>(),
+            "exactly the wanted leases are renewed"
+        );
+        let first_two_ticks =
+            SUBSCRIPTION_LEASE_DURATION - SUBSCRIPTION_RENEWAL_INTERVAL + Duration::from_secs(60);
+        assert!(
+            requested
+                .lock()
+                .values()
+                .all(|at| *at < leased_at + first_two_ticks),
+            "a wanted lease waited behind the refused ones"
+        );
+        assert_eq!(
+            ring.subscription_renewals_deferred_total(),
+            0,
+            "refused leases are not renewals left for later"
+        );
+    }
+
+    /// The renewal gate reads each of its demand signals from the live maps,
+    /// and keeps renewing when it does not know its own location.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn renewal_gate_honours_each_demand_signal() {
+        let (op_manager, _rx, peers, _guards) = op_manager_with_peers("renewal-gate", 1).await;
+        let ring = &op_manager.ring;
+        let (mine, theirs) = locations(&op_manager, &peers[0]);
+        let (idle, client_held, read) = (key(60_000), key(60_001), key(60_002));
+        let peer_is_farther = (0..)
+            .map(key)
+            .find(|k| theirs.distance(Location::from(k)) > mine.distance(Location::from(k)))
+            .expect("a contract nearer to us");
+        for k in [idle, read] {
+            ring.host_contract(k, 1, AccessType::Put, HostingCause::Other);
+        }
+        for k in [idle, client_held, read, peer_is_farther] {
+            assert!(!op_manager.reconcile_wants_renewal(&k), "no demand yet");
+        }
+
+        ring.add_client_subscription(client_held.id(), ClientId::next());
+        ring.mark_local_client_access(&read);
+        ring.add_downstream_subscriber(
+            &peer_is_farther,
+            interest::PeerKey::from(peers[0].pub_key().clone()),
+        );
+        assert!(op_manager.reconcile_wants_renewal(&client_held));
+        assert!(op_manager.reconcile_wants_renewal(&read));
+        assert!(op_manager.reconcile_wants_renewal(&peer_is_farther));
+        assert!(!op_manager.reconcile_wants_renewal(&idle));
+
+        ring.connection_manager.clear_own_addr_for_test();
+        assert!(op_manager.reconcile_wants_renewal(&idle));
+    }
+
+    /// Leases go soonest-expiring first, whatever order the shuffle left.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn renewal_batch_takes_the_soonest_expiring_leases_first() {
+        let (op_manager, _rx, _peers, _guards) = op_manager_with_peers("renewal-order", 1).await;
+        let ring = &op_manager.ring;
+        let by_expiry: Vec<ContractKey> = [3, 0, 4, 1, 2].map(key).to_vec();
+        for k in &by_expiry {
+            ring.subscribe(*k);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let candidates: Vec<ContractKey> = (0..5).map(key).collect();
+        assert_eq!(ring.order_renewal_batch(candidates, 5), by_expiry);
+    }
+
+    /// Contracts with no lease are already missing updates, so a steady
+    /// supply of due leases must not starve them: every fourth ordinary
+    /// position is theirs. When either group runs out the other fills in.
+    #[tokio::test(start_paused = true)]
+    async fn contracts_without_a_lease_keep_a_share_of_the_batch() {
+        let now = Instant::now();
+        // Keys below 100 hold a lease; a higher key expires sooner.
+        let expiry = |k: &ContractKey| {
+            let i = u16::from_be_bytes([k.id().as_bytes()[0], k.id().as_bytes()[1]]);
+            (i < 100).then(|| now + Duration::from_secs(200 - u64::from(i)))
+        };
+        let order = |keys: &[u16]| {
+            order_renewal_candidates(
+                keys.iter().copied().map(key).collect(),
+                |_| false,
+                expiry,
+                1,
+            )
+        };
+        let expect = |keys: &[u16]| keys.iter().copied().map(key).collect::<Vec<_>>();
+
+        assert_eq!(
+            order(&[101, 1, 2, 100, 3, 4, 5, 6, 7]),
+            expect(&[7, 6, 5, 101, 4, 3, 2, 100, 1])
+        );
+        assert_eq!(
+            order(&[1, 102, 101, 100]),
+            expect(&[1, 102, 101, 100]),
+            "too few leases: the rest is for contracts without one"
+        );
+        assert_eq!(order(&[1, 2, 3, 4, 5]), expect(&[5, 4, 3, 2, 1]));
+        assert_eq!(order(&[]), expect(&[]));
     }
 }
 
@@ -11741,8 +12033,9 @@ mod instant_now_pin_test {
     /// Number of bare `Instant::now()` call sites expected in this file, all
     /// in test code. Production code must use `self.time_source.now()`.
     /// 6 in `gateway_version_probe_predicate_tests` + 8 in
-    /// `resource_meter_bridge_tests` (#3453).
-    const EXPECTED_BARE_INSTANT_NOW: usize = 14;
+    /// `resource_meter_bridge_tests` (#3453) + 4 in `renewal_capacity_tests`
+    /// (#5564).
+    const EXPECTED_BARE_INSTANT_NOW: usize = 18;
 
     #[test]
     fn no_unexpected_bare_instant_now_call_sites() {

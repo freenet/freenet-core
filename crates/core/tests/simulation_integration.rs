@@ -6691,6 +6691,7 @@ async fn test_suspend_resume_zombie_connections() {
 /// - Pre-fix: 20+ concurrent renewals could saturate the notification channel
 /// - PR #2995: Rate-limited to 5 renewals per interval
 /// - PR #3146: Improved to 10 renewals/interval with smart backpressure
+/// - #5564: Raised to 167, spread over 15s by per-task jitter
 ///
 /// **Test validates:**
 /// - Subscription recovery triggers with 250+ contracts
@@ -16641,10 +16642,10 @@ fn test_no_interest_subscription_root_lease_lapses() {
 /// The production subscription-renewal driver
 /// (`Ring::recover_orphaned_subscriptions`) hard-caps the number of renewal
 /// tasks it spawns per 30s recovery cycle at
-/// `Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL` (10), regardless of how many
+/// `Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL` (167), regardless of how many
 /// contracts are eligible. That per-node rate cap keeps the renewal path
 /// load-safe in production. This test exercises the cap by hosting MANY
-/// (`NUM_CONTRACTS` = 20) contracts on one node, all of which enter the
+/// (`NUM_CONTRACTS` = 200) contracts on one node, all of which enter the
 /// 2-minute renewal window simultaneously (they share an ~8-minute lease set
 /// at startup) so a single cycle has far more eligible contracts than the cap.
 /// It then asserts, via the per-node `max_cycle_batch` metric (the largest
@@ -16652,11 +16653,15 @@ fn test_no_interest_subscription_root_lease_lapses() {
 ///
 ///   * (cap holds, EVERY node) `max_cycle_batch <= MAX_RECOVERY_ATTEMPTS_PER_INTERVAL`.
 ///     This is the regression guard: if the spawn cap were removed, the loaded
-///     node would record `max_cycle_batch == NUM_CONTRACTS` (20) and FAIL.
+///     node would record `max_cycle_batch == NUM_CONTRACTS` (200) and FAIL.
 ///   * (cap engaged, loaded node) `max_cycle_batch == MAX_RECOVERY_ATTEMPTS_PER_INTERVAL`.
 ///     Proves demand exceeded the cap and the cap actually clipped, so the
-///     bound above cannot pass vacuously on a node that never had >10 eligible
-///     contracts at once.
+///     bound above cannot pass vacuously on a node that never had more eligible
+///     contracts at once than the cap.
+///
+/// That the cap is high enough to keep every lease (#5564) is asserted by
+/// `one_client_at_its_subscription_limit_keeps_every_lease` in `ring.rs`; here
+/// most renewals find no other host, so leases lapse whatever the cap.
 #[test_log::test]
 fn test_subscription_renewal_load_stays_bounded() {
     use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimNetwork, SimOperation};
@@ -16665,17 +16670,17 @@ fn test_subscription_renewal_load_stays_bounded() {
     // crate). The renewal driver breaks its spawn loop once `attempted` reaches
     // this value, so no node may exceed it in a single 30s cycle. Frozen value;
     // if the production constant changes, update this and the rationale above.
-    const MAX_RECOVERY_ATTEMPTS_PER_INTERVAL: u64 = 10;
+    const MAX_RECOVERY_ATTEMPTS_PER_INTERVAL: u64 = 167;
     // Hosted-on-the-loaded-node contract count. Chosen well above the cap so a
     // single renewal-window cycle has many more eligible contracts than the cap
-    // can spawn.
-    const NUM_CONTRACTS: usize = 20;
+    // can spawn. `create_test_contract` takes a `u8` seed, so at most 256.
+    const NUM_CONTRACTS: usize = 200;
 
     // Metastable load behavior: assert across several seeds, not just one.
     // The cap-ENGAGED check (B) is evaluated across seeds AFTER this loop (see
     // below); each iteration records the loaded node's peak batch here.
     let mut per_seed_loaded_max_batch: Vec<u64> = Vec::new();
-    for seed in [0x4601_0001u64, 0x4601_0002, 0x4601_0003] {
+    for seed in [0x4601_0001u64, 0x4601_0002] {
         let network_name = format!("renewal-scale-{seed:x}");
         // Leak to obtain the &'static str SimNetwork::new requires; one small
         // allocation per seed in a test is fine (same pattern as the storm test).
@@ -16694,7 +16699,7 @@ fn test_subscription_renewal_load_stays_bounded() {
         let num_nodes = node_locations.len();
 
         let rt = create_runtime();
-        let sim = rt.block_on(async {
+        let mut sim = rt.block_on(async {
             SimNetwork::new_with_node_locations(
                 network_name,
                 1,         // 1 gateway
@@ -16713,6 +16718,10 @@ fn test_subscription_renewal_load_stays_bounded() {
         let loaded_addr = sim
             .node_address(&loaded_label)
             .unwrap_or_else(|| panic!("loaded node has no address (seed {seed:x})"));
+
+        // Subscribe quickly, so the client subscriptions (which refresh the
+        // leases) keep the leases due together.
+        sim.with_controlled_op_interval(Duration::from_millis(10));
 
         // Build NUM_CONTRACTS distinct contracts and host them all on the loaded
         // node (seeded as genuinely hosted + actively subscribed at startup, so
@@ -16744,13 +16753,13 @@ fn test_subscription_renewal_load_stays_bounded() {
         }
 
         // Run past the 6-minute renewal-window opening (8-min lease - 2-min
-        // window) and several 30s cycles into it. 540s post-op wait gives the
+        // window) and several 30s cycles into it. 450s post-op wait gives the
         // window-burst cycles where all NUM_CONTRACTS are eligible at once.
         let result = sim.run_controlled_simulation(
             seed,
             operations,
             Duration::from_secs(900),
-            Duration::from_secs(540),
+            Duration::from_secs(450),
         );
         assert!(
             result.turmoil_result.is_ok(),
@@ -17580,11 +17589,12 @@ fn test_subscription_count_tracks_demand_not_cache() {
              (subscribes never took or all lapsed), so the cache==0 result is vacuous"
         );
 
-        // Renewal batch cap (#4601): no node fans out more than 10 renewals per
-        // 30s cycle, regardless of how many contracts are eligible.
+        // No node renews more than the scenario's 10 contracts in one 30s cycle.
+        // (The renewal cap itself is higher; see
+        // `test_subscription_renewal_load_stays_bounded`.)
         assert!(
             metrics.max_cycle_batch <= 10,
-            "seed={seed:x}: max_cycle_batch ({}) exceeded the renewal cap of 10",
+            "seed={seed:x}: max_cycle_batch ({}) exceeded the scenario's 10 contracts",
             metrics.max_cycle_batch
         );
     }

@@ -238,11 +238,12 @@ pub struct RenewalMetrics {
     /// recovery cycle (the per-cycle batch size, `attempted`). This is the
     /// direct, deterministic measurement of the production renewal rate cap:
     /// `recover_orphaned_subscriptions` breaks its spawn loop once `attempted`
-    /// reaches `MAX_RECOVERY_ATTEMPTS_PER_INTERVAL` (10), so under the cap this
-    /// value can never exceed 10 no matter how many contracts are eligible. A
-    /// migration-at-scale test asserts `max_cycle_batch <= 10` per node as the
-    /// regression guard for the cap (#4601); if the cap were removed, a node
-    /// with N > 10 simultaneously-eligible contracts would record N here.
+    /// reaches `MAX_RECOVERY_ATTEMPTS_PER_INTERVAL`, so this value can never
+    /// exceed the cap no matter how many contracts are eligible. A
+    /// migration-at-scale test asserts that per node as the regression guard
+    /// for the cap (#4601); if the cap were removed, a node with more
+    /// simultaneously-eligible contracts than the cap would record them all
+    /// here.
     pub max_cycle_batch: u64,
     /// Largest number of PROMPT re-root subscribes this node spawned in response
     /// to ANY single connection-drop event (#4642 piece F). This is the
