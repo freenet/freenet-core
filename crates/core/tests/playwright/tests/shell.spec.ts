@@ -1074,3 +1074,69 @@ test("navigating to a page with no <title> at all leaves the tab on the previous
   // above), but the tab title must be UNCHANGED from before the hop.
   await expect(page).toHaveTitle("Freenet shell smoke-test fixture");
 });
+
+// #6629: an app that saves a file the ordinary way (`<a download>` on a blob:
+// URL) got nothing in Firefox and WebKit, which check that navigation against
+// the SHELL's frame-src. Only fails there; Chromium never enforced it.
+test("a blob: download started in the app frame reaches the user", async ({
+  page,
+}) => {
+  await page.goto(shellUrl!);
+  const frame = await fixtureFrame(page);
+  const download = page.waitForEvent("download", { timeout: 15_000 });
+  await frame.locator("#title").evaluate(() => {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(
+      new Blob(['{"ok":true}'], { type: "application/json" }),
+    );
+    a.download = "backup.json";
+    document.body.appendChild(a);
+    a.click();
+  });
+  expect((await download).suggestedFilename()).toBe("backup.json");
+});
+
+// The other side of allowing blob: in the shell's frame-src: the app can now
+// load a blob: document into its own frame. It must stay as confined as the
+// app itself: an opaque origin, no way into the shell, and no shared cookies or
+// storage. Cookies are checked by effect, not by exception: WebKit returns an
+// empty document.cookie for the blob: document where the others throw.
+test("a blob: document in the app frame stays sandboxed", async ({ page }) => {
+  await page.goto(shellUrl!);
+  const frame = await fixtureFrame(page);
+  await page.evaluate(() => {
+    document.cookie = "shellcanary=1";
+    addEventListener("message", (e) => {
+      if (e.data?.blobProbe) (window as any).__blobProbe = e.data.blobProbe;
+    });
+  });
+  const probe = `(() => {
+    const attempt = (f) => { try { return "got:" + f(); } catch (e) { return e.name; } };
+    return {
+      origin: self.origin,
+      parentDocument: attempt(() => parent.document.title),
+      storage: attempt(() => localStorage.length),
+      cookie: attempt(() => { document.cookie = "blobcanary=1"; return document.cookie; }),
+    };
+  })()`;
+  await frame.locator("#title").evaluate((_, p) => {
+    const html =
+      `<script>parent.postMessage({ blobProbe: { ...${p}, ` +
+      `protocol: location.protocol } }, "*");</` +
+      `script>`;
+    location.href = URL.createObjectURL(
+      new Blob([html], { type: "text/html" }),
+    );
+  }, probe);
+  await page.waitForFunction(() => (window as any).__blobProbe);
+  const blob = await page.evaluate(() => (window as any).__blobProbe);
+
+  expect(blob.protocol).toBe("blob:");
+  expect(blob.origin).toBe("null");
+  expect(blob.parentDocument).toBe("SecurityError");
+  expect(blob.storage).toBe("SecurityError");
+  expect(blob.cookie).not.toContain("shellcanary");
+  const shellCookie = await page.evaluate(() => document.cookie);
+  expect(shellCookie).toContain("shellcanary");
+  expect(shellCookie).not.toContain("blobcanary");
+});

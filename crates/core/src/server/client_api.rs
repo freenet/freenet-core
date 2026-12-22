@@ -42,7 +42,14 @@ use super::{
 /// and notifications can never show on mobile (where the page-level
 /// `Notification` constructor is unsupported). `worker-src 'self'` is the
 /// minimal directive that permits the same-origin worker.
-const SHELL_PAGE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; frame-src 'self'; style-src 'unsafe-inline'; img-src data:; connect-src 'self' ws: wss:; worker-src 'self'; frame-ancestors 'none'";
+///
+/// `frame-src` lists `blob:` because Firefox and WebKit check a
+/// `<a download href="blob:...">` clicked inside the app frame against THIS
+/// directive and drop it silently otherwise (#6629). It also lets the app frame
+/// navigate itself to a `blob:` document, which gains nothing: the iframe's
+/// `sandbox` attribute still applies, so the origin stays opaque. Do not add
+/// `data:` or any remote source.
+const SHELL_PAGE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; frame-src 'self' blob:; style-src 'unsafe-inline'; img-src data:; connect-src 'self' ws: wss:; worker-src 'self'; frame-ancestors 'none'";
 
 /// [`SHELL_PAGE_CSP`], with the identity-handoff source origin added to
 /// `frame-src` when the shell may load the handoff page. The origin is
@@ -54,8 +61,8 @@ pub(super) fn shell_page_csp(handoff_source: Option<&str>) -> axum::http::Header
         return axum::http::HeaderValue::from_static(SHELL_PAGE_CSP);
     };
     let csp = SHELL_PAGE_CSP.replacen(
-        "frame-src 'self';",
-        &format!("frame-src 'self' {source};"),
+        "frame-src 'self' blob:;",
+        &format!("frame-src 'self' blob: {source};"),
         1,
     );
     axum::http::HeaderValue::from_str(&csp)
@@ -2021,6 +2028,20 @@ mod tests {
             worker_src.contains("'self'"),
             "worker-src must include 'self' so /freenet-notify-sw.js can register; got: {worker_src}"
         );
+    }
+
+    /// Regression #6629: Firefox and WebKit check a `<a download href="blob:">`
+    /// clicked in the app frame against the SHELL's `frame-src`, and drop it
+    /// silently unless `blob:` is listed. The widening stops there: no `data:`,
+    /// no wildcard, no remote scheme.
+    #[test]
+    fn shell_page_csp_frame_src_allows_self_and_blob_only() {
+        let frame_src = SHELL_PAGE_CSP
+            .split(';')
+            .map(str::trim)
+            .find(|d| d.starts_with("frame-src"))
+            .expect("frame-src directive present");
+        assert_eq!(frame_src, "frame-src 'self' blob:");
     }
 
     /// `GET /freenet-notify-sw.js` must serve the notification service worker as

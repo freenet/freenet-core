@@ -275,13 +275,13 @@ fn shell_csp_frames_the_source_only_on_a_receiver() {
     use super::super::client_api::shell_page_csp;
     let plain = shell_page_csp(None);
     assert!(
-        plain.to_str().unwrap().contains("frame-src 'self';"),
+        plain.to_str().unwrap().contains("frame-src 'self' blob:;"),
         "{plain:?}"
     );
     let with = shell_page_csp(Some(SOURCE));
     let with = with.to_str().unwrap();
     assert!(
-        with.contains(&format!("frame-src 'self' {SOURCE};")),
+        with.contains(&format!("frame-src 'self' blob: {SOURCE};")),
         "{with}"
     );
     assert!(with.contains("frame-ancestors 'none'"), "{with}");
