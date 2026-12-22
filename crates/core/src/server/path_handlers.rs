@@ -8964,6 +8964,48 @@ mod tests {
         );
     }
 
+    /// Regression test for freenet/river#1118: the shell page painted no
+    /// background, so iOS Safari in dark mode showed white around a dark app
+    /// (Safari fills toolbars, safe areas and overscroll from the top-level
+    /// page). Substring pin only: `shell-theme.spec.ts` checks what browsers
+    /// actually paint.
+    #[tokio::test]
+    async fn shell_page_background_follows_dark_mode_and_app_frame_stays_white() {
+        let token = AuthToken::generate();
+        for hosted in [false, true] {
+            let html = response_body(
+                shell_page(&token, "testkey123", ApiVersion::V1, None, None, hosted).unwrap(),
+            )
+            .await;
+            // The shell's own style block is the first one; hosted mode adds a
+            // second for its bar.
+            let style = html
+                .split_once("<style>")
+                .and_then(|(_, rest)| rest.split_once("</style>"))
+                .map(|(style, _)| style)
+                .expect("shell style block");
+            assert!(
+                style.contains("@media (prefers-color-scheme:dark){html,body{background:#0a0a0b}}"),
+                "hosted={hosted}: dark background rule missing: {style}"
+            );
+            // An app that paints no background shows whatever is behind its
+            // transparent frame, and expects white there.
+            assert!(
+                style.contains("#app{background:#fff}"),
+                "hosted={hosted}: app frame must stay white: {style}"
+            );
+            // Declaring a color-scheme on the shell would give the frame of
+            // every app that declares none an opaque canvas of the other scheme.
+            assert!(
+                !style
+                    .replace("prefers-color-scheme", "")
+                    .contains("color-scheme"),
+                "hosted={hosted}: the shell must not declare color-scheme: {style}"
+            );
+            assert!(!html.contains(r#"name="color-scheme""#));
+        }
+    }
+
     #[tokio::test]
     async fn shell_page_contains_iframe_and_bridge() {
         let token = AuthToken::generate();
