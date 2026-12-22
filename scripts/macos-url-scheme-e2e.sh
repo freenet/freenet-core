@@ -17,6 +17,9 @@
 #      rather than a second copy;
 #   4. launchd's wrapper, started from the repaired agent, shows the icon and
 #      receives links.
+#   5. a new install asks for an administrator password to put freenet on PATH,
+#      and an app reopened by the bundle updater never does, but still starts
+#      its node (#5321).
 #
 # The icon checks only prove anything on macOS 26 or later, so it fails on
 # anything older.
@@ -33,7 +36,8 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 # It replaces ~/Applications/Freenet.app, kills the running Freenet wrapper,
-# rewrites the Launch-at-Login agent and sets session-wide launchctl variables:
+# rewrites the Launch-at-Login agent, makes /usr/local/bin root-only and sets
+# session-wide launchctl variables:
 # fine on a throwaway CI runner, destructive on a developer's Mac.
 if [[ -z "${CI:-}" ]]; then
     echo "macos-url-scheme-e2e.sh: refusing to run outside CI (set CI=1 on a throwaway machine)" >&2
@@ -385,5 +389,88 @@ click_link "freenet://$RIVER/"
 wait_for_count 4 || fail "the launchd-started instance never handled the link"
 echo "ok - a link reaches the instance launchd started (as at login)"
 launchctl bootout "$AGENT" >/dev/null 2>&1 || true
+stop_app
 
-echo "All macOS freenet:// checks passed."
+# 5. The administrator password dialog (#5321). It appears only when
+# /usr/local/bin needs root, so make that so whatever the runner image does.
+sudo mkdir -p /usr/local/bin
+sudo rm -f /usr/local/bin/freenet /usr/local/bin/fdev
+sudo chown root:wheel /usr/local/bin
+sudo chmod 755 /usr/local/bin
+[[ ! -w /usr/local/bin ]] || fail "/usr/local/bin is still writable, so nothing would need a password"
+STATE="$HOME/Library/Application Support/freenet"
+UPDATER_LOG="$HOME/Library/Caches/Freenet/updater/updater.log"
+PASSWORD_DIALOG='osascript.*with administrator privileges'
+ASKED='CLI symlink setup: asking for an administrator password'
+NOT_ASKED='CLI symlink setup: not asking for an administrator password'
+
+wrapper_logged() {
+    grep -qF "$1" "$LOG_DIR"/freenet-wrapper.*.log 2>/dev/null
+}
+wait_for() { # <seconds> <command...>
+    local tries="$1"
+    shift
+    for _ in $(seq 1 "$tries"); do
+        "$@" >/dev/null 2>&1 && return 0
+        sleep 1
+    done
+    return 1
+}
+
+# 5a. A new install asks, which shows that 5b can detect the dialog. The node
+# must not wait for the answer.
+pkill -f "$PASSWORD_DIALOG" 2>/dev/null || true # one left open by step 2b
+rm -f "$STATE/.first-run-complete" "$STATE/.cli-symlinks-setup-attempted" "$UPDATER_LOG" \
+    "$LOG_DIR"/freenet-wrapper.*.log
+click_link "$APP"
+wait_for 60 wrapper_logged "$ASKED" || fail "a new install did not offer to put freenet on PATH"
+wait_for 120 curl -fsS -o /dev/null http://127.0.0.1:7509/ \
+    || fail "the node did not start while the password dialog was open"
+echo "ok - a new install asks for an administrator password, and its node starts regardless"
+pkill -f "$PASSWORD_DIALOG" 2>/dev/null || true
+stop_app
+
+# 5b. Replace the running app with the updater script the node uses, unchanged
+# since the first release that could show the dialog, so this is what an update
+# from any of them does. Once for a user who has finished onboarding, and once
+# for one whose dashboard never opened, where only the updater's log shows that
+# this is not a new install.
+for onboarded in true false; do
+    mkdir -p "$STATE" "$(dirname "$UPDATER_LOG")"
+    touch "$STATE/.cli-symlinks-setup-attempted"
+    click_link "$APP"
+    wait_for 60 pgrep -f "$NODE" || fail "the app to be updated did not start"
+
+    # As left by a release from before the dialog existed.
+    rm -f "$STATE/.cli-symlinks-setup-attempted" "$LOG_DIR"/freenet-wrapper.*.log
+    staged="$HOME/Applications/.Freenet.app.staging.$$"
+    ditto "$OUT/Freenet.app" "$staged"
+    /bin/bash "$REPO/crates/core/scripts/macos-bundle-updater.sh" "$APP" "$staged" "$UPDATER_LOG" &
+    updater=$!
+    wait_for 30 grep -q 'Updater started' "$UPDATER_LOG" || fail "the updater did not start"
+    # Not stop_app: its repeated kills could hit the relaunched app.
+    pkill -f "$RUN_WRAPPER" || true
+    pkill -f "$NODE" || true
+    if $onboarded; then
+        touch "$STATE/.first-run-complete"
+    else
+        rm -f "$STATE/.first-run-complete"
+    fi
+    wait "$updater" || { cat "$UPDATER_LOG" >&2; fail "the updater failed"; }
+
+    wait_for 60 wrapper_logged "$NOT_ASKED" \
+        || fail "the updated app did not decide against the password dialog (onboarded=$onboarded)"
+    # Reopened exactly as a double-click would, so only the state on disk can
+    # have made the difference.
+    pgrep -f 'Freenet.app/Contents/MacOS/freenet-bin$' >/dev/null \
+        || fail "the updated app was not started through LaunchServices"
+    wait_for 120 curl -fsS -o /dev/null http://127.0.0.1:7509/ \
+        || fail "the updated app did not start its node (onboarded=$onboarded)"
+    if wrapper_logged "$ASKED" || pgrep -fl "$PASSWORD_DIALOG" >&2; then
+        fail "the updated app asked for an administrator password (onboarded=$onboarded)"
+    fi
+    stop_app
+done
+echo "ok - an app reopened by the updater starts its node and never asks for a password"
+
+echo "All macOS app checks passed."
