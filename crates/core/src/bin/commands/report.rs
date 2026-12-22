@@ -267,6 +267,12 @@ pub struct LogContents {
     /// rather than by the time window the node's logs use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapper_log: Option<String>,
+    /// Why logs are missing or incomplete: the log directory or a log file
+    /// (the wrapper log included) could not be read, or there was nothing
+    /// there. Without it every one of those looks like a node that logged
+    /// `0 bytes` (#5234).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs_error: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -383,12 +389,26 @@ impl ReportCommand {
             .or_else(get_log_dir)
             .context("Unsupported platform for log collection")?;
 
-        // Find log files - support both legacy names and rolling log patterns
-        let main_log_files = find_log_files(&log_dir, "freenet");
-        let error_log_files = find_log_files(&log_dir, "freenet.error");
+        let mut problems = LogProblems::default();
 
-        let (main_log, main_log_original_size) = read_and_merge_log_files(&main_log_files);
-        let (error_log, error_log_original_size) = read_and_merge_log_files(&error_log_files);
+        // Find log files - support both legacy names and rolling log patterns
+        let main_log_files = find_log_files(&log_dir, "freenet", &mut problems);
+        let error_log_files = find_log_files(&log_dir, "freenet.error", &mut problems);
+
+        let (main_log, main_log_original_size) =
+            read_and_merge_log_files(&main_log_files, &mut problems);
+        let (error_log, error_log_original_size) =
+            read_and_merge_log_files(&error_log_files, &mut problems);
+
+        // Nothing failed, yet there may be nothing to send: say which it is.
+        if problems.0.is_empty() {
+            if main_log_files.is_empty() && error_log_files.is_empty() {
+                problems.push(format!("no log files found in {}", log_dir.display()));
+            } else if main_log_original_size + error_log_original_size == 0 {
+                problems.push(format!("log files are empty in {}", log_dir.display()));
+            }
+        }
+        let wrapper_log = read_wrapper_log_tail(&log_dir, MAX_WRAPPER_LOG_SIZE, &mut problems);
 
         // Calculate filtered content sizes
         let main_log_size = main_log.as_ref().map(|s| s.len() as u64).unwrap_or(0);
@@ -401,7 +421,8 @@ impl ReportCommand {
             error_log_size_bytes: error_log_size,
             main_log_original_size_bytes: main_log_original_size,
             error_log_original_size_bytes: error_log_original_size,
-            wrapper_log: read_wrapper_log_tail(&log_dir, MAX_WRAPPER_LOG_SIZE),
+            wrapper_log,
+            logs_error: problems.into_message(),
         })
     }
 
@@ -656,19 +677,25 @@ fn summary_lines(report: &DiagnosticReport) -> Vec<String> {
     let filtered_size = report.logs.main_log_size_bytes + report.logs.error_log_size_bytes;
     let original_size =
         report.logs.main_log_original_size_bytes + report.logs.error_log_original_size_bytes;
+    let contents = log_contents(report.home_rewritten);
+    // The note on what logs contain stays whenever any log is sent.
+    let nothing_sent = filtered_size == 0 && report.logs.wrapper_log.is_none();
+    let detail = match &report.logs.logs_error {
+        Some(error) if nothing_sent => error.clone(),
+        Some(error) => format!("{contents}; incomplete: {error}"),
+        None => contents.to_string(),
+    };
     if original_size > filtered_size {
         lines.push(format!(
-            "  - Logs: {} (last {} min of {} on disk; {})",
+            "  - Logs: {} (last {} min of {} on disk; {detail})",
             format_bytes(filtered_size),
             LOG_RETENTION_MINUTES,
             format_bytes(original_size),
-            log_contents(report.home_rewritten)
         ));
     } else {
         lines.push(format!(
-            "  - Logs: {} ({})",
-            format_bytes(filtered_size),
-            log_contents(report.home_rewritten)
+            "  - Logs: {} ({detail})",
+            format_bytes(filtered_size)
         ));
     }
     if let Some(wrapper) = &report.logs.wrapper_log {
@@ -749,6 +776,7 @@ fn sanitize_report(report: &mut DiagnosticReport, homes: &[String], logins: &[St
         &mut report.logs.main_log,
         &mut report.logs.error_log,
         &mut report.logs.wrapper_log,
+        &mut report.logs.logs_error,
         &mut report.network_status,
         &mut report.network_status_error,
         &mut report.auto_update_status,
@@ -1604,37 +1632,82 @@ pub(super) fn printable_error_body(body: &str) -> String {
     shown
 }
 
+/// How many log collection failures the report spells out; the rest are
+/// counted. Every rotated file fails the same way when permissions are wrong.
+const MAX_LOG_PROBLEMS: usize = 3;
+
+/// What went wrong while collecting logs, for [`LogContents::logs_error`].
+#[derive(Default)]
+struct LogProblems(Vec<String>);
+
+impl LogProblems {
+    /// Records `problem` once: each log prefix lists the same directory.
+    fn push(&mut self, problem: String) {
+        if !self.0.contains(&problem) {
+            self.0.push(problem);
+        }
+    }
+
+    fn failed(&mut self, action: &str, path: &Path, error: &io::Error) {
+        self.push(format!("cannot {action} {}: {error}", path.display()));
+    }
+
+    fn into_message(self) -> Option<String> {
+        let more = self.0.len().saturating_sub(MAX_LOG_PROBLEMS);
+        let shown: Vec<_> = self.0.into_iter().take(MAX_LOG_PROBLEMS).collect();
+        let mut message = (!shown.is_empty()).then(|| shown.join("; "))?;
+        if more > 0 {
+            message.push_str(&format!("; and {more} more"));
+        }
+        Some(message)
+    }
+}
+
 /// Find log files matching the given prefix.
 /// Supports both legacy format (freenet.log) and rolling format (freenet.YYYY-MM-DD.log).
 /// Returns files sorted by modification time (newest first).
-fn find_log_files(log_dir: &PathBuf, prefix: &str) -> Vec<PathBuf> {
+fn find_log_files(log_dir: &PathBuf, prefix: &str, problems: &mut LogProblems) -> Vec<PathBuf> {
     let mut files = Vec::new();
+    let listing = fs::read_dir(log_dir);
 
     // Check for legacy file first
     let legacy_path = log_dir.join(format!("{}.log", prefix));
-    if legacy_path.exists() {
-        files.push(legacy_path);
+    match legacy_path.try_exists() {
+        Ok(true) => files.push(legacy_path),
+        Ok(false) => {}
+        // When the directory cannot be listed, that error says it all.
+        Err(error) if listing.is_ok() => problems.failed("stat", &legacy_path, &error),
+        Err(_) => {}
     }
 
     // Look for rolling log files (freenet.YYYY-MM-DD.log or freenet.YYYY-MM-DD-HH.log pattern)
-    if let Ok(entries) = fs::read_dir(log_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                // Match pattern: prefix.YYYY-MM-DD.log (daily) or prefix.YYYY-MM-DD-HH.log (hourly)
-                if name.starts_with(prefix)
-                    && name.ends_with(".log")
-                    && name.len() > prefix.len() + 5
-                {
-                    // Check if it has a date pattern (daily: 11 chars, hourly: 14 chars)
-                    let middle = &name[prefix.len()..name.len() - 4];
-                    if middle.starts_with('.') && (middle.len() == 11 || middle.len() == 14) {
-                        // .YYYY-MM-DD or .YYYY-MM-DD-HH
-                        files.push(path);
+    match listing {
+        Ok(entries) => {
+            for entry in entries {
+                let path = match entry {
+                    Ok(entry) => entry.path(),
+                    Err(error) => {
+                        problems.failed("list log directory", log_dir, &error);
+                        continue;
+                    }
+                };
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    // Match pattern: prefix.YYYY-MM-DD.log (daily) or prefix.YYYY-MM-DD-HH.log (hourly)
+                    if name.starts_with(prefix)
+                        && name.ends_with(".log")
+                        && name.len() > prefix.len() + 5
+                    {
+                        // Check if it has a date pattern (daily: 11 chars, hourly: 14 chars)
+                        let middle = &name[prefix.len()..name.len() - 4];
+                        if middle.starts_with('.') && (middle.len() == 11 || middle.len() == 14) {
+                            // .YYYY-MM-DD or .YYYY-MM-DD-HH
+                            files.push(path);
+                        }
                     }
                 }
             }
         }
+        Err(error) => problems.failed("list log directory", log_dir, &error),
     }
 
     // Sort by modification time, newest first
@@ -1650,11 +1723,17 @@ fn find_log_files(log_dir: &PathBuf, prefix: &str) -> Vec<PathBuf> {
 /// The last `max_bytes` of the newest service wrapper log
 /// (`freenet-wrapper.YYYY-MM-DD.log`), starting at a line boundary, or `None`
 /// when there is none.
-fn read_wrapper_log_tail(log_dir: &PathBuf, max_bytes: usize) -> Option<String> {
-    let newest = find_log_files(log_dir, "freenet-wrapper")
+fn read_wrapper_log_tail(
+    log_dir: &PathBuf,
+    max_bytes: usize,
+    problems: &mut LogProblems,
+) -> Option<String> {
+    let newest = find_log_files(log_dir, "freenet-wrapper", problems)
         .into_iter()
         .next()?;
-    let bytes = fs::read(newest).ok()?;
+    let bytes = fs::read(&newest)
+        .map_err(|error| problems.failed("read", &newest, &error))
+        .ok()?;
     let start = bytes.len().saturating_sub(max_bytes);
     let tail = &bytes[start..];
     let tail = match (start > 0, tail.iter().position(|&b| b == b'\n')) {
@@ -1667,7 +1746,10 @@ fn read_wrapper_log_tail(log_dir: &PathBuf, max_bytes: usize) -> Option<String> 
 /// Read and merge multiple log files, filtering to the last 30 minutes.
 /// Returns (merged_content, total_original_size).
 /// Applies MAX_TOTAL_LOG_SIZE limit, keeping most recent entries if exceeded.
-fn read_and_merge_log_files(files: &[PathBuf]) -> (Option<String>, u64) {
+fn read_and_merge_log_files(
+    files: &[PathBuf],
+    problems: &mut LogProblems,
+) -> (Option<String>, u64) {
     if files.is_empty() {
         return (None, 0);
     }
@@ -1679,7 +1761,7 @@ fn read_and_merge_log_files(files: &[PathBuf]) -> (Option<String>, u64) {
     // This way, most recent entries are at the end, and truncating from the beginning
     // preserves the most recent (most relevant) logs.
     for file in files.iter().rev() {
-        let (content, size) = read_log_file(file);
+        let (content, size) = read_log_file(file, problems);
         total_original_size += size;
         if let Some(content) = content {
             all_content.push(content);
@@ -1724,16 +1806,22 @@ fn read_and_merge_log_files(files: &[PathBuf]) -> (Option<String>, u64) {
 /// If the file contains no parseable timestamps (e.g., panic backtraces,
 /// stderr output), the entire file is included so that crash diagnostics
 /// are never silently discarded.
-fn read_log_file(path: &PathBuf) -> (Option<String>, u64) {
+fn read_log_file(path: &PathBuf, problems: &mut LogProblems) -> (Option<String>, u64) {
     let metadata = match fs::metadata(path) {
         Ok(m) => m,
-        Err(_) => return (None, 0),
+        Err(error) => {
+            problems.failed("stat", path, &error);
+            return (None, 0);
+        }
     };
     let original_size = metadata.len();
 
     let file = match fs::File::open(path) {
         Ok(f) => f,
-        Err(_) => return (None, original_size),
+        Err(error) => {
+            problems.failed("open", path, &error);
+            return (None, original_size);
+        }
     };
 
     let cutoff = Utc::now() - Duration::minutes(LOG_RETENTION_MINUTES);
@@ -1747,7 +1835,13 @@ fn read_log_file(path: &PathBuf) -> (Option<String>, u64) {
     for line in reader.lines() {
         let line = match line {
             Ok(l) => l,
-            Err(_) => continue,
+            // A line that is not UTF-8 is consumed, so the next one can be read.
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,
+            // Any other error can repeat forever without advancing.
+            Err(error) => {
+                problems.failed("read", path, &error);
+                break;
+            }
         };
 
         // Try to extract timestamp from this line
@@ -2084,6 +2178,7 @@ mod tests {
                 main_log_original_size_bytes: 0,
                 error_log_original_size_bytes: 0,
                 wrapper_log: None,
+                logs_error: None,
             },
             config: None,
             network_status: None,
@@ -2473,6 +2568,7 @@ mod tests {
                 main_log_original_size_bytes: 100,
                 error_log_original_size_bytes: 0,
                 wrapper_log: None,
+                logs_error: None,
             },
             config: None,
             network_status: None,
@@ -2776,7 +2872,7 @@ ws-api-port = 8080
         fs::write(log_dir.join("other.log"), "unrelated").unwrap();
 
         // Test finding main log files
-        let main_files = find_log_files(&log_dir, "freenet");
+        let main_files = find_log_files(&log_dir, "freenet", &mut LogProblems::default());
         let main_names: Vec<_> = main_files
             .iter()
             .filter_map(|p| p.file_name())
@@ -2805,7 +2901,7 @@ ws-api-port = 8080
         );
 
         // Test finding error log files
-        let error_files = find_log_files(&log_dir, "freenet.error");
+        let error_files = find_log_files(&log_dir, "freenet.error", &mut LogProblems::default());
         let error_names: Vec<_> = error_files
             .iter()
             .filter_map(|p| p.file_name())
@@ -2839,7 +2935,7 @@ stack backtrace:
    3: freenet::main";
         fs::write(&log_path, panic_content).unwrap();
 
-        let (content, original_size) = read_log_file(&log_path);
+        let (content, original_size) = read_log_file(&log_path, &mut LogProblems::default());
 
         assert!(
             content.is_some(),
@@ -3011,7 +3107,7 @@ stack backtrace:
                 .set_modified(now - age)
                 .unwrap();
         }
-        let tail = read_wrapper_log_tail(&dir, 64).unwrap();
+        let tail = read_wrapper_log_tail(&dir, 64, &mut LogProblems::default()).unwrap();
         assert!(tail.len() <= 64, "{}", tail.len());
         assert!(tail.lines().all(|line| line == "newest"), "{tail}");
         // The report carries at most this much of it.
@@ -3025,23 +3121,30 @@ stack backtrace:
     fn the_report_carries_the_end_of_the_wrapper_log() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();
-        assert_eq!(read_wrapper_log_tail(&dir, 64), None);
+        assert_eq!(
+            read_wrapper_log_tail(&dir, 64, &mut LogProblems::default()),
+            None
+        );
         fs::write(dir.join("freenet.2026-10-15.log"), "node line\n").unwrap();
-        assert_eq!(read_wrapper_log_tail(&dir, 64), None, "not a wrapper log");
+        assert_eq!(
+            read_wrapper_log_tail(&dir, 64, &mut LogProblems::default()),
+            None,
+            "not a wrapper log"
+        );
         let mut log = String::new();
         for i in 0..20 {
             log.push_str(&format!("12:00:{i:02}: line {i}\n"));
         }
         log.push_str("Freenet update to 0.2.141 failed: connection reset\n");
         fs::write(dir.join("freenet-wrapper.2026-10-15.log"), &log).unwrap();
-        let tail = read_wrapper_log_tail(&dir, 80).unwrap();
+        let tail = read_wrapper_log_tail(&dir, 80, &mut LogProblems::default()).unwrap();
         assert!(tail.ends_with("connection reset\n"), "{tail}");
         assert!(tail.len() <= 80);
         assert!(
             tail.starts_with("12:") || tail.starts_with("Freenet"),
             "starts at a line: {tail}"
         );
-        let whole = read_wrapper_log_tail(&dir, 64 * 1024).unwrap();
+        let whole = read_wrapper_log_tail(&dir, 64 * 1024, &mut LogProblems::default()).unwrap();
         assert_eq!(whole, log);
         let report = ReportCommand {
             local: None,
@@ -4161,6 +4264,7 @@ stack backtrace:
                 main_log_original_size_bytes: 0,
                 error_log_original_size_bytes: 0,
                 wrapper_log: None,
+                logs_error: None,
             },
             config: None,
             network_status: None,
@@ -4210,12 +4314,230 @@ stack backtrace:
 2020-01-01T00:00:01.000000Z  INFO freenet: Old log entry 2";
         fs::write(&log_path, old_content).unwrap();
 
-        let (content, original_size) = read_log_file(&log_path);
+        let (content, original_size) = read_log_file(&log_path, &mut LogProblems::default());
 
         assert!(
             content.is_none(),
             "Old timestamped entries should be filtered out"
         );
         assert_eq!(original_size, old_content.len() as u64);
+    }
+
+    // #5234: log collection must say why it has nothing (or not everything)
+    // instead of reporting a bare `0 bytes`. These read the serialized report
+    // and the printed summary, which is what a support reader sees.
+
+    /// Collects the logs in `dir` and returns them with `logs.logs_error`.
+    fn collect_from(dir: &Path) -> (LogContents, Option<String>) {
+        let command = ReportCommand {
+            local: None,
+            message: None,
+            no_message: true,
+            server: String::new(),
+            yes: false,
+        };
+        let logs = command.collect_logs(Some(dir.to_path_buf())).unwrap();
+        let error = serde_json::to_value(&logs).unwrap()["logs_error"]
+            .as_str()
+            .map(str::to_string);
+        (logs, error)
+    }
+
+    fn summary_of(logs: LogContents) -> String {
+        let mut report = sample_report();
+        report.logs = logs;
+        summary_lines(&report).join("\n")
+    }
+
+    /// `error` is in the report and on the summary's logs line.
+    fn assert_reported(logs: LogContents, error: Option<String>, expected: &[&str]) {
+        let error = error.expect("the report must say why");
+        let summary = summary_of(logs);
+        let line = summary
+            .lines()
+            .find(|line| line.starts_with("  - Logs: "))
+            .expect("logs line");
+        for part in expected {
+            assert!(error.contains(part), "{part:?} not in {error:?}");
+            assert!(line.contains(part), "{part:?} not in {line:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_log_directory_is_reported_as_such() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("no-such-dir");
+        let (logs, error) = collect_from(&dir);
+        assert_reported(logs, error, &["cannot list log directory", "no-such-dir"]);
+    }
+
+    #[test]
+    fn a_log_directory_that_cannot_be_listed_is_reported_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let not_a_dir = tmp.path().join("plain-file");
+        fs::write(&not_a_dir, "x").unwrap();
+        let (logs, error) = collect_from(&not_a_dir);
+        // Main, error and wrapper logs all list the same directory.
+        let listed = error.as_deref().unwrap_or_default();
+        assert_eq!(
+            listed.matches("cannot list log directory").count(),
+            1,
+            "{listed}"
+        );
+        assert!(!listed.contains("no log files found"), "{listed}");
+        assert!(!listed.contains("cannot stat"), "{listed}");
+        assert_reported(logs, error, &["cannot list log directory", "plain-file"]);
+    }
+
+    #[test]
+    fn a_directory_without_log_files_is_reported_as_such() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("unrelated.txt"), "x").unwrap();
+        let (logs, error) = collect_from(tmp.path());
+        assert_reported(logs, error, &["no log files found in"]);
+    }
+
+    #[test]
+    fn empty_log_files_are_reported_as_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("freenet.log"), "").unwrap();
+        fs::write(tmp.path().join("freenet.error.2026-10-15.log"), "").unwrap();
+        let (logs, error) = collect_from(tmp.path());
+        assert_reported(logs, error, &["log files are empty in"]);
+    }
+
+    /// The summary is what the upload is confirmed on, so it keeps saying what
+    /// logs contain while the wrapper log is still being sent.
+    #[test]
+    fn a_wrapper_log_alone_keeps_the_note_on_what_logs_contain() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("freenet-wrapper.2026-10-15.log"), "x\n").unwrap();
+        let (logs, error) = collect_from(tmp.path());
+        assert!(logs.wrapper_log.is_some() && error.is_some());
+        let summary = summary_of(logs);
+        assert!(
+            summary.contains("they include peer IP addresses")
+                && summary.contains("incomplete: no log files found"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn readable_logs_carry_no_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Old entries only: the time window leaves nothing, which the summary
+        // already explains with the size on disk, so it is not an error.
+        fs::write(
+            tmp.path().join("freenet.log"),
+            "2020-01-01T00:00:00.000000Z  INFO freenet: old\n",
+        )
+        .unwrap();
+        let (logs, error) = collect_from(tmp.path());
+        assert_eq!(error, None);
+        let json = serde_json::to_string(&logs).unwrap();
+        assert!(!json.contains("logs_error"), "{json}");
+        assert!(summary_of(logs).contains("on disk"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_log_file_that_cannot_be_examined_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A symlink to itself: listed, but `stat` fails. The undated file is
+        // looked up by name, the dated one is found by listing.
+        for name in ["freenet.log", "freenet.2026-10-15.log"] {
+            let dir = tmp.path().join(name.replace('.', "-"));
+            fs::create_dir(&dir).unwrap();
+            std::os::unix::fs::symlink(name, dir.join(name)).unwrap();
+            let (logs, error) = collect_from(&dir);
+            assert_reported(logs, error, &["cannot stat", name]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_log_file_that_cannot_be_opened_is_reported_beside_the_readable_ones() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("freenet.log"), "readable line\n").unwrap();
+        for name in ["freenet.error.log", "freenet-wrapper.2026-10-15.log"] {
+            let locked = tmp.path().join(name);
+            fs::write(&locked, "secret line\n").unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::File::open(&locked).is_ok() {
+                return; // Running as root: permissions do not apply.
+            }
+        }
+        let (logs, error) = collect_from(tmp.path());
+        assert_eq!(logs.main_log.as_deref(), Some("readable line"));
+        let summary = summary_of(collect_from(tmp.path()).0);
+        assert!(
+            summary.contains("they include peer IP addresses") && summary.contains("incomplete: "),
+            "{summary}"
+        );
+        assert_reported(
+            logs,
+            error,
+            &[
+                "cannot open",
+                "freenet.error.log",
+                "freenet-wrapper.2026-10-15.log",
+                "Permission denied",
+            ],
+        );
+    }
+
+    /// A directory named like a log opens but cannot be read, and every read
+    /// fails again, so skipping the failed line would never finish.
+    #[test]
+    fn a_log_file_that_cannot_be_read_is_reported_and_does_not_hang() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("freenet.log")).unwrap();
+        let dir = tmp.path().to_path_buf();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sent.send(collect_from(&dir)).ok());
+        let (logs, error) = received
+            .recv_timeout(StdDuration::from_secs(30))
+            .expect("log collection did not finish");
+        assert_reported(logs, error, &["cannot ", "freenet.log"]);
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_is_skipped_without_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("freenet.log"), b"before\n\xff\xfe\nafter\n").unwrap();
+        let (logs, error) = collect_from(tmp.path());
+        assert_eq!(logs.main_log.as_deref(), Some("before\nafter"));
+        assert_eq!(error, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn many_failing_log_files_are_summarised() {
+        let tmp = tempfile::tempdir().unwrap();
+        for day in 10..20 {
+            let name = format!("freenet.2026-10-{day}.log");
+            std::os::unix::fs::symlink(&name, tmp.path().join(&name)).unwrap();
+        }
+        let (_, error) = collect_from(tmp.path());
+        let error = error.expect("the report must say why");
+        assert_eq!(error.matches("cannot stat").count(), 3, "{error}");
+        assert!(error.ends_with("; and 7 more"), "{error}");
+    }
+
+    #[test]
+    fn the_log_error_is_sanitized_like_the_logs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("sentinel-home");
+        let mut report = sample_report();
+        report.logs = collect_from(&home.join("state")).0;
+        let home = home.to_str().unwrap().to_string();
+        sanitize_report(&mut report, &[home], &[]);
+        let json = serde_json::to_value(&report).unwrap();
+        let error = json["logs"]["logs_error"]
+            .as_str()
+            .expect("the report must say why");
+        assert!(error.contains('~'), "{error}");
+        assert!(!error.contains("sentinel-home"), "{error}");
     }
 }
