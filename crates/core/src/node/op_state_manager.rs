@@ -120,7 +120,7 @@ const CONNECTION_DROP_SHADOW_SCAN_CAP: usize = 1024;
 /// storm the #3763 firefight fought. The prompt path re-roots at most this many
 /// contracts per drop; the remainder are re-rooted by the ordinary ~30s renewal
 /// loop at ITS own rate cap (`MAX_RECOVERY_ATTEMPTS_PER_INTERVAL`), so a mass
-/// disconnect degrades to a bounded trickle instead of an O(contracts) burst.
+/// disconnect degrades to bounded, spread-out batches instead of an O(contracts) burst.
 /// Kept below the renewal loop's per-tick cap: a drop is a spikier trigger than a
 /// scheduled tick, so its prompt burst is deliberately smaller. Per-contract
 /// backoff (`can_request_subscription`) and pending-dedup
@@ -1650,9 +1650,9 @@ impl OpManager {
                 .has_farther_downstream_subscriber(contract, my_location),
             // Recent local GET/PUT access is REAL demand (invariant 3): a
             // read-only / PUT-only contract (River UI container, web/UI
-            // containers) is emitted by `contracts_needing_renewal()` branch 3
-            // but has no subscription, so without this the P6 renewal gate would
-            // drop its lease and it would leave the update mesh.
+            // containers) has no subscription, so without this the collapse
+            // gate would tear it out of the update mesh. The renewal gate
+            // (`reconcile_wants_renewal`) reads the same signal itself.
             has_recent_local_client_access: self.ring.has_recent_local_client_access(contract),
             state_present: self.ring.contract_state_present(contract),
             is_subscribed: self.ring.is_subscribed(contract),
@@ -1708,10 +1708,9 @@ impl OpManager {
     ///
     /// This is the first driver-backed reconcile decision: it no longer records a
     /// shadow divergence, it DRIVES. Given a contract the renewal loop is about to
-    /// renew, it builds a FRESH [`reconcile::ReconcileInputs`] snapshot AT EMISSION
-    /// time (the TOCTOU revalidation guard — the decision is made from the live
-    /// maps at the instant the renewal would fire, never a stale earlier read) and
-    /// applies the controller's interest gate [`reconcile::wants_renewal`] =
+    /// renew, it reads the demand signals from the live maps in the same tick that
+    /// spawns the renewal (the TOCTOU revalidation guard) and
+    /// applies the controller's interest gate [`reconcile::in_demand`] =
     /// design §5a `contract_in_use`: renew iff a **local client**, a
     /// **STRICTLY-farther** downstream subscriber (piece D: a downstream counts
     /// only when strictly farther from the key, so two mutual co-hosts cannot renew
@@ -1750,14 +1749,42 @@ impl OpManager {
     /// `Unsubscribe` wire action when it is later flipped, since that path does not
     /// pass through `can_request_subscription`.)
     pub(crate) fn reconcile_wants_renewal(&self, contract: &ContractKey) -> bool {
-        let Some(inputs) = self.build_reconcile_inputs(contract) else {
-            // Distance-blind snapshot: never collapse a chain on a blind read.
+        let Some(my_location) = self.ring.connection_manager.own_location().location() else {
+            // Distance-blind: never collapse a chain on a blind read.
             return true;
         };
-        // The controller's interest gate (design §5a `contract_in_use`), computed
-        // from the fresh at-emission snapshot. This wrapper only supplies the
-        // snapshot; the decision lives in the pure reconcile core.
-        reconcile::wants_renewal(&inputs)
+        // The controller's interest gate (design §5a `contract_in_use`). This
+        // wrapper only supplies the three demand signals; the decision lives in
+        // the pure reconcile core. It builds no `ReconcileInputs`: the other
+        // fields play no part here and cost a redb read per contract, while the
+        // renewal loop runs this for every due candidate (#5564).
+        reconcile::in_demand(
+            self.ring.has_client_subscriptions(contract),
+            || self.ring.has_recent_local_client_access(contract),
+            || self.has_farther_downstream_subscriber(contract, my_location),
+        )
+    }
+
+    /// Whether a lease that just expired was still needed (#5564): a local
+    /// client or a strictly farther downstream subscriber depended on it. A
+    /// lease held only by closer co-hosts is meant to lapse (that is how a
+    /// chain collapses), so it does not count. Neither does recent local
+    /// GET/PUT access alone: `contracts_needing_renewal` does not renew such a
+    /// lease ahead of expiry, it re-subscribes the contract afterwards. (With a
+    /// closer downstream as well it is renewed ahead, and its lapse goes
+    /// uncounted.) A
+    /// banned contract is never renewed, so its lease does not count either.
+    pub(crate) fn lapsed_lease_was_needed(&self, contract: &ContractKey) -> bool {
+        if self.ring.contract_ban_list.is_banned(contract.id()) {
+            return false;
+        }
+        self.ring.has_client_subscriptions(contract)
+            || self
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .is_some_and(|mine| self.has_farther_downstream_subscriber(contract, mine))
     }
 
     /// Reconcile-controller FLIP of the COLLAPSE-site interest gate (keystone P6,
@@ -3804,9 +3831,10 @@ mod tests {
     /// recent local GET/PUT access into `has_recent_local_client_access`, and the
     /// collapse-gate legibility baseline MUST factor it out. Without the builder
     /// wiring, `contract_in_use` (which now ORs the field) would always see it
-    /// `false` and the P6 flip would drop a read-only / PUT-only contract's lease
-    /// even though `contracts_needing_renewal()` branch 3 keeps emitting it — the
-    /// regression this fix closes (invariant 3: reads/PUTs are permanent demand).
+    /// `false` and the P6 flip would collapse a read-only / PUT-only contract —
+    /// the regression this fix closes (invariant 3: reads/PUTs are permanent
+    /// demand). The renewal gate reads the signal without the builder; see
+    /// `renewal_gate_honours_each_demand_signal` in `ring.rs`.
     #[test]
     fn build_reconcile_inputs_wires_recent_local_client_access() {
         const SRC: &str = include_str!("op_state_manager.rs");
@@ -3815,8 +3843,8 @@ mod tests {
             builder.contains("has_recent_local_client_access: self")
                 && builder.contains("has_recent_local_client_access(contract)"),
             "build_reconcile_inputs must populate has_recent_local_client_access from \
-             ring.has_recent_local_client_access(contract) so the P6 renewal/collapse \
-             gate honors read/PUT demand (invariant 3)"
+             ring.has_recent_local_client_access(contract) so the P6 collapse gate \
+             honors read/PUT demand (invariant 3)"
         );
         let gate = braced_block_after(SRC, "pub(crate) fn reconcile_wants_collapse(");
         assert!(

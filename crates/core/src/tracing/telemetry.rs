@@ -4797,6 +4797,16 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     "subscribe_unadmitted_evicted_total".to_string(),
                     serde_json::json!(snapshot.subscribe_unadmitted_evicted_total),
                 );
+                // Renewal shortfall (#5564). Hand-mirrored; pinned by
+                // `router_snapshot_json_includes_renewal_shortfall_counters`.
+                obj.insert(
+                    "subscription_leases_lapsed_total".to_string(),
+                    serde_json::json!(snapshot.subscription_leases_lapsed_total),
+                );
+                obj.insert(
+                    "subscription_renewals_deferred_total".to_string(),
+                    serde_json::json!(snapshot.subscription_renewals_deferred_total),
+                );
                 // Terminal advertisement-consult counters (hosting redesign
                 // piece C, #4646; exported per #4658). Same hand-mirrored
                 // footgun as the gauges above: a new `RouterSnapshotInfo` field
@@ -6324,6 +6334,21 @@ mod tests {
         let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
         assert_eq!(json["live_tx_tracked_transactions"], 11);
         assert_eq!(json["live_tx_swept_total"], 13);
+    }
+
+    /// Pin: the renewal-shortfall counters (#5564) must reach the hand-mirrored
+    /// OTLP body, or lapsed leases stay invisible centrally.
+    #[test]
+    fn router_snapshot_json_includes_renewal_shortfall_counters() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.subscription_leases_lapsed_total = Some(8);
+        info.subscription_renewals_deferred_total = Some(9);
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
+        assert_eq!(json["subscription_leases_lapsed_total"], 8);
+        assert_eq!(json["subscription_renewals_deferred_total"], 9);
     }
 
     /// Pin: the unadmitted-subscribe counters must reach the hand-mirrored OTLP

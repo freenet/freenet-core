@@ -84,8 +84,9 @@ use crate::util::time_source::TimeSource;
 /// Node-wide recoveries allowed in a burst.
 pub(crate) const GLOBAL_BURST: f64 = 10.0;
 /// Node-wide steady-state rate: one recovery per this interval (20 a minute).
-/// Matches the outbound side, where a node starts at most
-/// `MAX_RECOVERY_ATTEMPTS_PER_INTERVAL` (10) renewals per 30 s cycle.
+/// Far below what one node may ask for (`MAX_RECOVERY_ATTEMPTS_PER_INTERVAL`
+/// renewals per 30 s), because each recovery pulls a whole contract state. A
+/// refused holder backs off and asks again.
 pub(crate) const GLOBAL_REFILL_INTERVAL: Duration = Duration::from_secs(3);
 /// Recoveries one requester may trigger here in a burst. A member's node with a
 /// handful of stranded rooms recovers them in one burst.

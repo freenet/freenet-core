@@ -28,8 +28,8 @@
 //!
 //! - **Renewal (driven).** The renewal loop (`Ring::recover_orphaned_subscriptions`)
 //!   gates its per-contract renewal spawn on `OpManager::reconcile_wants_renewal`,
-//!   which builds a FRESH [`ReconcileInputs`] snapshot at emission time and applies
-//!   the interest gate [`wants_renewal`] = design §5a `contract_in_use` (renew iff
+//!   which reads the demand signals from the live maps and applies
+//!   the interest gate [`in_demand`] = design §5a `contract_in_use` (renew iff
 //!   a local client OR a STRICTLY-farther downstream depends on this peer). When it
 //!   goes false the loop skips the spawn and the lease lapses — non-renewal IS the
 //!   collapse primitive (§5a).
@@ -260,7 +260,7 @@ pub(crate) struct ReconcileInputs {
     /// [`has_local_client`](Self::has_local_client) and
     /// [`has_farther_downstream_subscriber`](Self::has_farther_downstream_subscriber)
     /// this forms `contract_in_use`, the interest gate for renewal / collapse.
-    /// Without it, the FLIP's renewal gate ([`wants_renewal`]) drops a
+    /// Without it, the FLIP's renewal gate ([`in_demand`]) drops a
     /// read-only/PUT-only contract the builder still emits, its lease lapses, it
     /// leaves the mesh, and later local reads serve stale.
     pub has_recent_local_client_access: bool,
@@ -452,12 +452,14 @@ impl ReconcileActionDivergence {
 /// web/UI containers — must stay renewed in the mesh and retained. This is the
 /// SINGLE predicate that drives both the collapse rule inside [`reconcile`]
 /// (teardown fires iff `!contract_in_use`) and the FLIP's renewal gate
-/// ([`wants_renewal`]) — "a peer keeps hosting exactly as long as it keeps
+/// ([`in_demand`]) — "a peer keeps hosting exactly as long as it keeps
 /// renewing, and stops both together" (design §6).
 pub(crate) fn contract_in_use(inputs: &ReconcileInputs) -> bool {
-    inputs.has_local_client
-        || inputs.has_farther_downstream_subscriber
-        || inputs.has_recent_local_client_access
+    in_demand(
+        inputs.has_local_client,
+        || inputs.has_recent_local_client_access,
+        || inputs.has_farther_downstream_subscriber,
+    )
 }
 
 /// The FLIP's RENEWAL gate (keystone sub-task 3, #4642; design doc §5a): whether
@@ -469,7 +471,7 @@ pub(crate) fn contract_in_use(inputs: &ReconcileInputs) -> bool {
 /// (reads/PUTs are permanent demand, invariant 3). When it goes false the renewal loop
 /// skips the spawn, the lease lapses, and the chain collapses inward — non-renewal
 /// IS the collapse primitive (§5a). Consumed by
-/// `OpManager::reconcile_wants_renewal`, which supplies the fresh snapshot.
+/// `OpManager::reconcile_wants_renewal`, which supplies the signals (lazily, cheapest first).
 ///
 /// It is deliberately NOT the reconcile *action set*: an in-use keyward ROOT (a
 /// local client, but no upstream to renew toward) emits `[]`/`[Announce]`, and an
@@ -482,12 +484,16 @@ pub(crate) fn contract_in_use(inputs: &ReconcileInputs) -> bool {
 /// lease that lapsed under churn.
 ///
 /// Pure (no side effects): the DRIVING lives at the call site.
-pub(crate) fn wants_renewal(inputs: &ReconcileInputs) -> bool {
-    contract_in_use(inputs)
+pub(crate) fn in_demand(
+    has_local_client: bool,
+    has_recent_local_client_access: impl FnOnce() -> bool,
+    has_farther_downstream_subscriber: impl FnOnce() -> bool,
+) -> bool {
+    has_local_client || has_recent_local_client_access() || has_farther_downstream_subscriber()
 }
 
 /// The FLIP's COLLAPSE gate (keystone P6, #4642; design doc §5a / §6): the exact
-/// INVERSE of [`wants_renewal`]. "A peer keeps hosting exactly as long as it keeps
+/// INVERSE of [`in_demand`]. "A peer keeps hosting exactly as long as it keeps
 /// renewing, and stops both together" (§6) — so an active collapse fires precisely
 /// when the interest gate goes false: no local client, no STRICTLY-farther
 /// downstream subscriber, AND no recent local GET/PUT access (a recently read or
@@ -504,7 +510,7 @@ pub(crate) fn wants_renewal(inputs: &ReconcileInputs) -> bool {
 /// telemetry (`record_upstream_divergence_comparison`), unflipped, so it can be
 /// re-measured before a future full compute-upstream flip.
 ///
-/// Like [`wants_renewal`], it gates on DEMAND, never on lease/upstream/root state:
+/// Like [`in_demand`], it gates on DEMAND, never on lease/upstream/root state:
 /// the teardown mechanics below it are self-no-op'ing (`ring.unsubscribe` is a
 /// no-op without a lease; the wire `Unsubscribe` only fires when the stored flag
 /// resolves an upstream), so this gate does not re-derive them. It is only the
@@ -525,6 +531,11 @@ mod tests {
     use crate::transport::TransportKeypair;
     use std::cmp::Ordering;
     use std::net::SocketAddr;
+
+    /// The renewal gate as a function of a whole snapshot.
+    fn wants_renewal(inputs: &ReconcileInputs) -> bool {
+        contract_in_use(inputs)
+    }
 
     /// A dummy computed upstream. Its identity is irrelevant to `reconcile`, which
     /// only tests `computed_upstream.is_some()`.

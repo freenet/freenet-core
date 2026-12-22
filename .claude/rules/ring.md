@@ -621,6 +621,14 @@ shared handle_peer_interests_hashes helper):
     subscribe_unadmitted_{lane_overload,cannot_host,evicted}_total count
     requests that ended unregistered. The gauge should read 0; a persistent
     non-zero value means a registration path bypassed admission.
+  → subscription_leases_lapsed_total and subscription_renewals_deferred_total
+    (router snapshot and OTLP, #5564) count leases that expired while a client
+    or a strictly farther downstream still needed them, and eligible renewals a
+    tick left for the next one. Rising together, the batch is too small: either
+    the per-tick cap (Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL) is too low, or
+    the event loop is congested and cut it (WARN "Notification channel"), in
+    which case do NOT raise the cap. Lapses alone: renewals fail, find no other
+    host, or the node is disconnected.
 ```
 
 ### Cleanup Exemptions Must Be Bounded
