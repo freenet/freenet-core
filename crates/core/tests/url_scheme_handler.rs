@@ -3,7 +3,7 @@
 //!
 //! Any website can fire a `freenet://` link, so these drive the binary the way
 //! an OS launcher does and check that hostile links are refused and valid ones
-//! open exactly the fixed loopback URL. On Windows they also take the command
+//! open exactly the fixed endpoint URL. On Windows they also take the command
 //! line from the registry registration, substitute hostile links for `%1`, and
 //! launch it raw, so the real Windows argument parser is exercised: that is the
 //! argument-injection surface.
@@ -275,6 +275,8 @@ fn not_running_node_gets_the_explanatory_page() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("SECRET-TOKEN"), "{stderr}");
     assert!(!stderr.contains(RIVER), "{stderr}");
+    assert!(stderr.contains(&format!("127.0.0.1:{port}")), "{stderr}");
+    assert!(stderr.contains(&format!("[::1]:{port}")), "{stderr}");
 }
 
 /// The Windows argument-injection surface, exercised for real: register, read
@@ -446,7 +448,7 @@ fn ipv4_squatter_does_not_block_or_hijack_ipv6_node() {
 }
 
 #[test]
-fn explicit_ws_api_address_prefers_configured_address() {
+fn dual_stack_and_wildcard_configs_prefer_ipv4_loopback_over_ipv6() {
     if !Sandbox::port_is_controllable() {
         return;
     }
@@ -457,25 +459,44 @@ fn explicit_ws_api_address_prefers_configured_address() {
     spawn_fake_node_on(v6, true);
     spawn_fake_node_on(v4, true);
 
-    let sb_v4 = Sandbox::with_config(
-        port,
-        &format!("ws-api-port = {port}\nws-api-address = \"127.0.0.1\"\n"),
-    );
-    let out_v4 = sb_v4.open(&format!("freenet://{RIVER}/"));
-    assert_eq!(out_v4.status.code(), Some(0), "{out_v4:?}");
-    assert_eq!(
-        stdout(&out_v4),
-        format!("http://127.0.0.1:{port}/v1/contract/web/{RIVER}/")
-    );
+    for config in [
+        format!("ws-api-port = {port}\n"),
+        format!("ws-api-port = {port}\nws-api-address = \"::1\"\n"),
+        format!("ws-api-port = {port}\nws-api-address = \"::\"\n"),
+        format!("ws-api-port = {port}\nws-api-address = \"127.0.0.1\"\n"),
+        format!("ws-api-port = {port}\nws-api-address = \"0.0.0.0\"\n"),
+    ] {
+        let sb = Sandbox::with_config(port, &config);
+        let out = sb.open(&format!("freenet://{RIVER}/"));
+        assert_eq!(out.status.code(), Some(0), "{config}: {out:?}");
+        assert_eq!(
+            stdout(&out),
+            format!("http://127.0.0.1:{port}/v1/contract/web/{RIVER}/"),
+            "{config}"
+        );
+    }
+}
 
-    let sb_v6 = Sandbox::with_config(
+#[test]
+fn explicit_specific_ws_api_address_opens_configured_address() {
+    if !Sandbox::port_is_controllable() {
+        return;
+    }
+    let Ok(listener) = TcpListener::bind("127.0.0.5:0") else {
+        eprintln!("skipped: 127.0.0.5 unavailable on this host");
+        return;
+    };
+    let port = listener.local_addr().expect("addr").port();
+    spawn_fake_node_on(listener, true);
+
+    let sb = Sandbox::with_config(
         port,
-        &format!("ws-api-port = {port}\nws-api-address = \"::1\"\n"),
+        &format!("ws-api-port = {port}\nws-api-address = \"127.0.0.5\"\n"),
     );
-    let out_v6 = sb_v6.open(&format!("freenet://{RIVER}/"));
-    assert_eq!(out_v6.status.code(), Some(0), "{out_v6:?}");
+    let out = sb.open(&format!("freenet://{RIVER}/"));
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(
-        stdout(&out_v6),
-        format!("http://[::1]:{port}/v1/contract/web/{RIVER}/")
+        stdout(&out),
+        format!("http://127.0.0.5:{port}/v1/contract/web/{RIVER}/")
     );
 }

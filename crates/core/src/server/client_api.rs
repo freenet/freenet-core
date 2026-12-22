@@ -155,8 +155,11 @@ fn sandbox_csp_for_origin(origin: &str) -> String {
 ///   by default) while preserving the original in `X-Forwarded-Host`.
 ///
 /// A direct connection carries neither forwarded header and falls back to the
-/// previous behavior: `http://<Host>`. `'self'` only as a last resort when no
-/// host is available at all.
+/// previous behavior: `http://<Host>`. `'self'` is returned when no host is
+/// available or when the host is a bracketed IPv6 literal (e.g. `[::1]:7509`):
+/// browsers reject bracketed IPv6 literals in CSP3 source expressions and
+/// ignore the token, whereas `'self'` allows Chromium and Firefox to load
+/// contract subresources without widening CSP to arbitrary `http:` origins.
 ///
 /// Note: the forwarded headers are client-spoofable through a careless proxy,
 /// but the CSP is defence-in-depth, not a trust boundary — a mismatched origin
@@ -180,7 +183,7 @@ fn sandbox_origin_from_headers(headers: &axum::http::HeaderMap) -> String {
         // host; using the whole list would yield an invalid CSP origin like
         // `https://public.example, proxy.internal` and re-break the app.
         .map(|host| host.split(',').next().unwrap_or(host).trim())
-        .filter(|host| !host.is_empty())
+        .filter(|host| !host.is_empty() && !host.starts_with('['))
         .map(|host| format!("{scheme}://{host}"))
         .unwrap_or_else(|| "'self'".to_string())
 }
@@ -4468,6 +4471,27 @@ mod tests {
     #[test]
     fn sandbox_origin_no_host_falls_back_to_self() {
         assert_eq!(sandbox_origin_from_headers(&hdrs(&[])), "'self'");
+    }
+
+    /// Bracketed IPv6 literal hosts (`[::1]:7509`, `[::1]`) are invalid in CSP3
+    /// host-source expressions across browsers; returning `'self'` avoids
+    /// emitting an ignored source token without widening CSP to `http:`.
+    #[test]
+    fn sandbox_origin_bracketed_ipv6_falls_back_to_self() {
+        for headers in [
+            hdrs(&[("host", "[::1]:7509")]),
+            hdrs(&[("host", "[::1]")]),
+            hdrs(&[
+                ("host", "127.0.0.1:7509"),
+                ("x-forwarded-host", "[::1]:8443"),
+            ]),
+        ] {
+            let origin = sandbox_origin_from_headers(&headers);
+            assert_eq!(origin, "'self'");
+            let csp = sandbox_csp_for_origin(&origin);
+            assert!(csp.contains("'self'"), "{csp}");
+            assert!(!csp.contains("[::1]"), "{csp}");
+        }
     }
 
     /// Multi-proxy: comma-separated `X-Forwarded-Host`/`-Proto` must use the
