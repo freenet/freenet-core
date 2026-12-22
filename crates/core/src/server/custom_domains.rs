@@ -299,7 +299,7 @@ fn record_in_window<T: Send + 'static>(
 /// happen but are not recorded, so they count as new again next time.
 pub(crate) const MAX_APPROVED_NAMES: usize = 50_000;
 /// File under the node's secrets directory that lists approved names, one
-/// per line.
+/// per line, plus a `served <name>` line once a name has served a request.
 pub(crate) const APPROVED_NAMES_FILE: &str = "custom-domain-certificates.txt";
 /// Caddy `ask` endpoint. Answered only to the local reverse proxy.
 pub(crate) const AUTHORIZE_PATH: &str = "/v1/hosted/custom-domains/authorize";
@@ -1081,7 +1081,7 @@ impl CertBudget {
                     path = %path.display(),
                     error = %e,
                     "Custom domains: could not record an approved certificate \
-                     name; it will count as new after a restart"
+                     name; this record is lost at the next restart"
                 );
             }
         }

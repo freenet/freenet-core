@@ -127,7 +127,8 @@ cached answer until that answer's TTL ends.
 
 The names the node has approved certificates for are kept in
 `custom-domain-certificates.txt` in the node's secrets directory, one per
-line, so renewals after a restart are not counted as new.
+line, so renewals after a restart are not counted as new. A name that has
+served a request also has a `served <name>` line.
 
 **Upgrading:** with custom domains on, a request that carries a forwarding
 header (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`) and whose Host is
@@ -184,8 +185,8 @@ The node relies on three things here:
    loopback client, with an IP or `localhost` Host, no forwarding headers and
    no `X-Freenet-Custom-Domain-Site`, which is what Caddy's own `ask` request
    looks like. A name approved before and already serving is approved again
-   unless DNS definitely says it is no longer set up; a busy or failing lookup does not block a
-   renewal. Because wildcard DNS can make unlimited names verify, the node
+   unless DNS definitely says it is no longer set up; a busy or failing
+   lookup does not block a renewal. Because wildcard DNS can make unlimited names verify, the node
    approves at most 30 new names an hour. That is the hard bound. Within it,
    at most 5 new names may be served by an ordinary wildcard record: the node
    asks for `_freenet.<random label>.<parent>`, where the parent is the name
@@ -200,13 +201,16 @@ The node relies on three things here:
    [public suffix list](https://publicsuffix.org/)): 5 new names an hour, 30
    `ask` lookups a minute for names not yet approved, and 2 `ask` lookups, 4
    serving lookups and 2 verification-page checks at a time. Until a name has
-   served a request, repeat approvals of it are also limited. A name that is
+   served a request, repeat approvals of it are also limited each hour: 10
+   per name and, beyond each name's first, 30 per registered domain and 60
+   overall. A name that is
    serving is never refused by these limits.
 2. **The catch-all site sets `X-Freenet-Custom-Domain-Site: 1`**, and no
    other site passes it through. A request carrying it is never treated as
    addressed to the node's own hosts.
 3. **The catch-all site refuses a Host that is not the TLS server name**
    (421), so a certificate for one domain cannot carry requests for another.
+   The node also relies on this to tell which names hold a certificate.
 
 The node also answers 421 to any request that carries a forwarding header
 (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`) while its Host is `localhost` or an

@@ -3152,7 +3152,8 @@ async fn the_ask_lookups_one_domain_can_cause_are_rate_limited() {
     );
 }
 
-/// The front end asks again only while it has no certificate for a name, so
+/// A name that has not served a request gets a bounded number of repeat
+/// approvals.
 #[tokio::test(start_paused = true)]
 async fn a_name_that_keeps_asking_stops_being_approved_for_the_hour() {
     let m = mock();
@@ -3270,4 +3271,33 @@ async fn repeat_approvals_of_unserved_names_are_bounded_overall() {
     // A new name still gets its first approval.
     assert_eq!(ask_status(&router, "app.healthy.com").await, StatusCode::OK);
     assert_eq!(approved, 27 + 60);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_local_custom_site_marks_a_name_as_served() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("certs.txt");
+    let m = mock();
+    m.map("app.example.com", 1, Duration::from_secs(300));
+    let d = domains_with_file(&m, &file);
+    d.cert_budget
+        .approved
+        .lock()
+        .names
+        .insert("app.example.com".into());
+    let router = wrap_router(echo_router(Arc::new(AtomicUsize::new(0))), d);
+    let served = || std::fs::read_to_string(&file).is_ok_and(|s| s.contains("served "));
+
+    let mut remote = relayed("app.example.com");
+    remote.extensions_mut().insert(ConnectInfo::<SocketAddr>(
+        "203.0.113.5:50000".parse().unwrap(),
+    ));
+    send(&router, remote).await;
+    let mut unmarked = relayed("app.example.com");
+    unmarked.headers_mut().remove(CUSTOM_SITE_HEADER);
+    send(&router, unmarked).await;
+    assert!(!served());
+
+    send(&router, relayed("app.example.com")).await;
+    assert!(served(), "positive control");
 }
