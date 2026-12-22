@@ -118,6 +118,7 @@ toml = { workspace = true }
 serde_with = { workspace = true }
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls-ring", "sqlite"], optional = true }
 moka = { workspace = true }
+psl = { workspace = true }
 tar = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }

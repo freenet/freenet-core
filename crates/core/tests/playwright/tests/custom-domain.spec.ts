@@ -274,3 +274,29 @@ test("@custom-domain the migrate link on the public origin still names the page'
   const url = await migrateLinkFrom(page);
   expect(url.searchParams.get("source")).toBe(PUBLIC);
 });
+
+test("@custom-domain the bar names the host and cannot replace the access key", async ({
+  page,
+}) => {
+  await page.goto(`${APP}/`);
+  const bar = page.locator("#fnbar");
+  await expect(bar.locator(".fnhost")).toHaveText(
+    "You are on app.example.test.",
+  );
+  // The wrapped bar still leaves the app its room.
+  await expect(page.locator("iframe#app")).toBeInViewport();
+  await page.locator("#fnacctbtn").click();
+  await expect(page.locator("#fncopy")).toBeVisible();
+  await expect(page.locator("#fnrestore")).toHaveCount(0);
+  await expect(page.locator("#fnnewid")).toHaveCount(0);
+});
+
+test("@custom-domain the node's own host keeps the access key controls", async ({
+  page,
+}) => {
+  await page.goto(`${PUBLIC}/v1/contract/web/${KEY}/`);
+  await page.locator("#fnacctbtn").click();
+  await expect(page.locator("#fnrestore")).toBeVisible();
+  await expect(page.locator("#fnnewid")).toBeVisible();
+  await expect(page.locator("#fnbar .fnhost")).toHaveCount(0);
+});

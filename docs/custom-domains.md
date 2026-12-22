@@ -127,7 +127,8 @@ cached answer until that answer's TTL ends.
 
 The names the node has approved certificates for are kept in
 `custom-domain-certificates.txt` in the node's secrets directory, one per
-line, so renewals after a restart are not counted as new.
+line, so renewals after a restart are not counted as new. A name that has
+served a request also has a `served <name>` line.
 
 **Upgrading:** with custom domains on, a request that carries a forwarding
 header (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`) and whose Host is
@@ -183,9 +184,10 @@ The node relies on three things here:
    URL answers 200 only for a verified domain. The node answers it only to a
    loopback client, with an IP or `localhost` Host, no forwarding headers and
    no `X-Freenet-Custom-Domain-Site`, which is what Caddy's own `ask` request
-   looks like. A name approved before is approved again unless DNS definitely
-   says it is no longer set up; a busy or failing lookup does not block a
-   renewal. Because wildcard DNS can make unlimited names verify, the node
+   looks like. A name approved before and already serving is approved again
+   unless DNS definitely says it is no longer set up; a busy or failing
+   lookup does not block a renewal.
+   Because wildcard DNS can make unlimited names verify, the node
    approves at most 30 new names an hour. That is the hard bound. Within it,
    at most 5 new names may be served by an ordinary wildcard record: the node
    asks for `_freenet.<random label>.<parent>`, where the parent is the name
@@ -194,15 +196,32 @@ The node relies on three things here:
    check, so it is a filter for the common case, not a bound. Names with
    explicit records are also limited by Let's Encrypt's own limit of 50
    certificates per registered domain per week.
+
+   So that one domain cannot use up what all domains share, the node also
+   limits each registered domain (by the
+   [public suffix list](https://publicsuffix.org/)): 5 new names an hour, 30
+   `ask` lookups a minute for names not yet approved, and 2 `ask` lookups, 4
+   serving lookups and 2 verification-page checks at a time. Until a name has
+   served a request, its approvals are also limited each hour: 10 per name in
+   all and, beyond each name's first, 30 per registered domain and 60 overall. A name that is
+   serving is never refused by these limits.
 2. **The catch-all site sets `X-Freenet-Custom-Domain-Site: 1`**, and no
    other site passes it through. A request carrying it is never treated as
    addressed to the node's own hosts.
 3. **The catch-all site refuses a Host that is not the TLS server name**
    (421), so a certificate for one domain cannot carry requests for another.
+   The node also relies on this to tell which names hold a certificate.
 
 The node also answers 421 to any request that carries a forwarding header
 (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`) while its Host is `localhost` or an
 IP address.
+
+### The hosted bar on a custom domain
+
+On a custom domain the hosted bar names the hostname, and its Account menu has
+no "Restore from key" or "New ID". "Copy key" and "Export data" remain.
+An operator's own hostnames listed in `identity-handoff-origins` (below) keep
+the full menu.
 
 ### Moving users to a new hostname (identity handoff)
 
@@ -290,8 +309,8 @@ check fails, remove the two settings again until the proxy is fixed.
 
 These are known and accepted:
 
-- One actor with DNS automation can use up the 30 new names of an hour and
-  so delay other new domains by up to an hour. Renewals are not affected.
+- Limits shared by all domains can still be exhausted, which delays new
+  domains. Names that are already serving keep renewing.
 - The approved-names file holds at most 50,000 names and never forgets one.
   Past that, a new name is approved but not remembered at all: every later
   ask for it counts as new again, against the hourly limit, and it gets none

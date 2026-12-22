@@ -50,6 +50,21 @@ iframe {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+#fnbar .fnhost {
+  font-weight: 600;
+}
+/* Custom domain: the host name must be readable in full, so wrap it. */
+#fnbar.fncustom {
+  height: auto;
+  min-height: 34px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+#fnbar.fncustom .nt {
+  display: block;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 #fnacct {
   position: relative;
   flex: 0 0 auto;
