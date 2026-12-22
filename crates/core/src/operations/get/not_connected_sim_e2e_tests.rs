@@ -16,8 +16,8 @@ use crate::tracing::event_kind::{EventKind, GetEvent, GetTerminalOutcome};
 const GET_INTERVAL: Duration = Duration::from_secs(250);
 
 /// While the gateway is up, a GET for a contract nobody has is NotFound. Once
-/// it has crashed and a redial fails, a GET ends as "not connected", well before
-/// its retry budget runs out. After the gateway recovers and the node
+/// it has crashed and a redial fails, a GET ends as "not connected", before its
+/// first attempt has timed out. After the gateway recovers and the node
 /// rejoins, a GET is NotFound again: the failed dials are not remembered.
 #[test]
 fn client_get_reports_not_connected_only_while_the_gateway_is_down() {
@@ -104,9 +104,9 @@ fn client_get_reports_not_connected_only_while_the_gateway_is_down() {
     assert_eq!(ended[0].0, GetTerminalOutcome::NotFound, "{ended:?}");
     assert_eq!(ended[1].1, not_connected, "{ended:?}");
     assert_eq!(ended[2].1, not_connected, "{ended:?}");
-    // One redial backoff (90 s at most, and jitter) and one dial, not the
-    // 240 s of four attempts.
-    assert!(ended[2].2 < 130_000, "fails fast: {ended:?}");
+    // Ended by the failed redial. With one gateway, a GET that is not cut
+    // short runs out of peers to try after one 60 s attempt.
+    assert!(ended[2].2 < 55_000, "fails fast: {ended:?}");
     // The node may or may not rejoin within GET 4; either answer is honest.
     assert!(
         ended[3].0 == GetTerminalOutcome::NotFound || ended[3].1 == not_connected,

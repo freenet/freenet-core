@@ -107,16 +107,17 @@ pub(crate) fn bootstrap_gateway_target(
 }
 
 /// The least time a client GET searches before it may be told the node is not
-/// connected (#4166), so that dials failing at once (a network interface still
-/// coming up) do not end it straight away.
+/// connected (#4166), so that dials failing at once do not end it straight
+/// away.
 const NOT_CONNECTED_MIN_SEARCH: Duration = Duration::from_secs(15);
 
 /// How often [`ConnectionWatch::until_not_connected`] looks.
 const NOT_CONNECTED_POLL: Duration = Duration::from_millis(500);
 
 /// A longer gap than this between two looks means the watch did not see what
-/// happened meanwhile (a reply was being assembled, or the host slept), so the
-/// evidence is collected afresh.
+/// happened meanwhile (a reply was being assembled), so the evidence is
+/// collected afresh. This does not notice a host that slept: `Instant` stands
+/// still during suspend on Linux. [`GatewayDials::reset`] on resume does that.
 const NOT_CONNECTED_MAX_GAP: Duration = Duration::from_secs(5);
 
 /// When the last dial to each configured gateway failed (#4166).
@@ -178,8 +179,8 @@ impl GatewayDials {
         !self.failed_at.lock().is_empty()
     }
 
-    /// Whether every remote gateway (at least one) has been dialled and
-    /// failed at `since` or later, with no dial to any of them running now.
+    /// Whether the last dial to every remote gateway (at least one) failed at
+    /// `since` or later, whenever it started, and none is being dialled now.
     pub(crate) fn all_failed_since(&self, since: Instant) -> bool {
         let failed_at = self.failed_at.lock();
         !failed_at.is_empty()
@@ -205,13 +206,20 @@ pub(crate) fn has_no_connection(op_manager: &OpManager) -> bool {
 
 /// Decides, for one client GET, that this node is not connected (#4166).
 ///
-/// The evidence has to be fresh: every remote gateway was dialled and failed
-/// after both the start of the GET and the last moment this node was seen with
-/// a connection, and none is being dialled now. A failure from before says
+/// The evidence has to be fresh: a dial to every remote gateway failed after
+/// both the start of the GET and the last moment this node was seen with a
+/// connection, and none is being dialled now. A failure from before says
 /// little: redials are 30 to 90 s apart (`PeerConnectionBackoff`), and the
 /// network may have come back since. So a node that is only slow to connect
-/// keeps retrying, at the cost that a GET on a cut-off node may have to wait
-/// for the next redial of each gateway (up to about 90 s, plus the dial).
+/// keeps retrying until one fresh round of dials has failed. The cost is that
+/// a GET on a cut-off node may have to wait for the next redial of each
+/// gateway: typically up to about 90 s plus the dial, longer with many
+/// gateways. If the evidence never completes (a gateway blocked by local
+/// policy is never dialled), the GET runs out its retries and still ends as
+/// not connected, by [`has_no_connection`].
+///
+/// Only gateway dials count as running. A dial to a cached peer does not hold
+/// the answer back; those run at startup, before the gateway rounds.
 ///
 /// Lives as long as the GET, across its attempts.
 #[derive(Debug)]
@@ -297,6 +305,34 @@ mod tests {
             assert!(!dials.has_remote_gateway());
             assert!(!dials.all_failed_since(start), "no remote gateway");
         }
+    }
+
+    /// #4166: failures reported while the watch was not looking do not count,
+    /// since a connection may have come and gone unseen; a new one does.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn connection_watch_collects_afresh_after_a_gap() {
+        let gateway = gw(4004);
+        let (op_manager, _rx, _, _guards) =
+            crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_gateways(
+                "connection-watch-gap",
+                0,
+                std::slice::from_ref(&gateway),
+            )
+            .await;
+        let addr = gateway.socket_addr().unwrap();
+        let mut watch = ConnectionWatch::start();
+        let ends_within = async |watch: &mut ConnectionWatch, secs| {
+            let limit = Duration::from_secs(secs);
+            tokio::time::timeout(limit, watch.until_not_connected(&op_manager))
+                .await
+                .is_ok()
+        };
+        assert!(!ends_within(&mut watch, 1).await);
+        op_manager.gateway_dials.record_failure(addr);
+        tokio::time::sleep(NOT_CONNECTED_MIN_SEARCH).await;
+        assert!(!ends_within(&mut watch, 4).await, "reported in the gap");
+        op_manager.gateway_dials.record_failure(addr);
+        assert!(ends_within(&mut watch, 1).await, "a fresh failure");
     }
 
     fn gw(port: u16) -> PeerKeyLocation {
