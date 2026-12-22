@@ -56,9 +56,10 @@ pub(crate) enum TrayLoopEvent {
     /// A status update sent by the wrapper loop.
     Status(WrapperStatus),
     /// The wrapper thread exited (dropped `status_tx`) without sending a
-    /// terminal status such as `UpdatedRestarting`. The tray must wake and exit
-    /// promptly so the process does not linger after SIGTERM/SIGINT, exit 43,
-    /// or wrapper give-up.
+    /// terminal status such as `UpdatedRestarting`: after SIGTERM/SIGINT, or a
+    /// crash-loop rollback that started a replacement wrapper. The tray must
+    /// exit promptly, releasing the single-instance lock. (After exit 43 and
+    /// after giving up, the wrapper thread stays until Quit.)
     WrapperExited,
 }
 
@@ -655,8 +656,9 @@ mod platform {
                 }
                 Err(std_mpsc::TryRecvError::Empty) => {}
                 Err(std_mpsc::TryRecvError::Disconnected) => {
-                    // The wrapper thread is gone without a Quit from here (on
-                    // Windows, only a panic): nothing answers the menu (#5228).
+                    // The wrapper thread is gone, e.g. after a crash-loop
+                    // rollback started a replacement wrapper, which needs the
+                    // single-instance lock this process holds (#5228).
                     break;
                 }
             }
@@ -699,7 +701,7 @@ mod platform {
         // Forward status updates into the tao event loop so they're
         // delivered on the main thread (AppKit forbids mutating
         // NSMenuItem off-main). If the wrapper thread exits without a
-        // terminal status (e.g. SIGTERM/SIGINT, exit 43, give-up cap),
+        // terminal status (e.g. SIGTERM/SIGINT, crash-loop rollback),
         // forward `WrapperExited` so the AppKit loop wakes and exits (#5228).
         std::thread::spawn(move || {
             forward_status_updates(status_rx, |ev| proxy.send_event(ev).is_ok());

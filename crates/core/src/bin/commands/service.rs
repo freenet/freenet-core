@@ -8191,11 +8191,7 @@ malformed line without numbers
 
         let run_wrapper_flat: String = run_wrapper_body.split_whitespace().collect();
         assert!(
-            run_wrapper_flat.contains(
-                "cleanup_tx.send(()).ok();\
-                 hold_tray_until_quit(&action_rx,&WRAPPER_SHUTDOWN_REQUESTED);\
-                 drop(status_tx);"
-            ),
+            run_wrapper_flat.contains("cleanup_tx.send(()).ok();drop(status_tx);result"),
             "cleanup must be signalled before the tray sees the wrapper thread end"
         );
 
@@ -8204,6 +8200,26 @@ malformed line without numbers
             .split_whitespace()
             .collect::<String>()
             .replace(",)", ")");
+        // The tray outlives the loop only where nothing replaces this process:
+        // exit 43 and giving up. Holding after a respawn (or anywhere before
+        // the thread ends) would keep the single-instance lock from the
+        // replacement wrapper and leave no node running.
+        let hold = "ifletSome((action_rx,_))=tray{\
+                    hold_tray_until_quit(action_rx,&WRAPPER_SHUTDOWN_REQUESTED);}\
+                    returnOk(());}";
+        assert_eq!(flat.matches(hold).count(), 2);
+        assert_eq!(flat.matches("hold_tray_until_quit(").count(), 2);
+        assert!(!run_wrapper_flat.contains("hold_tray_until_quit("));
+        for before in [
+            r#"log_wrapper_event(log_dir,reason);#[cfg(any(target_os="windows",target_os="macos"))]"#,
+            r#"state.consecutive_failures));#[cfg(any(target_os="windows",target_os="macos"))]"#,
+        ] {
+            assert!(
+                flat.contains(&format!("{before}{hold}")),
+                "the tray must be held right after `{before}`"
+            );
+        }
+
         let note = r#"#[cfg(target_os="macos")]freenet::record_quic_breaker_deliberate_stop(&quic_stop_note,child.id());"#;
         let stop_at = flat
             .find("stop_child_gracefully(&mutchild,log_dir);")

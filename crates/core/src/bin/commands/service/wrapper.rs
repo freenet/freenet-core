@@ -1151,7 +1151,6 @@ pub(super) fn run_wrapper(version: &str) -> Result<()> {
             // `status_rx` disconnect (`TrayLoopEvent::WrapperExited`) and waits
             // on `cleanup_done_rx`, cleanup is already complete (#5228).
             cleanup_tx.send(()).ok();
-            hold_tray_until_quit(&action_rx, &WRAPPER_SHUTDOWN_REQUESTED);
             drop(status_tx);
             result
         });
@@ -1179,14 +1178,17 @@ pub(super) fn run_wrapper(version: &str) -> Result<()> {
     }
 }
 
-/// Keep the tray up after the wrapper loop has ended, until the user quits or
-/// the process is asked to stop.
+/// Keep the tray up once the wrapper loop has nothing left to run, until the
+/// user quits or the process is asked to stop.
 ///
-/// The loop also ends by itself: another instance is already running (exit 43),
-/// or the failure cap was reached. The icon must stay then, since "Open
-/// Dashboard" still reaches the other instance and a vanished icon would be the
-/// only sign of giving up. But SIGTERM no longer kills the process outright, so
-/// something must still answer it, or the tray could only be SIGKILLed (#5228).
+/// Only for the two ends where no other process takes over from this one:
+/// another instance is already running (exit 43), and the failure cap. The icon
+/// must stay then, since "Open Dashboard" still reaches the other instance and a
+/// vanished icon would be the only sign of giving up. SIGTERM no longer kills
+/// the process outright, so the hold must answer it too (#5228).
+///
+/// Never hold after `spawn_new_wrapper`: this process owns the single-instance
+/// lock, so the replacement would give up and leave no node running.
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub(super) fn hold_tray_until_quit(
     action_rx: &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
@@ -1279,17 +1281,19 @@ pub(super) enum BoundedUpdate {
 }
 
 /// [`spawn_update_command`], waiting at most `limit`. Past it, or once the
-/// wrapper is asked to stop, the child is stopped ([`wait_until`]). A stop can land between the two renames of
-/// `replace_binary`, which leave no binary in place, so the moved-aside binary
-/// is then put back ([`restore_binary_after_stop`]); not when the child could
-/// not be reaped, since it may still be running. Whether the binary changed is
-/// judged by content ([`binary_identity`]), taken before and after.
+/// wrapper is asked to stop, the child is stopped ([`wait_until`]). A stop can
+/// land between the two renames of `replace_binary`, which leave no binary in
+/// place, so the moved-aside binary is then put back
+/// ([`restore_binary_after_stop`]); not when the child could not be reaped,
+/// since it may still be running. Whether the binary changed is judged by
+/// content ([`binary_identity`]), taken before and after.
 ///
 /// Not everything a stop interrupts is restored. On macOS a kill can leave
 /// the DMG mounted (it is mounted inside a fresh temporary directory, which
-/// nothing detaches or removes later), a copy's staging directory behind (the
-/// next attempt clears it), or a detached bundle updater that times out
-/// waiting.
+/// nothing detaches or removes later), a copy's staging directory behind, or a
+/// detached bundle updater. That updater waits for this wrapper to exit: after
+/// a timeout it gives up waiting, but after a wrapper shutdown it finishes the
+/// swap and reopens the app.
 pub(super) fn spawn_update_command_bounded(
     exe_path: &Path,
     log_dir: &Path,
@@ -2288,6 +2292,10 @@ fn run_wrapper_loop(
                     "Exiting"
                 };
                 log_wrapper_event(log_dir, reason);
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                if let Some((action_rx, _)) = tray {
+                    hold_tray_until_quit(action_rx, &WRAPPER_SHUTDOWN_REQUESTED);
+                }
                 return Ok(());
             }
             WrapperAction::KillAndRetry => {
@@ -2327,6 +2335,10 @@ fn run_wrapper_loop(
                             state.consecutive_failures,
                         ),
                     );
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
+                    if let Some((action_rx, _)) = tray {
+                        hold_tray_until_quit(action_rx, &WRAPPER_SHUTDOWN_REQUESTED);
+                    }
                     return Ok(());
                 }
 
@@ -2486,8 +2498,7 @@ fn run_wrapper_loop(
                                                 s.code()
                                             )
                                         } else {
-                                            // Unreachable: classify returns
-                                            // SpawnFailed for Err results.
+                                            // Stopped by a wrapper shutdown.
                                             "Update check failed".to_string()
                                         };
                                         log_wrapper_event(log_dir, &msg);
