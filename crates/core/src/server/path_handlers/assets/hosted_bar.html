@@ -7,7 +7,7 @@
     title="What is Freenet?"
     >Freenet</a
   ><span class="nt"
-    >Stored encrypted on this server.
+    ><!--host--><!--/host-->Stored encrypted on this server.
     <a
       class="fninstall fnbarinstall"
       href="https://freenet.org/quickstart/"
@@ -22,15 +22,16 @@
       <div class="sec">
         <h4>Access key</h4>
         <p>
-          This key is your login to your data on this server. Save it to get
-          back in from another browser, or after clearing storage. Lose it and
-          your data here can't be recovered.
+          <!--key-text-->This key is your login to your data on this server.
+          Save it to get back in from another browser, or after clearing
+          storage. Lose it and your data here can't be recovered.<!--/key-text-->
         </p>
         <div class="row">
           <button class="act" id="fncopy">Copy key</button
-          ><button class="act" id="fnrestore">Restore from key</button
+          ><!--key-replace--><button class="act" id="fnrestore">
+            Restore from key</button
           ><button class="act" id="fnnewid">New ID</button
-          ><span id="fnok"></span>
+          ><!--/key-replace--><span id="fnok"></span>
         </div>
       </div>
       <div class="sec">

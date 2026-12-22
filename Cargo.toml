@@ -65,6 +65,7 @@ lru = "0.19.1"
 redb = "4"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "sqlite"] }
 moka = { version = "0.12", features = ["sync"] }
+psl = "2"
 
 # File I/O
 directories = "6"

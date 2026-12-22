@@ -3137,6 +3137,33 @@ pub(crate) async fn shell_html_for_custom_domain_test(
     String::from_utf8(body.to_vec()).expect("shell body is UTF-8")
 }
 
+/// The hosted shell of a custom domain that is also an identity-handoff
+/// receiving origin.
+#[cfg(test)]
+pub(crate) async fn shell_html_for_trusted_domain_test(
+    contract_key: &str,
+    custom: &super::custom_domains::CustomDomainRequest,
+    handoff_source: &str,
+) -> String {
+    let token = AuthToken::generate();
+    let resp = shell_page_for(
+        &token,
+        contract_key,
+        ApiVersion::V1,
+        None,
+        None,
+        true,
+        Some(custom),
+        Some(handoff_source),
+    )
+    .expect("shell page renders")
+    .into_response();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("shell body");
+    String::from_utf8(body.to_vec()).expect("shell body is UTF-8")
+}
+
 /// Test-only shorthand for [`shell_page_for`] on a request that did not come
 /// in on a custom domain.
 #[cfg(test)]
@@ -3193,6 +3220,42 @@ fn hosted_bar_migrate_source(
     }
     .to_string()
     .replace('<', "\\u003c")
+}
+
+/// The hosted bar. `foreign_domain` is a custom domain that is not one of the
+/// operator's identity-handoff origins: there the bar names the host and has no
+/// controls that replace the access key.
+fn hosted_bar_html(foreign_domain: Option<&super::custom_domains::CustomDomainRequest>) -> String {
+    let Some(custom) = foreign_domain else {
+        return HOSTED_BAR_HTML.replace("<!--host--><!--/host-->", "");
+    };
+    let host = html_escape_attr(&custom.host);
+    let own_key = format!(
+        "This key is your login to your data on this server, at this address only. \
+         Whoever controls <bdi dir=\"ltr\">{host}</bdi> can read it."
+    );
+    let html = replace_marked(HOSTED_BAR_HTML, "key-text", &own_key);
+    let html = replace_marked(&html, "key-replace", "");
+    // Lets the style sheet wrap the bar, so the host name is never cut off.
+    let html = html.replacen(
+        "<div id=\"fnbar\"",
+        "<div id=\"fnbar\" class=\"fncustom\"",
+        1,
+    );
+    replace_marked(
+        &html,
+        "host",
+        &format!("<span class=\"fnhost\">You are on <bdi dir=\"ltr\">{host}</bdi>. </span>"),
+    )
+}
+
+/// Replace what lies between `<!--name-->` and `<!--/name-->` in `html`.
+fn replace_marked(html: &str, name: &str, with: &str) -> String {
+    let (open, close) = (format!("<!--{name}-->"), format!("<!--/{name}-->"));
+    match (html.split_once(&open), html.split_once(&close)) {
+        (Some((before, _)), Some((_, after))) => format!("{before}{open}{with}{close}{after}"),
+        _ => html.to_string(),
+    }
 }
 
 /// Generates the shell page HTML that wraps the contract in a sandboxed iframe.
@@ -3382,10 +3445,12 @@ fn shell_page_for(
         // this node's store, so pulling through the public origin reaches the
         // same bundle. Elsewhere the bar uses the page's own origin.
         let migrate_source = hosted_bar_migrate_source(custom_domain);
+        // An identity-handoff receiving origin is the operator's own.
+        let bar_html = hosted_bar_html(custom_domain.filter(|_| handoff_source.is_none()));
         (
             format!("\n<style>{HOSTED_BAR_STYLES}</style>"),
             format!(
-                "{HOSTED_BAR_HTML}\n<script>var FREENET_MIGRATE_SOURCE = {migrate_source};\n{HOSTED_BAR_JS}</script>"
+                "{bar_html}\n<script>var FREENET_MIGRATE_SOURCE = {migrate_source};\n{HOSTED_BAR_JS}</script>"
             ),
         )
     } else {
@@ -8754,6 +8819,39 @@ mod tests {
         assert!(!lit.contains('<'), "{lit}");
         let v: serde_json::Value = serde_json::from_str(&lit).unwrap();
         assert_eq!(v, "https://try.example.org</script><b>");
+    }
+
+    /// On a custom domain the bar names the host and has no controls that
+    /// replace the access key.
+    #[tokio::test]
+    async fn a_custom_domain_shell_offers_no_key_restore_and_names_the_host() {
+        let key = "EqJ5YpEEV3XLqEvKWLQHFhGAac2qXzSUoE6k2zbdnXBr";
+        let req = custom_domain_request("https://try.example.org");
+        let custom = shell_html_for_custom_domain_test(key, &req).await;
+        for id in ["id=\"fnrestore\"", "id=\"fnnewid\""] {
+            assert!(!custom.contains(id), "{id} must not be on a custom domain");
+        }
+        assert!(
+            custom.contains(&format!("<bdi dir=\"ltr\">{}</bdi>", req.host)),
+            "the bar must name the hostname: {custom}"
+        );
+        // The visitor can still back up and take their data with them.
+        for id in ["id=\"fncopy\"", "id=\"fnexport\"", "id=\"fnmigrate\""] {
+            assert!(custom.contains(id), "{id} missing: {custom}");
+        }
+
+        // The node's own hosts, and domains the operator listed as identity
+        // handoff receivers (their own), keep every control.
+        let plain = shell_html_for_handoff_test(true, None).await;
+        let trusted =
+            shell_html_for_trusted_domain_test(key, &req, "https://try.example.org").await;
+        for html in [plain, trusted] {
+            for id in ["id=\"fncopy\"", "id=\"fnrestore\"", "id=\"fnnewid\""] {
+                assert!(html.contains(id), "{id} missing: {html}");
+            }
+            assert!(!html.contains("class=\"fnhost\""));
+            assert!(!html.contains("class=\"fncustom\""));
+        }
     }
 
     #[tokio::test]

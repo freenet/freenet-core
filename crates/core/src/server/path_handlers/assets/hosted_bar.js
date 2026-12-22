@@ -42,49 +42,56 @@
       window.prompt('Copy your access key:', t);
     }
   });
-  document.getElementById('fnrestore').addEventListener('click', function () {
-    var v = window.prompt(
-      'Paste your saved access key to restore access to your data:',
-    );
-    if (!v) {
-      return;
-    }
-    v = v.trim();
-    if (!v) {
-      return;
-    }
-    try {
-      localStorage.setItem('__freenet_user_token__', v);
-      location.reload();
-    } catch (e) {
-      setOk('Storage unavailable');
-    }
-  });
-  document.getElementById('fnnewid').addEventListener('click', function () {
-    // Start over with a fresh identity. Deleting the stored token is enough:
-    // on reload SHELL_USER_TOKEN_JS mints a new random token because the key is
-    // absent. Destructive (the old data on this server is unreachable without
-    // the old key), so confirm first and point the user at "Copy key".
-    if (
-      !window.confirm(
-        'Start over with a new identity? Your current data on this server ' +
-          'stays under your old access key — copy that key first if you want ' +
-          'to get back to it. This browser will switch to a fresh, empty ID.',
-      )
-    ) {
-      return;
-    }
-    try {
-      // Record that the identity handoff has run on this origin, so the
-      // reload mints a fresh key rather than fetching the old one back from
-      // the handoff source (identity_handoff_receiver.js).
-      localStorage.setItem('__freenet_identity_handoff__', '1');
-      localStorage.removeItem('__freenet_user_token__');
-      location.reload();
-    } catch (e) {
-      setOk('Storage unavailable');
-    }
-  });
+  var restoreBtn = document.getElementById('fnrestore');
+  // Absent on a custom domain (path_handlers.rs `hosted_bar_html`).
+  if (restoreBtn) {
+    restoreBtn.addEventListener('click', function () {
+      var v = window.prompt(
+        'Paste your saved access key to restore access to your data:',
+      );
+      if (!v) {
+        return;
+      }
+      v = v.trim();
+      if (!v) {
+        return;
+      }
+      try {
+        localStorage.setItem('__freenet_user_token__', v);
+        location.reload();
+      } catch (e) {
+        setOk('Storage unavailable');
+      }
+    });
+  }
+  var newIdBtn = document.getElementById('fnnewid');
+  if (newIdBtn) {
+    newIdBtn.addEventListener('click', function () {
+      // Start over with a fresh identity. Deleting the stored token is enough:
+      // on reload SHELL_USER_TOKEN_JS mints a new random token because the key is
+      // absent. Destructive (the old data on this server is unreachable without
+      // the old key), so confirm first and point the user at "Copy key".
+      if (
+        !window.confirm(
+          'Start over with a new identity? Your current data on this server ' +
+            'stays under your old access key — copy that key first if you want ' +
+            'to get back to it. This browser will switch to a fresh, empty ID.',
+        )
+      ) {
+        return;
+      }
+      try {
+        // Record that the identity handoff has run on this origin, so the
+        // reload mints a fresh key rather than fetching the old one back from
+        // the handoff source (identity_handoff_receiver.js).
+        localStorage.setItem('__freenet_identity_handoff__', '1');
+        localStorage.removeItem('__freenet_user_token__');
+        location.reload();
+      } catch (e) {
+        setOk('Storage unavailable');
+      }
+    });
+  }
   document.getElementById('fnexport').addEventListener('click', function () {
     var t =
       typeof __freenet_user_token !== 'undefined' ? __freenet_user_token : null;

@@ -194,6 +194,14 @@ The node relies on three things here:
    check, so it is a filter for the common case, not a bound. Names with
    explicit records are also limited by Let's Encrypt's own limit of 50
    certificates per registered domain per week.
+
+   So that one domain cannot use up what all domains share, the node also
+   limits each registered domain (by the
+   [public suffix list](https://publicsuffix.org/)): 5 new names an hour, 30
+   `ask` lookups a minute for names not yet approved, 2 `ask` lookups, 4
+   serving lookups and 2 verification-page checks at a time, and 60 approvals
+   an hour. One name is approved at most 10 times an hour, renewals included,
+   so a name whose certificate keeps failing stops costing certificate orders.
 2. **The catch-all site sets `X-Freenet-Custom-Domain-Site: 1`**, and no
    other site passes it through. A request carrying it is never treated as
    addressed to the node's own hosts.
@@ -203,6 +211,13 @@ The node relies on three things here:
 The node also answers 421 to any request that carries a forwarding header
 (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`) while its Host is `localhost` or an
 IP address.
+
+### The hosted bar on a custom domain
+
+On a custom domain the hosted bar names the hostname, and its Account menu has
+no "Restore from key" or "New ID". "Copy key" and "Download my data" remain.
+An operator's own hostnames listed in `identity-handoff-origins` (below) keep
+the full menu.
 
 ### Moving users to a new hostname (identity handoff)
 
@@ -290,8 +305,10 @@ check fails, remove the two settings again until the proxy is fixed.
 
 These are known and accepted:
 
-- One actor with DNS automation can use up the 30 new names of an hour and
-  so delay other new domains by up to an hour. Renewals are not affected.
+- The shared limits stay shared: an actor with six or more registered domains
+  can still use up the 30 new names of an hour and so delay other new domains,
+  and with enough domains can fill a lookup pool. Renewals do not count against
+  the new-name or `ask` rate limits.
 - The approved-names file holds at most 50,000 names and never forgets one.
   Past that, a new name is approved but not remembered at all: every later
   ask for it counts as new again, against the hourly limit, and it gets none

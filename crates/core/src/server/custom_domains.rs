@@ -145,7 +145,7 @@
 //!   notification is not used to select the room. Nothing leaks between tabs
 //!   or origins.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -225,6 +225,67 @@ pub(crate) const NEW_CERTS_PER_WINDOW: usize = 30;
 pub(crate) const NEW_WILDCARD_CERTS_PER_WINDOW: usize = 5;
 /// The window for the two limits above.
 pub(crate) const NEW_CERT_WINDOW: Duration = Duration::from_secs(3600);
+
+// Per registered domain (see [`registered_domain`]), so that the names of one
+// domain cannot take a whole shared pool or budget.
+
+/// Lookups in progress at once, per pool.
+const SERVE_LOOKUPS_PER_DOMAIN: usize = 4;
+const ASK_LOOKUPS_PER_DOMAIN: usize = 2;
+const CHECK_LOOKUPS_PER_DOMAIN: usize = 2;
+/// New certificate names per [`NEW_CERT_WINDOW`].
+const NEW_CERTS_PER_DOMAIN: usize = 5;
+/// `ask` lookups for names not approved before, per [`ASK_RATE_WINDOW`].
+const ASK_RATE_PER_DOMAIN: usize = 30;
+const ASK_RATE_WINDOW: Duration = Duration::from_secs(60);
+/// `ask` approvals per [`NEW_CERT_WINDOW`], renewals included. The front end
+/// asks when it has no certificate in memory (also after a restart) and when
+/// renewing, so this bounds certificate orders for names whose issuance keeps
+/// failing without getting in the way of normal use.
+const APPROVALS_PER_NAME: usize = 10;
+const APPROVALS_PER_DOMAIN: usize = 60;
+/// Most registered domains whose counters are held at once.
+const MAX_TRACKED_DOMAINS: u64 = 10_000;
+
+/// The registrable domain of `name` by the public suffix list, or `name`
+/// itself when it has none.
+fn registered_domain(name: &str) -> &str {
+    psl::domain_str(name).unwrap_or(name)
+}
+
+/// Sliding-window events per registered domain.
+type DomainWindows<T> = moka::sync::Cache<String, Arc<parking_lot::Mutex<VecDeque<(Instant, T)>>>>;
+
+fn domain_windows<T: Send + 'static>(window: Duration) -> DomainWindows<T> {
+    moka::sync::Cache::builder()
+        .max_capacity(MAX_TRACKED_DOMAINS)
+        .time_to_idle(window)
+        .build()
+}
+
+/// Record `event` for `domain` if `fits` accepts the events still in `window`.
+fn record_in_window<T: Send + 'static>(
+    windows: &DomainWindows<T>,
+    domain: &str,
+    window: Duration,
+    event: T,
+    fits: impl FnOnce(&VecDeque<(Instant, T)>) -> bool,
+) -> bool {
+    let entry = windows.get_with(domain.to_string(), Default::default);
+    let mut events = entry.lock();
+    let now = Instant::now();
+    while events
+        .front()
+        .is_some_and(|(t, _)| now.saturating_duration_since(*t) >= window)
+    {
+        events.pop_front();
+    }
+    let ok = fits(&events);
+    if ok {
+        events.push_back((now, event));
+    }
+    ok
+}
 /// Approved names remembered (and persisted). Past this, new approvals still
 /// happen but are not recorded, so they count as new again next time.
 pub(crate) const MAX_APPROVED_NAMES: usize = 50_000;
@@ -826,6 +887,8 @@ struct TargetAddrs {
 /// Names with explicit records are further bounded by Let's Encrypt's own
 /// limit of 50 certificates per registered domain per week.
 struct CertBudget {
+    /// Recent `ask` approvals and the names they were for.
+    approvals: DomainWindows<String>,
     approved: parking_lot::Mutex<ApprovedNames>,
     window: parking_lot::Mutex<CertWindow>,
     /// Whether a parent domain answers a random label, cached for
@@ -847,16 +910,17 @@ struct ApprovedNames {
 
 #[derive(Default)]
 struct CertWindow {
-    /// When each new name in the window was approved.
-    new: std::collections::VecDeque<Instant>,
+    /// When each new name in the window was approved, and its registered
+    /// domain.
+    new: VecDeque<(Instant, String)>,
     /// The same, for names served by wildcard DNS.
-    wildcard: std::collections::VecDeque<Instant>,
+    wildcard: VecDeque<Instant>,
 }
 
 impl CertWindow {
     fn prune(&mut self, now: Instant) {
         let expired = |t: &Instant| now.saturating_duration_since(*t) >= NEW_CERT_WINDOW;
-        while self.new.front().is_some_and(expired) {
+        while self.new.front().is_some_and(|(t, _)| expired(t)) {
             self.new.pop_front();
         }
         while self.wildcard.front().is_some_and(expired) {
@@ -864,8 +928,9 @@ impl CertWindow {
         }
     }
 
-    fn has_room(&self, wildcard: bool) -> bool {
+    fn has_room(&self, domain: &str, wildcard: bool) -> bool {
         self.new.len() < NEW_CERTS_PER_WINDOW
+            && self.new.iter().filter(|(_, d)| d == domain).count() < NEW_CERTS_PER_DOMAIN
             && (!wildcard || self.wildcard.len() < NEW_WILDCARD_CERTS_PER_WINDOW)
     }
 }
@@ -899,6 +964,7 @@ impl CertBudget {
         }
         let full = names.len() >= MAX_APPROVED_NAMES;
         Self {
+            approvals: domain_windows(NEW_CERT_WINDOW),
             approved: parking_lot::Mutex::new(ApprovedNames { names, file, full }),
             window: parking_lot::Mutex::new(CertWindow::default()),
             wildcard_parents: moka::sync::Cache::builder()
@@ -915,10 +981,24 @@ impl CertBudget {
 
     /// Whether one more new name (served by wildcard DNS, when `wildcard`)
     /// fits in the window now.
-    fn has_room(&self, wildcard: bool) -> bool {
+    fn has_room(&self, name: &str, wildcard: bool) -> bool {
         let mut w = self.window.lock();
         w.prune(Instant::now());
-        w.has_room(wildcard)
+        w.has_room(registered_domain(name), wildcard)
+    }
+
+    /// Count one `ask` approval of `name`, if it is within the hourly limits.
+    fn count_approval(&self, name: &str) -> bool {
+        record_in_window(
+            &self.approvals,
+            registered_domain(name),
+            NEW_CERT_WINDOW,
+            name.to_string(),
+            |events| {
+                events.len() < APPROVALS_PER_DOMAIN
+                    && events.iter().filter(|(_, n)| n == name).count() < APPROVALS_PER_NAME
+            },
+        )
     }
 
     /// Approve new name `name` if it still fits in the window, and record it.
@@ -937,10 +1017,11 @@ impl CertBudget {
                 let mut w = self.window.lock();
                 let now = Instant::now();
                 w.prune(now);
-                if !w.has_room(wildcard) {
+                let domain = registered_domain(name);
+                if !w.has_room(domain, wildcard) {
                     return false;
                 }
-                w.new.push_back(now);
+                w.new.push_back((now, domain.to_string()));
                 if wildcard {
                     w.wildcard.push_back(now);
                 }
@@ -1024,14 +1105,39 @@ enum LaneKind {
 
 struct Lane {
     permits: Arc<Semaphore>,
+    /// Permits held by each registered domain, and the most one may hold.
+    held: dashmap::DashMap<String, usize>,
+    per_domain: usize,
     inflight: dashmap::DashMap<String, SharedLookup>,
 }
 
 impl Lane {
-    fn new(permits: usize) -> Self {
+    fn new(permits: usize, per_domain: usize) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(permits)),
+            held: crate::util::compact_dashmap(),
+            per_domain,
             inflight: crate::util::compact_dashmap(),
+        }
+    }
+}
+
+/// One lookup slot, counted against its pool and its registered domain.
+struct Slot {
+    domains: Arc<CustomDomains>,
+    domain: String,
+    lane: LaneKind,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let held = &self.domains.lane(self.lane).held;
+        if let dashmap::Entry::Occupied(mut e) = held.entry(std::mem::take(&mut self.domain)) {
+            *e.get_mut() -= 1;
+            if *e.get() == 0 {
+                e.remove();
+            }
         }
     }
 }
@@ -1069,6 +1175,8 @@ pub(crate) struct CustomDomains {
     targets_cache: tokio::sync::Mutex<Option<TargetAddrs>>,
     serve: Lane,
     ask: Lane,
+    /// Recent `ask` lookups for names not approved before.
+    ask_rate: DomainWindows<()>,
     check: Lane,
     lookup_timeout: Duration,
     cert_budget: CertBudget,
@@ -1151,9 +1259,10 @@ impl CustomDomains {
             negative: new_cache(MAX_CACHE_ENTRIES),
             ask_cache: new_cache(MAX_ASK_CACHE_ENTRIES),
             targets_cache: tokio::sync::Mutex::new(None),
-            serve: Lane::new(max_concurrent),
-            ask: Lane::new(MAX_CONCURRENT_ASKS),
-            check: Lane::new(MAX_CONCURRENT_DIAGNOSES),
+            serve: Lane::new(max_concurrent, SERVE_LOOKUPS_PER_DOMAIN),
+            ask: Lane::new(MAX_CONCURRENT_ASKS, ASK_LOOKUPS_PER_DOMAIN),
+            ask_rate: domain_windows(ASK_RATE_WINDOW),
+            check: Lane::new(MAX_CONCURRENT_DIAGNOSES, CHECK_LOOKUPS_PER_DOMAIN),
             lookup_timeout,
             cert_budget: CertBudget::new(None),
         })
@@ -1305,6 +1414,20 @@ impl CustomDomains {
                 return e.verdict.clone();
             }
         }
+        // Renewals of approved names are not rate limited, and neither is
+        // joining a lookup already in progress.
+        if !self.cert_budget.is_approved(name)
+            && !self.ask.inflight.contains_key(name)
+            && !record_in_window(
+                &self.ask_rate,
+                registered_domain(name),
+                ASK_RATE_WINDOW,
+                (),
+                |events| events.len() < ASK_RATE_PER_DOMAIN,
+            )
+        {
+            return Verdict::Transient("too many lookups for this domain; try again".into());
+        }
         self.lookup_shared(name.to_string(), LaneKind::Ask)
             .await
             .verdict
@@ -1314,14 +1437,14 @@ impl CustomDomains {
     /// Whether `name`'s parent domain answers a random label (wildcard DNS).
     /// `None` when that is not known: the probe failed transiently or no
     /// `ask` permit was free.
-    async fn served_by_wildcard(&self, name: &str) -> Option<bool> {
+    async fn served_by_wildcard(self: &Arc<Self>, name: &str) -> Option<bool> {
         let Some(parent) = parent_domain(name) else {
             return Some(false);
         };
         if let Some(known) = self.cert_budget.wildcard_parents.get(parent) {
             return Some(known);
         }
-        let _permit = self.ask.permits.clone().try_acquire_owned().ok()?;
+        let _slot = self.try_slot(name, LaneKind::Ask)?;
         let probe = format!("{TXT_LABEL}.{}.{parent}", random_label());
         let wildcard = match with_query_timeout(self.dns.lookup_txt(probe)).await {
             Ok(answer) => parse_txt_records(&answer.data).is_ok(),
@@ -1334,8 +1457,32 @@ impl CustomDomains {
         Some(wildcard)
     }
 
-    /// Join the in-flight lookup for `name`, or start one if `permits` has
-    /// one free.
+    /// A slot in `kind`'s pool for `name`, unless the pool or `name`'s
+    /// registered domain is at its limit.
+    fn try_slot(self: &Arc<Self>, name: &str, kind: LaneKind) -> Option<Slot> {
+        let lane = self.lane(kind);
+        let domain = registered_domain(name).to_string();
+        let mut held = lane.held.entry(domain.clone()).or_insert(0);
+        if *held >= lane.per_domain {
+            return None;
+        }
+        let Ok(permit) = lane.permits.clone().try_acquire_owned() else {
+            drop(held);
+            lane.held.remove_if(&domain, |_, n| *n == 0);
+            return None;
+        };
+        *held += 1;
+        drop(held);
+        Some(Slot {
+            domains: Arc::clone(self),
+            domain,
+            lane: kind,
+            _permit: permit,
+        })
+    }
+
+    /// Join the in-flight lookup for `name`, or start one if a slot is
+    /// free.
     async fn lookup_shared(self: &Arc<Self>, name: String, kind: LaneKind) -> Arc<LookupReport> {
         let lane = self.lane(kind);
         // The entry API holds the shard lock from the check to the insert, so
@@ -1346,7 +1493,7 @@ impl CustomDomains {
         let fut = match lane.inflight.entry(name.clone()) {
             dashmap::Entry::Occupied(e) => e.get().clone(),
             dashmap::Entry::Vacant(slot) => {
-                let Ok(permit) = lane.permits.clone().try_acquire_owned() else {
+                let Some(permit) = self.try_slot(&name, kind) else {
                     // Fail fast: queueing would let a flood of random names
                     // hold every request open.
                     return Arc::new(self.busy_report(&name));
@@ -2076,9 +2223,19 @@ async fn authorize(domains: &Arc<CustomDomains>, uri: &Uri) -> Response {
         // Our own names have their own certificates; never issue on demand.
         return StatusCode::FORBIDDEN.into_response();
     }
-    let ok = || (StatusCode::OK, "ok").into_response();
     let refuse = || StatusCode::FORBIDDEN.into_response();
     let budget = &domains.cert_budget;
+    let ok = || {
+        if budget.count_approval(&name) {
+            (StatusCode::OK, "ok").into_response()
+        } else {
+            tracing::warn!(
+                host = %name,
+                "Custom domain certificate refused: asked too often this hour"
+            );
+            StatusCode::FORBIDDEN.into_response()
+        }
+    };
     match domains.ask_verdict(&name).await {
         Verdict::Verified(_) => {}
         // A name approved before is renewed unless DNS definitely says no.
@@ -2093,7 +2250,7 @@ async fn authorize(domains: &Arc<CustomDomains>, uri: &Uri) -> Response {
     }
     // A new name. Caddy retries a refused one later. Check the overall budget
     // first, so a refused name does not cost a probe.
-    if !budget.has_room(false) {
+    if !budget.has_room(&name, false) {
         tracing::warn!(
             host = %name,
             "Custom domain certificate refused: too many new names this hour"
