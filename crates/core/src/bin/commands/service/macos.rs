@@ -334,14 +334,6 @@ is_direct_launchd_job_in_snapshot() {{
     esac
 }}
 
-# Return 0 if PID is a live direct launchd job (listed in column 1 of
-# `launchctl list`), or if `launchctl list` fails on a host where `launchctl`
-# is installed. Convenience wrapper around `snapshot_launchd_pids` (#5577).
-is_direct_launchd_job() {{
-    snapshot_launchd_pids >/dev/null 2>&1 || true
-    is_direct_launchd_job_in_snapshot "$1"
-}}
-
 # Return 0 if PID's `ps -ww -o comm=` basename is `freenet` or `freenet-bin`.
 # `-ww` prevents BSD `ps` from truncating long macOS bundle or AppTranslocation
 # paths when stdin is /dev/null under launchd. Per macOS `ps(1)`, BSD `comm=`
@@ -593,6 +585,8 @@ while true; do
     CHILD_START=$(date +%s)
     "{binary}" network 2>"$HOME/Library/Logs/freenet/freenet.error.log.last" &
     WRAPPER_CHILD_PID=$!
+    # A stop that arrived before the PID was known has not reached the node.
+    if [ "$STOP_REQUESTED" -eq 1 ]; then kill -TERM "$WRAPPER_CHILD_PID" 2>/dev/null || true; fi
     # `wait` is interrupted by the trapped TERM; re-wait so we collect the
     # child's real exit status after it finishes draining.
     wait $WRAPPER_CHILD_PID
@@ -680,7 +674,7 @@ while true; do
                 CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
                 give_up_if_failing
                 log_event "launchctl list failed while checking port holder on exit 43 (attempt $CONSECUTIVE_FAILURES); sparing candidate and backing off $BACKOFF seconds..."
-                sleep $BACKOFF
+                sleep "$BACKOFF" & wait $!
                 BACKOFF=$((BACKOFF * 2))
                 [ $BACKOFF -gt $MAX_BACKOFF ] && BACKOFF=$MAX_BACKOFF
                 continue
@@ -692,7 +686,7 @@ while true; do
         give_up_if_failing
         EXIT_43_REAP_ATTEMPTS=0
         log_event "Exit 43 persists after $MAX_PORT_CONFLICT_KILLS orphan reap attempts (attempt $CONSECUTIVE_FAILURES); backing off $BACKOFF seconds..."
-        sleep $BACKOFF
+        sleep "$BACKOFF" & wait $!
         BACKOFF=$((BACKOFF * 2))
         [ $BACKOFF -gt $MAX_BACKOFF ] && BACKOFF=$MAX_BACKOFF
         continue
@@ -2528,8 +2522,11 @@ EOF\n\
             launchctl_body: &'a str,
             ignore_term: bool,
             perpetual_orphan: bool,
-            // When true, the fake node exits 43 on every run where the orphan
-            // is still alive, and exits 0 once the orphan is dead.
+            // This many "already in use" crashes happen before the orphan
+            // appears and the node starts exiting 43.
+            port_conflicts_first: usize,
+            // Send the wrapper a real SIGTERM partway through the drain grace.
+            stop_during_wait: bool,
         }
 
         let run_scenario = |sc: Exit43Scenario<'_>| {
@@ -2558,6 +2555,10 @@ if [ "$1" = "--version" ]; then
     exit 0
 elif [ "$1" = "network" ]; then
     echo run >> "$TEST_RUNS_LOG"
+    if [ "$(wc -l < "$TEST_RUNS_LOG")" -le {conflicts} ]; then
+        echo "Address already in use" >&2
+        exit 1
+    fi
     if [ "{perpetual}" = "1" ]; then
         rm -f "{state}/dead.5001"
         exit 43
@@ -2574,6 +2575,7 @@ exit 0
 "#,
                 perpetual = if sc.perpetual_orphan { "1" } else { "0" },
                 state = state_dir.display(),
+                conflicts = sc.port_conflicts_first,
             );
             write_exe(&fake_freenet, &fake_body);
 
@@ -2588,12 +2590,13 @@ exit 0
                 &bin_dir.join("pgrep"),
                 &format!(
                     "#!/bin/sh\n\
-                     if [ -f \"$TEST_RUNS_LOG\" ] && [ ! -f \"{state}/dead.5001\" ]; then\n\
+                     if [ -f \"$TEST_RUNS_LOG\" ] && [ \"$(wc -l < \"$TEST_RUNS_LOG\")\" -gt {conflicts} ] && [ ! -f \"{state}/dead.5001\" ]; then\n\
                          echo 5001\n\
                          exit 0\n\
                      fi\n\
                      exit 1\n",
                     state = state_dir.display(),
+                    conflicts = sc.port_conflicts_first,
                 ),
             );
             write_exe(
@@ -2627,7 +2630,11 @@ esac
             write_exe(&bin_dir.join("launchctl"), sc.launchctl_body);
             write_exe(
                 &bin_dir.join("sleep"),
-                "#!/bin/sh\necho \"$1\" >> \"$TEST_SLEEPS_LOG\"\n",
+                &format!(
+                    "#!/bin/sh\necho \"$1\" >> \"$TEST_SLEEPS_LOG\"\n\
+                     if [ {stop} = 1 ] && [ \"$(grep -cx 1 \"$TEST_SLEEPS_LOG\")\" = 5 ]; then kill -TERM \"$PPID\"; fi\n",
+                    stop = u8::from(sc.stop_during_wait),
+                ),
             );
             write_exe(
                 &bin_dir.join("logger"),
@@ -2733,6 +2740,8 @@ source "{wrapper}"
             launchctl_body: "#!/bin/sh\nprintf 'PID\\tStatus\\tLabel\\n9999\\t0\\torg.freenet.node\\n'\nexit 0\n",
             ignore_term: true,
             perpetual_orphan: false,
+            port_conflicts_first: 0,
+            stop_during_wait: false,
         });
         assert!(st1.success(), "scenario 1 must exit cleanly after recovery");
         assert_eq!(
@@ -2758,6 +2767,8 @@ source "{wrapper}"
             launchctl_body: "#!/bin/sh\nprintf 'PID\\tStatus\\tLabel\\n5001\\t0\\tcom.user.custom-freenet\\n'\nexit 0\n",
             ignore_term: false,
             perpetual_orphan: false,
+            port_conflicts_first: 0,
+            stop_during_wait: false,
         });
         assert!(st2.success(), "scenario 2 must exit 0 cleanly");
         assert_eq!(
@@ -2778,6 +2789,8 @@ source "{wrapper}"
             launchctl_body: "#!/bin/sh\nexit 1\n",
             ignore_term: false,
             perpetual_orphan: false,
+            port_conflicts_first: 0,
+            stop_during_wait: false,
         });
         assert!(
             st3.success(),
@@ -2809,6 +2822,8 @@ source "{wrapper}"
             launchctl_body: "#!/bin/sh\nexit 0\n",
             ignore_term: false,
             perpetual_orphan: false,
+            port_conflicts_first: 0,
+            stop_during_wait: false,
         });
         assert!(st3b.success());
         assert_eq!(
@@ -2829,6 +2844,8 @@ source "{wrapper}"
             launchctl_body: "#!/bin/sh\nprintf 'PID\\tStatus\\tLabel\\n9999\\t0\\torg.freenet.node\\n'\nexit 0\n",
             ignore_term: false,
             perpetual_orphan: true,
+            port_conflicts_first: 0,
+            stop_during_wait: false,
         });
         assert!(
             st4.success(),
@@ -2851,5 +2868,37 @@ source "{wrapper}"
         let backoff_sleeps: Vec<u64> = sleeps4.into_iter().filter(|&s| s >= 10).collect();
         assert_eq!(backoff_sleeps.len(), 49);
         assert_eq!(&backoff_sleeps[..6], &[10, 20, 40, 80, 160, 300]);
+
+        // (5) Exit 43 has its own reap budget: exhausting the port-conflict
+        // kills first must not stop it reaping the orphan straight away.
+        let (st5, runs5, sigs5, _upd5, sleeps5, events5) = run_scenario(Exit43Scenario {
+            launchctl_body: "#!/bin/sh\nprintf 'PID\\tStatus\\tLabel\\n'\nexit 0\n",
+            ignore_term: false,
+            perpetual_orphan: false,
+            port_conflicts_first: 3,
+            stop_during_wait: false,
+        });
+        assert!(st5.success());
+        assert_eq!(
+            runs5.len(),
+            5,
+            "3 conflicts, exit 43, relaunch: {events5:?}"
+        );
+        assert_eq!(sigs5, vec!["TERM 5001"]);
+        assert!(sleeps5.iter().all(|&s| s < 10), "no backoff: {sleeps5:?}");
+
+        // (6) SIGTERM during the drain grace: exit at once, without SIGKILL
+        // and without relaunching.
+        let (st6, runs6, sigs6, _upd6, sleeps6, events6) = run_scenario(Exit43Scenario {
+            launchctl_body: "#!/bin/sh\nprintf 'PID\\tStatus\\tLabel\\n'\nexit 0\n",
+            ignore_term: true,
+            perpetual_orphan: false,
+            port_conflicts_first: 0,
+            stop_during_wait: true,
+        });
+        assert!(st6.success(), "stop must exit 0: {events6:?}");
+        assert_eq!(runs6.len(), 1, "no relaunch after stop: {events6:?}");
+        assert_eq!(sigs6, vec!["TERM 5001"], "no SIGKILL after stop");
+        assert_eq!(sleeps6.iter().filter(|&&s| s == 1).count(), 5);
     }
 }

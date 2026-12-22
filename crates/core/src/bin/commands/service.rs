@@ -2319,7 +2319,8 @@ mod tests {
         // #5577: Direct LaunchAgent jobs have PPID==1 by construction; guard
         // against reaping them via `launchctl list`.
         assert!(
-            script.contains("is_direct_launchd_job") && script.contains("launchctl list"),
+            script.contains("is_direct_launchd_job_in_snapshot")
+                && script.contains("launchctl list"),
             "macOS orphan reaper must guard direct LaunchAgent jobs via launchctl list (#5577)"
         );
 
@@ -8090,7 +8091,7 @@ garbage line\n";
                 && wrapper_src.contains(
                     "should_persist_exit_43_streak(exit_code, &action, state.stuck_just_crossed)"
                 )
-                && wrapper_src.contains("stuck_status_for_exit("),
+                && wrapper_src.contains("let status = stuck_status_for_exit("),
             "run_wrapper_loop must stay wired to the tested exit-43 and stuck-status helpers"
         );
     }
