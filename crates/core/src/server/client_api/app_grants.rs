@@ -437,7 +437,7 @@ impl AppGrantState {
         }
     }
 
-    fn register_live(&self, hash: GrantTokenHash) -> LiveGrantGuard {
+    pub(crate) fn register_live(&self, hash: GrantTokenHash) -> LiveGrantGuard {
         let id = self.0.next_live_id.fetch_add(1, Ordering::Relaxed);
         let cancel = CancellationToken::new();
         self.0

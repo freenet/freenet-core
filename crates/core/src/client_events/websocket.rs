@@ -174,6 +174,11 @@ const WEBSOCKET_PING_INTERVAL: Duration = Duration::from_secs(30);
 /// it finishes. Five minutes, the same allowance [`WS_STREAM_TIMEOUT`] gives a
 /// large response, lets the largest message the node accepts
 /// ([`WEBSOCKET_MAX_MESSAGE_SIZE`]) through at about 3 Mbit/s.
+///
+/// A native client that is alive but stops taking responses for longer than the
+/// deadline is closed too: `freenet-stdlib`'s request handler waits on a
+/// response channel of capacity 1 and does not poll the socket meanwhile, so it
+/// answers no pings.
 const WEBSOCKET_CLIENT_IDLE_DEADLINE: Duration =
     Duration::from_secs(10 * WEBSOCKET_PING_INTERVAL.as_secs());
 
@@ -2010,6 +2015,9 @@ async fn websocket_interface(
 
     // Create ping interval to keep connection alive and prevent idle timeout
     let mut ping_interval = tokio::time::interval(WEBSOCKET_PING_INTERVAL);
+    // After the loop was busy for several intervals, send one ping, not one per
+    // interval missed.
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Don't send ping immediately on connection, wait for first interval
     ping_interval.tick().await;
     // When the oldest ping the client has not reacted to was sent. Any frame
@@ -2216,7 +2224,9 @@ async fn websocket_interface(
                         "Closing a WebSocket connection whose client stopped answering pings"
                     );
                     notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
-                    if let Err(e) = send_ws_close(&mut server_sink, None).await {
+                    if grant_revoked.is_cancelled() {
+                        close_revoked_grant(&mut server_sink).await;
+                    } else if let Err(e) = send_ws_close(&mut server_sink, None).await {
                         tracing::debug!(error = %e, "Failed to send WebSocket close frame to an unresponsive client");
                     }
                     return Ok(());
@@ -7417,11 +7427,42 @@ mod tests {
     /// A real axum WebSocket served with the shipped `configure_upgrade`, in
     /// front of a fake node that assigns an id, hands the connection's callback
     /// sender to the test, and forwards every client request to the test.
-    struct WsHarness {
-        client: TestWsClient,
+    ///
+    /// `S` is the client's transport: a loopback TCP socket, or with
+    /// [`start_in_memory_ws_harness`] a pipe inside this process.
+    struct WsHarness<S = tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+        client: tokio_tungstenite::WebSocketStream<S>,
         client_id: ClientId,
         callbacks: mpsc::Sender<HostCallbackResult>,
         forwarded: mpsc::UnboundedReceiver<ClientRequest<'static>>,
+        /// The connection's own queue to the fake node. Reserving all of it
+        /// blocks the connection task on its next message to the node.
+        requests: mpsc::Sender<ClientConnection>,
+    }
+
+    /// The server half of a [`WsHarness`], before a client connects.
+    struct WsHarnessServer {
+        app: Router,
+        opened: tokio::sync::oneshot::Receiver<(ClientId, mpsc::Sender<HostCallbackResult>)>,
+        forwarded: mpsc::UnboundedReceiver<ClientRequest<'static>>,
+        requests: mpsc::Sender<ClientConnection>,
+    }
+
+    impl WsHarnessServer {
+        /// The harness for `client`, once the fake node has seen it connect.
+        async fn connected<S>(self, client: tokio_tungstenite::WebSocketStream<S>) -> WsHarness<S> {
+            let (client_id, callbacks) = tokio::time::timeout(WS_STEP, self.opened)
+                .await
+                .expect("timed out waiting for the connection")
+                .expect("backend hands over the callbacks");
+            WsHarness {
+                client,
+                client_id,
+                callbacks,
+                forwarded: self.forwarded,
+                requests: self.requests,
+            }
+        }
     }
 
     async fn start_ws_harness() -> WsHarness {
@@ -7432,11 +7473,72 @@ mod tests {
         encoding: EncodingProtocol,
         token_check: TokenCheck,
     ) -> WsHarness {
-        use axum::{Extension, Router, routing::get};
+        let server = ws_harness_server(encoding, token_check, None);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = server.app.clone();
+        tokio::spawn(async move {
+            // Serving ends with the test; its result is teardown noise.
+            drop(axum::serve(listener, app).await);
+        });
+        let (client, _resp) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .expect("ws connect");
+        server.connected(client).await
+    }
+
+    /// Accepts the one connection it holds and never another.
+    struct OneConnection(Option<tokio::io::DuplexStream>);
+
+    impl axum::serve::Listener for OneConnection {
+        type Io = tokio::io::DuplexStream;
+        type Addr = ();
+
+        async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+            match self.0.take() {
+                Some(io) => (io, ()),
+                None => std::future::pending().await,
+            }
+        }
+
+        fn local_addr(&self) -> std::io::Result<Self::Addr> {
+            Ok(())
+        }
+    }
+
+    /// [`start_ws_harness`] with client and server joined by an in-memory pipe
+    /// rather than a socket, for tests on tokio's paused clock. That clock jumps
+    /// ahead whenever every task is idle, and a frame crossing a socket leaves
+    /// every task idle, so timers could fire while an answer is on its way. A
+    /// frame in the pipe has already woken its reader, so the clock waits.
+    async fn start_in_memory_ws_harness(
+        live_grant: Option<LiveGrantGuard>,
+    ) -> WsHarness<tokio::io::DuplexStream> {
+        let server = ws_harness_server(EncodingProtocol::Native, TokenCheck::Valid, live_grant);
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let app = server.app.clone();
+        tokio::spawn(async move {
+            // Serving ends with the test; its result is teardown noise.
+            drop(axum::serve(OneConnection(Some(server_io)), app).await);
+        });
+        let (client, _resp) = tokio_tungstenite::client_async("ws://localhost/ws", client_io)
+            .await
+            .expect("ws connect");
+        server.connected(client).await
+    }
+
+    /// `live_grant` goes to the first connection.
+    fn ws_harness_server(
+        encoding: EncodingProtocol,
+        token_check: TokenCheck,
+        live_grant: Option<LiveGrantGuard>,
+    ) -> WsHarnessServer {
         use tokio::sync::oneshot;
 
         let (req_tx, mut req_rx) = mpsc::channel::<ClientConnection>(4);
-        let (callbacks_tx, callbacks_rx) =
+        let (callbacks_tx, opened) =
             oneshot::channel::<(ClientId, mpsc::Sender<HostCallbackResult>)>();
         let (forwarded_tx, forwarded) = mpsc::unbounded_channel::<ClientRequest<'static>>();
         tokio::spawn(async move {
@@ -7461,12 +7563,15 @@ mod tests {
             }
         });
 
+        let live_grant = Arc::new(std::sync::Mutex::new(live_grant));
+        let requests = req_tx.clone();
         let app = Router::new()
             .route(
                 "/ws",
                 get(
                     move |ws: WebSocketUpgrade, Extension(rs): Extension<WebSocketRequest>| async move {
                         configure_upgrade(ws).on_upgrade(move |socket| async move {
+                            let live_grant = live_grant.lock().unwrap().take();
                             drop(
                                 websocket_interface(
                                     rs,
@@ -7476,7 +7581,7 @@ mod tests {
                                     None,
                                     None,
                                     token_check,
-                                    None,
+                                    live_grant,
                                     encoding,
                                     ApiVersion::V1,
                                     socket,
@@ -7488,31 +7593,15 @@ mod tests {
                 ),
             )
             .layer(Extension(WebSocketRequest(req_tx)));
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            // Serving ends with the test; its result is teardown noise.
-            drop(axum::serve(listener, app).await);
-        });
-
-        let (client, _resp) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .expect("ws connect");
-        let (client_id, callbacks) = tokio::time::timeout(WS_STEP, callbacks_rx)
-            .await
-            .expect("timed out waiting for the connection")
-            .expect("backend hands over the callbacks");
-        WsHarness {
-            client,
-            client_id,
-            callbacks,
+        WsHarnessServer {
+            app,
+            opened,
             forwarded,
+            requests,
         }
     }
 
-    impl WsHarness {
+    impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> WsHarness<S> {
         /// Hand the connection a new subscription receiver, as the node does.
         fn subscribe(&self, label: &str) -> mpsc::Sender<HostResult> {
             let (tx, rx) = mpsc::channel(4);
@@ -7555,6 +7644,24 @@ mod tests {
             })
             .await
             .expect("timed out waiting for a notification")
+        }
+
+        /// Read, and so answer, the pings that arrive within `window`, and
+        /// return how many there were. Any other frame is a failure.
+        async fn pings_within(&mut self, window: Duration) -> usize {
+            let window = tokio::time::sleep(window);
+            tokio::pin!(window);
+            let mut pings = 0;
+            loop {
+                tokio::select! {
+                    () = &mut window => return pings,
+                    frame = self.client.next() => {
+                        let frame = frame.expect("connection open").expect("ws frame");
+                        assert!(frame.is_ping(), "unexpected frame: {frame:?}");
+                        pings += 1;
+                    }
+                }
+            }
         }
 
         /// Send an `Authenticate` carrying `token_len` bytes as ONE frame and
@@ -7764,31 +7871,20 @@ mod tests {
         assert_eq!(stream.next().await, Some("pong"), "the peek ate a frame");
     }
 
-    /// The control for `client_that_never_answers_pings_is_disconnected`: a client that sends no requests but
-    /// keeps reading, so its pings are answered, stays connected well past the
-    /// deadline.
-    #[tokio::test]
+    /// The control for `client_that_never_answers_pings_is_disconnected`: a
+    /// client that sends no requests but keeps reading, so its pings are
+    /// answered, stays connected well past the deadline.
+    ///
+    /// FALSIFY by no longer clearing `unanswered_ping` when a frame arrives:
+    /// the client is disconnected at the deadline.
+    #[tokio::test(start_paused = true)]
     async fn quiet_client_that_answers_pings_stays_connected() {
-        let mut h = start_ws_harness().await;
+        let mut h = start_in_memory_ws_harness(None).await;
         let sub = h.subscribe("contract-quiet");
         sub.send(tagged_notification("before-quiet")).await.unwrap();
         assert!(h.next_notification().await.contains("before-quiet"));
 
-        tokio::time::pause();
-        let quiet = tokio::time::sleep(3 * WEBSOCKET_CLIENT_IDLE_DEADLINE);
-        tokio::pin!(quiet);
-        let mut pings = 0;
-        loop {
-            tokio::select! {
-                () = &mut quiet => break,
-                frame = h.client.next() => {
-                    let frame = frame.expect("connection open").expect("ws frame");
-                    assert!(frame.is_ping(), "unexpected frame: {frame:?}");
-                    pings += 1;
-                }
-            }
-        }
-        tokio::time::resume();
+        let pings = h.pings_within(3 * WEBSOCKET_CLIENT_IDLE_DEADLINE).await;
 
         assert!(pings > 20, "the client must have been pinged, got {pings}");
         assert!(
@@ -7797,6 +7893,83 @@ mod tests {
         );
         sub.send(tagged_notification("after-quiet")).await.unwrap();
         assert!(h.next_notification().await.contains("after-quiet"));
+    }
+
+    /// Pings that came due while the connection loop was busy are not made up
+    /// for in a burst: the client gets one, and the next an interval later.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_connection_loop_sends_no_burst_of_late_pings() {
+        let mut h = start_in_memory_ws_harness(None).await;
+        // The node takes no more requests, so forwarding one holds the loop up.
+        let requests = h.requests.clone();
+        let node_busy = requests.reserve_many(requests.max_capacity()).await;
+        let request = bincode::serialize(&ClientRequest::Authenticate {
+            token: "any".to_string(),
+        })
+        .unwrap();
+        h.client
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                request.into(),
+            ))
+            .await
+            .expect("send a request");
+        tokio::time::sleep(5 * WEBSOCKET_PING_INTERVAL + Duration::from_secs(1)).await;
+        drop(node_busy);
+
+        assert_eq!(
+            h.pings_within(WEBSOCKET_PING_INTERVAL / 2).await,
+            1,
+            "the pings missed while busy must collapse into one"
+        );
+        assert!(
+            matches!(
+                h.forwarded.try_recv(),
+                Ok(ClientRequest::Authenticate { .. })
+            ),
+            "the loop must have been held up by the request"
+        );
+        assert_eq!(h.pings_within(WEBSOCKET_PING_INTERVAL).await, 1);
+    }
+
+    /// A grant revoked while an idle connection is being closed is still given
+    /// as the reason, so the client discards the token instead of reconnecting
+    /// with it.
+    #[tokio::test(start_paused = true)]
+    async fn idle_close_reports_a_grant_revoked_meanwhile() {
+        use crate::contract::delegate_capabilities::GrantTokenHash;
+
+        let grant = AppGrantState::new(Default::default())
+            .register_live(GrantTokenHash::of("revoked-while-idle"));
+        let revoked = grant.revoked();
+        let mut h = start_in_memory_ws_harness(Some(grant)).await;
+        // The node takes no more messages, so once the deadline passes the
+        // connection task waits to report the Disconnect. Nobody polls
+        // `h.client`, so it answers no ping.
+        let requests = h.requests.clone();
+        let node_busy = requests.reserve_many(requests.max_capacity()).await;
+        tokio::time::sleep(WEBSOCKET_CLIENT_IDLE_DEADLINE + 2 * WEBSOCKET_PING_INTERVAL).await;
+        revoked.cancel();
+        drop(node_busy);
+
+        let close = tokio::time::timeout(WS_STEP, async {
+            loop {
+                let frame = h.client.next().await.expect("a close frame");
+                if let tokio_tungstenite::tungstenite::Message::Close(close) =
+                    frame.expect("ws frame")
+                {
+                    return close.map(|c| (u16::from(c.code), c.reason.to_string()));
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for the close frame");
+        assert_eq!(
+            close,
+            Some((
+                AUTH_TOKEN_INVALID_CLOSE_CODE,
+                "app grant revoked".to_string()
+            ))
+        );
     }
 
     /// The same for a client that vanishes WITHOUT a close frame, as when its
