@@ -5078,7 +5078,7 @@ echo "RC=$?"
     }
 
     #[test]
-    fn test_wrapper_exit_0_exits_cleanly() {
+    fn test_wrapper_exit_0_while_terminating_exits_cleanly() {
         let mut state = WrapperState::new();
         let action = next_wrapper_action(&mut state, 0, false, None, true);
         assert_eq!(action, WrapperAction::Exit);
@@ -5230,14 +5230,16 @@ echo "RC=$?"
 
     #[test]
     fn test_stuck_streak_cleared_by_clean_exit() {
-        let mut state = WrapperState::new();
-        next_wrapper_action(&mut state, 1, false, None, false);
-        next_wrapper_action(&mut state, 1, false, None, false);
-        assert_eq!(state.identical_failure_streak, 2);
-        // Clean exit (code 0) resets the streak so a later failure starts fresh.
-        next_wrapper_action(&mut state, 0, false, None, true);
-        assert_eq!(state.identical_failure_streak, 0);
-        assert!(state.last_failure_signature.is_none());
+        // Whether or not the wrapper was asked to stop (#5228).
+        for terminating in [true, false] {
+            let mut state = WrapperState::new();
+            next_wrapper_action(&mut state, 1, false, None, false);
+            next_wrapper_action(&mut state, 1, false, None, false);
+            assert_eq!(state.identical_failure_streak, 2);
+            next_wrapper_action(&mut state, 0, false, None, terminating);
+            assert_eq!(state.identical_failure_streak, 0);
+            assert!(state.last_failure_signature.is_none());
+        }
     }
 
     #[test]
@@ -5739,15 +5741,24 @@ echo "RC=$?"
                 .join("\n")
         };
         // Every wrapper update path builds its command in `update_command`.
-        for spawner in [
-            "pub(super) fn spawn_update_command(",
-            "fn spawn_update_command_until(",
+        for (spawner, via) in [
+            (
+                "pub(super) fn spawn_update_command(",
+                "spawn_update_command_with_shutdown(",
+            ),
+            (
+                "fn spawn_update_command_with_shutdown(",
+                "spawn_update_command_until(exe_path, log_dir, post_stop_env",
+            ),
+            (
+                "fn spawn_update_command_until(",
+                "update_command(exe_path, log_dir, post_stop_env)",
+            ),
         ] {
             let body = body_of(spawner);
             assert!(
-                body.contains("update_command(exe_path, log_dir, post_stop_env)")
-                    && !body.contains("Command::new"),
-                "`{spawner}` must build its command with `update_command`"
+                body.contains(via) && !body.contains("Command::new"),
+                "`{spawner}` must reach `update_command` through `{via}`"
             );
         }
         let spawn = body_of("pub(super) fn update_command(");
@@ -7736,12 +7747,6 @@ malformed line without numbers
     #[test]
     fn test_wrapper_unexpected_exit_0_backs_off_and_relaunches() {
         let mut state = WrapperState::new();
-        // Seed a prior failure streak to verify unexpected exit 0 clears the
-        // stuck signature (it is not a crash loop) while still applying backoff.
-        next_wrapper_action(&mut state, 1, false, None, false);
-        assert_eq!(state.identical_failure_streak, 1);
-
-        let mut state = WrapperState::new();
         let expected_backoffs = [10u64, 20, 40, 80, 160, 300, 300];
         for (idx, expected_secs) in expected_backoffs.iter().enumerate() {
             let action = next_wrapper_action(&mut state, 0, false, None, false);
@@ -7910,28 +7915,35 @@ malformed line without numbers
 
     #[test]
     fn test_wait_for_network_ready_wakes_on_shutdown_flag() {
-        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};
 
         let tmp = tempfile::tempdir().unwrap();
-        let flag = AtomicBool::new(true);
+        let wait = |flag: &AtomicBool| {
+            wait_for_network_ready_inner_with_shutdown(
+                tmp.path(),
+                "nonexistent.invalid:1",
+                None,
+                flag,
+            )
+        };
+        assert!(!wait(&AtomicBool::new(true)), "stop requested beforehand");
 
+        let flag = AtomicBool::new(false);
         let started = Instant::now();
-        let ready = wait_for_network_ready_inner_with_shutdown(
-            tmp.path(),
-            "nonexistent.invalid:1",
-            None,
-            &flag,
-        );
-        let elapsed = started.elapsed();
-
+        let ready = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                flag.store(true, Ordering::Release);
+            });
+            wait(&flag)
+        });
+        assert!(!ready, "a stop during the wait must end it");
+        // Generous: a resolver can be slow to refuse the name. The full wait is 60s.
         assert!(
-            !ready,
-            "wait_for_network_ready must return false when shutdown flag is set"
-        );
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "wait_for_network_ready must exit promptly on shutdown flag (took {elapsed:?})"
+            started.elapsed() < Duration::from_secs(20),
+            "the wait must end promptly (took {:?})",
+            started.elapsed()
         );
     }
 
@@ -7964,7 +7976,7 @@ malformed line without numbers
         }
 
         let started = Instant::now();
-        stop_child_gracefully_with_timeout(&mut child, tmp.path(), Duration::from_secs(5));
+        stop_child_gracefully(&mut child, tmp.path());
         let elapsed = started.elapsed();
 
         assert!(
@@ -8029,6 +8041,123 @@ malformed line without numbers
         );
     }
 
+    /// #5228: runs in a child process, so the handlers and the global flag do
+    /// not leak into other tests.
+    #[cfg(unix)]
+    #[test]
+    fn stop_signals_set_the_shutdown_flag_instead_of_killing_the_wrapper() {
+        const CHILD: &str = "FREENET_TEST_WRAPPER_SIGNAL_CHILD";
+        const NAME: &str = "commands::service::tests::stop_signals_set_the_shutdown_flag_instead_of_killing_the_wrapper";
+        if std::env::var_os(CHILD).is_some() {
+            install_wrapper_signal_handlers();
+            for sig in [libc::SIGTERM, libc::SIGINT] {
+                WRAPPER_SHUTDOWN_REQUESTED.store(false, std::sync::atomic::Ordering::Release);
+                // SAFETY: the handler installed above only stores to an atomic.
+                assert_eq!(unsafe { libc::raise(sig) }, 0);
+                assert!(wrapper_shutdown_requested(), "signal {sig} must set it");
+            }
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env(CHILD, "1")
+            .output()
+            .expect("re-run this test in a child process");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{:?}\n{stdout}",
+            out.status
+        );
+    }
+
+    /// #5228: the handler only sets a flag, so a running `freenet update` must
+    /// watch it. Stopping one is not an update failure.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_request_ends_a_running_update_without_counting_a_failure() {
+        use crate::commands::update::{
+            UpdateCounterAction, classify_update_subprocess, update_counter_action,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("freenet");
+        let running = tmp.path().join("freenet.running");
+        // Written by a child, so no other test's fork can hold it open for
+        // writing and make running it fail with ETXTBSY.
+        let wrote = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(r##"printf '#!/bin/sh\n: > "$0.running"\nexec sleep 40\n' > "$1" && chmod +x "$1""##)
+            .arg("sh")
+            .arg(&exe)
+            .status()
+            .unwrap();
+        assert!(wrote.success());
+
+        let flag = AtomicBool::new(false);
+        let started = Instant::now();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !running.exists() && started.elapsed() < Duration::from_secs(15) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                flag.store(true, Ordering::Release);
+            });
+            spawn_update_command_with_shutdown(&exe, tmp.path(), PostStopEnv::Unset, &flag)
+        });
+        assert!(running.exists(), "the fake update never ran: {result:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the update must be stopped, not waited for"
+        );
+        assert_eq!(
+            update_counter_action(classify_update_subprocess(&result)),
+            UpdateCounterAction::NoChange,
+            "{result:?}"
+        );
+    }
+
+    /// #5228: once the wrapper loop has ended by itself the tray stays, but it
+    /// must still answer Quit, a closed tray and a stop signal.
+    #[test]
+    fn the_tray_outlives_the_wrapper_loop_until_quit_or_stop() {
+        use crate::commands::tray::TrayAction;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        use std::time::Duration;
+
+        for how in ["quit", "closed", "signal"] {
+            let (tx, rx) = mpsc::channel();
+            let flag = AtomicBool::new(false);
+            let (done_tx, done_rx) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let flag = &flag;
+                scope.spawn(move || {
+                    hold_tray_until_quit(&rx, flag);
+                    done_tx.send(()).unwrap();
+                });
+                tx.send(TrayAction::Start).unwrap();
+                assert!(
+                    done_rx.recv_timeout(Duration::from_millis(400)).is_err(),
+                    "nothing asked the tray to go away yet ({how})"
+                );
+                match how {
+                    "quit" => tx.send(TrayAction::Quit).unwrap(),
+                    "closed" => drop(tx),
+                    _ => flag.store(true, Ordering::Release),
+                }
+                assert!(
+                    done_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+                    "the tray must go away on {how}"
+                );
+            });
+        }
+    }
+
     /// #5228: a stop signal that lands while `freenet update` runs must not be
     /// answered by spawning a replacement wrapper that outlives the stop. The
     /// executable does not exist, so any spawn attempt returns `false`.
@@ -8058,6 +8187,16 @@ malformed line without numbers
         assert!(
             run_wrapper_body.contains("install_wrapper_signal_handlers()"),
             "run_wrapper must install Unix SIGTERM/SIGINT handlers (#5228)"
+        );
+
+        let run_wrapper_flat: String = run_wrapper_body.split_whitespace().collect();
+        assert!(
+            run_wrapper_flat.contains(
+                "cleanup_tx.send(()).ok();\
+                 hold_tray_until_quit(&action_rx,&WRAPPER_SHUTDOWN_REQUESTED);\
+                 drop(status_tx);"
+            ),
+            "cleanup must be signalled before the tray sees the wrapper thread end"
         );
 
         let loop_body = quic_breaker_pin_body(src, "fn run_wrapper_loop(");

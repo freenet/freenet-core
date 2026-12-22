@@ -408,17 +408,27 @@ mod tests {
             .expect("stub platform section not found");
         let platform_src = &src[platform_at..stub_at];
 
+        let flat: String = platform_src
+            .lines()
+            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+            .collect::<String>()
+            .split_whitespace()
+            .collect();
+
         assert!(
-            platform_src.contains("TryRecvError::Disconnected"),
+            flat.contains("Err(std_mpsc::TryRecvError::Disconnected)=>{break;}"),
             "Windows tray loop must break when status_rx disconnects (#5228)"
         );
         assert!(
-            platform_src.contains("forward_status_updates("),
+            flat.contains("forward_status_updates(status_rx,|ev|proxy.send_event(ev).is_ok());"),
             "macOS tray loop must use forward_status_updates (#5228)"
         );
         assert!(
-            platform_src.contains("TrayLoopEvent::WrapperExited =>"),
-            "macOS tray loop must handle TrayLoopEvent::WrapperExited (#5228)"
+            flat.contains(
+                "TrayLoopEvent::WrapperExited=>{cleanup_done_rx.recv().ok();\
+                 *control_flow=ControlFlow::Exit;}"
+            ),
+            "macOS tray loop must exit on TrayLoopEvent::WrapperExited (#5228)"
         );
     }
 }
@@ -645,9 +655,8 @@ mod platform {
                 }
                 Err(std_mpsc::TryRecvError::Empty) => {}
                 Err(std_mpsc::TryRecvError::Disconnected) => {
-                    // Wrapper loop exited without sending a terminal status
-                    // (e.g. exit 43 or consecutive failure cap); exit the tray
-                    // so the process doesn't linger with a dead daemon (#5228).
+                    // The wrapper thread is gone without a Quit from here (on
+                    // Windows, only a panic): nothing answers the menu (#5228).
                     break;
                 }
             }

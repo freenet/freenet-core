@@ -35,8 +35,10 @@ pub(super) static WRAPPER_SHUTDOWN_REQUESTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Grace period after forwarding SIGTERM to the child before escalating to
-/// SIGKILL (#5228). Matches `macos.rs` `STOP_TIMEOUT_SECS` (12s) and stays
-/// comfortably under launchd's default 20s `ExitTimeOut`.
+/// SIGKILL (#5228). Shorter than launchd's documented 20s default
+/// `ExitTimeOut`, so the wrapper finishes the stop itself instead of being
+/// SIGKILLed with the node still running. A node still draining client
+/// operations by then (its own limit is 30s by default) is cut short.
 #[cfg(unix)]
 pub(super) const WRAPPER_CHILD_STOP_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(12);
@@ -55,7 +57,7 @@ extern "C" fn handle_wrapper_shutdown_signal(_sig: libc::c_int) {
 /// distinguishes its own shutdown from an unexpected child-only exit 0 and
 /// cleanly stops its child before exiting (#5228).
 #[cfg(unix)]
-fn install_wrapper_signal_handlers() {
+pub(super) fn install_wrapper_signal_handlers() {
     // SAFETY: `handle_wrapper_shutdown_signal` only performs a lock-free
     // atomic store (async-signal-safe). Zeroing `libc::sigaction`, clearing
     // `sa_mask`, and setting `SA_RESTART` is standard POSIX signal setup.
@@ -73,7 +75,7 @@ fn install_wrapper_signal_handlers() {
 fn install_wrapper_signal_handlers() {}
 
 #[cfg(unix)]
-fn stop_child_gracefully(child: &mut std::process::Child, log_dir: &Path) {
+pub(super) fn stop_child_gracefully(child: &mut std::process::Child, log_dir: &Path) {
     stop_child_gracefully_with_timeout(child, log_dir, WRAPPER_CHILD_STOP_TIMEOUT);
 }
 
@@ -109,16 +111,15 @@ pub(super) fn stop_child_gracefully_with_timeout(
         }
     }
 
-    let deadline = std::time::Instant::now() + timeout;
+    let clock = RealTime::new();
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return,
             Ok(None) => {
-                let now = std::time::Instant::now();
-                if now >= deadline {
+                let remaining = timeout.saturating_sub(clock.now());
+                if remaining.is_zero() {
                     break;
                 }
-                let remaining = deadline.saturating_duration_since(now);
                 std::thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
             }
             Err(_) => break,
@@ -582,6 +583,11 @@ fn bounded_update_next(
     ) {
         BoundedUpdate::Finished(result) => result,
         BoundedUpdate::Stopped { replaced } => {
+            if wrapper_shutdown_requested() {
+                // The caller's next wait or respawn sees the flag and exits.
+                log_wrapper_event(log_dir, "Wrapper shutdown requested, stopped the update");
+                return CrashLoopUpdateNext::Relaunch;
+            }
             log_wrapper_event(
                 log_dir,
                 &format!(
@@ -1145,6 +1151,7 @@ pub(super) fn run_wrapper(version: &str) -> Result<()> {
             // `status_rx` disconnect (`TrayLoopEvent::WrapperExited`) and waits
             // on `cleanup_done_rx`, cleanup is already complete (#5228).
             cleanup_tx.send(()).ok();
+            hold_tray_until_quit(&action_rx, &WRAPPER_SHUTDOWN_REQUESTED);
             drop(status_tx);
             result
         });
@@ -1169,6 +1176,31 @@ pub(super) fn run_wrapper(version: &str) -> Result<()> {
                 &mpsc::Sender<super::super::tray::WrapperStatus>,
             )>,
         )
+    }
+}
+
+/// Keep the tray up after the wrapper loop has ended, until the user quits or
+/// the process is asked to stop.
+///
+/// The loop also ends by itself: another instance is already running (exit 43),
+/// or the failure cap was reached. The icon must stay then, since "Open
+/// Dashboard" still reaches the other instance and a vanished icon would be the
+/// only sign of giving up. But SIGTERM no longer kills the process outright, so
+/// something must still answer it, or the tray could only be SIGKILLed (#5228).
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+pub(super) fn hold_tray_until_quit(
+    action_rx: &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
+    shutdown_flag: &std::sync::atomic::AtomicBool,
+) {
+    use std::sync::mpsc::RecvTimeoutError;
+    while !shutdown_flag.load(std::sync::atomic::Ordering::Acquire) {
+        match action_rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(super::super::tray::TrayAction::Quit) | Err(RecvTimeoutError::Disconnected) => {
+                return;
+            }
+            // No loop is left to act on anything else.
+            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+        }
     }
 }
 
@@ -1201,7 +1233,38 @@ pub(super) fn spawn_update_command(
     log_dir: &Path,
     post_stop_env: PostStopEnv,
 ) -> std::io::Result<std::process::ExitStatus> {
-    update_command(exe_path, log_dir, post_stop_env).status()
+    spawn_update_command_with_shutdown(
+        exe_path,
+        log_dir,
+        post_stop_env,
+        &WRAPPER_SHUTDOWN_REQUESTED,
+    )
+}
+
+/// [`spawn_update_command`], ended early if the wrapper is asked to stop: the
+/// signal handler only sets a flag, so an unbounded wait here would ignore the
+/// stop for as long as the download takes (#5228). A stopped update is reported
+/// as [`std::io::ErrorKind::Interrupted`], which `classify_update_subprocess`
+/// does not count as an update failure. The caller carries on to its next
+/// shutdown check.
+pub(super) fn spawn_update_command_with_shutdown(
+    exe_path: &Path,
+    log_dir: &Path,
+    post_stop_env: PostStopEnv,
+    shutdown_flag: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<std::process::ExitStatus> {
+    match spawn_update_command_until(exe_path, log_dir, post_stop_env, || {
+        shutdown_flag.load(std::sync::atomic::Ordering::Acquire)
+    }) {
+        BoundedUpdate::Finished(result) => result,
+        BoundedUpdate::Stopped { .. } => {
+            log_wrapper_event(log_dir, "Wrapper shutdown requested, stopped the update");
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "update stopped by wrapper shutdown",
+            ))
+        }
+    }
 }
 
 /// How a time-bounded `freenet update` ended ([`spawn_update_command_bounded`]).
@@ -1215,8 +1278,8 @@ pub(super) enum BoundedUpdate {
     Stopped { replaced: bool },
 }
 
-/// [`spawn_update_command`], waiting at most `limit`. Past it the child is
-/// stopped ([`wait_until`]). A stop can land between the two renames of
+/// [`spawn_update_command`], waiting at most `limit`. Past it, or once the
+/// wrapper is asked to stop, the child is stopped ([`wait_until`]). A stop can land between the two renames of
 /// `replace_binary`, which leave no binary in place, so the moved-aside binary
 /// is then put back ([`restore_binary_after_stop`]); not when the child could
 /// not be reaped, since it may still be running. Whether the binary changed is
@@ -1237,7 +1300,9 @@ pub(super) fn spawn_update_command_bounded(
     // epoch is its creation), as the DST rule requires; this supervisor runs
     // outside any simulation, so real time is what it should measure.
     let clock = RealTime::new();
-    spawn_update_command_until(exe_path, log_dir, post_stop_env, || clock.now() >= limit)
+    spawn_update_command_until(exe_path, log_dir, post_stop_env, || {
+        clock.now() >= limit || wrapper_shutdown_requested()
+    })
 }
 
 /// [`spawn_update_command_bounded`] with the limit as a predicate, polled
@@ -2219,8 +2284,6 @@ fn run_wrapper_loop(
                     "Wrapper shutdown requested, exiting cleanly"
                 } else if exit_code == WRAPPER_EXIT_ALREADY_RUNNING {
                     "Another instance is already running, exiting cleanly"
-                } else if exit_code == 0 {
-                    "Normal shutdown"
                 } else {
                     "Exiting"
                 };
