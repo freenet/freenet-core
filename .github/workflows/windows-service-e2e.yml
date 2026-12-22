@@ -2,9 +2,11 @@ name: Windows service E2E
 
 # Runs scripts/windows-service-disable-e2e.ps1 (#5133): `freenet service
 # disable` / `enable` / `status` / `report` against the real autostart entry,
-# wrapper, tray and node on Windows, and an update onto and off the build under
-# test. `Windows Service Unit` in ci.yml cannot cover this: its debug binary has
-# no default config directory, which is exactly what #5133 got wrong.
+# wrapper, tray and node on Windows, then a manual `freenet update --force`. It
+# does not cover the automatic update; old-updater-rehearsal.yml does, for
+# released binaries. `Windows Service Unit` in ci.yml cannot cover this: its
+# debug binary has no default config directory, which is exactly what #5133 got
+# wrong.
 #
 # Not a required check, so it may have a path filter (a required one must not:
 # see .github/scripts/check_required_check_path_filters.py). It installs the
@@ -18,10 +20,16 @@ on:
       - ".github/workflows/windows-service-e2e.yml"
       - "scripts/windows-service-disable-e2e.ps1"
       - "crates/core/src/config.rs"
+      - "crates/core/src/bin/freenet.rs"
       - "crates/core/src/bin/commands/daemon_control.rs"
+      - "crates/core/src/bin/commands/report.rs"
       - "crates/core/src/bin/commands/service.rs"
+      - "crates/core/src/bin/commands/service/single_instance.rs"
       - "crates/core/src/bin/commands/service/windows.rs"
       - "crates/core/src/bin/commands/service/wrapper.rs"
+      - "crates/core/src/bin/commands/tray.rs"
+      - "crates/core/src/bin/commands/update.rs"
+      - "scripts/install.ps1"
 
 permissions:
   contents: read
@@ -40,6 +48,8 @@ jobs:
       # Reported as a modified build, so the node does not update itself before
       # the script tells it to.
       FREENET_GIT_IS_DIRTY: "1"
+      # As in ci.yml: rustc can overflow its default stack on this workspace.
+      RUST_MIN_STACK: 268435456
     steps:
       - uses: actions/checkout@v7
         with:
@@ -47,11 +57,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.95.0
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: false
+          toolchain: 1.100.1
 
       # Debug assertions off for this crate only: the default directories are
       # then the ones a release uses, without paying for a release build.
