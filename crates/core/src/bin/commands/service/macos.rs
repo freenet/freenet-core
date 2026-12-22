@@ -2009,7 +2009,6 @@ mod tests {
         let harness = format!(
             r#"#!/bin/sh
 HOME="{home}"
-WRAPPER_CHILD_PID=999999
 log_event() {{ :; }}
 sleep() {{ :; }}
 kill() {{
@@ -2039,6 +2038,7 @@ kill() {{
   esac
 }}
 {helpers}
+WRAPPER_CHILD_PID=999999
 reap_orphan_nodes
 echo "RC=$?"
 "#,

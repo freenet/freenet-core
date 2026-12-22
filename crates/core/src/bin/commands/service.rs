@@ -2131,7 +2131,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     fn test_macos_wrapper_script_generation() {
         let binary_path = PathBuf::from("/usr/local/bin/freenet");
         let script = generate_wrapper_script(&binary_path);
@@ -2164,7 +2164,7 @@ mod tests {
             "wrapper must not use broad pkill -f (#6097)"
         );
         assert!(
-            script.contains("sleep 2"),
+            script.contains("on startup\"\n    sleep_interruptible 2\n"),
             "wrapper must wait after startup kill to let the OS release the port"
         );
 
@@ -2213,7 +2213,7 @@ mod tests {
     /// not restart and poll GitHub forever. Mirrors the in-process run-wrapper's
     /// WRAPPER_MAX_CONSECUTIVE_FAILURES cap.
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     fn test_macos_wrapper_caps_consecutive_failures() {
         let binary_path = PathBuf::from("/usr/local/bin/freenet");
         let script = generate_wrapper_script(&binary_path);
@@ -2246,10 +2246,12 @@ mod tests {
         );
         // The cap must sit above the crash-loop rollback threshold so rollback
         // always fires first.
-        assert!(
-            super::super::rollback::ROLLBACK_CRASH_THRESHOLD < 50,
-            "wrapper cap must exceed the rollback crash threshold"
-        );
+        const {
+            assert!(
+                super::super::rollback::ROLLBACK_CRASH_THRESHOLD < 50,
+                "wrapper cap must exceed the rollback crash threshold"
+            );
+        }
         // The cap must target a tight crash LOOP, not occasional crashes: a child
         // that ran healthily long enough resets the streak so it never
         // accumulates to the cap over a long lifetime.
@@ -2622,11 +2624,11 @@ mod tests {
     ///       -> DEFERRED (MUST-FIX #4: don't cull a healthy node mid-update),
     ///   (e) the holder pid == our own child       -> SKIPPED / DEFERRED.
     ///
-    /// macOS-only because it extracts the heal helpers from the macOS wrapper
-    /// (`generate_wrapper_script`); the systemd inline path is covered by the
-    /// render + `sh -n` test above.
+    /// Extracts the heal helpers from the macOS wrapper
+    /// (`generate_wrapper_script`), which every Unix can run; the systemd inline
+    /// path is covered by the render + `sh -n` test above.
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     fn test_exit43_heal_decision_behavior() {
         #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
@@ -2704,8 +2706,8 @@ kill() {{
     *) return 0;;
   esac
 }}
-WRAPPER_CHILD_PID=999999
 {helpers}
+WRAPPER_CHILD_PID=999999
 heal_stale_orphan_or_defer
 echo "RC=$?"
 "#,
