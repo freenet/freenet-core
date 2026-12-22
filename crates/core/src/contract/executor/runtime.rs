@@ -3,6 +3,8 @@ mod contract_ops;
 mod delegate_hop_context_tests;
 mod delegates;
 mod executor_impl;
+#[cfg(test)]
+mod local_disconnect_tests;
 mod pool;
 mod reapply_probe;
 mod subscriptions;
@@ -20,6 +22,8 @@ pub(in crate::contract::executor) use delegates::resolve_message_origin;
 #[cfg(test)]
 pub(in crate::contract::executor) use executor_impl::LocalVerdict;
 pub use pool::RuntimePool;
+#[cfg(all(test, feature = "trace"))]
+pub(in crate::contract::executor) use pool::remove_shared_client;
 pub(crate) use pool::{ExportAdmission, ExportDone, MAX_CONCURRENT_EXPORTS};
 #[cfg(test)]
 pub(crate) use reapply_probe::{IdenticalIsNoOp, REAPPLY_PROBE_TIME_BUDGET};
@@ -346,6 +350,10 @@ impl ContractExecutor for Executor<Runtime> {
         summary: Option<StateSummary<'_>>,
     ) -> Result<(), Box<RequestError>> {
         self.bridged_register_contract_notifier(instance_id, cli_id, notification_ch, summary)
+    }
+
+    fn remove_client(&mut self, client_id: ClientId) {
+        self.bridged_remove_client(client_id)
     }
 
     fn remove_client_subscription(

@@ -47,20 +47,18 @@
 //! (`client_vanishing_without_close_frame_drops_listeners`).
 //!
 //! This is the lifecycle-event bound the AGENTS.md cleanup rule allows: the
-//! bound is the connection's lifetime, not a TTL. That lifetime is NOT bounded
-//! in time by anything in the node:
+//! bound is the connection's lifetime, not a TTL. What bounds that lifetime:
 //!
-//!  * A peer that vanished without closing is cut off by the kernel. The
-//!    connection task pings every 30 s, the ping goes unacknowledged, and the
-//!    TCP retransmission timeout (about 15 minutes on Linux defaults) errors the
-//!    socket. Behind a reverse proxy the node's TCP peer is the proxy, so this
-//!    depends on the proxy tearing down its upstream.
-//!  * A peer whose TCP stack stays up keeps its connection for as long as it
-//!    likes, even if it never reads: there is no WebSocket pong or idle
-//!    deadline, and a ping send into a full socket buffer waits indefinitely
-//!    (#5922 tracks bounding this at the connection).
+//!  * A client that stops answering is cut off by the connection task, whether
+//!    it vanished without closing or its TCP stack stays up but it no longer
+//!    reads. The task pings every 30 s and closes the connection once a ping
+//!    has gone unanswered for `WEBSOCKET_CLIENT_IDLE_DEADLINE` (5 minutes,
+//!    #5922); a send into a full socket buffer times out sooner. This holds
+//!    behind a reverse proxy too, since the client answers the pings.
+//!  * A client that keeps answering pings keeps its connection for as long as
+//!    it likes. Nothing in the node bounds that in time.
 //!
-//! That is acceptable because the registration is not what such a peer holds
+//! That is acceptable because the registration is not what such a client holds
 //! open. Its connection, task, socket buffers and contract subscriptions live
 //! exactly as long, with or without this registry. A registration adds that
 //! request's notification channel and its listener entry, within the caps

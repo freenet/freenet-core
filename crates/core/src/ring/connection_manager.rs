@@ -59,8 +59,8 @@ pub(crate) struct TransientEntry {
     /// which every teardown path calls). Its life
     /// is bounded ONLY by its connection closing, through the zombie sweep or
     /// the transport idle timeout; nothing guarantees that a connection held
-    /// open indefinitely is ever closed, which is the known gap in #5922 (no
-    /// time bound on such a connection yet). Eviction at the budget
+    /// open indefinitely is ever closed, a known gap: peer connections have no
+    /// time bound (#5922 bounded only client WebSockets). Eviction at the budget
     /// (`oldest_held_transient`) limits how many slots such entries can take.
     pub held: bool,
     /// Distinguishes this entry from earlier and later ones at the same

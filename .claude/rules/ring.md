@@ -635,9 +635,10 @@ Any condition that exempts an entry from garbage collection
      dropped task) triggers it.
 
 A condition the entry can renew for itself does not bound it.
-A connection held open indefinitely is not yet bounded (#5922); an
-entry bounded only by connection close inherits that gap, and should
-say so where it is defined.
+A peer connection held open indefinitely is not yet bounded (#5922
+bounded only unresponsive client WebSockets); an entry bounded only by
+connection close inherits that gap, and should say so where it is
+defined.
 
 Unbounded exemptions create permanent GC blind spots.
 

@@ -1515,6 +1515,10 @@ impl ContractExecutor for Executor<MockWasmRuntime, MockStateStorage> {
         self.bridged_register_contract_notifier(instance_id, cli_id, notification_ch, summary)
     }
 
+    fn remove_client(&mut self, client_id: ClientId) {
+        self.bridged_remove_client(client_id)
+    }
+
     fn remove_client_subscription(
         &mut self,
         instance_id: ContractInstanceId,

@@ -22,14 +22,14 @@ use crate::wasm_runtime::{
     SecretsStore, StateStore, delegate_subscriptions,
 };
 
-struct Fixture {
-    executor: Executor<Runtime>,
+pub(super) struct Fixture {
+    pub(super) executor: Executor<Runtime>,
     db: Storage,
     delegates_dir: std::path::PathBuf,
     _temp: tempfile::TempDir,
 }
 
-async fn fixture() -> Fixture {
+pub(super) async fn fixture() -> Fixture {
     let temp = crate::util::tests::get_temp_dir();
     let db = Storage::new(temp.path()).await.expect("create storage db");
     let contract_store = ContractStore::new(temp.path().join("contracts"), 10_000, db.clone())
