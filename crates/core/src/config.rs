@@ -6493,8 +6493,10 @@ const fn default_listening_address() -> IpAddr {
     IpAddr::V6(Ipv6Addr::UNSPECIFIED)
 }
 
+/// Default client-API address. `freenet open` probes this when the config sets
+/// none, so the two must not drift.
 #[inline]
-const fn default_local_address() -> IpAddr {
+pub const fn default_local_address() -> IpAddr {
     IpAddr::V6(Ipv6Addr::LOCALHOST)
 }
 

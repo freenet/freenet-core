@@ -2995,6 +2995,10 @@ mod tests {
                 "leading-edge BroadcastStateChange coalescer buffer in p2p_protoc, flat 2 MiB ceiling across buffered states (like VERDICT_CACHE_MAX_BYTES); exceeding the cap flushes the incoming or growing update immediately",
             ),
             (
+                "VERSION_PROBE_MAX_BYTES",
+                "transient read cap on one `/v1/version` probe response in the `freenet://` link handler, which runs in the `freenet open` CLI or the macOS tray/wrapper process, never in the node",
+            ),
+            (
                 "SMALL_LEG_BYTES",
                 "per-leg size cutoff for the broadcast budget's small-leg fast path (#6841), an admission threshold on egress, not memory",
             ),

@@ -41,7 +41,9 @@ use crate::{
 pub use app_packaging::{MAX_DECOMPRESSED_STREAM_BYTES, MAX_XZ_DECODER_MEM_BYTES, WebApp};
 
 // Export types needed for integration testing
-pub use client_api::{FREENET_NODE_HEADER, OriginContract, OriginContractMap};
+pub use client_api::{
+    FREENET_INSTANCE_HEADER, FREENET_NODE_HEADER, OriginContract, OriginContractMap,
+};
 
 /// API version for websocket and HTTP client API **routing**.
 ///
