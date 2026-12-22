@@ -98,13 +98,13 @@ pub(super) const WRAPPER_STUCK_NOTIFY_THRESHOLD: u32 = 3;
 pub(super) const STUCK_STATUS_FILE_NAME: &str = "wrapper-stuck-status.json";
 
 /// File name (under the log directory) where the wrapper persists a
-/// *cross-process* identical-failure streak (#4382). The dominant #3967
-/// manifestation — a stale orphan answering on the dashboard port — makes the
-/// child exit 43 (`WRAPPER_EXIT_ALREADY_RUNNING`); the wrapper then exits and
-/// (on macOS) launchd relaunches `service run-wrapper` fresh, resetting the
-/// in-memory streak to 0 every cycle. Without disk persistence the in-process
-/// `WRAPPER_STUCK_NOTIFY_THRESHOLD` is never reached across relaunches and the
-/// signal never fires. This file lets consecutive exit-43 relaunches accumulate.
+/// *cross-process* identical-failure streak (#4382). On Unix, exit 43
+/// (`WRAPPER_EXIT_ALREADY_RUNNING`) now attempts a bounded in-process orphan
+/// reap first (#5577), so in-process retries accumulate via the in-memory
+/// streak. When exit 43 still terminates the wrapper process (`WrapperAction::Exit`,
+/// e.g. on Windows or when a non-orphan holder is running and launchd relaunches
+/// `service run-wrapper` fresh), disk persistence lets consecutive exit-43
+/// relaunches accumulate across wrapper lifetimes.
 pub(super) const STUCK_STREAK_FILE_NAME: &str = "wrapper-stuck-streak.json";
 
 /// TTL for the persisted cross-process streak file (#4382). If the last update
@@ -134,6 +134,10 @@ pub(super) struct WrapperState {
     pub(super) backoff_secs: u64,
     pub(super) consecutive_failures: u32,
     pub(super) port_conflict_kills: u32,
+    /// Separate bounded counter for exit-43 orphan reap attempts (#5577) so
+    /// generic port-conflict retries cannot cause exit 43 to skip reaping or
+    /// alter Windows exit-43 defer behavior.
+    pub(super) exit_43_reap_attempts: u32,
     /// Signature of the most recent failure, used to count *identical*
     /// repeats (#4382). `None` before the first failure or after a success
     /// resets the streak.
@@ -165,6 +169,7 @@ impl WrapperState {
             backoff_secs: WRAPPER_INITIAL_BACKOFF_SECS,
             consecutive_failures: 0,
             port_conflict_kills: 0,
+            exit_43_reap_attempts: 0,
             last_failure_signature: None,
             identical_failure_streak: 0,
             stuck_notified: false,
@@ -221,6 +226,8 @@ pub(super) enum WrapperAction {
     Exit,
     /// Kill stale processes and retry immediately.
     KillAndRetry,
+    /// An orphaned node was already reaped on exit 43; wait briefly and relaunch (#5577).
+    RetryAfterOrphanReap,
     /// Wait (with jitter) then relaunch.
     BackoffAndRelaunch { secs: u64 },
 }
@@ -245,6 +252,7 @@ pub(super) fn note_child_runtime(state: &mut WrapperState, runtime_secs: u64) {
     if runtime_secs >= WRAPPER_MIN_HEALTHY_RUNTIME_SECS {
         state.consecutive_failures = 0;
         state.port_conflict_kills = 0;
+        state.exit_43_reap_attempts = 0;
         state.backoff_secs = WRAPPER_INITIAL_BACKOFF_SECS;
     }
 }
@@ -575,8 +583,157 @@ fn probation_update_after_task_end(
     )
 }
 
-/// Pure function: given current state and exit info, determine the next action
-/// and update the state. Testable without spawning processes.
+/// Outcome of attempting a Unix orphan reap on exit 43 (#5577).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Only the Unix loop constructs the reap variants.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(super) enum Exit43ReapOutcome {
+    /// At least one orphaned node was signaled and reaped.
+    Reaped,
+    /// Completed normally and no eligible orphan existed (supervised or user-run holder).
+    NoOrphan,
+    /// macOS `launchctl list` failed/timed out while a candidate existed (spared safely).
+    GuardFailed,
+    /// Reap was interrupted by tray Quit; wrapper must exit cleanly.
+    Aborted,
+}
+
+/// Whether the Unix wrapper loop should attempt an orphan reap on exit 43
+/// (`WRAPPER_EXIT_ALREADY_RUNNING`) before deciding to exit or back off
+/// (#5577). Uses its own counter bounded by `WRAPPER_MAX_PORT_CONFLICT_KILLS`
+/// so a perpetually respawning or unkillable orphan cannot spin without
+/// backoff, while generic port-conflict kills never interfere with exit 43.
+pub(super) fn should_reap_orphan_on_exit_43(state: &WrapperState) -> bool {
+    state.exit_43_reap_attempts < WRAPPER_MAX_PORT_CONFLICT_KILLS
+}
+
+/// Pure state-machine transition for child exit 43 (`WRAPPER_EXIT_ALREADY_RUNNING`),
+/// mirroring the macOS launchd wrapper (#3967, #5577):
+/// - Records `FailureSignature { exit_code: 43, is_port_conflict: true }`.
+/// - `Exit43ReapOutcome::Reaped` (below budget): increments `exit_43_reap_attempts`,
+///   resets initial backoff when `consecutive_failures == 0`, and returns
+///   [`WrapperAction::RetryAfterOrphanReap`].
+/// - `Exit43ReapOutcome::GuardFailed`: spares candidates and backs off
+///   exponentially via [`WrapperAction::BackoffAndRelaunch`] (never exits 0 on
+///   a transient `launchctl` failure).
+/// - Budget exhausted (`exit_43_reap_attempts >= WRAPPER_MAX_PORT_CONFLICT_KILLS`):
+///   increments `consecutive_failures`, resets `exit_43_reap_attempts`, and backs
+///   off exponentially via [`WrapperAction::BackoffAndRelaunch`].
+/// - `Exit43ReapOutcome::NoOrphan` (below budget): defers cleanly via
+///   [`WrapperAction::Exit`].
+pub(super) fn next_wrapper_action_after_exit_43(
+    state: &mut WrapperState,
+    outcome: Exit43ReapOutcome,
+) -> WrapperAction {
+    state.stuck_just_crossed = false;
+    state.signature_changed = false;
+    let sig = FailureSignature {
+        exit_code: WRAPPER_EXIT_ALREADY_RUNNING,
+        is_port_conflict: true,
+    };
+    state.stuck_just_crossed = state.record_failure_signature(sig);
+
+    let budget_available = state.exit_43_reap_attempts < WRAPPER_MAX_PORT_CONFLICT_KILLS;
+    match (outcome, budget_available) {
+        (Exit43ReapOutcome::Reaped, true) => {
+            state.exit_43_reap_attempts += 1;
+            if state.consecutive_failures == 0 {
+                state.backoff_secs = WRAPPER_INITIAL_BACKOFF_SECS;
+            }
+            WrapperAction::RetryAfterOrphanReap
+        }
+        (Exit43ReapOutcome::GuardFailed, _) => {
+            state.consecutive_failures += 1;
+            let secs = state.backoff_secs;
+            state.backoff_secs = (state.backoff_secs * 2).min(WRAPPER_MAX_BACKOFF_SECS);
+            WrapperAction::BackoffAndRelaunch { secs }
+        }
+        (
+            Exit43ReapOutcome::Reaped | Exit43ReapOutcome::NoOrphan | Exit43ReapOutcome::Aborted,
+            false,
+        ) => {
+            state.consecutive_failures += 1;
+            state.exit_43_reap_attempts = 0;
+            let secs = state.backoff_secs;
+            state.backoff_secs = (state.backoff_secs * 2).min(WRAPPER_MAX_BACKOFF_SECS);
+            WrapperAction::BackoffAndRelaunch { secs }
+        }
+        // `resolve_exit_43_action` returns early on `Aborted`; listed for exhaustiveness.
+        (Exit43ReapOutcome::NoOrphan | Exit43ReapOutcome::Aborted, true) => WrapperAction::Exit,
+    }
+}
+
+/// Orchestrate exit-43 handling in `run_wrapper_loop`: calls `reap` only when
+/// `should_reap_orphan_on_exit_43(state)` is true, returns `None` when the reap
+/// was aborted by tray Quit, and otherwise advances the exit-43 state machine
+/// (#5577). Extracted for direct regression testing of the loop wiring.
+pub(super) fn resolve_exit_43_action(
+    state: &mut WrapperState,
+    reap: impl FnOnce() -> Exit43ReapOutcome,
+) -> Option<WrapperAction> {
+    if should_reap_orphan_on_exit_43(state) {
+        let outcome = reap();
+        if outcome == Exit43ReapOutcome::Aborted {
+            return None;
+        }
+        Some(next_wrapper_action_after_exit_43(state, outcome))
+    } else {
+        Some(next_wrapper_action_after_exit_43(
+            state,
+            Exit43ReapOutcome::NoOrphan,
+        ))
+    }
+}
+
+/// Map a Unix [`super::purge::ReapSummary`] into an [`Exit43ReapOutcome`].
+#[cfg(unix)]
+pub(super) fn classify_exit_43_reap_summary(
+    summary: &super::purge::ReapSummary,
+) -> Exit43ReapOutcome {
+    if summary.aborted {
+        Exit43ReapOutcome::Aborted
+    } else if summary.signaled > 0 {
+        Exit43ReapOutcome::Reaped
+    } else if summary.launchd_query_failed {
+        Exit43ReapOutcome::GuardFailed
+    } else {
+        Exit43ReapOutcome::NoOrphan
+    }
+}
+
+/// Whether the wrapper loop should persist a cross-process stuck-streak entry
+/// on disk (#4382, #5577). Only runs when exit 43 is actually terminating the
+/// wrapper (`WrapperAction::Exit`) AND the in-process stuck notification did
+/// not already fire on this same exit (avoiding double-counting or double
+/// notification).
+pub(super) fn should_persist_exit_43_streak(
+    exit_code: i32,
+    action: &WrapperAction,
+    stuck_just_crossed: bool,
+) -> bool {
+    exit_code == WRAPPER_EXIT_ALREADY_RUNNING
+        && matches!(action, WrapperAction::Exit)
+        && !stuck_just_crossed
+}
+
+/// Build the stuck-wrapper status record for an in-process threshold crossing.
+/// Exit 43 (`WRAPPER_EXIT_ALREADY_RUNNING`) is always classified as a port
+/// conflict even when child stderr did not contain `"already in use"`.
+pub(super) fn stuck_status_for_exit(
+    exit_code: i32,
+    is_port_conflict: bool,
+    streak: u32,
+) -> StuckWrapperStatus {
+    StuckWrapperStatus::new(
+        exit_code,
+        is_port_conflict || exit_code == WRAPPER_EXIT_ALREADY_RUNNING,
+        streak,
+    )
+}
+
+/// Pure state-machine transition for non-exit-43 child exits (and Windows
+/// exit-43 fallback): given current state and exit info, returns the next
+/// action and mutates state accordingly.
 pub(super) fn next_wrapper_action(
     state: &mut WrapperState,
     exit_code: i32,
@@ -598,6 +755,7 @@ pub(super) fn next_wrapper_action(
                 Some(true) => {
                     state.consecutive_failures = 0;
                     state.port_conflict_kills = 0;
+                    state.exit_43_reap_attempts = 0;
                     state.backoff_secs = WRAPPER_INITIAL_BACKOFF_SECS;
                     state.reset_failure_streak();
                     WrapperAction::Update
@@ -613,27 +771,7 @@ pub(super) fn next_wrapper_action(
             }
         }
         code if code == WRAPPER_EXIT_ALREADY_RUNNING => {
-            // The child's pre-flight check_for_existing_process() saw a live
-            // node already answering on the WS/dashboard port and exited 43
-            // (#3967 stale-orphan signature). The child returns AlreadyRunning
-            // *without* printing "already in use", so the stderr-derived
-            // `is_port_conflict` is false here — but conceptually this IS a
-            // port conflict (a stale orphan holding the port), so force the
-            // flag in the recorded signature for honest messaging.
-            //
-            // The in-process streak alone never reaches the threshold here:
-            // exit 43 returns Exit and the process terminates, so on macOS
-            // launchd relaunches a fresh wrapper with a reset in-memory streak.
-            // The loop therefore ALSO persists this signature to disk (see
-            // persistent_streak_action) so consecutive exit-43 *relaunches*
-            // across processes are what actually surface the signal. We still
-            // record in-process for the rare same-process repeat.
-            let sig = FailureSignature {
-                exit_code,
-                is_port_conflict: true,
-            };
-            state.stuck_just_crossed = state.record_failure_signature(sig);
-            WrapperAction::Exit
+            next_wrapper_action_after_exit_43(state, Exit43ReapOutcome::NoOrphan)
         }
         code if code == WRAPPER_EXIT_PORT_IN_USE => {
             // Another (non-Freenet) program holds the dashboard/client API port.
@@ -1912,16 +2050,41 @@ fn run_wrapper_loop(
             None
         };
 
-        // Use the tested state machine to determine next action
-        let action = next_wrapper_action(&mut state, exit_code, is_port_conflict, update_succeeded);
+        // Use the tested state machine to determine next action. On Unix, exit
+        // 43 attempts a bounded version-blind orphan reap (#5577) before
+        // deciding whether to relaunch, back off, or defer cleanly.
+        let action = if exit_code == WRAPPER_EXIT_ALREADY_RUNNING {
+            let Some(action) = resolve_exit_43_action(&mut state, || {
+                #[cfg(unix)]
+                {
+                    #[cfg(target_os = "macos")]
+                    let should_abort = || tray_inbox.is_some_and(tray_quit_requested);
+                    #[cfg(not(target_os = "macos"))]
+                    let should_abort = || false;
+                    let summary = super::purge::reap_orphan_freenet_processes(
+                        log_dir,
+                        "wrapper exit 43",
+                        &should_abort,
+                    );
+                    classify_exit_43_reap_summary(&summary)
+                }
+                #[cfg(not(unix))]
+                {
+                    Exit43ReapOutcome::NoOrphan
+                }
+            }) else {
+                return Ok(());
+            };
+            action
+        } else {
+            next_wrapper_action(&mut state, exit_code, is_port_conflict, update_succeeded)
+        };
 
-        // #4382 (cross-process): an exit-43 stale-orphan relaunch — the DOMINANT
-        // #3967 manifestation — terminates this process, so the in-memory streak
-        // never accumulates (launchd relaunches `service run-wrapper` fresh each
-        // cycle). Persist the streak to disk so consecutive exit-43 relaunches
-        // surface the signal. This is the *only* path that reaches the threshold
-        // for the stable-orphan-on-port case.
-        if exit_code == WRAPPER_EXIT_ALREADY_RUNNING {
+        // #4382 (cross-process): when exit 43 terminates this wrapper process,
+        // the in-memory streak resets on relaunch, so persist the streak to
+        // disk. In-process exit-43 retries/backoffs are tracked by the
+        // in-process streak below instead of double-counting.
+        if should_persist_exit_43_streak(exit_code, &action, state.stuck_just_crossed) {
             handle_persistent_stuck_relaunch(log_dir, exit_code, /* is_port_conflict */ true);
         }
 
@@ -1937,7 +2100,7 @@ fn run_wrapper_loop(
             state.identical_failure_streak,
         ) {
             StuckLoopAction::Write => {
-                let status = StuckWrapperStatus::new(
+                let status = stuck_status_for_exit(
                     exit_code,
                     is_port_conflict,
                     state.identical_failure_streak,
@@ -2009,6 +2172,21 @@ fn run_wrapper_loop(
                     kill_stale_freenet_processes(log_dir, None);
                     std::thread::sleep(std::time::Duration::from_secs(2));
                 }
+            }
+            WrapperAction::RetryAfterOrphanReap => {
+                log_wrapper_event(
+                    log_dir,
+                    &format!(
+                        "Reaped orphaned freenet node holding the port on exit 43 (attempt {}/{WRAPPER_MAX_PORT_CONFLICT_KILLS}), relaunching...",
+                        state.exit_43_reap_attempts,
+                    ),
+                );
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                if !sleep_interruptible(std::time::Duration::from_secs(2), tray_inbox) {
+                    return Ok(());
+                }
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                std::thread::sleep(std::time::Duration::from_secs(2));
             }
             WrapperAction::BackoffAndRelaunch { secs } => {
                 if state.consecutive_failures >= WRAPPER_MAX_CONSECUTIVE_FAILURES {

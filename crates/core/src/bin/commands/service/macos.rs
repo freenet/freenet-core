@@ -176,7 +176,15 @@ MIN_FAST_CRASH_RUNTIME=60
 # #4073 60s commit window and the 300s max backoff.
 MIN_HEALTHY_RUNTIME=300
 PORT_CONFLICT_KILLS=0
+EXIT_43_REAP_ATTEMPTS=0
 MAX_PORT_CONFLICT_KILLS=3  # Give up after this many kill attempts
+WRAPPER_CHILD_PID=""
+STOP_REQUESTED=0
+# Grace period (seconds) after SIGTERM before escalating to SIGKILL when reaping
+# an init-adopted orphan node (#5577). Matches linux.rs TimeoutStopSec=45 and
+# leaves 15s of headroom past default_shutdown_drain_secs() (30s) so a live
+# orphan finishes draining in-flight operations cleanly.
+ORPHAN_REAP_SIGTERM_GRACE_SECS="${{ORPHAN_REAP_SIGTERM_GRACE_SECS:-45}}"
 
 # Lifecycle messages route through `logger`, which writes to macOS unified
 # logging (auto-rotated, queryable via `log show --predicate 'process ==
@@ -225,43 +233,105 @@ give_up_if_failing() {{
     fi
 }}
 
-# Print a binary's full version identity line, e.g.
-#   Freenet version: 0.2.71 (abc1234)
-# Bounded by a 5s timeout so a wedged binary can't stall the whole self-heal
-# before ExecStart. `timeout` may be absent on a bare macOS box, so fall back
-# to invoking the binary directly when it isn't on PATH.
-version_line() {{
-    if command -v timeout >/dev/null 2>&1; then
-        timeout 5 "$1" --version 2>/dev/null | grep '^Freenet version:'
-    else
-        "$1" --version 2>/dev/null | grep '^Freenet version:'
-    fi
-}}
-
-# Print the on-disk binary's full version identity line. Used on the exit-43
-# self-heal path to tell a stale orphan apart from a legitimate second
-# instance running the SAME binary we would launch.
-ondisk_version() {{
-    version_line "{binary}"
-}}
-
 # Enumerate PIDs of `freenet network` / `freenet-bin network` processes owned
 # by the current user (#6097).
 holder_pids() {{
     pgrep -f -u "$(id -u)" '(^|/)freenet(-bin)? network($|[[:space:]])' 2>/dev/null
 }}
 
-# Resolve a PID's executable path on macOS. `ps -o command=` yields the full
-# argv. The wrapper launches the node as `<binary> network`, so the image path
-# is everything up to the trailing ` network` argument. We strip that suffix
-# rather than `awk '{{print $1}}'`-splitting on whitespace, because an install
-# path that contains a space (e.g. `/Users/Some User/bin/freenet`) would be
-# re-truncated by whitespace splitting — the exact regression that switching
-# from `ps -o comm=` to `-o command=` was meant to avoid. Empty if the process
-# is gone. (If the holder's argv ever stops ending in ` network` this yields the
-# full command line, which still drives the version comparison correctly.)
-holder_exe() {{
-    ps -ww -o command= -p "$1" 2>/dev/null | sed 's/ network$//'
+# Run `launchctl list` with a hard 5-second timeout that works on stock macOS
+# (which does not ship GNU `timeout` in LaunchAgent's default PATH) (#5577).
+run_launchctl_list_bounded() {{
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 5 launchctl list 2>/dev/null
+        return $?
+    elif command -v perl >/dev/null 2>&1; then
+        perl -e '
+            my $p = fork();
+            defined($p) or exit 1;
+            if ($p == 0) {{ exec @ARGV; exit 127; }}
+            $SIG{{ALRM}} = sub {{ kill 9, $p; exit 124; }};
+            alarm 5;
+            waitpid($p, 0);
+            exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
+        ' launchctl list 2>/dev/null
+        return $?
+    else
+        local tmp_out pid waited=0 rc
+        tmp_out="$(mktemp "${{TMPDIR:-/tmp}}/freenet-launchctl.XXXXXX" 2>/dev/null)" || return 1
+        launchctl list > "$tmp_out" 2>/dev/null &
+        pid=$!
+        while kill -0 "$pid" 2>/dev/null; do
+            if [ "$waited" -ge 5 ]; then
+                kill -TERM "$pid" 2>/dev/null || true
+                kill -KILL "$pid" 2>/dev/null || true
+                wait "$pid" 2>/dev/null || true
+                rm -f "$tmp_out"
+                return 124
+            fi
+            sleep 1
+            waited=$((waited + 1))
+        done
+        wait "$pid" 2>/dev/null
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+            cat "$tmp_out"
+        fi
+        rm -f "$tmp_out"
+        return "$rc"
+    fi
+}}
+
+# Snapshot live PIDs from column 1 of `launchctl list` once per reap phase
+# (#5577). Sets `LAUNCHD_SNAPSHOT_STATE` to:
+#   - `absent`: `launchctl` is not installed (e.g. non-macOS test host)
+#   - `ok`: `launchctl list` succeeded and started with the `PID` header;
+#     `LAUNCHD_SNAPSHOT_PIDS` holds space-delimited numeric PIDs > 1
+#   - `failed`: `launchctl list` failed, timed out, or returned empty /
+#     headerless stdout (fail-safe: callers spare all candidates)
+# Scope note: `launchctl list` reports the caller's launchd domain (typically
+# `gui/<uid>` under a LaunchAgent). A system LaunchDaemon using `UserName=<user>`
+# in another domain is outside `launchctl list`, and detached `nohup`/`disown`
+# default-instance nodes whose shell exited also have PPID==1 (matching Linux
+# `linux.rs`).
+snapshot_launchd_pids() {{
+    local out pids
+    LAUNCHD_SNAPSHOT_PIDS=""
+    if ! command -v launchctl >/dev/null 2>&1; then
+        LAUNCHD_SNAPSHOT_STATE="absent"
+        return 0
+    fi
+    if ! out="$(run_launchctl_list_bounded)"; then
+        LAUNCHD_SNAPSHOT_STATE="failed"
+        return 1
+    fi
+    # Valid `launchctl list` output always starts with `PID\tStatus\tLabel`.
+    # Treat empty or headerless stdout as a query failure (fail-closed) because
+    # legacy `launchctl` can exit 0 after printing an error to stderr.
+    if ! printf '%s\n' "$out" | awk 'NF > 0 {{ ok = ($1 == "PID"); exit }} END {{ exit !ok }}'; then
+        LAUNCHD_SNAPSHOT_STATE="failed"
+        return 1
+    fi
+    pids="$(printf '%s\n' "$out" | awk '$1 ~ /^[0-9]+$/ && $1 > 1 {{ printf " %s", $1 }}')"
+    LAUNCHD_SNAPSHOT_PIDS="${{pids}} "
+    LAUNCHD_SNAPSHOT_STATE="ok"
+    return 0
+}}
+
+# Return 0 if PID is protected according to the current `snapshot_launchd_pids`
+# result (listed in column 1 of `launchctl list`, OR snapshot failed).
+# Return 1 if `launchctl` is absent or the snapshot succeeded without PID.
+is_direct_launchd_job_in_snapshot() {{
+    case "$LAUNCHD_SNAPSHOT_STATE" in
+        absent) return 1 ;;
+        ok)
+            case "$LAUNCHD_SNAPSHOT_PIDS" in
+                *" $1 "*) return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+        *) return 0 ;;
+    esac
 }}
 
 # Return 0 if PID's `ps -ww -o comm=` basename is `freenet` or `freenet-bin`.
@@ -270,10 +340,9 @@ holder_exe() {{
 # outputs the command path / argv[0] (unlike Linux procps's 15-byte task name),
 # rejecting shell wrappers and search tools whose executable basename is not
 # `freenet` or `freenet-bin`. Handles both full paths (including spaces in
-# directories) and bare basenames.
-# Known macOS limitation: launchd is PID 1, so a custom same-user LaunchAgent
-# running `freenet network` directly without CLI flags (configured solely via
-# plist EnvironmentVariables) also has PPID==1; still strictly safer than pkill.
+# directories) and bare basenames. Direct LaunchAgent jobs that run
+# `freenet network` without a wrapper also have PPID==1 and are spared via
+# `snapshot_launchd_pids` / `launchctl list` (#5577).
 is_freenet_comm() {{
     local comm base
     comm="$(ps -ww -o comm= -p "$1" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
@@ -342,117 +411,82 @@ record_quic_stop_note() {{
         && mv -f "$tmp" "$note" 2>/dev/null || rm -f "$tmp" 2>/dev/null
 }}
 
-# Stale-orphan self-heal for exit 43.
-#
-# WHY this exists: the binary returns exit 43 ("another instance is already
-# running") whenever it cleanly detects something already holding the
-# service port. launchd's plist sets KeepAlive.SuccessfulExit=false, so if
-# this wrapper responds with `exit 0`, launchd treats it as an intentional
-# stop and NEVER respawns us. (systemd has the same trap via
-# RestartPreventExitStatus=43.) That is correct for a real second instance,
-# but catastrophic when the port holder is an ORPHANED `freenet network`
-# (PPID=1, detached from any wrapper) still running a STALE OLD binary: every
-# new spawn detects it, exits 43, we stand down, and the orphan serves stale
-# assets forever (issue #3967).
-#
-# So before deferring, decide per holder. We ONLY kill a process that is an
-# ORPHAN (PPID==1, adopted by launchd/init and not this wrapper's own child) —
-# a deliberately hand-run `freenet network` is parented by a user shell, so its
-# PPID != 1 and we always defer to it (never SIGKILL a developer's instance or
-# truncate a supervised upgrade's drain). Among orphans we kill when EITHER:
-#   * its version line differs from the binary we would launch (stale binary),
-#     but only when we can actually read our own on-disk version (a non-empty
-#     ondisk); if ondisk is unreadable mid-update we must NOT treat "differs"
-#     as a kill signal, or we'd cull a healthy current node, OR
-#   * we cannot read the holder's own version at all (binary gone/unreadable),
-#     in which case an init-adopted orphan is presumed stale.
-# Kill is SIGTERM, then SIGKILL (the original incident's orphan ignored SIGTERM
-# for >11s). Returns 0 = killed a stale orphan, relaunch; 1 = defer.
-heal_stale_orphan_or_defer() {{
-    local my_uid ondisk pid exe holder_ver ppid cur_args lstart version_mismatch killed=1
-    my_uid="$(id -u 2>/dev/null)" || return 1
-    [ -n "$my_uid" ] || return 1
-    ondisk="$(ondisk_version)"
-    for pid in $(holder_pids); do
-        # Never touch our own child (the instance we just ran in this loop).
-        [ "$pid" = "$WRAPPER_CHILD_PID" ] && continue
-        is_freenet_comm "$pid" || continue
-        cur_args="$(ps -ww -o command= -p "$pid" 2>/dev/null)"
-        has_custom_instance_flag "$cur_args" && continue
-        ppid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
-        exe="$(holder_exe "$pid")"
-        holder_ver=""
-        if [ -n "$exe" ] && [ -x "$exe" ]; then
-            holder_ver="$(version_line "$exe")"
-        fi
-        # Orphan-only: a non-init-adopted holder is a real second instance (or a
-        # user-run node) and is always deferred to, regardless of version.
-        version_mismatch=1
-        if [ -n "$ondisk" ] && [ -n "$holder_ver" ] && [ "$holder_ver" != "$ondisk" ]; then
-            version_mismatch=0
-        fi
-        if [ "$ppid" = "1" ] && {{ [ "$version_mismatch" = "0" ] || [ -z "$holder_ver" ]; }}; then
-            # Capture `lstart` before re-verifying full orphan identity after the
-            # potentially multi-second version probe to close the TOCTOU window.
-            lstart="$(pid_lstart "$pid")"
-            is_verified_orphan_pid "$pid" "$my_uid" "" || continue
-            record_quic_stop_note "$pid"
-            log_event "Exit 43: port holder PID $pid is a STALE orphan (holder='$holder_ver' ondisk='$ondisk' ppid=$ppid). Killing and relaunching."
-            kill -TERM "$pid" 2>/dev/null || true
-            # Wait up to ~12s for graceful exit, then escalate to SIGKILL only if
-            # full identity and non-empty `lstart` still match (fail safe against PID reuse).
-            local waited=0
-            while kill -0 "$pid" 2>/dev/null && ! pid_is_zombie "$pid" && [ $waited -lt 12 ]; do
-                sleep 1
-                waited=$((waited + 1))
-            done
-            if kill -0 "$pid" 2>/dev/null && [ -n "$lstart" ] && is_verified_orphan_pid "$pid" "$my_uid" "$lstart"; then
-                log_event "Exit 43: stale orphan PID $pid ignored SIGTERM after ${{waited}}s, sending SIGKILL"
-                kill -KILL "$pid" 2>/dev/null || true
-                sleep 1
-            fi
-            killed=0
-        else
-            log_event "Exit 43: deferring to port holder PID $pid (holder='$holder_ver' ondisk='$ondisk' ppid=$ppid) — current version, user-supervised, or version undeterminable"
-        fi
-    done
-    return $killed
-}}
-
 # Reap orphaned `freenet network` / `freenet-bin network` processes owned by the
-# current user (#6097). Only targets init-adopted orphans (PPID==1) verified by
-# executable basename (`freenet` or `freenet-bin`) and command line, excluding
-# custom `--ws-api-port` / `--config-dir` / `--data-dir` instances. Records each
-# PID in the QUIC breaker stop note, sends SIGTERM, waits up to 12s, re-verifies
-# UID, PPID==1, comm, command, and process start time (`lstart`) before
-# escalating to SIGKILL, then waits up to 2s for port release. Returns 0 if at
-# least one orphan was signaled, 1 otherwise.
+# current user (#3967, #5577, #6097), regardless of version (a same-version
+# init-adopted orphan is still unsupervised). Only targets init-adopted orphans
+# (PPID==1, NOT a direct LaunchAgent in `launchctl list`) verified by executable
+# basename (`freenet` or `freenet-bin`) and command line, excluding custom
+# `--ws-api-port` / `--config-dir` / `--data-dir` instances. Records each PID in
+# the QUIC breaker stop note, sends SIGTERM, waits up to
+# `ORPHAN_REAP_SIGTERM_GRACE_SECS` (45s, giving the node's 30s shutdown drain
+# room to complete cleanly), re-verifies `launchctl list`, UID, PPID==1, comm,
+# command, and process start time (`lstart`) before escalating to SIGKILL, then
+# waits up to 2s for port release.
+# Return codes:
+#   0 = at least one orphan was signaled
+#   1 = completed normally, no eligible orphan found (legitimate holder or none)
+#   2 = `launchctl list` failed while a verified candidate existed (spared safely)
+#   3 = aborted cleanly because `STOP_REQUESTED=1` (launchd sent SIGTERM)
 reap_orphan_nodes() {{
-    local my_uid pid lstart expected_lstart victims="" survivors="" alive waited kw
+    local my_uid pid lstart expected_lstart candidates victims="" all_victims="" survivors="" alive waited kw
+    local grace_secs="${{ORPHAN_REAP_SIGTERM_GRACE_SECS:-45}}"
+    local spared_by_launchd_err=0
+    [ "${{STOP_REQUESTED:-0}}" -eq 1 ] && return 3
     my_uid="$(id -u 2>/dev/null)" || return 1
     [ -n "$my_uid" ] || return 1
 
-    for pid in $(holder_pids); do
+    candidates="$(holder_pids)"
+    [ -n "$candidates" ] || return 1
+
+    # Snapshot `launchctl list` once before the pre-SIGTERM loop so the
+    # subprocess runs at most once per phase and does not sit inside the
+    # per-PID lstart -> SIGTERM TOCTOU window.
+    snapshot_launchd_pids >/dev/null 2>&1 || true
+
+    for pid in $candidates; do
+        [ "${{STOP_REQUESTED:-0}}" -eq 1 ] && break
         case "$pid" in ''|*[!0-9]*) continue ;; esac
         [ "$pid" = "$$" ] && continue
         [ "$pid" = "1" ] && continue
         [ -n "$WRAPPER_CHILD_PID" ] && [ "$pid" = "$WRAPPER_CHILD_PID" ] && continue
-        # Capture `lstart` before identity verification so a recycled PID
-        # between the two calls mismatches on the pre-SIGKILL re-check.
+        if is_direct_launchd_job_in_snapshot "$pid"; then
+            if [ "$LAUNCHD_SNAPSHOT_STATE" = "failed" ] && is_verified_orphan_pid "$pid" "$my_uid" ""; then
+                spared_by_launchd_err=1
+            fi
+            continue
+        fi
+        # Capture `lstart` before identity verification and re-verify `lstart`
+        # after recording the QUIC stop note so a recycled PID is not signaled.
         lstart="$(pid_lstart "$pid")"
-        is_verified_orphan_pid "$pid" "$my_uid" "" || continue
+        is_verified_orphan_pid "$pid" "$my_uid" "$lstart" || continue
         record_quic_stop_note "$pid"
+        if [ -n "$lstart" ] && [ "$(pid_lstart "$pid")" != "$lstart" ]; then
+            continue
+        fi
         log_event "Reaping orphaned freenet node PID $pid (PPID=1)"
         if kill -TERM "$pid" 2>/dev/null; then
             eval "victim_lstart_${{pid}}=\$lstart"
             victims="$victims $pid"
+            all_victims="$all_victims $pid"
         fi
     done
 
-    [ -n "$victims" ] || return 1
+    if [ "${{STOP_REQUESTED:-0}}" -eq 1 ]; then
+        for pid in $all_victims; do unset "victim_lstart_${{pid}}"; done
+        return 3
+    fi
+
+    if [ -z "$victims" ]; then
+        [ "$spared_by_launchd_err" -eq 1 ] && return 2
+        return 1
+    fi
 
     waited=0
-    while [ "$waited" -lt 12 ]; do
+    while [ "$waited" -lt "$grace_secs" ]; do
+        if [ "${{STOP_REQUESTED:-0}}" -eq 1 ]; then
+            for pid in $all_victims; do unset "victim_lstart_${{pid}}"; done
+            return 3
+        fi
         alive=""
         for pid in $victims; do
             eval "expected_lstart=\$victim_lstart_${{pid}}"
@@ -460,15 +494,27 @@ reap_orphan_nodes() {{
                 alive="$alive $pid"
             fi
         done
-        [ -n "$alive" ] || return 0
+        if [ -z "$alive" ]; then
+            for pid in $all_victims; do unset "victim_lstart_${{pid}}"; done
+            return 0
+        fi
         victims="$alive"
         sleep 1
         waited=$((waited + 1))
     done
 
+    if [ "${{STOP_REQUESTED:-0}}" -eq 1 ]; then
+        for pid in $all_victims; do unset "victim_lstart_${{pid}}"; done
+        return 3
+    fi
+
+    # Refresh `launchctl list` once before escalating survivors to SIGKILL.
+    snapshot_launchd_pids >/dev/null 2>&1 || true
+
     for pid in $victims; do
+        [ "${{STOP_REQUESTED:-0}}" -eq 1 ] && break
         eval "expected_lstart=\$victim_lstart_${{pid}}"
-        if [ -n "$expected_lstart" ] && kill -0 "$pid" 2>/dev/null && is_verified_orphan_pid "$pid" "$my_uid" "$expected_lstart"; then
+        if [ -n "$expected_lstart" ] && kill -0 "$pid" 2>/dev/null && ! is_direct_launchd_job_in_snapshot "$pid" && is_verified_orphan_pid "$pid" "$my_uid" "$expected_lstart"; then
             log_event "Orphaned freenet node PID $pid ignored SIGTERM after ${{waited}}s, sending SIGKILL"
             if kill -KILL "$pid" 2>/dev/null; then
                 survivors="$survivors $pid"
@@ -476,9 +522,18 @@ reap_orphan_nodes() {{
         fi
     done
 
+    if [ "${{STOP_REQUESTED:-0}}" -eq 1 ]; then
+        for pid in $all_victims; do unset "victim_lstart_${{pid}}"; done
+        return 3
+    fi
+
     if [ -n "$survivors" ]; then
         kw=0
         while [ "$kw" -lt 2 ]; do
+            if [ "${{STOP_REQUESTED:-0}}" -eq 1 ]; then
+                for pid in $all_victims; do unset "victim_lstart_${{pid}}"; done
+                return 3
+            fi
             alive=""
             for pid in $survivors; do
                 eval "expected_lstart=\$victim_lstart_${{pid}}"
@@ -492,8 +547,24 @@ reap_orphan_nodes() {{
             kw=$((kw + 1))
         done
     fi
+    for pid in $all_victims; do unset "victim_lstart_${{pid}}"; done
     return 0
 }}
+
+# Sleep $BACKOFF with +/-20% jitter; a TERM interrupts the wait.
+sleep_backoff_jittered() {{
+    sleep "$((BACKOFF * (80 + RANDOM % 41) / 100))" &
+    wait $!
+}}
+
+# Forward a SIGTERM (sent by launchd on stop / restart) to the node so it can
+# run its graceful drain, and set STOP_REQUESTED so any in-progress orphan
+# reap or wrapper loop exits cleanly instead of relaunching a new child (#5577).
+forward_term() {{
+    STOP_REQUESTED=1
+    [ -n "$WRAPPER_CHILD_PID" ] && kill -TERM "$WRAPPER_CHILD_PID" 2>/dev/null || true
+}}
+trap forward_term TERM
 
 # Kill any stale freenet network processes before starting.
 # This handles the case where a previous launch daemon restart left a child
@@ -503,18 +574,16 @@ if reap_orphan_nodes; then
     log_event "Reaped orphaned freenet network process(es) on startup"
     sleep 2
 fi
-
-# Forward a SIGTERM (sent by launchd on stop / restart) to the node so it can
-# run its graceful drain, rather than relying solely on launchd group-signaling
-# the whole process group. The node handles SIGTERM by draining in-flight
-# client drivers before closing peer connections. Harmless if launchd already
-# group-signals — the child just receives a (deduplicated) TERM either way.
-forward_term() {{
-    [ -n "$WRAPPER_CHILD_PID" ] && kill -TERM "$WRAPPER_CHILD_PID" 2>/dev/null || true
-}}
-trap forward_term TERM
+if [ "$STOP_REQUESTED" -eq 1 ]; then
+    log_event "Stop requested during startup cleanup, exiting cleanly"
+    exit 0
+fi
 
 while true; do
+    if [ "$STOP_REQUESTED" -eq 1 ]; then
+        log_event "Stop requested via SIGTERM, exiting cleanly"
+        exit 0
+    fi
     # Launch in the background so we know our own child's PID. This lets the
     # exit-43 self-heal path avoid mistaking our just-exited child for a
     # stale orphan still holding the port, and lets the TERM trap above forward
@@ -522,6 +591,12 @@ while true; do
     CHILD_START=$(date +%s)
     "{binary}" network 2>"$HOME/Library/Logs/freenet/freenet.error.log.last" &
     WRAPPER_CHILD_PID=$!
+    # A stop that arrived before the PID was known has not reached the node.
+    # macOS bash 3.2 loses a TERM sent before the child has exec'd, so wait first.
+    if [ "$STOP_REQUESTED" -eq 1 ]; then
+        /bin/sleep 1
+        kill -TERM "$WRAPPER_CHILD_PID" 2>/dev/null || true
+    fi
     # `wait` is interrupted by the trapped TERM; re-wait so we collect the
     # child's real exit status after it finishes draining.
     wait $WRAPPER_CHILD_PID
@@ -530,6 +605,11 @@ while true; do
         wait $WRAPPER_CHILD_PID
         EXIT_CODE=$?
     done
+    WRAPPER_CHILD_PID=""
+    if [ "$STOP_REQUESTED" -eq 1 ]; then
+        log_event "Stop requested via SIGTERM, exiting cleanly"
+        exit 0
+    fi
     # How long the child ran this cycle. A long healthy run before a later
     # non-zero exit clears the consecutive-failure streak and backoff (see
     # give_up_if_failing / MIN_HEALTHY_RUNTIME) so only a tight crash loop
@@ -538,6 +618,7 @@ while true; do
     if [ "$CHILD_RUNTIME" -ge "$MIN_HEALTHY_RUNTIME" ]; then
         CONSECUTIVE_FAILURES=0
         PORT_CONFLICT_KILLS=0
+        EXIT_43_REAP_ATTEMPTS=0
         BACKOFF=10
     fi
 
@@ -550,6 +631,7 @@ while true; do
             log_event "Update successful, restarting..."
             CONSECUTIVE_FAILURES=0
             PORT_CONFLICT_KILLS=0
+            EXIT_43_REAP_ATTEMPTS=0
             BACKOFF=10
             sleep 2
         else
@@ -562,6 +644,7 @@ while true; do
                     # so do not count toward the give-up cap; restart promptly.
                     log_event "Update reported nothing to do (exit $UPDATE_RC); restarting without counting a failure."
                     PORT_CONFLICT_KILLS=0
+                    EXIT_43_REAP_ATTEMPTS=0
                     BACKOFF=10
                     sleep 2
                     continue
@@ -580,20 +663,43 @@ while true; do
         fi
         continue
     elif [ $EXIT_CODE -eq 43 ]; then
-        # Another instance holds the port. Before standing down (which under
-        # launchd SuccessfulExit=false would stop us forever), check whether
-        # the holder is a stale orphan running an old binary and, if so, kill
-        # it and relaunch instead of deferring. See heal_stale_orphan_or_defer.
-        if heal_stale_orphan_or_defer; then
-            log_event "Killed stale orphan holding the port on exit 43, relaunching"
-            CONSECUTIVE_FAILURES=0
-            PORT_CONFLICT_KILLS=0
-            BACKOFF=10
-            sleep 2
-            continue
+        # Another instance holds the port. Reap any init-adopted orphan
+        # (PPID==1, not a direct launchd job) regardless of version (#3967,
+        # #5577), using a dedicated counter bounded by MAX_PORT_CONFLICT_KILLS
+        # so an unkillable or respawning holder cannot spin without backoff and
+        # generic port-conflict retries cannot mask exit 43.
+        if [ "$EXIT_43_REAP_ATTEMPTS" -lt "$MAX_PORT_CONFLICT_KILLS" ]; then
+            reap_orphan_nodes
+            REAP_RC=$?
+            if [ "$REAP_RC" -eq 3 ] || [ "$STOP_REQUESTED" -eq 1 ]; then
+                log_event "Stop requested during exit-43 orphan reap, exiting cleanly"
+                exit 0
+            elif [ "$REAP_RC" -eq 0 ]; then
+                EXIT_43_REAP_ATTEMPTS=$((EXIT_43_REAP_ATTEMPTS + 1))
+                log_event "Reaped orphaned freenet node holding the port on exit 43 (attempt $EXIT_43_REAP_ATTEMPTS/$MAX_PORT_CONFLICT_KILLS), relaunching"
+                [ "$CONSECUTIVE_FAILURES" -eq 0 ] && BACKOFF=10
+                sleep 2
+                continue
+            elif [ "$REAP_RC" -eq 2 ]; then
+                CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
+                give_up_if_failing
+                log_event "launchctl list failed while checking port holder on exit 43 (attempt $CONSECUTIVE_FAILURES); sparing candidate and backing off $BACKOFF seconds..."
+                sleep_backoff_jittered
+                BACKOFF=$((BACKOFF * 2))
+                [ $BACKOFF -gt $MAX_BACKOFF ] && BACKOFF=$MAX_BACKOFF
+                continue
+            fi
+            log_event "Another supervised or user-run instance is already running, exiting cleanly"
+            exit 0
         fi
-        log_event "Another instance (current version) is already running, exiting cleanly"
-        exit 0
+        CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
+        give_up_if_failing
+        EXIT_43_REAP_ATTEMPTS=0
+        log_event "Exit 43 persists after $MAX_PORT_CONFLICT_KILLS orphan reap attempts (attempt $CONSECUTIVE_FAILURES); backing off $BACKOFF seconds..."
+        sleep_backoff_jittered
+        BACKOFF=$((BACKOFF * 2))
+        [ $BACKOFF -gt $MAX_BACKOFF ] && BACKOFF=$MAX_BACKOFF
+        continue
     elif [ $EXIT_CODE -eq {port_in_use} ]; then
         # Another (non-Freenet) process holds the dashboard/client API port.
         # Do NOT pkill Freenet or run freenet update (neither can dislodge an
@@ -618,6 +724,10 @@ while true; do
             if [ $PORT_CONFLICT_KILLS -le $MAX_PORT_CONFLICT_KILLS ]; then
                 log_event "Port conflict detected (attempt $PORT_CONFLICT_KILLS/$MAX_PORT_CONFLICT_KILLS) — reaping orphaned freenet process and retrying..."
                 reap_orphan_nodes || true
+                if [ "$STOP_REQUESTED" -eq 1 ]; then
+                    log_event "Stop requested during port-conflict orphan reap, exiting cleanly"
+                    exit 0
+                fi
                 sleep 2
                 # Preserve exponential backoff across 4-exit port-conflict cycles
                 # once CONSECUTIVE_FAILURES > 0 (#6877).
@@ -638,6 +748,7 @@ while true; do
                 log_event "Post-crash update/rollback applied (exit $EXIT_CODE); restarting..."
                 CONSECUTIVE_FAILURES=0
                 PORT_CONFLICT_KILLS=0
+                EXIT_43_REAP_ATTEMPTS=0
                 BACKOFF=10
                 sleep 2
                 continue
@@ -659,6 +770,7 @@ while true; do
                         log_event "Update installed during port-conflict loop; restarting..."
                         CONSECUTIVE_FAILURES=0
                         PORT_CONFLICT_KILLS=0
+                        EXIT_43_REAP_ATTEMPTS=0
                         BACKOFF=10
                         sleep 2
                         continue
@@ -1269,10 +1381,14 @@ mod tests {
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
             };
 
-            // Stub `pkill` and `pgrep` so startup cleanup and exit-43 helpers
-            // never touch real host processes.
+            // Stub `pkill`, `pgrep`, and `launchctl` so startup cleanup and
+            // exit-43 helpers never touch real host processes or host launchd.
             write_exe(&bin_dir.join("pkill"), "#!/bin/sh\nexit 1\n");
             write_exe(&bin_dir.join("pgrep"), "#!/bin/sh\nexit 1\n");
+            write_exe(
+                &bin_dir.join("launchctl"),
+                "#!/bin/sh\nprintf 'PID\\tStatus\\tLabel\\n'\nexit 0\n",
+            );
             // Stub `sleep` to record requested durations without waiting.
             write_exe(
                 &bin_dir.join("sleep"),
@@ -1865,8 +1981,8 @@ mod tests {
 
         let script = super::generate_wrapper_script(&fake_bin);
         let start = script
-            .find("version_line() {")
-            .expect("wrapper must define version_line");
+            .find("holder_pids() {")
+            .expect("wrapper must define holder_pids");
         let end = script
             .find("# Kill any stale freenet network processes before starting.")
             .expect("wrapper must contain startup reap header");
@@ -1932,8 +2048,12 @@ echo "RC=$?"
 
         write_exe(&bin_dir.join("id"), "#!/bin/sh\necho 501\n");
         write_exe(
+            &bin_dir.join("launchctl"),
+            "#!/bin/sh\nprintf 'PID\\tStatus\\tLabel\\n5009\\t0\\tcom.user.custom-freenet\\n'\nexit 0\n",
+        );
+        write_exe(
             &bin_dir.join("pgrep"),
-            "#!/bin/sh\nprintf '5001\\n5002\\n5003\\n5004\\n5005\\n5006\\n5007\\n5008\\n'\n",
+            "#!/bin/sh\nprintf '5001\\n5002\\n5003\\n5004\\n5005\\n5006\\n5007\\n5008\\n5009\\n'\n",
         );
         write_exe(
             &bin_dir.join("ps"),
@@ -1970,7 +2090,7 @@ case "$field" in
     else
       case "$pid" in
         5001|5002|5004|5007) echo "/Applications/Freenet.app/Contents/MacOS/freenet-bin" ;;
-        5003|5006|5008) echo "freenet" ;;
+        5003|5006|5008|5009) echo "freenet" ;;
         5005) echo "/bin/sh" ;;
       esac
     fi
@@ -1978,7 +2098,7 @@ case "$field" in
   command=)
     case "$pid" in
       5001|5002|5004|5007) echo "/Applications/Freenet.app/Contents/MacOS/freenet-bin network" ;;
-      5003) echo "/usr/local/bin/freenet network" ;;
+      5003|5009) echo "/usr/local/bin/freenet network" ;;
       5005) echo "/bin/sh -c 'echo freenet network'" ;;
       5006) echo "/usr/local/bin/freenet network --ws-api-port 7530" ;;
       5008) echo "/usr/local/bin/freenet network --data-dir=/tmp/hosted" ;;
@@ -2038,6 +2158,10 @@ esac
         assert!(
             !signals.contains("5008"),
             "custom --data-dir= 5008 spared: {sig_lines:?}"
+        );
+        assert!(
+            !signals.contains("5009"),
+            "direct LaunchAgent 5009 listed in launchctl list spared (#5577): {sig_lines:?}"
         );
 
         let stop_note = std::fs::read_to_string(&note_path).unwrap_or_default();
@@ -2384,5 +2508,484 @@ EOF\n\
             "expected rollback from v0.2.180 to committed v0.2.178, got {third:?}"
         );
         assert_eq!(std::fs::read(&binary_path).unwrap(), v178_bytes);
+    }
+
+    /// #5577 / #3967: macOS wrapper exit-43 must unify onto version-blind
+    /// `reap_orphan_nodes` with a `launchctl list` direct-LaunchAgent guard,
+    /// a 45s SIGTERM drain grace, and `MAX_PORT_CONFLICT_KILLS` bounded
+    /// retries + exponential backoff + give-up.
+    #[test]
+    #[cfg(unix)]
+    fn macos_wrapper_exit43_reaps_same_version_orphan_spares_launchd_and_bounds_retries_5577() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let write_exe = |path: &std::path::Path, body: &str| {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        // Helper that runs the EXACT generated wrapper script end-to-end with
+        // stubbed `pgrep`/`ps`/`id`/`launchctl`/`sleep`/`logger`/`date` and a
+        // bash `kill()` function override that records signals on fake PIDs
+        // without touching any real host process.
+        struct Exit43Scenario<'a> {
+            launchctl_body: &'a str,
+            ignore_term: bool,
+            perpetual_orphan: bool,
+            // This many "already in use" crashes happen before the orphan
+            // appears and the node starts exiting 43.
+            port_conflicts_first: usize,
+            // Send the wrapper a real SIGTERM partway through the drain grace.
+            stop_during_wait: bool,
+            // Send SIGTERM just before the node launches, before its PID is known.
+            stop_at_launch: bool,
+            // Send SIGTERM while the wrapper is in an exit-43 backoff.
+            stop_in_backoff: bool,
+        }
+
+        let run_scenario = |sc: Exit43Scenario<'_>| {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join("home");
+            let bin_dir = tmp.path().join("stub-bin");
+            let state_dir = tmp.path().join("state");
+            std::fs::create_dir_all(home.join("Library/Logs/freenet")).unwrap();
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            std::fs::create_dir_all(&state_dir).unwrap();
+
+            let clock_file = tmp.path().join("fake-clock");
+            let sleeps_log = tmp.path().join("sleeps.log");
+            let events_log = tmp.path().join("events.log");
+            let runs_log = tmp.path().join("runs.log");
+            let updates_log = tmp.path().join("updates.log");
+            let signals_log = tmp.path().join("signals.log");
+
+            let fake_freenet = tmp.path().join("freenet");
+            // Same-version binary! `--version` prints the exact same version
+            // for both the on-disk binary and the orphan holder.
+            let fake_body = format!(
+                r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    echo "Freenet version: 0.2.179 (same)"
+    exit 0
+elif [ "$1" = "network" ]; then
+    echo run >> "$TEST_RUNS_LOG"
+    if [ "{stop_at_launch}" = "1" ]; then
+        i=0
+        while [ $i -lt 100 ]; do /bin/sleep 0.1; i=$((i + 1)); done
+        echo ran-out >> "$TEST_RUNS_LOG"
+        exit 0
+    fi
+    if [ "$(wc -l < "$TEST_RUNS_LOG")" -le {conflicts} ]; then
+        echo "Address already in use" >&2
+        exit 1
+    fi
+    if [ "{perpetual}" = "1" ]; then
+        rm -f "{state}/dead.5001"
+        exit 43
+    fi
+    if [ ! -f "{state}/dead.5001" ]; then
+        exit 43
+    fi
+    exit 0
+elif [ "$1" = "update" ]; then
+    echo update >> "$TEST_UPDATES_LOG"
+    exit 0
+fi
+exit 0
+"#,
+                perpetual = if sc.perpetual_orphan { "1" } else { "0" },
+                state = state_dir.display(),
+                conflicts = sc.port_conflicts_first,
+                stop_at_launch = u8::from(sc.stop_at_launch),
+            );
+            write_exe(&fake_freenet, &fake_body);
+
+            // Delay orphan appearance until after startup reap so we
+            // specifically exercise the exit-43 path inside the main loop!
+            // Startup reap sees no pgrep match (runs_log does not exist yet);
+            // once the first `freenet network` runs (creating runs_log), PID
+            // 5001 appears as a same-version PPID==1 orphan.
+            write_exe(&bin_dir.join("id"), "#!/bin/sh\necho 501\n");
+            write_exe(&bin_dir.join("pkill"), "#!/bin/sh\nexit 1\n");
+            write_exe(
+                &bin_dir.join("pgrep"),
+                &format!(
+                    "#!/bin/sh\n\
+                     if [ -f \"$TEST_RUNS_LOG\" ] && [ \"$(wc -l < \"$TEST_RUNS_LOG\")\" -gt {conflicts} ] && [ ! -f \"{state}/dead.5001\" ]; then\n\
+                         echo 5001\n\
+                         exit 0\n\
+                     fi\n\
+                     exit 1\n",
+                    state = state_dir.display(),
+                    conflicts = sc.port_conflicts_first,
+                ),
+            );
+            write_exe(
+                &bin_dir.join("ps"),
+                &format!(
+                    r#"#!/bin/sh
+field=""
+pid=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then field="$a"; prev=""; continue; fi
+  if [ "$prev" = "-p" ]; then pid="$a"; prev=""; continue; fi
+  case "$a" in -o|-p) prev="$a" ;; esac
+done
+if [ "$pid" != "5001" ]; then exit 1; fi
+if [ -f "{state}/dead.5001" ]; then exit 1; fi
+case "$field" in
+  uid=) echo 501 ;;
+  ppid=) echo 1 ;;
+  stat=) echo S ;;
+  lstart=) echo "Mon Dec 21 12:00:00 2026" ;;
+  comm=) echo "{freenet}" ;;
+  command=) echo "{freenet} network" ;;
+  *) exit 1 ;;
+esac
+"#,
+                    state = state_dir.display(),
+                    freenet = fake_freenet.display(),
+                ),
+            );
+            write_exe(&bin_dir.join("launchctl"), sc.launchctl_body);
+            write_exe(
+                &bin_dir.join("sleep"),
+                &format!(
+                    "#!/bin/sh\necho \"$1\" >> \"$TEST_SLEEPS_LOG\"\n\
+                     if [ {stop} = 1 ] && [ \"$(grep -cx 1 \"$TEST_SLEEPS_LOG\")\" = 5 ]; then kill -TERM \"$PPID\"; fi\n\
+                     if [ {backoff} = 1 ] && [ \"$1\" -ge 8 ]; then /bin/sleep 1; kill -TERM \"$PPID\"; /bin/sleep 5; : > \"$TEST_SLEEPS_LOG.done\"; fi\n",
+                    stop = u8::from(sc.stop_during_wait),
+                    backoff = u8::from(sc.stop_in_backoff),
+                ),
+            );
+            write_exe(
+                &bin_dir.join("logger"),
+                "#!/bin/sh\nshift 2\nif [ \"$1\" = -f ]; then cat \"$2\" >> \"$TEST_EVENTS_LOG\"; else echo \"$*\" >> \"$TEST_EVENTS_LOG\"; fi\n",
+            );
+            write_exe(
+                &bin_dir.join("date"),
+                "#!/bin/sh\n\
+                 if [ \"$1\" != \"+%s\" ]; then echo 1000; exit 0; fi\n\
+                 if [ -n \"${TEST_STOP_AT_LAUNCH:-}\" ]; then kill -TERM \"$TEST_WRAPPER_PID\"; fi\n\
+                 now=$(cat \"$TEST_CLOCK_FILE\" 2>/dev/null || echo 1000)\n\
+                 echo \"$now\"\n\
+                 echo $((now + 1)) > \"$TEST_CLOCK_FILE\"\n",
+            );
+
+            let script = super::generate_wrapper_script(&fake_freenet);
+            let wrapper_path = tmp.path().join("freenet-service-wrapper.sh");
+            write_exe(&wrapper_path, &script);
+
+            let runner = format!(
+                r#"#!/bin/bash
+kill() {{
+  local sig="" pid=""
+  case "$1" in -*) sig="$1"; shift ;; esac
+  pid="$1"
+  if [ "$pid" != "5001" ]; then
+    builtin kill ${{sig:+"$sig"}} "$pid"
+    return $?
+  fi
+  case "$sig" in
+    -0)
+      if [ -f "{state}/dead.5001" ]; then return 1; fi
+      return 0
+      ;;
+    -TERM|-15)
+      echo "TERM $pid" >> "{signals}"
+      if [ "{ignore_term}" != "1" ]; then
+        : > "{state}/dead.5001"
+      fi
+      return 0
+      ;;
+    -KILL|-9)
+      echo "KILL $pid" >> "{signals}"
+      : > "{state}/dead.5001"
+      return 0
+      ;;
+    *) return 0 ;;
+  esac
+}}
+export TEST_WRAPPER_PID=$$
+source "{wrapper}"
+"#,
+                ignore_term = if sc.ignore_term { "1" } else { "0" },
+                state = state_dir.display(),
+                signals = signals_log.display(),
+                wrapper = wrapper_path.display(),
+            );
+            let runner_path = tmp.path().join("runner.sh");
+            write_exe(&runner_path, &runner);
+
+            let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+            let test_path = format!("{}:{sys_path}", bin_dir.display());
+
+            let status = std::process::Command::new("bash")
+                .arg(&runner_path)
+                .env("HOME", &home)
+                .env("PATH", &test_path)
+                .env("TMPDIR", tmp.path())
+                .env("TEST_CLOCK_FILE", &clock_file)
+                .env("TEST_SLEEPS_LOG", &sleeps_log)
+                .env("TEST_EVENTS_LOG", &events_log)
+                .env("TEST_RUNS_LOG", &runs_log)
+                .env("TEST_UPDATES_LOG", &updates_log)
+                .env_remove("BASH_ENV")
+                .env(
+                    "TEST_STOP_AT_LAUNCH",
+                    if sc.stop_at_launch { "1" } else { "" },
+                )
+                .env_remove(super::super::super::auto_update::SYSTEMD_FAST_CRASH_ENV_VAR)
+                .status()
+                .expect("run exit-43 scenario");
+
+            let read_lines = |p: &std::path::Path| -> Vec<String> {
+                std::fs::read_to_string(p)
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::to_string)
+                    .collect()
+            };
+            let sleeps: Vec<u64> = read_lines(&sleeps_log)
+                .into_iter()
+                .filter_map(|l| l.trim().parse::<u64>().ok())
+                .collect();
+
+            assert!(
+                !tmp.path().join("sleeps.log.done").exists(),
+                "a stop must interrupt the backoff instead of waiting it out"
+            );
+
+            (
+                status,
+                read_lines(&runs_log),
+                read_lines(&signals_log),
+                read_lines(&updates_log),
+                sleeps,
+                read_lines(&events_log),
+            )
+        };
+
+        // Backoffs double from 10s to the 300s cap, each with +/-20% jitter.
+        let assert_jittered = |got: &[u64]| {
+            for (&s, base) in got.iter().zip([10u64, 20, 40, 80, 160, 300]) {
+                assert!(
+                    (base * 8 / 10..=base * 12 / 10).contains(&s),
+                    "backoff {s}s outside {base}s +/-20%: {got:?}"
+                );
+            }
+        };
+
+        // (1) Same-version PPID==1 orphan (not listed in `launchctl list`)
+        // ignoring SIGTERM: wrapper must reap it (TERM -> 45s drain grace ->
+        // KILL) and relaunch cleanly instead of deferring with exit 0.
+        let (st1, runs1, sigs1, upd1, sleeps1, events1) = run_scenario(Exit43Scenario {
+            launchctl_body: "#!/bin/sh\nprintf 'PID\\tStatus\\tLabel\\n9999\\t0\\torg.freenet.node\\n'\nexit 0\n",
+            ignore_term: true,
+            perpetual_orphan: false,
+            port_conflicts_first: 0,
+            stop_during_wait: false,
+            stop_at_launch: false,
+            stop_in_backoff: false,
+        });
+        assert!(st1.success(), "scenario 1 must exit cleanly after recovery");
+        assert_eq!(
+            runs1.len(),
+            2,
+            "same-version PPID==1 orphan must be reaped and node relaunched: events={events1:?}"
+        );
+        assert_eq!(
+            sigs1,
+            vec!["TERM 5001", "KILL 5001"],
+            "same-version orphan ignoring SIGTERM must escalate TERM -> KILL"
+        );
+        let one_sec_sleeps = sleeps1.iter().filter(|&&s| s == 1).count();
+        assert_eq!(
+            one_sec_sleeps, 45,
+            "reap_orphan_nodes must wait 45s (matching 30s drain + margin) before SIGKILL, got {one_sec_sleeps}s: {sleeps1:?}"
+        );
+        assert!(upd1.is_empty(), "exit 43 must never run crash-loop update");
+
+        // (2) Direct LaunchAgent (PPID==1 AND listed in column 1 of
+        // `launchctl list`): must be spared and wrapper must exit 0 cleanly.
+        let (st2, runs2, sigs2, upd2, _sleeps2, events2) = run_scenario(Exit43Scenario {
+            launchctl_body: "#!/bin/sh\nprintf 'PID\\tStatus\\tLabel\\n5001\\t0\\tcom.user.custom-freenet\\n'\nexit 0\n",
+            ignore_term: false,
+            perpetual_orphan: false,
+            port_conflicts_first: 0,
+            stop_during_wait: false,
+            stop_at_launch: false,
+            stop_in_backoff: false,
+        });
+        assert!(st2.success(), "scenario 2 must exit 0 cleanly");
+        assert_eq!(
+            runs2.len(),
+            1,
+            "direct LaunchAgent must be deferred to without relaunch: events={events2:?}"
+        );
+        assert!(
+            sigs2.is_empty(),
+            "direct LaunchAgent listed in launchctl list must receive zero signals: {sigs2:?}"
+        );
+        assert!(upd2.is_empty());
+
+        // (3) `launchctl list` fails (non-zero exit): fail-safe spares the
+        // candidate (zero signals) AND takes bounded exponential backoff
+        // instead of permanently exiting 0 on a single transient failure (#5577).
+        let (st3, runs3, sigs3, upd3, sleeps3, events3) = run_scenario(Exit43Scenario {
+            launchctl_body: "#!/bin/sh\nexit 1\n",
+            ignore_term: false,
+            perpetual_orphan: false,
+            port_conflicts_first: 0,
+            stop_during_wait: false,
+            stop_at_launch: false,
+            stop_in_backoff: false,
+        });
+        assert!(
+            st3.success(),
+            "persistent launchctl list failure must eventually give up cleanly (exit 0): events={events3:?}"
+        );
+        assert_eq!(
+            runs3.len(),
+            50,
+            "failed launchctl list must retry with backoff up to MAX_CONSECUTIVE_FAILURES (50), not exit 0 on the first failure: events={events3:?}"
+        );
+        assert!(
+            sigs3.is_empty(),
+            "failed launchctl list must send zero signals (fail-safe): {sigs3:?}"
+        );
+        assert!(upd3.is_empty(), "exit 43 must never run crash-loop update");
+        let sc3_backoffs: Vec<u64> = sleeps3.into_iter().filter(|&s| s >= 8).collect();
+        assert_eq!(sc3_backoffs.len(), 49);
+        assert_jittered(&sc3_backoffs[..6]);
+        assert!(
+            events3
+                .iter()
+                .any(|e| e.contains("launchctl list failed while checking port holder on exit 43")),
+            "failed launchctl list must log the failure reason instead of claiming a supervised instance: {events3:?}"
+        );
+
+        // (3b) `launchctl list` exits 0 with empty/headerless stdout: treated
+        // identically to a query failure (fail-closed, zero signals, bounded backoff).
+        let (st3b, runs3b, sigs3b, _upd3b, _sleeps3b, events3b) = run_scenario(Exit43Scenario {
+            launchctl_body: "#!/bin/sh\nexit 0\n",
+            ignore_term: false,
+            perpetual_orphan: false,
+            port_conflicts_first: 0,
+            stop_during_wait: false,
+            stop_at_launch: false,
+            stop_in_backoff: false,
+        });
+        assert!(st3b.success());
+        assert_eq!(
+            runs3b.len(),
+            50,
+            "empty headerless launchctl stdout must fail closed and back off: {events3b:?}"
+        );
+        assert!(
+            sigs3b.is_empty(),
+            "empty headerless launchctl stdout must send zero signals: {sigs3b:?}"
+        );
+
+        // (4) Perpetual / unkillable PPID==1 orphan on exit 43: must NOT spin
+        // unboundedly; bounds to 3 reap attempts + 1 exponential backoff per
+        // consecutive failure, zero crash-loop updates, and gives up cleanly at
+        // MAX_CONSECUTIVE_FAILURES (50 * 4 = 200 runs).
+        let (st4, runs4, sigs4, upd4, sleeps4, events4) = run_scenario(Exit43Scenario {
+            launchctl_body: "#!/bin/sh\nprintf 'PID\\tStatus\\tLabel\\n9999\\t0\\torg.freenet.node\\n'\nexit 0\n",
+            ignore_term: false,
+            perpetual_orphan: true,
+            port_conflicts_first: 0,
+            stop_during_wait: false,
+            stop_at_launch: false,
+            stop_in_backoff: false,
+        });
+        assert!(
+            st4.success(),
+            "perpetual exit-43 loop must give up cleanly (exit 0) at MAX_CONSECUTIVE_FAILURES: events={events4:?}"
+        );
+        assert_eq!(
+            runs4.len(),
+            200,
+            "50 consecutive failures * (3 reaps + 1 backoff) = 200 runs"
+        );
+        assert_eq!(
+            sigs4.iter().filter(|s| s.starts_with("TERM ")).count(),
+            150,
+            "3 reap attempts per 50 consecutive failures = 150 SIGTERM passes"
+        );
+        assert!(
+            upd4.is_empty(),
+            "exit 43 must never trigger crash-loop freenet update"
+        );
+        let backoff_sleeps: Vec<u64> = sleeps4.into_iter().filter(|&s| s >= 8).collect();
+        assert_eq!(backoff_sleeps.len(), 49);
+        assert_jittered(&backoff_sleeps[..6]);
+
+        // (5) Exit 43 has its own reap budget: exhausting the port-conflict
+        // kills first must not stop it reaping the orphan straight away.
+        let (st5, runs5, sigs5, _upd5, sleeps5, events5) = run_scenario(Exit43Scenario {
+            launchctl_body: "#!/bin/sh\nprintf 'PID\\tStatus\\tLabel\\n'\nexit 0\n",
+            ignore_term: false,
+            perpetual_orphan: false,
+            port_conflicts_first: 3,
+            stop_during_wait: false,
+            stop_at_launch: false,
+            stop_in_backoff: false,
+        });
+        assert!(st5.success());
+        assert_eq!(
+            runs5.len(),
+            5,
+            "3 conflicts, exit 43, relaunch: {events5:?}"
+        );
+        assert_eq!(sigs5, vec!["TERM 5001"]);
+        assert!(sleeps5.iter().all(|&s| s < 8), "no backoff: {sleeps5:?}");
+
+        // (6) SIGTERM during the drain grace: exit at once, without SIGKILL
+        // and without relaunching.
+        let (st6, runs6, sigs6, _upd6, sleeps6, events6) = run_scenario(Exit43Scenario {
+            launchctl_body: "#!/bin/sh\nprintf 'PID\\tStatus\\tLabel\\n'\nexit 0\n",
+            ignore_term: true,
+            perpetual_orphan: false,
+            port_conflicts_first: 0,
+            stop_during_wait: true,
+            stop_at_launch: false,
+            stop_in_backoff: false,
+        });
+        assert!(st6.success(), "stop must exit 0: {events6:?}");
+        assert_eq!(runs6.len(), 1, "no relaunch after stop: {events6:?}");
+        assert_eq!(sigs6, vec!["TERM 5001"], "no SIGKILL after stop");
+        assert_eq!(sleeps6.iter().filter(|&&s| s == 1).count(), 5);
+
+        // (7) SIGTERM before the node's PID is known must still reach the node.
+        let (st7, runs7, ..) = run_scenario(Exit43Scenario {
+            launchctl_body: "#!/bin/sh\nexit 1\n",
+            ignore_term: false,
+            perpetual_orphan: false,
+            port_conflicts_first: 0,
+            stop_during_wait: false,
+            stop_at_launch: true,
+            stop_in_backoff: false,
+        });
+        assert!(st7.success());
+        assert!(
+            !runs7.iter().any(|r| r == "ran-out"),
+            "node ran on unsignaled after a stop: {runs7:?}"
+        );
+
+        // (8) SIGTERM during the exit-43 backoff ends the wrapper at once.
+        let (st8, runs8, ..) = run_scenario(Exit43Scenario {
+            launchctl_body: "#!/bin/sh\nexit 1\n",
+            ignore_term: false,
+            perpetual_orphan: false,
+            port_conflicts_first: 0,
+            stop_during_wait: false,
+            stop_at_launch: false,
+            stop_in_backoff: true,
+        });
+        assert!(st8.success());
+        assert_eq!(runs8.len(), 1, "no relaunch after a stop in backoff");
     }
 }
