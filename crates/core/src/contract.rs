@@ -54,7 +54,12 @@ pub(crate) use handler::{
 
 pub use executor::{ContractQueueFull, Executor, ExecutorError, OperationMode};
 pub use handler::reset_event_id_counter;
-pub(crate) use handler::{Lane, RELAY_CHANNEL_CAPACITY, lane_refusals};
+#[cfg(test)]
+pub(crate) use handler::{CLIENT_RESPONSES_CAPACITY, CONTROL_CHANNEL_CAPACITY};
+pub(crate) use handler::{
+    Lane, RELAY_CHANNEL_CAPACITY, client_responses_dropped, client_responses_peak,
+    control_lane_peak, lane_refusals,
+};
 pub(crate) use state_size_metrics::{
     StateSizeRejectionStage, record_state_size_rejection, state_size_rejection_snapshot,
 };
@@ -20494,8 +20499,8 @@ mod hol_4391_tests {
         handle.abort();
     }
 
-    /// `EvictContract` travels on the control lane, which is never refused, so
-    /// an eviction sent while the relay lane is full still runs. Sent after a
+    /// `EvictContract` travels on the control lane, so an eviction sent while
+    /// the relay lane is full still runs. Sent after a
     /// relay PUT of the same contract, it reaches the fair queue first (the
     /// control lane is drained first), so it runs before that PUT, and the
     /// PUT's state survives it.
@@ -20550,7 +20555,7 @@ mod hol_4391_tests {
             },
             fair_queue::Priority::NetworkRelay,
         )
-        .expect("an eviction is never refused");
+        .expect("a full relay lane does not refuse an eviction");
 
         gate.release();
         let target_put = tokio::time::timeout(Duration::from_secs(30), waiting.remove(0))

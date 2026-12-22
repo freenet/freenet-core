@@ -2122,18 +2122,21 @@ impl OpManager {
 
     /// Fire-and-forget notification to the contract handler at an explicit
     /// priority class (#4534). Used for maintenance events (e.g. EvictContract)
-    /// where no response is needed and the caller must not block.
+    /// where no response is needed and the caller must not block. Returns
+    /// whether the event was queued; a failure is logged here.
+    #[must_use = "a refused event is lost unless the caller re-queues it"]
     pub fn notify_contract_handler_fire_and_forget_prioritized(
         &self,
         ev: ContractHandlerEvent,
         priority: crate::contract::Priority,
-    ) {
-        if let Err(e) = self
+    ) -> bool {
+        let sent = self
             .ch_outbound
-            .send_to_handler_fire_and_forget_prioritized(ev, priority)
-        {
+            .send_to_handler_fire_and_forget_prioritized(ev, priority);
+        if let Err(e) = &sent {
             tracing::warn!(error = %e, "failed to send fire-and-forget event to contract handler");
         }
+        sent.is_ok()
     }
 
     /// Record the on-disk `contracts/` directory owned by `RuntimePool` so
