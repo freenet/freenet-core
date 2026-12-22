@@ -332,6 +332,12 @@ fn list_freenet_processes() -> Option<Vec<(u32, String)>> {
             "Get-CimInstance Win32_Process -Filter \"Name='freenet.exe'\" -ErrorAction Stop | \
              ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }",
         ])
+        // Run from PowerShell 7, we inherit its module path, in which Windows
+        // PowerShell 5.1 can find a `Get-CimInstance` it cannot load. The
+        // listing then fails, `service stop` and `service disable` stop
+        // nothing, and the old node keeps running. Without the variable 5.1
+        // uses its own default path.
+        .env_remove("PSModulePath")
         .output()
         .ok()?;
     if !output.status.success() {

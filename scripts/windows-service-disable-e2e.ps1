@@ -18,8 +18,8 @@
 #
 # NOT covered: the automatic update (the node exits 42 and the wrapper runs
 # `freenet update --quiet`). This build has it turned off, and step 2 is a file
-# copy, not the updater. .github/workflows/old-updater-rehearsal.yml runs that
-# path for released binaries.
+# copy, not the updater. .github/workflows/old-updater-rehearsal.yml, started by
+# hand, runs that path for released binaries.
 #
 # Usage: windows-service-disable-e2e.ps1 -Exe <freenet.exe>
 # The binary must be built with debug assertions OFF (a debug build has no
@@ -49,6 +49,7 @@ $logDir = Join-Path $env:LOCALAPPDATA 'freenet\logs'
 $work = Join-Path $env:RUNNER_TEMP 'service-disable-e2e'
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 $script:callNo = 0
+$script:runningRelease = $true
 
 function Assert-That([bool]$Condition, [string]$What) {
     if (-not $Condition) { throw "FAILED: $What" }
@@ -65,11 +66,12 @@ function Invoke-Freenet([string[]]$Arguments, [int]$TimeoutSecs = 120) {
     $script:callNo++
     $out = Join-Path $work "call$($script:callNo).out"
     $err = Join-Path $work "call$($script:callNo).err"
-    # freenet lists processes through Windows PowerShell 5.1, which must not
-    # inherit the module path of this PowerShell 7 session. A user's shell or
-    # autostart does not pass one either.
+    # freenet lists processes through Windows PowerShell 5.1, which may not
+    # load modules from the path this PowerShell 7 session passes on. This
+    # build drops that path itself, so it is tested with it, as a user of
+    # PowerShell 7 would run it. Releases up to 0.2.180 do not.
     $modulePath = $env:PSModulePath
-    Remove-Item Env:PSModulePath
+    if ($script:runningRelease) { Remove-Item Env:PSModulePath }
     try {
         $p = Start-Process -FilePath $bin -ArgumentList $Arguments -NoNewWindow -PassThru `
             -RedirectStandardOutput $out -RedirectStandardError $err
@@ -158,6 +160,7 @@ try {
         try { Copy-Item -Path $Exe -Destination $bin -Force; break }
         catch { if ($try -eq 10) { throw }; Start-Sleep -Seconds 1 }
     }
+    $script:runningRelease = $false
     $buildHash = (Get-FileHash $bin).Hash
     Assert-That ($buildHash -ne $releaseHash) 'this build differs from the release'
 
@@ -188,9 +191,9 @@ try {
     $report = Join-Path $work 'report.json'
     Assert-That ((Invoke-Freenet service, report, '--no-message', '--local', "`"$report`"").Code -eq 0) 'report is saved'
     $config = "$((Get-Content -Raw $report | ConvertFrom-Json).config)"
-    # The report redacts most values, ports and paths included, but not this
-    # one. Only the node's own config.toml has it (see 3b): there is no
-    # config.toml in Roaming.
+    # The report redacts paths and the network port, but not this value, and a
+    # default node does write it. Only the node's own config.toml has it (see
+    # 3b): there is no config.toml in Roaming.
     Assert-That (-not (Test-Path (Join-Path $roamingConfig 'config.toml'))) 'Roaming has no config.toml to mistake for it'
     Assert-That ((Get-TomlValue $config 'telemetry-prompted') -eq 'true') 'the report contains the config.toml of the node'
 
