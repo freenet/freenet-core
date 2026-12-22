@@ -95,6 +95,8 @@
 //!   unless DNS definitely rejects it (a busy or failing lookup does not
 //!   block a renewal), and approvals are persisted across restarts. New names
 //!   are limited to 30 an hour, which is the hard bound; see `CertBudget`.
+//!   Repeat approvals are limited only for names that have not served a
+//!   request yet.
 //! * **The verification page** (`/v{1,2}/hosted/domains`, and its JSON
 //!   `/check`) is served only on the node's own hosts (static allowed hosts
 //!   and the targets), GET/HEAD only. It validates the name before any lookup,
@@ -112,6 +114,8 @@
 //!   own coalescing of concurrent lookups for one name: serving (32), the
 //!   `ask` endpoint (8) and the verification page's check (4). A caller whose
 //!   pool is full fails fast and never queues, so none can starve another.
+//!   Each registered domain (public suffix list) holds only a small share of
+//!   each pool.
 //! * Only serving reads and writes the serving caches (bounded LRU, positive
 //!   and negative). `ask` has a small cache of its own, and the check caches
 //!   nothing. So TLS handshakes and checks, which no HTTP rate limit covers,
@@ -133,8 +137,8 @@
 //!
 //! # Known limitations
 //!
-//! * One actor with DNS automation can use up the hourly budget of new names
-//!   and delay other new domains by up to an hour; renewals are unaffected.
+//! * The limits shared by all domains can still be exhausted, delaying new
+//!   domains by up to an hour; names that have served a request are renewed.
 //! * The approved set is capped at 50,000 names with no ageing.
 //! * A previously approved name can still cause serving lookups, bounded by
 //!   the serving pool (32) and the 15 s cache of a failed lookup.
@@ -219,7 +223,7 @@ pub(crate) const CUSTOM_SITE_HEADER: &str = "x-freenet-custom-domain-site";
 /// Longest hostname whose `_freenet.<hostname>` still fits in 253 characters.
 const MAX_CUSTOM_HOSTNAME_LEN: usize = 253 - TXT_LABEL.len() - 1;
 /// Certificate requests (`ask`) approved for names never approved before, per
-/// window. A name approved before is always approved again.
+/// window. A name approved before does not count against it.
 pub(crate) const NEW_CERTS_PER_WINDOW: usize = 30;
 /// Of those, names that are served by wildcard DNS (see `CertBudget`).
 pub(crate) const NEW_WILDCARD_CERTS_PER_WINDOW: usize = 5;
@@ -238,12 +242,15 @@ const NEW_CERTS_PER_DOMAIN: usize = 5;
 /// `ask` lookups for names not approved before, per [`ASK_RATE_WINDOW`].
 const ASK_RATE_PER_DOMAIN: usize = 30;
 const ASK_RATE_WINDOW: Duration = Duration::from_secs(60);
-/// `ask` approvals per [`NEW_CERT_WINDOW`], renewals included. The front end
-/// asks when it has no certificate in memory (also after a restart) and when
-/// renewing, so this bounds certificate orders for names whose issuance keeps
-/// failing without getting in the way of normal use.
+/// `ask` approvals per [`NEW_CERT_WINDOW`] for names that have not served a
+/// request yet: per name, and repeats (a name asked again within the window)
+/// per registered domain and in total. A name's first approval of the window
+/// is not counted against the shared limits. A name that has served a request
+/// holds a certificate and is never capped, because a refused renewal makes
+/// the front end drop the certificate it has.
 const APPROVALS_PER_NAME: usize = 10;
-const APPROVALS_PER_DOMAIN: usize = 60;
+const REPEAT_APPROVALS_PER_DOMAIN: usize = 30;
+const REPEAT_APPROVALS: usize = 60;
 /// Most registered domains whose counters are held at once.
 const MAX_TRACKED_DOMAINS: u64 = 10_000;
 
@@ -260,6 +267,8 @@ fn domain_windows<T: Send + 'static>(window: Duration) -> DomainWindows<T> {
     moka::sync::Cache::builder()
         .max_capacity(MAX_TRACKED_DOMAINS)
         .time_to_idle(window)
+        // TinyLFU may refuse a new entry when full, which would not count it.
+        .eviction_policy(moka::policy::EvictionPolicy::lru())
         .build()
 }
 
@@ -873,7 +882,8 @@ struct TargetAddrs {
 /// before. Each costs a certificate order on the operator's ACME account, and
 /// wildcard DNS makes unlimited names satisfy the mapping.
 ///
-/// * A name approved before is always approved again (renewals, retries).
+/// * A name approved before does not count as new (renewals, retries), and
+///   one that has served a request is always approved again.
 ///   The approved names are persisted, so a restart does not make renewals
 ///   count as new.
 /// * At most [`NEW_CERTS_PER_WINDOW`] new names per [`NEW_CERT_WINDOW`].
@@ -887,8 +897,8 @@ struct TargetAddrs {
 /// Names with explicit records are further bounded by Let's Encrypt's own
 /// limit of 50 certificates per registered domain per week.
 struct CertBudget {
-    /// Recent `ask` approvals and the names they were for.
-    approvals: DomainWindows<String>,
+    /// Recent `ask` approvals of names that have not served a request.
+    approvals: parking_lot::Mutex<VecDeque<(Instant, String)>>,
     approved: parking_lot::Mutex<ApprovedNames>,
     window: parking_lot::Mutex<CertWindow>,
     /// Whether a parent domain answers a random label, cached for
@@ -901,6 +911,8 @@ struct CertBudget {
 
 struct ApprovedNames {
     names: HashSet<String>,
+    /// Those that have served a request, so hold a certificate.
+    served: HashSet<String>,
     /// Where new approvals are appended, when the node has a directory for
     /// them.
     file: Option<std::path::PathBuf>,
@@ -941,14 +953,22 @@ impl CertBudget {
     /// are skipped.
     fn new(file: Option<std::path::PathBuf>) -> Self {
         let mut names = HashSet::new();
+        let mut served = HashSet::new();
         if let Some(path) = &file {
             match std::fs::read(path) {
                 Ok(bytes) => {
                     for line in String::from_utf8_lossy(&bytes).lines() {
-                        if names.len() >= MAX_APPROVED_NAMES {
-                            break;
-                        }
-                        if let Ok(name) = normalize_hostname(line.trim()) {
+                        let (line, has_served) = match line.strip_prefix("served ") {
+                            Some(rest) => (rest, true),
+                            None => (line, false),
+                        };
+                        let Ok(name) = normalize_hostname(line.trim()) else {
+                            continue;
+                        };
+                        if names.len() < MAX_APPROVED_NAMES || names.contains(&name) {
+                            if has_served {
+                                served.insert(name.clone());
+                            }
                             names.insert(name);
                         }
                     }
@@ -964,8 +984,13 @@ impl CertBudget {
         }
         let full = names.len() >= MAX_APPROVED_NAMES;
         Self {
-            approvals: domain_windows(NEW_CERT_WINDOW),
-            approved: parking_lot::Mutex::new(ApprovedNames { names, file, full }),
+            approvals: Default::default(),
+            approved: parking_lot::Mutex::new(ApprovedNames {
+                names,
+                served,
+                file,
+                full,
+            }),
             window: parking_lot::Mutex::new(CertWindow::default()),
             wildcard_parents: moka::sync::Cache::builder()
                 .max_capacity(1024)
@@ -987,18 +1012,79 @@ impl CertBudget {
         w.has_room(registered_domain(name), wildcard)
     }
 
-    /// Count one `ask` approval of `name`, if it is within the hourly limits.
+    /// Whether `ask` may approve `name` now, counting the approval unless the
+    /// name has served a request.
     fn count_approval(&self, name: &str) -> bool {
-        record_in_window(
-            &self.approvals,
-            registered_domain(name),
-            NEW_CERT_WINDOW,
-            name.to_string(),
-            |events| {
-                events.len() < APPROVALS_PER_DOMAIN
-                    && events.iter().filter(|(_, n)| n == name).count() < APPROVALS_PER_NAME
-            },
-        )
+        if self.approved.lock().served.contains(name) {
+            return true;
+        }
+        let mut events = self.approvals.lock();
+        let now = Instant::now();
+        while events
+            .front()
+            .is_some_and(|(t, _)| now.saturating_duration_since(*t) >= NEW_CERT_WINDOW)
+        {
+            events.pop_front();
+        }
+        let same_name = events.iter().filter(|(_, n)| n == name).count();
+        let fits = same_name == 0
+            || (same_name < APPROVALS_PER_NAME && {
+                let domain = registered_domain(name);
+                let mut seen = HashSet::new();
+                let (mut total, mut in_domain) = (0, 0);
+                for (_, n) in events.iter() {
+                    if !seen.insert(n.as_str()) {
+                        total += 1;
+                        in_domain += usize::from(registered_domain(n) == domain);
+                    }
+                }
+                total < REPEAT_APPROVALS && in_domain < REPEAT_APPROVALS_PER_DOMAIN
+            });
+        if fits {
+            events.push_back((now, name.to_string()));
+        }
+        fits
+    }
+
+    /// Record that a request for `name` arrived through the custom-domain
+    /// site, which needs a certificate. Written once per approved name.
+    fn note_served(&self, name: &str) {
+        let file = {
+            let mut a = self.approved.lock();
+            if a.served.contains(name) || !a.names.contains(name) {
+                return;
+            }
+            a.served.insert(name.to_string());
+            a.file.clone()
+        };
+        if let Some(path) = file {
+            self.append(&path, &format!("served {name}\n"));
+        }
+    }
+
+    /// A short synchronous append, outside the lock. One `write_all` of the
+    /// whole line on an `O_APPEND` file, so concurrent appends do not
+    /// interleave.
+    fn append(&self, path: &std::path::Path, line: &str) {
+        use std::io::Write;
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut f| f.write_all(line.as_bytes()));
+        if let Err(e) = written {
+            if !self
+                .write_failed
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "Custom domains: could not record an approved certificate \
+                     name; it will count as new after a restart"
+                );
+            }
+        }
     }
 
     /// Approve new name `name` if it still fits in the window, and record it.
@@ -1040,30 +1126,9 @@ impl CertBudget {
             a.names.insert(name.to_string());
             a.file.clone()
         };
-        // A short synchronous append, outside the lock, at most
-        // `NEW_CERTS_PER_WINDOW` times an hour. One `write_all` of the whole
-        // line on an `O_APPEND` file, so concurrent appends do not interleave.
+        // At most `NEW_CERTS_PER_WINDOW` times an hour.
         if let Some(path) = file {
-            use std::io::Write;
-            let line = format!("{name}\n");
-            let written = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .and_then(|mut f| f.write_all(line.as_bytes()));
-            if let Err(e) = written {
-                if !self
-                    .write_failed
-                    .swap(true, std::sync::atomic::Ordering::Relaxed)
-                {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %e,
-                        "Custom domains: could not record an approved certificate \
-                         name; it will count as new after a restart"
-                    );
-                }
-            }
+            self.append(&path, &format!("{name}\n"));
         }
         true
     }
@@ -1426,6 +1491,7 @@ impl CustomDomains {
                 |events| events.len() < ASK_RATE_PER_DOMAIN,
             )
         {
+            tracing::info!(host = %name, "Custom domain: too many lookups for this domain");
             return Verdict::Transient("too many lookups for this domain; try again".into());
         }
         self.lookup_shared(name.to_string(), LaneKind::Ask)
@@ -2079,6 +2145,17 @@ async fn custom_domain_middleware(
     let class = domains.classify_host(req.uri(), req.headers());
     if class == HostClass::Misdirected {
         return misdirected();
+    }
+
+    // Only the local front end's custom-domain site proves a certificate.
+    if let HostClass::Custom(name) = &class {
+        let local = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .is_some_and(|ConnectInfo(peer)| peer.ip().to_canonical().is_loopback());
+        if local && req.headers().contains_key(CUSTOM_SITE_HEADER) {
+            domains.cert_budget.note_served(name);
+        }
     }
 
     if req.uri().path() == AUTHORIZE_PATH && !matches!(class, HostClass::Custom(_)) {

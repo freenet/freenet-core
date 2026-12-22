@@ -3231,8 +3231,9 @@ fn hosted_bar_html(foreign_domain: Option<&super::custom_domains::CustomDomainRe
     };
     let host = html_escape_attr(&custom.host);
     let own_key = format!(
-        "This key is your login to your data on this server, at this address only. \
-         Whoever controls <bdi dir=\"ltr\">{host}</bdi> can read it."
+        "This key is your login to your data on this server, at any of its addresses, \
+         and whoever controls <bdi dir=\"ltr\">{host}</bdi> can read it. \
+         Lose it and your data here can't be recovered."
     );
     let html = replace_marked(HOSTED_BAR_HTML, "key-text", &own_key);
     let html = replace_marked(&html, "key-replace", "");
@@ -8835,6 +8836,8 @@ mod tests {
             custom.contains(&format!("<bdi dir=\"ltr\">{}</bdi>", req.host)),
             "the bar must name the hostname: {custom}"
         );
+        assert!(custom.contains("class=\"fncustom\""));
+        assert!(custom.contains("at any of its addresses"));
         // The visitor can still back up and take their data with them.
         for id in ["id=\"fncopy\"", "id=\"fnexport\"", "id=\"fnmigrate\""] {
             assert!(custom.contains(id), "{id} missing: {custom}");

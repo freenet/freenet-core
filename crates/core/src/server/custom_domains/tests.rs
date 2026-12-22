@@ -165,6 +165,18 @@ fn domains_with(m: &Arc<MockDns>, max: usize, timeout: Duration) -> Arc<CustomDo
     )
 }
 
+fn domains_with_file(m: &Arc<MockDns>, file: &std::path::Path) -> Arc<CustomDomains> {
+    Arc::new(
+        CustomDomains::new(
+            &[TARGET.to_string()],
+            static_hosts(),
+            Arc::new(SharedMock(m.clone())),
+        )
+        .unwrap()
+        .with_approved_names_file(file.to_path_buf()),
+    )
+}
+
 fn domains(m: &Arc<MockDns>) -> Arc<CustomDomains> {
     domains_with(m, MAX_CONCURRENT_LOOKUPS, LOOKUP_TIMEOUT)
 }
@@ -3075,6 +3087,7 @@ async fn permits_held_by_one_zone(kind: LaneKind) -> usize {
     // The zone's slots are returned once its lookups end.
     let again = d.lookup_shared("h0.s0.slow.co.uk".into(), kind).await;
     assert_eq!(again.verdict, Verdict::Verified(id(1)));
+    spin_until("no domain holds a slot", || d.lane(kind).held.is_empty()).await;
     taken
 }
 
@@ -3118,7 +3131,7 @@ async fn the_ask_lookups_one_domain_can_cause_are_rate_limited() {
     assert!(d.cert_budget.approve("old.flooded.com", false));
     let router = wrap_router(echo_router(Arc::new(AtomicUsize::new(0))), d);
     let queries = || m.txt_calls.lock().values().sum::<usize>();
-    // Handshakes for made-up names under one domain.
+    // Many unknown names under one domain.
     for i in 0..100 {
         let name = format!("r{i}.flooded.com");
         assert_eq!(ask_status(&router, &name).await, StatusCode::FORBIDDEN);
@@ -3140,7 +3153,6 @@ async fn the_ask_lookups_one_domain_can_cause_are_rate_limited() {
 }
 
 /// The front end asks again only while it has no certificate for a name, so
-/// repeats mean issuance is failing and each one costs an order.
 #[tokio::test(start_paused = true)]
 async fn a_name_that_keeps_asking_stops_being_approved_for_the_hour() {
     let m = mock();
@@ -3177,6 +3189,85 @@ async fn the_approvals_for_one_domain_are_bounded_across_its_names() {
             }
         }
     }
-    assert_eq!(approved, 60);
+    // Each name's first approval, and 30 repeats.
+    assert_eq!(approved, 43);
     assert_eq!(ask_status(&router, "app.healthy.com").await, StatusCode::OK);
+}
+
+fn relayed(host: &str) -> axum::http::Request<Body> {
+    axum::http::Request::builder()
+        .uri("/")
+        .header(header::HOST, host)
+        .header(CUSTOM_SITE_HEADER, "1")
+        .extension(ConnectInfo::<SocketAddr>(
+            "127.0.0.1:50000".parse().unwrap(),
+        ))
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// A refused renewal makes the front end drop a certificate that is still
+/// valid, so a name that has served a request is never capped, also after a
+/// restart.
+#[tokio::test(start_paused = true)]
+async fn a_name_that_has_served_requests_is_never_capped() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("certs.txt");
+    let m = mock();
+    let names = map_in_zone(&m, "busy.com", 70);
+    let d = domains_with_file(&m, &file);
+    for name in &names {
+        d.cert_budget.approved.lock().names.insert(name.clone());
+    }
+    std::fs::write(&file, names.join("\n") + "\n").unwrap();
+    let router = wrap_router(echo_router(Arc::new(AtomicUsize::new(0))), d);
+    for name in &names {
+        send(&router, relayed(name)).await;
+        send(&router, relayed(name)).await;
+    }
+    for name in &names {
+        assert_eq!(ask_status(&router, name).await, StatusCode::OK, "{name}");
+    }
+    for _ in 0..30 {
+        assert_eq!(ask_status(&router, &names[0]).await, StatusCode::OK);
+    }
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap().lines().count(),
+        140,
+        "each served name is recorded once"
+    );
+
+    let router = wrap_router(
+        echo_router(Arc::new(AtomicUsize::new(0))),
+        domains_with_file(&m, &file),
+    );
+    for _ in 0..30 {
+        assert_eq!(ask_status(&router, &names[0]).await, StatusCode::OK);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeat_approvals_of_unserved_names_are_bounded_overall() {
+    let m = mock();
+    let d = domains(&m);
+    let mut names = Vec::new();
+    for zone in ["one.com", "two.com", "three.com"] {
+        names.extend(map_in_zone(&m, zone, 9));
+    }
+    for name in &names {
+        d.cert_budget.approved.lock().names.insert(name.clone());
+    }
+    m.map("app.healthy.com", 2, Duration::from_secs(300));
+    let router = wrap_router(echo_router(Arc::new(AtomicUsize::new(0))), d);
+    let mut approved = 0;
+    for name in &names {
+        for _ in 0..10 {
+            if ask_status(&router, name).await == StatusCode::OK {
+                approved += 1;
+            }
+        }
+    }
+    // A new name still gets its first approval.
+    assert_eq!(ask_status(&router, "app.healthy.com").await, StatusCode::OK);
+    assert_eq!(approved, 27 + 60);
 }

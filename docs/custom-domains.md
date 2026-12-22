@@ -183,8 +183,8 @@ The node relies on three things here:
    URL answers 200 only for a verified domain. The node answers it only to a
    loopback client, with an IP or `localhost` Host, no forwarding headers and
    no `X-Freenet-Custom-Domain-Site`, which is what Caddy's own `ask` request
-   looks like. A name approved before is approved again unless DNS definitely
-   says it is no longer set up; a busy or failing lookup does not block a
+   looks like. A name approved before and already serving is approved again
+   unless DNS definitely says it is no longer set up; a busy or failing lookup does not block a
    renewal. Because wildcard DNS can make unlimited names verify, the node
    approves at most 30 new names an hour. That is the hard bound. Within it,
    at most 5 new names may be served by an ordinary wildcard record: the node
@@ -198,10 +198,10 @@ The node relies on three things here:
    So that one domain cannot use up what all domains share, the node also
    limits each registered domain (by the
    [public suffix list](https://publicsuffix.org/)): 5 new names an hour, 30
-   `ask` lookups a minute for names not yet approved, 2 `ask` lookups, 4
-   serving lookups and 2 verification-page checks at a time, and 60 approvals
-   an hour. One name is approved at most 10 times an hour, renewals included,
-   so a name whose certificate keeps failing stops costing certificate orders.
+   `ask` lookups a minute for names not yet approved, and 2 `ask` lookups, 4
+   serving lookups and 2 verification-page checks at a time. Until a name has
+   served a request, repeat approvals of it are also limited. A name that is
+   serving is never refused by these limits.
 2. **The catch-all site sets `X-Freenet-Custom-Domain-Site: 1`**, and no
    other site passes it through. A request carrying it is never treated as
    addressed to the node's own hosts.
@@ -215,7 +215,7 @@ IP address.
 ### The hosted bar on a custom domain
 
 On a custom domain the hosted bar names the hostname, and its Account menu has
-no "Restore from key" or "New ID". "Copy key" and "Download my data" remain.
+no "Restore from key" or "New ID". "Copy key" and "Export data" remain.
 An operator's own hostnames listed in `identity-handoff-origins` (below) keep
 the full menu.
 
@@ -305,10 +305,8 @@ check fails, remove the two settings again until the proxy is fixed.
 
 These are known and accepted:
 
-- The shared limits stay shared: an actor with six or more registered domains
-  can still use up the 30 new names of an hour and so delay other new domains,
-  and with enough domains can fill a lookup pool. Renewals do not count against
-  the new-name or `ask` rate limits.
+- Limits shared by all domains can still be exhausted, which delays new
+  domains. Names that are already serving keep renewing.
 - The approved-names file holds at most 50,000 names and never forgets one.
   Past that, a new name is approved but not remembered at all: every later
   ask for it counts as new again, against the hourly limit, and it gets none
