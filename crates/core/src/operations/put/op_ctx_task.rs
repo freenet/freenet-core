@@ -177,6 +177,7 @@ async fn run_client_put(
         htl,
         subscribe,
         blocking_subscribe,
+        true,
         inflight_put_guard,
     )
     .await;
@@ -187,7 +188,7 @@ async fn run_client_put(
 
 /// Drive the PUT of a contract that one of this node's delegates created and
 /// this node has already stored (#6409): the same driver as a client's PUT, with
-/// no client to answer, so a failure is logged.
+/// no client to answer, so a failure is logged. Returns whether it succeeded.
 ///
 /// The related-contract map is empty because a networked node resolves related
 /// state itself and ignores the caller's map.
@@ -195,7 +196,8 @@ pub(super) async fn run_delegate_put(
     op_manager: &Arc<OpManager>,
     contract: ContractContainer,
     value: WrappedState,
-) {
+    summary_first: bool,
+) -> bool {
     let key = contract.key();
     let tx = Transaction::new::<PutMsg>();
     let inflight_put_guard = op_manager.track_inflight_put(*key.id());
@@ -208,13 +210,15 @@ pub(super) async fn run_delegate_put(
         op_manager.ring.max_hops_to_live,
         false,
         false,
+        summary_first,
         Some(inflight_put_guard),
     )
     .await;
     // The counterpart of the count in `deliver_outcome`, which this path skips.
+    let published = classify_put_outcome_for_op_stats(&outcome);
     crate::node::network_status::record_op_result(
         crate::node::network_status::OpType::Put,
-        classify_put_outcome_for_op_stats(&outcome),
+        published,
     );
     match outcome {
         DriverOutcome::Publish(Ok(_)) => {
@@ -228,6 +232,7 @@ pub(super) async fn run_delegate_put(
             tracing::warn!(%tx, contract = %key, error = %err, "Failed to publish a contract a delegate PUT");
         }
     }
+    published
 }
 
 /// What this node's own clients were told for their PUTs, per contract, for the
@@ -456,6 +461,7 @@ async fn drive_client_put(
     htl: usize,
     subscribe: bool,
     blocking_subscribe: bool,
+    summary_first: bool,
     inflight_put_guard: Option<crate::node::InflightPutGuard>,
 ) -> DriverOutcome {
     match drive_client_put_inner(
@@ -467,6 +473,7 @@ async fn drive_client_put(
         htl,
         subscribe,
         blocking_subscribe,
+        summary_first,
         inflight_put_guard,
     )
     .await
@@ -486,6 +493,7 @@ async fn drive_client_put_inner(
     htl: usize,
     subscribe: bool,
     blocking_subscribe: bool,
+    summary_first: bool,
     mut inflight_put_guard: Option<crate::node::InflightPutGuard>,
 ) -> Result<DriverOutcome, OpError> {
     // Anchor monotonic local start time on `client_tx` before summary-first
@@ -552,11 +560,14 @@ async fn drive_client_put_inner(
     // fallback; the full-state path remains the default and the fallback,
     // per the hosting redesign's demand-driven invariants).
     let mut initial_exclusions: Vec<SocketAddr> = Vec::new();
+    // `summary_first` is false when the caller must not wait for the probe
+    // (`delegate_put`, #6409).
     if let Some(target_addr) = current_target.socket_addr() {
-        if op_manager
-            .ring
-            .connection_manager
-            .supports_summary_first_put(target_addr)
+        if summary_first
+            && op_manager
+                .ring
+                .connection_manager
+                .supports_summary_first_put(target_addr)
         {
             let summary_first = try_summary_first_put(
                 op_manager,
@@ -2288,9 +2299,10 @@ fn deliver_outcome(op_manager: &OpManager, client_tx: Transaction, outcome: Driv
     //
     // Recording here rather than in the driver's arms is load-bearing:
     // `run_client_put` -> `drive_client_put` -> `drive_client_put_inner`
-    // is the only call chain, so this single funnel sees EVERY terminal
-    // outcome. The pre-#4828 code recorded a hardcoded `true` in the two
-    // success arms instead, which left the `Done((Err(..), _))` #4111
+    // is a client PUT's only call chain, so this single funnel sees EVERY
+    // terminal outcome of one. (`run_delegate_put`, the driver's other
+    // caller, records its own.) The pre-#4828 code recorded a hardcoded
+    // `true` in the two success arms instead, which left the `Done((Err(..), _))` #4111
     // bypass, `Exhausted`, and `InfrastructureError` paths recording
     // nothing at all — so `op_stats.puts.1` (the red "fail" number on the
     // ops card) was structurally unreachable. Do NOT re-inline this into
@@ -9555,7 +9567,8 @@ mod tests {
     /// Issue #4828 (same class as #4009 / #4010): `deliver_outcome` is the
     /// single funnel every client PUT terminal outcome passes through
     /// (`run_client_put` -> `drive_client_put` -> `drive_client_put_inner`
-    /// is the only call chain), so it MUST record the dashboard
+    /// is its only call chain; `run_delegate_put` records its own), so it
+    /// MUST record the dashboard
     /// `op_stats.puts` counter there. Recording in the driver's success
     /// arms instead — which is what this file did before #4828 — left
     /// every failure arm (`Done((Err(..), _))` #4111 bypass,
@@ -13334,6 +13347,7 @@ mod route_attempt_driver_tests {
             3,
             false,
             false,
+            true,
             None,
         )
         .await
@@ -13835,6 +13849,7 @@ mod route_attempt_driver_tests {
                 3,
                 false,
                 false,
+                true,
                 None,
             )
             .await
@@ -17694,6 +17709,7 @@ mod overloaded_first_hop_failover_tests {
             3,
             false,
             false,
+            true,
             None,
         )
         .await

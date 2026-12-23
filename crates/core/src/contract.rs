@@ -810,7 +810,7 @@ fn upsert_response_msg(
                 contract = %contract_id,
                 error = %err,
                 is_put,
-                "Failed to upsert contract for a delegate contract request"
+                "A delegate's contract request failed"
             );
             Err(format!("{err}"))
         }
@@ -1942,10 +1942,10 @@ fn split_hop_output(
 ///
 /// When a delegate emits contract request messages, this function:
 /// 1. For GET: Fetches the contract state and sends GetContractResponse back
-/// 2. For PUT: Upserts the contract state via `upsert_contract_state` (which automatically
-///    propagates to the network via `BroadcastStateChange`), sends PutContractResponse back
-/// 3. For UPDATE: Applies a state update via `upsert_contract_state` (same propagation),
-///    sends UpdateContractResponse back
+/// 2. For PUT: Upserts the contract state via `upsert_contract_state`, queues the contract to
+///    be published (`publish_delegate_put`, #6409), sends PutContractResponse back
+/// 3. For UPDATE: Applies a state update via `upsert_contract_state` (which broadcasts it to
+///    the nodes that hold the contract), sends UpdateContractResponse back
 /// 4. For SUBSCRIBE: Registers in subscription registry, sends SubscribeContractResponse back
 /// 5. Repeats until no more contract request messages
 ///
@@ -2408,7 +2408,7 @@ where
                         tracing::warn!(
                             contract = %contract_key,
                             error = %err,
-                            "Failed to upsert contract for delegate PutContractRequest"
+                            "A delegate's PutContractRequest failed"
                         );
                         Err(format!("{err}"))
                     }
@@ -19181,7 +19181,8 @@ mod hol_4391_tests {
     }
 
     /// #6409. A delegate is told when its PUT will not be published: the
-    /// contract is banned here, or the upsert itself failed.
+    /// contract is banned here, the upsert itself failed, or too many of the
+    /// delegate's contracts are waiting already.
     #[tokio::test]
     async fn a_delegate_put_that_will_not_be_published_is_reported_as_failed() {
         let (op_manager, _guards) = build_op_manager("d6409-refused").await;
@@ -19206,6 +19207,12 @@ mod hol_4391_tests {
         let upsert = Err(ExecutorError::missing_related(*failed.id()));
         assert!(publish_delegate_put(&mut handler, &delegate, failed, upsert).is_err());
         assert!(!op_manager.delegate_puts.is_pending(failed.id()));
+
+        let _queued = op_manager.delegate_puts.fill_for_test(&delegate);
+        let extra = make_contract(b"d6409_extra").key();
+        let err = publish_delegate_put(&mut handler, &delegate, extra, Ok(UpsertResult::NoChange))
+            .expect_err("the delegate's queue is full");
+        assert!(err.to_string().contains("too many contracts"), "{err}");
     }
 
     /// The SUCCESS arm of `apply_resolved_upsert` — the happy path of one of
