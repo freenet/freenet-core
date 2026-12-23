@@ -53,6 +53,9 @@ pub(super) struct MarkerSite {
     access: Access,
     /// Whether this is the system-wide service's node.
     system: bool,
+    /// Whether the caller named `config_dir`, so that a suggested command has
+    /// to name it too.
+    named: bool,
 }
 
 impl MarkerSite {
@@ -62,22 +65,28 @@ impl MarkerSite {
             config_dir,
             access: Access::Direct,
             system: false,
+            named: false,
         }
     }
 
-    /// The marker of the system service whose node runs as `node`, for a
-    /// command running with effective uid `euid`. `named_dir` is the config
-    /// directory the caller named, if any.
+    /// The marker of the system service whose node runs as `node`, for
+    /// `service <subcommand>` running with effective uid `euid`. `named_dir` is
+    /// the config directory the caller named, if any.
     #[cfg(target_os = "linux")]
-    fn of_system_node(node: SystemNode, named_dir: Option<&Path>, euid: u32) -> Result<Self> {
+    fn of_system_node(
+        node: SystemNode,
+        named_dir: Option<&Path>,
+        euid: u32,
+        subcommand: &str,
+    ) -> Result<Self> {
         let config_dir = match (named_dir, &node.moved_by) {
             // The child does not share this process's working directory.
             (Some(dir), _) => std::path::absolute(dir)
                 .with_context(|| format!("could not resolve {}", dir.display()))?,
             (None, Some(setting)) => anyhow::bail!(
-                "the system service chooses its own config directory ({setting}). \
-                 Name the directory that holds the node's config.toml, for example: \
-                 sudo freenet --config-dir <DIR> service disable --system"
+                "the system service may choose its own config directory ({setting}). \
+                 Name the directory that holds the node's config.toml: \
+                 sudo freenet --config-dir <DIR> service {subcommand} --system"
             ),
             (None, None) => super::purge::linux_config_dir(&node.home),
         };
@@ -88,18 +97,40 @@ impl MarkerSite {
         } else {
             Access::NeedsRoot(node.uid)
         };
+        // A node writes its config file when it starts, before it looks for the
+        // marker, so a directory without one is not the node's. An unrelated
+        // user may not be able to tell, and is refused later anyway.
+        let missing = |file: &str| matches!(config_dir.join(file).try_exists(), Ok(false));
+        if named_dir.is_some()
+            && !matches!(access, Access::NeedsRoot(_))
+            && missing("config.toml")
+            && missing("config.json")
+        {
+            anyhow::bail!(
+                "{} holds no config.toml, so it is not the config directory of a node that \
+                 has run",
+                config_dir.display()
+            );
+        }
         Ok(Self {
             config_dir,
             access,
             system: true,
+            named: named_dir.is_some(),
         })
+    }
+
+    /// `sudo freenet service <subcommand> --system` for this node.
+    fn system_command(&self, subcommand: &str) -> String {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("freenet"));
+        let named_dir = self.named.then_some(self.config_dir.as_path());
+        super::linux::system_service_command_in(&exe, named_dir, subcommand)
     }
 
     /// The command that undoes a `service disable` of this node.
     pub(super) fn enable_command(&self) -> String {
         if self.system {
-            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("freenet"));
-            super::linux::system_service_command(&exe, "enable")
+            self.system_command("enable")
         } else {
             "freenet service enable".to_string()
         }
@@ -150,7 +181,6 @@ impl MarkerSite {
             }
             #[cfg(target_os = "linux")]
             Access::NeedsRoot(uid) => {
-                let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("freenet"));
                 let subcommand = match action {
                     MarkerAction::Set => "disable",
                     MarkerAction::Clear => "enable",
@@ -158,7 +188,7 @@ impl MarkerSite {
                 anyhow::bail!(
                     "the system service runs as another account (uid {uid}), so this needs root; \
                      try:\n  {}",
-                    super::linux::system_service_command(&exe, subcommand)
+                    self.system_command(subcommand)
                 )
             }
         }
@@ -172,9 +202,10 @@ pub(super) fn system_marker_site(
     system_mode: bool,
     named_dir: Option<&Path>,
     euid: u32,
+    subcommand: &str,
     system_node: impl FnOnce() -> Result<SystemNode>,
 ) -> Option<Result<MarkerSite>> {
-    system_mode.then(|| MarkerSite::of_system_node(system_node()?, named_dir, euid))
+    system_mode.then(|| MarkerSite::of_system_node(system_node()?, named_dir, euid, subcommand))
 }
 
 /// What `freenet service disable-marker` does to the marker.
@@ -278,7 +309,7 @@ mod tests {
     #[test]
     fn system_marker_goes_to_the_service_account_not_the_invoking_root() {
         let alice = node(1000, Path::new("/home/alice"));
-        let site = system_marker_site(true, None, 0, || Ok(alice.clone()))
+        let site = system_marker_site(true, None, 0, "disable", || Ok(alice.clone()))
             .expect("system mode must not use the invoking user's config directory")
             .unwrap();
         assert_eq!(
@@ -291,7 +322,7 @@ mod tests {
     #[test]
     fn user_mode_does_not_look_up_the_system_service() {
         let unused = || -> Result<SystemNode> { panic!("must not look up the system service") };
-        assert!(system_marker_site(false, None, 1000, unused).is_none());
+        assert!(system_marker_site(false, None, 1000, "disable", unused).is_none());
     }
 
     /// A node whose config directory is elsewhere never sees a marker under its
@@ -300,20 +331,38 @@ mod tests {
     fn a_moved_config_dir_must_be_named_and_is_still_written_as_the_node() {
         let mut alice = node(1000, Path::new("/home/alice"));
         alice.moved_by = Some("--config-dir in ExecStart=".into());
-        let site = |dir| system_marker_site(true, dir, 0, || Ok(alice.clone())).unwrap();
+        let site = |dir, euid, subcommand| {
+            system_marker_site(true, dir, euid, subcommand, || Ok(alice.clone())).unwrap()
+        };
 
-        let err = format!("{:#}", site(None).unwrap_err());
-        assert!(err.contains("--config-dir in ExecStart="), "{err}");
-        assert!(
-            err.contains("sudo freenet --config-dir <DIR> service disable --system"),
-            "{err}"
-        );
-        assert!(!err.contains("  "), "runs of spaces: {err}");
+        for subcommand in ["disable", "enable"] {
+            let err = format!("{:#}", site(None, 0, subcommand).unwrap_err());
+            assert!(err.contains("--config-dir in ExecStart="), "{err}");
+            let example = format!("sudo freenet --config-dir <DIR> service {subcommand} --system");
+            assert!(err.contains(&example), "{err}");
+            assert!(!err.contains("  "), "runs of spaces: {err}");
+        }
 
-        let named = site(Some(Path::new("/etc/freenet"))).unwrap();
-        assert_eq!(named.path(), Path::new("/etc/freenet/daemon-disabled"));
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("a b");
+        // A mistyped directory must not be created and reported as success.
+        assert!(site(Some(&dir), 0, "disable").is_err());
+        std::fs::create_dir(&dir).unwrap();
+        assert!(site(Some(&dir), 0, "disable").is_err());
+        std::fs::write(dir.join("config.toml"), "").unwrap();
+        let named = site(Some(&dir), 0, "disable").unwrap();
+        assert_eq!(named.path(), dir.join("daemon-disabled"));
         assert_eq!(named.access, Access::AsNode(alice.clone()));
-        let relative = site(Some(Path::new("conf"))).unwrap();
+
+        // Suggested commands work only if they name the directory too.
+        let flag = format!(" --config-dir '{}' service enable --system", dir.display());
+        assert!(named.enable_command().ends_with(&flag));
+        let unrelated = site(Some(&dir), 1001, "enable").unwrap();
+        let err = format!("{:#}", unrelated.enable().unwrap_err());
+        assert!(err.contains(&flag), "{err}");
+
+        // The child does not share this process's working directory.
+        let relative = site(Some(Path::new("conf")), 1001, "disable").unwrap();
         assert_eq!(
             relative.path(),
             std::env::current_dir()
@@ -325,7 +374,7 @@ mod tests {
     #[test]
     fn enable_command_fits_the_service() {
         let alice = node(1000, Path::new("/home/alice"));
-        let system = MarkerSite::of_system_node(alice, None, 0).unwrap();
+        let system = MarkerSite::of_system_node(alice, None, 0, "disable").unwrap();
         let command = system.enable_command();
         assert!(
             command.starts_with("sudo ") && command.ends_with(" service enable --system"),
@@ -339,7 +388,7 @@ mod tests {
 
     #[test]
     fn an_unresolvable_system_service_is_an_error_not_a_fallback() {
-        let site = system_marker_site(true, None, 0, || anyhow::bail!("no unit"));
+        let site = system_marker_site(true, None, 0, "disable", || anyhow::bail!("no unit"));
         assert!(site.expect("must not fall back").is_err());
     }
 
@@ -347,12 +396,13 @@ mod tests {
     fn the_service_account_and_a_root_node_need_no_child() {
         let alice = node(1000, Path::new("/home/alice"));
         assert_eq!(
-            MarkerSite::of_system_node(alice, None, 1000)
+            MarkerSite::of_system_node(alice, None, 1000, "disable")
                 .unwrap()
                 .access,
             Access::Direct
         );
-        let root = MarkerSite::of_system_node(node(0, Path::new("/root")), None, 0).unwrap();
+        let root =
+            MarkerSite::of_system_node(node(0, Path::new("/root")), None, 0, "disable").unwrap();
         assert_eq!(root.access, Access::Direct);
         assert_eq!(
             root.path(),
@@ -366,7 +416,9 @@ mod tests {
     fn an_unrelated_user_is_told_to_use_sudo_and_nothing_is_written() {
         let home = tempfile::tempdir().unwrap();
         for node_uid in [0, 1000] {
-            let site = MarkerSite::of_system_node(node(node_uid, home.path()), None, 1001).unwrap();
+            let site =
+                MarkerSite::of_system_node(node(node_uid, home.path()), None, 1001, "disable")
+                    .unwrap();
             assert!(!site.is_disabled().unwrap());
             for (result, subcommand) in [(site.disable(), "disable"), (site.enable(), "enable")] {
                 let err = format!("{:#}", result.unwrap_err());

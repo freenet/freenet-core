@@ -1321,18 +1321,38 @@ fn install_user_service(no_linger: bool) -> Result<()> {
 /// begins with `-`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn system_service_command(exe_path: &Path, subcommand: &str) -> String {
-    let raw = exe_path.to_string_lossy();
-    let needs_quotes = raw.is_empty()
-        || !raw.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':')
-        });
-    let dash_sep = if raw.starts_with('-') { "-- " } else { "" };
-    if needs_quotes {
-        let escaped = raw.replace('\'', "'\\''");
-        format!("sudo {dash_sep}'{escaped}' service {subcommand} --system")
+    system_service_command_in(exe_path, None, subcommand)
+}
+
+/// [`system_service_command`] with `--config-dir`, if one is given.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn system_service_command_in(
+    exe_path: &Path,
+    config_dir: Option<&Path>,
+    subcommand: &str,
+) -> String {
+    let word = |path: &Path| {
+        let raw = path.to_string_lossy();
+        let plain = !raw.is_empty()
+            && raw.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':')
+            });
+        if plain {
+            raw.into_owned()
+        } else {
+            format!("'{}'", raw.replace('\'', "'\\''"))
+        }
+    };
+    let exe = word(exe_path);
+    let dash_sep = if exe_path.to_string_lossy().starts_with('-') {
+        "-- "
     } else {
-        format!("sudo {dash_sep}{raw} service {subcommand} --system")
-    }
+        ""
+    };
+    let config_dir = config_dir
+        .map(|dir| format!(" --config-dir {}", word(dir)))
+        .unwrap_or_default();
+    format!("sudo {dash_sep}{exe}{config_dir} service {subcommand} --system")
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -2160,6 +2180,10 @@ pub(crate) fn system_service_user_account() -> Option<(u32, u32, std::path::Path
 /// Unlike [`system_service_user_account`] this never guesses from `SUDO_USER`,
 /// and it accepts a service that runs as root: acting on the wrong account here
 /// means reporting a node as off while it runs.
+///
+/// It cannot see variables in systemd's own environment (`DefaultEnvironment=`,
+/// `systemctl set-environment`), nor into a wrapper that is itself named
+/// `freenet`.
 #[cfg(target_os = "linux")]
 pub(super) fn system_service_node() -> Result<SystemNode> {
     if let Some(layout) = runit_host() {
@@ -2177,7 +2201,8 @@ pub(super) fn system_service_node() -> Result<SystemNode> {
     let output = std::process::Command::new("systemctl")
         .args(["show", "freenet.service"])
         .args(["-p", "LoadState", "-p", "User", "-p", "Environment"])
-        .args(["-p", "EnvironmentFiles", "-p", "ExecStart"])
+        .args(["-p", "EnvironmentFiles", "-p", "PassEnvironment"])
+        .args(["-p", "ExecStart"])
         .output()
         .context("could not run systemctl to look up the system service")?;
     if !output.status.success() {
@@ -2201,16 +2226,45 @@ fn lookup_node_account(username: &str) -> Option<(u32, u32, std::path::PathBuf)>
     }
 }
 
-/// Text in a node's command line that moves its config directory.
+/// The environment variables a node finds its config directory with.
 #[cfg(target_os = "linux")]
-const MOVES_CONFIG_DIR: &[&str] = &["--config-dir", "CONFIG_DIR=", "XDG_CONFIG_HOME=", " --id"];
+const CONFIG_DIR_VARS: &[&str] = &["HOME", "CONFIG_DIR", "XDG_CONFIG_HOME"];
 
+/// The setting in a node's command line that moves its config directory, if any.
 #[cfg(target_os = "linux")]
 fn moves_config_dir(command: &str) -> Option<&'static str> {
-    MOVES_CONFIG_DIR
-        .iter()
-        .find(|setting| command.contains(**setting))
-        .copied()
+    // `--id` also begins other flags, such as `--identity-handoff-source`.
+    let has_id = command.match_indices("--id").any(|(at, flag)| {
+        !command[at + flag.len()..].starts_with(|c: char| c == '-' || c.is_ascii_alphanumeric())
+    });
+    ["--config-dir", "CONFIG_DIR=", "XDG_CONFIG_HOME="]
+        .into_iter()
+        .find(|setting| command.contains(setting))
+        .or(has_id.then_some("--id"))
+}
+
+/// Why the node started by this `ExecStart=`, as `systemctl show` prints it,
+/// may keep its config somewhere else. Only a direct call of `freenet` with
+/// literal arguments is understood: a wrapper can set anything, and systemd
+/// prints `$VAR` unexpanded.
+#[cfg(target_os = "linux")]
+fn exec_start_moves_config_dir(exec_start: &str) -> Option<String> {
+    let field = |name: &str| {
+        let (_, rest) = exec_start.split_once(name)?;
+        Some(rest.split_once(" ; ")?.0)
+    };
+    let (Some(path), Some(argv)) = (field("{ path="), field(" argv[]=")) else {
+        return Some("an ExecStart= this command cannot read".into());
+    };
+    if let Some(setting) = moves_config_dir(argv) {
+        Some(format!("{setting} in ExecStart="))
+    } else if Path::new(path).file_name() != Some("freenet".as_ref()) {
+        Some(format!("possibly in {path}, which ExecStart= runs"))
+    } else if argv.contains('$') {
+        Some("possibly a variable in ExecStart=".into())
+    } else {
+        None
+    }
 }
 
 /// [`system_service_node`] from the output of `systemctl show`.
@@ -2232,14 +2286,16 @@ fn system_node_from_show(
     // A system unit without `User=` runs as root.
     let mut node = system_node_for(property("User").unwrap_or("root"), lookup)?;
 
-    let command = property("ExecStart").unwrap_or_default();
-    if let Some(setting) = moves_config_dir(command) {
-        node.moved_by = Some(format!("{} in ExecStart=", setting.trim()));
-    } else if command.contains("HOME=") {
-        node.moved_by = Some("HOME= in ExecStart=".into());
-    } else if let Some(file) = property("EnvironmentFiles") {
-        node.moved_by = Some(format!("possibly EnvironmentFile={file}"));
-    }
+    node.moved_by = exec_start_moves_config_dir(property("ExecStart").unwrap_or_default())
+        .or_else(|| {
+            property("EnvironmentFiles").map(|file| format!("possibly EnvironmentFile={file}"))
+        })
+        .or_else(|| {
+            property("PassEnvironment")?
+                .split_whitespace()
+                .find(|name| CONFIG_DIR_VARS.contains(name))
+                .map(|name| format!("possibly PassEnvironment={name}"))
+        });
     let Some(environment) = split_show_environment(property("Environment").unwrap_or_default())
     else {
         node.moved_by = Some("possibly an Environment= setting this command cannot read".into());
@@ -2248,7 +2304,7 @@ fn system_node_from_show(
     for assignment in &environment {
         match assignment.split_once('=') {
             Some(("HOME", home)) if home.starts_with('/') => node.home = home.into(),
-            Some((name @ ("HOME" | "CONFIG_DIR" | "XDG_CONFIG_HOME"), _)) => {
+            Some((name, _)) if CONFIG_DIR_VARS.contains(&name) => {
                 node.moved_by = Some(format!("Environment={name}="));
             }
             _ => {}
@@ -2292,14 +2348,14 @@ fn system_node_from_run_script(
     let mut node = system_node_for(user, lookup)?;
     match super::runit::service_home(script) {
         Some(home) => node.home = home,
-        None => node.moved_by = Some("possibly an edited HOME= in the run script".into()),
+        None => node.moved_by = Some("possibly an edited command in the run script".into()),
     }
-    if let Some(setting) = script
-        .lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .find_map(moves_config_dir)
-    {
-        node.moved_by = Some(format!("{} in the run script", setting.trim()));
+    for line in super::runit::code_lines(script) {
+        if let Some(setting) = moves_config_dir(line) {
+            node.moved_by = Some(format!("{setting} in the run script"));
+        } else if line.contains(" -e ") || line.starts_with(". ") || line.starts_with("source ") {
+            node.moved_by = Some(format!("possibly {line:?} in the run script"));
+        }
     }
     Ok(node)
 }
@@ -2645,7 +2701,10 @@ mod tests {
             ("XHOME=/no", "/home/alice"),
             ("", "/home/alice"),
         ] {
-            let shown = format!("LoadState=loaded\nUser=alice\nEnvironment={environment}\n");
+            let shown = SHOWN.replace(
+                "HOME=/home/alice FREENET_SUPERVISED=1 FREENET_SYSTEMD_FAST_CRASH=1",
+                environment,
+            );
             let node = system_node_from_show(&shown, passwd).unwrap();
             assert_eq!(node.home, Path::new(home), "{environment}");
             assert_eq!(node.moved_by, None, "{environment}");
@@ -2682,29 +2741,49 @@ mod tests {
         }
     }
 
-    /// Anything that moves the node's config directory must be noticed: missing
+    /// Whatever might move the node's config directory must be noticed: missing
     /// it means the marker goes where the node does not look.
     #[test]
     fn system_node_notices_a_moved_config_dir() {
-        for line in [
-            "ExecStart={ path=/f ; argv[]=/f network --config-dir /etc/f ; pid=0 }",
-            "ExecStart={ path=/f ; argv[]=/f network --config-dir=/etc/f ; pid=0 }",
-            "ExecStart={ path=/f ; argv[]=/f --id x network ; pid=0 }",
-            "ExecStart={ path=/bin/env ; argv[]=/bin/env HOME=/x /f network ; pid=0 }",
-            "Environment=FOO=1 CONFIG_DIR=/etc/f",
-            "Environment=XDG_CONFIG_HOME=/etc",
-            "Environment=HOME=relative",
-            r"Environment=$'FOO=a\nb' CONFIG_DIR=/x",
-            "EnvironmentFiles=/etc/default/freenet (ignore_errors=yes)",
+        let exec = |argv: &str| {
+            let path = argv.split(' ').next().unwrap();
+            format!("ExecStart={{ path={path} ; argv[]={argv} ; ignore_errors=no ; pid=0 }}\n")
+        };
+        let plain = exec("/b/freenet network");
+        for lines in [
+            exec("/b/freenet network --config-dir /etc/f"),
+            exec("/b/freenet network --config-dir=/etc/f"),
+            exec("/b/freenet network --id x"),
+            exec("/b/freenet network --id=x"),
+            exec("/bin/env HOME=/x /b/freenet network"),
+            // systemd prints variables unexpanded.
+            exec("/b/freenet network $FREENET_OPTS"),
+            exec("/b/freenet network ${FREENET_OPTS}"),
+            // A wrapper script can do anything.
+            exec("/usr/local/bin/run-freenet"),
+            format!("{plain}Environment=FOO=1 CONFIG_DIR=/etc/f\n"),
+            format!("{plain}Environment=XDG_CONFIG_HOME=/etc\n"),
+            format!("{plain}Environment=HOME=relative\n"),
+            format!("{plain}Environment=$'FOO=a\\nb' CONFIG_DIR=/x\n"),
+            format!("{plain}EnvironmentFiles=/etc/default/freenet (ignore_errors=yes)\n"),
+            format!("{plain}PassEnvironment=LANG CONFIG_DIR\n"),
+            String::new(),
         ] {
-            let shown = format!("LoadState=loaded\nUser=alice\n{line}\n");
+            let shown = format!("LoadState=loaded\nUser=alice\n{lines}");
             let node = system_node_from_show(&shown, passwd).unwrap();
-            assert!(node.moved_by.is_some(), "{line}");
+            assert!(node.moved_by.is_some(), "{lines}");
         }
-        // The drop-in docs/client-api-exposure.md describes moves nothing.
-        let shown = "LoadState=loaded\nUser=alice\nExecStart={ path=/f ; argv[]=/f network --ws-api-address 0.0.0.0 ; pid=0 }\n";
-        let node = system_node_from_show(shown, passwd).unwrap();
-        assert_eq!(node.moved_by, None);
+        // The drop-in docs/client-api-exposure.md describes moves nothing, nor
+        // do flags that merely start like `--id`.
+        for lines in [
+            exec("/b/freenet network --ws-api-address 0.0.0.0"),
+            exec("/b/freenet network --identity-handoff-source /x"),
+            format!("{plain}PassEnvironment=LANG\n"),
+        ] {
+            let shown = format!("LoadState=loaded\nUser=alice\n{lines}");
+            let node = system_node_from_show(&shown, passwd).unwrap();
+            assert_eq!(node.moved_by, None, "{lines}");
+        }
     }
 
     #[test]
@@ -2723,9 +2802,33 @@ mod tests {
             assert_eq!(node.home, Path::new(home));
             assert_eq!(node.moved_by, None);
         }
-        let edited = script("/srv/old").replace(" network\n", " network --config-dir /x\n");
+        let old = script("/srv/old");
+        for edited in [
+            old.replace(" network\n", " network --config-dir /x\n"),
+            old.replace("exec chpst ", "exec chpst -e ./env "),
+            old.replace("cd /\n", "cd /\n. /etc/default/freenet\n"),
+            old.replace("/bin/freenet'", "/bin/run-node'"),
+            // Two commands: which one runs is not for a text search to say.
+            format!("{old}{old}"),
+        ] {
+            assert_ne!(edited, old);
+            let node = system_node_from_run_script("alice", &edited, passwd).unwrap();
+            assert!(node.moved_by.is_some(), "{edited}");
+        }
+        // The old command kept as a comment above an edited one.
+        let exec = &old[old.find("exec chpst").unwrap()..];
+        let commented = exec
+            .lines()
+            .fold(String::new(), |all, l| all + "# " + l + "\n");
+        let edited = old.replace(
+            exec,
+            &format!("{commented}{}", exec.replace("/srv/old", "/srv/new")),
+        );
         let node = system_node_from_run_script("alice", &edited, passwd).unwrap();
-        assert!(node.moved_by.is_some());
+        assert_eq!(
+            (node.home.as_path(), node.moved_by),
+            (Path::new("/srv/new"), None)
+        );
         let node = system_node_from_run_script("alice", "exec freenet network\n", passwd).unwrap();
         assert!(node.moved_by.is_some(), "an unreadable HOME is not a guess");
     }

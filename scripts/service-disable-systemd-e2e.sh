@@ -107,6 +107,22 @@ cli --config-dir "$MOVED" service disable --system
 [ "$rc" -eq 0 ] || fail "disable with --config-dir exited $rc"
 check_owner "$MOVED/daemon-disabled"
 wait_parked "$before" || fail "the node is not parked after disable with --config-dir"
+grep -qF -- "--config-dir $MOVED service enable --system" <<<"$out" || fail "disable suggests an enable command without the directory"
+cli --config-dir "$MOVED" service enable --system
+[ "$rc" -eq 0 ] || fail "enable with --config-dir exited $rc"
+[ ! -e "$MOVED/daemon-disabled" ] || fail "enable with --config-dir left the marker"
+wait_up || fail "the node did not come back after enable with --config-dir"
+
+log "The same through a variable"
+# shellcheck disable=SC2016  # systemd expands it, not this shell
+printf '[Service]\nEnvironment="FREENET_OPTS=--config-dir %s"\nExecStart=\nExecStart=%s network $FREENET_OPTS\n' "$MOVED" "$BIN" >"$DROPIN"
+systemctl daemon-reload
+cli service disable --system
+[ "$rc" -ne 0 ] || fail "disable succeeded although a variable moves the node's directory"
+[ ! -e "$MARKER" ] || fail "disable wrote a marker the node does not read"
+cli --config-dir /srv/freenet-typo service disable --system
+[ "$rc" -ne 0 ] || fail "disable succeeded for a directory that does not exist"
+[ ! -e /srv/freenet-typo ] || fail "disable created a mistyped directory"
 
 if [ "$FAILED" -ne 0 ]; then
     systemctl status freenet --no-pager || true

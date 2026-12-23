@@ -244,11 +244,12 @@ impl ServiceCommand {
     /// one (see [`disable_marker`]).
     #[cfg(target_os = "linux")]
     fn system_marker_site(&self, named_dir: Option<&Path>) -> Option<Result<MarkerSite>> {
-        let (ServiceCommand::Status { system }
-        | ServiceCommand::Disable { system }
-        | ServiceCommand::Enable { system }) = self
-        else {
-            return None;
+        #[allow(clippy::wildcard_enum_match_arm)] // no other command has a marker
+        let (system, subcommand) = match self {
+            ServiceCommand::Status { system } => (system, "status"),
+            ServiceCommand::Disable { system } => (system, "disable"),
+            ServiceCommand::Enable { system } => (system, "enable"),
+            _ => return None,
         };
         // SAFETY: `geteuid(2)` is always safe and touches no memory.
         let euid = unsafe { libc::geteuid() };
@@ -256,6 +257,7 @@ impl ServiceCommand {
             linux::use_system_mode(*system),
             named_dir,
             euid,
+            subcommand,
             linux::system_service_node,
         )
     }

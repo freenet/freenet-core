@@ -191,12 +191,25 @@ fn parse_service_user(run_script: &str) -> Option<String> {
     (!user.is_empty() && !user.contains('\'')).then(|| user.to_string())
 }
 
-/// The `HOME` `generate_run_script` wrote into `run_script`, if it is still
-/// there in that form.
+/// The lines of a run script, trimmed, without its comments.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn code_lines(run_script: &str) -> impl Iterator<Item = &str> {
+    run_script
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+}
+
+/// The `HOME` `generate_run_script` wrote into `run_script`, if the command
+/// that starts the node is still there in that form, once.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn service_home(run_script: &str) -> Option<PathBuf> {
-    let (_, rest) = run_script.split_once(" env HOME='")?;
-    let (home, _) = rest.split_once("' USER=")?;
+    let code = code_lines(run_script).collect::<Vec<_>>().join("\n");
+    let (_, rest) = code.split_once(" env HOME='")?;
+    let (home, rest) = rest.split_once("' USER=")?;
+    if rest.contains(" env HOME=") || !rest.contains("/freenet' network") {
+        return None;
+    }
     home.starts_with('/')
         .then(|| PathBuf::from(home.replace(r"'\''", "'")))
 }
