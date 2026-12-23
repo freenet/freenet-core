@@ -191,6 +191,16 @@ fn parse_service_user(run_script: &str) -> Option<String> {
     (!user.is_empty() && !user.contains('\'')).then(|| user.to_string())
 }
 
+/// The `HOME` `generate_run_script` wrote into `run_script`, if it is still
+/// there in that form.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn service_home(run_script: &str) -> Option<PathBuf> {
+    let (_, rest) = run_script.split_once(" env HOME='")?;
+    let (home, _) = rest.split_once("' USER=")?;
+    home.starts_with('/')
+        .then(|| PathBuf::from(home.replace(r"'\''", "'")))
+}
+
 const FINISH_TEMPLATE: &str = r#"#!/bin/sh
 # Runs after every exit of ./run and before runsv restarts it (runsv(8)):
 #   $1 = exit code of ./run, or -1 if a signal killed it
@@ -759,7 +769,7 @@ const WAITS: Waits = Waits {
     start: 2 * 10,
 };
 
-fn require_installed(layout: &RunitLayout) -> Result<()> {
+pub(crate) fn require_installed(layout: &RunitLayout) -> Result<()> {
     if layout.installed() {
         return Ok(());
     }

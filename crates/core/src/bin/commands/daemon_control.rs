@@ -84,9 +84,13 @@ mod tests {
         assert!(is_daemon_disabled(&config_dir));
         assert!(disabled_marker_path(&config_dir).exists());
 
-        // Disabling again is idempotent and reports already-disabled.
+        // Disabling again is idempotent, reports already-disabled, and leaves
+        // the marker alone: it may belong to another user.
+        std::fs::write(disabled_marker_path(&config_dir), "mine").unwrap();
         let already = write_disabled_marker(&config_dir).unwrap();
         assert!(already, "second disable must report already-disabled");
+        let body = std::fs::read_to_string(disabled_marker_path(&config_dir)).unwrap();
+        assert_eq!(body, "mine");
         assert!(is_daemon_disabled(&config_dir));
 
         // Enabling removes the marker and reports it was present.

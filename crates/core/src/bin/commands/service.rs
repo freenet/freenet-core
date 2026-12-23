@@ -192,10 +192,10 @@ impl ServiceCommand {
         git_commit: &str,
         git_dirty: &str,
         build_timestamp: &str,
-        explicit_config_dir: bool,
+        named_config_dir: Option<PathBuf>,
         build_config_dirs: impl FnOnce() -> Result<Arc<ConfigPaths>>,
     ) -> Result<()> {
-        let system_marker = self.system_marker_site(explicit_config_dir);
+        let system_marker = self.system_marker_site(named_config_dir.as_deref());
         // Not for the system service: root's own directories have no part in
         // it, and building them would create them.
         let config_dirs = if self.needs_config_paths() && system_marker.is_none() {
@@ -243,7 +243,7 @@ impl ServiceCommand {
     /// The marker of the system-wide service, if this is a command that acts on
     /// one (see [`disable_marker`]).
     #[cfg(target_os = "linux")]
-    fn system_marker_site(&self, explicit_config_dir: bool) -> Option<Result<MarkerSite>> {
+    fn system_marker_site(&self, named_dir: Option<&Path>) -> Option<Result<MarkerSite>> {
         let (ServiceCommand::Status { system }
         | ServiceCommand::Disable { system }
         | ServiceCommand::Enable { system }) = self
@@ -254,7 +254,7 @@ impl ServiceCommand {
         let euid = unsafe { libc::geteuid() };
         disable_marker::system_marker_site(
             linux::use_system_mode(*system),
-            explicit_config_dir,
+            named_dir,
             euid,
             linux::system_service_node,
         )
@@ -262,7 +262,7 @@ impl ServiceCommand {
 
     /// Only Linux has services that run as another account.
     #[cfg(not(target_os = "linux"))]
-    fn system_marker_site(&self, _explicit_config_dir: bool) -> Option<Result<MarkerSite>> {
+    fn system_marker_site(&self, _named_dir: Option<&Path>) -> Option<Result<MarkerSite>> {
         None
     }
 }
@@ -541,7 +541,8 @@ fn disable_daemon(system: bool, marker: &MarkerSite) -> Result<()> {
     } else {
         println!(
             "Freenet background daemon disabled. It will stay stopped across restarts and \
-             reboots until you run `freenet service enable`."
+             reboots until you run `{}`.",
+            marker.enable_command()
         );
     }
     println!("Marker: {}", marker.path().display());
@@ -612,7 +613,7 @@ fn service_status_reporting(system: bool, marker: Result<MarkerSite>) -> Result<
     if let Ok(Some(marker)) = disabled {
         println!("Freenet background daemon: DISABLED (via `freenet service disable`).");
         println!("The node stays idle and will not join the network until you re-enable it:");
-        println!("    freenet service enable");
+        println!("    {}", marker.enable_command());
         println!("Marker: {}", marker.path().display());
         println!();
     }

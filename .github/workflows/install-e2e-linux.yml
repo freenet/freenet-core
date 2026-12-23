@@ -19,6 +19,10 @@ name: Install E2E (Linux without systemd)
 # The Void job installs the runit service with a freenet binary built from
 # this checkout, so a PR that changes the service code tests its own code.
 #
+# One job does need systemd, the runner's own: service-disable-systemd-e2e runs
+# `freenet service disable --system` against a system service. It is here to
+# share the built binary and the path filter.
+#
 # When OpenRC service support lands (#5125 phase 2), the Alpine job should run
 # the service instead of the hand-run loop.
 
@@ -41,6 +45,7 @@ on:
     paths:
       - ".github/workflows/install-e2e-linux.yml"
       - "scripts/install-e2e-linux.sh"
+      - "scripts/service-disable-systemd-e2e.sh"
       - "scripts/install.sh"
       - "scripts/uninstall.sh"
       - "crates/core/src/bin/commands/service.rs"
@@ -97,6 +102,26 @@ jobs:
           FREENET_E2E_OLD_VERSION: ${{ inputs.old_version }}
           FREENET_E2E_BINARY: ${{ runner.temp }}/freenet-bin/freenet
         run: scripts/install-e2e-linux.sh void
+
+  service-disable-systemd-e2e:
+    name: service disable --system (systemd)
+    needs: build-freenet
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: freenet-linux-debug
+          path: ${{ runner.temp }}/freenet-bin
+      - name: Disable and enable a system service
+        env:
+          FREENET_E2E_VERSION: ${{ inputs.new_version }}
+        run: |
+          # Root and the service account both run it.
+          sudo install -m 0755 "$RUNNER_TEMP/freenet-bin/freenet" /usr/local/bin/freenet-under-test
+          sudo --preserve-env=GITHUB_ACTIONS,FREENET_E2E_VERSION \
+            scripts/service-disable-systemd-e2e.sh /usr/local/bin/freenet-under-test
 
   loop-install-e2e:
     name: install.sh on ${{ matrix.distro }} (hand-run loop)
