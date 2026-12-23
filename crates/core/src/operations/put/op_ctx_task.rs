@@ -185,6 +185,51 @@ async fn run_client_put(
     deliver_outcome(&op_manager, client_tx, outcome);
 }
 
+/// Drive the PUT of a contract that one of this node's delegates created and
+/// this node has already stored (#6409): the same driver as a client's PUT, with
+/// no client to answer, so a failure is logged.
+///
+/// The related-contract map is empty because a networked node resolves related
+/// state itself and ignores the caller's map.
+pub(super) async fn run_delegate_put(
+    op_manager: &Arc<OpManager>,
+    contract: ContractContainer,
+    value: WrappedState,
+) {
+    let key = contract.key();
+    let tx = Transaction::new::<PutMsg>();
+    let inflight_put_guard = op_manager.track_inflight_put(*key.id());
+    let outcome = drive_client_put(
+        op_manager.clone(),
+        tx,
+        contract,
+        RelatedContracts::default(),
+        value,
+        op_manager.ring.max_hops_to_live,
+        false,
+        false,
+        Some(inflight_put_guard),
+    )
+    .await;
+    // The counterpart of the count in `deliver_outcome`, which this path skips.
+    crate::node::network_status::record_op_result(
+        crate::node::network_status::OpType::Put,
+        classify_put_outcome_for_op_stats(&outcome),
+    );
+    match outcome {
+        DriverOutcome::Publish(Ok(_)) => {
+            tracing::debug!(%tx, contract = %key, "Published a contract a delegate PUT");
+        }
+        DriverOutcome::Publish(Err(err)) => {
+            tracing::warn!(%tx, contract = %key, error = %err, "Failed to publish a contract a delegate PUT");
+        }
+        DriverOutcome::InfrastructureError(err) => {
+            op_manager.completed(tx);
+            tracing::warn!(%tx, contract = %key, error = %err, "Failed to publish a contract a delegate PUT");
+        }
+    }
+}
+
 /// What this node's own clients were told for their PUTs, per contract, for the
 /// simulation tests (the simulated client's own response is discarded). Keyed by
 /// contract, so a test reads only its own contract's results and another test

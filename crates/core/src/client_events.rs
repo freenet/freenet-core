@@ -1682,7 +1682,7 @@ async fn process_open_request(
                         // hosted copy to route a whole GET through the network.
                         let has_local_interest = full_key
                             .as_ref()
-                            .map(|k| op_manager.interest_manager.has_local_interest(k))
+                            .map(|k| op_manager.has_local_interest_or_pending_put(k))
                             .unwrap_or(false);
 
                         // Return local cache if we have valid state AND any of:
