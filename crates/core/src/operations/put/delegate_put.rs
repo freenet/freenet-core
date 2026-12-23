@@ -12,7 +12,8 @@
 //! does not hear of a later failure, so a publish that fails, for instance
 //! because the node is offline, goes back to waiting and is tried again after
 //! [`RETRY_BACKOFF`], up to [`MAX_TURNS`] turns. A PUT of the same contract ends
-//! that wait at once. The queue is in memory, so a restart drops what waits in it.
+//! that wait at once and renews its turns. A node that has not joined the network
+//! uses up no turns, and waits up to [`MAX_JOIN_WAIT`]. The queue is in memory, so a restart drops what waits in it.
 //!
 //! Because the delegate is answered first, it or an app may UPDATE the contract
 //! while the publish runs. A contract that rejects older states then rejects
@@ -36,6 +37,7 @@ use freenet_stdlib::prelude::{
 };
 use parking_lot::Mutex;
 use tokio::sync::{Notify, Semaphore};
+use tokio::time::Instant;
 
 use crate::config::{GlobalExecutor, GlobalRng};
 use crate::contract::{ContractHandlerEvent, Priority, StoreResponse};
@@ -65,6 +67,10 @@ const MAX_ATTEMPTS: usize = 3;
 /// Turns a publish may take before it is given up: about 8 minutes of waiting,
 /// besides the turns themselves. Those before this node has joined do not count.
 const MAX_TURNS: u32 = 6;
+
+/// How long a publish waits for this node to join the network. It ends, so that
+/// `is_pending` does not keep a contract from eviction for ever.
+const MAX_JOIN_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Wait between those turns, varied by up to a fifth either way.
 const RETRY_BACKOFF: ExponentialBackoff =
@@ -282,6 +288,7 @@ pub(crate) fn start_delegate_put(
 /// that fails.
 async fn take_turns(op_manager: Arc<OpManager>, mut ticket: Ticket, key: ContractKey) {
     let mut failed_turns = 0;
+    let mut unjoined_since = None;
     loop {
         // The delegate's own share first, so that a delegate waiting for it
         // takes none of the node's. Neither semaphore is ever closed.
@@ -300,6 +307,7 @@ async fn take_turns(op_manager: Arc<OpManager>, mut ticket: Ticket, key: Contrac
         };
         if ticket.start() {
             failed_turns = 0;
+            unjoined_since = None;
         }
         let turn =
             crate::node::with_client_op_drain(guard.drain_handle(), publish(&op_manager, key))
@@ -308,7 +316,16 @@ async fn take_turns(op_manager: Arc<OpManager>, mut ticket: Ticket, key: Contrac
         match turn {
             Turn::Finished => return,
             Turn::Failed => failed_turns += 1,
-            Turn::NotJoined => {}
+            Turn::NotJoined => {
+                let since = *unjoined_since.get_or_insert_with(|| {
+                    tracing::info!(contract = %key, "A contract a delegate PUT will be published once this node has joined");
+                    Instant::now()
+                });
+                if since.elapsed() >= MAX_JOIN_WAIT {
+                    tracing::warn!(contract = %key, "Giving up on publishing a contract a delegate PUT: this node has not joined");
+                    return;
+                }
+            }
         }
         if failed_turns == MAX_TURNS {
             tracing::warn!(contract = %key, "Giving up on publishing a contract a delegate PUT");
@@ -738,9 +755,10 @@ mod publish_tests {
         assert!(!node.is_pending());
     }
 
-    /// Whenever it comes, a PUT gets as many turns as the first one had.
+    /// A PUT gets as many turns as the first one had, also when it comes after the
+    /// wait between turns has ended, while the publish queues for its next turn.
     ///
-    /// FALSIFY: do not reset `failed_turns` in `take_turns`.
+    /// FALSIFY: reset `failed_turns` only when `retry_now` ends the wait.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_put_of_a_failing_contract_renews_its_turns() {
         let node = node("d6409-renew", false, |_, tx, _, _| reject(tx)).await;
@@ -749,7 +767,11 @@ mod publish_tests {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         settle().await;
+        let running = node.op_manager.delegate_puts.running.clone();
+        let all = running.try_acquire_many_owned(MAX_RUNNING as u32).unwrap();
+        tokio::time::sleep(RETRY_BACKOFF.max() * 2).await;
         node.put().unwrap();
+        drop(all);
         node.finish().await;
         assert_eq!(node.sent().len(), 2 * MAX_TURNS as usize - 1);
     }
@@ -792,6 +814,12 @@ mod publish_tests {
         node.op_manager.peer_ready.store(true, Ordering::SeqCst);
         node.finish().await;
         assert_eq!(node.sent(), vec![Some(state(1))]);
+
+        node.op_manager.peer_ready.store(false, Ordering::SeqCst);
+        node.put().unwrap();
+        tokio::time::sleep(MAX_JOIN_WAIT + RETRY_BACKOFF.max()).await;
+        assert!(!node.is_pending(), "it does not wait for ever");
+        assert_eq!(node.sent().len(), 1);
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

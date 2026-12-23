@@ -209,8 +209,8 @@ impl PutCaller {
 
     /// Whether a contract stored on this node counts as a success when no other
     /// node confirmed it (`exhausted_attempt_is_local_success`). Not for a
-    /// delegate's: another try is the only way it reaches a node that missed it,
-    /// and costs little if one has it, as that try asks first.
+    /// delegate's: another try is the only way it reaches a node that missed it. If
+    /// one has it, that try usually finds out by asking first and sends little.
     fn accepts_unconfirmed(self) -> bool {
         self == Self::Client
     }
@@ -219,7 +219,9 @@ impl PutCaller {
 /// Drive the PUT of a contract that one of this node's delegates created and
 /// this node has already stored (#6409): the same driver as a client's PUT, with
 /// no client to answer, so a failure is logged. Returns whether it succeeded. That
-/// another node may have the contract, but did not say so, is a failure.
+/// another node may have the contract, but did not say so, is a failure. As for a
+/// client, it is a success when there was no node to send it to, because this one is
+/// closest to the key or is a gateway without peers.
 ///
 /// The related-contract map is empty because a networked node resolves related
 /// state itself and ignores the caller's map.

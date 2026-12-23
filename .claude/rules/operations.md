@@ -415,8 +415,9 @@ Each undelivered attempt raises the advancement cap by one, up to
 ambiguous and never raises the cap (#5458). A `Stored { hop_count: 0 }` or
 `LocalCompletion` after an undelivered attempt means no peer was left, and
 fails the PUT. When the attempts run out, a non-streaming PUT gets an error; a
-streaming PUT ends as `exhausted_attempt_is_local_success` decides, which is
-never a success when the last attempt was undelivered. A relay further along
+client's streaming PUT ends as `exhausted_attempt_is_local_success` decides,
+which is never a success when the last attempt was undelivered. A delegate's
+(`PutCaller::Delegate`, #6409) ends as a failure, which `delegate_put` retries. A relay further along
 that stored and then hears the cause from its next hop reports success
 upstream (it holds a copy), and an overload reply labels no route failure.
 The chain's end answers the same way (`PUT_RELATED_UNAVAILABLE_CAUSE`, handled
