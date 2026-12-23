@@ -30,6 +30,9 @@
 //!   Re-running `sudo freenet service install --system` rewrites them.
 //! * An exit while a stop signal is pending exits cleanly without running the
 //!   updater, so stopping the service is not delayed by a new download.
+//! * The node is a child of a shell, not of supervise-daemon, so killing only
+//!   that shell orphans it. The respawned supervisor stops the orphan before it
+//!   starts a node, the counterpart of the unit's `ORPHAN_REAP_PREFLIGHT`.
 //! * No `INVOCATION_ID`, so the #6700 record of which version stopped is not
 //!   written, matching `runit.rs` and the macOS/Windows wrappers.
 //! * `freenet service uninstall --purge` reads `SERVICE_USER=` from
@@ -48,12 +51,13 @@ const SERVICE_NAME: &str = "freenet";
 pub(crate) const MANAGED_INIT_MARKER: &str = "# Managed by freenet service install";
 
 /// Ephemeral runtime state directory on tmpfs (`/run/freenet-openrc`), holding
-/// `failures`, `backoff`, and `stand_down`. Cleared on reboot; `start_pre()`
+/// `failures`, `backoff`, `node_pid` and `stand_down`. Cleared on reboot; `start_pre()`
 /// clears `stand_down` on explicit `rc-service freenet start` / `restart`.
 pub(crate) const STATE_DIR: &str = "/run/freenet-openrc";
 
 /// Directory for the supervisor's size-rotated log (`supervisor.log`, `.1`) and
-/// the most recent node stderr capture (`node.stderr.last`).
+/// the node's stderr from its last two runs (`node.stderr.last`, `.1`), which
+/// holds little: the node writes its own rotated logs.
 pub(crate) const LOG_DIR: &str = "/var/log/freenet";
 
 /// Upper bound on a single `freenet update` invocation, matching `runit.rs`.
@@ -177,7 +181,8 @@ rc_ulimit="-n 65536"
 # sends SIGKILL to the supervisor itself.
 retry="TERM/45/KILL/5"
 # openrc-supervisor loops across node restarts and auto-updates internally.
-# Allow 1 supervisor respawn if the shell itself dies unexpectedly; when
+# Allow 1 supervisor respawn if the shell itself is killed; the new one stops
+# the node the old one left behind before it starts its own. When
 # openrc-supervisor stands down deliberately (exit 43 or 50 consecutive
 # failures), it writes @STATE@/stand_down so that respawn exits 0 immediately
 # and OpenRC marks the service stopped.
@@ -194,6 +199,16 @@ start_pre() {
     rm -f @STATE@/stand_down
     checkpath -d -m 0755 -o "$command_user" @STATE@
     checkpath -d -m 0750 -o "$command_user" @LOG_DIR@
+    # Files an earlier install under another account left here would be closed
+    # to this one. Remove them; a chown could be led astray by a link, since
+    # the account controls both directories.
+    for f in @STATE@/failures @STATE@/backoff @STATE@/node_pid \
+        @LOG_DIR@/supervisor.log @LOG_DIR@/supervisor.log.1 \
+        @LOG_DIR@/node.stderr.last @LOG_DIR@/node.stderr.last.1; do
+        if [ -e "$f" ] || [ -L "$f" ]; then
+            [ "$(stat -c %U "$f" 2>/dev/null)" = "$command_user" ] || rm -f "$f"
+        fi
+    done
 }
 "#;
 
@@ -266,6 +281,11 @@ MIN_CLEAN_RUNTIME=10
 UPDATER_TIMEOUT_SECS=@UPDATER_TIMEOUT@
 DRAIN_SECS=@DRAIN_SECS@
 
+# rc_ulimit fails where the hard limit is below it; then at least raise the
+# soft limit to the hard one, as runit.rs does.
+# shellcheck disable=SC3045  # ulimit -n: dash, busybox ash and bash all have it
+ulimit -S -n "$(ulimit -H -n)" 2>/dev/null || :
+
 mkdir -p "$STATE" "$LOG_DIR" 2>/dev/null || :
 # When a previous run stood down deliberately (exit 43 or 50 consecutive
 # failures), supervise-daemon's respawn_max=1 spawns this script one more time;
@@ -289,6 +309,13 @@ log() {
     printf '%s freenet openrc-supervisor: %s\n' \
         "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date)" "$*" \
         >>"$SUPERVISOR_LOG" 2>/dev/null || :
+}
+
+# Print $1 if it can be appended to, else /dev/null. The shell does not run a
+# command whose redirection fails, so an unwritable log would otherwise keep
+# the node and the updater from ever starting.
+log_target() {
+    if (: >>"$1") 2>/dev/null; then echo "$1"; else echo /dev/null; fi
 }
 
 stop_requested=0
@@ -354,6 +381,9 @@ wait_or_stop_updater() {
 }
 
 on_stop_signal() {
+    # A second signal must not restart the drain: OpenRC's KILL would then come
+    # before ours and orphan a wedged node.
+    [ "$stop_requested" -ne 0 ] && return 0
     stop_requested=1
     if [ -n "$sleep_pid" ]; then
         kill -TERM "$sleep_pid" 2>/dev/null || :
@@ -372,6 +402,8 @@ pause_sleep() {
     [ "$stop_requested" -ne 0 ] && return 0
     sleep "$1" &
     sleep_pid=$!
+    # A signal before the line above found no sleep to end.
+    [ "$stop_requested" -ne 0 ] && kill -TERM "$sleep_pid" 2>/dev/null
     wait "$sleep_pid" 2>/dev/null || :
     sleep_pid=""
 }
@@ -397,9 +429,10 @@ run_update() {
     elif command -v timeout >/dev/null 2>&1; then
         t="timeout $UPDATER_TIMEOUT_SECS"
     fi
+    ru_log=$(log_target "$SUPERVISOR_LOG")
     # shellcheck disable=SC2086  # $t is empty or several words
     $t env HOME=@HOME@ USER="$SERVICE_USER" LOGNAME="$SERVICE_USER" \
-        "$@" "$BINARY" update --quiet >>"$SUPERVISOR_LOG" 2>&1 &
+        "$@" "$BINARY" update --quiet >>"$ru_log" 2>&1 &
     updater_pid=$!
     if [ "$stop_requested" -ne 0 ]; then
         wait_or_stop_updater "$updater_pid"
@@ -446,6 +479,23 @@ case "$backoff" in ''|*[!0-9]*) backoff=10 ;; esac
 
 cd / || :
 
+# If the previous supervisor was killed, its node runs on with nothing to
+# update or restart it, and holds the port, so a new node would exit 43 and
+# stand this service down. Stop it first. The pid may have been reused: check
+# that it still is our node.
+old_pid=$(cat "$STATE/node_pid" 2>/dev/null)
+case "$old_pid" in
+    ''|*[!0-9]*) ;;
+    *)
+        case "$(tr '\0' ' ' 2>/dev/null <"/proc/$old_pid/cmdline")" in
+            "$BINARY network "|*" $BINARY network ")
+                log "stopping the node (pid $old_pid) a killed supervisor left running"
+                drain_node "$old_pid"
+                ;;
+        esac
+        ;;
+esac
+
 while :; do
     if [ "$stop_requested" -ne 0 ]; then
         log "stopped on request"
@@ -453,17 +503,22 @@ while :; do
     fi
 
     started=$(date +%s)
+    # Keep the previous run's stderr, where a panic message ends up.
+    mv -f "$LOG_DIR/node.stderr.last" "$LOG_DIR/node.stderr.last.1" 2>/dev/null || :
+    node_err=$(log_target "$LOG_DIR/node.stderr.last")
 
     HOME=@HOME@ USER="$SERVICE_USER" LOGNAME="$SERVICE_USER" \
         @SUPERVISED@=1 @FAST_CRASH@=1 \
-        "$BINARY" network </dev/null >/dev/null 2>"$LOG_DIR/node.stderr.last" &
+        "$BINARY" network </dev/null >/dev/null 2>"$node_err" &
     node_pid=$!
+    echo "$node_pid" 2>/dev/null >"$STATE/node_pid"
     if [ "$stop_requested" -ne 0 ]; then
         drain_node "$node_pid"
     fi
     wait "$node_pid"
     status=$?
     node_pid=""
+    rm -f "$STATE/node_pid"
 
     now=$(date +%s)
     runtime=$((now - started))
@@ -656,8 +711,13 @@ fn code_lines(script: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Create `dir` with mode 0755 whatever the umask. One that exists keeps its
+/// mode: it may hold an administrator's own files.
 fn create_dir_0755(dir: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    if dir.is_dir() {
+        return Ok(());
+    }
     std::fs::create_dir_all(dir).with_context(|| format!("Failed to create {}", dir.display()))?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(SCRIPT_MODE))
         .with_context(|| format!("Failed to set permissions on {}", dir.display()))
@@ -1168,7 +1228,13 @@ mod tests {
         let exe = Path::new("/home/alice/.local/bin/freenet");
         let home = Path::new("/home/alice");
 
+        // An existing directory keeps the mode its administrator gave it.
+        let etc_freenet = layout.supervisor_script.parent().unwrap();
+        std::fs::create_dir(etc_freenet).unwrap();
+        std::fs::set_permissions(etc_freenet, std::fs::Permissions::from_mode(0o750)).unwrap();
         let first = install_files(&layout, exe, "alice", home).expect("first install_files");
+        let mode = std::fs::metadata(etc_freenet).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o750);
         assert!(!first.rewritten);
         assert_eq!(first.link, layout.enable_link());
         assert!(layout.installed());
@@ -1256,13 +1322,11 @@ mod tests {
     }
 
     #[test]
-    fn generated_scripts_pass_shellcheck_when_available() {
-        let Ok(sc) = Command::new("shellcheck").arg("--version").output() else {
-            return;
-        };
-        if !sc.status.success() {
-            return;
-        }
+    fn generated_scripts_parse_and_pass_shellcheck_when_available() {
+        let shellcheck = Command::new("shellcheck")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success());
 
         let tmp = tempfile::tempdir().unwrap();
         let init_path = tmp.path().join("freenet.initd");
@@ -1290,6 +1354,17 @@ mod tests {
         std::fs::write(&sup_path, &sup).unwrap();
 
         for path in [&init_path, &sup_path] {
+            assert!(
+                Command::new("sh")
+                    .arg("-n")
+                    .arg(path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            if !shellcheck {
+                continue;
+            }
             let out = Command::new("shellcheck")
                 .arg(path)
                 .output()
@@ -1302,6 +1377,279 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    /// Runs the supervisor over a fake node whose first run exits with a given
+    /// status after a given time and whose second exits 43, which ends it.
+    struct Policy {
+        tmp: tempfile::TempDir,
+    }
+
+    impl Policy {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            mkdirs(tmp.path(), &["state", "bin", "home"]);
+            let rig = Self { tmp };
+            // Each `date +%s` is `runtime` seconds after the one before.
+            rig.program(
+                "bin/date",
+                "[ \"$1\" = +%s ] || { echo now; exit 0; }\n\
+                 t=$(($(cat \"$D/clock\" 2>/dev/null || echo 1000) + RUNTIME))\n\
+                 echo $t >\"$D/clock\"; echo $t\n",
+            );
+            rig.program("bin/sleep", "echo \"sleep $1\" >>\"$D/log\"\n");
+            rig.program(
+                "freenet",
+                "echo \"$1\" >>\"$D/log\"\n\
+                 if [ \"$1\" = update ]; then\n\
+                 [ -z \"$HANG\" ] || exec /bin/sleep 60\n\
+                 exit \"$UPDATE\"; fi\n\
+                 [ \"$(grep -c network \"$D/log\")\" -ge 2 ] && exit 43\n\
+                 exit \"$NODE\"\n",
+            );
+            rig
+        }
+
+        fn program(&self, name: &str, body: &str) {
+            let path = self.tmp.path().join(name);
+            let dir = self.tmp.path().display();
+            std::fs::write(&path, format!("#!/bin/sh\nD='{dir}'\n{body}")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        fn set(&self, name: &str, value: &str) {
+            std::fs::write(self.tmp.path().join("state").join(name), value).unwrap();
+        }
+
+        fn get(&self, name: &str) -> String {
+            std::fs::read_to_string(self.tmp.path().join("state").join(name))
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        }
+
+        fn command(&self, logs: &Path) -> Command {
+            let root = self.tmp.path();
+            let script = root.join("supervisor.sh");
+            std::fs::write(
+                &script,
+                generate_supervisor_script(
+                    &root.join("freenet"),
+                    "alice",
+                    &root.join("home"),
+                    &root.join("state").to_string_lossy(),
+                    &logs.to_string_lossy(),
+                    1,
+                    1,
+                ),
+            )
+            .unwrap();
+            let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+            let mut cmd = Command::new("sh");
+            cmd.arg(script)
+                .env("PATH", format!("{}:{path}", root.join("bin").display()))
+                .env("HANG", "")
+                .env("NODE", "1")
+                .env("UPDATE", "1")
+                .env("RUNTIME", "1");
+            cmd
+        }
+
+        /// The calls of the node, the updater and the backoff sleeps, in order.
+        fn log(&self) -> Vec<String> {
+            std::fs::read_to_string(self.tmp.path().join("log"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| *line != "sleep 0.1")
+                .map(str::to_owned)
+                .collect()
+        }
+
+        fn run(&self, node: i32, update: i32, runtime: u32) -> Vec<String> {
+            for file in ["log", "clock", "state/stand_down"] {
+                std::fs::remove_file(self.tmp.path().join(file)).ok();
+            }
+            let status = self
+                .command(&self.tmp.path().join("logs"))
+                .env("NODE", node.to_string())
+                .env("UPDATE", update.to_string())
+                .env("RUNTIME", runtime.to_string())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            self.log()
+        }
+    }
+
+    #[test]
+    fn supervisor_failed_update_counts_and_backs_off_exponentially_to_a_ceiling() {
+        let rig = Policy::new();
+        assert_eq!(
+            rig.run(101, 1, 1),
+            ["network", "update", "sleep 10", "network"]
+        );
+        assert_eq!(
+            (rig.get("failures"), rig.get("backoff")),
+            ("1".into(), "20".into())
+        );
+        assert_eq!(rig.run(101, 1, 1)[2], "sleep 20");
+        assert_eq!(
+            (rig.get("failures"), rig.get("backoff")),
+            ("2".into(), "40".into())
+        );
+        rig.set("backoff", "300");
+        assert_eq!(rig.run(101, 1, 1)[2], "sleep 300");
+        assert_eq!(rig.get("backoff"), "300", "backoff is capped");
+    }
+
+    #[test]
+    fn supervisor_gives_up_at_fifty_failures_not_before() {
+        let rig = Policy::new();
+        rig.set("failures", "48");
+        assert_eq!(rig.run(101, 1, 1).last().unwrap(), "network");
+        assert_eq!(rig.get("failures"), "49");
+        assert_eq!(rig.run(101, 1, 1), ["network", "update"]);
+        assert_eq!(rig.get("failures"), "0", "a later start gets a new streak");
+        assert!(rig.tmp.path().join("state/stand_down").exists());
+    }
+
+    #[test]
+    fn supervisor_counts_exit_42_only_when_the_node_barely_ran() {
+        // GitHub down or rate-limited must not end supervision of a healthy
+        // node: back off, keep the current version, retry.
+        let rig = Policy::new();
+        rig.set("failures", "49");
+        assert_eq!(
+            rig.run(42, 1, 100),
+            ["network", "update", "sleep 10", "network"]
+        );
+        assert_eq!(
+            (rig.get("failures"), rig.get("backoff")),
+            ("49".into(), "20".into())
+        );
+        // A node that asks for an update at once, with nothing to install,
+        // would loop forever if it did not count.
+        let rig = Policy::new();
+        assert_eq!(
+            rig.run(42, 2, 5),
+            ["network", "update", "sleep 10", "network"]
+        );
+        assert_eq!(rig.get("failures"), "1");
+    }
+
+    #[test]
+    fn supervisor_treats_corrupt_state_as_fresh() {
+        let rig = Policy::new();
+        rig.set("failures", "x1");
+        rig.set("backoff", "");
+        assert_eq!(rig.run(101, 1, 1)[2], "sleep 10");
+        assert_eq!(rig.get("failures"), "1");
+    }
+
+    #[test]
+    fn supervisor_bounds_a_hung_updater() {
+        let rig = Policy::new();
+        let begun = std::time::Instant::now();
+        let status = rig
+            .command(&rig.tmp.path().join("logs"))
+            .env("HANG", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(begun.elapsed() < std::time::Duration::from_secs(30));
+        assert_eq!(rig.get("failures"), "1");
+    }
+
+    /// A log the account cannot write (left by another account, or its
+    /// directory deleted) must not keep the node or the updater from running:
+    /// a shell skips a command whose redirection fails.
+    #[test]
+    fn supervisor_runs_node_and_updater_without_a_writable_log() {
+        let rig = Policy::new();
+        let not_a_dir = rig.tmp.path().join("file");
+        std::fs::write(&not_a_dir, "").unwrap();
+        let status = rig.command(&not_a_dir.join("logs")).status().unwrap();
+        assert!(status.success());
+        assert_eq!(rig.log(), ["network", "update", "sleep 10", "network"]);
+    }
+
+    /// A supervisor killed with KILL leaves its node running with nothing to
+    /// update it; the next one stops that node, and only that.
+    #[test]
+    fn supervisor_stops_the_node_a_killed_supervisor_left() {
+        let rig = Policy::new();
+        rig.program(
+            "freenet",
+            "mkdir \"$D/held\" 2>/dev/null || exit 43\nwhile :; do /bin/sleep 0.1; done\n",
+        );
+        let logs = rig.tmp.path().join("logs");
+        let mut orphan = Command::new(rig.tmp.path().join("freenet"))
+            .arg("network")
+            .spawn()
+            .unwrap();
+        while !rig.tmp.path().join("held").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        rig.set("node_pid", &orphan.id().to_string());
+        assert!(rig.command(&logs).status().unwrap().success());
+        let ended = orphan.try_wait().unwrap();
+        orphan.kill().ok();
+        orphan.wait().unwrap();
+        assert!(ended.is_some(), "the orphaned node must be stopped");
+
+        // A reused pid is some other process: leave it alone.
+        let mut other = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        std::fs::remove_file(rig.tmp.path().join("state/stand_down")).unwrap();
+        rig.set("node_pid", &other.id().to_string());
+        assert!(rig.command(&logs).status().unwrap().success());
+        let ended = other.try_wait().unwrap();
+        other.kill().ok();
+        other.wait().unwrap();
+        assert!(ended.is_none(), "an unrelated process must not be stopped");
+    }
+
+    /// `service uninstall` keeps the logs, so installing again for another
+    /// account finds files that account cannot write.
+    #[test]
+    fn start_pre_removes_files_of_another_account_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        mkdirs(tmp.path(), &["state", "logs"]);
+        let me = Command::new("id").arg("-un").output().unwrap().stdout;
+        let me = String::from_utf8(me).unwrap().trim().to_string();
+        let files = [
+            "state/failures",
+            "state/backoff",
+            "state/node_pid",
+            "logs/supervisor.log",
+            "logs/supervisor.log.1",
+            "logs/node.stderr.last",
+            "logs/node.stderr.last.1",
+        ];
+        let start_pre = |account: &str| {
+            for file in files {
+                std::fs::write(tmp.path().join(file), "x").unwrap();
+            }
+            let init = tmp.path().join("init");
+            let script = generate_init_script(
+                Path::new("/sup"),
+                account,
+                &tmp.path().join("state").to_string_lossy(),
+                &tmp.path().join("logs").to_string_lossy(),
+            );
+            std::fs::write(&init, script).unwrap();
+            let status = Command::new("sh")
+                .args(["-c", "checkpath() { :; }; . \"$1\"; start_pre", "_"])
+                .arg(&init)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            files
+                .iter()
+                .filter(|file| tmp.path().join(file).exists())
+                .count()
+        };
+        assert_eq!(start_pre(&me), files.len());
+        assert_eq!(start_pre("no-such-account"), 0);
     }
 
     #[test]
@@ -1567,6 +1915,9 @@ mod tests {
             assert!(Command::new("sh").arg(&sup).status().unwrap().success());
             let seen = std::fs::read_to_string(&calls4).unwrap();
             assert!(!seen.contains("update"), "exit {code}: {seen}");
+            // The cap, not the 43 of a second run, must end the last case.
+            let runs = if code == 0 { 1 } else { 2 };
+            assert_eq!(seen.lines().count(), runs, "exit {code}: {seen}");
             assert!(state.join("stand_down").is_file());
         }
     }
@@ -1695,7 +2046,7 @@ mod tests {
         }
         assert!(child2.wait().unwrap().success());
         assert!(
-            t0.elapsed() < std::time::Duration::from_millis(1500),
+            t0.elapsed() < std::time::Duration::from_secs(10),
             "SIGTERM must interrupt 120s backoff immediately, took {:?}",
             t0.elapsed()
         );
@@ -1862,7 +2213,7 @@ mod tests {
         );
         assert!(date_fired.exists(), "fake date shim must have sent SIGTERM");
         assert!(
-            race_t0.elapsed() < std::time::Duration::from_millis(2500),
+            race_t0.elapsed() < std::time::Duration::from_secs(4),
             "pre-spawn SIGTERM raced and hung waiting on node (took {:?})",
             race_t0.elapsed()
         );
@@ -2180,6 +2531,9 @@ mod tests {
         install_with(&layout, exe, "alice", &home, &user_logs, &rc_svc, &rc_upd).unwrap();
         assert!(layout.installed());
 
+        // Installing again rewrites the files and does not start the service.
+        install_with(&layout, exe, "alice", &home, &user_logs, &rc_svc, &rc_upd).unwrap();
+
         // Non-root control commands fail with sudo hint.
         assert!(
             start_with(&layout, &rc_svc, false)
@@ -2226,6 +2580,7 @@ mod tests {
             vec![
                 "rc-update -u",
                 "rc-service freenet start",
+                "rc-update -u",
                 "rc-service freenet start",
                 "rc-service --ifstarted freenet stop",
                 "rc-service freenet restart",

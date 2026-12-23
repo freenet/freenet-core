@@ -543,6 +543,8 @@ openrc_downgrade() {
     fi
 }
 
+openrc_stopped() { ! rc-service freenet status >/dev/null 2>&1; }
+
 test_openrc() {
     sup_log=/var/log/freenet/supervisor.log
     out=/tmp/install-new.log
@@ -615,8 +617,31 @@ test_openrc() {
         diag
     fi
 
+    log "Alpine: kill the supervisor; its node must not be left behind beside a new one"
+    old_pid=$(node_pid)
+    pkill -KILL -u "$E2E_USER" -f '^/bin/sh /etc/freenet/openrc-supervisor' || fail "no supervisor to kill"
+    if ! wait_for 90 restarted_node_running "$old_pid" || [ -e "/proc/$old_pid" ]; then
+        fail "the respawned supervisor did not replace the node of the killed one"
+        diag
+    fi
+
     # With the latest release installed: an older node exits 42 for its
     # update before it ever checks the port.
+    log "Alpine: exit 43 (another Freenet node runs) must stop the service, and a later start must work"
+    openrc_svc stop || fail "service stop failed"
+    wait_for 60 node_gone || fail "node still running after service stop"
+    as_user "$BIN" network > /tmp/hand-run.log 2>&1 &
+    wait_for 120 client_api_up || fail "the hand-run node did not open its client API port"
+    openrc_svc start || fail "service start failed"
+    if ! wait_for 60 openrc_stopped; then
+        fail "the service did not stop although another node runs"
+        diag
+    fi
+    pkill -KILL -u "$E2E_USER" -f "$BIN network" || true
+    wait_for 30 node_gone || fail "could not stop the hand-run node"
+    openrc_svc start || fail "service start failed"
+    wait_for 60 node_running || fail "the service did not start again after standing down"
+
     log "Alpine: exit 47 (port held by another program) must not run the updater below the give-up cap"
     openrc_svc stop || fail "service stop failed"
     wait_for 60 node_gone || fail "node still running after service stop"

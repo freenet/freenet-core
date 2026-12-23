@@ -488,6 +488,35 @@ if [ "$foreign_check" = "no" ]; then
 else
     fail "has_openrc_system_service: ignores foreign /etc/init.d/freenet" "got: $foreign_check"
 fi
+
+mkdir -p "$hint_tmp/ours" "$hint_tmp/foreign"
+# shellcheck disable=SC2016  # literal text, not an expansion
+printf '#!/bin/sh\n# `freenet service install --system`; running that again rewrites this file.\n' > "$hint_tmp/ours/run"
+printf '#!/bin/sh\nexec freenet network\n' > "$hint_tmp/foreign/run"
+for case_ in ours:yes foreign:no missing:no; do
+    # shellcheck disable=SC2016
+    got=$(FREENET_UNINSTALL_SH_LIB=1 sh -c '. "$1"; if is_our_runit_service "$2"; then echo yes; else echo no; fi' _ "$UNINSTALL" "$hint_tmp/${case_%:*}" 2>&1 || true)
+    if [ "$got" = "${case_#*:}" ]; then
+        pass "is_our_runit_service: ${case_%:*}"
+    else
+        fail "is_our_runit_service: ${case_%:*}" "got: $got"
+    fi
+done
+# The comment is_our_runit_service looks for is the one runit.rs writes.
+# shellcheck disable=SC2016  # literal text, not an expansion
+if grep -q '^# `freenet service install --system`;' "$(dirname "$UNINSTALL")/../crates/core/src/bin/commands/service/runit.rs"; then
+    pass "is_our_runit_service: matches what runit.rs writes"
+else
+    fail "is_our_runit_service: matches what runit.rs writes" "comment not found in runit.rs"
+fi
+# shellcheck disable=SC2016  # literal text, not an expansion
+for call in 'if is_our_runit_service "$runit_dir"; then' 'warn_runit_service "$runit_dir"' 'if has_openrc_system_service; then' 'warn_openrc_service'; do
+    if grep -q "^  *$call\$" "$UNINSTALL"; then
+        pass "main flow: $call"
+    else
+        fail "main flow: $call" "not found in $UNINSTALL"
+    fi
+done
 rm -rf "$hint_tmp"
 # Note: the `FREENET_ALLOW_ROOT=1` escape hatch for the id==0 guard cannot
 # be tested without actually running as root (since we use /usr/bin/id by

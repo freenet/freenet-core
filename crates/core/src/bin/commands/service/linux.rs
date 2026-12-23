@@ -1108,7 +1108,7 @@ pub(super) fn install_service(system: bool, no_linger: bool) -> Result<()> {
         return super::runit::install(&layout);
     }
     if let Some(layout) = openrc_host() {
-        // OpenRC has only system-wide services too.
+        // Freenet supports only system-wide OpenRC services.
         return super::openrc::install(&layout);
     }
     if system {
@@ -1372,22 +1372,26 @@ pub(super) fn system_service_start_command(exe_path: &Path) -> String {
     system_service_command(exe_path, "start")
 }
 
+/// The user who ran this command: under sudo or doas, `USER` is root.
+#[cfg(target_os = "linux")]
+fn invoking_username(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    ["SUDO_USER", "DOAS_USER", "USER", "LOGNAME"]
+        .into_iter()
+        .find_map(var)
+}
+
 /// The non-root account a system-wide service runs as, resolved for
-/// `freenet service install --system`: `SUDO_USER` (the user who ran sudo),
-/// else `USER` / `LOGNAME`. Returns `(username, uid, gid, home_dir)` and fails
+/// `freenet service install --system`: `SUDO_USER` or `DOAS_USER` (the user who
+/// ran sudo or doas, Alpine's usual one), else `USER` / `LOGNAME`. Returns `(username, uid, gid, home_dir)` and fails
 /// closed if the account does not exist or is UID 0. Shared by the systemd unit
-/// and the runit service (#5125) so both run the node as the same account.
+/// and the runit and OpenRC services (#5125) so all run the node as the same
+/// account.
 #[cfg(target_os = "linux")]
 pub(super) fn resolve_system_service_account() -> Result<(String, u32, u32, std::path::PathBuf)> {
-    // Get the user to run the service as.
-    // When running with sudo, SUDO_USER has the original (non-root) user.
-    let username = std::env::var("SUDO_USER")
-        .or_else(|_| std::env::var("USER"))
-        .or_else(|_| std::env::var("LOGNAME"))
-        .context(
-            "Could not determine username. Set the USER environment variable \
-             or run with sudo (which sets SUDO_USER).",
-        )?;
+    let username = invoking_username(|name| std::env::var(name).ok()).context(
+        "Could not determine username. Set the USER environment variable \
+         or run with sudo (which sets SUDO_USER).",
+    )?;
 
     validate_service_username(&username)?;
 
@@ -2878,6 +2882,21 @@ mod tests {
             let node = system_node_from_show(&shown, passwd).unwrap();
             assert_eq!(node.moved_by, None, "{lines}");
         }
+    }
+
+    #[test]
+    fn invoking_username_prefers_the_user_behind_sudo_or_doas() {
+        let user = |vars: &[(&str, &str)]| {
+            super::invoking_username(|name| {
+                let (_, value) = vars.iter().find(|(var, _)| *var == name)?;
+                Some(value.to_string())
+            })
+        };
+        let root = ("USER", "root");
+        assert_eq!(user(&[root, ("SUDO_USER", "al")]).as_deref(), Some("al"));
+        assert_eq!(user(&[root, ("DOAS_USER", "al")]).as_deref(), Some("al"));
+        assert_eq!(user(&[("LOGNAME", "al")]).as_deref(), Some("al"));
+        assert_eq!(user(&[]), None);
     }
 
     #[test]

@@ -1030,6 +1030,11 @@ has_openrc_service() {
             grep -q '^# Managed by freenet service install$' "${1:-}/etc/init.d/freenet" 2>/dev/null; }
 }
 
+# The command that runs another as root here: Alpine ships doas, not sudo.
+root_cmd() {
+    if ! has_cmd sudo && has_cmd doas; then echo doas; else echo sudo; fi
+}
+
 # Explain, on a Linux host without systemd, why no service was set up and how
 # to keep the node running and updating (#5125). On runit and OpenRC that is
 # `sudo freenet service install --system`, which writes the host's service; the
@@ -1100,7 +1105,7 @@ warn_no_systemd() {
             if has_openrc_service ""; then
                 installed_service_mode=system
                 echo "The Freenet OpenRC service is installed. To run the new version now:"
-                printf '  sudo %s service restart\n' "$(shell_word "$1")"
+                printf '  %s %s service restart\n' "$(root_cmd)" "$(shell_word "$1")"
                 echo ""
                 return 0
             fi
@@ -1110,7 +1115,7 @@ warn_no_systemd() {
             warn "and does not restart on its own."
             echo ""
             echo "To run Freenet as an OpenRC service that restarts and updates it, run:"
-            printf '  sudo %s service install --system\n' "$(shell_word "$1")"
+            printf '  %s %s service install --system\n' "$(root_cmd)" "$(shell_word "$1")"
             echo ""
             return 0
             ;;

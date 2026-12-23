@@ -78,6 +78,12 @@ has_openrc_system_service() {
             grep -q '^# Managed by freenet service install$' "$OPENRC_INIT" 2>/dev/null; }
 }
 
+# True if `freenet service install` wrote the runit service in $1.
+is_our_runit_service() {
+    # shellcheck disable=SC2016  # literal text, not an expansion
+    [ -f "$1/run" ] && grep -q '^# `freenet service install --system`;' "$1/run" 2>/dev/null
+}
+
 # Print the start of a command that runs the freenet binary under sudo:
 # `sudo <absolute path>`. A bare `sudo freenet` fails with "command not
 # found", because sudo's secure_path does not include ~/.local/bin, where
@@ -291,7 +297,7 @@ if [ "$OS" = "linux" ]; then
         warn_system_unit
     fi
     for runit_dir in "$RUNIT_SV_DIR" "$RUNIT_ARTIX_SV_DIR"; do
-        if [ -f "$runit_dir/run" ]; then
+        if is_our_runit_service "$runit_dir"; then
             warn_runit_service "$runit_dir"
         fi
     done

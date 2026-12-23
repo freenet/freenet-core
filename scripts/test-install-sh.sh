@@ -2425,6 +2425,18 @@ case "$openrc_sp_out" in
     *"  sudo '/opt/My Apps/freenet' service restart"*"  sudo '/opt/My Apps/freenet' service install --system"*) pass "warn_no_systemd (openrc): quotes a path with spaces in the sudo hints" ;;
     *) fail "warn_no_systemd (openrc): quotes a path with spaces in the sudo hints" "got: $openrc_sp_out" ;;
 esac
+# Alpine ships doas, not sudo.
+# shellcheck disable=SC2016
+openrc_doas_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '
+    . "$INSTALL"
+    has_cmd() { [ "$1" = doas ]; }
+    has_openrc_service() { return 1; }
+    warn_no_systemd /opt/fn/freenet openrc
+' 2>&1)
+case "$openrc_doas_out" in
+    *"  doas /opt/fn/freenet service install --system"*) pass "warn_no_systemd (openrc): names doas where there is no sudo" ;;
+    *) fail "warn_no_systemd (openrc): names doas where there is no sudo" "got: $openrc_doas_out" ;;
+esac
 OPENRC_SUP_ROOT=$(make_init_root openrc-sup f:etc/freenet/openrc-supervisor)
 OPENRC_MARKER_ROOT=$(make_init_root openrc-marker d:etc/init.d)
 printf '#!/sbin/openrc-run\n# Managed by freenet service install\n' > "$OPENRC_MARKER_ROOT/etc/init.d/freenet"
