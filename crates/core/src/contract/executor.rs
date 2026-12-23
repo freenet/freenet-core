@@ -2992,7 +2992,7 @@ mod tests {
             ),
             (
                 "PENDING_RESULTS_MAX_BYTES",
-                "session actor's recent operation results, one flat 2 MiB ceiling per node at any host size (like VERDICT_CACHE_MAX_BYTES); a 1 GiB host with 4 workers has about 33 KB of the half-limit left, so summing it means shrinking another budget first",
+                "session actor's recent operation results, one flat 2 MiB ceiling per node at any host size (like VERDICT_CACHE_MAX_BYTES); a 1 GiB host with 4 workers has almost none of the half-limit left (`the_aggregate_margin_on_a_small_host_is_stated_not_assumed` prints it), so summing it means shrinking another budget first",
             ),
             (
                 "BROADCAST_COALESCE_MAX_BYTES",

@@ -25,10 +25,10 @@
 //! registers right after joining, unless the node is so busy that the registration waits
 //! for room in a queue. If its result has been evicted by then, it gets no reply.
 //!
-//! So a GET result, which carries a whole contract state, is not cached once it has
-//! reached a client: nobody else asks for it, and it would evict results that are
-//! needed. For a result too large to cache, an error is cached in its place, so that a
-//! late client is told to retry instead of waiting forever.
+//! So a GET result, which carries a whole contract state, is never cached: nobody
+//! registers late for one, and it would evict results that are needed. For a result too
+//! large to cache, an error is cached in its place, so that a late client is told to
+//! retry instead of waiting forever.
 //!
 //! ## Tradeoffs
 //!
@@ -525,13 +525,15 @@ impl<T: TimeSource> SessionActor<T> {
     /// entries over either limit. See the module docs for what is not cached. Results
     /// dropped for the byte budget are counted and logged here.
     fn cache_result(&mut self, tx: Transaction, mut entry: PendingResult) {
-        if !entry.delivered_clients.is_empty() && is_get_response(&entry.result) {
+        if is_get_response(&entry.result) {
             return;
         }
         let refused = !self.pending_results.would_admit(&entry);
         if refused {
             entry.result = std::sync::Arc::new(Err(ErrorKind::OperationError {
-                cause: "the result is too large to keep for a late request; retry".into(),
+                cause: "the operation finished but its result is too large to keep for a request \
+                        that joined it late; retry to get it"
+                    .into(),
             }
             .into()));
         }
@@ -1702,8 +1704,9 @@ mod tests {
             assert_eq!(actor.dropped_for_bytes, 2);
         }
 
-        /// GET results that reached their client are not cached, so any number of them
-        /// leaves an UPDATE result in place for a client that registers late.
+        /// GET results are not cached, whether their client is still there or has
+        /// disconnected, so any number of them leaves an UPDATE result in place for a
+        /// client that registers late.
         ///
         /// FALSIFY: remove the `is_get_response` check in `cache_result`.
         #[tokio::test]
@@ -1716,17 +1719,25 @@ mod tests {
                 SharedMockTimeSource::new(),
             );
             let update = deliver(&mut actor, update_result(KIB)).await;
-            for _ in 0..20 {
+            for i in 0..20 {
                 let tx = Transaction::new::<PutMsg>();
                 let request_id = register(&mut actor, tx).await;
+                let disconnected = i % 2 == 1;
+                if disconnected {
+                    actor
+                        .process_message(SessionMessage::ClientDisconnect {
+                            client_id: ClientId::FIRST,
+                        })
+                        .await;
+                }
                 actor
                     .process_message(SessionMessage::DeliverHostResponse {
                         tx,
                         response: get_result(300 * KIB, 0),
                     })
                     .await;
-                let (_, delivered_to, _) = responses.try_recv().expect("delivered");
-                assert_eq!(delivered_to, request_id);
+                let delivered_to = responses.try_recv().ok().map(|(_, id, _)| id);
+                assert_eq!(delivered_to, (!disconnected).then_some(request_id));
             }
             assert_eq!(actor.pending_results.len(), 1);
             assert_eq!(actor.dropped_for_bytes, 0);
