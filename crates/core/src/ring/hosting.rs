@@ -96,7 +96,7 @@ pub(crate) use disk_usage::{
 pub(crate) use disk_usage::{
     available_bytes as disk_available_bytes, du_walk as disk_directory_size_bytes,
 };
-use freenet_stdlib::prelude::{ContractInstanceId, ContractKey};
+use freenet_stdlib::prelude::{CodeHash, ContractInstanceId, ContractKey};
 use parking_lot::RwLock;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -964,6 +964,40 @@ pub(crate) struct StateHashToken {
     epoch: u64,
 }
 
+/// [`HostingManager::smallest_refused_write`] when no write was refused.
+const NO_REFUSED_WRITE: u64 = u64::MAX;
+
+/// Batches of contracts shed for their code (#5652) without any of that code
+/// being deleted, after which shedding pauses. Deletion runs asynchronously, so
+/// one or two are normal.
+const MAX_FUTILE_CODE_SHEDS: u32 = 3;
+
+/// Budget recomputes (one a minute, so a day) after which a paused shed tries
+/// one more batch, so that a few undeletable blobs cannot stop it for good.
+const CODE_SHED_RETRY_TICKS: u32 = 24 * 60;
+
+/// What shedding contracts for their code (#5652) can achieve, measured by
+/// [`HostingManager::survey_code_shed`] while code fills the disk budget and
+/// reset once it no longer does.
+#[derive(Default)]
+struct CodeShed {
+    /// On-disk code that evicting every eligible contract would free.
+    evictable_code_bytes: u64,
+    /// State and parameters of those contracts.
+    evictable_state_bytes: u64,
+    /// Code that shedding left without a hosted copy, kept until its blob is
+    /// gone. Bounded by the blobs on disk.
+    awaiting_deletion: HashSet<CodeHash>,
+    /// Batches that added to `awaiting_deletion` since any of it was deleted.
+    /// Counts batches, not time: a blob that is never deleted must not stop
+    /// the shed while other code is deleted, nor add up while nothing is shed.
+    futile_batches: u32,
+    /// Surveys since `futile_batches` reached [`MAX_FUTILE_CODE_SHEDS`].
+    paused_ticks: u32,
+    /// Why the last wanted shed was skipped, so each reason is logged once.
+    skip_logged: Option<&'static str>,
+}
+
 /// Growth refusals counted by [`HostingManager::admit_state_update`] (#4868).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct RefusedGrowthCounts {
@@ -1262,12 +1296,16 @@ pub(crate) struct HostingManager {
     /// Eviction charges state and parameters, not code, so the disk axis alone
     /// cannot act then.
     code_pressure_readings: AtomicU64,
-    /// A disk admission was refused since the last budget recompute.
-    disk_write_refused: AtomicBool,
+    /// Growth in bytes of the smallest write refused since the last budget
+    /// recompute, or [`NO_REFUSED_WRITE`].
+    smallest_refused_write: AtomicU64,
     /// Set by a recompute when code pressure has lasted
-    /// [`DISK_BUDGET_SHRINK_WINDOW`] readings and writes are being refused;
-    /// the next sweep then sheds one batch to free code.
+    /// [`DISK_BUDGET_SHRINK_WINDOW`] readings, writes are being refused and
+    /// `code_shed` says shedding can help; the next sweep then sheds one batch
+    /// to free code.
     code_shed_due: AtomicBool,
+    /// What shedding contracts for their code can achieve.
+    code_shed: parking_lot::Mutex<CodeShed>,
 
     /// Bounded in-memory collector for per-contract eviction observations and
     /// forwarded-GET outcome observations (#6636).
@@ -1351,8 +1389,9 @@ impl HostingManager {
             startup_grace_until: parking_lot::Mutex::new(None),
             disk_budget_debounce: parking_lot::Mutex::new(DiskBudgetDebounce::default()),
             code_pressure_readings: AtomicU64::new(0),
-            disk_write_refused: AtomicBool::new(false),
+            smallest_refused_write: AtomicU64::new(NO_REFUSED_WRITE),
             code_shed_due: AtomicBool::new(false),
+            code_shed: parking_lot::Mutex::new(CodeShed::default()),
             observations: parking_lot::Mutex::new(HostingObservations::new()),
             alt_retrievability: RwLock::new(estimators::AltRetrievabilityEstimator::new()),
         }
@@ -1588,14 +1627,14 @@ impl HostingManager {
     /// 3. The downward shrink is confirmed by the `DiskBudgetDebounce` window
     ///    (note: the initial post-startup tick with `window == None` is
     ///    un-debounced, matching `recompute_effective_budget`) AND either:
-    ///    - `projected_debounced < target_state` (existing hosted state up to
-    ///      `configured_state_cap` would be evicted), OR
-    ///    - `stats.total_bytes >= admission_budget` (the disk budget, plus
-    ///      [`WRITE_ADMISSION_HEADROOM_BYTES`] while the mount has room) with
-    ///      `projected_debounced <= raw_effective`
-    ///      or a write refused since the last recompute (#5652)
-    ///      (pre-write admission is already wedged, including when `current_state <= 16 MiB`
-    ///      and `raw_state_ceiling` hit `MIN_STATE_DISK_FLOOR_BYTES`).
+    ///    - state squeeze: `projected_debounced < target_state` (existing
+    ///      hosted state up to `configured_state_cap` would be evicted), OR
+    ///    - admission wedge: `projected_debounced <= raw_effective`, and
+    ///      either `stats.total_bytes >= admission_budget` (the disk budget,
+    ///      plus [`WRITE_ADMISSION_HEADROOM_BYTES`] while the mount has room)
+    ///      or a write was refused since the last recompute (#5652). This
+    ///      includes `current_state <= 16 MiB` with `raw_state_ceiling` at
+    ///      `MIN_STATE_DISK_FLOOR_BYTES`.
     ///
     /// Targets `min(compile_cache - (shortfall + headroom), disk_budget / 4)`
     /// strictly floored at `MIN_RUNTIME_COMPILE_CACHE_FLOOR_BYTES` (32 MiB),
@@ -1683,7 +1722,7 @@ impl HostingManager {
         // A refused write is a wedge even below the gate: the write that does
         // not fit may be the only one arriving (#5652).
         let confirmed_admission_wedge = (stats.total_bytes >= admission_budget
-            || self.disk_write_refused.load(Ordering::Relaxed))
+            || self.smallest_refused_write.load(Ordering::Relaxed) != NO_REFUSED_WRITE)
             && projected_debounced <= raw_effective;
         if !confirmed_state_squeeze && !confirmed_admission_wedge {
             return CompileCachePruneOutcome::default();
@@ -1749,7 +1788,7 @@ impl HostingManager {
     /// transient host free-disk dips do not bulk-evict hosted contracts. Initial
     /// post-seed sizing and upward recoveries apply immediately.
     pub(crate) fn recompute_effective_budget(&self, available: u64) -> Option<u64> {
-        let (used, non_state_disk, unprunable_disk) = {
+        let (used, non_state_disk, unprunable_disk, state_and_params) = {
             let guard = self.disk_tracker.read();
             let tracker = guard.as_ref()?;
             if !tracker.is_seeded() {
@@ -1764,6 +1803,7 @@ impl HostingManager {
                         .compile_cache_bytes
                         .min(MIN_RUNTIME_COMPILE_CACHE_FLOOR_BYTES),
                 ),
+                stats.state_bytes.saturating_add(stats.params_bytes),
             )
         };
         let pct = f64::from_bits(self.disk_pct_bits.load(Ordering::Relaxed));
@@ -1776,20 +1816,68 @@ impl HostingManager {
         // to `0` and wipes locally-subscribed Tier 2 contracts while still
         // eliminating the `#5652` dead-band whenever state is what can be shed.
         // When code itself leaves no room above the floor and writes are being
-        // refused, the sweep sheds contracts to reclaim it (`code_shed_due`).
+        // refused, the sweep sheds contracts to reclaim it (`code_shed_due`),
+        // as long as that can make room.
         let floor = cache::MIN_STATE_DISK_FLOOR_BYTES.min(disk_budget);
-        let refused = self.disk_write_refused.swap(false, Ordering::Relaxed);
+        let refused = self
+            .smallest_refused_write
+            .swap(NO_REFUSED_WRITE, Ordering::Relaxed);
         let code_pressure = unprunable_disk.saturating_add(floor) >= disk_budget;
         let readings = if code_pressure {
             self.code_pressure_readings.fetch_add(1, Ordering::Relaxed) + 1
         } else {
             self.code_pressure_readings.store(0, Ordering::Relaxed);
+            *self.code_shed.lock() = CodeShed::default();
             0
         };
-        self.code_shed_due.store(
-            refused && readings >= DISK_BUDGET_SHRINK_WINDOW as u64,
-            Ordering::Relaxed,
-        );
+        let shed_wanted =
+            refused != NO_REFUSED_WRITE && readings >= DISK_BUDGET_SHRINK_WINDOW as u64;
+        let shed_helps = shed_wanted && {
+            let mut shed = self.code_shed.lock();
+            // The least this node could hold: everything eligible shed, the
+            // compile cache pruned and state evicted, each to its floor. State
+            // may stay above that once code leaves it more room, so this can
+            // only err towards shedding.
+            let least_used = unprunable_disk
+                .saturating_sub(shed.evictable_code_bytes)
+                .saturating_add(
+                    state_and_params
+                        .saturating_sub(shed.evictable_state_bytes)
+                        .min(floor)
+                        .min(configured_state_cap),
+                );
+            let available_then = available.saturating_add(used.saturating_sub(least_used));
+            let gate_then = if available_then >= SHRINK_PACE_MIN_FREE_DISK_BYTES {
+                disk_budget.saturating_add(WRITE_ADMISSION_HEADROOM_BYTES)
+            } else {
+                disk_budget
+            };
+            let skip = if shed.evictable_code_bytes == 0
+                || least_used.saturating_add(refused) > gate_then
+            {
+                Some("shedding every eligible contract would not make room")
+            } else if shed.futile_batches >= MAX_FUTILE_CODE_SHEDS {
+                Some("the code of contracts already shed is not being deleted")
+            } else {
+                None
+            };
+            if let Some(reason) = skip
+                && shed.skip_logged != skip
+            {
+                tracing::info!(
+                    reason,
+                    smallest_refused_write = refused,
+                    least_used,
+                    write_gate_bytes = gate_then,
+                    undeleted_code = shed.awaiting_deletion.len(),
+                    "Writes refused with contract code filling the disk budget, \
+                     not shedding contracts for it"
+                );
+            }
+            shed.skip_logged = skip;
+            skip.is_none()
+        };
+        self.code_shed_due.store(shed_helps, Ordering::Relaxed);
         let state_disk_ceiling = disk_budget.saturating_sub(non_state_disk).max(floor);
         let raw_effective = configured_state_cap.min(state_disk_ceiling);
         let effective = self.disk_budget_debounce.lock().observe(raw_effective);
@@ -1992,7 +2080,10 @@ impl HostingManager {
             return Ok(());
         }
         let budget = self.write_admission_budget_bytes.load(Ordering::Relaxed);
-        self.note_refusal(tracker.admit_contract_write(key, state_size, params_size, budget))
+        self.note_refusal(
+            tracker,
+            tracker.admit_contract_write(key, state_size, params_size, budget),
+        )
     }
 
     /// Record a new contract's stored parameter size in the disk tracker, on
@@ -2042,14 +2133,20 @@ impl HostingManager {
             .is_some_and(|tracker| tracker.has_params_entry(key))
     }
 
-    /// Remember that a disk admission was refused, which the next recompute
-    /// uses to decide whether anything has to be freed (#5652).
+    /// Remember that a disk admission was refused, and how much it needed,
+    /// which the next recompute uses to decide whether anything has to be
+    /// freed and whether freeing it can help (#5652).
     fn note_refusal(
         &self,
+        tracker: &DiskUsageTracker,
         verdict: Result<(), DiskBudgetExceeded>,
     ) -> Result<(), DiskBudgetExceeded> {
-        if verdict.is_err() {
-            self.disk_write_refused.store(true, Ordering::Relaxed);
+        if let Err(refused) = &verdict {
+            let growth = refused
+                .projected_bytes
+                .saturating_sub(tracker.total_bytes());
+            self.smallest_refused_write
+                .fetch_min(growth, Ordering::Relaxed);
         }
         verdict
     }
@@ -2090,7 +2187,7 @@ impl HostingManager {
             return Ok(());
         }
         let budget = self.write_admission_budget_bytes.load(Ordering::Relaxed);
-        let verdict = self.note_refusal(tracker.admit_state_update(key, new_size, budget));
+        let verdict = self.note_refusal(tracker, tracker.admit_state_update(key, new_size, budget));
         // Release the tracker before the hosting-cache read below.
         drop(guard);
         if verdict.is_err() {
@@ -2130,7 +2227,7 @@ impl HostingManager {
             return Ok(());
         }
         let budget = self.write_admission_budget_bytes.load(Ordering::Relaxed);
-        self.note_refusal(tracker.admit_wasm_write(blob_len, budget))
+        self.note_refusal(tracker, tracker.admit_wasm_write(blob_len, budget))
     }
 
     /// The current aggregate disk budget the admission gate checks against
@@ -2280,6 +2377,54 @@ impl HostingManager {
             tracker.refresh_compile_cache();
             tracker.refresh_db_file();
             tracker.refresh_webapp_cache();
+        }
+        self.survey_code_shed();
+    }
+
+    /// While code fills the disk budget, measure what shedding contracts would
+    /// free and whether the code of those already shed is being deleted. Not
+    /// all of it is: a blob stays while an index row of a contract that is not
+    /// hosted, or an unreadable row, may still refer to it.
+    ///
+    /// Stats one file per hosted code, so it runs with the disk walk, off the
+    /// async threads.
+    fn survey_code_shed(&self) {
+        if self.code_pressure_readings.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let hosted = self
+            .hosting_cache
+            .read()
+            .evictable_state_by_code(|key| self.local_and_downstream_counts(key));
+        let guard = self.disk_tracker.read();
+        let Some(tracker) = guard.as_ref() else {
+            return;
+        };
+        let (mut code_bytes, mut state_bytes) = (0u64, 0u64);
+        for (code, evictable_state) in &hosted {
+            if let Some(state) = evictable_state {
+                code_bytes = code_bytes.saturating_add(tracker.wasm_blob_bytes(code));
+                state_bytes = state_bytes.saturating_add(*state);
+            }
+        }
+        let mut shed = self.code_shed.lock();
+        shed.evictable_code_bytes = code_bytes;
+        shed.evictable_state_bytes = state_bytes;
+        // Code hosted again is rightly on disk.
+        shed.awaiting_deletion
+            .retain(|code| !hosted.contains_key(code));
+        let awaited = shed.awaiting_deletion.len();
+        shed.awaiting_deletion
+            .retain(|code| tracker.wasm_blob_bytes(code) > 0);
+        if shed.awaiting_deletion.len() < awaited {
+            shed.futile_batches = 0;
+            shed.paused_ticks = 0;
+        } else if shed.futile_batches >= MAX_FUTILE_CODE_SHEDS {
+            shed.paused_ticks += 1;
+            if shed.paused_ticks >= CODE_SHED_RETRY_TICKS {
+                shed.futile_batches = MAX_FUTILE_CODE_SHEDS - 1;
+                shed.paused_ticks = 0;
+            }
         }
     }
 
@@ -4943,6 +5088,17 @@ impl HostingManager {
                     SHRINK_PACE_DIVISOR,
                 );
                 if !shed.is_empty() {
+                    // Code with a hosted copy left is not due for deletion.
+                    let mut unhosted: HashSet<CodeHash> =
+                        shed.iter().map(|e| *e.key.code_hash()).collect();
+                    for key in cache_guard.iter() {
+                        unhosted.remove(key.code_hash());
+                    }
+                    if !unhosted.is_empty() {
+                        let mut code_shed = self.code_shed.lock();
+                        code_shed.awaiting_deletion.extend(unhosted);
+                        code_shed.futile_batches += 1;
+                    }
                     tracing::info!(
                         shed = shed.len(),
                         "Writes refused with contract code filling the disk budget, \
@@ -13436,7 +13592,7 @@ mod shrink_pacing_tests {
         let disk = tempfile::tempdir().expect("tempdir");
         let contracts_dir = disk.path().join("contracts");
         std::fs::create_dir_all(&contracts_dir).expect("create dir");
-        let blob = |i: u32| contracts_dir.join(format!("{}.wasm", i.min(OWN_CODE)));
+        let blob = |i: u32| blob_path(&contracts_dir, &contract(i));
         for i in 0..OWN_CODE + SHARING {
             let meta = HostingMetadata::new(now_ms - u64::from(i) * 1000, 0, 1024, code(i), false);
             storage
@@ -13525,6 +13681,22 @@ mod shrink_pacing_tests {
     /// The refusal alone must then prune the compile cache.
     #[test]
     fn a_refused_write_prunes_the_compile_cache_below_the_admission_ceiling() {
+        assert_refusal_prunes_the_compile_cache(|manager| {
+            manager.admit_state_write(&key(2), 10 * MIB).is_ok()
+        });
+    }
+
+    /// The same for a growing UPDATE, which has its own admission gate: a node
+    /// that only receives updates must free the cache too (#4868).
+    #[test]
+    fn a_refused_growing_update_prunes_the_compile_cache_below_the_admission_ceiling() {
+        assert_refusal_prunes_the_compile_cache(|manager| {
+            manager.admit_state_update(&key(1), 20 * MIB).is_ok()
+        });
+    }
+
+    /// `admit` attempts a 10 MiB write on a node holding a 10 MiB `key(1)`.
+    fn assert_refusal_prunes_the_compile_cache(admit: impl Fn(&HostingManager) -> bool) {
         let disk = tempfile::tempdir().expect("tempdir");
         let contracts_dir = disk.path().join("contracts");
         let cache_dir = disk.path().join("cache");
@@ -13561,18 +13733,388 @@ mod shrink_pacing_tests {
             "260 MiB is under the 264 MiB ceiling"
         );
 
-        assert!(manager.admit_state_write(&key(2), 10 * MIB).is_err());
+        assert!(!admit(&manager));
         assert!(prune().bytes_freed > 0);
-        assert!(manager.admit_state_write(&key(2), 10 * MIB).is_ok());
+        assert!(admit(&manager));
+    }
+
+    /// Where `ContractStore` keeps the code of `key`.
+    fn blob_path(contracts_dir: &std::path::Path, key: &ContractKey) -> std::path::PathBuf {
+        contracts_dir
+            .join(key.code_hash().encode())
+            .with_extension("wasm")
+    }
+
+    /// A node past its startup grace with a 128 MiB disk budget. Each contract
+    /// has 1 MiB of code of its own, except the `sharing` ones.
+    struct CodeHeavy {
+        contracts: u32,
+        /// How many of `contracts`, counted from the first, have a client.
+        subscribed: u32,
+        /// Further contracts, without clients, that share one 150 MiB code.
+        sharing: u32,
+        /// State of each contract without a client. The others have 1 KiB.
+        state: u64,
+        /// Code that no contract uses.
+        orphaned: u64,
+        compile_cache: u64,
+        /// Free disk at the start. Under 1 GiB, admission is the budget itself.
+        available: u64,
+    }
+
+    impl Default for CodeHeavy {
+        fn default() -> Self {
+            Self {
+                contracts: 150,
+                subscribed: 0,
+                sharing: 0,
+                state: 1024,
+                orphaned: 0,
+                compile_cache: 0,
+                available: 500 * MIB,
+            }
+        }
+    }
+
+    struct CodeHeavyNode {
+        manager: HostingManager,
+        contracts_dir: std::path::PathBuf,
+        available: u64,
+        /// Contracts shed whose code is still on disk, oldest first.
+        undeleted: Vec<ContractKey>,
+        /// How many of `undeleted` stay there: their code is never deleted.
+        stuck: usize,
+        /// Delete shed code after the tick's disk walk instead of before it.
+        /// Production does either, since deletion is asynchronous.
+        deletes_late: bool,
+        _dirs: (tempfile::TempDir, tempfile::TempDir),
+    }
+
+    impl CodeHeavy {
+        async fn node(self) -> CodeHeavyNode {
+            let total = self.contracts + self.sharing;
+            let contract = |i: u32| {
+                let mut code = [0xCD; 32];
+                code[..4].copy_from_slice(&i.min(self.contracts).to_be_bytes());
+                ContractKey::from_id_and_code(*key(i).id(), CodeHash::new(code))
+            };
+            let state = |i: u32| {
+                if i < self.subscribed {
+                    1024
+                } else {
+                    self.state
+                }
+            };
+            let db = tempfile::tempdir().expect("tempdir");
+            let storage = Storage::new(db.path()).await.expect("create storage");
+            let disk = tempfile::tempdir().expect("tempdir");
+            let contracts_dir = disk.path().join("contracts");
+            let cache_dir = disk.path().join("cache");
+            for dir in [&contracts_dir, &cache_dir] {
+                std::fs::create_dir_all(dir).expect("create dir");
+            }
+            let file = |path: std::path::PathBuf, len| {
+                std::fs::File::create(path)
+                    .and_then(|file| file.set_len(len))
+                    .expect("create file");
+            };
+            file(contracts_dir.join("orphan.wasm"), self.orphaned);
+            file(cache_dir.join("module"), self.compile_cache);
+            for i in 0..total {
+                let code = **contract(i).code_hash();
+                storage
+                    .store_hosting_metadata(
+                        &contract(i),
+                        HostingMetadata::new(0, 0, state(i), code, false),
+                    )
+                    .expect("store hosting metadata");
+                let len = if i < self.contracts { MIB } else { 150 * MIB };
+                file(blob_path(&contracts_dir, &contract(i)), len);
+            }
+            let manager = HostingManager::new(GIB);
+            manager.configure_disk_budget(0.5, 128 * MIB);
+            manager
+                .load_from_storage(&storage, |id| {
+                    (0..total)
+                        .map(contract)
+                        .find(|key| key.id() == id)
+                        .map(|key| *key.code_hash())
+                })
+                .expect("load must succeed");
+            manager.configure_disk_tracker(super::HostingDiskPaths {
+                contracts_dir: contracts_dir.clone(),
+                wasmtime_cache_dir: cache_dir,
+                db_dir: disk.path().join("db"),
+                webapp_cache_dir: disk.path().join("webapp"),
+            });
+            manager
+                .seed_configured_disk_tracker_for_test((0..total).map(|i| (contract(i), state(i))));
+            for i in 0..self.subscribed {
+                manager.add_client_subscription(
+                    contract(i).id(),
+                    crate::client_events::ClientId::next(),
+                );
+            }
+            manager.end_startup_grace_for_test();
+            CodeHeavyNode {
+                manager,
+                contracts_dir,
+                available: self.available,
+                undeleted: Vec::new(),
+                stuck: 0,
+                deletes_late: false,
+                _dirs: (db, disk),
+            }
+        }
+    }
+
+    impl CodeHeavyNode {
+        /// Attempt to store 1 MiB of new code.
+        fn admits(&self) -> bool {
+            self.manager.admit_wasm_write(MIB).is_ok()
+        }
+
+        fn delete_shed_code(&mut self) {
+            let stuck = self.stuck.min(self.undeleted.len());
+            for gone in self.undeleted.split_off(stuck) {
+                let hosted = self.manager.hosting_contract_keys();
+                let blob = blob_path(&self.contracts_dir, &gone);
+                // Copies of one code are shed one by one.
+                if let Ok(meta) = std::fs::metadata(&blob)
+                    && !hosted.iter().any(|key| key.code_hash() == gone.code_hash())
+                {
+                    std::fs::remove_file(blob).expect("remove blob");
+                    self.available += meta.len();
+                }
+            }
+        }
+
+        /// Maintenance ticks in production order. Returns how many contracts
+        /// they shed.
+        fn run(&mut self, ticks: usize) -> usize {
+            let mut total = 0;
+            for _ in 0..ticks {
+                let shed = self.manager.sweep_expired_hosting().expired;
+                total += shed.len();
+                for (gone, _) in shed {
+                    self.manager.record_state_removed(&gone);
+                    self.undeleted.push(gone);
+                }
+                if !self.deletes_late {
+                    self.delete_shed_code();
+                }
+                self.manager.refresh_disk_usage();
+                self.manager
+                    .recompute_effective_budget(self.available)
+                    .expect("seeded tracker");
+                self.delete_shed_code();
+            }
+            total
+        }
+
+        /// [`Self::run`] with writes before each tick: one of 1 MiB, and one
+        /// that can never fit and so must not decide anything.
+        fn run_with_writes(&mut self, ticks: usize) -> usize {
+            (0..ticks)
+                .map(|_| {
+                    self.admits();
+                    let _never_fits = self.manager.admit_wasm_write(GIB);
+                    self.run(1)
+                })
+                .sum()
+        }
+    }
+
+    /// Contracts must not be shed for their code when even shedding all of
+    /// them leaves no room for the refused write: the node would lose its
+    /// copies and still refuse writes.
+    #[tokio::test]
+    async fn no_contract_is_shed_when_its_code_cannot_make_room_for_the_refused_write() {
+        for (case, spec) in [
+            (
+                "subscribed code alone is over the budget",
+                CodeHeavy {
+                    subscribed: 140,
+                    ..Default::default()
+                },
+            ),
+            (
+                "subscribed code leaves less than the 1 MiB needed",
+                CodeHeavy {
+                    subscribed: 127,
+                    ..Default::default()
+                },
+            ),
+            (
+                "the same with the 64 MiB headroom of ample free disk",
+                CodeHeavy {
+                    contracts: 200,
+                    subscribed: 191,
+                    available: 100 * GIB,
+                    ..Default::default()
+                },
+            ),
+            (
+                "nothing deletes code that no contract uses (#5281)",
+                CodeHeavy {
+                    contracts: 20,
+                    orphaned: 140 * MIB,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let mut node = spec.node().await;
+            assert_eq!(node.run_with_writes(12), 0, "{case}");
+            assert!(!node.admits(), "precondition: writes are refused, {case}");
+        }
+    }
+
+    /// The other side of that limit: shedding every unsubscribed contract makes
+    /// just enough room, so it must happen.
+    #[tokio::test]
+    async fn contracts_are_shed_when_their_code_makes_just_enough_room() {
+        for deletes_late in [false, true] {
+            for (case, spec, all) in [
+                (
+                    "short free disk",
+                    CodeHeavy {
+                        subscribed: 126,
+                        ..Default::default()
+                    },
+                    24,
+                ),
+                (
+                    "ample free disk",
+                    CodeHeavy {
+                        contracts: 200,
+                        subscribed: 190,
+                        available: 100 * GIB,
+                        ..Default::default()
+                    },
+                    10,
+                ),
+                (
+                    "free disk that shedding itself makes ample",
+                    CodeHeavy {
+                        contracts: 200,
+                        subscribed: 190,
+                        available: GIB - 10 * MIB,
+                        ..Default::default()
+                    },
+                    10,
+                ),
+            ] {
+                let mut node = spec.node().await;
+                node.deletes_late = deletes_late;
+                assert_eq!(node.run_with_writes(60), all, "{case}");
+                assert!(node.admits(), "{case}");
+            }
+        }
+    }
+
+    /// The state of contracts that would be shed goes with them, so it must not
+    /// count as staying: 114 MiB of subscribed code leaves room for 1 MiB, but
+    /// not beside the 14 MiB of state the other contracts hold now.
+    #[tokio::test]
+    async fn state_that_shedding_frees_counts_as_room() {
+        let mut node = CodeHeavy {
+            contracts: 134,
+            subscribed: 114,
+            state: 700 * 1024,
+            ..Default::default()
+        }
+        .node()
+        .await;
+        assert!(node.run_with_writes(40) > 0);
+        assert!(node.admits());
+    }
+
+    /// Shedding must stop when none of the code it should have freed is
+    /// deleted, and carry on once some is.
+    #[tokio::test]
+    async fn shedding_for_code_stops_while_no_shed_code_is_deleted() {
+        let mut node = CodeHeavy::default().node().await;
+        node.stuck = usize::MAX;
+        assert_eq!(node.run_with_writes(30), 12, "three batches of 4");
+        assert!(!node.admits());
+
+        // It tries one batch a day.
+        assert_eq!(node.run(super::CODE_SHED_RETRY_TICKS as usize), 0);
+        assert_eq!(node.run_with_writes(30), 4);
+
+        // Pressure that ends and comes back starts afresh.
+        node.manager.configure_disk_budget(0.5, GIB);
+        node.run(1);
+        node.manager.configure_disk_budget(0.5, 128 * MIB);
+        assert_eq!(node.run_with_writes(30), 11, "batches of 4, 4 and 3");
+        assert!(!node.admits());
+
+        node.stuck = 0;
+        assert!(
+            node.run_with_writes(20) > 0,
+            "deleted code resumes the shed"
+        );
+        assert!(node.admits());
+    }
+
+    /// One blob that is never deleted must not stop the shed while other code
+    /// is deleted: not after a quiet period in which nothing was due for
+    /// deletion, and not while the copies of a shared code go one by one.
+    #[tokio::test]
+    async fn one_undeletable_blob_does_not_stop_shedding_for_code() {
+        for quiet_ticks in [0, 3, 10] {
+            let mut node = CodeHeavy::default().node().await;
+            node.stuck = 1;
+            assert!(node.run_with_writes(5) > 0);
+            assert!(!node.admits());
+            node.run(quiet_ticks);
+            node.run_with_writes(30);
+            assert!(node.admits(), "after {quiet_ticks} quiet ticks");
+        }
+
+        let mut node = CodeHeavy {
+            contracts: 1,
+            sharing: 8,
+            ..Default::default()
+        }
+        .node()
+        .await;
+        node.stuck = 1;
+        assert_eq!(node.run_with_writes(20), 9);
+        assert!(node.admits());
+    }
+
+    /// The compile cache can be pruned to its 32 MiB floor, so only that much
+    /// of it may count as code pressure. With a 16 MiB floor for state, 80 MiB
+    /// of code fills the 128 MiB budget and 79 MiB does not.
+    #[tokio::test]
+    async fn only_the_compile_cache_floor_counts_towards_shedding_contracts() {
+        for (contracts, sheds) in [(79, false), (80, true)] {
+            let mut node = CodeHeavy {
+                contracts,
+                compile_cache: 100 * MIB,
+                ..Default::default()
+            }
+            .node()
+            .await;
+            assert_eq!(
+                node.run_with_writes(6) > 0,
+                sheds,
+                "{contracts} MiB of code"
+            );
+        }
     }
 
     /// #5652: code is shed only after three pressured recomputes in a row, so
-    /// a passing free-disk dip costs nothing.
+    /// a passing free-disk dip costs nothing. It then goes on, one contract per
+    /// tick, until no copy of the code is left: the code of a contract that
+    /// still has copies here is not expected to be deleted.
     #[tokio::test]
     async fn code_is_shed_only_after_three_pressured_recomputes_in_a_row() {
+        const COPIES: u32 = 8;
         let dir = crate::util::tests::get_temp_dir();
         let storage = Storage::new(dir.path()).await.expect("create storage");
-        for i in 0..2 {
+        for i in 0..COPIES {
             // Little state, so only the code puts the disk under pressure.
             let meta = HostingMetadata::new(0, 0, 1024, CODE, false);
             storage
@@ -13582,7 +14124,7 @@ mod shrink_pacing_tests {
         let disk = tempfile::tempdir().expect("tempdir");
         let contracts_dir = disk.path().join("contracts");
         std::fs::create_dir_all(&contracts_dir).expect("create dir");
-        std::fs::File::create(contracts_dir.join("code.wasm"))
+        std::fs::File::create(blob_path(&contracts_dir, &key(0)))
             .and_then(|file| file.set_len(150 * MIB))
             .expect("create blob");
         let manager = HostingManager::new(GIB);
@@ -13596,13 +14138,14 @@ mod shrink_pacing_tests {
             db_dir: disk.path().join("db"),
             webapp_cache_dir: disk.path().join("webapp"),
         });
-        manager.seed_configured_disk_tracker_for_test([(key(0), 1024), (key(1), 1024)]);
+        manager.seed_configured_disk_tracker_for_test((0..COPIES).map(|i| (key(i), 1024)));
         manager.end_startup_grace_for_test();
         // One write attempt, recompute and sweep; returns how many were shed.
         let tick = |disk_cap: u64| {
             manager.configure_disk_budget(0.5, disk_cap);
             // Admitted until a recompute installs a budget.
             let _verdict = manager.admit_wasm_write(MIB);
+            manager.refresh_disk_usage();
             manager
                 .recompute_effective_budget(500 * MIB)
                 .expect("seeded tracker");
@@ -13616,6 +14159,9 @@ mod shrink_pacing_tests {
             [tick(128 * MIB), tick(128 * MIB), tick(128 * MIB)],
             [0, 0, 1]
         );
+        for _ in 1..COPIES {
+            assert_eq!(tick(128 * MIB), 1);
+        }
     }
 
     /// #4868: on a node held at its disk budget, contracts that keep growing
