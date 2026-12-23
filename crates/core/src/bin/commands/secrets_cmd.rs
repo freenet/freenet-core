@@ -325,8 +325,8 @@ pub struct ImportArgs {
     pub into_user: Option<String>,
     /// Overwrite an existing secret at the same delegate+id. Without this an
     /// existing value is left untouched and reported as skipped. A delegate's
-    /// own list of its keys (River has one) is combined either way, so that data
-    /// from both sides stays visible.
+    /// own list of what it holds (River's rooms, Delta's sites) is combined
+    /// either way, so that data from both sides stays visible.
     #[clap(long)]
     pub overwrite: bool,
 }

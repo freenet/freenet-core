@@ -1658,7 +1658,8 @@ pub(crate) enum ContractHandlerEvent {
         key_kind: BundleKeyKind,
         /// Collision policy: `false` skips+reports an entry whose secret already
         /// exists; `true` overwrites it (the prior value is snapshotted first).
-        /// A delegate's own key list is combined either way (`import_bundle`).
+        /// A delegate's own list of what it holds is combined either way
+        /// (`import_bundle`).
         overwrite: bool,
     },
     /// Response to an `ImportSecrets` request: the per-entry import accounting,
