@@ -98,8 +98,9 @@ pub const EXIT_CODE_UPDATE_TASK_ENDED: i32 = 46;
 ///   `pkill` / `kill_stale_freenet_processes` or `freenet update` on 47; they
 ///   back off with a message pointing at the conflicting non-Freenet program.
 /// - The Nix and Docker wrappers skip `freenet update` and exit 47.
-/// - The runit `finish` script (service/runit.rs) and install.sh's hand-run
-///   loop are the exception: before they give up on 47 (runit at its
+/// - The runit `finish` script (service/runit.rs), the OpenRC supervisor
+///   script (service/openrc.rs) and install.sh's hand-run loop are the
+///   exception: before they give up on 47 (runit and OpenRC at their
 ///   failure cap, the loop at once) they run `freenet update` once with
 ///   `FREENET_POST_STOP_EXIT_CODE` set but empty, and restart only if it
 ///   installed a release. A release

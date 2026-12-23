@@ -2234,8 +2234,8 @@ check_eq "systemd_running: booted systemd with systemctl" "yes" "$(systemd_runni
 check_eq "systemd_running: systemctl present but systemd not booted" "no" "$(systemd_running_in "$NOSD_ROOT" 1)"
 check_eq "systemd_running: booted marker but no systemctl" "no" "$(systemd_running_in "$SD_ROOT" 0)"
 
-# setup_service on an OpenRC host: never calls `service install` (which can
-# only fail there), and prints the detected init system plus how to run by hand.
+# setup_service on an s6 host (unsupported init): never calls `service install`
+# (which can only fail there), and prints the detected init system plus how to run by hand.
 NOSD_LOG="$TEST_TMP/nosd-calls.log"
 : > "$NOSD_LOG"
 # shellcheck disable=SC2016
@@ -2243,7 +2243,7 @@ nosd_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" SVC_LOG="$NOSD_LOG" FAKE_
     . "$INSTALL"
     os="linux"
     systemd_running() { return 1; }
-    detect_init_system() { echo openrc; }
+    detect_init_system() { echo s6; }
     is_root() { return 1; }
     sudo_noninteractive_ok() { return 0; }
     has_system_unit() { return 1; }
@@ -2259,8 +2259,12 @@ case "$nosd_out" in
     *) fail "setup_service (no systemd): returns success under set -eu" "got: $nosd_out" ;;
 esac
 case "$nosd_out" in
-    *"does not use systemd (init system looks like: openrc)"*) pass "setup_service (no systemd): names the detected init system" ;;
+    *"does not use systemd (init system looks like: s6)"*) pass "setup_service (no systemd): names the detected init system" ;;
     *) fail "setup_service (no systemd): names the detected init system" "got: $nosd_out" ;;
+esac
+case "$nosd_out" in
+    *"supports systemd, runit and OpenRC on Linux"*) pass "setup_service (no systemd): names systemd, runit and OpenRC as supported" ;;
+    *) fail "setup_service (no systemd): names systemd, runit and OpenRC as supported" "got: $nosd_out" ;;
 esac
 case "$nosd_out" in
     *"FREENET_SUPERVISED=1 $FAKE_SVC_BIN network; s=\$?"*"0|43) break"*"47) FREENET_POST_STOP_EXIT_CODE= $FAKE_SVC_BIN update --quiet || break"*"*) FREENET_POST_STOP_EXIT_CODE=\$s $FAKE_SVC_BIN update --quiet"*) pass "setup_service (no systemd): shows how to run and update the node by hand" ;;
@@ -2353,6 +2357,86 @@ for case_root in "$RUNIT_SVC_ROOT:yes" "$ARTIX_SVC_ROOT:yes" "$NO_SVC_ROOT:no"; 
     check_eq "has_runit_service: ${case_root%:*}" "${case_root##*:}" "$got"
 done
 
+# On OpenRC (Alpine, Gentoo, Artix with OpenRC), `freenet service install --system`
+# writes an OpenRC service that supervises, restarts and updates the node, so
+# the installer points there instead of the hand-run loop.
+: > "$NOSD_LOG"
+# shellcheck disable=SC2016
+openrc_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" SVC_LOG="$NOSD_LOG" FAKE_SVC_BIN="$FAKE_SVC_BIN" sh -eu -c '
+    . "$INSTALL"
+    os="linux"
+    systemd_running() { return 1; }
+    detect_init_system() { echo openrc; }
+    has_openrc_service() { return 1; }
+    is_root() { return 1; }
+    sudo_noninteractive_ok() { return 0; }
+    has_system_unit() { return 1; }
+    has_user_unit() { return 1; }
+    has_cmd() { case "$1" in sudo) return 0 ;; *) return 1 ;; esac; }
+    sudo() { printf "SUDO:%s\n" "$*" >> "$SVC_LOG"; }
+    setup_service "$FAKE_SVC_BIN" 0 0 0
+    echo "RC:$?"
+' 2>&1)
+check_eq "setup_service (openrc): runs no service or sudo command" "" "$(cat "$NOSD_LOG")"
+case "$openrc_out" in
+    *"RC:0"*) pass "setup_service (openrc): returns success under set -eu" ;;
+    *) fail "setup_service (openrc): returns success under set -eu" "got: $openrc_out" ;;
+esac
+case "$openrc_out" in
+    *"uses OpenRC, not systemd"*"sudo $FAKE_SVC_BIN service install --system"*) pass "setup_service (openrc): prints the OpenRC service install command" ;;
+    *) fail "setup_service (openrc): prints the OpenRC service install command" "got: $openrc_out" ;;
+esac
+case "$openrc_out" in
+    *"while :; do"*|*"issues/5125"*) fail "setup_service (openrc): no hand-run loop or tracking issue" "got: $openrc_out" ;;
+    *) pass "setup_service (openrc): no hand-run loop or tracking issue" ;;
+esac
+
+# Re-running the installer on an OpenRC host whose service is already installed
+# prints restart advice and records system mode for the closing hints.
+# shellcheck disable=SC2016
+openrc_up_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '
+    . "$INSTALL"
+    has_openrc_service() { return 0; }
+    warn_no_systemd /opt/fn/freenet openrc
+' 2>&1)
+case "$openrc_up_out" in
+    *"NOT running"*|*"service install"*) fail "warn_no_systemd (openrc, installed): no install advice" "got: $openrc_up_out" ;;
+    *"sudo /opt/fn/freenet service restart"*) pass "warn_no_systemd (openrc, installed): says how to restart" ;;
+    *) fail "warn_no_systemd (openrc, installed): says how to restart" "got: $openrc_up_out" ;;
+esac
+# shellcheck disable=SC2016
+openrc_mode=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '
+    . "$INSTALL"
+    has_openrc_service() { return 0; }
+    installed_service_mode=""
+    warn_no_systemd /opt/fn/freenet openrc >/dev/null 2>&1
+    echo "$installed_service_mode"
+')
+check_eq "warn_no_systemd (openrc, installed): records a system service for the closing hints" "system" "$openrc_mode"
+# shellcheck disable=SC2016
+openrc_sp_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '
+    . "$INSTALL"
+    has_openrc_service() { return 0; }
+    warn_no_systemd "/opt/My Apps/freenet" openrc
+    has_openrc_service() { return 1; }
+    warn_no_systemd "/opt/My Apps/freenet" openrc
+' 2>&1)
+case "$openrc_sp_out" in
+    *"  sudo '/opt/My Apps/freenet' service restart"*"  sudo '/opt/My Apps/freenet' service install --system"*) pass "warn_no_systemd (openrc): quotes a path with spaces in the sudo hints" ;;
+    *) fail "warn_no_systemd (openrc): quotes a path with spaces in the sudo hints" "got: $openrc_sp_out" ;;
+esac
+OPENRC_SUP_ROOT=$(make_init_root openrc-sup f:etc/freenet/openrc-supervisor)
+OPENRC_MARKER_ROOT=$(make_init_root openrc-marker d:etc/init.d)
+printf '#!/sbin/openrc-run\n# Managed by freenet service install\n' > "$OPENRC_MARKER_ROOT/etc/init.d/freenet"
+OPENRC_FOREIGN_ROOT=$(make_init_root openrc-foreign d:etc/init.d)
+printf '#!/sbin/openrc-run\n# Custom hand-written init script\n' > "$OPENRC_FOREIGN_ROOT/etc/init.d/freenet"
+OPENRC_NOSVC_ROOT=$(make_init_root openrc-nosvc d:etc/init.d)
+for case_root in "$OPENRC_SUP_ROOT:yes" "$OPENRC_MARKER_ROOT:yes" "$OPENRC_FOREIGN_ROOT:no" "$OPENRC_NOSVC_ROOT:no"; do
+    # shellcheck disable=SC2016
+    got=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; if has_openrc_service "$1"; then echo yes; else echo no; fi' _ "${case_root%:*}")
+    check_eq "has_openrc_service: ${case_root%:*}" "${case_root##*:}" "$got"
+done
+
 # The printed loop is real shell that users paste, so run it. A fake binary
 # exits 42 (update needed), then 1 (crash), then 43 (another node holds the
 # port): the loop must update after each of the first two with the stop status
@@ -2376,7 +2460,7 @@ exit "${LOOP_UPDATE_RC:-0}"
 EOF
 chmod +x "$LOOP_BIN"
 # shellcheck disable=SC2016
-loop_src=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; warn_no_systemd "$1" openrc' _ "$LOOP_BIN" \
+loop_src=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; warn_no_systemd "$1" s6' _ "$LOOP_BIN" \
     | sed -n '/^  while :; do$/,/^  done$/p')
 # shellcheck disable=SC2016
 sh -c 'sleep() { :; }; eval "$1"' _ "$loop_src"

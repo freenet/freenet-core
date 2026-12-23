@@ -5,7 +5,7 @@ name: Install E2E (Linux without systemd)
 # container, driven by scripts/install-e2e-linux.sh (read its header for what
 # each run checks). It installs real releases, runs the supervisor the
 # installer points to, crashes the node to exercise the update path, holds the
-# client API port to check the exit 47 handling (runit backs off without
+# client API port to check the exit 47 handling (the services back off without
 # updating; the hand-run loop checks for a release once, then stops), and
 # uninstalls (#5125).
 #
@@ -16,15 +16,13 @@ name: Install E2E (Linux without systemd)
 # PRs that change the installer or the Linux service code. Not a required
 # check (a path-filtered required check never reports on other PRs, #5451).
 #
-# The Void job installs the runit service with a freenet binary built from
-# this checkout, so a PR that changes the service code tests its own code.
+# The Void and Alpine jobs install the runit and OpenRC services with a freenet
+# binary built from this checkout, so a PR that changes the service code tests
+# its own code. Alpine has no glibc and gets a static musl build.
 #
 # One job does need systemd, the runner's own: service-disable-systemd-e2e runs
 # `freenet service disable --system` against a system service. It is here to
 # share the built binary and the path filter.
-#
-# When OpenRC service support lands (#5125 phase 2), the Alpine job should run
-# the service instead of the hand-run loop.
 
 on:
   schedule:
@@ -52,6 +50,7 @@ on:
       - "crates/core/src/bin/commands/service.rs"
       - "crates/core/src/bin/commands/service/disable_marker.rs"
       - "crates/core/src/bin/commands/service/linux.rs"
+      - "crates/core/src/bin/commands/service/openrc.rs"
       - "crates/core/src/bin/commands/service/purge.rs"
       - "crates/core/src/bin/commands/service/runit.rs"
       - "crates/core/src/bin/commands/uninstall.rs"
@@ -105,6 +104,34 @@ jobs:
           FREENET_E2E_BINARY: ${{ runner.temp }}/freenet-bin/freenet
         run: scripts/install-e2e-linux.sh void
 
+  openrc-install-e2e:
+    name: install.sh on alpine (OpenRC)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # As in cross-compile.yml.
+      CFLAGS_x86_64_unknown_linux_musl: -march=x86-64 -mtune=generic
+      CXXFLAGS_x86_64_unknown_linux_musl: -march=x86-64 -mtune=generic
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools musl-dev
+      - name: Build a static freenet bin
+        run: cargo build --locked --target x86_64-unknown-linux-musl -p freenet --bin freenet
+      - name: Run install.sh end to end
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FREENET_E2E_NEW_VERSION: ${{ inputs.new_version }}
+          FREENET_E2E_OLD_VERSION: ${{ inputs.old_version }}
+          FREENET_E2E_BINARY: target/x86_64-unknown-linux-musl/debug/freenet
+        run: scripts/install-e2e-linux.sh alpine
+
   service-disable-systemd-e2e:
     name: service disable --system (systemd)
     needs: build-freenet
@@ -132,7 +159,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        distro: [alpine, devuan]
+        distro: [devuan]
     steps:
       - uses: actions/checkout@v7
       - name: Run install.sh end to end

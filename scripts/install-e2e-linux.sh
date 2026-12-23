@@ -12,22 +12,23 @@
 #   - the installer prints no raw errors (systemctl failures, `os error`,
 #     `Caused by:`) and explains the missing systemd for the detected init;
 #   - the node runs under the supervisor the installer points to: the runit
-#     service on Void, the printed hand-run loop on Alpine (OpenRC) and Devuan
-#     (sysvinit);
+#     service on Void, the OpenRC service on Alpine, the printed hand-run loop
+#     on Devuan (sysvinit);
 #   - the update path: a manual `freenet update`, and a crashed node that the
 #     supervisor updates to the LATEST release and restarts;
-#   - exit 47 (a non-Freenet program holds the client API port): the runit
-#     service backs off without updating (below its give-up cap, where it
+#   - exit 47 (a non-Freenet program holds the client API port): the runit or
+#     OpenRC service backs off without updating (below its give-up cap, where it
 #     checks once for a release; the run does not reach the cap); the
 #     hand-run loop checks once for a newer release (#6889) and, with the
 #     latest already installed, stops;
-#   - on Void, `sudo freenet service disable --system` keeps the node off and
+#   - on Void and Alpine, `sudo freenet service disable --system` keeps the node off and
 #     `enable` brings it back: the marker is in the service account's config
 #     directory and belongs to it, not to root;
 #   - uninstalling with the command the installer prints.
 #
 # Inside the container runit is a runsvdir scanning /var/service (not runit as
-# PID 1), OpenRC is marked by /run/openrc, Devuan by its /etc/inittab. That is
+# PID 1), OpenRC is marked by /run/openrc and driven by its real rc-service and
+# supervise-daemon, Devuan by its /etc/inittab. That is
 # what install.sh and `freenet service install` detect on a booted host.
 #
 # Environment:
@@ -35,14 +36,15 @@
 #       default: the latest release and the one before (GitHub API).
 #   FREENET_E2E_INSTALL_SH  installer to test (default: scripts/install.sh).
 #   FREENET_E2E_BINARY      a freenet binary built from this checkout. On Void
-#       it replaces the installed latest release before the runit service is
-#       installed, so the service code under test writes the service. Needed
-#       until a release carries runit support (#6865 shipped after v0.2.179).
+#       and Alpine it replaces the installed latest release before the service
+#       is installed, so the service code under test writes the service. Needed
+#       until a release carries runit (#6865 shipped after v0.2.179) or OpenRC
+#       support. Alpine has no glibc, so it needs a static musl build.
 #   FREENET_E2E_KEEP=1      keep the container for debugging.
 #   GITHUB_TOKEN            optional, for the release API.
 #
 # Known gaps are reported as `::warning::` lines and do not fail the run:
-#   - `freenet update` does not restart a runit node (it only knows systemd
+#   - `freenet update` does not restart a runit or OpenRC node (it only knows systemd
 #     and launchd), so the old version keeps running until a restart.
 set -euo pipefail
 
@@ -160,7 +162,11 @@ host_main() {
     }
     trap cleanup EXIT
     echo "Testing install.sh on $distro ($image): old=$FREENET_E2E_OLD_VERSION new=$FREENET_E2E_NEW_VERSION"
-    docker run -d --name "$name" -v "$work:/e2e:ro" "$image" sleep infinity >/dev/null
+    # supervise-daemon detaches, and stopping it waits until PID 1 has reaped
+    # it, which `sleep` never does; --init runs an init that does.
+    run_flags=()
+    if [ "$distro" = alpine ]; then run_flags=(--init); fi
+    docker run -d "${run_flags[@]}" --name "$name" -v "$work:/e2e:ro" "$image" sleep infinity >/dev/null
     docker exec "$name" sh -c "$PREPARE" prepare "$distro" "$E2E_USER"
     if [ "$distro" = void ]; then
         # runit's process supervisor, as stage 2 of runit-init starts it.
@@ -278,7 +284,7 @@ diag() {
         echo "pid $p exe: $(as_user readlink "/proc/$p/exe" 2>&1)"
     done
     echo "binary version: $(binary_version) (expected new: $FREENET_E2E_NEW_VERSION)"
-    tail -n 30 /var/log/freenet/current 2>/dev/null || true
+    tail -n 30 /var/log/freenet/current /var/log/freenet/supervisor.log 2>/dev/null || true
     echo "---"
 }
 
@@ -505,6 +511,158 @@ test_runit() {
     done
 }
 
+# True if the installed binary has OpenRC service support (#5125).
+supports_openrc() { grep -qaF 'Freenet OpenRC service installed' "$BIN"; }
+
+# `freenet service <action>` when the installed binary knows OpenRC, else
+# OpenRC's own rc-service, so older releases can still be driven by the service.
+openrc_svc() {
+    if supports_openrc; then
+        as_user sudo "$BIN" service "$1"
+    else
+        echo "(freenet $(binary_version) predates OpenRC support; running: rc-service freenet $1)"
+        rc-service freenet "$1"
+    fi
+}
+
+# Re-install the old release over the running service and restart it.
+openrc_downgrade() {
+    out=$1
+    run_installer "$FREENET_E2E_OLD_VERSION" "$out"
+    check_installed_version "$FREENET_E2E_OLD_VERSION"
+    expect "re-install message" "The Freenet OpenRC service is installed. To run the new version now:" "$out"
+    if [ -z "$(printed_sudo_line "service restart" "$out")" ]; then
+        fail "install.sh did not print the OpenRC restart command"
+    fi
+    old_pid=$(node_pid)
+    openrc_svc restart || fail "service restart failed"
+    if ! wait_for 60 restarted_node_running "$old_pid"; then
+        fail "a service restart did not run the re-installed binary"
+        diag
+        return 1
+    fi
+}
+
+test_openrc() {
+    sup_log=/var/log/freenet/supervisor.log
+    out=/tmp/install-new.log
+    log "Alpine: install $FREENET_E2E_NEW_VERSION with install.sh"
+    run_installer "$FREENET_E2E_NEW_VERSION" "$out"
+    check_installed_version "$FREENET_E2E_NEW_VERSION"
+    expect "no-systemd message" "This system uses OpenRC, not systemd" "$out"
+    if [ -f /e2e/freenet-under-test ]; then
+        log "Alpine: replace the installed release with the freenet binary under test"
+        install -m 0755 -o "$E2E_USER" /e2e/freenet-under-test "$BIN"
+        "$BIN" --version
+    fi
+    install_cmd=$(printed_sudo_line "service install --system" "$out")
+    if [ -z "$install_cmd" ]; then
+        fail "install.sh did not print the OpenRC service install command"
+        return
+    fi
+
+    log "Alpine: run the printed command: $install_cmd"
+    svc_out=/tmp/service-install.log
+    rc=0
+    as_user sh -c "$install_cmd" > "$svc_out" 2>&1 || rc=$?
+    cat "$svc_out"
+    [ "$rc" -eq 0 ] || fail "'$install_cmd' exited $rc"
+    check_no_raw_errors "service install" "$svc_out"
+    expect "service install" "OpenRC started the service" "$svc_out"
+    # node_pid only matches processes of the unprivileged user.
+    if ! wait_for 60 node_running; then
+        fail "OpenRC did not start the node as $E2E_USER"
+        rc-service freenet status || true
+        diag
+        return
+    fi
+    rc-service freenet status || fail "rc-service does not report the service as started"
+    # Captured, not piped to grep -q: an early close fails under pipefail.
+    enabled=$(rc-update show default)
+    case "$enabled" in
+        *freenet*) ;;
+        *) fail "the service is not enabled in the default runlevel" ;;
+    esac
+
+    log "Alpine: re-install $FREENET_E2E_OLD_VERSION, then a manual 'freenet update'"
+    out2=/tmp/install-old.log
+    openrc_downgrade "$out2" || return
+    old_pid=$(node_pid)
+    up_out=/tmp/update.log
+    rc=0
+    as_user "$BIN" update > "$up_out" 2>&1 || rc=$?
+    cat "$up_out"
+    [ "$rc" -eq 0 ] || fail "freenet update exited $rc"
+    check_no_raw_errors "freenet update" "$up_out"
+    check_installed_version "$FREENET_E2E_NEW_VERSION"
+    if ! wait_for 30 new_node_running "$old_pid"; then
+        warn_gap "Known gap: 'freenet update' did not restart the OpenRC service, so the node still runs $FREENET_E2E_OLD_VERSION until 'sudo freenet service restart'."
+        openrc_svc restart || fail "service restart failed"
+        wait_for 60 new_node_running "$old_pid" || fail "node did not run $FREENET_E2E_NEW_VERSION after a service restart"
+    fi
+
+    log "Alpine: 'service disable --system' keeps the node off, 'enable' brings it back"
+    test_disable_system
+
+    log "Alpine: re-install $FREENET_E2E_OLD_VERSION over the running service"
+    openrc_downgrade /tmp/install-old-again.log || return
+
+    log "Alpine: crash the node; the supervisor must update it and restart"
+    old_pid=$(node_pid)
+    kill -KILL "$old_pid"
+    if ! wait_for 240 new_node_running "$old_pid"; then
+        fail "after a crash, the supervisor did not update to $FREENET_E2E_NEW_VERSION and restart the node"
+        diag
+    fi
+
+    # With the latest release installed: an older node exits 42 for its
+    # update before it ever checks the port.
+    log "Alpine: exit 47 (port held by another program) must not run the updater below the give-up cap"
+    openrc_svc stop || fail "service stop failed"
+    wait_for 60 node_gone || fail "node still running after service stop"
+    # Only lines logged from here on count.
+    log_lines=$(wc -l < "$sup_log" 2>/dev/null || echo 0)
+    start_port_holder
+    openrc_svc start || fail "service start failed"
+    if ! wait_for 90 sh -c "tail -n +$((log_lines + 1)) $sup_log | grep -q 'the client API port is used by another program'"; then
+        fail "the supervisor did not report the port held by another program (exit 47)"
+        diag
+    fi
+    # Any of the supervisor's updater outcomes (openrc.rs) means it ran it.
+    if tail -n "+$((log_lines + 1))" "$sup_log" | grep -E 'update exit|updated or rolled back|nothing to update|update after exit'; then
+        fail "exit 47 under OpenRC ran the updater (lines above)"
+    fi
+    # This stop interrupts the supervisor's backoff.
+    openrc_svc stop || fail "service stop during the exit 47 backoff failed"
+    stop_port_holder
+    openrc_svc start || fail "service start after the port was freed failed"
+    wait_for 60 node_running || fail "the node did not start after the port was freed"
+
+    log "Alpine: uninstall with the printed command"
+    if ! supports_openrc && [ -f /e2e/freenet-under-test ]; then
+        echo "(freenet $(binary_version) predates OpenRC support; uninstalling with the binary under test)"
+        rm -f "$BIN"
+        install -m 0755 -o "$E2E_USER" /e2e/freenet-under-test "$BIN"
+    fi
+    uninstall_cmd=$(printed_sudo_line uninstall "$out2")
+    if [ -z "$uninstall_cmd" ]; then
+        fail "install.sh did not print 'sudo ... uninstall' for the OpenRC service"
+        uninstall_cmd="sudo $BIN uninstall"
+    fi
+    un_out=/tmp/uninstall.log
+    rc=0
+    as_user sh -c "$uninstall_cmd" > "$un_out" 2>&1 || rc=$?
+    cat "$un_out"
+    [ "$rc" -eq 0 ] || fail "'$uninstall_cmd' exited $rc"
+    check_no_raw_errors "uninstall" "$un_out"
+    wait_for 30 node_gone || fail "node still running after uninstall"
+    for p in /etc/init.d/freenet /etc/freenet/openrc-supervisor /etc/runlevels/default/freenet "$BIN"; do
+        if [ -e "$p" ] || [ -L "$p" ]; then
+            fail "uninstall left $p behind"
+        fi
+    done
+}
+
 # The loop install.sh prints for init systems it has no service for.
 extract_loop() {
     sed -n '/^  while :; do$/,/^  done$/p' "$1"
@@ -559,8 +717,7 @@ test_hand_run_loop() {
     as_user timeout 180 sh -x /tmp/loop.sh > /tmp/loop47.log 2>&1 || rc=$?
     stop_port_holder
     cat /tmp/loop47.log
-    # A loop that breaks on 47 exits 0. GNU timeout exits 124 when it fires,
-    # BusyBox's (Alpine) 143.
+    # A loop that breaks on 47 exits 0; timeout exits 124 when it fires.
     if [ "$rc" -ne 0 ]; then
         fail "the loop did not end by itself with the client API port held (exit $rc)"
         diag
@@ -602,7 +759,7 @@ inner_main() {
         # A step that cannot go on returns non-zero after recording why. Called
         # from `||`, so `set -e` is off inside: steps check their own results.
         void) test_runit || true ;;
-        alpine) test_hand_run_loop alpine openrc || true ;;
+        alpine) test_openrc || true ;;
         devuan) test_hand_run_loop devuan sysvinit || true ;;
     esac
     if [ "$FAILED" -ne 0 ]; then

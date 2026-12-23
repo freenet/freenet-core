@@ -376,7 +376,7 @@ mkdir -p "$hint_tmp/my bin"
 printf '#!/bin/sh\n' > "$hint_tmp/my bin/freenet"
 chmod +x "$hint_tmp/my bin/freenet"
 # shellcheck disable=SC2016
-hint_path=$(PATH="$hint_tmp/my bin:$PATH" FREENET_UNINSTALL_SH_LIB=1 sh -c '. "$1"; SYSTEM_UNIT="$2"; sudo_freenet_cmd' _ "$UNINSTALL" "$hint_tmp/missing.service" 2>&1)
+hint_path=$(PATH="$hint_tmp/my bin:$PATH" FREENET_UNINSTALL_SH_LIB=1 sh -c '. "$1"; SYSTEM_UNIT="$2/missing.service"; OPENRC_SUPERVISOR="$2/missing-openrc"; RUNIT_SV_DIR="$2/missing-void"; RUNIT_ARTIX_SV_DIR="$2/missing-artix"; sudo_freenet_cmd' _ "$UNINSTALL" "$hint_tmp" 2>&1)
 if [ "$hint_path" = "sudo '$hint_tmp/my bin/freenet'" ]; then
     pass "sudo_freenet_cmd: no unit, uses the absolute PATH binary, quoted"
 else
@@ -406,6 +406,87 @@ if grep -q '^    if \[ -f "\$SYSTEM_UNIT" \]; then$' "$UNINSTALL" && grep -q '^ 
     pass "uninstall.sh: an existing system unit gets warn_system_unit"
 else
     fail "uninstall.sh: an existing system unit gets warn_system_unit" "call site not found"
+fi
+
+# runit and OpenRC system services also supply the binary path to sudo_freenet_cmd
+# (with spaces and apostrophes preserved) and emit native removal warnings that
+# never invoke the freenet binary Step 2 deletes.
+mkdir -p "$hint_tmp/sv/freenet" "$hint_tmp/openrc"
+cat > "$hint_tmp/sv/freenet/run" <<'EOF'
+#!/bin/sh
+SERVICE_USER='alice'
+exec chpst -u "$SERVICE_USER" env HOME='/home/alice' USER="$SERVICE_USER" \
+    LOGNAME="$SERVICE_USER" FREENET_SUPERVISED=1 FREENET_SYSTEMD_FAST_CRASH=1 '/home/al ice/o'\''connor/freenet' network
+EOF
+# shellcheck disable=SC2016
+hint_runit=$(FREENET_UNINSTALL_SH_LIB=1 sh -c '
+    . "$1"
+    SYSTEM_UNIT="$2/missing.service"
+    OPENRC_SUPERVISOR="$2/missing-openrc"
+    RUNIT_SV_DIR="$2/sv/freenet"
+    RUNIT_ARTIX_SV_DIR="$2/missing-artix"
+    sudo_freenet_cmd
+' _ "$UNINSTALL" "$hint_tmp" 2>&1)
+if [ "$hint_runit" = "sudo '/home/al ice/o'\''connor/freenet'" ]; then
+    pass "sudo_freenet_cmd: uses the runit service's quoted binary"
+else
+    fail "sudo_freenet_cmd: uses the runit service's quoted binary" "got: $hint_runit"
+fi
+
+cat > "$hint_tmp/openrc/openrc-supervisor" <<'EOF'
+#!/bin/sh
+SERVICE_USER='alice'
+BINARY='/opt/fn dir/freenet'
+EOF
+# shellcheck disable=SC2016
+hint_openrc=$(FREENET_UNINSTALL_SH_LIB=1 sh -c '
+    . "$1"
+    SYSTEM_UNIT="$2/missing.service"
+    OPENRC_SUPERVISOR="$2/openrc/openrc-supervisor"
+    RUNIT_SV_DIR="$2/missing-void"
+    RUNIT_ARTIX_SV_DIR="$2/missing-artix"
+    sudo_freenet_cmd
+' _ "$UNINSTALL" "$hint_tmp" 2>&1)
+if [ "$hint_openrc" = "sudo '/opt/fn dir/freenet'" ]; then
+    pass "sudo_freenet_cmd: uses the OpenRC supervisor's BINARY path"
+else
+    fail "sudo_freenet_cmd: uses the OpenRC supervisor's BINARY path" "got: $hint_openrc"
+fi
+
+# shellcheck disable=SC2016
+runit_warn=$(FREENET_UNINSTALL_SH_LIB=1 sh -c '. "$1"; warn_runit_service "$2"' _ "$UNINSTALL" "$hint_tmp/sv/freenet" 2>&1 || true)
+case "$runit_warn" in
+    *"service uninstall"*) fail "warn_runit_service: no command that runs the deleted binary" "got: $runit_warn" ;;
+    *"sudo sv down $hint_tmp/sv/freenet"*"sudo rm -rf $hint_tmp/sv/freenet"*) pass "warn_runit_service: prints native runit removal command" ;;
+    *) fail "warn_runit_service: prints native runit removal command" "got: $runit_warn" ;;
+esac
+
+printf '#!/sbin/openrc-run\n# Managed by freenet service install\n' > "$hint_tmp/openrc/init-freenet"
+# shellcheck disable=SC2016
+openrc_warn=$(FREENET_UNINSTALL_SH_LIB=1 sh -c '
+    . "$1"
+    OPENRC_INIT="$2/openrc/init-freenet"
+    OPENRC_SUPERVISOR="$2/openrc/openrc-supervisor"
+    warn_openrc_service
+' _ "$UNINSTALL" "$hint_tmp" 2>&1 || true)
+case "$openrc_warn" in
+    *"service uninstall"*) fail "warn_openrc_service: no command that runs the deleted binary" "got: $openrc_warn" ;;
+    *"sudo rc-service freenet stop"*"sudo rc-update del freenet default"*"sudo rm -f $hint_tmp/openrc/init-freenet $hint_tmp/openrc/openrc-supervisor"*) pass "warn_openrc_service: prints native OpenRC removal command" ;;
+    *) fail "warn_openrc_service: prints native OpenRC removal command" "got: $openrc_warn" ;;
+esac
+
+printf '#!/sbin/openrc-run\n# Foreign init script\n' > "$hint_tmp/openrc/foreign-freenet"
+# shellcheck disable=SC2016
+foreign_check=$(FREENET_UNINSTALL_SH_LIB=1 sh -c '
+    . "$1"
+    OPENRC_INIT="$2/openrc/foreign-freenet"
+    OPENRC_SUPERVISOR="$2/openrc/missing-supervisor"
+    if has_openrc_system_service; then echo yes; else echo no; fi
+' _ "$UNINSTALL" "$hint_tmp" 2>&1 || true)
+if [ "$foreign_check" = "no" ]; then
+    pass "has_openrc_system_service: ignores foreign /etc/init.d/freenet"
+else
+    fail "has_openrc_system_service: ignores foreign /etc/init.d/freenet" "got: $foreign_check"
 fi
 rm -rf "$hint_tmp"
 # Note: the `FREENET_ALLOW_ROOT=1` escape hatch for the id==0 guard cannot

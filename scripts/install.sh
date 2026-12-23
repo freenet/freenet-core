@@ -17,9 +17,9 @@
 # when nobody is logged in). It only leaves a node unsupervised when you
 # explicitly opt out, or on a Linux system that does not run systemd (Void,
 # Alpine, Devuan and others). There the installer skips the service and names
-# the init system it detected. On runit (Void) it prints the one command that
-# installs a runit service; elsewhere it prints how to run the node by hand
-# (#5125).
+# the init system it detected. On runit (Void) and OpenRC (Alpine, Gentoo) it
+# prints the one command that installs a service; elsewhere it prints how to
+# run the node by hand (#5125).
 #
 # Options (via environment variables):
 #   FREENET_INSTALL_DIR  - Installation directory (default: ~/.local/bin)
@@ -979,8 +979,8 @@ warn_unsupervised() {
 # systemd booted the machine. systemctl alone is not enough - a container, or a
 # Devuan box with the package installed, can have it without systemd as PID 1.
 # Without both of these the installer does not run `freenet service install`:
-# on Linux it supports systemd, and runit through a separate root-only path
-# that warn_no_systemd points to (#5125).
+# on Linux it supports systemd, and runit and OpenRC through a separate
+# root-only path that warn_no_systemd points to (#5125).
 systemd_running() {
     has_cmd systemctl && [ -d "${1:-}/run/systemd/system" ]
 }
@@ -1020,9 +1020,19 @@ has_runit_service() {
     [ -f "${1:-}/etc/sv/freenet/run" ] || [ -f "${1:-}/etc/runit/sv/freenet/run" ]
 }
 
+# True if `freenet service install --system` already wrote an OpenRC service.
+# Checks our supervisor helper or our marker line in /etc/init.d/freenet so a
+# foreign /etc/init.d/freenet is not mistaken for ours.
+#   $1 = filesystem root (optional; tests pass a fake tree)
+has_openrc_service() {
+    [ -f "${1:-}/etc/freenet/openrc-supervisor" ] ||
+        { [ -f "${1:-}/etc/init.d/freenet" ] &&
+            grep -q '^# Managed by freenet service install$' "${1:-}/etc/init.d/freenet" 2>/dev/null; }
+}
+
 # Explain, on a Linux host without systemd, why no service was set up and how
-# to keep the node running and updating (#5125). On runit that is
-# `sudo freenet service install --system`, which writes a runit service; the
+# to keep the node running and updating (#5125). On runit and OpenRC that is
+# `sudo freenet service install --system`, which writes the host's service; the
 # installer does not run it itself because it needs root and must run the node
 # as the invoking user. The full binary path is printed because sudo's PATH
 # usually lacks ~/.local/bin. Every other init system gets the loop below.
@@ -1038,15 +1048,16 @@ has_runit_service() {
 # in it the updater skips the check, and an empty one still marks the run as
 # the supervisor's, so an auto-update opt-out (#6664) recorded by an earlier
 # start that held the port still applies. The
-# runit finish script does the same at its give-up cap; the systemd unit and
+# runit and OpenRC scripts do the same at their give-up cap; the systemd unit and
 # the other wrappers still never update on 47. The node catches TERM and INT
 # and exits 0, so `kill <pid>` ends the loop too. Any other exit, including
 # a signal the node does not catch (KILL gives 137), runs `freenet update` with the stop status in FREENET_POST_STOP_EXIT_CODE so
 # crash-loop rollback still works. Ctrl-C at the terminal ends the whole loop.
 # Unlike the unit it has no growing restart delay or start limit: it is a
-# stopgap for OpenRC, s6, dinit, sysvinit and the rest until #5125 adds
-# service support for them. It is meant for a terminal multiplexer, not a runit/s6/OpenRC service: those signal the shell running
-# the loop, not the node, so stopping the service would orphan the node.
+# stopgap for s6, dinit, sysvinit and the rest until #5125 adds service support
+# for them. It is meant for a terminal multiplexer, not a runit/s6/OpenRC
+# service: those signal the shell running the loop, not the node, so stopping
+# the service would orphan the node.
 # printf, not echo, for lines carrying the path: dash's echo expands
 # backslashes.
 warn_no_systemd() {
@@ -1085,6 +1096,24 @@ warn_no_systemd() {
             echo ""
             return 0
             ;;
+        openrc)
+            if has_openrc_service ""; then
+                installed_service_mode=system
+                echo "The Freenet OpenRC service is installed. To run the new version now:"
+                printf '  sudo %s service restart\n' "$(shell_word "$1")"
+                echo ""
+                return 0
+            fi
+            warn "This system uses OpenRC, not systemd, so the installer did not set up"
+            warn "a service. Freenet is installed but NOT running under a service"
+            warn "manager. A node started by hand exits when a new release is out"
+            warn "and does not restart on its own."
+            echo ""
+            echo "To run Freenet as an OpenRC service that restarts and updates it, run:"
+            printf '  sudo %s service install --system\n' "$(shell_word "$1")"
+            echo ""
+            return 0
+            ;;
         unknown)
             warn "This system does not use systemd, and the installer could not tell"
             warn "which init system it uses."
@@ -1094,9 +1123,10 @@ warn_no_systemd() {
             ;;
     esac
     if [ "$2" != "systemd" ]; then
-        warn "Freenet's service setup supports systemd and runit on Linux, so Freenet is"
-        warn "installed but NOT running under a service manager. A node started by"
-        warn "hand exits when a new release is out and does not restart on its own."
+        warn "Freenet's service setup supports systemd, runit and OpenRC on Linux, so"
+        warn "Freenet is installed but NOT running under a service manager. A node"
+        warn "started by hand exits when a new release is out and does not restart"
+        warn "on its own."
     fi
     echo ""
     echo "To keep it running and updating, run this loop (sh/bash syntax) in a"
@@ -1900,7 +1930,7 @@ main() {
     if [ "$os" = "linux" ] && ! systemd_running ""; then
         # Void (runit), Alpine (OpenRC), Devuan (sysvinit) and similar: the
         # installer's service setup is systemd-only, so do not offer a service
-        # that can only fail. Say what was detected, and either the runit
+        # that can only fail. Say what was detected, and either the runit/OpenRC
         # service command or how to run by hand (#5125).
         # First, so FREENET_NO_SERVICE=1 here also gets this advice rather
         # than warn_unsupervised's `service install` commands, which would fail.
