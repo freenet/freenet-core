@@ -2326,6 +2326,26 @@ where
                 let contract_key = req.contract.key();
                 let context = req.context;
 
+                // Refused as for a client's PUT (#2257): the PUT driver would
+                // refuse to publish it, after the delegate was told `Ok`.
+                if contains_debug_sections(req.contract.data()) {
+                    let sections = debug_sections(req.contract.data()).join(", ");
+                    let err = ContractError::DebugWasmRejected { sections };
+                    tracing::warn!(
+                        contract = %contract_key,
+                        error = %err,
+                        "A delegate's PutContractRequest failed"
+                    );
+                    inbound_responses.push(InboundDelegateMsg::PutContractResponse(
+                        PutContractResponse {
+                            contract_id: *contract_key.id(),
+                            result: Err(err.to_string()),
+                            context,
+                        },
+                    ));
+                    continue;
+                }
+
                 // Deferrable: on a missing related contract this returns
                 // immediately with the ids instead of awaiting a network GET on
                 // the serial loop (#5544 stall 1). Where parking is
@@ -19178,6 +19198,65 @@ mod hol_4391_tests {
         update.pending.is_put = false;
         apply_resolved_upsert(&mut handler, &delegate, update).await;
         assert!(!op_manager.delegate_puts.is_pending(key.id()));
+    }
+
+    /// #6409. The ordinary delegate PUT, through the contract loop: it is stored
+    /// and queued to be published. A debug build is refused before it is stored,
+    /// as a client's is, because the PUT driver would never publish it.
+    ///
+    /// FALSIFY: answer the PUT without `publish_delegate_put`, or drop the
+    /// `contains_debug_sections` check.
+    #[tokio::test]
+    async fn a_delegate_put_is_stored_and_queued_and_a_debug_build_is_refused() {
+        let _guard = TEST_GUARD.lock().await;
+        let (op_manager, _guards) = build_op_manager("d6409-loop").await;
+        let (send, rcv_halve, _wait) = handler::contract_handler_channel();
+        let mut handler =
+            MockWasmContractHandler::new_test(rcv_halve, Some(op_manager.clone()), "d6409_loop")
+                .await;
+        let release = make_contract(b"d6409_release");
+        // A module holding one empty custom section named `.debug_info`.
+        let debug = make_contract(b"\0asm\x01\0\0\0\0\x0c\x0b.debug_info");
+        assert!(contains_debug_sections(debug.data()), "fixture");
+        let puts: Vec<_> = [&release, &debug]
+            .map(|contract| {
+                OutboundDelegateMsg::PutContractRequest(PutContractRequest::new(
+                    contract.clone(),
+                    WrappedState::new(b"state".to_vec()),
+                    RelatedContracts::default(),
+                ))
+            })
+            .into();
+        let script = handler.runtime_mut().delegate_script.clone();
+        script.lock().unwrap().push_back(puts.into());
+        let handle = GlobalExecutor::spawn(contract_handling(
+            handler,
+            crate::contract::user_input::AutoApprovePrompter,
+        ));
+
+        send.send_to_handler(delegate_event(&test_delegate_key()))
+            .await
+            .expect("the delegate run answers");
+        for (contract, accepted) in [(&release, true), (&debug, false)] {
+            let id = *contract.key().id();
+            assert_eq!(op_manager.delegate_puts.is_pending(&id), accepted);
+            let stored = send
+                .send_to_handler(ContractHandlerEvent::GetQuery {
+                    instance_id: id,
+                    return_contract_code: false,
+                })
+                .await
+                .expect("GET answers");
+            let ContractHandlerEvent::GetResponse {
+                response: Ok(stored),
+                ..
+            } = stored
+            else {
+                panic!("unexpected answer {stored}");
+            };
+            assert_eq!(stored.state.is_some(), accepted);
+        }
+        handle.abort();
     }
 
     /// #6409. A delegate is told when its PUT will not be published: the

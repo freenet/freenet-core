@@ -188,7 +188,8 @@ async fn run_client_put(
 
 /// Drive the PUT of a contract that one of this node's delegates created and
 /// this node has already stored (#6409): the same driver as a client's PUT, with
-/// no client to answer, so a failure is logged. Returns whether it succeeded.
+/// no client to answer, so a failure is logged. Returns what a client would be
+/// told: success can mean that the reply was lost after the contract was sent.
 ///
 /// The related-contract map is empty because a networked node resolves related
 /// state itself and ignores the caller's map.
@@ -222,7 +223,7 @@ pub(super) async fn run_delegate_put(
     );
     match outcome {
         DriverOutcome::Publish(Ok(_)) => {
-            tracing::debug!(%tx, contract = %key, "Published a contract a delegate PUT");
+            tracing::debug!(%tx, contract = %key, "PUT of a delegate's contract succeeded");
         }
         DriverOutcome::Publish(Err(err)) => {
             tracing::warn!(%tx, contract = %key, error = %err, "Failed to publish a contract a delegate PUT");

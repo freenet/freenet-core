@@ -8,15 +8,17 @@
 //!
 //! The answer to the delegate does not wait for the network, as with a
 //! delegate's UPDATE. `Ok` means the contract is stored here and queued to be
-//! published; a publish that cannot be queued is reported as an error. A publish
-//! that fails later is logged, and the delegate can PUT again to retry it. The
-//! queue is in memory, so a restart drops the publishes still waiting in it.
+//! published; a publish that cannot be queued is reported as an error. The delegate
+//! does not hear of a later failure, so a publish that fails, for instance
+//! because the node is offline, goes back to waiting and is tried again after
+//! [`RETRY_BACKOFF`], up to [`MAX_TURNS`] turns. A PUT of the same contract ends
+//! that wait at once. The queue is in memory, so a restart drops what waits in it.
 //!
 //! Because the delegate is answered first, it or an app may UPDATE the contract
 //! while the publish runs. A contract that rejects older states then rejects
 //! the one being published, and the UPDATE itself reaches nobody, as no other
-//! node has the contract yet. So a publish that fails is run again if the stored
-//! state has changed since it was read.
+//! node has the contract yet. So a publish that fails is run again at once if the
+//! stored state has changed since it was read.
 //!
 //! A delegate chooses how many contracts it PUTs, so both the tasks and the
 //! work are bounded. At most [`MAX_RUNNING`] publishes run at once, and at most
@@ -25,6 +27,7 @@
 //! contract that is already waiting therefore needs no second publish.
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -32,12 +35,13 @@ use freenet_stdlib::prelude::{
     ContractContainer, ContractInstanceId, ContractKey, DelegateKey, WrappedState,
 };
 use parking_lot::Mutex;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
-use crate::config::GlobalExecutor;
+use crate::config::{GlobalExecutor, GlobalRng};
 use crate::contract::{ContractHandlerEvent, Priority, StoreResponse};
 use crate::node::OpManager;
 use crate::operations::OpError;
+use crate::util::backoff::ExponentialBackoff;
 
 /// Delegate publishes that may run at once on this node. Each holds a full
 /// state and contract in memory, and a streaming one can last minutes.
@@ -54,12 +58,17 @@ const MAX_WAITING: usize = 1024;
 /// cannot take the whole queue.
 const MAX_WAITING_PER_DELEGATE: usize = 256;
 
-/// Times one publish may read the stored state and send it.
+/// Times one turn may read the stored state and send it, while each failure
+/// finds that the state has changed.
 const MAX_ATTEMPTS: usize = 3;
 
-/// Wait before reading the store again after a read failed, for instance
-/// because the contract handler was overloaded.
-const READ_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Turns a publish may take before it is given up, about 8 minutes after the
+/// first at the earliest.
+const MAX_TURNS: u32 = 6;
+
+/// Wait between those turns, varied by up to a fifth either way.
+const RETRY_BACKOFF: ExponentialBackoff =
+    ExponentialBackoff::new(Duration::from_secs(15), Duration::from_secs(240));
 
 /// Why a contract a delegate PUT was not queued to be published.
 #[derive(Debug, thiserror::Error)]
@@ -74,6 +83,8 @@ pub(crate) enum DelegatePutError {
 struct Entry {
     /// The delegate whose PUT is waiting for its turn.
     waiting: Option<DelegateKey>,
+    /// Set while that wait is one between turns: ends it.
+    retry_now: Option<Arc<Notify>>,
     /// Publishes of this contract that have started. More than one when the
     /// delegate PUT it again after the first had read the state.
     running: usize,
@@ -116,7 +127,10 @@ impl DelegatePuts {
         delegate: &DelegateKey,
     ) -> Result<Option<Ticket>, DelegatePutError> {
         let mut entries = self.entries.lock();
-        if entries.get(&id).is_some_and(|e| e.waiting.is_some()) {
+        if let Some(entry) = entries.get(&id).filter(|e| e.waiting.is_some()) {
+            if let Some(retry_now) = &entry.retry_now {
+                retry_now.notify_one();
+            }
             return Ok(None);
         }
         let (mut waiting, mut own) = (0, 0);
@@ -131,6 +145,7 @@ impl DelegatePuts {
         Ok(Some(Ticket {
             puts: self.clone(),
             id,
+            delegate: delegate.clone(),
             delegate_share: self.delegate_share(delegate),
             started: false,
         }))
@@ -177,6 +192,7 @@ impl DelegatePuts {
 struct Ticket {
     puts: Arc<DelegatePuts>,
     id: ContractInstanceId,
+    delegate: DelegateKey,
     delegate_share: Arc<Semaphore>,
     started: bool,
 }
@@ -191,8 +207,26 @@ impl Ticket {
         self.started = true;
         if let Some(entry) = self.puts.entries.lock().get_mut(&self.id) {
             entry.waiting = None;
+            entry.retry_now = None;
             entry.running += 1;
         }
+    }
+
+    /// Go back to waiting after a turn that failed. Returns what ends the wait
+    /// early, or `None` when a later PUT of the contract is waiting already and
+    /// will publish it.
+    fn wait_again(&mut self) -> Option<Arc<Notify>> {
+        let mut entries = self.puts.entries.lock();
+        let entry = entries.get_mut(&self.id)?;
+        if entry.waiting.is_some() {
+            return None;
+        }
+        let retry_now = Arc::new(Notify::new());
+        entry.waiting = Some(self.delegate.clone());
+        entry.retry_now = Some(retry_now.clone());
+        entry.running = entry.running.saturating_sub(1);
+        self.started = false;
+        Some(retry_now)
     }
 }
 
@@ -206,6 +240,7 @@ impl Drop for Ticket {
             entry.running = entry.running.saturating_sub(1);
         } else {
             entry.waiting = None;
+            entry.retry_now = None;
         }
         if entry.waiting.is_none() && entry.running == 0 {
             entries.remove(&self.id);
@@ -226,68 +261,94 @@ pub(crate) fn start_delegate_put(
     crate::operations::reject_if_contract_banned(op_manager, key.id())?;
     // As for a client's PUT: this node's clients may ask for the key again.
     op_manager.ring.not_found_backoff().clear(key.id());
-    let Some(mut ticket) = op_manager.delegate_puts.admit(*key.id(), delegate)? else {
+    let Some(ticket) = op_manager.delegate_puts.admit(*key.id(), delegate)? else {
         return Ok(());
     };
-    // Shutdown waits for this guard, but not for a publish that has been queued
-    // for longer than `OPERATION_TTL`. `publish` restarts that clock when the
-    // publish gets its turn.
-    let Some(guard) = op_manager.admit_client_op() else {
+    if op_manager.admit_client_op().is_none() {
         return Err(OpError::NodeShuttingDown.into());
-    };
-    let op_manager = op_manager.clone();
-    GlobalExecutor::spawn(async move {
-        let drain = guard.drain_handle();
-        crate::node::with_client_op_drain(drain, async move {
-            // The delegate's own share first, so that a delegate waiting for it
-            // takes none of the node's. Neither semaphore is ever closed.
-            let share = ticket.delegate_share.clone();
-            let running = op_manager.delegate_puts.running.clone();
-            let Ok(_share) = share.acquire_owned().await else {
-                return;
-            };
-            let Ok(_permit) = running.acquire_owned().await else {
-                return;
-            };
-            ticket.start();
-            publish(&op_manager, key).await;
-        })
-        .await;
-    });
+    }
+    GlobalExecutor::spawn(take_turns(op_manager.clone(), ticket, key));
     Ok(())
 }
 
+/// Publish the ticket's contract when its turn comes, and again after a while if
+/// that fails.
+async fn take_turns(op_manager: Arc<OpManager>, mut ticket: Ticket, key: ContractKey) {
+    let mut failed_turns = 0;
+    loop {
+        // The delegate's own share first, so that a delegate waiting for it
+        // takes none of the node's. Neither semaphore is ever closed.
+        let share = ticket.delegate_share.clone();
+        let running = op_manager.delegate_puts.running.clone();
+        let Ok(share) = share.acquire_owned().await else {
+            return;
+        };
+        let Ok(permit) = running.acquire_owned().await else {
+            return;
+        };
+        // Shutdown waits for a publish that is running, not for a waiting one.
+        let Some(guard) = op_manager.admit_client_op() else {
+            tracing::info!(contract = %key, "Shutting down before a contract a delegate PUT was published");
+            return;
+        };
+        ticket.start();
+        let finished =
+            crate::node::with_client_op_drain(guard.drain_handle(), publish(&op_manager, key))
+                .await;
+        drop((guard, permit, share));
+        if finished {
+            return;
+        }
+        failed_turns += 1;
+        if failed_turns == MAX_TURNS {
+            tracing::warn!(contract = %key, "Giving up on publishing a contract a delegate PUT");
+            return;
+        }
+        let Some(retry_now) = ticket.wait_again() else {
+            return;
+        };
+        let delay = RETRY_BACKOFF
+            .delay_for_failures(failed_turns)
+            .mul_f64(GlobalRng::random_range(0.8_f64..=1.2_f64));
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = retry_now.notified() => failed_turns = 0,
+        }
+    }
+}
+
 /// Read the stored contract and run the PUT driver on it, again if that fails
-/// and the stored state has changed meanwhile.
-async fn publish(op_manager: &Arc<OpManager>, key: ContractKey) {
+/// and the stored state has changed meanwhile. Returns whether there is nothing
+/// left to do; `false` asks for another turn later.
+async fn publish(op_manager: &Arc<OpManager>, key: ContractKey) -> bool {
+    // A client's PUT is refused here (`ensure_peer_ready`). The driver would
+    // report success after storing the contract on this node alone.
+    if !op_manager.is_gateway && !op_manager.peer_ready.load(Ordering::SeqCst) {
+        tracing::info!(contract = %key, "Not joined yet: a contract a delegate PUT waits to be published");
+        return false;
+    }
     let mut failed: Option<WrappedState> = None;
-    for attempt in 1..=MAX_ATTEMPTS {
+    for _ in 0..MAX_ATTEMPTS {
         // The contract may have been banned while this publish waited.
         if let Err(err) = crate::operations::reject_if_contract_banned(op_manager, key.id()) {
             tracing::warn!(contract = %key, error = %err, "Not publishing a contract a delegate PUT");
-            return;
+            return true;
         }
         // A lookup while the publish waited may have found nothing.
         op_manager.ring.not_found_backoff().clear(key.id());
-        // Give the shutdown drain a full window from here.
-        crate::node::note_client_op_phase_end();
         let (contract, state) = match load_stored(op_manager, &key).await {
             Ok(stored) => stored,
             Err(reason) => {
                 tracing::warn!(
                     contract = %key,
-                    attempt,
                     reason,
                     "Could not read back a contract a delegate PUT, to publish it"
                 );
-                if attempt < MAX_ATTEMPTS {
-                    tokio::time::sleep(READ_RETRY_DELAY).await;
-                }
-                continue;
+                return false;
             }
         };
         if failed.as_ref() == Some(&state) {
-            return;
+            return false;
         }
         // Asking first whether another node has the contract can take seconds, in
         // which the next UPDATE could make this state stale too. So only the
@@ -296,10 +357,11 @@ async fn publish(op_manager: &Arc<OpManager>, key: ContractKey) {
         if super::op_ctx_task::run_delegate_put(op_manager, contract, state.clone(), summary_first)
             .await
         {
-            return;
+            return true;
         }
         failed = Some(state);
     }
+    false
 }
 
 /// Read a contract and its state back from this node's store, or say why not.
@@ -384,6 +446,25 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_publish_waits_again_unless_a_later_put_already_does() {
+        let puts = Arc::new(DelegatePuts::default());
+        let mut first = puts.admit(id(1), &delegate(1)).unwrap().unwrap();
+        first.start();
+        assert!(first.wait_again().is_some());
+        assert!(
+            puts.admit(id(1), &delegate(1)).unwrap().is_none(),
+            "it reads the store again, so it covers this PUT"
+        );
+        first.start();
+        let later = puts.admit(id(1), &delegate(1)).unwrap().unwrap();
+        assert!(first.wait_again().is_none());
+        drop(first);
+        assert!(puts.is_pending(&id(1)));
+        drop(later);
+        assert!(puts.entries.lock().is_empty());
+    }
+
+    #[test]
     fn one_delegate_cannot_fill_the_queue() {
         let puts = Arc::new(DelegatePuts::default());
         let mut held: Vec<Ticket> = (0..MAX_WAITING_PER_DELEGATE)
@@ -449,7 +530,6 @@ mod publish_tests {
         serve_attempts, set_stored_contract, slow_gets,
     };
     use freenet_stdlib::prelude::CodeHash;
-    use std::sync::atomic::Ordering;
 
     /// What the network was sent: the state of each full PUT, `None` for a
     /// summary-first probe.
@@ -508,6 +588,7 @@ mod publish_tests {
                 );
             }
         }
+        op_manager.peer_ready.store(true, Ordering::SeqCst);
         set_stored_contract(label, Some(contract));
         *store.lock() = Some((key, state(1)));
         let sent = Sent::default();
@@ -552,7 +633,7 @@ mod publish_tests {
         }
 
         async fn finish(&self) {
-            for _ in 0..600 {
+            for _ in 0..3600 {
                 if !self.is_pending() {
                     return;
                 }
@@ -590,24 +671,66 @@ mod publish_tests {
         assert_eq!(node.sent(), vec![None, Some(state(1)), Some(state(2))]);
     }
 
+    /// The delegate was told `Ok` and hears of no later failure, so this node has
+    /// to try again itself.
+    ///
+    /// FALSIFY: return from `take_turns` after a failed turn.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn a_failed_publish_of_an_unchanged_state_is_not_repeated() {
-        let node = node("d6409-unchanged", false, |_, tx, _, _| reject(tx)).await;
+    async fn a_failed_publish_is_tried_again_after_a_while_and_then_given_up() {
+        let node = node("d6409-retry", false, |_, tx, _, _| reject(tx)).await;
         node.put().unwrap();
+        settle().await;
+        assert_eq!(node.sent(), vec![Some(state(1))], "not repeated at once");
+        assert!(node.is_pending());
+        assert_eq!(
+            node.op_manager.delegate_puts.running.available_permits(),
+            MAX_RUNNING,
+            "it takes up no turn while it waits"
+        );
+        node.finish().await;
+        assert_eq!(node.sent().len(), MAX_TURNS as usize);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_put_ends_the_wait_between_turns() {
+        let node = node("d6409-wake", false, |i, tx, key, _| match i {
+            0 => reject(tx),
+            _ => accept(tx, key),
+        })
+        .await;
+        node.put().unwrap();
+        settle().await;
+        assert!(node.is_pending());
+        node.put().unwrap();
+        settle().await;
+        assert_eq!(node.sent().len(), 2);
+        assert!(!node.is_pending());
+    }
+
+    /// Before it has joined, a node could only store the contract on itself.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_put_before_the_node_has_joined_is_published_once_it_has() {
+        let node = node("d6409-join", false, |_, tx, key, _| accept(tx, key)).await;
+        node.op_manager.peer_ready.store(false, Ordering::SeqCst);
+        node.put().unwrap();
+        settle().await;
+        assert!(node.sent().is_empty());
+        node.op_manager.peer_ready.store(true, Ordering::SeqCst);
         node.finish().await;
         assert_eq!(node.sent(), vec![Some(state(1))]);
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn a_publish_that_updates_keep_defeating_gives_up() {
+    async fn updates_that_keep_defeating_a_publish_end_its_turn() {
         let node = node("d6409-bounded", false, |i, tx, key, store| {
             *store.lock() = Some((key, state(i as u8 + 2)));
             reject(tx)
         })
         .await;
         node.put().unwrap();
-        node.finish().await;
+        settle().await;
         assert_eq!(node.sent().len(), MAX_ATTEMPTS);
+        assert!(node.is_pending());
     }
 
     /// A publish stops waiting before it reads the store, so a PUT stored during
@@ -679,26 +802,34 @@ mod publish_tests {
         assert!(!node.is_pending());
     }
 
-    /// The shutdown drain counts from the publish's turn, not from the PUT.
+    /// Shutdown waits for a running publish. One that still waits neither holds it
+    /// up nor starts.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn a_publish_that_waited_long_gets_a_full_drain_window() {
+    async fn shutdown_waits_for_a_running_publish_only() {
         let node = node("d6409-drain", false, |_, _, _, _| Answer::Never).await;
         let running = node.op_manager.delegate_puts.running.clone();
         let all = running.try_acquire_many_owned(MAX_RUNNING as u32).unwrap();
-        node.put().unwrap();
-        settle().await;
-        tokio::time::sleep(crate::config::OPERATION_TTL * 2).await;
         let deadline = || {
             node.op_manager
                 .inflight_client_op_deadlines
                 .latest_deadline()
-                .expect("the publish is still in flight")
         };
-        assert!(deadline() < tokio::time::Instant::now());
+        node.put().unwrap();
+        settle().await;
+        assert!(node.is_pending());
+        assert_eq!(deadline(), None);
+
+        node.op_manager.shutting_down.store(true, Ordering::SeqCst);
         drop(all);
         settle().await;
+        assert!(!node.is_pending());
+        assert!(node.sent().is_empty());
+
+        node.op_manager.shutting_down.store(false, Ordering::SeqCst);
+        node.put().unwrap();
+        settle().await;
         assert_eq!(node.sent().len(), 1, "precondition: it is running");
-        assert!(deadline() > tokio::time::Instant::now() + crate::config::OPERATION_TTL / 2);
+        assert!(deadline().is_some());
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

@@ -2458,7 +2458,9 @@ impl OpManager {
     /// interest in the contract, or a delegate here has just PUT it and the
     /// publish that makes this node a host is still on its way (#6409).
     pub(crate) fn has_local_interest_or_pending_put(&self, key: &ContractKey) -> bool {
-        self.interest_manager.has_local_interest(key) || self.delegate_puts.is_pending(key.id())
+        self.interest_manager.has_local_interest(key)
+            || (self.delegate_puts.is_pending(key.id())
+                && !self.ring.contract_ban_list.is_banned(key.id()))
     }
 
     /// Mark a PUT for `instance_id` as in flight on this node until the

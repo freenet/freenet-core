@@ -1485,8 +1485,10 @@ impl ContractExecutor for RuntimePool {
         if self.op_manager.ring.contract_in_use(key)
             || self.op_manager.delegate_puts.is_pending(key.id())
         {
-            // A delegate PUT the contract and it is still being published, which
-            // reads the state from the store and then hosts it (#6409). Or a subscriber (client or downstream peer) appeared in the
+            // Either a delegate's PUT of the contract is still being published,
+            // which reads the state from the store (#6409).
+            //
+            // Or a subscriber (client or downstream peer) appeared in the
             // window between eviction and this handler running. The
             // hosting-cache entry is already gone, so when that
             // subscriber later expires/disconnects no cache entry will
@@ -1503,8 +1505,7 @@ impl ContractExecutor for RuntimePool {
                 contract = %key,
                 "Skipping eviction reclamation — contract is in use \
                  (client subscription, downstream subscriber or a delegate's \
-                 PUT being published); queued \
-                 for retry by the periodic sweep"
+                 PUT being published); queued for retry by the periodic sweep"
             );
             return Ok(());
         }

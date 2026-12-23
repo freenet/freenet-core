@@ -119,8 +119,9 @@ The ONE host-function exception is read-only:
 A PutContractRequest is stored on the loop, then published by the PUT driver in
 a task of its own (operations::put::delegate_put, #6409). The delegate is
 answered after the store: Ok means stored here and queued to be published, not
-that another node has it. The publish reads the stored state itself, and runs
-again if an UPDATE made that state stale. Every path that answers a delegate PUT
+that another node has it. The publish reads the stored state itself. If it fails
+it runs again, at once when the stored state has changed (an UPDATE overtook it)
+and otherwise a few times with backoff. Every path that answers a delegate PUT
 must go through contract::publish_delegate_put; an upsert alone leaves a new
 contract on this node only.
 
