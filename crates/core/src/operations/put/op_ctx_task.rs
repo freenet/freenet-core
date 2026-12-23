@@ -10112,10 +10112,6 @@ mod tests {
         }
     }
 
-    /// Issue #4111 boundary: `classify_reply` preserves an empty cause
-    /// string verbatim instead of substituting a placeholder. The
-    /// originator-side error display is the client's responsibility;
-    /// the classifier MUST NOT silently rewrite the wire payload.
     #[test]
     fn classify_reply_hop_timeout_cause_is_a_retryable_timeout() {
         let msg = NetMessage::V1(NetMessageV1::Put(PutMsg::Error {
@@ -10128,6 +10124,10 @@ mod tests {
         ));
     }
 
+    /// Issue #4111 boundary: `classify_reply` preserves an empty cause
+    /// string verbatim instead of substituting a placeholder. The
+    /// originator-side error display is the client's responsibility;
+    /// the classifier MUST NOT silently rewrite the wire payload.
     #[test]
     fn classify_reply_error_with_empty_cause_preserves_empty() {
         let tx = dummy_tx();
@@ -17522,6 +17522,9 @@ mod overloaded_first_hop_failover_tests {
         StoredAtOriginator,
         /// A stored-reply naming another contract.
         OtherKey,
+        /// The loopback relay's report that the first hop left its code-hash
+        /// request unanswered.
+        HopTimedOut,
     }
 
     /// Play the event loop. A client attempt (a `PutMsg::Request` with no
@@ -17617,6 +17620,10 @@ mod overloaded_first_hop_failover_tests {
                                 )
                                 .key(),
                                 hop_count: 1,
+                            }),
+                            Answer::HopTimedOut => NetMessage::from(PutMsg::Error {
+                                id: *id,
+                                cause: PUT_HOP_TIMED_OUT_CAUSE.to_string(),
                             }),
                         };
                         if let Some(waiter) = waiters.remove(msg.id()) {
@@ -17724,6 +17731,45 @@ mod overloaded_first_hop_failover_tests {
                 .wrong_reply_route_failure_count(crate::node::network_status::OpType::Put),
             1,
             "the reply for another key is labelled WrongReply, once"
+        );
+    }
+
+    /// #3465: a first hop reported as timed out is labelled as a timeout and
+    /// skipped on the next attempt, like one the driver's own timer gave up on.
+    ///
+    /// FALSIFY: drop `&& !self.last_reply_hop_timed_out` from
+    /// `PutRetryDriver::on_not_found_hop` (the loopback may re-pick the same
+    /// peer), or drop the `last_reply_hop_timed_out` branch of
+    /// `retry_failure_label` (the hop is held as a pending `NotFound` instead).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_timed_out_first_hop_is_blamed_and_skipped_on_the_next_attempt() {
+        use crate::operations::route_attempt::driver_test_support::failure_window;
+
+        let label = "put-hop-timeout-failover";
+        let (op_manager, rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store(label, 4).await;
+        let first_hops = serve_through_loopback(op_manager.clone(), rx, |attempt| {
+            if attempt == 0 {
+                Answer::HopTimedOut
+            } else {
+                Answer::Stored
+            }
+        });
+        let outcome = client_put(&op_manager, label).await;
+        let hops: Vec<SocketAddr> = first_hops.lock().iter().map(|(hop, _)| *hop).collect();
+        assert!(
+            matches!(outcome, DriverOutcome::Publish(Ok(_))),
+            "the second first hop's success is the outcome; first hops {hops:?}"
+        );
+        assert_eq!(hops.len(), 2, "one retry: {hops:?}");
+        assert_ne!(
+            hops[0], hops[1],
+            "the retry must not re-pick the silent peer"
+        );
+        assert!(
+            failure_window(&op_manager).contains(&(Some(hops[0]), 1.0)),
+            "the silent hop is labelled a failure: {:?}",
+            failure_window(&op_manager)
         );
     }
 

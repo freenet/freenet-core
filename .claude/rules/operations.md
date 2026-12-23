@@ -403,8 +403,10 @@ failure clears the hop, so it is never re-asked.
 A code-hash forward (#5707) waits on a transaction of its own, so once the
 loopback relay's `OPERATION_TTL` wait for it elapses nothing can answer the
 attempt: the relay reports `PUT_HOP_TIMED_OUT_CAUSE` and the driver treats it
-as an ambiguous timeout (#3465). Any relay path that stops listening for an
-attempt's reply must end the attempt, not leave it to the stall watchdog.
+as an ambiguous timeout (#3465). A relay path that stops listening for an
+attempt's reply should likewise end the attempt, not leave it to the stall
+watchdog. Not yet done for a code-hash waiter that closes without a reply (a
+local callback drop): that arm still defers to the originator's own timeout.
 Each undelivered attempt raises the advancement cap by one, up to
 `MAX_PEER_ADVANCEMENTS_NON_STREAMING`, and a streaming PUT's retries share one
 `STREAMING_ATTEMPT_TIMEOUT_CAP` wall-clock budget. A timeout alone stays
