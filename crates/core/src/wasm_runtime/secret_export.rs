@@ -1641,6 +1641,24 @@ mod test {
         assert!(report.skipped.is_empty());
     }
 
+    /// The same when the bundle's list adds nothing: replacing the peer's list
+    /// with that shorter one would hide the peer's other rooms.
+    #[tokio::test]
+    async fn overwriting_import_with_a_shorter_key_list_hides_nothing() {
+        let bundle = river_bundle(&[("room:C", b"website c")]).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut peer = new_store(tmp.path()).await;
+        put_river(&mut peer, &[("room:C", b"peer c"), ("room:D", b"d")]);
+
+        import_bundle(&mut peer, &bundle, &PASS, &TargetScope::Local, true).unwrap();
+
+        assert_eq!(
+            local(&peer, &key_list_secret()),
+            river_key_list(&["room:C", "room:D"])
+        );
+        assert_eq!(local(&peer, &app_secret("room:C")), b"website c");
+    }
+
     #[tokio::test]
     async fn repeating_an_import_changes_nothing() {
         let bundle = river_bundle(&[("room:A", b"a")]).await;
