@@ -1228,8 +1228,9 @@ impl<T: TimeSource> HostingCache<T> {
     /// can be reclaimed once all its copies are gone (#5652). Codes with the
     /// fewest copies go first, then the least recently used.
     ///
-    /// Writes stay refused if all the code filling the disk belongs to, or is
-    /// shared with, subscribed contracts: those are not dropped for this.
+    /// Writes stay refused if too much of the code filling the disk belongs to,
+    /// or is shared with, subscribed contracts: those are not dropped for this.
+    /// The caller checks that first, with [`Self::evictable_state_by_code`].
     pub(crate) fn evict_for_code<G>(
         &mut self,
         subscriber_counts: G,
@@ -1285,6 +1286,29 @@ impl<T: TimeSource> HostingCache<T> {
             .map(|(_, _, key)| (key, ResourceAxis::DiskBytes))
             .collect();
         self.evict_victims(victims, &sub_snapshot, own_location, now)
+    }
+
+    /// Per hosted code, the state and parameter bytes of its copies, or `None`
+    /// if any copy is subscribed, which [`Self::evict_for_code`] never picks.
+    pub(crate) fn evictable_state_by_code<G>(
+        &self,
+        subscriber_counts: G,
+    ) -> HashMap<CodeHash, Option<u64>>
+    where
+        G: Fn(&ContractKey) -> (usize, usize),
+    {
+        let mut by_code = HashMap::new();
+        for (key, entry) in &self.contracts {
+            let (local, downstream) = subscriber_counts(key);
+            let bytes = by_code.entry(*key.code_hash()).or_insert(Some(0u64));
+            *bytes = match (*bytes, SubscriptionTier::from_counts(local, downstream)) {
+                (Some(sum), SubscriptionTier::Unsubscribed) => {
+                    Some(sum.saturating_add(entry.size_bytes))
+                }
+                _ => None,
+            };
+        }
+        by_code
     }
 
     /// Pre-check whether a passive transit [`AdmissionPolicy::Offer`] for
