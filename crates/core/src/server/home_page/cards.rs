@@ -612,6 +612,18 @@ const BANDWIDTH_PRESETS: &[(&str, &str, Option<u64>)] = &[
     ("Mobile / Metered", "250 KB/s", Some(250_000)),
 ];
 
+/// `age` in seconds, rounded up to what `format_duration` can show, so the
+/// period printed is never shorter than the real one. It drops the seconds from
+/// one hour up.
+fn whole_period_secs(age: std::time::Duration) -> u64 {
+    let secs = age.as_secs() + 1;
+    if secs < 3600 {
+        secs
+    } else {
+        secs.div_ceil(60) * 60
+    }
+}
+
 #[cfg(test)]
 pub fn build_transfer_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
     build_transfer_card_for(snap, false)
@@ -663,29 +675,21 @@ pub(super) fn build_transfer_card_for(
         String::new()
     };
 
-    // `avg_cwnd_bytes` is `None` when no bounded window was sampled, so the
-    // row is hidden.
+    // Sampled at the end of each upload. `avg_cwnd_bytes` is `None` when no
+    // bounded window was sampled, so the row is hidden.
+    //
+    // Two figures in the snapshot are left out because no period describes
+    // them. `peak_cwnd_bytes` can be a connection's all-time peak, however long
+    // ago. `slowdowns_triggered` adds a LEDBAT connection's running total again
+    // for every upload it finishes, so it is not a count of slowdowns.
     let cwnd_str = if let Some(avg_cwnd) = ts.avg_cwnd_bytes.filter(|v| *v > 0) {
         format!(
             r#"<div class="transfer-stat">
-                <span class="transfer-label">cwnd (avg/peak/min)</span>
-                <span class="transfer-value">{avg} / {peak} / {min}</span>
+                <span class="transfer-label">cwnd (avg/min)</span>
+                <span class="transfer-value">{avg} / {min}</span>
             </div>"#,
             avg = format_bytes(avg_cwnd as u64),
-            peak = format_bytes(ts.peak_cwnd_bytes as u64),
             min = format_bytes(ts.min_cwnd_bytes as u64),
-        )
-    } else {
-        String::new()
-    };
-
-    let slowdown_str = if ts.slowdowns_triggered > 0 {
-        format!(
-            r#"<div class="transfer-stat">
-                <span class="transfer-label">LEDBAT slowdowns</span>
-                <span class="transfer-value">{s}</span>
-            </div>"#,
-            s = ts.slowdowns_triggered,
         )
     } else {
         String::new()
@@ -758,12 +762,12 @@ pub(super) fn build_transfer_card_for(
     // the telemetry worker's snapshot timer, so on a node that reports
     // telemetry they cover a different period and need their own heading
     // (#4860). With telemetry off nothing resets them and one heading covers
-    // every row. Rounded up, so the stated period is never too short.
-    let period_rows = format!("{xfer_str}{fastest_str}{rtt_str}{cwnd_str}{slowdown_str}");
+    // every row.
+    let period_rows = format!("{xfer_str}{fastest_str}{rtt_str}{cwnd_str}");
     let period_heading = match snap.transport_period_age {
         Some(age) if !period_rows.is_empty() => format!(
-            r#"<h3 class="transfer-period">In the last {}</h3>"#,
-            format_duration(age.as_secs() + 1)
+            r#"<h3 class="transfer-period">Recorded in the last {}</h3>"#,
+            format_duration(whole_period_secs(age))
         ),
         Some(_) | None => String::new(),
     };
@@ -2067,8 +2071,8 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
 }
 
 /// Contract ban-list card (#4302). Surfaces the canonical
-/// `Ring::contract_ban_list` so operators can see whether the Phase 7
-/// hardening mechanism is catching abusers or sitting idle.
+/// `Ring::contract_ban_list` so operators can see which contracts this node
+/// refuses, and why.
 ///
 /// Two concrete asks from the issue: a count tile ("N contracts on ban
 /// list") and a per-entry list (key, reason, time remaining). The

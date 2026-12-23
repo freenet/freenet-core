@@ -1543,7 +1543,7 @@ mod tests {
         );
     }
 
-    /// Non-zero transport metrics must render RTT, cwnd, slowdown, and
+    /// Non-zero transport metrics must render RTT, cwnd, and
     /// transfer sub-sections — currently every test uses default zeros,
     /// which skips those branches entirely.
     #[test]
@@ -1567,8 +1567,15 @@ mod tests {
         assert!(html.contains("8.0ms"), "min RTT missing");
         assert!(html.contains("45.0ms"), "max RTT missing");
         assert!(html.contains("cwnd"), "cwnd row missing");
-        assert!(html.contains("LEDBAT"), "slowdown row missing");
-        assert!(html.contains("23</span>"), "slowdown count missing");
+        assert!(
+            html.contains("32.0 KB / 11.0 KB"),
+            "avg and min cwnd: {html}"
+        );
+        // Neither figure belongs to the period the card states (#4860): the
+        // peak is a connection's all-time one, and the slowdown count repeats
+        // each connection's running total once per upload.
+        assert!(!html.contains("96.0 KB"), "{html}");
+        assert!(!html.contains("slowdowns"), "{html}");
         assert!(html.contains("847"), "transfers completed missing");
         assert!(html.contains("3"), "transfers failed missing");
         assert!(
@@ -1584,15 +1591,14 @@ mod tests {
         snap.bytes_downloaded = 6000;
         snap.transport_snapshot.avg_rtt_us = 12500;
         snap.transport_snapshot.avg_cwnd_bytes = Some(32768);
-        snap.transport_snapshot.slowdowns_triggered = 23;
         snap.transport_snapshot.transfers_completed = 847;
         snap.transport_snapshot.peak_throughput_bps = 2048;
         snap
     }
 
     const SINCE_START: &str = "Since this node started";
-    const SINCE_RESET: &str = "In the last ";
-    const PERIOD_ROWS: [&str; 5] = ["Fastest upload", "Uploads (", "RTT (", "cwnd (", "LEDBAT"];
+    const SINCE_RESET: &str = "Recorded in the last ";
+    const PERIOD_ROWS: [&str; 4] = ["Fastest upload", "Uploads (", "RTT (", "cwnd ("];
 
     /// Regression for #4860: byte totals count from node start, while the
     /// other rows restart at every telemetry snapshot. Each group must sit
@@ -1613,11 +1619,29 @@ mod tests {
         for row in PERIOD_ROWS {
             assert!(reset < pos(row), "{row}: {html}");
         }
-        // Rounded up: 22.4 s of counting is not "the last 22s".
-        assert!(html.contains("In the last 23s<"), "{html}");
         // The peak used to sit inside the Uploaded row, whose period differs.
         assert!(!html.contains("(peak"), "{html}");
         assert!(html[pos("Fastest upload")..].contains("2.0 KB/s"), "{html}");
+    }
+
+    /// The stated period is rounded up, never down, also past one hour where
+    /// `format_duration` drops the seconds.
+    #[test]
+    fn transfer_card_never_understates_the_period() {
+        for (millis, shown) in [
+            (0, "1s"),
+            (22_400, "23s"),
+            (3_598_500, "59m 59s"),
+            (3_599_500, "1h"),
+            (3_658_000, "1h 1m"),
+            (86_459_000, "24h 1m"),
+        ] {
+            let mut snap = transfer_snapshot();
+            snap.transport_period_age = Some(std::time::Duration::from_millis(millis));
+            let html = build_transfer_card(&Some(snap));
+            let expected = format!("Recorded in the last {shown}</h3>");
+            assert!(html.contains(&expected), "{expected}: {html}");
+        }
     }
 
     /// With telemetry off nothing resets the counters, so every row covers the
