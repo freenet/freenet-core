@@ -416,7 +416,8 @@ same delegate+id is left untouched and reported as skipped, unless
 keys (a secret named `<app>:::key_index` holding the CBOR map
 `{"keys": [...]}`, as River's chat delegate keeps): the two lists are combined,
 with or without `--overwrite`, because either list alone would hide the other
-side's secrets from the app. For `--local` imports, `--overwrite` snapshots the
+side's secrets from the app. A secret that arrived in an earlier import has no
+known name, so its form alone decides. For `--local` imports, `--overwrite` snapshots the
 prior value first (unconditionally, even if content matches, because foreign
 data is landing on top of local data) and then thins snapshot history per
 the retention policy. For `--into-user` imports, snapshots are disabled

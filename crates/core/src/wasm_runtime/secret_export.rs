@@ -1693,6 +1693,45 @@ mod test {
         );
     }
 
+    /// Peers hit by the original bug hold the moved rooms but do not list them.
+    /// Moving again repairs them.
+    #[tokio::test]
+    async fn moving_again_lists_rooms_an_earlier_import_left_unlisted() {
+        let bundle = river_bundle(&[("room:A", b"a")]).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut peer = new_store(tmp.path()).await;
+        put_river(&mut peer, &[("room:C", b"c")]);
+        put(&mut peer, SecretScope::Local, &app_secret("room:A"), b"a");
+
+        let report = import_bundle(&mut peer, &bundle, &PASS, &TargetScope::Local, false).unwrap();
+        assert_eq!(report.imported, 1, "only the key list");
+        assert_eq!(
+            local(&peer, &key_list_secret()),
+            river_key_list(&["room:C", "room:A"])
+        );
+    }
+
+    /// River reports a listed key with no value as a read fault, so an import
+    /// that fails on a value must not have listed it already.
+    #[tokio::test]
+    async fn an_import_that_fails_on_a_value_leaves_the_key_list_alone() {
+        let bundle = river_bundle(&[("room:A", b"a")]).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut peer = new_store(tmp.path()).await;
+        put_river(&mut peer, &[("room:C", b"c")]);
+        // A directory where the value's temporary file goes makes its write fail.
+        let blocked = peer
+            .scope_dir(delegate(8).key(), &SecretScope::Local)
+            .join(format!("{}.tmp", app_secret("room:A").encode()));
+        std::fs::create_dir(&blocked).unwrap();
+
+        assert!(import_bundle(&mut peer, &bundle, &PASS, &TargetScope::Local, false).is_err());
+        assert_eq!(
+            local(&peer, &key_list_secret()),
+            river_key_list(&["room:C"])
+        );
+    }
+
     #[tokio::test]
     async fn key_lists_merge_in_a_user_scope_too() {
         let bundle = river_bundle(&[("room:A", b"a")]).await;
@@ -1744,7 +1783,22 @@ mod test {
     #[tokio::test]
     async fn an_unrecognised_peer_key_list_is_kept() {
         let bundle = river_bundle(&[("room:A", b"a")]).await;
-        for unrecognised in [&b"not cbor"[..], &b""[..]] {
+        // A later format with a field this node does not know, and a list with
+        // bytes after it: rewriting either would drop what is not understood.
+        #[derive(Serialize)]
+        struct LaterKeyIndex {
+            keys: Vec<Vec<u8>>,
+            version: u8,
+        }
+        let mut later = Vec::new();
+        let index = LaterKeyIndex {
+            keys: vec![b"room:C".to_vec()],
+            version: 2,
+        };
+        ciborium::ser::into_writer(&index, &mut later).unwrap();
+        let mut trailing = river_key_list(&["room:C"]);
+        trailing.push(0);
+        for unrecognised in [&b"not cbor"[..], &b""[..], &later, &trailing] {
             let tmp = tempfile::tempdir().unwrap();
             let mut peer = new_store(tmp.path()).await;
             put(

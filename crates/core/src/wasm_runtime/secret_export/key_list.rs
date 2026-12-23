@@ -10,7 +10,8 @@
 //! the key list that loses data from the user's point of view. Someone who
 //! opened River on their own peer and then moved their rooms there kept the
 //! peer's list, so the moved rooms were stored and never shown, while the import
-//! reported success. The list is therefore the one secret that is combined.
+//! reported success. The list is therefore the one secret that is combined. An
+//! app that keeps its list in another form still gets the ordinary rule.
 //!
 //! The fix is here rather than in River's delegate because changing that
 //! delegate's code changes its key, and it would not help the delegates already
@@ -84,8 +85,30 @@ pub(super) fn combine(
     let stored = store
         .read_secret_by_hash(delegate, secret_hash, &target_scope.as_scope())
         .ok()?;
-    let mut list = KeyList::decode(&stored)?;
-    if known_by_another_name(store, delegate, secret_hash, target_scope) {
+    let name = match raw_name(store, delegate, secret_hash, target_scope) {
+        Ok(name) => name,
+        // The name may be known and rule combining out, so do not guess.
+        Err(e) => {
+            tracing::warn!(
+                delegate = %delegate.encode(),
+                error = %e,
+                "Import did not combine a possible key list: the secret names are unreadable"
+            );
+            return None;
+        }
+    };
+    let named_key_list = name.map(|name| name.ends_with(KEY_LIST_NAME_SUFFIX));
+    let Some(mut list) = KeyList::decode(&stored) else {
+        if named_key_list == Some(true) {
+            tracing::warn!(
+                delegate = %delegate.encode(),
+                "Import did not combine a delegate's key list: the stored one has an unknown \
+                 format, so the app may not show some of its data"
+            );
+        }
+        return None;
+    };
+    if named_key_list == Some(false) {
         return None;
     }
 
@@ -113,22 +136,20 @@ pub(super) fn combine(
     list.encode()
 }
 
-/// Whether the store knows this secret's raw name and it is not a key list's.
+/// The raw name of a stored secret, if the store knows it.
 ///
-/// The name is unknown for a secret that itself arrived in an import (a bundle
-/// carries only name hashes) and was not rewritten since. Its form alone then
-/// decides, so that a second move still combines.
-fn known_by_another_name(
+/// It does not for a secret that itself arrived in an import (a bundle carries
+/// only name hashes) and was not rewritten since. Form alone then decides, so
+/// that a second move still combines. The cost is that an unrelated secret of
+/// exactly this form, imported twice, is combined as well.
+fn raw_name(
     store: &SecretsStore,
     delegate: &DelegateKey,
     secret_hash: &[u8; 32],
     target_scope: &TargetScope,
-) -> bool {
-    store
-        .list_secret_keys(delegate, target_scope.as_scope(), b"")
-        .unwrap_or_default()
+) -> std::io::Result<Option<Vec<u8>>> {
+    let names = store.list_secret_keys(delegate, target_scope.as_scope(), b"")?;
+    Ok(names
         .into_iter()
-        .map(SecretsId::new)
-        .find(|id| id.hash() == secret_hash)
-        .is_some_and(|id| !id.key().ends_with(KEY_LIST_NAME_SUFFIX))
+        .find(|name| SecretsId::new(name.clone()).hash() == secret_hash))
 }
