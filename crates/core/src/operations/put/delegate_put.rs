@@ -62,8 +62,8 @@ const MAX_WAITING_PER_DELEGATE: usize = 256;
 /// finds that the state has changed.
 const MAX_ATTEMPTS: usize = 3;
 
-/// Turns a publish may take before it is given up, about 8 minutes after the
-/// first at the earliest.
+/// Turns a publish may take before it is given up: about 8 minutes of waiting,
+/// besides the turns themselves. Those before this node has joined do not count.
 const MAX_TURNS: u32 = 6;
 
 /// Wait between those turns, varied by up to a fifth either way.
@@ -85,6 +85,8 @@ struct Entry {
     waiting: Option<DelegateKey>,
     /// Set while that wait is one between turns: ends it.
     retry_now: Option<Arc<Notify>>,
+    /// The delegate PUT the contract again during that wait.
+    put_again: bool,
     /// Publishes of this contract that have started. More than one when the
     /// delegate PUT it again after the first had read the state.
     running: usize,
@@ -127,7 +129,8 @@ impl DelegatePuts {
         delegate: &DelegateKey,
     ) -> Result<Option<Ticket>, DelegatePutError> {
         let mut entries = self.entries.lock();
-        if let Some(entry) = entries.get(&id).filter(|e| e.waiting.is_some()) {
+        if let Some(entry) = entries.get_mut(&id).filter(|e| e.waiting.is_some()) {
+            entry.put_again = true;
             if let Some(retry_now) = &entry.retry_now {
                 retry_now.notify_one();
             }
@@ -199,17 +202,21 @@ struct Ticket {
 
 impl Ticket {
     /// Stop waiting. Must come before the state is read: a PUT stored after
-    /// this queues a publish of its own, so its state is never missed.
-    fn start(&mut self) {
+    /// this queues a publish of its own, so its state is never missed. Returns
+    /// whether the delegate PUT the contract again during the wait.
+    fn start(&mut self) -> bool {
         if self.started {
-            return;
+            return false;
         }
         self.started = true;
-        if let Some(entry) = self.puts.entries.lock().get_mut(&self.id) {
-            entry.waiting = None;
-            entry.retry_now = None;
-            entry.running += 1;
-        }
+        let mut entries = self.puts.entries.lock();
+        let Some(entry) = entries.get_mut(&self.id) else {
+            return false;
+        };
+        entry.waiting = None;
+        entry.retry_now = None;
+        entry.running += 1;
+        std::mem::take(&mut entry.put_again)
     }
 
     /// Go back to waiting after a turn that failed. Returns what ends the wait
@@ -291,15 +298,18 @@ async fn take_turns(op_manager: Arc<OpManager>, mut ticket: Ticket, key: Contrac
             tracing::info!(contract = %key, "Shutting down before a contract a delegate PUT was published");
             return;
         };
-        ticket.start();
-        let finished =
+        if ticket.start() {
+            failed_turns = 0;
+        }
+        let turn =
             crate::node::with_client_op_drain(guard.drain_handle(), publish(&op_manager, key))
                 .await;
         drop((guard, permit, share));
-        if finished {
-            return;
+        match turn {
+            Turn::Finished => return,
+            Turn::Failed => failed_turns += 1,
+            Turn::NotJoined => {}
         }
-        failed_turns += 1;
         if failed_turns == MAX_TURNS {
             tracing::warn!(contract = %key, "Giving up on publishing a contract a delegate PUT");
             return;
@@ -308,31 +318,38 @@ async fn take_turns(op_manager: Arc<OpManager>, mut ticket: Ticket, key: Contrac
             return;
         };
         let delay = RETRY_BACKOFF
-            .delay_for_failures(failed_turns)
+            .delay_for_failures(failed_turns.max(1))
             .mul_f64(GlobalRng::random_range(0.8_f64..=1.2_f64));
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
-            _ = retry_now.notified() => failed_turns = 0,
+            _ = retry_now.notified() => {}
         }
     }
 }
 
+/// How a publish's turn ended.
+enum Turn {
+    /// Published, or never to be.
+    Finished,
+    Failed,
+    /// This node has not joined the network yet, so nothing was sent.
+    NotJoined,
+}
+
 /// Read the stored contract and run the PUT driver on it, again if that fails
-/// and the stored state has changed meanwhile. Returns whether there is nothing
-/// left to do; `false` asks for another turn later.
-async fn publish(op_manager: &Arc<OpManager>, key: ContractKey) -> bool {
+/// and the stored state has changed meanwhile.
+async fn publish(op_manager: &Arc<OpManager>, key: ContractKey) -> Turn {
     // A client's PUT is refused here (`ensure_peer_ready`). The driver would
     // report success after storing the contract on this node alone.
     if !op_manager.is_gateway && !op_manager.peer_ready.load(Ordering::SeqCst) {
-        tracing::info!(contract = %key, "Not joined yet: a contract a delegate PUT waits to be published");
-        return false;
+        return Turn::NotJoined;
     }
     let mut failed: Option<WrappedState> = None;
     for _ in 0..MAX_ATTEMPTS {
         // The contract may have been banned while this publish waited.
         if let Err(err) = crate::operations::reject_if_contract_banned(op_manager, key.id()) {
             tracing::warn!(contract = %key, error = %err, "Not publishing a contract a delegate PUT");
-            return true;
+            return Turn::Finished;
         }
         // A lookup while the publish waited may have found nothing.
         op_manager.ring.not_found_backoff().clear(key.id());
@@ -344,11 +361,11 @@ async fn publish(op_manager: &Arc<OpManager>, key: ContractKey) -> bool {
                     reason,
                     "Could not read back a contract a delegate PUT, to publish it"
                 );
-                return false;
+                return Turn::Failed;
             }
         };
         if failed.as_ref() == Some(&state) {
-            return false;
+            return Turn::Failed;
         }
         // Asking first whether another node has the contract can take seconds, in
         // which the next UPDATE could make this state stale too. So only the
@@ -357,11 +374,11 @@ async fn publish(op_manager: &Arc<OpManager>, key: ContractKey) -> bool {
         if super::op_ctx_task::run_delegate_put(op_manager, contract, state.clone(), summary_first)
             .await
         {
-            return true;
+            return Turn::Finished;
         }
         failed = Some(state);
     }
-    false
+    Turn::Failed
 }
 
 /// Read a contract and its state back from this node's store, or say why not.
@@ -593,11 +610,16 @@ mod publish_tests {
         *store.lock() = Some((key, state(1)));
         let sent = Sent::default();
         let (log, script_store) = (sent.clone(), store.clone());
+        let registry = op_manager.stream_progress_registry().clone();
         serve_attempts(
             op_manager.clone(),
             rx,
             TransactionType::Put,
             move |i, msg, _| {
+                // The loopback relay stores the contract before it sends it on.
+                if let Some(progress) = registry.get(msg.id()) {
+                    progress.mark_local_store_committed();
+                }
                 log.lock().push(match msg {
                     NetMessage::V1(NetMessageV1::Put(PutMsg::Request { value, .. })) => {
                         Some(value.clone())
@@ -630,6 +652,12 @@ mod publish_tests {
 
         fn is_pending(&self) -> bool {
             self.op_manager.delegate_puts.is_pending(self.key.id())
+        }
+
+        fn drain_deadline(&self) -> Option<tokio::time::Instant> {
+            self.op_manager
+                .inflight_client_op_deadlines
+                .latest_deadline()
         }
 
         async fn finish(&self) {
@@ -687,6 +715,9 @@ mod publish_tests {
             MAX_RUNNING,
             "it takes up no turn while it waits"
         );
+        let share = node.op_manager.delegate_puts.delegate_share(&delegate());
+        assert_eq!(share.available_permits(), MAX_RUNNING_PER_DELEGATE);
+        assert_eq!(node.drain_deadline(), None, "nor does it hold up shutdown");
         node.finish().await;
         assert_eq!(node.sent().len(), MAX_TURNS as usize);
     }
@@ -707,13 +738,56 @@ mod publish_tests {
         assert!(!node.is_pending());
     }
 
-    /// Before it has joined, a node could only store the contract on itself.
+    /// Whenever it comes, a PUT gets as many turns as the first one had.
+    ///
+    /// FALSIFY: do not reset `failed_turns` in `take_turns`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_put_of_a_failing_contract_renews_its_turns() {
+        let node = node("d6409-renew", false, |_, tx, _, _| reject(tx)).await;
+        node.put().unwrap();
+        while node.sent().len() < MAX_TURNS as usize - 1 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        settle().await;
+        node.put().unwrap();
+        node.finish().await;
+        assert_eq!(node.sent().len(), 2 * MAX_TURNS as usize - 1);
+    }
+
+    /// The driver tells a client that a contract too large for one message was
+    /// stored when only this node is known to have it (#5458, #5671). For a
+    /// delegate's that would end the only attempts to publish it.
+    ///
+    /// FALSIFY: return true from `PutCaller::accepts_unconfirmed`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_large_contract_no_other_node_confirmed_is_tried_again() {
+        for (label, answers) in [("d6409-large-silent", false), ("d6409-large-refused", true)] {
+            let node = node(label, false, move |i, tx, key, _| match (i, answers) {
+                (0, false) => Answer::Never,
+                (0, true) => reject(tx),
+                _ => accept(tx, key),
+            })
+            .await;
+            let large = WrappedState::new(vec![7; node.op_manager.streaming_threshold + 1024]);
+            *node.store.lock() = Some((node.key, large.clone()));
+            node.put().unwrap();
+            node.finish().await;
+            assert_eq!(
+                node.sent(),
+                vec![Some(large.clone()), Some(large)],
+                "{label}"
+            );
+        }
+    }
+
+    /// Before it has joined, a node could only store the contract on itself. It
+    /// may take longer to join than a failing publish may take.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_put_before_the_node_has_joined_is_published_once_it_has() {
         let node = node("d6409-join", false, |_, tx, key, _| accept(tx, key)).await;
         node.op_manager.peer_ready.store(false, Ordering::SeqCst);
         node.put().unwrap();
-        settle().await;
+        tokio::time::sleep(Duration::from_secs(3600)).await;
         assert!(node.sent().is_empty());
         node.op_manager.peer_ready.store(true, Ordering::SeqCst);
         node.finish().await;
@@ -809,15 +883,10 @@ mod publish_tests {
         let node = node("d6409-drain", false, |_, _, _, _| Answer::Never).await;
         let running = node.op_manager.delegate_puts.running.clone();
         let all = running.try_acquire_many_owned(MAX_RUNNING as u32).unwrap();
-        let deadline = || {
-            node.op_manager
-                .inflight_client_op_deadlines
-                .latest_deadline()
-        };
         node.put().unwrap();
         settle().await;
         assert!(node.is_pending());
-        assert_eq!(deadline(), None);
+        assert_eq!(node.drain_deadline(), None);
 
         node.op_manager.shutting_down.store(true, Ordering::SeqCst);
         drop(all);
@@ -829,7 +898,7 @@ mod publish_tests {
         node.put().unwrap();
         settle().await;
         assert_eq!(node.sent().len(), 1, "precondition: it is running");
-        assert!(deadline().is_some());
+        assert!(node.drain_deadline().is_some());
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

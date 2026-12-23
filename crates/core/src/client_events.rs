@@ -6034,7 +6034,20 @@ mod pre_join_and_logging_tests {
         assert!(matches!(served, Ok(Some(_))), "{served:?}");
 
         drop(pending);
-        let routed = process_open_request(get(), op_manager, None).await.await;
+        let routed = process_open_request(get(), op_manager.clone(), None)
+            .await
+            .await;
         assert!(!matches!(routed, Ok(Some(_))), "{routed:?}");
+
+        let _pending = op_manager
+            .delegate_puts
+            .hold_for_test(*key.id(), &test_delegate_key());
+        op_manager.ring.contract_ban_list.ban(
+            *key.id(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(3600),
+            crate::ring::contract_ban_list::BanReason::AutoMad,
+        );
+        let banned = process_open_request(get(), op_manager, None).await.await;
+        assert!(!matches!(banned, Ok(Some(_))), "{banned:?}");
     }
 }
