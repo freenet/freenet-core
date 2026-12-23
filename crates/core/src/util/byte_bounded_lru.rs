@@ -231,6 +231,23 @@ impl<K: std::hash::Hash + Eq, V> ByteBoundedLruCache<K, V> {
         self.inner.get(key)
     }
 
+    /// Whether `key` is cached, without marking it as used.
+    #[cfg(test)]
+    pub(crate) fn contains_key(&self, key: &K) -> bool {
+        self.inner.contains(key)
+    }
+
+    /// Every entry, most recently used first, without marking any as used.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.inner.iter()
+    }
+
+    /// Entries evicted so far to honor the byte budget. A value refused as too
+    /// large was never cached, so it is not counted.
+    pub(crate) fn byte_budget_evictions(&self) -> u64 {
+        self.byte_budget_evictions
+    }
+
     /// Remove and return the value for `key`, updating accounted byte totals
     /// and gauges if an entry was present.
     pub(crate) fn pop(&mut self, key: &K) -> Option<V> {
@@ -365,11 +382,6 @@ impl<K: std::hash::Hash + Eq, V> ByteBoundedLruCache<K, V> {
     #[cfg(test)]
     pub(crate) fn count_cap_evictions(&self) -> u64 {
         self.count_cap_evictions
-    }
-
-    #[cfg(test)]
-    pub(crate) fn byte_budget_evictions(&self) -> u64 {
-        self.byte_budget_evictions
     }
 }
 
