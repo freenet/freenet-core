@@ -1358,6 +1358,9 @@ async fn process_open_request(
                                 "Routing UPDATE request through deduplication layer"
                             );
 
+                            // Only UPDATE is joined. A joined client can register
+                            // after the result arrived, and the session actor does
+                            // not keep GET results for that (`session_actor`).
                             let request = crate::node::DeduplicatedRequest::Update {
                                 key,
                                 update_data: update_data.clone(),
