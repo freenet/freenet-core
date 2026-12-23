@@ -15,16 +15,20 @@
 //! 2. **TTL-based pruning**: Removes entries older than `PENDING_RESULT_TTL` (60s)
 //! 3. **Capacity enforcement**: on every insertion, least recently used entries are
 //!    evicted until the cache holds at most `MAX_PENDING_RESULTS` (2048) entries and
-//!    at most `PENDING_RESULTS_MAX_BYTES` (2 MiB). A result larger than that is
-//!    delivered to the clients already waiting but not cached.
+//!    at most `PENDING_RESULTS_MAX_BYTES` (2 MiB)
 //!
-//! ## What an eviction costs
+//! ## Who reads the cache
 //!
-//! Only a client that registers for a transaction AFTER its result arrived reads the
-//! cache. Every operation registers its own client before it starts, so that is only a
-//! client whose UPDATE was joined to an identical one already in flight
-//! (`RequestRouter`), and it registers within moments. GET results, the ones that carry
-//! whole contract states, are never read back.
+//! Only a client that registers for a transaction AFTER its result arrived. Every
+//! operation registers its own client before it starts, so that is only a client whose
+//! UPDATE was joined to an identical one already in flight (`RequestRouter`). It
+//! registers right after joining, unless the node is so busy that the registration waits
+//! for room in a queue. If its result has been evicted by then, it gets no reply.
+//!
+//! So a GET result, which carries a whole contract state, is not cached once it has
+//! reached a client: nobody else asks for it, and it would evict results that are
+//! needed. For a result too large to cache, an error is cached in its place, so that a
+//! late client is told to retry instead of waiting forever.
 //!
 //! ## Tradeoffs
 //!
@@ -50,7 +54,7 @@ use crate::contract::{ClientResponsesSender, SessionMessage};
 use crate::message::Transaction;
 use crate::util::byte_bounded_lru::ByteBoundedLruCache;
 use crate::util::time_source::{InstantTimeSrc, TimeSource};
-use freenet_stdlib::client_api::ContractResponse;
+use freenet_stdlib::client_api::{ContractResponse, ErrorKind};
 use freenet_stdlib::prelude::{ContractContainer, ContractWasmAPIVersion};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -72,12 +76,11 @@ const MAX_PENDING_RESULTS: NonZeroUsize = NonZeroUsize::new(2048).unwrap();
 
 /// Most bytes of results to cache.
 ///
-/// Results can carry contract states of up to `MAX_STATE_SIZE` (50 MiB), so the entry
-/// count alone does not bound memory: replaying three days of logs (2026-12-20 to 23), a
-/// gateway and a hosted node each peaked at about 80 MB of GET states here, with 500 to
-/// 600 entries. Those GET results are never read back (see the module docs), so the
-/// limit is sized for the results that can be: UPDATE responses, which carry a state
-/// summary, and errors. It is small enough to be the same on every host.
+/// A contract chooses how large its results are, so the entry count alone does not bound
+/// memory. When GET results were cached too, a gateway and a hosted node each peaked at
+/// about 80 MB of them, with 500 to 600 entries (replay of three days of logs,
+/// 2026-12-20 to 23). What is cached now is mostly UPDATE responses, which carry a state
+/// summary, and errors, so the limit is small enough to be the same on every host.
 const PENDING_RESULTS_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// Simple session actor for client connection refactor.
@@ -97,7 +100,7 @@ pub struct SessionActor<T: TimeSource> {
     /// Change an entry by popping it and caching it again ([`Self::cache_result`]), which
     /// keeps the byte count exact and marks it most recently used.
     pending_results: ByteBoundedLruCache<Transaction, PendingResult>,
-    /// Results evicted or never cached because of the byte budget.
+    /// Results evicted, or replaced by an error, because of the byte budget.
     dropped_for_bytes: u64,
     client_responses: ClientResponsesSender,
     /// Time source for cache TTL calculations.
@@ -134,6 +137,15 @@ impl PendingResult {
         let clients = self.delivered_clients.len() * std::mem::size_of::<ClientId>();
         host_result_bytes(&self.result).saturating_add(clients)
     }
+}
+
+fn is_get_response(result: &HostResult) -> bool {
+    matches!(
+        result,
+        Ok(HostResponse::ContractResponse(
+            ContractResponse::GetResponse { .. }
+        ))
+    )
 }
 
 /// Heap bytes held by an operation result. A result of a kind this does not know how
@@ -510,10 +522,19 @@ impl<T: TimeSource> SessionActor<T> {
     }
 
     /// Cache `entry` as the most recently used, evicting the least recently used
-    /// entries over either limit. An entry larger than the whole byte budget is not
-    /// cached. Results dropped for the byte budget are counted and logged here.
-    fn cache_result(&mut self, tx: Transaction, entry: PendingResult) {
+    /// entries over either limit. See the module docs for what is not cached. Results
+    /// dropped for the byte budget are counted and logged here.
+    fn cache_result(&mut self, tx: Transaction, mut entry: PendingResult) {
+        if !entry.delivered_clients.is_empty() && is_get_response(&entry.result) {
+            return;
+        }
         let refused = !self.pending_results.would_admit(&entry);
+        if refused {
+            entry.result = std::sync::Arc::new(Err(ErrorKind::OperationError {
+                cause: "the result is too large to keep for a late request; retry".into(),
+            }
+            .into()));
+        }
         let evicted_before = self.pending_results.byte_budget_evictions();
         self.pending_results.put(tx, entry);
         let evicted = self.pending_results.byte_budget_evictions() - evicted_before;
@@ -1538,6 +1559,19 @@ mod tests {
             )))
         }
 
+        fn update_result(summary_len: usize) -> Arc<HostResult> {
+            let contract = WrappedContract::new(
+                Arc::new(ContractCode::from(vec![1u8])),
+                Parameters::from(vec![]),
+            );
+            Arc::new(Ok(HostResponse::ContractResponse(
+                ContractResponse::UpdateResponse {
+                    key: *contract.key(),
+                    summary: vec![0u8; summary_len].into(),
+                },
+            )))
+        }
+
         async fn deliver(
             actor: &mut SessionActor<SharedMockTimeSource>,
             response: Arc<HostResult>,
@@ -1586,7 +1620,7 @@ mod tests {
             // Nine fit, with their overhead; ten do not.
             let mut txs = Vec::new();
             for _ in 0..9 {
-                txs.push(deliver(&mut actor, get_result(220 * KIB, 0)).await);
+                txs.push(deliver(&mut actor, update_result(220 * KIB)).await);
             }
             assert_eq!(actor.pending_results.len(), 9);
             assert_eq!(actor.dropped_for_bytes, 0);
@@ -1596,14 +1630,14 @@ mod tests {
             let (_, request_id, result) = responses.try_recv().expect("served from the cache");
             assert_eq!(request_id, late);
             assert!(result.is_ok());
-            deliver(&mut actor, get_result(220 * KIB, 0)).await;
+            deliver(&mut actor, update_result(220 * KIB)).await;
             assert!(actor.pending_results.contains_key(&txs[0]));
             assert!(!actor.pending_results.contains_key(&txs[1]));
             assert!(actor.pending_results.contains_key(&txs[2]));
             assert_eq!(actor.dropped_for_bytes, 1);
 
             for _ in 0..50 {
-                let newest = deliver(&mut actor, get_result(220 * KIB, 0)).await;
+                let newest = deliver(&mut actor, update_result(220 * KIB)).await;
                 assert!(actor.pending_results.total_bytes() <= BUDGET);
                 assert!(actor.pending_results.contains_key(&newest));
             }
@@ -1611,11 +1645,12 @@ mod tests {
             assert_eq!(actor.dropped_for_bytes, 51);
         }
 
-        /// A result larger than the whole budget is not cached and evicts nothing, but
-        /// the client already waiting for it still gets it, on both delivery paths.
+        /// A result larger than the whole budget is not cached and evicts nothing. The
+        /// client already waiting for it still gets it, on both delivery paths, and a
+        /// client that registers late gets an error instead of waiting forever.
         ///
-        /// FALSIFY: return early from `handle_result_delivery` when the cache would not
-        /// admit the entry, or pass `usize::MAX` as the byte budget.
+        /// FALSIFY: in `cache_result`, do not put the error in place of a refused result
+        /// (the late client gets nothing).
         #[tokio::test]
         async fn a_result_over_the_whole_budget_still_reaches_its_client() {
             const BUDGET: usize = PENDING_RESULTS_MAX_BYTES;
@@ -1626,12 +1661,12 @@ mod tests {
                 responses_tx,
                 SharedMockTimeSource::new(),
             );
-            let small = deliver(&mut actor, get_result(KIB, 0)).await;
+            let small = deliver(&mut actor, update_result(KIB)).await;
 
             for by_request_id in [false, true] {
                 let tx = Transaction::new::<PutMsg>();
                 let request_id = register(&mut actor, tx).await;
-                let response = get_result(BUDGET + 1, 0);
+                let response = update_result(BUDGET + 1);
                 let msg = if by_request_id {
                     SessionMessage::DeliverHostResponseWithRequestId {
                         tx,
@@ -1646,12 +1681,73 @@ mod tests {
                 let (_, delivered_to, result) = responses.try_recv().expect("delivered");
                 assert_eq!(delivered_to, request_id);
                 assert_eq!(host_result_bytes(&result), BUDGET + 1);
-                assert!(!actor.pending_results.contains_key(&tx));
+
+                // Another client that registers late is told to retry.
+                let late = RequestId::new();
+                actor
+                    .process_message(SessionMessage::RegisterTransaction {
+                        tx,
+                        client_id: ClientId::next(),
+                        request_id: late,
+                    })
+                    .await;
+                let (_, delivered_to, result) = responses.try_recv().expect("an error");
+                assert_eq!(delivered_to, late);
+                assert!(result.unwrap_err().to_string().contains("too large"));
+                assert!(actor.pending_results.total_bytes() < 4 * KIB);
                 assert!(actor.client_transactions.is_empty());
                 assert!(actor.client_request_ids.is_empty());
             }
             assert!(actor.pending_results.contains_key(&small));
             assert_eq!(actor.dropped_for_bytes, 2);
+        }
+
+        /// GET results that reached their client are not cached, so any number of them
+        /// leaves an UPDATE result in place for a client that registers late.
+        ///
+        /// FALSIFY: remove the `is_get_response` check in `cache_result`.
+        #[tokio::test]
+        async fn get_results_do_not_evict_an_update_result() {
+            let (_session_tx, session_rx) = mpsc::channel(1);
+            let (mut responses, responses_tx) = client_responses_channel();
+            let mut actor = SessionActor::with_time_source(
+                session_rx,
+                responses_tx,
+                SharedMockTimeSource::new(),
+            );
+            let update = deliver(&mut actor, update_result(KIB)).await;
+            for _ in 0..20 {
+                let tx = Transaction::new::<PutMsg>();
+                let request_id = register(&mut actor, tx).await;
+                actor
+                    .process_message(SessionMessage::DeliverHostResponse {
+                        tx,
+                        response: get_result(300 * KIB, 0),
+                    })
+                    .await;
+                let (_, delivered_to, _) = responses.try_recv().expect("delivered");
+                assert_eq!(delivered_to, request_id);
+            }
+            assert_eq!(actor.pending_results.len(), 1);
+            assert_eq!(actor.dropped_for_bytes, 0);
+
+            let late = register(&mut actor, update).await;
+            let (_, delivered_to, result) = responses.try_recv().expect("served from the cache");
+            assert_eq!(delivered_to, late);
+            assert_eq!(host_result_bytes(&result), KIB);
+        }
+
+        /// The largest result that fits is cached, and one byte more is not.
+        #[tokio::test]
+        async fn the_byte_budget_includes_the_overhead_per_entry() {
+            let largest = PENDING_RESULTS_MAX_BYTES
+                - crate::util::byte_bounded_lru::CACHE_ENTRY_OVERHEAD_BYTES;
+            for (len, dropped) in [(largest, 0), (largest + 1, 1)] {
+                let (_session_tx, mut actor) =
+                    create_test_actor_with_time(SharedMockTimeSource::new());
+                deliver(&mut actor, update_result(len)).await;
+                assert_eq!(actor.dropped_for_bytes, dropped, "{len}");
+            }
         }
 
         /// The byte count follows entries that are replaced, used again and expired.
@@ -1660,12 +1756,12 @@ mod tests {
             let time_source = SharedMockTimeSource::new();
             let (_session_tx, mut actor) = create_test_actor_with_time(time_source.clone());
 
-            let tx = deliver(&mut actor, get_result(100 * KIB, 0)).await;
-            deliver(&mut actor, get_result(KIB, 0)).await;
+            let tx = deliver(&mut actor, update_result(100 * KIB)).await;
+            deliver(&mut actor, update_result(KIB)).await;
             actor
                 .process_message(SessionMessage::DeliverHostResponse {
                     tx,
-                    response: get_result(10 * KIB, 0),
+                    response: update_result(10 * KIB),
                 })
                 .await;
             register(&mut actor, tx).await;
@@ -1694,19 +1790,7 @@ mod tests {
             assert_eq!(host_result_bytes(&get_result(5000, 300)), 5000 + 300 + 10);
             assert_eq!(host_result_bytes(&Ok(HostResponse::Ok)), 0);
 
-            let key = WrappedContract::new(
-                Arc::new(ContractCode::from(vec![1u8])),
-                Parameters::from(vec![]),
-            )
-            .key()
-            .to_owned();
-            let update = Ok(HostResponse::ContractResponse(
-                ContractResponse::UpdateResponse {
-                    key,
-                    summary: vec![0u8; 700].into(),
-                },
-            ));
-            assert_eq!(host_result_bytes(&update), 700);
+            assert_eq!(host_result_bytes(&update_result(700)), 700);
 
             let error = Err(freenet_stdlib::client_api::ErrorKind::OperationError {
                 cause: "x".repeat(900).into(),
