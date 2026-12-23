@@ -270,7 +270,7 @@ pub enum ExportError {
 #[derive(Default, PartialEq, Eq)]
 pub struct ImportReport {
     /// Secrets newly written (or overwritten, when `overwrite` was set),
-    /// counting a key list that gained keys from the bundle.
+    /// counting a list that was combined with the bundle's.
     pub imported: usize,
     /// Secrets skipped because a value already existed and `overwrite` was
     /// false. Each is `(delegate_bs58, secret_bs58)`.
@@ -554,8 +554,9 @@ fn export_bundle_with_limits(
 /// [`ImportReport::skipped`]; when true, it is overwritten (the prior value is
 /// snapshotted first).
 ///
-/// The exception is a delegate's own list of its keys (see [`key_list`]): when
-/// both sides have one, the two are combined whatever `overwrite` says. Keeping
+/// The exception is a delegate's own list of what it holds, as River and Delta
+/// keep (see [`key_list`]): when both sides have one, the two are combined
+/// whatever `overwrite` says. Keeping
 /// either side's list whole would leave the other side's secrets stored but
 /// invisible to the app. A stored list in a form this node does not know cannot
 /// be combined and follows `overwrite`.
@@ -621,14 +622,14 @@ pub fn import_bundle(
         parsed.push((delegate, secret_hash));
     }
 
-    // SECOND PASS — every entry is now known well-formed; write them. Key lists
-    // go last, so an import that fails partway never lists a key whose value
-    // did not land.
+    // SECOND PASS — every entry is now known well-formed; write them. Lists of
+    // keys or sites go last, so an import that fails partway never lists one
+    // whose value did not land.
     let (lists, values): (Vec<_>, Vec<_>) = payload
         .entries
         .iter()
         .zip(parsed)
-        .partition(|(entry, _)| key_list::is_key_list(&entry.plaintext));
+        .partition(|(entry, (_, secret_hash))| key_list::is_list(secret_hash, &entry.plaintext));
     let mut report = ImportReport::default();
     for (entry, (delegate, secret_hash)) in values.into_iter().chain(lists) {
         let scope = target_scope.as_scope();
@@ -1893,6 +1894,390 @@ mod test {
             assert_eq!(report.skipped.len(), 1);
             assert_eq!(local(&peer, &key_list_secret()), unrecognised);
         }
+    }
+
+    /// The name Delta's delegate stores its site list under.
+    fn site_list_secret() -> SecretsId {
+        SecretsId::new(b"delta:known_sites".to_vec())
+    }
+
+    /// One entry of Delta's site list, declared as in Delta (`KnownSiteRecord`)
+    /// rather than taken from the code under test, so the tests pin the format
+    /// Delta stores.
+    #[derive(Serialize)]
+    struct DeltaSite {
+        prefix: &'static str,
+        name: &'static str,
+        is_owner: bool,
+        contract_key_b58: Option<&'static str>,
+    }
+
+    const REMOVED: &str = "\u{0000}__delta_removed__";
+
+    fn owned(prefix: &'static str, name: &'static str) -> DeltaSite {
+        DeltaSite {
+            prefix,
+            name,
+            is_owner: true,
+            contract_key_b58: Some("key"),
+        }
+    }
+
+    fn visited(prefix: &'static str, name: &'static str) -> DeltaSite {
+        DeltaSite {
+            is_owner: false,
+            ..owned(prefix, name)
+        }
+    }
+
+    /// What Delta keeps in place of a site the user removed.
+    fn removed(prefix: &'static str) -> DeltaSite {
+        DeltaSite {
+            prefix,
+            name: REMOVED,
+            is_owner: false,
+            contract_key_b58: None,
+        }
+    }
+
+    fn cbor(value: &impl Serialize) -> Vec<u8> {
+        let mut out = Vec::new();
+        ciborium::ser::into_writer(value, &mut out).unwrap();
+        out
+    }
+
+    fn put_sites(store: &mut SecretsStore, sites: &[DeltaSite]) {
+        put(
+            store,
+            SecretScope::Local,
+            &site_list_secret(),
+            &cbor(&sites),
+        );
+    }
+
+    /// A bundle holding Delta's site list as the raw bytes `list`.
+    async fn site_list_bundle(list: &[u8]) -> Vec<u8> {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = new_store(tmp.path()).await;
+        put(&mut store, SecretScope::Local, &site_list_secret(), list);
+        export_bundle(&store, SecretScope::Local, &PASS).unwrap()
+    }
+
+    /// Import a bundle listing `website` into a peer listing `peer`, and return
+    /// the peer's list afterwards with the report.
+    async fn move_sites(
+        website: &[DeltaSite],
+        peer: &[DeltaSite],
+        overwrite: bool,
+    ) -> (Vec<u8>, ImportReport) {
+        let bundle = site_list_bundle(&cbor(&website)).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = new_store(tmp.path()).await;
+        put_sites(&mut store, peer);
+        let report =
+            import_bundle(&mut store, &bundle, &PASS, &TargetScope::Local, overwrite).unwrap();
+        (local(&store, &site_list_secret()), report)
+    }
+
+    /// The file name a live Delta node gave this secret. If the name hash the
+    /// import looks for drifts from it, moved sites are hidden again.
+    #[test]
+    fn delta_site_list_has_the_id_seen_on_a_live_node() {
+        assert_eq!(
+            site_list_secret().encode(),
+            "9Nwy3yCdsGtFTDsbk8QfjpD8FedcsRHYWSeQ9EutyVh6"
+        );
+    }
+
+    /// Moving sites to a peer where Delta already had one used to keep the
+    /// peer's list, so Delta never showed the moved sites. With `overwrite` it
+    /// hid the peer's own site instead.
+    #[tokio::test]
+    async fn moved_sites_are_listed_when_delta_was_already_used_here() {
+        let signing_key = SecretsId::new(b"signing key of A".to_vec());
+        let src_dir = tempfile::tempdir().unwrap();
+        let mut src = new_store(src_dir.path()).await;
+        put(&mut src, SecretScope::Local, &signing_key, b"a");
+        put_sites(
+            &mut src,
+            &[owned("A", "Moved One"), owned("B", "Moved Two")],
+        );
+        let bundle = export_bundle(&src, SecretScope::Local, &PASS).unwrap();
+
+        for overwrite in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut peer = new_store(tmp.path()).await;
+            put_sites(&mut peer, &[owned("C", "Already Here")]);
+
+            let report =
+                import_bundle(&mut peer, &bundle, &PASS, &TargetScope::Local, overwrite).unwrap();
+
+            assert_eq!(
+                local(&peer, &site_list_secret()),
+                cbor(&[
+                    owned("C", "Already Here"),
+                    owned("A", "Moved One"),
+                    owned("B", "Moved Two"),
+                ]),
+                "overwrite={overwrite}"
+            );
+            assert_eq!(local(&peer, &signing_key), b"a");
+            assert_eq!(report.imported, 2, "the signing key and the list");
+            assert!(report.skipped.is_empty());
+        }
+    }
+
+    /// A peer whose every site was removed still has a list, of markers only.
+    #[tokio::test]
+    async fn moved_sites_are_listed_beside_the_peers_removal_markers() {
+        let (list, _) = move_sites(&[owned("A", "Moved")], &[removed("C")], false).await;
+        assert_eq!(list, cbor(&[removed("C"), owned("A", "Moved")]));
+
+        let (list, _) = move_sites(&[owned("A", "Moved")], &[], false).await;
+        assert_eq!(list, cbor(&[owned("A", "Moved")]), "an empty list");
+    }
+
+    /// A site visited on the peer and owned on the website arrives with its
+    /// signing key, so it must be listed as owned. The peer's name for it stays.
+    #[tokio::test]
+    async fn a_site_owned_on_either_side_is_listed_as_owned() {
+        for overwrite in [false, true] {
+            let (list, report) = move_sites(
+                &[owned("A", "website name")],
+                &[visited("A", "peer name"), visited("C", "other")],
+                overwrite,
+            )
+            .await;
+            assert_eq!(
+                list,
+                cbor(&[owned("A", "peer name"), visited("C", "other")]),
+                "overwrite={overwrite}"
+            );
+            assert_eq!(report.imported, 1);
+
+            let (list, _) = move_sites(
+                &[visited("A", "website name")],
+                &[owned("A", "peer name")],
+                overwrite,
+            )
+            .await;
+            assert_eq!(
+                list,
+                cbor(&[owned("A", "peer name")]),
+                "overwrite={overwrite}"
+            );
+        }
+    }
+
+    /// A removal on the peer is not undone by the move, and a removal on the
+    /// website does not take a site away from the peer.
+    #[tokio::test]
+    async fn removal_markers_never_change_what_the_peer_lists() {
+        for overwrite in [false, true] {
+            let (list, _) = move_sites(&[owned("A", "Moved")], &[removed("A")], overwrite).await;
+            assert_eq!(list, cbor(&[removed("A")]), "overwrite={overwrite}");
+
+            let (list, _) = move_sites(
+                &[removed("A"), removed("B")],
+                &[visited("A", "Here")],
+                overwrite,
+            )
+            .await;
+            assert_eq!(
+                list,
+                cbor(&[visited("A", "Here"), removed("B")]),
+                "overwrite={overwrite}"
+            );
+
+            // A marker says nothing about ownership, whatever its flag holds.
+            let marker = DeltaSite {
+                is_owner: true,
+                ..removed("A")
+            };
+            let (list, _) = move_sites(&[marker], &[visited("A", "Here")], overwrite).await;
+            assert_eq!(list, cbor(&[visited("A", "Here")]), "overwrite={overwrite}");
+        }
+    }
+
+    /// Replacing the peer's list with a shorter one would hide its other sites.
+    #[tokio::test]
+    async fn overwriting_import_with_a_shorter_site_list_hides_nothing() {
+        let (list, _) = move_sites(
+            &[owned("C", "website name")],
+            &[owned("C", "peer name"), owned("D", "Other")],
+            true,
+        )
+        .await;
+        assert_eq!(list, cbor(&[owned("C", "peer name"), owned("D", "Other")]));
+    }
+
+    /// Lists saved by early versions of Delta have no `contract_key_b58`.
+    #[tokio::test]
+    async fn site_records_without_a_contract_key_are_combined() {
+        #[derive(Serialize)]
+        struct EarlySite {
+            prefix: &'static str,
+            name: &'static str,
+            is_owner: bool,
+        }
+        let early = |prefix| {
+            cbor(&[EarlySite {
+                prefix,
+                name: "Early",
+                is_owner: true,
+            }])
+        };
+        let bundle = site_list_bundle(&early("A")).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut peer = new_store(tmp.path()).await;
+        put(
+            &mut peer,
+            SecretScope::Local,
+            &site_list_secret(),
+            &early("C"),
+        );
+
+        import_bundle(&mut peer, &bundle, &PASS, &TargetScope::Local, false).unwrap();
+        let keyless = |prefix| DeltaSite {
+            contract_key_b58: None,
+            ..owned(prefix, "Early")
+        };
+        assert_eq!(
+            local(&peer, &site_list_secret()),
+            cbor(&[keyless("C"), keyless("A")])
+        );
+    }
+
+    /// A list this node cannot parse, on either side, follows the ordinary rule:
+    /// rewriting it would drop what is not understood.
+    #[tokio::test]
+    async fn unrecognised_site_lists_follow_the_ordinary_rule() {
+        #[derive(Serialize)]
+        struct LaterSite {
+            prefix: &'static str,
+            name: &'static str,
+            is_owner: bool,
+            contract_key_b58: Option<&'static str>,
+            pinned: bool,
+        }
+        let later = cbor(&[LaterSite {
+            prefix: "C",
+            name: "Later",
+            is_owner: true,
+            contract_key_b58: None,
+            pinned: true,
+        }]);
+        let known = cbor(&[owned("A", "Known")]);
+        let mut trailing = known.clone();
+        trailing.push(0);
+        for unrecognised in [&b"not cbor"[..], &b""[..], &later, &trailing] {
+            for (website, peer) in [(&known[..], unrecognised), (unrecognised, &known[..])] {
+                let bundle = site_list_bundle(website).await;
+                for overwrite in [false, true] {
+                    let tmp = tempfile::tempdir().unwrap();
+                    let mut store = new_store(tmp.path()).await;
+                    put(&mut store, SecretScope::Local, &site_list_secret(), peer);
+                    let report =
+                        import_bundle(&mut store, &bundle, &PASS, &TargetScope::Local, overwrite)
+                            .unwrap();
+                    let kept = if overwrite { website } else { peer };
+                    assert_eq!(local(&store, &site_list_secret()), kept);
+                    assert_eq!(report.imported, usize::from(overwrite));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_move_adds_new_sites_and_repeating_it_changes_nothing() {
+        let first = site_list_bundle(&cbor(&[owned("A", "One")])).await;
+        let second = site_list_bundle(&cbor(&[owned("A", "One"), owned("B", "Two")])).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut peer = new_store(tmp.path()).await;
+        let both = cbor(&[owned("A", "One"), owned("B", "Two")]);
+
+        import_bundle(&mut peer, &first, &PASS, &TargetScope::Local, false).unwrap();
+        import_bundle(&mut peer, &second, &PASS, &TargetScope::Local, false).unwrap();
+        assert_eq!(local(&peer, &site_list_secret()), both);
+
+        let report = import_bundle(&mut peer, &second, &PASS, &TargetScope::Local, false).unwrap();
+        assert_eq!(report.imported, 0);
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(local(&peer, &site_list_secret()), both);
+    }
+
+    #[tokio::test]
+    async fn site_lists_merge_in_a_user_scope_too() {
+        let bundle = site_list_bundle(&cbor(&[owned("A", "Moved")])).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut node = new_store(tmp.path()).await;
+        let ctx = UserSecretContext::from_token(b"a-user-token");
+        put(
+            &mut node,
+            ctx.scope(),
+            &site_list_secret(),
+            &cbor(&[owned("C", "Here")]),
+        );
+
+        let target = TargetScope::user_from_token(b"a-user-token");
+        import_bundle(&mut node, &bundle, &PASS, &target, false).unwrap();
+        let stored = node
+            .get_secret(delegate(8).key(), &site_list_secret(), ctx.scope())
+            .unwrap();
+        assert_eq!(*stored, cbor(&[owned("C", "Here"), owned("A", "Moved")]));
+    }
+
+    /// Delta must not list a site whose signing key failed to arrive.
+    #[tokio::test]
+    async fn an_import_that_fails_on_a_value_leaves_the_site_list_alone() {
+        let signing_key = SecretsId::new(b"signing key of A".to_vec());
+        // The list goes first in the bundle, so passing depends on the import's
+        // order and not on the export's.
+        let src_dir = tempfile::tempdir().unwrap();
+        let mut src = new_store(src_dir.path()).await;
+        put(&mut src, SecretScope::Local, &signing_key, b"a");
+        put_sites(&mut src, &[owned("A", "Moved")]);
+        let mut entries = src.export_scope_entries(SecretScope::Local).unwrap();
+        entries.sort_by_key(|e| &e.secret_hash != site_list_secret().hash());
+        assert_eq!(&entries[0].secret_hash, site_list_secret().hash());
+        let bundle = seal_bundle(&entries, "local", &PASS).unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut peer = new_store(tmp.path()).await;
+        put_sites(&mut peer, &[owned("C", "Here")]);
+        // A directory where the value's temporary file goes makes its write fail.
+        let blocked = peer
+            .scope_dir(delegate(8).key(), &SecretScope::Local)
+            .join(format!("{}.tmp", signing_key.encode()));
+        std::fs::create_dir(&blocked).unwrap();
+
+        assert!(import_bundle(&mut peer, &bundle, &PASS, &TargetScope::Local, false).is_err());
+        assert_eq!(
+            local(&peer, &site_list_secret()),
+            cbor(&[owned("C", "Here")])
+        );
+    }
+
+    /// Only the secret Delta names is a site list, whatever another one holds.
+    #[tokio::test]
+    async fn a_secret_that_only_looks_like_a_site_list_is_kept() {
+        let other = SecretsId::new(b"other:known_sites".to_vec());
+        let src_dir = tempfile::tempdir().unwrap();
+        let mut src = new_store(src_dir.path()).await;
+        put(
+            &mut src,
+            SecretScope::Local,
+            &other,
+            &cbor(&[owned("A", "Theirs")]),
+        );
+        let bundle = export_bundle(&src, SecretScope::Local, &PASS).unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut peer = new_store(tmp.path()).await;
+        let ours = cbor(&[owned("C", "Ours")]);
+        put(&mut peer, SecretScope::Local, &other, &ours);
+        import_bundle(&mut peer, &bundle, &PASS, &TargetScope::Local, false).unwrap();
+        assert_eq!(local(&peer, &other), ours);
     }
 
     fn read_local(store: &SecretsStore, d: &Delegate<'static>, hash: &[u8; 32]) -> Vec<u8> {
