@@ -36,18 +36,21 @@ pub(crate) fn is_daemon_disabled(config_dir: &Path) -> bool {
     disabled_marker_path(config_dir).exists()
 }
 
-/// Write the daemon-disabled marker. Idempotent: re-disabling an already
-/// disabled daemon simply rewrites the marker. Returns whether the daemon was
-/// *already* disabled before this call, so the CLI can tailor its message.
+/// Write the daemon-disabled marker. Idempotent: an existing marker is left as
+/// it is, since only its presence counts and it may belong to another user (one
+/// made with `sudo touch`). Returns whether the daemon was *already* disabled
+/// before this call, so the CLI can tailor its message.
 pub(crate) fn write_disabled_marker(config_dir: &Path) -> std::io::Result<bool> {
-    let already = is_daemon_disabled(config_dir);
+    if is_daemon_disabled(config_dir) {
+        return Ok(true);
+    }
     std::fs::create_dir_all(config_dir)?;
     let body = "This file disables the Freenet background daemon.\n\
                 While it exists, `freenet network` refuses to start and stays idle instead,\n\
                 so no service supervisor can bring the node back across restarts or reboots.\n\
                 Delete this file, or run `freenet service enable`, to re-enable the daemon.\n";
     std::fs::write(disabled_marker_path(config_dir), body)?;
-    Ok(already)
+    Ok(false)
 }
 
 /// Remove the daemon-disabled marker. Idempotent. Returns whether a marker was

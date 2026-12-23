@@ -44,6 +44,7 @@ on:
       - "scripts/install.sh"
       - "scripts/uninstall.sh"
       - "crates/core/src/bin/commands/service.rs"
+      - "crates/core/src/bin/commands/service/disable_marker.rs"
       - "crates/core/src/bin/commands/service/linux.rs"
       - "crates/core/src/bin/commands/service/runit.rs"
       - "crates/core/src/bin/commands/uninstall.rs"
