@@ -9,6 +9,7 @@
 //! helpers, and `put_contract` survive here because the drivers
 //! consume them.
 
+pub(crate) mod delegate_put;
 pub(crate) mod op_ctx_task;
 mod path_log;
 pub(crate) mod stream_admission;

@@ -19115,6 +19115,15 @@ mod route_attempt_driver_tests {
             fill_pos < info_start && fill_pos < emit_pos,
             "fill_router_snapshot must run before both the router_snapshot INFO log and NetEventLog::router_snapshot"
         );
+        // Same emitter, other fields: the contract-handler queue depths and
+        // refusals (#3333) would silently stay `None` without this call.
+        let queue_fill_pos = no_ws
+            .find("crate::contract::fill_queue_router_snapshot(&mutsnapshot);")
+            .expect("emit_router_snapshot_telemetry must fill the contract-handler queue fields");
+        assert!(
+            queue_fill_pos < emit_pos,
+            "fill_queue_router_snapshot must run before NetEventLog::router_snapshot"
+        );
         let info_call = &no_ws[info_start..info_marker];
         for field in [
             "get_lost_route_waits_started_total=?snapshot.get_lost_route_waits_started_total",

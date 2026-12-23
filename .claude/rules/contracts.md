@@ -116,6 +116,15 @@ The ONE host-function exception is read-only:
     holds. ERR_CONTRACT_NOT_FOUND means "not held here", NOT "does not exist".
     It never reaches the network.
 
+A PutContractRequest is stored on the loop, then published by the PUT driver in
+a task of its own (operations::put::delegate_put, #6409). The delegate is
+answered after the store: Ok means stored here and queued to be published, not
+that another node has it. The publish reads the stored state itself. If it fails
+it runs again, at once when the stored state has changed (an UPDATE overtook it)
+and otherwise a few times with backoff. Every path that answers a delegate PUT
+must go through contract::publish_delegate_put; an upsert alone leaves a new
+contract on this node only.
+
 There is no "V2" delegate API. freenet-stdlib's DelegateWasmAPIVersion has one
 variant (V1). Core used to call delegates that imported contract host
 functions "V2"; that split, and the host functions that WROTE contract state

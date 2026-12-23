@@ -193,6 +193,9 @@ pub(crate) struct OpManager {
     /// so simulated nodes in one process do not share permits.
     pub(crate) client_put_admission:
         Arc<crate::client_events::client_put_admission::ClientPutAdmission>,
+    /// Contracts that delegates on this node PUT and that are still being
+    /// published (#6409).
+    pub(crate) delegate_puts: Arc<crate::operations::put::delegate_put::DelegatePuts>,
     /// Monotonic counter incremented on every `notify_contract_stored` call
     /// (#6513) so `wait_for_inflight_put_for_relay` detects a PUT that both
     /// started and finished storing during poll 1 at two atomic loads cost.
@@ -500,6 +503,7 @@ impl Clone for OpManager {
             contract_waiters: self.contract_waiters.clone(),
             inflight_puts: self.inflight_puts.clone(),
             client_put_admission: self.client_put_admission.clone(),
+            delegate_puts: self.delegate_puts.clone(),
             contract_store_seq: self.contract_store_seq.clone(),
             neighbor_hosting: self.neighbor_hosting.clone(),
             payload_mix: self.payload_mix.clone(),
@@ -1047,6 +1051,7 @@ impl OpManager {
             contract_waiters,
             inflight_puts: Arc::new(crate::util::compact_dashmap()),
             client_put_admission: Arc::new(Default::default()),
+            delegate_puts: Arc::new(Default::default()),
             contract_store_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             neighbor_hosting,
             outbound_mix: Arc::new(
@@ -2122,18 +2127,28 @@ impl OpManager {
 
     /// Fire-and-forget notification to the contract handler at an explicit
     /// priority class (#4534). Used for maintenance events (e.g. EvictContract)
-    /// where no response is needed and the caller must not block.
+    /// where no response is needed and the caller must not block. Returns
+    /// whether the event was queued.
+    #[must_use = "a refused event is lost unless the caller re-queues it"]
     pub fn notify_contract_handler_fire_and_forget_prioritized(
         &self,
         ev: ContractHandlerEvent,
         priority: crate::contract::Priority,
-    ) {
-        if let Err(e) = self
+    ) -> bool {
+        let sent = self
             .ch_outbound
-            .send_to_handler_fire_and_forget_prioritized(ev, priority)
-        {
-            tracing::warn!(error = %e, "failed to send fire-and-forget event to contract handler");
+            .send_to_handler_fire_and_forget_prioritized(ev, priority);
+        match &sent {
+            Ok(()) => {}
+            // A full lane: already counted, and logged at powers of two.
+            Err(e @ ContractError::NoEvHandlerResponse) => {
+                tracing::debug!(error = %e, "contract handler refused a fire-and-forget event");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to send fire-and-forget event to contract handler");
+            }
         }
+        sent.is_ok()
     }
 
     /// Record the on-disk `contracts/` directory owned by `RuntimePool` so
@@ -2437,6 +2452,15 @@ impl OpManager {
     pub(crate) fn contract_store_seq(&self) -> u64 {
         self.contract_store_seq
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether this node's own clients may read its copy of `key`: it has local
+    /// interest in the contract, or a delegate here has just PUT it and the
+    /// publish that makes this node a host is still on its way (#6409).
+    pub(crate) fn has_local_interest_or_pending_put(&self, key: &ContractKey) -> bool {
+        self.interest_manager.has_local_interest(key)
+            || (self.delegate_puts.is_pending(key.id())
+                && !self.ring.contract_ban_list.is_banned(key.id()))
     }
 
     /// Mark a PUT for `instance_id` as in flight on this node until the

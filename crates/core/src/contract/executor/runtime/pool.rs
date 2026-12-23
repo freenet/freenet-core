@@ -1445,7 +1445,8 @@ impl ContractExecutor for RuntimePool {
         // 1. `is_hosting_contract` — the hosting cache itself re-added the
         //    contract (a GET refreshed it).
         // 2. `contract_in_use` — client / downstream / network subscription
-        //    re-registered interest in this contract.
+        //    re-registered interest in this contract. Likewise a delegate's PUT
+        //    of it that is still being published.
         // 3. `state_generation != expected_generation` — a state write
         //    occurred between eviction and now. This is the load-bearing
         //    check: `EvictContract{X}` and `PutQuery{X}` are serialized in
@@ -1481,8 +1482,13 @@ impl ContractExecutor for RuntimePool {
             );
             return Ok(());
         }
-        if self.op_manager.ring.contract_in_use(key) {
-            // A subscriber (client or downstream peer) appeared in the
+        if self.op_manager.ring.contract_in_use(key)
+            || self.op_manager.delegate_puts.is_pending(key.id())
+        {
+            // Either a delegate's PUT of the contract is still being published,
+            // which reads the state from the store (#6409).
+            //
+            // Or a subscriber (client or downstream peer) appeared in the
             // window between eviction and this handler running. The
             // hosting-cache entry is already gone, so when that
             // subscriber later expires/disconnects no cache entry will
@@ -1498,8 +1504,8 @@ impl ContractExecutor for RuntimePool {
             tracing::debug!(
                 contract = %key,
                 "Skipping eviction reclamation — contract is in use \
-                 (client subscription or downstream subscriber); queued \
-                 for retry by the periodic sweep"
+                 (client subscription, downstream subscriber or a delegate's \
+                 PUT being published); queued for retry by the periodic sweep"
             );
             return Ok(());
         }
@@ -3121,6 +3127,22 @@ mod tests {
             "guard precondition: contract must not be in use",
         );
         let expected_generation = op_manager.ring.state_generation(&key);
+
+        // A delegate's PUT that is still being published reads the state from the
+        // store, so an earlier eviction must not delete it (#6409).
+        let publishing = op_manager.delegate_puts.hold_for_test(
+            *key.id(),
+            &DelegateKey::new([1; 32], CodeHash::new([1; 32])),
+        );
+        pool.remove_contract(&key, expected_generation)
+            .await
+            .expect("skipped");
+        assert_eq!(
+            pool.shared_state_store.get(&key).await.expect("kept"),
+            state,
+            "state deleted while a delegate's PUT was being published",
+        );
+        drop(publishing);
 
         // --- Evict via the real RuntimePool::remove_contract path ---------
         let before = GlobalTestMetrics::neighbor_hosting_retractions();

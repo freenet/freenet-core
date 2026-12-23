@@ -65,9 +65,21 @@
           var msg =
             'Imported ' + imported + (imported === 1 ? ' item.' : ' items.');
           if (kept) {
-            msg += ' ' + kept + ' already existed here and were kept.';
+            msg +=
+              ' ' +
+              kept +
+              (kept === 1 ? ' item was' : ' items were') +
+              " already on this peer, so this peer's version was kept.";
           }
-          setStatus(msg + ' You can now open Freenet.', 'ok');
+          // The website still has everything, and the access key is the only
+          // way back to it, so ask for a check before the user drops the key.
+          setStatus(
+            msg +
+              ' If River or another app is already open here, reload it.' +
+              ' Keep your access key until you have checked that everything' +
+              ' you moved is here.',
+            'ok',
+          );
           btn.textContent = 'Done';
         } else {
           var reason = (res.body || '').trim();

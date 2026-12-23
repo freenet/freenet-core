@@ -2991,8 +2991,16 @@ mod tests {
                 "digest-first Interests hash cache (#5157), flat 2 MiB ceiling at any host size (like VERDICT_CACHE_MAX_BYTES), so there is no host-size scaling to sum and LRU eviction fails safe to InterestsRequest",
             ),
             (
+                "PENDING_RESULTS_MAX_BYTES",
+                "session actor's recent operation results, one flat 2 MiB ceiling per node at any host size (like VERDICT_CACHE_MAX_BYTES); a 1 GiB host with 4 workers has almost none of the half-limit left (`the_aggregate_margin_on_a_small_host_is_stated_not_assumed` prints it), so summing it means shrinking another budget first",
+            ),
+            (
                 "BROADCAST_COALESCE_MAX_BYTES",
                 "leading-edge BroadcastStateChange coalescer buffer in p2p_protoc, flat 2 MiB ceiling across buffered states (like VERDICT_CACHE_MAX_BYTES); exceeding the cap flushes the incoming or growing update immediately",
+            ),
+            (
+                "VERSION_PROBE_MAX_BYTES",
+                "transient read cap on one `/v1/version` probe response in the `freenet://` link handler, which runs in the `freenet open` CLI or the macOS tray/wrapper process, never in the node",
             ),
             (
                 "SMALL_LEG_BYTES",

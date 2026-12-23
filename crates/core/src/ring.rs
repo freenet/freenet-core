@@ -2562,6 +2562,7 @@ impl Ring {
                     Some(crate::contract::lane_refusals(Lane::Relay));
                 snapshot.contract_lane_refused_background_total =
                     Some(crate::contract::lane_refusals(Lane::Background));
+                crate::contract::fill_queue_router_snapshot(&mut snapshot);
                 let (refused, overload_not_found) =
                     crate::operations::relay_admission::telemetry_counts();
                 snapshot.relay_admission_refused_total = Some(refused);
@@ -3095,6 +3096,11 @@ impl Ring {
                     ?snapshot.not_found_backoff_suppressed_total,
                 not_found_backoff_inconclusive_total =
                     ?snapshot.not_found_backoff_inconclusive_total,
+                client_responses_dropped_total = ?snapshot.client_responses_dropped_total,
+                client_response_queue_peak = ?snapshot.client_response_queue_peak,
+                contract_lane_refused_control_total =
+                    ?snapshot.contract_lane_refused_control_total,
+                contract_control_lane_peak = ?snapshot.contract_control_lane_peak,
                 "router_snapshot"
             );
 
@@ -4114,9 +4120,10 @@ impl Ring {
                 }
             }
 
-            // Retry pending reclamations queued by the two skip points
-            // (fair-queue rejection of `EvictContract` and the
-            // `contract_in_use` skip in `RuntimePool::remove_contract`).
+            // Retry pending reclamations queued by the skip points
+            // (refusal of `EvictContract` by a full control lane or by the
+            // fair queue, and the `contract_in_use` skip in
+            // `RuntimePool::remove_contract`).
             // The snapshot iterates without holding the DashMap shard
             // guards. Each retry routes through
             // `reclaim_evicted_contract`, which re-checks
@@ -5732,9 +5739,9 @@ impl Ring {
     }
 
     /// Add `contract` to the pending-reclamation retry queue with the
-    /// captured `expected_generation`. Called from the two skip points
-    /// that drop an `EvictContract` event before it can complete (fair
-    /// queue rejection, `contract_in_use` skip in `RuntimePool::remove_contract`).
+    /// captured `expected_generation`. Called from the skip points
+    /// that drop an `EvictContract` event before it can complete (refusal by
+    /// a full control lane or by the fair queue, `contract_in_use` skip in `RuntimePool::remove_contract`).
     /// See `HostingManager::pending_reclamation_add` for the queue's
     /// invariants and how the periodic sweep retries entries.
     pub(crate) fn pending_reclamation_add(&self, contract: ContractKey, expected_generation: u64) {
@@ -13955,6 +13962,40 @@ mod cost_pressure_seam_tests {
             op_manager.neighbor_hosting.is_hosted_locally(&resubscribed),
             "a contract holding a live upstream lease keeps its advertisement — it \
              is in the update mesh, so it is a host under invariant 1"
+        );
+    }
+
+    /// An eviction the contract handler refuses because its control lane is
+    /// full (#3333) must be queued for the periodic reclamation retry. The
+    /// hosting-cache entry is already gone, so nothing else would delete the
+    /// contract's files. An accepted eviction is not queued twice.
+    ///
+    /// The fixture runs no contract loop, so the lane only fills.
+    #[tokio::test(start_paused = true)]
+    async fn an_eviction_refused_by_a_full_control_lane_is_queued_for_retry() {
+        let fixture = seam_fixture("refused-eviction-3333").await;
+        let op_manager = fixture.op_manager.clone();
+
+        crate::operations::reclaim_evicted_contract(&op_manager, seam_key(1), 7);
+        assert_eq!(op_manager.ring.pending_reclamation_snapshot(), vec![]);
+
+        for _ in 0..crate::contract::CONTROL_CHANNEL_CAPACITY {
+            if op_manager
+                .ch_outbound
+                .send_to_handler_fire_and_forget(
+                    crate::contract::ContractHandlerEvent::ClientDisconnect {
+                        client_id: crate::client_events::ClientId::FIRST,
+                    },
+                )
+                .is_err()
+            {
+                break;
+            }
+        }
+        crate::operations::reclaim_evicted_contract(&op_manager, seam_key(2), 9);
+        assert_eq!(
+            op_manager.ring.pending_reclamation_snapshot(),
+            vec![(seam_key(2), 9)]
         );
     }
 

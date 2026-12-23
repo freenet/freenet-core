@@ -31,7 +31,8 @@
 //!    source (`web.freenet.org` or `try.freenet.org`, https, default port) — a strict SSRF
 //!    guard — then imports it into `Local` with `overwrite=false`
 //!    (NON-DESTRUCTIVE: a secret already present locally is kept and reported
-//!    in `skipped`, never clobbered).
+//!    in `skipped`, never clobbered; a delegate's own list of what it holds is
+//!    combined with the bundle's instead, so the app can find the moved data).
 //!
 //! # Why the durable token never leaves the hosting node
 //!
@@ -669,7 +670,8 @@ async fn pull_import_handler(req: axum::extract::Request) -> Response {
     };
 
     // Non-destructive: overwrite=false. A secret already present locally is kept
-    // and reported in `skipped`, never clobbered. (TODO(#4592): an optional
+    // and reported in `skipped`, never clobbered; only a delegate's own list
+    // of what it holds gains the moved items (see `secret_export::import_bundle`). (TODO(#4592): an optional
     // pre-import snapshot could add belt-and-suspenders, deferred for v1 since
     // import is already non-destructive.)
     match run_import(&op_manager, bundle, key, key_kind, false).await {

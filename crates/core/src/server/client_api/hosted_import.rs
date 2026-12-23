@@ -111,6 +111,8 @@ pub(crate) const BUNDLE_KEY_KIND_HEADER: &str = "x-freenet-bundle-key-kind";
 
 /// Header controlling collision handling: `true` overwrites an existing secret,
 /// anything else (default) skips + reports it. Off unless explicitly opted in.
+/// A delegate's own list of what it holds is combined either way (see
+/// `import_bundle`).
 const OVERWRITE_HEADER: &str = "x-freenet-import-overwrite";
 
 /// `authToken` cookie / bearer name used by the per-contract web shell (see

@@ -412,7 +412,20 @@ bundle FILE, by contrast, is never written in plaintext.
 
 **Collision handling.** On import, a secret that already exists at the
 same delegate+id is left untouched and reported as skipped, unless
-`--overwrite` is passed. For `--local` imports, `--overwrite` snapshots the
+`--overwrite` is passed. There are two exceptions, both lists an app reads to
+find its other secrets. The first is a delegate's own list of its
+keys (a secret named `<app>:::key_index` holding the CBOR map
+`{"keys": [...]}`, as River's chat delegate keeps): the two lists are combined,
+with or without `--overwrite`, because either list alone would hide the other
+side's secrets from the app. A secret whose name the node does not know (one
+that arrived in an earlier import, for example) is judged by its form alone. A
+stored list in a form the node does not know cannot be combined and follows the
+ordinary rule. The second is Delta's list of sites (the secret named
+`delta:known_sites`, a CBOR array of site records). It is combined in the same
+way, by site: the stored record wins, a site removed on the importing node stays
+removed, and a site owned on either side is listed as owned.
+
+For `--local` imports, `--overwrite` snapshots the
 prior value first (unconditionally, even if content matches, because foreign
 data is landing on top of local data) and then thins snapshot history per
 the retention policy. For `--into-user` imports, snapshots are disabled

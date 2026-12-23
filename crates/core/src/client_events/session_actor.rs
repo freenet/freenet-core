@@ -13,8 +13,22 @@
 //!
 //! 1. **On every message** (`process_message`): `prune_pending_results()` is called
 //! 2. **TTL-based pruning**: Removes entries older than `PENDING_RESULT_TTL` (60s)
-//! 3. **Capacity enforcement**: When cache reaches `MAX_PENDING_RESULTS` (2048),
-//!    uses LRU eviction to remove the oldest entry
+//! 3. **Capacity enforcement**: on every insertion, least recently used entries are
+//!    evicted until the cache holds at most `MAX_PENDING_RESULTS` (2048) entries and
+//!    at most `PENDING_RESULTS_MAX_BYTES` (2 MiB)
+//!
+//! ## Who reads the cache
+//!
+//! Only a client that registers for a transaction AFTER its result arrived. Every
+//! operation registers its own client before it starts, so that is only a client whose
+//! UPDATE was joined to an identical one already in flight (`RequestRouter`). It
+//! registers right after joining, unless the node is so busy that the registration waits
+//! for room in a queue. If its result has been evicted by then, it gets no reply.
+//!
+//! So a GET result, which carries a whole contract state, is never cached: nobody
+//! registers late for one, and it would evict results that are needed. For a result too
+//! large to cache, an error is cached in its place, so that a late client is told to
+//! retry instead of waiting forever.
 //!
 //! ## Tradeoffs
 //!
@@ -26,25 +40,24 @@
 //! **Limitations:**
 //! - **Idle memory retention**: During idle periods (no incoming messages), stale
 //!   entries remain in memory indefinitely until the next message arrives
-//! - **Temporary overflow**: Cache size can temporarily exceed limits between messages
 //! - **Burst accumulation**: After a burst of activity, cache may sit at max capacity
-//!   until next message triggers pruning
-//! - **Memory pressure**: With large `HostResult` payloads, 2048 entries could consume
-//!   significant memory during idle periods
+//!   (its entry count or its byte budget) until next message triggers pruning
 //!
 //! ## Future Considerations
 //!
 //! If idle memory retention becomes problematic in production:
 //! - Add a background tokio task with periodic cleanup (e.g., every 30s)
-//! - Implement memory-based limits in addition to count-based limits
 //! - Add metrics/monitoring for cache size to detect accumulation patterns
 
 use crate::client_events::{ClientId, HostResponse, HostResult, RequestId};
 use crate::contract::{ClientResponsesSender, SessionMessage};
 use crate::message::Transaction;
+use crate::util::byte_bounded_lru::ByteBoundedLruCache;
 use crate::util::time_source::{InstantTimeSrc, TimeSource};
-use freenet_stdlib::client_api::ContractResponse;
+use freenet_stdlib::client_api::{ContractResponse, ErrorKind};
+use freenet_stdlib::prelude::{ContractContainer, ContractWasmAPIVersion};
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -57,11 +70,18 @@ use tracing::debug;
 const PENDING_RESULT_TTL: Duration = Duration::from_secs(60);
 
 /// Maximum number of cached pending results. When this limit is reached, LRU eviction
-/// removes the oldest entry to make room for new ones.
+/// removes the oldest entry to make room for new ones. The cache is also limited by
+/// size, see [`PENDING_RESULTS_MAX_BYTES`].
+const MAX_PENDING_RESULTS: NonZeroUsize = NonZeroUsize::new(2048).unwrap();
+
+/// Most bytes of results to cache.
 ///
-/// Note: Cache may temporarily exceed this limit between messages since enforcement
-/// is lazy (triggered only during message processing).
-const MAX_PENDING_RESULTS: usize = 2048;
+/// A contract chooses how large its results are, so the entry count alone does not bound
+/// memory. When GET results were cached too, a gateway and a hosted node each peaked at
+/// about 80 MB of them, with 500 to 600 entries (replay of three days of logs,
+/// 2026-12-20 to 23). What is cached now is mostly UPDATE responses, which carry a state
+/// summary, and errors, so the limit is small enough to be the same on every host.
+const PENDING_RESULTS_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// Simple session actor for client connection refactor.
 ///
@@ -77,7 +97,11 @@ pub struct SessionActor<T: TimeSource> {
     ///
     /// Uses lazy evaluation for cleanup - entries are pruned only during message processing.
     /// See module-level documentation for detailed cache eviction strategy and limitations.
-    pending_results: crate::util::DecisionHashMap<Transaction, PendingResult>,
+    /// Change an entry by popping it and caching it again ([`Self::cache_result`]), which
+    /// keeps the byte count exact and marks it most recently used.
+    pending_results: ByteBoundedLruCache<Transaction, PendingResult>,
+    /// Results evicted, or replaced by an error, because of the byte budget.
+    dropped_for_bytes: u64,
     client_responses: ClientResponsesSender,
     /// Time source for cache TTL calculations.
     time_source: T,
@@ -105,6 +129,73 @@ impl PendingResult {
     fn touch(&mut self, now: Instant) {
         self.last_accessed = now;
     }
+
+    /// Bytes counted against the cache's budget, on top of the cache's fixed
+    /// overhead per entry. State bytes are counted in full although their buffer may
+    /// be shared with the copy sent to the client.
+    fn payload_bytes(&self) -> usize {
+        let clients = self.delivered_clients.len() * std::mem::size_of::<ClientId>();
+        host_result_bytes(&self.result).saturating_add(clients)
+    }
+}
+
+fn is_get_response(result: &HostResult) -> bool {
+    matches!(
+        result,
+        Ok(HostResponse::ContractResponse(
+            ContractResponse::GetResponse { .. }
+        ))
+    )
+}
+
+/// Heap bytes held by an operation result. A result of a kind this does not know how
+/// to measure counts as `usize::MAX`, so it is never cached.
+//
+// `wildcard_enum_match_arm` fires on the match expression, so the `allow` has to be on
+// the function. The enums are `#[non_exhaustive]`; the variants that carry contract
+// data are all listed.
+#[allow(clippy::wildcard_enum_match_arm)]
+fn host_result_bytes(result: &HostResult) -> usize {
+    match result {
+        Ok(HostResponse::ContractResponse(response)) => match response {
+            ContractResponse::GetResponse {
+                contract, state, ..
+            } => state
+                .size()
+                .saturating_add(contract.as_ref().map_or(0, contract_bytes)),
+            ContractResponse::UpdateNotification { update, .. } => update.size(),
+            ContractResponse::UpdateResponse { summary, .. } => summary.size(),
+            ContractResponse::PutResponse { .. }
+            | ContractResponse::SubscribeResponse { .. }
+            | ContractResponse::NotFound { .. }
+            | ContractResponse::UnsubscribeResponse { .. } => 0,
+            other => serialized_bytes(other),
+        },
+        Ok(HostResponse::Ok) => 0,
+        // Not operation results, so not expected here.
+        Ok(other) => serialized_bytes(other),
+        // An error can carry a message written by a contract.
+        Err(err) => serialized_bytes(err),
+    }
+}
+
+fn contract_bytes(contract: &ContractContainer) -> usize {
+    // Borrows: `ContractContainer::params()` would copy the parameters.
+    let ContractContainer::Wasm(ContractWasmAPIVersion::V1(contract)) = contract else {
+        return usize::MAX;
+    };
+    contract
+        .code()
+        .data()
+        .len()
+        .saturating_add(contract.params().as_ref().len())
+}
+
+fn serialized_bytes<S: serde::Serialize>(value: &S) -> usize {
+    bincode::serialized_size(value)
+        .ok()
+        .and_then(|size| usize::try_from(size).ok())
+        .unwrap_or(usize::MAX)
 }
 
 impl SessionActorImpl {
@@ -134,7 +225,12 @@ impl<T: TimeSource> SessionActor<T> {
             message_rx,
             client_transactions: Default::default(),
             client_request_ids: HashMap::new(),
-            pending_results: Default::default(),
+            pending_results: ByteBoundedLruCache::new(
+                MAX_PENDING_RESULTS,
+                PENDING_RESULTS_MAX_BYTES,
+                PendingResult::payload_bytes,
+            ),
+            dropped_for_bytes: 0,
             client_responses,
             time_source,
         }
@@ -171,10 +267,12 @@ impl<T: TimeSource> SessionActor<T> {
                 request_id,
             } => {
                 let now = self.time_source.now();
-                if let Some(pending) = self.pending_results.get_mut(&tx) {
+                if let Some(mut pending) = self.pending_results.pop(&tx) {
                     pending.touch(now);
-                    if pending.delivered_clients.insert(client_id) {
-                        let result_arc = pending.result.clone();
+                    let newly_delivered = pending.delivered_clients.insert(client_id);
+                    let result_arc = pending.result.clone();
+                    self.cache_result(tx, pending);
+                    if newly_delivered {
                         self.client_request_ids.insert((tx, client_id), request_id);
                         let mut recipients = HashSet::new();
                         recipients.insert(client_id);
@@ -264,17 +362,11 @@ impl<T: TimeSource> SessionActor<T> {
                     RequestId::new()
                 });
 
-            if let Err(e) = self
+            // A refusal is counted and logged by `deliver`.
+            if self
                 .client_responses
-                .send((client_id, request_id, (*result).clone()))
+                .deliver(client_id, request_id, (*result).clone())
             {
-                tracing::warn!(
-                    "Failed to deliver result to client {} (request {}): {}",
-                    client_id,
-                    request_id,
-                    e
-                );
-            } else {
                 tracing::debug!(
                     "Delivered result for transaction {} to client {} with request correlation {}",
                     tx,
@@ -308,35 +400,20 @@ impl<T: TimeSource> SessionActor<T> {
 
         let mut recipients = HashSet::new();
         let now = self.time_source.now();
-        let result_to_deliver = {
-            if !self.pending_results.contains_key(&tx)
-                && self.pending_results.len() >= MAX_PENDING_RESULTS
-            {
-                self.enforce_pending_capacity();
-            }
-
-            let entry = self
-                .pending_results
-                .entry(tx)
-                .or_insert_with(|| PendingResult::new(result.clone(), now));
-            entry.result = result.clone();
-            entry.touch(now);
-
-            if let Some(waiting_clients) = self.client_transactions.remove(&tx) {
-                for client_id in waiting_clients {
-                    if entry.delivered_clients.insert(client_id) {
-                        recipients.insert(client_id);
-                    } else {
-                        self.client_request_ids.remove(&(tx, client_id));
-                    }
+        let mut entry = self.take_or_new_entry(tx, &result, now);
+        if let Some(waiting_clients) = self.client_transactions.remove(&tx) {
+            for client_id in waiting_clients {
+                if entry.delivered_clients.insert(client_id) {
+                    recipients.insert(client_id);
+                } else {
+                    self.client_request_ids.remove(&(tx, client_id));
                 }
             }
-
-            entry.result.clone()
-        };
+        }
+        self.cache_result(tx, entry);
 
         if !recipients.is_empty() {
-            self.deliver_result_to_clients(tx, recipients, result_to_deliver);
+            self.deliver_result_to_clients(tx, recipients, result);
         } else {
             tracing::debug!(
                 "No clients waiting for transaction result: {}, caching response for deferred delivery",
@@ -380,30 +457,14 @@ impl<T: TimeSource> SessionActor<T> {
             self.client_request_ids.remove(&(tx, client_id));
 
             // Deliver result to the specific client
-            if let Err(e) = self
+            // A refusal is counted and logged by `deliver`.
+            if self
                 .client_responses
-                .send((client_id, request_id, (*result).clone()))
+                .deliver(client_id, request_id, (*result).clone())
             {
-                tracing::warn!(
-                    "Failed to deliver result to client {} (request {}): {}",
-                    client_id,
-                    request_id,
-                    e
-                );
-            } else {
-                if !self.pending_results.contains_key(&tx)
-                    && self.pending_results.len() >= MAX_PENDING_RESULTS
-                {
-                    self.enforce_pending_capacity();
-                }
-
-                let entry = self
-                    .pending_results
-                    .entry(tx)
-                    .or_insert_with(|| PendingResult::new(result.clone(), now));
+                let mut entry = self.take_or_new_entry(tx, &result, now);
                 entry.delivered_clients.insert(client_id);
-                entry.result = result.clone();
-                entry.touch(now);
+                self.cache_result(tx, entry);
 
                 tracing::debug!(
                     "Delivered result for transaction {} to specific client {} with request correlation {}",
@@ -442,9 +503,63 @@ impl<T: TimeSource> SessionActor<T> {
             .retain(|(t, c), _| *c != client_id && !emptied.contains(t));
     }
 
-    /// Prune stale pending results based on TTL and enforce capacity limits.
+    /// The cached entry for `tx`, taken out of the cache and updated with `result`, or a
+    /// new one. Put it back with [`Self::cache_result`].
+    fn take_or_new_entry(
+        &mut self,
+        tx: Transaction,
+        result: &std::sync::Arc<HostResult>,
+        now: Instant,
+    ) -> PendingResult {
+        match self.pending_results.pop(&tx) {
+            Some(mut entry) => {
+                entry.result = result.clone();
+                entry.touch(now);
+                entry
+            }
+            None => PendingResult::new(result.clone(), now),
+        }
+    }
+
+    /// Cache `entry` as the most recently used, evicting the least recently used
+    /// entries over either limit. See the module docs for what is not cached. Results
+    /// dropped for the byte budget are counted and logged here.
+    fn cache_result(&mut self, tx: Transaction, mut entry: PendingResult) {
+        if is_get_response(&entry.result) {
+            return;
+        }
+        let refused = !self.pending_results.would_admit(&entry);
+        if refused {
+            entry.result = std::sync::Arc::new(Err(ErrorKind::OperationError {
+                cause: "the operation finished but its result is too large to keep for a request \
+                        that joined it late; retry to get it"
+                    .into(),
+            }
+            .into()));
+        }
+        let evicted_before = self.pending_results.byte_budget_evictions();
+        self.pending_results.put(tx, entry);
+        let evicted = self.pending_results.byte_budget_evictions() - evicted_before;
+
+        let before = self.dropped_for_bytes;
+        self.dropped_for_bytes += evicted + u64::from(refused);
+        // `info`, not `warn`: a client is only affected if it registers late.
+        if self.dropped_for_bytes.checked_ilog2() != before.checked_ilog2() {
+            tracing::info!(
+                %tx,
+                evicted,
+                refused,
+                total_dropped = self.dropped_for_bytes,
+                "Session actor result cache is at its byte budget. Logged each time \
+                 the running total passes a power of two"
+            );
+        }
+    }
+
+    /// Prune stale pending results based on TTL.
     ///
-    /// This is the **only** cache cleanup mechanism - there is no background task.
+    /// This is the only cleanup by age - there is no background task. The entry and byte
+    /// limits are enforced when an entry is cached.
     /// Called on every message in `process_message()`.
     ///
     /// # Cleanup Strategy (Lazy Evaluation)
@@ -452,7 +567,6 @@ impl<T: TimeSource> SessionActor<T> {
     /// 1. **Skip if empty**: Early return if no cached results
     /// 2. **Identify active transactions**: Collect all transactions that still have waiting clients
     /// 3. **TTL-based removal**: Remove inactive entries older than `PENDING_RESULT_TTL`
-    /// 4. **Capacity enforcement**: If still at/over `MAX_PENDING_RESULTS`, trigger LRU eviction
     ///
     /// # Lazy Evaluation Implications
     ///
@@ -460,7 +574,7 @@ impl<T: TimeSource> SessionActor<T> {
     /// - Cache cleanup happens only when actor receives messages
     /// - Stale entries may remain beyond TTL until next message arrives
     fn prune_pending_results(&mut self) {
-        if self.pending_results.is_empty() {
+        if self.pending_results.iter().next().is_none() {
             return;
         }
 
@@ -485,11 +599,7 @@ impl<T: TimeSource> SessionActor<T> {
             .collect();
 
         for tx in stale {
-            self.pending_results.remove(&tx);
-        }
-
-        if self.pending_results.len() >= MAX_PENDING_RESULTS {
-            self.enforce_pending_capacity();
+            self.pending_results.pop(&tx);
         }
     }
 
@@ -499,33 +609,6 @@ impl<T: TimeSource> SessionActor<T> {
             if waiting_clients.is_empty() {
                 self.client_transactions.remove(&tx);
             }
-        }
-    }
-
-    /// Enforce capacity limits using LRU (Least Recently Used) eviction.
-    ///
-    /// Removes the entry with the oldest `last_accessed` timestamp when the cache
-    /// reaches or exceeds `MAX_PENDING_RESULTS`.
-    ///
-    /// # Lazy Evaluation Note
-    ///
-    /// This is only called:
-    /// 1. At the end of `prune_pending_results()` if still at capacity
-    /// 2. Before inserting new entries when already at capacity
-    ///
-    /// Between messages, cache size may temporarily exceed the limit.
-    fn enforce_pending_capacity(&mut self) {
-        if self.pending_results.len() < MAX_PENDING_RESULTS {
-            return;
-        }
-
-        if let Some(oldest_tx) = self
-            .pending_results
-            .iter()
-            .min_by_key(|(_, pending)| pending.last_accessed)
-            .map(|(tx, _)| *tx)
-        {
-            self.pending_results.remove(&oldest_tx);
         }
     }
 }
@@ -656,6 +739,78 @@ mod tests {
         // Clean up
         drop(session_tx);
         actor_handle.await.unwrap();
+    }
+
+    /// While the client event loop takes nothing, the response queue stops
+    /// growing at its capacity (#3333). The actor drops further responses,
+    /// counts them and keeps going, on both delivery paths, and delivers again
+    /// once the loop is back.
+    ///
+    /// FALSIFY: make `client_responses_channel` unbounded again (the queue
+    /// outgrows its capacity), or make `deliver` wait for room (the actor
+    /// stops and the timeout fires).
+    #[tokio::test]
+    async fn a_stalled_client_event_loop_does_not_grow_the_response_queue_past_its_capacity() {
+        use crate::contract::{
+            CLIENT_RESPONSES_CAPACITY, client_responses_channel, fill_queue_router_snapshot,
+        };
+
+        const OVER: usize = 10;
+        async fn answer(actor: &mut SessionActorImpl, by_request_id: bool) -> RequestId {
+            let tx = Transaction::new::<PutMsg>();
+            let request_id = RequestId::new();
+            let response = Arc::new(Ok(HostResponse::Ok));
+            actor
+                .process_message(SessionMessage::RegisterTransaction {
+                    tx,
+                    client_id: ClientId::FIRST,
+                    request_id,
+                })
+                .await;
+            let delivery = if by_request_id {
+                SessionMessage::DeliverHostResponseWithRequestId {
+                    tx,
+                    response,
+                    request_id,
+                }
+            } else {
+                SessionMessage::DeliverHostResponse { tx, response }
+            };
+            actor.process_message(delivery).await;
+            request_id
+        }
+
+        let (_session_tx, session_rx) = mpsc::channel(1);
+        let (mut responses, responses_tx) = client_responses_channel();
+        let mut actor = SessionActor::new(session_rx, responses_tx);
+        let mut snapshot = crate::router::Router::new(&[]).snapshot();
+        fill_queue_router_snapshot(&mut snapshot);
+        let dropped_before = snapshot.client_responses_dropped_total.unwrap();
+
+        let first = answer(&mut actor, false).await;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            for i in 1..CLIENT_RESPONSES_CAPACITY + OVER {
+                answer(&mut actor, i % 2 == 0).await;
+            }
+        })
+        .await
+        .expect("a full response queue must not block the session actor");
+
+        assert_eq!(responses.len(), CLIENT_RESPONSES_CAPACITY);
+        // Not exact counts: the counters are process-global.
+        fill_queue_router_snapshot(&mut snapshot);
+        assert!(snapshot.client_responses_dropped_total >= Some(dropped_before + OVER as u64));
+        assert!(snapshot.client_response_queue_peak >= Some(CLIENT_RESPONSES_CAPACITY as u64));
+
+        // The oldest responses are the ones kept, and delivery resumes.
+        let (_, request_id, _) = responses.recv().await.expect("queued");
+        assert_eq!(request_id, first);
+        let resumed = answer(&mut actor, false).await;
+        let mut last = None;
+        while let Ok((_, request_id, _)) = responses.try_recv() {
+            last = Some(request_id);
+        }
+        assert_eq!(last, Some(resumed));
     }
 
     #[tokio::test]
@@ -1066,7 +1221,7 @@ mod tests {
             let now = time_source.now();
             actor
                 .pending_results
-                .insert(tx, PendingResult::new(result, now));
+                .put(tx, PendingResult::new(result, now));
 
             // Verify the entry exists
             assert!(actor.pending_results.contains_key(&tx));
@@ -1105,7 +1260,7 @@ mod tests {
 
             actor
                 .pending_results
-                .insert(tx, PendingResult::new(result, now));
+                .put(tx, PendingResult::new(result, now));
             actor
                 .client_transactions
                 .entry(tx)
@@ -1133,13 +1288,13 @@ mod tests {
             // Fill cache to capacity (MAX_PENDING_RESULTS = 2048)
             // For test efficiency, we'll manually set up a scenario near capacity
             let mut oldest_tx = None;
-            for i in 0..MAX_PENDING_RESULTS {
+            for i in 0..MAX_PENDING_RESULTS.get() {
                 let tx = Transaction::new::<PutMsg>();
                 let result = Arc::new(Ok(HostResponse::Ok));
                 let now = time_source.now();
                 actor
                     .pending_results
-                    .insert(tx, PendingResult::new(result, now));
+                    .put(tx, PendingResult::new(result, now));
 
                 if i == 0 {
                     oldest_tx = Some(tx);
@@ -1149,7 +1304,7 @@ mod tests {
                 time_source.advance_time(Duration::from_millis(1));
             }
 
-            assert_eq!(actor.pending_results.len(), MAX_PENDING_RESULTS);
+            assert_eq!(actor.pending_results.len(), MAX_PENDING_RESULTS.get());
             assert!(oldest_tx.is_some());
             assert!(actor.pending_results.contains_key(&oldest_tx.unwrap()));
 
@@ -1159,10 +1314,7 @@ mod tests {
             let now = time_source.now();
             actor
                 .pending_results
-                .insert(new_tx, PendingResult::new(result, now));
-
-            // Trigger capacity enforcement
-            actor.enforce_pending_capacity();
+                .put(new_tx, PendingResult::new(result, now));
 
             // The oldest entry should have been evicted
             assert!(
@@ -1187,7 +1339,7 @@ mod tests {
             let initial_time = time_source.now();
             actor
                 .pending_results
-                .insert(tx, PendingResult::new(result, initial_time));
+                .put(tx, PendingResult::new(result, initial_time));
 
             let initial_accessed = actor.pending_results.get(&tx).unwrap().last_accessed;
             assert_eq!(initial_accessed, initial_time);
@@ -1195,9 +1347,9 @@ mod tests {
             // Advance time and touch the entry
             time_source.advance_time(Duration::from_secs(30));
             let touch_time = time_source.now();
-            if let Some(entry) = actor.pending_results.get_mut(&tx) {
-                entry.touch(touch_time);
-            }
+            let mut entry = actor.pending_results.pop(&tx).unwrap();
+            entry.touch(touch_time);
+            actor.cache_result(tx, entry);
 
             let updated_accessed = actor.pending_results.get(&tx).unwrap().last_accessed;
             assert_eq!(updated_accessed, touch_time);
@@ -1270,7 +1422,7 @@ mod tests {
             let time1 = time_source.now();
             actor
                 .pending_results
-                .insert(tx1, PendingResult::new(result1, time1));
+                .put(tx1, PendingResult::new(result1, time1));
 
             // Advance time by 50 seconds
             time_source.advance_time(Duration::from_secs(50));
@@ -1281,7 +1433,7 @@ mod tests {
             let time2 = time_source.now();
             actor
                 .pending_results
-                .insert(tx2, PendingResult::new(result2, time2));
+                .put(tx2, PendingResult::new(result2, time2));
 
             // Advance time by 15 seconds (total 65s since tx1, 15s since tx2)
             time_source.advance_time(Duration::from_secs(15));
@@ -1388,6 +1540,274 @@ mod tests {
                 !actor.pending_results.contains_key(&tx),
                 "pending_results entry must expire after TTL once duplicate registration is cleaned up"
             );
+        }
+
+        const KIB: usize = 1024;
+
+        fn get_result(state_len: usize, code_len: usize) -> Arc<HostResult> {
+            let contract = WrappedContract::new(
+                Arc::new(ContractCode::from(vec![7u8; code_len])),
+                Parameters::from(vec![1u8; 10]),
+            );
+            let key = *contract.key();
+            Arc::new(Ok(HostResponse::ContractResponse(
+                ContractResponse::GetResponse {
+                    key,
+                    contract: (code_len > 0).then_some(ContractContainer::Wasm(
+                        ContractWasmAPIVersion::V1(contract),
+                    )),
+                    state: vec![0u8; state_len].into(),
+                },
+            )))
+        }
+
+        fn update_result(summary_len: usize) -> Arc<HostResult> {
+            let contract = WrappedContract::new(
+                Arc::new(ContractCode::from(vec![1u8])),
+                Parameters::from(vec![]),
+            );
+            Arc::new(Ok(HostResponse::ContractResponse(
+                ContractResponse::UpdateResponse {
+                    key: *contract.key(),
+                    summary: vec![0u8; summary_len].into(),
+                },
+            )))
+        }
+
+        async fn deliver(
+            actor: &mut SessionActor<SharedMockTimeSource>,
+            response: Arc<HostResult>,
+        ) -> Transaction {
+            let tx = Transaction::new::<PutMsg>();
+            actor
+                .process_message(SessionMessage::DeliverHostResponse { tx, response })
+                .await;
+            tx
+        }
+
+        async fn register(
+            actor: &mut SessionActor<SharedMockTimeSource>,
+            tx: Transaction,
+        ) -> RequestId {
+            let request_id = RequestId::new();
+            actor
+                .process_message(SessionMessage::RegisterTransaction {
+                    tx,
+                    client_id: ClientId::FIRST,
+                    request_id,
+                })
+                .await;
+            request_id
+        }
+
+        /// Large results are evicted once they add up to the byte budget, long before
+        /// there are `MAX_PENDING_RESULTS` of them, least recently used first. A client
+        /// that registers late still gets a result that was kept, and registering counts
+        /// as a use.
+        ///
+        /// FALSIFY: pass `usize::MAX` as the byte budget in `with_time_source` (nothing
+        /// is evicted), or drop the `cache_result` call in the `RegisterTransaction` arm
+        /// (the entry is not kept).
+        #[tokio::test]
+        async fn large_results_are_evicted_at_the_byte_budget() {
+            const BUDGET: usize = PENDING_RESULTS_MAX_BYTES;
+            let (_session_tx, session_rx) = mpsc::channel(1);
+            let (mut responses, responses_tx) = client_responses_channel();
+            let mut actor = SessionActor::with_time_source(
+                session_rx,
+                responses_tx,
+                SharedMockTimeSource::new(),
+            );
+
+            // Nine fit, with their overhead; ten do not.
+            let mut txs = Vec::new();
+            for _ in 0..9 {
+                txs.push(deliver(&mut actor, update_result(220 * KIB)).await);
+            }
+            assert_eq!(actor.pending_results.len(), 9);
+            assert_eq!(actor.dropped_for_bytes, 0);
+
+            // Using the oldest one keeps it; the second oldest is evicted instead.
+            let late = register(&mut actor, txs[0]).await;
+            let (_, request_id, result) = responses.try_recv().expect("served from the cache");
+            assert_eq!(request_id, late);
+            assert!(result.is_ok());
+            deliver(&mut actor, update_result(220 * KIB)).await;
+            assert!(actor.pending_results.contains_key(&txs[0]));
+            assert!(!actor.pending_results.contains_key(&txs[1]));
+            assert!(actor.pending_results.contains_key(&txs[2]));
+            assert_eq!(actor.dropped_for_bytes, 1);
+
+            for _ in 0..50 {
+                let newest = deliver(&mut actor, update_result(220 * KIB)).await;
+                assert!(actor.pending_results.total_bytes() <= BUDGET);
+                assert!(actor.pending_results.contains_key(&newest));
+            }
+            assert_eq!(actor.pending_results.len(), 9);
+            assert_eq!(actor.dropped_for_bytes, 51);
+        }
+
+        /// A result larger than the whole budget is not cached and evicts nothing. The
+        /// client already waiting for it still gets it, on both delivery paths, and a
+        /// client that registers late gets an error instead of waiting forever.
+        ///
+        /// FALSIFY: in `cache_result`, do not put the error in place of a refused result
+        /// (the late client gets nothing).
+        #[tokio::test]
+        async fn a_result_over_the_whole_budget_still_reaches_its_client() {
+            const BUDGET: usize = PENDING_RESULTS_MAX_BYTES;
+            let (_session_tx, session_rx) = mpsc::channel(1);
+            let (mut responses, responses_tx) = client_responses_channel();
+            let mut actor = SessionActor::with_time_source(
+                session_rx,
+                responses_tx,
+                SharedMockTimeSource::new(),
+            );
+            let small = deliver(&mut actor, update_result(KIB)).await;
+
+            for by_request_id in [false, true] {
+                let tx = Transaction::new::<PutMsg>();
+                let request_id = register(&mut actor, tx).await;
+                let response = update_result(BUDGET + 1);
+                let msg = if by_request_id {
+                    SessionMessage::DeliverHostResponseWithRequestId {
+                        tx,
+                        response,
+                        request_id,
+                    }
+                } else {
+                    SessionMessage::DeliverHostResponse { tx, response }
+                };
+                actor.process_message(msg).await;
+
+                let (_, delivered_to, result) = responses.try_recv().expect("delivered");
+                assert_eq!(delivered_to, request_id);
+                assert_eq!(host_result_bytes(&result), BUDGET + 1);
+
+                // Another client that registers late is told to retry.
+                let late = RequestId::new();
+                actor
+                    .process_message(SessionMessage::RegisterTransaction {
+                        tx,
+                        client_id: ClientId::next(),
+                        request_id: late,
+                    })
+                    .await;
+                let (_, delivered_to, result) = responses.try_recv().expect("an error");
+                assert_eq!(delivered_to, late);
+                assert!(result.unwrap_err().to_string().contains("too large"));
+                assert!(actor.pending_results.total_bytes() < 4 * KIB);
+                assert!(actor.client_transactions.is_empty());
+                assert!(actor.client_request_ids.is_empty());
+            }
+            assert!(actor.pending_results.contains_key(&small));
+            assert_eq!(actor.dropped_for_bytes, 2);
+        }
+
+        /// GET results are not cached, whether their client is still there or has
+        /// disconnected, so any number of them leaves an UPDATE result in place for a
+        /// client that registers late.
+        ///
+        /// FALSIFY: remove the `is_get_response` check in `cache_result`.
+        #[tokio::test]
+        async fn get_results_do_not_evict_an_update_result() {
+            let (_session_tx, session_rx) = mpsc::channel(1);
+            let (mut responses, responses_tx) = client_responses_channel();
+            let mut actor = SessionActor::with_time_source(
+                session_rx,
+                responses_tx,
+                SharedMockTimeSource::new(),
+            );
+            let update = deliver(&mut actor, update_result(KIB)).await;
+            for i in 0..20 {
+                let tx = Transaction::new::<PutMsg>();
+                let request_id = register(&mut actor, tx).await;
+                let disconnected = i % 2 == 1;
+                if disconnected {
+                    actor
+                        .process_message(SessionMessage::ClientDisconnect {
+                            client_id: ClientId::FIRST,
+                        })
+                        .await;
+                }
+                actor
+                    .process_message(SessionMessage::DeliverHostResponse {
+                        tx,
+                        response: get_result(300 * KIB, 0),
+                    })
+                    .await;
+                let delivered_to = responses.try_recv().ok().map(|(_, id, _)| id);
+                assert_eq!(delivered_to, (!disconnected).then_some(request_id));
+            }
+            assert_eq!(actor.pending_results.len(), 1);
+            assert_eq!(actor.dropped_for_bytes, 0);
+
+            let late = register(&mut actor, update).await;
+            let (_, delivered_to, result) = responses.try_recv().expect("served from the cache");
+            assert_eq!(delivered_to, late);
+            assert_eq!(host_result_bytes(&result), KIB);
+        }
+
+        /// The largest result that fits is cached, and one byte more is not.
+        #[tokio::test]
+        async fn the_byte_budget_includes_the_overhead_per_entry() {
+            let largest = PENDING_RESULTS_MAX_BYTES
+                - crate::util::byte_bounded_lru::CACHE_ENTRY_OVERHEAD_BYTES;
+            for (len, dropped) in [(largest, 0), (largest + 1, 1)] {
+                let (_session_tx, mut actor) =
+                    create_test_actor_with_time(SharedMockTimeSource::new());
+                deliver(&mut actor, update_result(len)).await;
+                assert_eq!(actor.dropped_for_bytes, dropped, "{len}");
+            }
+        }
+
+        /// The byte count follows entries that are replaced, used again and expired.
+        #[tokio::test]
+        async fn cached_bytes_stay_exact_until_expiry() {
+            let time_source = SharedMockTimeSource::new();
+            let (_session_tx, mut actor) = create_test_actor_with_time(time_source.clone());
+
+            let tx = deliver(&mut actor, update_result(100 * KIB)).await;
+            deliver(&mut actor, update_result(KIB)).await;
+            actor
+                .process_message(SessionMessage::DeliverHostResponse {
+                    tx,
+                    response: update_result(10 * KIB),
+                })
+                .await;
+            register(&mut actor, tx).await;
+            let expected: usize = actor
+                .pending_results
+                .iter()
+                .map(|(_, entry)| {
+                    entry.payload_bytes()
+                        + crate::util::byte_bounded_lru::CACHE_ENTRY_OVERHEAD_BYTES
+                })
+                .sum();
+            assert_eq!(actor.pending_results.len(), 2);
+            assert_eq!(actor.pending_results.total_bytes(), expected);
+            assert!((11 * KIB..13 * KIB).contains(&expected), "{expected}");
+
+            time_source.advance_time(PENDING_RESULT_TTL + Duration::from_secs(1));
+            actor.prune_pending_results();
+            assert_eq!(actor.pending_results.len(), 0);
+            assert_eq!(actor.pending_results.total_bytes(), 0);
+        }
+
+        /// Every part of a result whose size a contract or client chooses is counted.
+        #[test]
+        fn result_size_counts_state_code_parameters_summary_and_error_text() {
+            assert_eq!(host_result_bytes(&get_result(5000, 0)), 5000);
+            assert_eq!(host_result_bytes(&get_result(5000, 300)), 5000 + 300 + 10);
+            assert_eq!(host_result_bytes(&Ok(HostResponse::Ok)), 0);
+
+            assert_eq!(host_result_bytes(&update_result(700)), 700);
+
+            let error = Err(freenet_stdlib::client_api::ErrorKind::OperationError {
+                cause: "x".repeat(900).into(),
+            }
+            .into());
+            assert!((900..1000).contains(&host_result_bytes(&error)));
         }
     }
 }

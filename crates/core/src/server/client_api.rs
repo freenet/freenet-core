@@ -124,8 +124,8 @@ const CONTRACT_DOCUMENT_SANDBOX_CSP: &str = "sandbox";
 
 /// Content-Security-Policy served with the sandboxed iframe that actually
 /// runs a webapp. The iframe has an opaque (null) origin because the
-/// sandbox attribute omits `allow-same-origin`, so CSP `'self'` would not
-/// match the local API server's origin. We therefore interpolate the
+/// sandbox attribute omits `allow-same-origin`, and WebKit does not match CSP
+/// `'self'` against the local API server there. We therefore interpolate the
 /// concrete origin derived from the request Host header.
 ///
 /// Prefixed with `CONTRACT_CONTENT_SANDBOX_CSP` so the opaque origin survives
@@ -155,8 +155,12 @@ fn sandbox_csp_for_origin(origin: &str) -> String {
 ///   by default) while preserving the original in `X-Forwarded-Host`.
 ///
 /// A direct connection carries neither forwarded header and falls back to the
-/// previous behavior: `http://<Host>`. `'self'` only as a last resort when no
-/// host is available at all.
+/// previous behavior: `http://<Host>`. `'self'` is returned when no host is
+/// available or when the host is a bracketed IPv6 literal (e.g. `[::1]:7509`),
+/// which browsers reject in CSP source expressions. `'self'` then lets Chromium
+/// and Firefox load contract subresources. WebKit (Safari) does not match
+/// `'self'` in the opaque-origin iframe, so apps stay broken there on `[::1]`;
+/// the sources WebKit accepts would widen CSP to other hosts.
 ///
 /// Note: the forwarded headers are client-spoofable through a careless proxy,
 /// but the CSP is defence-in-depth, not a trust boundary — a mismatched origin
@@ -180,7 +184,7 @@ fn sandbox_origin_from_headers(headers: &axum::http::HeaderMap) -> String {
         // host; using the whole list would yield an invalid CSP origin like
         // `https://public.example, proxy.internal` and re-break the app.
         .map(|host| host.split(',').next().unwrap_or(host).trim())
-        .filter(|host| !host.is_empty())
+        .filter(|host| !host.is_empty() && !host.starts_with('['))
         .map(|host| format!("{scheme}://{host}"))
         .unwrap_or_else(|| "'self'".to_string())
 }
@@ -194,7 +198,7 @@ pub(crate) mod hosted_migrate;
 mod permission_prompts;
 pub(crate) mod telemetry;
 mod v1;
-pub use v1::FREENET_NODE_HEADER;
+pub use v1::{FREENET_INSTANCE_HEADER, FREENET_NODE_HEADER};
 mod v2;
 
 pub(crate) use permission_prompts::is_origin_trusted;
@@ -2226,8 +2230,8 @@ mod tests {
     }
 
     /// The sandbox iframe has an opaque (null) origin because the sandbox
-    /// attribute omits `allow-same-origin`, so CSP `'self'` wouldn't match
-    /// the local API server. `sandbox_csp_for_origin` must interpolate the
+    /// attribute omits `allow-same-origin`, so WebKit doesn't match CSP `'self'`
+    /// against the local API server. `sandbox_csp_for_origin` must interpolate the
     /// explicit origin into BOTH `default-src` and `connect-src`, otherwise
     /// the webapp inside the sandbox can't load its own resources or talk
     /// to the local API — the same class of bug as #3842, different page.
@@ -4468,6 +4472,27 @@ mod tests {
     #[test]
     fn sandbox_origin_no_host_falls_back_to_self() {
         assert_eq!(sandbox_origin_from_headers(&hdrs(&[])), "'self'");
+    }
+
+    /// Bracketed IPv6 literal hosts (`[::1]:7509`, `[::1]`) are invalid in CSP3
+    /// host-source expressions across browsers; returning `'self'` avoids
+    /// emitting an ignored source token without widening CSP to `http:`.
+    #[test]
+    fn sandbox_origin_bracketed_ipv6_falls_back_to_self() {
+        for headers in [
+            hdrs(&[("host", "[::1]:7509")]),
+            hdrs(&[("host", "[::1]")]),
+            hdrs(&[
+                ("host", "127.0.0.1:7509"),
+                ("x-forwarded-host", "[::1]:8443"),
+            ]),
+        ] {
+            let origin = sandbox_origin_from_headers(&headers);
+            assert_eq!(origin, "'self'");
+            let csp = sandbox_csp_for_origin(&origin);
+            assert!(csp.contains("'self'"), "{csp}");
+            assert!(!csp.contains("[::1]"), "{csp}");
+        }
     }
 
     /// Multi-proxy: comma-separated `X-Forwarded-Host`/`-Proto` must use the

@@ -5,7 +5,8 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Freenet</title>
 <link rel="icon" type="image/svg+xml" href="{favicon}">
-<style>*{{margin:0;padding:0}}html,body{{width:100%;height:100%;overflow:hidden}}iframe{{width:100%;height:100%;border:none;display:block}}</style>{hosted_styles}
+<!-- Backgrounds (freenet/river#1118). iOS Safari paints toolbars, safe areas and overscroll from this top-level page, which the app cannot reach, so it follows the system theme. The app frame keeps a white background: an app that sets none is transparent and was written against white. Do not declare color-scheme here: a frame whose color-scheme differs from this page's gets an opaque canvas, so every app that declares none would be affected. -->
+<style>*{{margin:0;padding:0}}html,body{{width:100%;height:100%;overflow:hidden}}iframe{{width:100%;height:100%;border:none;display:block}}#app{{background:#fff}}@media (prefers-color-scheme:dark){{html,body{{background:#0a0a0b}}}}</style>{hosted_styles}
 </head>
 <body>
 <!-- allow="fullscreen *": the `*` is REQUIRED, do not tidy it to `fullscreen`. A bare `fullscreen` means `fullscreen 'src'`, and this frame is opaque-origin (sandbox withholds allow-same-origin), which 'src' cannot match in Firefox or WebKit - only Chromium resolves it against the src URL. `*` is the only allowlist form that matches an opaque origin; it grants nothing extra, since the frame only ever loads this node's own contract bytes. -->

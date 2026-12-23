@@ -986,13 +986,21 @@ pub(crate) fn reclaim_evicted_contract(
     // hold reclamation back for as long as it kept sending. At relay precedence
     // it still yields the contract loop to client work (#4534) and takes its
     // turn among the relayed writes that caused the eviction.
-    op_manager.notify_contract_handler_fire_and_forget_prioritized(
+    let queued = op_manager.notify_contract_handler_fire_and_forget_prioritized(
         crate::contract::ContractHandlerEvent::EvictContract {
             key,
             expected_generation,
         },
         crate::contract::Priority::NetworkRelay,
     );
+    if !queued {
+        // The control lane is full (#3333), or the node is shutting down. The
+        // hosting-cache entry is already gone, so only the periodic sweep's
+        // retry can still reclaim the disk.
+        op_manager
+            .ring
+            .pending_reclamation_add(key, expected_generation);
+    }
 }
 
 // `complete_piggyback_subscription` and `auto_subscribe_on_get_response` were

@@ -595,6 +595,9 @@ check "claude_args has only one --setting-sources flag" "$(printf '%s\n' "$CLAUD
 check "claude_args restricts built-in tools to Read,Glob,Grep" "$(printf '%s\n' "$CLAUDE_ARGS_LINE" | grep -Ec -- '--tools[[:space:]]+"Read,Glob,Grep"' || true)" "1"
 check "claude_args sets --strict-mcp-config" "$(printf '%s\n' "$CLAUDE_ARGS_LINE" | grep -Ec -- '--strict-mcp-config([[:space:]'\''"]|$)' || true)" "1"
 
+# The action skips fork PRs by default, which leaves them unreviewed.
+check "review step lets the action run on fork PRs" "$(printf '%s\n' "$REVIEW_STEP" | grep -Ec '^[[:space:]]+allow_fork_prs:[[:space:]]+"true"[[:space:]]*$' || true)" "1"
+
 # Parse the live `settings: |` JSON block and pin both the read-only allowlist
 # and every critical tool/path entry in `permissions.deny`.
 SETTINGS_JSON=$(extract_step "Claude rule review" "$WORKFLOW" | awk '

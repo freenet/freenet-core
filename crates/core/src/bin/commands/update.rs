@@ -437,6 +437,10 @@ pub fn classify_update_subprocess(
             UpdateSubprocessOutcome::AlreadyUpToDate
         }
         Ok(_) => UpdateSubprocessOutcome::OtherFailure,
+        // The wrapper stopped it because it was asked to stop itself (#5228).
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+            UpdateSubprocessOutcome::OtherFailure
+        }
         Err(_) => UpdateSubprocessOutcome::SpawnFailed,
     }
 }

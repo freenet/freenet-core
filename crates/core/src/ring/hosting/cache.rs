@@ -21,10 +21,11 @@
 //!    usage, closing `#5652`), while in-RAM hosting overhead is bounded
 //!    separately by the resident-overhead memory axis (`#5647`).
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::time::Duration;
 
-use freenet_stdlib::prelude::{ContractInstanceId, ContractKey};
+use freenet_stdlib::prelude::{CodeHash, ContractInstanceId, ContractKey};
 use tokio::time::Instant;
 
 use super::decision::{
@@ -1103,8 +1104,40 @@ impl<T: TimeSource> HostingCache<T> {
             emit_shedding_log!(info);
         }
 
-        let mut evicted = Vec::with_capacity(plan.victims.len());
-        for (key, dom_axis) in plan.victims {
+        let evicted = self.evict_victims(plan.victims, &sub_snapshot, own_location, now);
+
+        // Tripwire when op-scoped backstop keeps an oversized in-flight contract
+        // while still over disk or memory budget.
+        if let Some(protected_key) = protected {
+            if (self.current_bytes > self.budget_bytes
+                || self.resident_overhead_bytes() > self.resident_overhead_budget_bytes)
+                && self.contracts.contains_key(protected_key)
+            {
+                tracing::warn!(
+                    contract = %protected_key,
+                    current_bytes = self.current_bytes,
+                    budget_bytes = self.budget_bytes,
+                    resident_overhead_bytes = self.resident_overhead_bytes(),
+                    resident_overhead_budget_bytes = self.resident_overhead_budget_bytes,
+                    "op-scoped backstop kept an in-flight contract while still over budget"
+                );
+            }
+        }
+
+        evicted
+    }
+
+    /// Remove `victims` from the cache, with the accounting every eviction
+    /// shares. `sub_snapshot` holds each victim's (local, downstream) counts.
+    fn evict_victims(
+        &mut self,
+        victims: Vec<(ContractKey, ResourceAxis)>,
+        sub_snapshot: &HashMap<ContractKey, (usize, usize)>,
+        own_location: Option<Location>,
+        now: Instant,
+    ) -> Vec<EvictedContract> {
+        let mut evicted = Vec::with_capacity(victims.len());
+        for (key, dom_axis) in victims {
             let Some(entry) = self.contracts.remove(&key) else {
                 continue;
             };
@@ -1187,26 +1220,95 @@ impl<T: TimeSource> HostingCache<T> {
                 observation,
             });
         }
+        evicted
+    }
 
-        // Tripwire when op-scoped backstop keeps an oversized in-flight contract
-        // while still over disk or memory budget.
-        if let Some(protected_key) = protected {
-            if (self.current_bytes > self.budget_bytes
-                || self.resident_overhead_bytes() > self.resident_overhead_budget_bytes)
-                && self.contracts.contains_key(protected_key)
-            {
-                tracing::warn!(
-                    contract = %protected_key,
-                    current_bytes = self.current_bytes,
-                    budget_bytes = self.budget_bytes,
-                    resident_overhead_bytes = self.resident_overhead_bytes(),
-                    resident_overhead_budget_bytes = self.resident_overhead_budget_bytes,
-                    "op-scoped backstop kept an in-flight contract while still over budget"
-                );
+    /// Evict up to 1/`divisor` (at least one) of the unsubscribed contracts,
+    /// picking only code that no subscribed contract shares, so that the code
+    /// can be reclaimed once all its copies are gone (#5652). Codes with the
+    /// fewest copies go first, then the least recently used.
+    ///
+    /// Writes stay refused if too much of the code filling the disk belongs to,
+    /// or is shared with, subscribed contracts: those are not dropped for this.
+    /// The caller checks that first, with [`Self::evictable_state_by_code`].
+    pub(crate) fn evict_for_code<G>(
+        &mut self,
+        subscriber_counts: G,
+        own_location: Option<Location>,
+        divisor: u64,
+    ) -> Vec<EvictedContract>
+    where
+        G: Fn(&ContractKey) -> (usize, usize),
+    {
+        // Per code hash: its copies, or `None` once any of them is subscribed.
+        type Copies = Option<Vec<(Duration, u64, ContractKey)>>;
+        // Longest idle first, with key bytes so ties do not depend on the
+        // maps' iteration order.
+        fn order(
+            &(idle, seq, ref key): &(Duration, u64, ContractKey),
+        ) -> (Reverse<Duration>, u64, &[u8]) {
+            (Reverse(idle), seq, key.as_bytes())
+        }
+        let now = self.time_source.now();
+        let mut by_code: HashMap<CodeHash, Copies> = HashMap::new();
+        let mut sub_snapshot = HashMap::new();
+        let mut unsubscribed = 0u64;
+        for (key, entry) in &self.contracts {
+            let (local, downstream) = subscriber_counts(key);
+            let copies = by_code
+                .entry(*key.code_hash())
+                .or_insert_with(|| Some(Vec::new()));
+            if SubscriptionTier::from_counts(local, downstream) != SubscriptionTier::Unsubscribed {
+                *copies = None;
+                continue;
+            }
+            unsubscribed += 1;
+            sub_snapshot.insert(*key, (local, downstream));
+            if let Some(copies) = copies {
+                let idle = now
+                    .saturating_duration_since(entry.last_accessed)
+                    .saturating_add(entry.persisted_idle_overflow);
+                copies.push((idle, entry.recency_seq, *key));
             }
         }
+        let mut codes: Vec<_> = by_code.into_values().flatten().collect();
+        for copies in &mut codes {
+            copies.sort_unstable_by(|a, b| order(a).cmp(&order(b)));
+        }
+        // A code is as recently used as its last copy in that order.
+        codes.sort_unstable_by(|a, b| {
+            (a.len(), a.last().map(order)).cmp(&(b.len(), b.last().map(order)))
+        });
+        let victims = codes
+            .into_iter()
+            .flatten()
+            .take((unsubscribed / divisor).max(1) as usize)
+            .map(|(_, _, key)| (key, ResourceAxis::DiskBytes))
+            .collect();
+        self.evict_victims(victims, &sub_snapshot, own_location, now)
+    }
 
-        evicted
+    /// Per hosted code, the state and parameter bytes of its copies, or `None`
+    /// if any copy is subscribed, which [`Self::evict_for_code`] never picks.
+    pub(crate) fn evictable_state_by_code<G>(
+        &self,
+        subscriber_counts: G,
+    ) -> HashMap<CodeHash, Option<u64>>
+    where
+        G: Fn(&ContractKey) -> (usize, usize),
+    {
+        let mut by_code = HashMap::new();
+        for (key, entry) in &self.contracts {
+            let (local, downstream) = subscriber_counts(key);
+            let bytes = by_code.entry(*key.code_hash()).or_insert(Some(0u64));
+            *bytes = match (*bytes, SubscriptionTier::from_counts(local, downstream)) {
+                (Some(sum), SubscriptionTier::Unsubscribed) => {
+                    Some(sum.saturating_add(entry.size_bytes))
+                }
+                _ => None,
+            };
+        }
+        by_code
     }
 
     /// Pre-check whether a passive transit [`AdmissionPolicy::Offer`] for
@@ -2071,6 +2173,54 @@ mod tests {
         let time_source = SharedMockTimeSource::new();
         let cache = HostingCache::new(budget, time_source.clone());
         (cache, time_source)
+    }
+
+    /// #5652: shedding for code never splits a code shared with a subscribed
+    /// contract, takes single-copy codes first and then the longest idle, and
+    /// orders ties by key so the choice is deterministic.
+    #[test]
+    fn evict_for_code_skips_shared_code_and_orders_by_copies_idle_and_key() {
+        let (mut cache, _time) = make_cache(1 << 30);
+        let contract = |id: u8, code: u8| {
+            ContractKey::from_id_and_code(
+                ContractInstanceId::new([id; 32]),
+                CodeHash::new([code; 32]),
+            )
+        };
+        let subscribed = contract(1, 1);
+        let shares_subscribed_code = contract(2, 1);
+        let (copy_old, copy_new) = (contract(3, 2), contract(4, 2));
+        let (single_new, single_old) = (contract(5, 3), contract(6, 4));
+        let (tie_low, tie_high) = (contract(7, 5), contract(8, 6));
+        for (key, idle_secs) in [
+            (subscribed, 900),
+            (shares_subscribed_code, 900),
+            (copy_old, 800),
+            (copy_new, 700),
+            (single_new, 10),
+            (single_old, 500),
+            (tie_high, 100),
+            (tie_low, 100),
+        ] {
+            cache.load_persisted_entry(
+                key,
+                10,
+                AccessType::Get,
+                Duration::from_secs(idle_secs),
+                false,
+            );
+        }
+        let victims: Vec<ContractKey> = cache
+            .evict_for_code(|key| (usize::from(*key == subscribed), 0), None, 1)
+            .into_iter()
+            .map(|evicted| evicted.key)
+            .collect();
+        assert_eq!(
+            victims,
+            [
+                single_old, tie_low, tie_high, single_new, copy_old, copy_new
+            ]
+        );
     }
 
     fn begins(cache: &HostingCache<SharedMockTimeSource>, cause: HostingCause) -> u64 {

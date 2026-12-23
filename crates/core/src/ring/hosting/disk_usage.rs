@@ -82,7 +82,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use freenet_stdlib::prelude::ContractKey;
+use freenet_stdlib::prelude::{CodeHash, ContractKey};
 use parking_lot::Mutex;
 
 use crate::tracing::event_kind::{STATE_SIZE_BUCKET_COUNT, state_size_bucket};
@@ -832,6 +832,16 @@ impl DiskUsageTracker {
     pub(crate) fn refresh_wasm(&self) {
         self.wasm_bytes
             .store(du_walk_wasm(&self.paths.contracts_dir), Ordering::Relaxed);
+    }
+
+    /// Size of the blob `ContractStore` keeps for `code`, or 0 if there is none.
+    pub(crate) fn wasm_blob_bytes(&self, code: &CodeHash) -> u64 {
+        let path = self
+            .paths
+            .contracts_dir
+            .join(code.encode())
+            .with_extension("wasm");
+        std::fs::metadata(path).map_or(0, |meta| meta.len())
     }
 
     /// Re-measure the wasmtime compile-cache total by `du`-walking its dir.

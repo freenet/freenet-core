@@ -310,6 +310,8 @@ enum SpecSet {
     IdentityHandoff,
     /// `@busy-page` specs, run by [`hosted_busy_page_via_playwright`].
     BusyPage,
+    /// `@ipv6-loopback` specs, run by [`ipv6_loopback_shell_via_playwright`].
+    Ipv6Loopback,
 }
 
 /// Run `npx playwright test` against the shell URL. Assumes deps + browsers are
@@ -338,12 +340,13 @@ fn run_playwright_with(
         .args(match specs {
             SpecSet::NotHosted => [
                 "--grep-invert",
-                "@hosted|@custom-domain|@identity-handoff|@busy-page",
+                "@hosted|@custom-domain|@identity-handoff|@busy-page|@ipv6-loopback",
             ],
             SpecSet::Hosted => ["--grep", "@hosted"],
             SpecSet::CustomDomain => ["--grep", "@custom-domain"],
             SpecSet::IdentityHandoff => ["--grep", "@identity-handoff"],
             SpecSet::BusyPage => ["--grep", "@busy-page"],
+            SpecSet::Ipv6Loopback => ["--grep", "@ipv6-loopback"],
         })
         .status()
         .map_err(|e| anyhow::anyhow!("failed to spawn `npx playwright test` in {dir:?}: {e}"))?;
@@ -1083,6 +1086,58 @@ async fn identity_handoff_via_playwright() -> anyhow::Result<()> {
         })
         .await??;
         drop(proxy);
+        Ok(())
+    }
+    .await;
+    node.stop().await;
+    result
+}
+
+// ---------------------------------------------------------------------------
+// IPv6 loopback pass
+// ---------------------------------------------------------------------------
+
+/// The shell and its sandboxed app loaded from `[::1]`, which is where
+/// `freenet open` sends a link when another process holds `127.0.0.1` (#6872).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ipv6_loopback_shell_via_playwright() -> anyhow::Result<()> {
+    if !playwright_enabled() {
+        return Ok(());
+    }
+    let data_dir = tempfile::tempdir()?;
+    let key = freenet::dev_tool::TransportKeypair::new();
+    let keypair_path = data_dir.path().join("private.pem");
+    key.save(&keypair_path)?;
+    key.public().save(data_dir.path().join("public.pem"))?;
+    let config_home = tempfile::tempdir()?;
+    let contract_key = website_init(config_home.path(), FIXTURE_KEY_NAME)?;
+    let node = StandaloneNode::start(data_dir.path(), &keypair_path, false, None, |ws| {
+        ws.address = Some(std::net::Ipv6Addr::LOCALHOST.into())
+    })
+    .await?;
+
+    let result = async {
+        let ws_url = format!(
+            "ws://[::1]:{}/v1/contract/command?encodingProtocol=native",
+            node.ws_port
+        );
+        let shell_url = format!(
+            "http://[::1]:{}/v1/contract/web/{contract_key}/",
+            node.ws_port
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            website_publish_observed(config_home.path(), &ws_url, FIXTURE_KEY_NAME);
+            if wait_for_shell(&shell_url, Duration::from_secs(20)).await? {
+                break;
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "shell never served at {shell_url}"
+            );
+        }
+        tokio::task::spawn_blocking(move || run_playwright(&shell_url, SpecSet::Ipv6Loopback))
+            .await??;
         Ok(())
     }
     .await;

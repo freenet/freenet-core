@@ -587,14 +587,15 @@ pub(crate) trait RetryDriver {
     /// that peer as a later attempt's FIRST hop (see
     /// [`Self::first_hop_exclusions`]), and nowhere else: a relay also answers
     /// `NotFound` when its own downstream send failed or its connection
-    /// dropped, so the peer may still be the only route to a host. Timeouts
-    /// and disconnects are not reported here. Default: ignore.
+    /// dropped, so the peer may still be the only route to a host. The loop's
+    /// own timeouts and disconnects are not reported here. Default: ignore.
     fn on_not_found_hop(&mut self, _hop: Option<&crate::ring::PeerKeyLocation>) {}
 
     /// How the router labels the attempt that just ended in
     /// [`AttemptOutcome::Retry`]. Defaults to `NotFound`; a driver whose
     /// `classify` saw a reply for a different contract than the one requested
-    /// returns `WrongReply`, a definite failure for the peer that sent it.
+    /// returns `WrongReply`, a definite failure for the peer that sent it, and
+    /// PUT returns `Timeout` for a hop its loopback relay reports as silent.
     /// Called once per `Retry`, after [`Self::on_not_found_hop`].
     fn retry_failure_label(&mut self) -> crate::operations::route_attempt::AttemptFailure {
         crate::operations::route_attempt::AttemptFailure::NotFound
@@ -1121,11 +1122,13 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
                     outcome = "retry",
                     "{op_label}: peer indicated retry; advancing"
                 );
-                // `Retry` means the peer answered but could not serve the
-                // request: GET's `NotFound`, and PUT's `ReplyClass::Overloaded`
+                // `Retry` means the attempt got an answer that did not serve
+                // the request: GET's `NotFound`, PUT's `ReplyClass::Overloaded`
                 // (a hop that could not take the PUT for overload,
-                // ANT-2026-K0YQ8CG4). Both are recorded as a NotFound-class
-                // attempt failure against that hop.
+                // ANT-2026-K0YQ8CG4) or `WrongKey`, and PUT's `HopTimedOut`,
+                // where the loopback relay answers for a silent hop (#3465).
+                // The driver's `retry_failure_label` says how the hop is
+                // labelled.
                 driver.on_not_found_hop(attempt_hop.as_ref());
                 let retry_label = driver.retry_failure_label();
                 record_attempt_failure(driver, attempt_hop, retry_label);

@@ -177,12 +177,95 @@ async fn run_client_put(
         htl,
         subscribe,
         blocking_subscribe,
+        PutCaller::Client,
         inflight_put_guard,
     )
     .await;
     #[cfg(any(test, feature = "testing"))]
     client_results::record(*key.id(), classify_put_outcome_for_op_stats(&outcome));
     deliver_outcome(&op_manager, client_tx, outcome);
+}
+
+/// Whose PUT the driver runs, where that changes what it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PutCaller {
+    /// A client, which is told the outcome once.
+    Client,
+    /// `delegate_put` (#6409), which tries again after a failure and tells nobody.
+    Delegate {
+        /// Ask first whether another node has the contract, which can take
+        /// seconds.
+        summary_first: bool,
+    },
+}
+
+impl PutCaller {
+    fn summary_first(self) -> bool {
+        match self {
+            Self::Client => true,
+            Self::Delegate { summary_first } => summary_first,
+        }
+    }
+
+    /// Whether a contract stored on this node counts as a success when no other
+    /// node confirmed it (`exhausted_attempt_is_local_success`). Not for a
+    /// delegate's: another try is the only way it reaches a node that missed it. If
+    /// one has it, that try usually finds out by asking first and sends little.
+    fn accepts_unconfirmed(self) -> bool {
+        self == Self::Client
+    }
+}
+
+/// Drive the PUT of a contract that one of this node's delegates created and
+/// this node has already stored (#6409): the same driver as a client's PUT, with
+/// no client to answer, so a failure is logged. Returns whether it succeeded. That
+/// another node may have the contract, but did not say so, is a failure. As for a
+/// client, it is a success when there was no node to send it to, because this one is
+/// closest to the key or is a gateway without peers.
+///
+/// The related-contract map is empty because a networked node resolves related
+/// state itself and ignores the caller's map.
+pub(super) async fn run_delegate_put(
+    op_manager: &Arc<OpManager>,
+    contract: ContractContainer,
+    value: WrappedState,
+    summary_first: bool,
+) -> bool {
+    let key = contract.key();
+    let tx = Transaction::new::<PutMsg>();
+    let inflight_put_guard = op_manager.track_inflight_put(*key.id());
+    let outcome = drive_client_put(
+        op_manager.clone(),
+        tx,
+        contract,
+        RelatedContracts::default(),
+        value,
+        op_manager.ring.max_hops_to_live,
+        false,
+        false,
+        PutCaller::Delegate { summary_first },
+        Some(inflight_put_guard),
+    )
+    .await;
+    // The counterpart of the count in `deliver_outcome`, which this path skips.
+    let published = classify_put_outcome_for_op_stats(&outcome);
+    crate::node::network_status::record_op_result(
+        crate::node::network_status::OpType::Put,
+        published,
+    );
+    match outcome {
+        DriverOutcome::Publish(Ok(_)) => {
+            tracing::debug!(%tx, contract = %key, "PUT of a delegate's contract succeeded");
+        }
+        DriverOutcome::Publish(Err(err)) => {
+            tracing::warn!(%tx, contract = %key, error = %err, "Failed to publish a contract a delegate PUT");
+        }
+        DriverOutcome::InfrastructureError(err) => {
+            op_manager.completed(tx);
+            tracing::warn!(%tx, contract = %key, error = %err, "Failed to publish a contract a delegate PUT");
+        }
+    }
+    published
 }
 
 /// What this node's own clients were told for their PUTs, per contract, for the
@@ -241,8 +324,9 @@ fn exclude_first_hop(excluded: &mut Vec<std::net::SocketAddr>, hop: Option<&Peer
 /// A streaming PUT gets one attempt
 /// (`MAX_PEER_ADVANCEMENTS_STREAMING == 0`), plus one more for each attempt
 /// known not to have left this node (see "Known-undelivered attempts" below).
-/// Its watchdog abandoning the wait for a downstream reply is the way it
-/// reaches `Exhausted` with the last attempt ambiguous, and by construction (`drive_relay_put`'s Step 1) the contract is already
+/// Giving up on a downstream reply (its stall watchdog, or the first hop
+/// leaving the code-hash request unanswered) is the way it reaches `Exhausted`
+/// with the last attempt ambiguous, and by construction (`drive_relay_put`'s Step 1) the contract is already
 /// durably stored on this node before any downstream dispatch is even
 /// attempted. So "exhausted" there means "we gave up waiting to hear back",
 /// not "the PUT failed" — PROVIDED the local store had actually finished
@@ -410,6 +494,7 @@ async fn drive_client_put(
     htl: usize,
     subscribe: bool,
     blocking_subscribe: bool,
+    caller: PutCaller,
     inflight_put_guard: Option<crate::node::InflightPutGuard>,
 ) -> DriverOutcome {
     match drive_client_put_inner(
@@ -421,6 +506,7 @@ async fn drive_client_put(
         htl,
         subscribe,
         blocking_subscribe,
+        caller,
         inflight_put_guard,
     )
     .await
@@ -440,6 +526,7 @@ async fn drive_client_put_inner(
     htl: usize,
     subscribe: bool,
     blocking_subscribe: bool,
+    caller: PutCaller,
     mut inflight_put_guard: Option<crate::node::InflightPutGuard>,
 ) -> Result<DriverOutcome, OpError> {
     // Anchor monotonic local start time on `client_tx` before summary-first
@@ -507,10 +594,11 @@ async fn drive_client_put_inner(
     // per the hosting redesign's demand-driven invariants).
     let mut initial_exclusions: Vec<SocketAddr> = Vec::new();
     if let Some(target_addr) = current_target.socket_addr() {
-        if op_manager
-            .ring
-            .connection_manager
-            .supports_summary_first_put(target_addr)
+        if caller.summary_first()
+            && op_manager
+                .ring
+                .connection_manager
+                .supports_summary_first_put(target_addr)
         {
             let summary_first = try_summary_first_put(
                 op_manager,
@@ -649,6 +737,10 @@ async fn drive_client_put_inner(
         /// while another candidate exists; `retry_failure_label` then
         /// consumes it.
         last_reply_wrong_key: bool,
+        /// The last classified reply said the first hop timed out
+        /// ([`PUT_HOP_TIMED_OUT_CAUSE`]). Gets the same hop exclusion and router
+        /// label as an attempt that timed out in `drive_retry_loop`.
+        last_reply_hop_timed_out: bool,
         /// The first hop of the attempt that just ended with its connection
         /// reported lost (`on_attempt_peer_disconnected`). Cleared when the
         /// next attempt starts. Read by `advance`, which may ask that hop
@@ -712,6 +804,7 @@ async fn drive_client_put_inner(
 
         fn classify(&mut self, reply: NetMessage) -> AttemptOutcome<Self::Terminal> {
             self.last_reply_wrong_key = false;
+            self.last_reply_hop_timed_out = false;
             match classify_reply(&self.key, &reply) {
                 // The loopback relay's own local finalization (no peer left to
                 // forward to) answers `Stored` with hop_count 0, which no
@@ -737,6 +830,12 @@ async fn drive_client_put_inner(
                     // No hop exclusion or router label: the relay cleared the
                     // attempt's hop, because a local dispatch failure means the
                     // hop never saw the request.
+                    AttemptOutcome::Retry
+                }
+                // Neither undelivered nor a failure to report: `advance` treats
+                // it as it does a driver-side timeout (#5458).
+                ReplyClass::HopTimedOut => {
+                    self.last_reply_hop_timed_out = true;
                     AttemptOutcome::Retry
                 }
                 ReplyClass::TerminalError { cause } => AttemptOutcome::Terminal((Err(cause), None)),
@@ -872,12 +971,12 @@ async fn drive_client_put_inner(
         }
 
         // Called on every `Retry`, with the hop the loopback relay forwarded
-        // that attempt to. For PUT only an overload reply or a reply for
-        // another contract produces `Retry`; the flags keep it so if that
-        // ever changes.
+        // that attempt to. For PUT only an overload reply, a reply for another
+        // contract or a first-hop timeout excludes the hop. An undelivered
+        // forward does not: the hop never saw it.
         fn on_not_found_hop(&mut self, hop: Option<&PeerKeyLocation>) {
             let overloaded = std::mem::take(&mut self.last_reply_overloaded);
-            if !overloaded && !self.last_reply_wrong_key {
+            if !overloaded && !self.last_reply_wrong_key && !self.last_reply_hop_timed_out {
                 return;
             }
             exclude_first_hop(&mut self.excluded_first_hops, hop);
@@ -886,6 +985,8 @@ async fn drive_client_put_inner(
         fn retry_failure_label(&mut self) -> crate::operations::route_attempt::AttemptFailure {
             if std::mem::take(&mut self.last_reply_wrong_key) {
                 crate::operations::route_attempt::AttemptFailure::WrongReply
+            } else if std::mem::take(&mut self.last_reply_hop_timed_out) {
+                crate::operations::route_attempt::AttemptFailure::Timeout
             } else {
                 crate::operations::route_attempt::AttemptFailure::NotFound
             }
@@ -962,6 +1063,7 @@ async fn drive_client_put_inner(
         excluded_first_hops: initial_exclusions,
         last_reply_overloaded: false,
         last_reply_wrong_key: false,
+        last_reply_hop_timed_out: false,
         last_disconnected_hop: None,
         reasked_live_hop: false,
         undelivered_attempts: 0,
@@ -1078,14 +1180,15 @@ async fn drive_client_put_inner(
             // the same local success #5458 gives a silent relay one attempt
             // timeout later, without the wait. The cause is logged, not
             // published.
-            let locally_stored = exhausted_attempt_is_local_success(
-                is_streaming,
-                driver
-                    .stream_progress
-                    .as_ref()
-                    .is_some_and(|p| p.handle().local_store_committed()),
-                driver.isolated_after_undelivered,
-            );
+            let locally_stored = caller.accepts_unconfirmed()
+                && exhausted_attempt_is_local_success(
+                    is_streaming,
+                    driver
+                        .stream_progress
+                        .as_ref()
+                        .is_some_and(|p| p.handle().local_store_committed()),
+                    driver.isolated_after_undelivered,
+                );
             if locally_stored {
                 tracing::info!(
                     tx = %client_tx,
@@ -1117,14 +1220,15 @@ async fn drive_client_put_inner(
             // #5458: see `exhausted_attempt_is_local_success` for why a
             // streaming PUT's watchdog giving up is not the same as the PUT
             // having failed.
-            let locally_stored = exhausted_attempt_is_local_success(
-                is_streaming,
-                driver
-                    .stream_progress
-                    .as_ref()
-                    .is_some_and(|p| p.handle().local_store_committed()),
-                driver.last_failure_undelivered,
-            );
+            let locally_stored = caller.accepts_unconfirmed()
+                && exhausted_attempt_is_local_success(
+                    is_streaming,
+                    driver
+                        .stream_progress
+                        .as_ref()
+                        .is_some_and(|p| p.handle().local_store_committed()),
+                    driver.last_failure_undelivered,
+                );
             // Intended (#5657): the attempts' Timeout labels stand even when
             // this reports a local success. A router label says whether the
             // hop replied within the budget, not what the client was told, and
@@ -1871,6 +1975,10 @@ enum ReplyClass {
     /// (`PUT_FORWARD_UNDELIVERED_CAUSE`): the PUT is known not to have left
     /// this node. Not terminal: the driver tries its next peer.
     ForwardUndelivered,
+    /// The originator-loopback relay's code-hash request to the first hop went
+    /// unanswered (`PUT_HOP_TIMED_OUT_CAUSE`). An ambiguous timeout like any
+    /// other (#5458): the hop may have stored the PUT. Not terminal.
+    HopTimedOut,
 
     /// A `Response` / `ResponseStreaming` that names a contract other than
     /// the one being PUT. Not terminal: the driver tries its next peer.
@@ -1884,6 +1992,14 @@ enum ReplyClass {
 /// so `bound_cause` passes it through unchanged.
 pub(crate) const PUT_FORWARD_UNDELIVERED_CAUSE: &str =
     "PUT: forward to the first hop could not be dispatched";
+
+/// `PutMsg::Error` cause the originator-loopback relay reports when the first
+/// hop did not answer its code-hash request within `OPERATION_TTL` (#3465).
+/// That request travels on a transaction of its own whose waiter is released at
+/// that point, so nothing can answer the attempt any more, and the client driver
+/// would otherwise sit out its stream-stall watchdog. Local to the originator,
+/// like [`PUT_FORWARD_UNDELIVERED_CAUSE`].
+pub(crate) const PUT_HOP_TIMED_OUT_CAUSE: &str = "PUT: the first hop did not answer in time";
 
 /// `requested` is the full key of the contract the PUT is for (instance id and
 /// code hash, both known to the PUT's originator and relays). A stored-reply
@@ -1936,6 +2052,14 @@ fn classify_reply(requested: &ContractKey, msg: &NetMessage) -> ReplyClass {
             if cause == PUT_FORWARD_UNDELIVERED_CAUSE =>
         {
             ReplyClass::ForwardUndelivered
+        }
+        // Matched on the string like the cause above, so a remote peer can send
+        // it too. It buys the originator no more than a silent peer does: the
+        // attempt ends as an ambiguous timeout.
+        NetMessage::V1(NetMessageV1::Put(PutMsg::Error { cause, .. }))
+            if cause == PUT_HOP_TIMED_OUT_CAUSE =>
+        {
+            ReplyClass::HopTimedOut
         }
         NetMessage::V1(NetMessageV1::Put(PutMsg::Error { cause, .. })) => {
             ReplyClass::TerminalError {
@@ -2208,9 +2332,10 @@ fn deliver_outcome(op_manager: &OpManager, client_tx: Transaction, outcome: Driv
     //
     // Recording here rather than in the driver's arms is load-bearing:
     // `run_client_put` -> `drive_client_put` -> `drive_client_put_inner`
-    // is the only call chain, so this single funnel sees EVERY terminal
-    // outcome. The pre-#4828 code recorded a hardcoded `true` in the two
-    // success arms instead, which left the `Done((Err(..), _))` #4111
+    // is a client PUT's only call chain, so this single funnel sees EVERY
+    // terminal outcome of one. (`run_delegate_put`, the driver's other
+    // caller, records its own.) The pre-#4828 code recorded a hardcoded
+    // `true` in the two success arms instead, which left the `Done((Err(..), _))` #4111
     // bypass, `Exhausted`, and `InfrastructureError` paths recording
     // nothing at all — so `op_stats.puts.1` (the red "fail" number on the
     // ops card) was structurally unreachable. Do NOT re-inline this into
@@ -2940,19 +3065,26 @@ async fn try_forward_put_code_hash(
             CodeHashForwardOutcome::LoopbackDone(Ok(()))
         }
         Err(_elapsed) => {
-            // Preserve ambiguous-timeout semantics (#5458): the peer may have
-            // already stored the PUT and lost the reply, so never emit
-            // `PUT_FORWARD_UNDELIVERED_CAUSE`. With `touch_hop` already stamped
-            // at dispatch, `PutRetryDriver`'s own timeout excludes the peer and
-            // preserves local-success on exhaustion.
+            // `hop_tx`'s waiter is gone, so no reply can reach this attempt any
+            // more: end it now (#3465). Ambiguous-timeout semantics (#5458) are
+            // preserved: the peer may have stored the PUT and lost the reply,
+            // so never emit `PUT_FORWARD_UNDELIVERED_CAUSE`.
             tracing::warn!(
                 tx = %incoming_tx,
                 hop_tx = %hop_tx,
                 contract = %key,
                 target = %next_addr,
-                "PUT code-hash (loopback): hop timed out; preserving ambiguous timeout for originator"
+                "PUT code-hash (loopback): hop timed out; ending the originator's attempt"
             );
-            CodeHashForwardOutcome::LoopbackDone(Ok(()))
+            let res = relay_put_send_error(
+                op_manager,
+                incoming_tx,
+                PUT_HOP_TIMED_OUT_CAUSE.to_string(),
+                upstream_addr,
+                true,
+            )
+            .await;
+            CodeHashForwardOutcome::LoopbackDone(res)
         }
     }
 }
@@ -9468,7 +9600,8 @@ mod tests {
     /// Issue #4828 (same class as #4009 / #4010): `deliver_outcome` is the
     /// single funnel every client PUT terminal outcome passes through
     /// (`run_client_put` -> `drive_client_put` -> `drive_client_put_inner`
-    /// is the only call chain), so it MUST record the dashboard
+    /// is its only call chain; `run_delegate_put` records its own), so it
+    /// MUST record the dashboard
     /// `op_stats.puts` counter there. Recording in the driver's success
     /// arms instead — which is what this file did before #4828 — left
     /// every failure arm (`Done((Err(..), _))` #4111 bypass,
@@ -9924,6 +10057,7 @@ mod tests {
                 | ReplyClass::TerminalError { .. }
                 | ReplyClass::Overloaded
                 | ReplyClass::ForwardUndelivered
+                | ReplyClass::HopTimedOut
                 | ReplyClass::WrongKey
                 | ReplyClass::Unexpected) => {
                     panic!("expected Stored, got {other:?} for hc={hc}")
@@ -9948,6 +10082,7 @@ mod tests {
                 | ReplyClass::TerminalError { .. }
                 | ReplyClass::Overloaded
                 | ReplyClass::ForwardUndelivered
+                | ReplyClass::HopTimedOut
                 | ReplyClass::WrongKey
                 | ReplyClass::Unexpected) => {
                     panic!("expected Stored, got {other:?} for hc={hc}")
@@ -10055,6 +10190,9 @@ mod tests {
                 "Error envelope must NOT classify as Unexpected — that \
                  returns RetryLoopOutcome::Unexpected, dropping the cause"
             ),
+            ReplyClass::HopTimedOut => {
+                panic!("an ordinary error cause must NOT classify as HopTimedOut")
+            }
             ReplyClass::ForwardUndelivered => {
                 panic!("an ordinary error cause must NOT classify as ForwardUndelivered")
             }
@@ -10063,6 +10201,18 @@ mod tests {
             }
             ReplyClass::WrongKey => panic!("an error envelope carries no key"),
         }
+    }
+
+    #[test]
+    fn classify_reply_hop_timeout_cause_is_a_retryable_timeout() {
+        let msg = NetMessage::V1(NetMessageV1::Put(PutMsg::Error {
+            id: dummy_tx(),
+            cause: PUT_HOP_TIMED_OUT_CAUSE.to_string(),
+        }));
+        assert!(matches!(
+            classify_reply(&dummy_key(), &msg),
+            ReplyClass::HopTimedOut
+        ));
     }
 
     /// Issue #4111 boundary: `classify_reply` preserves an empty cause
@@ -10087,6 +10237,7 @@ mod tests {
             | ReplyClass::LocalCompletion { .. }
             | ReplyClass::Overloaded
             | ReplyClass::ForwardUndelivered
+            | ReplyClass::HopTimedOut
             | ReplyClass::WrongKey
             | ReplyClass::Unexpected => {
                 panic!("expected TerminalError with empty cause")
@@ -10122,6 +10273,7 @@ mod tests {
             | ReplyClass::LocalCompletion { .. }
             | ReplyClass::Overloaded
             | ReplyClass::ForwardUndelivered
+            | ReplyClass::HopTimedOut
             | ReplyClass::WrongKey
             | ReplyClass::Unexpected => {
                 panic!("expected TerminalError with truncated cause")
@@ -10144,6 +10296,7 @@ mod tests {
             | ReplyClass::LocalCompletion { .. }
             | ReplyClass::Overloaded
             | ReplyClass::ForwardUndelivered
+            | ReplyClass::HopTimedOut
             | ReplyClass::WrongKey
             | ReplyClass::Unexpected => panic!("expected TerminalError"),
         }
@@ -10266,6 +10419,7 @@ mod tests {
             | ReplyClass::LocalCompletion { .. }
             | ReplyClass::Overloaded
             | ReplyClass::ForwardUndelivered
+            | ReplyClass::HopTimedOut
             | ReplyClass::WrongKey
             | ReplyClass::Unexpected => {
                 panic!(
@@ -13226,6 +13380,7 @@ mod route_attempt_driver_tests {
             3,
             false,
             false,
+            PutCaller::Client,
             None,
         )
         .await
@@ -13727,6 +13882,7 @@ mod route_attempt_driver_tests {
                 3,
                 false,
                 false,
+                PutCaller::Client,
                 None,
             )
             .await
@@ -17459,6 +17615,9 @@ mod overloaded_first_hop_failover_tests {
         StoredAtOriginator,
         /// A stored-reply naming another contract.
         OtherKey,
+        /// The loopback relay's report that the first hop left its code-hash
+        /// request unanswered.
+        HopTimedOut,
     }
 
     /// Play the event loop. A client attempt (a `PutMsg::Request` with no
@@ -17555,6 +17714,10 @@ mod overloaded_first_hop_failover_tests {
                                 .key(),
                                 hop_count: 1,
                             }),
+                            Answer::HopTimedOut => NetMessage::from(PutMsg::Error {
+                                id: *id,
+                                cause: PUT_HOP_TIMED_OUT_CAUSE.to_string(),
+                            }),
                         };
                         if let Some(waiter) = waiters.remove(msg.id()) {
                             waiter
@@ -17579,6 +17742,7 @@ mod overloaded_first_hop_failover_tests {
             3,
             false,
             false,
+            PutCaller::Client,
             None,
         )
         .await
@@ -17661,6 +17825,45 @@ mod overloaded_first_hop_failover_tests {
                 .wrong_reply_route_failure_count(crate::node::network_status::OpType::Put),
             1,
             "the reply for another key is labelled WrongReply, once"
+        );
+    }
+
+    /// #3465: a first hop reported as timed out is labelled as a timeout and
+    /// skipped on the next attempt, like one the driver's own timer gave up on.
+    ///
+    /// FALSIFY: drop `&& !self.last_reply_hop_timed_out` from
+    /// `PutRetryDriver::on_not_found_hop` (the loopback may re-pick the same
+    /// peer), or drop the `last_reply_hop_timed_out` branch of
+    /// `retry_failure_label` (the hop is held as a pending `NotFound` instead).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_timed_out_first_hop_is_blamed_and_skipped_on_the_next_attempt() {
+        use crate::operations::route_attempt::driver_test_support::failure_window;
+
+        let label = "put-hop-timeout-failover";
+        let (op_manager, rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store(label, 4).await;
+        let first_hops = serve_through_loopback(op_manager.clone(), rx, |attempt| {
+            if attempt == 0 {
+                Answer::HopTimedOut
+            } else {
+                Answer::Stored
+            }
+        });
+        let outcome = client_put(&op_manager, label).await;
+        let hops: Vec<SocketAddr> = first_hops.lock().iter().map(|(hop, _)| *hop).collect();
+        assert!(
+            matches!(outcome, DriverOutcome::Publish(Ok(_))),
+            "the second first hop's success is the outcome; first hops {hops:?}"
+        );
+        assert_eq!(hops.len(), 2, "one retry: {hops:?}");
+        assert_ne!(
+            hops[0], hops[1],
+            "the retry must not re-pick the silent peer"
+        );
+        assert!(
+            failure_window(&op_manager).contains(&(Some(hops[0]), 1.0)),
+            "the silent hop is labelled a failure: {:?}",
+            failure_window(&op_manager)
         );
     }
 
@@ -19197,8 +19400,8 @@ mod relay_probe_admission_tests {
         ));
 
         // 6. Originator loopback: touch_hop is stamped BEFORE the reply arrives,
-        // Response forwards over loopback, and timeout preserves ambiguous semantics
-        // (does NOT emit PUT_FORWARD_UNDELIVERED_CAUSE).
+        // Response forwards over loopback, and a timeout is reported as
+        // PUT_HOP_TIMED_OUT_CAUSE (never PUT_FORWARD_UNDELIVERED_CAUSE).
         let tx_loopback_ok = Transaction::new::<PutMsg>();
         let hop_guard_ok = op_manager.attempt_hop_registry().register(tx_loopback_ok);
         let responder_loopback_ok = tokio::spawn(async move {
@@ -19257,8 +19460,7 @@ mod relay_probe_admission_tests {
             CodeHashForwardOutcome::LoopbackDone(Ok(()))
         ));
 
-        // Loopback timeout: keep `cb` alive without replying until OPERATION_TTL elapses;
-        // must NOT send PUT_FORWARD_UNDELIVERED_CAUSE over loopback (#5458).
+        // Loopback timeout: keep `cb` alive without replying until OPERATION_TTL elapses.
         let tx_loopback_timeout = Transaction::new::<PutMsg>();
         let _hop_guard_to = op_manager
             .attempt_hop_registry()
@@ -19293,16 +19495,19 @@ mod relay_probe_admission_tests {
             out_lb_to,
             CodeHashForwardOutcome::LoopbackDone(Ok(()))
         ));
+        let mut causes = Vec::new();
         while let Ok((_cb, msg, _target)) = rx.try_recv() {
-            assert!(
-                !matches!(
-                    msg,
-                    NetMessage::V1(NetMessageV1::Put(PutMsg::Error { id, .. }))
-                        if id == tx_loopback_timeout
-                ),
-                "loopback timeout must NOT emit PUT_FORWARD_UNDELIVERED_CAUSE, got {msg:?}"
-            );
+            if let NetMessage::V1(NetMessageV1::Put(PutMsg::Error { id, cause })) = msg
+                && id == tx_loopback_timeout
+            {
+                causes.push(cause);
+            }
         }
+        assert_eq!(
+            causes,
+            [PUT_HOP_TIMED_OUT_CAUSE],
+            "a loopback hop timeout ends the attempt as ambiguous, never as undelivered"
+        );
 
         // 7. Receiver side (`start_relay_put_code_hash`) local-hit happy path:
         // with cached code and htl = 0, reconstructs the container, stores locally,
@@ -19679,6 +19884,141 @@ mod relay_probe_admission_tests {
             "start_client_put must hand the client's streaming-PUT permit to \
              the spawned driver (#6679); dropping it here would let the \
              client start every PUT at once"
+        );
+    }
+
+    /// #3465: a first hop that never answers the code-hash request ends the
+    /// attempt at that request's own timeout. The request travels on a
+    /// transaction of its own, whose waiter is released when it times out, so
+    /// nothing can answer the attempt afterwards. The client used to wait for
+    /// the 240 s stream-stall watchdog all the same.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn streaming_client_put_ends_when_the_code_hash_hop_times_out() {
+        use crate::node::CODE_HASH_FIRST_MIN_VERSION;
+        use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
+        use crate::operations::test_utils::MockNetworkBridge;
+
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-put-silent-hop", 1).await;
+        let hop_addr = peers[0].socket_addr().unwrap();
+        let own_addr = op_manager.ring.connection_manager.get_own_addr().unwrap();
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(hop_addr, Some(CODE_HASH_FIRST_MIN_VERSION));
+
+        // A website- or room-sized contract: the code makes the PUT
+        // streaming-class, while the code-hash request (state only) stays
+        // inline. The padding is one WASM custom section named "pad".
+        let padding = op_manager.streaming_threshold * 2;
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x00];
+        let mut section_len = padding + 4;
+        while section_len >= 0x80 {
+            wasm.push((section_len & 0x7f) as u8 | 0x80);
+            section_len >>= 7;
+        }
+        wasm.push(section_len as u8);
+        wasm.extend_from_slice(b"\x03pad");
+        wasm.resize(wasm.len() + padding, 0);
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            Arc::new(ContractCode::from(wasm)),
+            Parameters::from(vec![34]),
+        )));
+        let id = *contract.key().id();
+
+        // Stands in for the event loop: runs the originator-loopback relay,
+        // hands its answer to the client driver's waiter, and leaves every
+        // message to the remote hop unanswered.
+        let loop_op_manager = op_manager.clone();
+        let code_hash_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = code_hash_requests.clone();
+        let event_loop = tokio::spawn(async move {
+            let mut client_waiter = None;
+            let mut unanswered = Vec::new();
+            while let Some((cb, msg, target)) = rx.recv().await {
+                if target.is_some() {
+                    if matches!(
+                        msg,
+                        NetMessage::V1(NetMessageV1::Put(PutMsg::RequestCodeHash { .. }))
+                    ) {
+                        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    unanswered.push(cb);
+                    continue;
+                }
+                match msg {
+                    NetMessage::V1(NetMessageV1::Put(PutMsg::Request {
+                        id: tx,
+                        contract,
+                        related_contracts,
+                        value,
+                        htl,
+                        skip_list,
+                    })) => {
+                        client_waiter = Some((tx, cb));
+                        start_relay_put(
+                            loop_op_manager.clone(),
+                            MockNetworkBridge::new(),
+                            tx,
+                            contract,
+                            related_contracts,
+                            value,
+                            htl,
+                            skip_list,
+                            own_addr,
+                            true,
+                        )
+                        .await
+                        .expect("loopback relay starts");
+                    }
+                    reply => {
+                        if let Some((tx, waiter)) = &client_waiter
+                            && reply.id() == tx
+                        {
+                            let _sent = waiter.try_send(crate::node::WaiterReply::Reply(reply));
+                        }
+                    }
+                }
+            }
+        });
+
+        let started = tokio::time::Instant::now();
+        start_client_put(
+            op_manager.clone(),
+            Transaction::new::<PutMsg>(),
+            contract,
+            RelatedContracts::new(),
+            WrappedState::new(vec![1, 2, 3, 4]),
+            5,
+            false,
+            false,
+            None,
+        )
+        .await
+        .expect("client PUT starts");
+        while client_results::get(id) == (0, 0) {
+            assert!(
+                started.elapsed() < Duration::from_secs(600),
+                "the client PUT never finished"
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let elapsed = started.elapsed();
+        event_loop.abort();
+
+        assert_eq!(
+            code_hash_requests.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "premise: the PUT went to the hop as a code-hash request"
+        );
+        assert_eq!(
+            client_results::get(id),
+            (1, 0),
+            "the contract is stored here and the outcome at the hop is unknown (#5458)"
+        );
+        assert!(
+            elapsed < OPERATION_TTL + Duration::from_secs(5),
+            "the client waited {elapsed:?} for an attempt nothing could still answer"
         );
     }
 

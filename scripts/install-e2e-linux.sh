@@ -21,6 +21,9 @@
 #     checks once for a release; the run does not reach the cap); the
 #     hand-run loop checks once for a newer release (#6889) and, with the
 #     latest already installed, stops;
+#   - on Void, `sudo freenet service disable --system` keeps the node off and
+#     `enable` brings it back: the marker is in the service account's config
+#     directory and belongs to it, not to root;
 #   - uninstalling with the command the installer prints.
 #
 # Inside the container runit is a runsvdir scanning /var/service (not runit as
@@ -329,6 +332,66 @@ runit_downgrade() {
     fi
 }
 
+# The binary whose `service disable --system` is tested, or nothing if it still
+# writes the marker to root's config directory (releases up to v0.2.180).
+marker_cli() {
+    for cli in /e2e/freenet-under-test "$BIN"; do
+        if [ -f "$cli" ]; then
+            if grep -qaF 'marker was absent' "$cli"; then echo "$cli"; fi
+            return
+        fi
+    done
+}
+
+client_api_up() { curl -s -o /dev/null http://127.0.0.1:7509/; }
+
+# The node process is there and its own log says it is disabled, which tells a
+# parked node from one that has not opened its port yet. Nothing else in the
+# container disables a node, so any such line is from this test.
+node_parked() {
+    node_running && ! client_api_up \
+        && grep -rqF 'daemon is DISABLED' "/home/$E2E_USER/.local/state/freenet"
+}
+
+# Needs a release node running under runit: a debug build has another default
+# config directory. The command itself may be a debug build.
+test_disable_system() {
+    cli=$(marker_cli)
+    if [ -z "$cli" ]; then
+        echo "(freenet $(binary_version) writes the marker for root; skipping)"
+        return
+    fi
+    marker=/home/$E2E_USER/.config/freenet/daemon-disabled
+    dis_out=/tmp/disable.log
+    wait_for 120 client_api_up || fail "node did not open its client API port before the disable test"
+    rc=0
+    as_user sudo "$cli" service disable --system > "$dis_out" 2>&1 || rc=$?
+    cat "$dis_out"
+    [ "$rc" -eq 0 ] || fail "service disable --system exited $rc"
+    expect "service disable" "Marker: $marker" "$dis_out"
+    owner=$(stat -c %U "$marker" 2>/dev/null || echo missing)
+    [ "$owner" = "$E2E_USER" ] || fail "marker $marker: owner is '$owner', expected $E2E_USER"
+    if [ -e /root/.config/freenet/daemon-disabled ]; then
+        fail "service disable --system wrote a marker for root"
+    fi
+    if ! wait_for 60 node_parked; then
+        fail "the node is not parked after service disable --system"
+        diag
+    fi
+    as_user "$cli" service status > "$dis_out" 2>&1 || true
+    expect "service status" "DISABLED" "$dis_out"
+
+    rc=0
+    as_user sudo "$cli" service enable --system > "$dis_out" 2>&1 || rc=$?
+    cat "$dis_out"
+    [ "$rc" -eq 0 ] || fail "service enable --system exited $rc"
+    [ ! -e "$marker" ] || fail "service enable --system left $marker"
+    if ! wait_for 120 client_api_up; then
+        fail "the node did not come back after service enable --system"
+        diag
+    fi
+}
+
 test_runit() {
     # The latest release, as `curl ... | sh` installs it: the runit service
     # needs a binary with runit support (#6865), which older releases lack.
@@ -380,6 +443,9 @@ test_runit() {
         svc restart || fail "service restart failed"
         wait_for 60 new_node_running "$old_pid" || fail "node did not run $FREENET_E2E_NEW_VERSION after a service restart"
     fi
+
+    log "Void: 'service disable --system' keeps the node off, 'enable' brings it back"
+    test_disable_system
 
     log "Void: re-install $FREENET_E2E_OLD_VERSION over the running service"
     runit_downgrade /tmp/install-old-again.log || return

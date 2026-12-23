@@ -106,9 +106,9 @@ enum Command {
     ///
     /// This is what the operating system runs when you click a freenet:// link
     /// (for example "Open in Freenet" on freenet.org/open). It opens
-    /// http://127.0.0.1:<port>/v1/contract/web/<contract-id>/... using the port
-    /// from your Freenet config, or a page explaining that Freenet isn't
-    /// running.
+    /// http://127.0.0.1:<port>/v1/contract/web/<contract-id>/... (or [::1] /
+    /// your configured ws-api-address) using the endpoint from your Freenet
+    /// config, or a page explaining that Freenet isn't running.
     Open(OpenCommand),
     /// Manage the node KEK (key encryption key) backend.
     ///
@@ -1433,9 +1433,9 @@ async fn run_network_node_with_signals(
                     // The update task dropped its sender without sending. Every
                     // return in it follows a send and the disabled path pends
                     // forever, so this is a panic. `main` exits
-                    // EXIT_CODE_UPDATE_TASK_ENDED (46), not 0: launchd and the
-                    // Windows wrapper treat 0 as a deliberate stop and would
-                    // leave the node down with no update path (#5974). Every
+                    // EXIT_CODE_UPDATE_TASK_ENDED (46), not 0: launchd treats 0
+                    // as a deliberate stop, and the macOS and Windows wrappers
+                    // relaunch it without ever trying an update (#5974). Every
                     // supervisor restarts 46 with backoff, and the post-update
                     // rollback does not count it as a crash. If an operator
                     // asked the node to stop meanwhile, `finish_run` makes it 0.
@@ -1751,9 +1751,8 @@ fn quic_breaker_exit_is_clean(result: &anyhow::Result<()>) -> bool {
 /// "restart recommended". Neither is distinguishable from an operator stop at the
 /// p2p layer, so this flag is the sole discriminator. Both must keep a non-zero
 /// exit: on Linux that is what still fires the unit's `ExecStopPost` self-heal
-/// and counts the crash toward probation, and on the macOS/Windows wrappers an
-/// exit 0 is read as "normal shutdown" and would leave the node DOWN rather than
-/// relaunching it.
+/// and counts the crash toward probation, and the macOS/Windows wrappers relaunch
+/// an exit 0 without checking for an update or counting a crash (#5228).
 ///
 /// The auto-update exit is untouched: it surfaces as `UpdateNeededError`, not an
 /// `EventLoopExitReason`, so it still exits 42 and still fires the supervisor's
@@ -2095,13 +2094,13 @@ fn pid_process_name(_pid: u32) -> Option<String> {
 }
 
 /// Overall wall-clock budget for probing `GET /v1/version` on an occupied port.
-/// Matches `commands::open_link::freenet_answers_on` (1500 ms) so a loaded
+/// Matches `commands::open_link::probe_version_on` (1500 ms) so a loaded
 /// Freenet node has time to reply while a trickle/tarpit listener cannot stall
 /// startup past this bound.
 const HTTP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// Maximum response bytes read during the `/v1/version` probe (matches
-/// `commands::open_link::freenet_answers_on`).
+/// `commands::open_link::probe_version_on`).
 const HTTP_PROBE_MAX_BYTES: usize = 8192;
 
 /// Send a bounded `GET /v1/version` request to `addr` to determine whether the
@@ -2115,81 +2114,28 @@ fn probe_http_occupant_with_timeout(
     addr: std::net::SocketAddr,
     timeout: std::time::Duration,
 ) -> HttpProbeResult {
-    use std::io::{ErrorKind, Read, Write};
-    use std::net::TcpStream;
-    use std::time::Instant;
+    use commands::open_link::{VersionProbeOutcome, probe_version_tcp};
 
-    let deadline = Instant::now() + timeout;
-    let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
-        Ok(s) => s,
-        Err(e)
-            if matches!(
-                e.kind(),
-                ErrorKind::ConnectionRefused | ErrorKind::AddrNotAvailable
-            ) =>
-        {
-            return HttpProbeResult::ConnectionRefused;
-        }
-        Err(_) => return HttpProbeResult::Inconclusive,
-    };
-    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-        return HttpProbeResult::Inconclusive;
-    };
-    if remaining.is_zero() || stream.set_write_timeout(Some(remaining)).is_err() {
-        return HttpProbeResult::Inconclusive;
+    // Classify immediately as soon as we have a complete framed response (or
+    // clear non-HTTP bytes), without waiting for keep-alive EOF or the 1500 ms
+    // deadline. Close-delimited HTTP 200 responses have `saw_eof == false` mid-
+    // stream so we wait for EOF rather than accepting a JSON prefix early.
+    match probe_version_tcp(
+        addr,
+        timeout,
+        HTTP_PROBE_MAX_BYTES,
+        |bytes, saw_eof, hit_cap| match classify_http_probe_response(bytes, saw_eof, hit_cap) {
+            HttpProbeResult::Inconclusive => None,
+            definitive @ (HttpProbeResult::FreenetVerified
+            | HttpProbeResult::FreenetLegacy
+            | HttpProbeResult::NonFreenet
+            | HttpProbeResult::ConnectionRefused) => Some(definitive),
+        },
+    ) {
+        VersionProbeOutcome::Refused => HttpProbeResult::ConnectionRefused,
+        VersionProbeOutcome::Inconclusive => HttpProbeResult::Inconclusive,
+        VersionProbeOutcome::Classified(result) => result,
     }
-
-    let req = commands::open_link::build_version_probe_request(addr);
-    if stream.write_all(req.as_bytes()).is_err() {
-        return HttpProbeResult::Inconclusive;
-    }
-
-    let mut response = Vec::new();
-    let mut chunk = [0u8; 1024];
-    let mut saw_eof = false;
-    let mut timed_out = false;
-    while response.len() < HTTP_PROBE_MAX_BYTES {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            timed_out = true;
-            break;
-        };
-        if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
-            timed_out = true;
-            break;
-        }
-        let max_read = chunk.len().min(HTTP_PROBE_MAX_BYTES - response.len());
-        match stream.read(&mut chunk[..max_read]) {
-            Ok(0) => {
-                saw_eof = true;
-                break;
-            }
-            Ok(n) => {
-                response.extend_from_slice(&chunk[..n]);
-                // Classify immediately as soon as we have a complete framed
-                // response (or clear non-HTTP bytes), without waiting for
-                // keep-alive EOF or the 1500 ms deadline. Close-delimited
-                // HTTP 200 responses have `saw_eof == false` here so we wait
-                // for EOF rather than accepting a JSON prefix mid-stream.
-                let partial = classify_http_probe_response(&response, false, false);
-                if matches!(
-                    partial,
-                    HttpProbeResult::FreenetVerified
-                        | HttpProbeResult::FreenetLegacy
-                        | HttpProbeResult::NonFreenet
-                ) {
-                    return partial;
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => {
-                timed_out = true;
-                break;
-            }
-        }
-    }
-
-    let hit_cap = !saw_eof && !timed_out && response.len() >= HTTP_PROBE_MAX_BYTES;
-    classify_http_probe_response(&response, saw_eof, hit_cap)
 }
 
 /// Pure classifier for raw bytes returned by a `GET /v1/version` probe.
@@ -2215,7 +2161,7 @@ fn classify_http_probe_response(response: &[u8], saw_eof: bool, hit_cap: bool) -
     }
     let text = String::from_utf8_lossy(response);
     match classify_freenet_version_response(&text, saw_eof) {
-        FreenetVersionMatch::Verified => return HttpProbeResult::FreenetVerified,
+        FreenetVersionMatch::Verified { .. } => return HttpProbeResult::FreenetVerified,
         FreenetVersionMatch::Legacy => return HttpProbeResult::FreenetLegacy,
         FreenetVersionMatch::NoMatch => {}
     }
@@ -3071,11 +3017,13 @@ fn freenet_main() -> anyhow::Result<()> {
             // Commands like `sudo freenet service install --system` must not
             // eagerly create root-owned 0o700 data directories inside $HOME
             // before their own handler runs (see #3717).
+            let named_config_dir = cli.config.config_paths.config_dir.clone();
             cmd.run(
                 build_info::VERSION,
                 build_info::GIT_COMMIT,
                 build_info::GIT_DIRTY,
                 build_info::BUILD_TIMESTAMP,
+                named_config_dir,
                 || {
                     Ok(std::sync::Arc::new(
                         cli.config.config_paths.build(cli.config.id.as_deref())?,
@@ -5940,6 +5888,22 @@ mod tests {
                 "probe_http_occupant must recognize real Freenet client API with verified header on {addr}"
             );
         }
+
+        // `freenet open` parses the real server's instance id on both sockets.
+        use super::commands::open_link::{FreenetVersionMatch, probe_version_on};
+        let [v4, v6] = tokio::task::spawn_blocking(move || {
+            [
+                probe_version_on(SocketAddr::from((Ipv4Addr::LOCALHOST, port))),
+                probe_version_on(SocketAddr::from((Ipv6Addr::LOCALHOST, port))),
+            ]
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(v4, FreenetVersionMatch::Verified { instance: Some(_) }),
+            "{v4:?}"
+        );
+        assert_eq!(v4, v6);
     }
 
     #[test]
@@ -6335,9 +6299,9 @@ mod tests {
     }
 
     /// #5974: when the update task ends without sending (it panicked), the
-    /// node must exit non-zero. An exit 0 is a deliberate stop to launchd and
-    /// to the Windows wrapper, so neither restarted the node and it stayed down
-    /// with no update path. The select arm must resolve through
+    /// node must exit non-zero. An exit 0 is a deliberate stop to launchd, and
+    /// the macOS and Windows wrappers never try an update after one (before
+    /// #5228 they left the node down). The select arm must resolve through
     /// `update_signal_to_error`, and must not produce `Ok(())`.
     #[test]
     fn a_dropped_update_sender_exits_non_zero() {

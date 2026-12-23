@@ -51,7 +51,7 @@ being precise about it:
 **`--gateway-spec` pins the join, not the steady-state connection set.**
 Once the ephemeral peer is in the ring, topology maintenance opens further
 connections on its own, and the gateway that handled the PUTs can be one of
-them (`--min-number-of-connections` defaults to 10, and the public index
+them (`--min-number-of-connections` defaults to 25, and the public index
 lists only two gateways). A local two-gateway run shows this directly: the
 peer was pinned to gateway B and reported connections to *both* B and A.
 No client-side setting can force the answering peer to be someone else, so
