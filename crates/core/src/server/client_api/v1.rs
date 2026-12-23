@@ -47,6 +47,18 @@ struct RuntimeVersion {
 /// HTTP server that also happens to return `{"version": "..."}`.
 pub const FREENET_NODE_HEADER: &str = "x-freenet-node";
 
+/// Response header on `/v1/version` carrying a random per-process id (hex), so
+/// `freenet open` can tell whether two loopback addresses are served by
+/// the same node or by a second one (e.g. an `ssh -L` forward, #6872). It is
+/// not authentication: any local process can echo it.
+pub const FREENET_INSTANCE_HEADER: &str = "x-freenet-instance";
+
+fn instance_id() -> &'static str {
+    static ID: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("{:016x}", crate::config::GlobalRng::random_u64()));
+    &ID
+}
+
 /// `GET /v1/version` — reports the running node's version so the homepage JS
 /// can detect when it is rendering a stale, cached page from an older binary.
 ///
@@ -56,7 +68,10 @@ pub const FREENET_NODE_HEADER: &str = "x-freenet-node";
 /// during the startup window before the snapshot exists.
 async fn runtime_version() -> impl IntoResponse {
     (
-        [(FREENET_NODE_HEADER, "true")],
+        [
+            (FREENET_NODE_HEADER, "true"),
+            (FREENET_INSTANCE_HEADER, instance_id()),
+        ],
         axum::Json(RuntimeVersion {
             version: crate::config::PCK_VERSION,
         }),
@@ -187,6 +202,13 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("true"),
             "endpoint must include the product-specific Freenet identity header"
+        );
+        let id = response.headers()[FREENET_INSTANCE_HEADER].clone();
+        assert!(u64::from_str_radix(id.to_str().unwrap(), 16).is_ok());
+        assert_eq!(
+            runtime_version().await.into_response().headers()[FREENET_INSTANCE_HEADER],
+            id,
+            "one process must report one instance id on every request"
         );
 
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
