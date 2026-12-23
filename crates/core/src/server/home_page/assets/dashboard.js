@@ -1658,6 +1658,25 @@ document.addEventListener('DOMContentLoaded', function () {
     }
   });
 
+  /* Copy a header key (peer ID, public key) and its copy button from a freshly
+     fetched page. A page loaded before the node knows its identity shows "?"
+     with no button, and the header is outside the <main> swap (#4860). The
+     text is written only when it changed, so a selection in it survives. */
+  function refreshHeaderKey(doc, id) {
+    var next = doc.getElementById(id);
+    var shown = document.getElementById(id);
+    if (!next || !shown) return;
+    if (shown.textContent !== next.textContent)
+      shown.textContent = next.textContent;
+    var nextBtn = next.nextElementSibling;
+    var shownBtn = shown.nextElementSibling;
+    var hasNext = !!nextBtn && nextBtn.classList.contains('copy-btn');
+    var hasShown = !!shownBtn && shownBtn.classList.contains('copy-btn');
+    if (hasNext && !hasShown)
+      shown.insertAdjacentHTML('afterend', nextBtn.outerHTML);
+    else if (!hasNext && hasShown) shownBtn.remove();
+  }
+
   /* Auto-refresh: fetch the page and swap dynamic content without a full reload.
        Uses setTimeout chaining (not setInterval) so slow responses don't overlap.
 
@@ -1727,6 +1746,8 @@ document.addEventListener('DOMContentLoaded', function () {
         var newUp = doc.querySelector('.uptime');
         var oldUp = document.querySelector('.uptime');
         if (newUp && oldUp) oldUp.textContent = newUp.textContent;
+        refreshHeaderKey(doc, 'peer-id');
+        refreshHeaderKey(doc, 'pub-key');
         var newBadge = doc.querySelector('#version-badge');
         var oldBadge = document.getElementById('version-badge');
         if (newBadge && oldBadge) {

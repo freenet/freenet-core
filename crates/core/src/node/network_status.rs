@@ -2311,6 +2311,10 @@ pub struct NetworkStatusSnapshot {
     pub fair_queue: crate::contract::FairQueueStats,
     /// Period transport metrics (current values, not reset on read).
     pub transport_snapshot: TransportSnapshot,
+    /// Whether `transport_snapshot` covers only the time since the last
+    /// telemetry report. False (always, with telemetry off) means it covers
+    /// the time since the node started, like `bytes_uploaded`.
+    pub transport_period_reset: bool,
     /// Contract ban list (Phase 7, #4302). Drives the "N contracts on
     /// ban list" tile and the per-entry list in the dashboard's ban-list
     /// card. Read from the canonical `Ring::contract_ban_list` via the
@@ -2866,6 +2870,7 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
         health,
         ring_stats,
         transport_snapshot,
+        transport_period_reset: TRANSPORT_METRICS.period_counters_reset(),
         ban_list,
         hosting,
         compile_isolation_degraded: compile_isolation_degraded(),
@@ -4115,6 +4120,19 @@ mod tests {
         let snap = get_snapshot().unwrap();
         assert_eq!(snap.nat_stats.attempts, 3);
         assert_eq!(snap.nat_stats.successes, 1);
+    }
+
+    /// The dashboard picks the period it prints next to the transport numbers
+    /// from this field, so the snapshot must carry the live flag. Only marks
+    /// the flag: a real `take_snapshot` would zero counters other tests read.
+    #[test]
+    fn snapshot_reports_that_transport_counters_were_reset() {
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
+        init(31342, HashSet::new(), "0.1.148".to_string());
+
+        TRANSPORT_METRICS.mark_period_counters_reset();
+        assert!(get_snapshot().unwrap().transport_period_reset);
     }
 
     #[test]

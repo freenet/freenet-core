@@ -1036,6 +1036,11 @@ pub(crate) struct InboundConcurrencyPeak {
 /// is never called since TelemetryWorker doesn't run.
 #[derive(Debug)]
 pub struct TransportMetrics {
+    /// Whether [`Self::take_snapshot`] has ever run, so the period counters
+    /// cover the time since its last call rather than since the node started.
+    /// Stays false on a node that does not report telemetry. Never cleared.
+    period_counters_reset: AtomicBool,
+
     // Transfer counters (reset each snapshot)
     transfers_completed: AtomicU32,
     transfers_failed: AtomicU32,
@@ -1944,6 +1949,7 @@ impl TransportMetrics {
     /// Create a new metrics collector.
     pub fn new() -> Self {
         Self {
+            period_counters_reset: AtomicBool::new(false),
             transfers_completed: AtomicU32::new(0),
             transfers_failed: AtomicU32::new(0),
             bytes_sent: AtomicU64::new(0),
@@ -4186,6 +4192,19 @@ impl TransportMetrics {
         }
     }
 
+    /// Whether the period counters in [`Self::read_snapshot`] have ever been
+    /// reset. False means they cover the whole time since the node started,
+    /// which is the normal case: only the telemetry worker resets them, and
+    /// telemetry is off by default.
+    pub fn period_counters_reset(&self) -> bool {
+        self.period_counters_reset.load(Ordering::Relaxed)
+    }
+
+    /// Record that the period counters are being reset.
+    pub(crate) fn mark_period_counters_reset(&self) {
+        self.period_counters_reset.store(true, Ordering::Relaxed);
+    }
+
     /// Read-only snapshot for the local dashboard. Does NOT reset counters
     /// (unlike `take_snapshot` which is consumed by the telemetry worker).
     ///
@@ -4195,7 +4214,9 @@ impl TransportMetrics {
     /// resets every `transport_snapshot_interval_secs` (default 30s; longer
     /// when a slow collector delays the worker, see `take_snapshot`).  Between
     /// resets these reflect recent activity; the dashboard sees the current
-    /// window, not a lifetime aggregate.
+    /// window, not a lifetime aggregate. With telemetry off (the default)
+    /// nothing calls `take_snapshot`, so they do cover the node's lifetime:
+    /// [`Self::period_counters_reset`] tells the two cases apart.
     /// `cumulative_bytes_sent/received` are never reset and reflect totals.
     pub fn read_snapshot(&self) -> TransportSnapshot {
         let transfers_completed = self.transfers_completed.load(Ordering::Relaxed);
@@ -4289,6 +4310,7 @@ impl TransportMetrics {
     /// timeout. A slow collector therefore stretches a window, and it is
     /// never made up by a catch-up tick.
     pub fn take_snapshot(&self) -> Option<TransportSnapshot> {
+        self.mark_period_counters_reset();
         // Read and reset counters
         let transfers_completed = self.transfers_completed.swap(0, Ordering::Relaxed);
         let transfers_failed = self.transfers_failed.swap(0, Ordering::Relaxed);
@@ -7080,6 +7102,24 @@ mod tests {
     /// Sentinel values (`u32::MAX` / `u64::MAX`) must be mapped to 0 in the
     /// read-snapshot — the dashboard displays them as "0ms" / "0 B", not
     /// garbage. No samples are ever recorded, so the sentinels survive.
+    /// The dashboard reads `period_counters_reset` to say which period the
+    /// counters cover. Reading must not set it, and a reset with no activity
+    /// (which returns `None`) must.
+    #[test]
+    fn period_counters_reset_is_set_by_take_snapshot_only() {
+        let metrics = TransportMetrics::new();
+        metrics.record_rtt_sample(1_000);
+        metrics.read_snapshot();
+        assert!(!metrics.period_counters_reset());
+
+        assert!(metrics.take_snapshot().is_some());
+        assert!(metrics.period_counters_reset());
+
+        let idle = TransportMetrics::new();
+        assert!(idle.take_snapshot().is_none());
+        assert!(idle.period_counters_reset());
+    }
+
     #[test]
     fn read_snapshot_sentinels_map_to_zero() {
         let metrics = TransportMetrics::new();
