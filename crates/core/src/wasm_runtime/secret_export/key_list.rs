@@ -63,53 +63,65 @@ pub(super) fn is_key_list(plaintext: &[u8]) -> bool {
     KeyList::decode(plaintext).is_some()
 }
 
-/// The value to store for a key list that both sides hold: the stored keys in
-/// their order, then the keys only `incoming` has.
+/// What to do with a bundle entry, given what is stored under its name.
+pub(super) enum Collision {
+    /// Apply the ordinary collision rule.
+    Ordinary,
+    /// Keep the stored value whatever `overwrite` says.
+    KeepStored,
+    /// Store this list: the stored keys in their order, then the new ones.
+    Combined(Zeroizing<Vec<u8>>),
+}
+
+/// Decide how to import `incoming` over what is stored under its name.
 ///
-/// `None` leaves the entry to the ordinary collision rule: `incoming` is not a
-/// key list, nothing (or something else) is stored under this name, or the
-/// stored list already has every key. With `overwrite` that last case is
-/// combined too, since the ordinary rule would drop the stored keys the bundle
-/// lacks.
-pub(super) fn combine(
+/// Two key lists are combined. The exception is a stored list that already has
+/// every key, which the ordinary rule keeps; with `overwrite` it is combined
+/// too, since that rule would drop the stored keys the bundle lacks.
+pub(super) fn resolve(
     store: &SecretsStore,
     delegate: &DelegateKey,
     secret_hash: &[u8; 32],
     target_scope: &TargetScope,
     incoming: &[u8],
     overwrite: bool,
-) -> Option<Zeroizing<Vec<u8>>> {
-    let incoming = KeyList::decode(incoming)?;
-    // An unreadable stored value falls to the ordinary rule as well: kept and
-    // reported as skipped, or replaced under `overwrite`.
-    let stored = store
-        .read_secret_by_hash(delegate, secret_hash, &target_scope.as_scope())
-        .ok()?;
-    let name = match raw_name(store, delegate, secret_hash, target_scope) {
-        Ok(name) => name,
-        // The name may be known and rule combining out, so do not guess.
+) -> Collision {
+    let Some(incoming) = KeyList::decode(incoming) else {
+        return Collision::Ordinary;
+    };
+    // Nothing stored, or a value that cannot be read: nothing to combine with.
+    let Ok(stored) = store.read_secret_by_hash(delegate, secret_hash, &target_scope.as_scope())
+    else {
+        return Collision::Ordinary;
+    };
+    let named_key_list = match raw_name(store, delegate, secret_hash, target_scope) {
+        Ok(name) => name.map(|name| name.ends_with(KEY_LIST_NAME_SUFFIX)),
+        // The stored value may be a key list, which replacing would lose, or
+        // something else, which must not be combined. Importing again once the
+        // names are readable settles it.
         Err(e) => {
             tracing::warn!(
                 delegate = %delegate.encode(),
                 error = %e,
-                "Import did not combine a possible key list: the secret names are unreadable"
+                "Import kept a stored secret that may be a key list: the secret names are \
+                 unreadable. Import again to add the moved data"
             );
-            return None;
+            return Collision::KeepStored;
         }
     };
-    let named_key_list = name.map(|name| name.ends_with(KEY_LIST_NAME_SUFFIX));
     let Some(mut list) = KeyList::decode(&stored) else {
         if named_key_list == Some(true) {
             tracing::warn!(
                 delegate = %delegate.encode(),
-                "Import did not combine a delegate's key list: the stored one has an unknown \
-                 format, so the app may not show some of its data"
+                replaced = overwrite,
+                "Import could not combine a delegate's key list: the stored one has an unknown \
+                 format. The app may not show data from the side whose list was dropped"
             );
         }
-        return None;
+        return Collision::Ordinary;
     };
     if named_key_list == Some(false) {
-        return None;
+        return Collision::Ordinary;
     }
 
     let before = list.keys.len();
@@ -125,7 +137,7 @@ pub(super) fn combine(
     list.keys.extend(additions);
     let added = list.keys.len() - before;
     if added == 0 && !overwrite {
-        return None;
+        return Collision::Ordinary;
     }
     tracing::info!(
         delegate = %delegate.encode(),
@@ -133,15 +145,21 @@ pub(super) fn combine(
         added,
         "Import combined a delegate's key list with the one already stored"
     );
+    // Encoding into memory does not fail; if it did, keeping is the safe side.
     list.encode()
+        .map_or(Collision::KeepStored, Collision::Combined)
 }
 
 /// The raw name of a stored secret, if the store knows it.
 ///
-/// It does not for a secret that itself arrived in an import (a bundle carries
-/// only name hashes) and was not rewritten since. Form alone then decides, so
-/// that a second move still combines. The cost is that an unrelated secret of
-/// exactly this form, imported twice, is combined as well.
+/// `Ok(None)` for a secret that itself arrived in an import (a bundle carries
+/// only name hashes) and was not rewritten since, and for one missing from a
+/// full or corrupt name registry (`list_secret_keys` lists a corrupt one as
+/// empty, and retrying cannot help). Form alone then decides, so that a second
+/// move still combines. The cost is that an unrelated secret of exactly this
+/// form is combined as well.
+///
+/// `Err` only for an I/O error, which may pass.
 fn raw_name(
     store: &SecretsStore,
     delegate: &DelegateKey,

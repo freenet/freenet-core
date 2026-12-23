@@ -75,6 +75,7 @@ use zeroize::{Zeroize, Zeroizing};
 use super::secrets_store::{ExportSecretEntry, SecretScope, SecretsStore, UserSecretContext};
 
 mod key_list;
+use key_list::Collision;
 
 /// File magic. Lets `import` reject an obviously-wrong file (a truncated
 /// download, a different format) before attempting any crypto.
@@ -556,7 +557,8 @@ fn export_bundle_with_limits(
 /// The exception is a delegate's own list of its keys (see [`key_list`]): when
 /// both sides have one, the two are combined whatever `overwrite` says. Keeping
 /// either side's list whole would leave the other side's secrets stored but
-/// invisible to the app.
+/// invisible to the app. A stored list in a form this node does not know cannot
+/// be combined and follows `overwrite`.
 ///
 /// Atomicity is limited to the DECRYPT phase: [`open_bundle`] is all-or-nothing,
 /// so a wrong passphrase/token or a corrupt bundle fails before ANY write. The
@@ -630,7 +632,8 @@ pub fn import_bundle(
     let mut report = ImportReport::default();
     for (entry, (delegate, secret_hash)) in values.into_iter().chain(lists) {
         let scope = target_scope.as_scope();
-        let (plaintext, overwrite) = match key_list::combine(
+        let entry_plaintext = || Zeroizing::new(entry.plaintext.clone());
+        let (plaintext, overwrite) = match key_list::resolve(
             store,
             &delegate,
             &secret_hash,
@@ -638,8 +641,9 @@ pub fn import_bundle(
             &entry.plaintext,
             overwrite,
         ) {
-            Some(combined) => (combined, true),
-            None => (Zeroizing::new(entry.plaintext.clone()), overwrite),
+            Collision::Combined(list) => (list, true),
+            Collision::KeepStored => (entry_plaintext(), false),
+            Collision::Ordinary => (entry_plaintext(), overwrite),
         };
         let wrote = store
             .import_secret_by_hash(&delegate, &secret_hash, scope, plaintext, overwrite)
@@ -1715,7 +1719,16 @@ mod test {
     /// that fails on a value must not have listed it already.
     #[tokio::test]
     async fn an_import_that_fails_on_a_value_leaves_the_key_list_alone() {
-        let bundle = river_bundle(&[("room:A", b"a")]).await;
+        // Put the list first in the bundle: an export's order is the directory
+        // order, which could pass this test by luck.
+        let src_dir = tempfile::tempdir().unwrap();
+        let mut src = new_store(src_dir.path()).await;
+        put_river(&mut src, &[("room:A", b"a")]);
+        let mut entries = src.export_scope_entries(SecretScope::Local).unwrap();
+        entries.sort_by_key(|e| &e.secret_hash != key_list_secret().hash());
+        assert_eq!(&entries[0].secret_hash, key_list_secret().hash());
+        let bundle = seal_bundle(&entries, "local", &PASS).unwrap();
+
         let tmp = tempfile::tempdir().unwrap();
         let mut peer = new_store(tmp.path()).await;
         put_river(&mut peer, &[("room:C", b"c")]);
@@ -1776,6 +1789,74 @@ mod test {
         let report = import_bundle(&mut peer, &bundle, &PASS, &TargetScope::Local, false).unwrap();
         assert_eq!(report.imported, 0);
         assert_eq!(local(&peer, &trusted), ours);
+    }
+
+    /// While the stored names cannot be read, neither guess is safe: replacing a
+    /// key list hides the peer's rooms, and combining could alter a secret that
+    /// is not one. The stored value stays, even with `overwrite`, and importing
+    /// again once the names are readable completes the move.
+    #[tokio::test]
+    async fn a_possible_key_list_is_kept_while_the_secret_names_are_unreadable() {
+        for name in ["::key_index", "trusted_keys"] {
+            let id = app_secret(name);
+            let src_dir = tempfile::tempdir().unwrap();
+            let mut src = new_store(src_dir.path()).await;
+            put(
+                &mut src,
+                SecretScope::Local,
+                &id,
+                &river_key_list(&["theirs"]),
+            );
+            let bundle = export_bundle(&src, SecretScope::Local, &PASS).unwrap();
+
+            for overwrite in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let mut peer = new_store(tmp.path()).await;
+                let ours = river_key_list(&["ours"]);
+                put(&mut peer, SecretScope::Local, &id, &ours);
+                // A directory in place of the file makes reading it fail.
+                let names = peer.key_registry_path(delegate(8).key(), &SecretScope::Local);
+                let saved = std::fs::read(&names).unwrap();
+                std::fs::remove_file(&names).unwrap();
+                std::fs::create_dir(&names).unwrap();
+
+                let import = |peer: &mut SecretsStore| {
+                    import_bundle(peer, &bundle, &PASS, &TargetScope::Local, overwrite).unwrap()
+                };
+                let report = import(&mut peer);
+                assert_eq!(report.imported, 0, "{name}, overwrite={overwrite}");
+                assert_eq!(report.skipped.len(), 1);
+                assert_eq!(local(&peer, &id), ours, "{name}, overwrite={overwrite}");
+
+                std::fs::remove_dir(&names).unwrap();
+                std::fs::write(&names, saved).unwrap();
+                import(&mut peer);
+                let after = match (name, overwrite) {
+                    ("::key_index", _) => river_key_list(&["ours", "theirs"]),
+                    (_, true) => river_key_list(&["theirs"]),
+                    (_, false) => ours,
+                };
+                assert_eq!(local(&peer, &id), after, "{name}, overwrite={overwrite}");
+            }
+        }
+    }
+
+    /// A corrupt name registry stays corrupt, so the list's form decides and the
+    /// moved rooms still show.
+    #[tokio::test]
+    async fn key_lists_combine_when_the_name_registry_is_corrupt() {
+        let bundle = river_bundle(&[("room:A", b"a")]).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut peer = new_store(tmp.path()).await;
+        put_river(&mut peer, &[("room:C", b"c")]);
+        let names = peer.key_registry_path(delegate(8).key(), &SecretScope::Local);
+        std::fs::write(&names, b"corrupt").unwrap();
+
+        import_bundle(&mut peer, &bundle, &PASS, &TargetScope::Local, false).unwrap();
+        assert_eq!(
+            local(&peer, &key_list_secret()),
+            river_key_list(&["room:C", "room:A"])
+        );
     }
 
     /// A key list this node cannot parse is not rewritten: the import keeps it
