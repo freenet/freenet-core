@@ -267,7 +267,10 @@ the user and two polls open. The approval page shows the extension's origin
 next to the app, and the grant is bound to that origin and listed with it on
 the Apps and permissions page. Extension grants count toward the same limit
 as native grants. The extension should open the approval page with
-`tabs.create`; the page refuses a load the browser reports as cross-site.
+`tabs.create`. Firefox reports that as a cross-site load (#6910), so for a
+request an extension made, the page accepts a cross-site load that is a
+top-level document navigation. It refuses every other cross-site load, such as
+a frame or a script's fetch, and refuses all of them for a native request.
 
 An upgrade whose `Origin` is an extension's is never accepted for its scheme
 alone. It is accepted only when its single `freenet-grant.<token>` WebSocket
