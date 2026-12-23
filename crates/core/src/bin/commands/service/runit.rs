@@ -191,27 +191,51 @@ fn parse_service_user(run_script: &str) -> Option<String> {
     (!user.is_empty() && !user.contains('\'')).then(|| user.to_string())
 }
 
-/// The lines of a run script, trimmed, without its comments.
+/// What starts the node in a run script.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn code_lines(run_script: &str) -> impl Iterator<Item = &str> {
-    run_script
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with('#'))
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NodeCommand {
+    pub(crate) binary: PathBuf,
+    pub(crate) home: PathBuf,
+    /// Flags added after `network`, all literal.
+    pub(crate) flags: String,
 }
 
-/// The `HOME` `generate_run_script` wrote into `run_script`, if the command
-/// that starts the node is still there in that form, once.
+/// Read back the node's command from `run_script`, or `None` if anything in
+/// the script but its comments and literal flags after `network` differs from
+/// what [`generate_run_script`] writes: shell code can move the node's config
+/// directory in more ways than a text search can find.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn service_home(run_script: &str) -> Option<PathBuf> {
-    let code = code_lines(run_script).collect::<Vec<_>>().join("\n");
-    let (_, rest) = code.split_once(" env HOME='")?;
-    let (home, rest) = rest.split_once("' USER=")?;
-    if rest.contains(" env HOME=") || !rest.contains("/freenet' network") {
+pub(crate) fn node_command(run_script: &str) -> Option<NodeCommand> {
+    fn code(script: &str) -> Vec<&str> {
+        script
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect()
+    }
+    // Undoes `sh_quote`, without its outer quotes.
+    let path = |quoted: &str| PathBuf::from(quoted.replace(r"'\''", "'"));
+
+    let lines = code(run_script);
+    let (_, home) = lines
+        .iter()
+        .find_map(|line| line.split_once(" env HOME='"))?;
+    let (home, _) = home.split_once("' USER=")?;
+    let (_, command) = lines.last()?.split_once("=1 '")?;
+    let (binary, flags) = command.rsplit_once("' network")?;
+    let literal = |c: char| c.is_ascii_alphanumeric() || " -_=.,:/".contains(c);
+    if !(flags.is_empty() || flags.starts_with(' ')) || !flags.chars().all(literal) {
         return None;
     }
-    home.starts_with('/')
-        .then(|| PathBuf::from(home.replace(r"'\''", "'")))
+    let command = NodeCommand {
+        binary: path(binary),
+        home: path(home),
+        flags: flags.to_string(),
+    };
+    let user = parse_service_user(run_script)?;
+    let generated = generate_run_script(&command.binary, &user, &command.home, STATE_DIR);
+    (code(&format!("{}{flags}", generated.trim_end())) == lines).then_some(command)
 }
 
 const FINISH_TEMPLATE: &str = r#"#!/bin/sh

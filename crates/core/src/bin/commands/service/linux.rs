@@ -2181,9 +2181,9 @@ pub(crate) fn system_service_user_account() -> Option<(u32, u32, std::path::Path
 /// and it accepts a service that runs as root: acting on the wrong account here
 /// means reporting a node as off while it runs.
 ///
-/// It cannot see variables in systemd's own environment (`DefaultEnvironment=`,
-/// `systemctl set-environment`), nor into a wrapper that is itself named
-/// `freenet`.
+/// It cannot see variables the service manager itself passes on (systemd's
+/// `DefaultEnvironment=`, runsvdir's environment), another view of the file
+/// system (`RootDirectory=`), nor into a wrapper that is itself named `freenet`.
 #[cfg(target_os = "linux")]
 pub(super) fn system_service_node() -> Result<SystemNode> {
     if let Some(layout) = runit_host() {
@@ -2243,6 +2243,12 @@ fn moves_config_dir(command: &str) -> Option<&'static str> {
         .or(has_id.then_some("--id"))
 }
 
+/// `program` for a message, unless it is `freenet` itself.
+#[cfg(target_os = "linux")]
+fn wrapper(program: &Path) -> Option<std::path::Display<'_>> {
+    (program.file_name() != Some("freenet".as_ref())).then(|| program.display())
+}
+
 /// Why the node started by this `ExecStart=`, as `systemctl show` prints it,
 /// may keep its config somewhere else. Only a direct call of `freenet` with
 /// literal arguments is understood: a wrapper can set anything, and systemd
@@ -2258,7 +2264,7 @@ fn exec_start_moves_config_dir(exec_start: &str) -> Option<String> {
     };
     if let Some(setting) = moves_config_dir(argv) {
         Some(format!("{setting} in ExecStart="))
-    } else if Path::new(path).file_name() != Some("freenet".as_ref()) {
+    } else if let Some(path) = wrapper(Path::new(path)) {
         Some(format!("possibly in {path}, which ExecStart= runs"))
     } else if argv.contains('$') {
         Some("possibly a variable in ExecStart=".into())
@@ -2346,17 +2352,17 @@ fn system_node_from_run_script(
     lookup: impl FnOnce(&str) -> Option<(u32, u32, std::path::PathBuf)>,
 ) -> Result<SystemNode> {
     let mut node = system_node_for(user, lookup)?;
-    match super::runit::service_home(script) {
-        Some(home) => node.home = home,
-        None => node.moved_by = Some("possibly an edited command in the run script".into()),
-    }
-    for line in super::runit::code_lines(script) {
-        if let Some(setting) = moves_config_dir(line) {
-            node.moved_by = Some(format!("{setting} in the run script"));
-        } else if line.contains(" -e ") || line.starts_with(". ") || line.starts_with("source ") {
-            node.moved_by = Some(format!("possibly {line:?} in the run script"));
-        }
-    }
+    let Some(command) = super::runit::node_command(script) else {
+        node.moved_by = Some("possibly an edit to the run script".into());
+        return Ok(node);
+    };
+    node.home = command.home;
+    node.moved_by = if let Some(setting) = moves_config_dir(&command.flags) {
+        Some(format!("{setting} in the run script"))
+    } else {
+        wrapper(&command.binary)
+            .map(|path| format!("possibly in {path}, which the run script runs"))
+    };
     Ok(node)
 }
 
@@ -2793,7 +2799,7 @@ mod tests {
                 Path::new("/home/alice/.local/bin/freenet"),
                 "alice",
                 Path::new(home),
-                "/run/x",
+                super::super::runit::STATE_DIR,
             )
         };
         // Homes that differ from passwd's prove the script's is used.
@@ -2803,18 +2809,44 @@ mod tests {
             assert_eq!(node.moved_by, None);
         }
         let old = script("/srv/old");
+        let before_cd = |line: &str| old.replace("cd /\n", &format!("{line}\ncd /\n"));
+        let command_end = |end: &str| old.replace("/bin/freenet' network\n", &format!("{end}\n"));
         for edited in [
-            old.replace(" network\n", " network --config-dir /x\n"),
+            before_cd(". ./conf"),
+            before_cd("[ -r ./conf ] && . ./conf"),
+            before_cd("if [ -r ./conf ]; then . ./conf; fi"),
+            before_cd("set -a; . ./conf; set +a"),
+            before_cd("test -r /e && source /e"),
+            before_cd("eval \"$(cat /e)\""),
+            before_cd("export CONFIG_DIR=/x"),
+            before_cd("/usr/local/bin/run-node; exit"),
+            command_end("/bin/freenet' network $OPTS"),
+            command_end("/bin/freenet' network \"$@\""),
+            command_end("/bin/freenet' network $(cat /e)"),
+            command_end("/bin/freenet' network `cat /e`"),
+            command_end("/bin/freenet' network --config-dir /x"),
+            command_end("/bin/freenet' network --id x"),
+            command_end("/bin/freenet' --config-dir /x network"),
+            command_end("/bin/run-node' network"),
             old.replace("exec chpst ", "exec chpst -e ./env "),
-            old.replace("cd /\n", "cd /\n. /etc/default/freenet\n"),
-            old.replace("/bin/freenet'", "/bin/run-node'"),
-            // Two commands: which one runs is not for a text search to say.
+            old.replace("exec chpst ", "exec chpst -e./env "),
+            old.replace("exec chpst ", "exec envdir ./env chpst "),
+            old.replace("LOGNAME=", "XDG_CONFIG_HOME=/x LOGNAME="),
             format!("{old}{old}"),
+            String::new(),
         ] {
             assert_ne!(edited, old);
             let node = system_node_from_run_script("alice", &edited, passwd).unwrap();
             assert!(node.moved_by.is_some(), "{edited}");
         }
+        // Literal flags that move nothing are fine, as they are for systemd.
+        let flags = command_end("/bin/freenet' network --ws-api-address 0.0.0.0");
+        assert_ne!(flags, old);
+        let node = system_node_from_run_script("alice", &flags, passwd).unwrap();
+        assert_eq!(
+            (node.home.as_path(), node.moved_by),
+            (Path::new("/srv/old"), None)
+        );
         // The old command kept as a comment above an edited one.
         let exec = &old[old.find("exec chpst").unwrap()..];
         let commented = exec

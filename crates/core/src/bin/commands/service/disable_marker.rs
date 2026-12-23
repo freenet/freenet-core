@@ -79,16 +79,44 @@ impl MarkerSite {
         euid: u32,
         subcommand: &str,
     ) -> Result<Self> {
-        let config_dir = match (named_dir, &node.moved_by) {
-            // The child does not share this process's working directory.
-            (Some(dir), _) => std::path::absolute(dir)
-                .with_context(|| format!("could not resolve {}", dir.display()))?,
+        let own_dir = super::purge::linux_config_dir(&node.home);
+        // The child does not share this process's working directory.
+        let named_dir = named_dir
+            .map(|dir| {
+                std::path::absolute(dir)
+                    .with_context(|| format!("could not resolve {}", dir.display()))
+            })
+            .transpose()?;
+        let (config_dir, named) = match (named_dir, &node.moved_by) {
+            (None, None) => (own_dir, false),
             (None, Some(setting)) => anyhow::bail!(
                 "the system service may choose its own config directory ({setting}). \
                  Name the directory that holds the node's config.toml: \
                  sudo freenet --config-dir <DIR> service {subcommand} --system"
             ),
-            (None, None) => super::purge::linux_config_dir(&node.home),
+            (Some(dir), None) => {
+                if !same_dir(&dir, &own_dir) {
+                    anyhow::bail!(
+                        "the system service's config directory is {}, not {}",
+                        own_dir.display(),
+                        dir.display()
+                    );
+                }
+                (own_dir, false)
+            }
+            (Some(dir), Some(_)) => {
+                // A node writes its config file when it starts, before it looks
+                // for the marker, so a directory without one is not the node's.
+                let missing = |file: &str| matches!(dir.join(file).try_exists(), Ok(false));
+                if missing("config.toml") && missing("config.json") {
+                    anyhow::bail!(
+                        "{} holds no config.toml, so it is not the config directory of a node \
+                         that has run",
+                        dir.display()
+                    );
+                }
+                (dir, true)
+            }
         };
         let access = if euid == node.uid {
             Access::Direct
@@ -97,26 +125,11 @@ impl MarkerSite {
         } else {
             Access::NeedsRoot(node.uid)
         };
-        // A node writes its config file when it starts, before it looks for the
-        // marker, so a directory without one is not the node's. An unrelated
-        // user may not be able to tell, and is refused later anyway.
-        let missing = |file: &str| matches!(config_dir.join(file).try_exists(), Ok(false));
-        if named_dir.is_some()
-            && !matches!(access, Access::NeedsRoot(_))
-            && missing("config.toml")
-            && missing("config.json")
-        {
-            anyhow::bail!(
-                "{} holds no config.toml, so it is not the config directory of a node that \
-                 has run",
-                config_dir.display()
-            );
-        }
         Ok(Self {
             config_dir,
             access,
             system: true,
-            named: named_dir.is_some(),
+            named,
         })
     }
 
@@ -193,6 +206,11 @@ impl MarkerSite {
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 /// The marker site of the system-wide service, or `None` outside system mode,
@@ -335,7 +353,7 @@ mod tests {
             system_marker_site(true, dir, euid, subcommand, || Ok(alice.clone())).unwrap()
         };
 
-        for subcommand in ["disable", "enable"] {
+        for subcommand in ["disable", "enable", "status"] {
             let err = format!("{:#}", site(None, 0, subcommand).unwrap_err());
             assert!(err.contains("--config-dir in ExecStart="), "{err}");
             let example = format!("sudo freenet --config-dir <DIR> service {subcommand} --system");
@@ -362,13 +380,38 @@ mod tests {
         assert!(err.contains(&flag), "{err}");
 
         // The child does not share this process's working directory.
-        let relative = site(Some(Path::new("conf")), 1001, "disable").unwrap();
-        assert_eq!(
-            relative.path(),
-            std::env::current_dir()
-                .unwrap()
-                .join("conf/daemon-disabled")
-        );
+        let cwd = std::env::current_dir().unwrap();
+        let here = tempfile::tempdir_in(&cwd).unwrap();
+        std::fs::write(here.path().join("config.toml"), "").unwrap();
+        let name = Path::new(here.path().file_name().unwrap());
+        let relative = site(Some(name), 0, "disable").unwrap();
+        assert_eq!(relative.path(), cwd.join(name).join("daemon-disabled"));
+
+        // An unrelated user's `status` must not answer for a mistyped one.
+        assert!(site(Some(&temp.path().join("typo")), 1001, "status").is_err());
+    }
+
+    /// Naming some other node's directory must not report this one as off.
+    #[test]
+    fn a_named_dir_that_is_not_the_services_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let own = super::super::purge::linux_config_dir(&temp.path().join("alice"));
+        let other = temp.path().join("other");
+        for dir in [&own, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("config.toml"), "").unwrap();
+        }
+        let site = |dir: &Path| {
+            let alice = node(1000, &temp.path().join("alice"));
+            MarkerSite::of_system_node(alice, Some(dir), 0, "disable")
+        };
+        let err = format!("{:#}", site(&other).unwrap_err());
+        assert!(err.contains(own.to_str().unwrap()), "{err}");
+        assert_eq!(site(&own).unwrap().path(), own.join("daemon-disabled"));
+        // Another name for the same directory is fine.
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&own, &link).unwrap();
+        assert!(site(&link).is_ok());
     }
 
     #[test]
