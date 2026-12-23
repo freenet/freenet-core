@@ -1022,7 +1022,11 @@ function runImport() {
      can never silently no-op against an already-spent timer id;
    - hidden tabs poll at HIDDEN_REFRESH_MS, visible tabs at
      VISIBLE_REFRESH_MS (#3353), and becoming visible refreshes immediately
-     unless a refresh is already running (then it just reschedules). */
+     unless a refresh is already running (then it just reschedules);
+   - a hidden tab whose last refresh failed retries at VISIBLE_REFRESH_MS
+     until the outage is confirmed or over, so that its title and icon do not
+     take minutes to change. createConnectionMonitor limits this to two quick
+     retries per outage. */
 /* refresh-scheduler:BEGIN */
 function createRefreshScheduler(deps) {
   var VISIBLE_REFRESH_MS = 5000;
@@ -1037,7 +1041,9 @@ function createRefreshScheduler(deps) {
   var refreshQueued = false;
 
   function currentRefreshInterval() {
-    return deps.isHidden() ? HIDDEN_REFRESH_MS : VISIBLE_REFRESH_MS;
+    return deps.isHidden() && !deps.isConfirmingOutage()
+      ? HIDDEN_REFRESH_MS
+      : VISIBLE_REFRESH_MS;
   }
 
   function refreshDashboard() {
@@ -1116,6 +1122,102 @@ function createRefreshScheduler(deps) {
   };
 }
 /* refresh-scheduler:END */
+
+/* Decides when the node counts as not answering. Self-contained, with its
+   dependencies injected, so connection_monitor.test.mjs can extract and drive
+   it under Node.
+
+   One failed refresh means little (a busy node, a laptop waking up, a restart
+   for an update), so the loss is reported on the third in a row: about 15
+   seconds after a crash in a visible tab. onLost gets the time of the last
+   answer. It and onRecovered each run once per outage, which is what keeps a
+   screen reader from hearing the banner again on every retry. */
+/* connection-monitor:BEGIN */
+function createConnectionMonitor(deps) {
+  var FAILURES_BEFORE_LOST = 3;
+  var failures = 0;
+  /* The page itself came from the node, so loading it was an answer. */
+  var lastAnswerAt = deps.now();
+
+  return {
+    failed: function () {
+      failures += 1;
+      if (failures === FAILURES_BEFORE_LOST) deps.onLost(lastAnswerAt);
+    },
+    answered: function () {
+      var wasLost = failures >= FAILURES_BEFORE_LOST;
+      failures = 0;
+      lastAnswerAt = deps.now();
+      if (wasLost) deps.onRecovered();
+    },
+    isConfirming: function () {
+      return failures > 0 && failures < FAILURES_BEFORE_LOST;
+    },
+  };
+}
+/* connection-monitor:END */
+
+/* A white cross on a red disc: told apart from the status rabbit by shape, not
+   only by colour. */
+var LOST_ICON =
+  "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>" +
+  "<circle cx='16' cy='16' r='16' fill='%23c62828'/>" +
+  "<path d='M10 10L22 22M22 10L10 22' stroke='white' stroke-width='4' stroke-linecap='round'/></svg>";
+
+/* The "cannot reach the node" banner. Built here rather than in the HTML
+   templates because every dashboard page (home, routing, peer, contract and
+   their not-found pages) refreshes itself with this script. It goes in empty
+   at load, so that assistive technology already knows the live region when its
+   text arrives. */
+function createConnectionBanner() {
+  var banner = document.createElement('div');
+  banner.id = 'connection-banner';
+  banner.className = 'connection-banner';
+  banner.setAttribute('role', 'alert');
+  banner.hidden = true;
+  var header = document.querySelector('header');
+  if (header) header.insertAdjacentElement('afterend', banner);
+  return banner;
+}
+
+function setTabIcon(href) {
+  var icon = document.querySelector('link[rel="icon"]');
+  if (!icon) {
+    icon = document.createElement('link');
+    icon.rel = 'icon';
+    document.head.appendChild(icon);
+  }
+  icon.setAttribute('href', href);
+}
+
+function showNodeLost(banner, lastAnswerAt) {
+  /* With the date: the page may sit open for days. */
+  var since = new Date(lastAnswerAt).toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+  banner.hidden = false;
+  banner.textContent =
+    'This page cannot reach the Freenet node. The node last answered ' +
+    since +
+    ', and the numbers below are from then. This page will update by itself when the node answers again.';
+  document.title = '\u26A0 Node not responding';
+  setTabIcon(LOST_ICON);
+  /* "Up 23s" sits above the banner, so "the numbers below" does not cover it. */
+  var uptime = document.querySelector('.uptime');
+  if (uptime) uptime.textContent = 'Not responding';
+}
+
+/* The title, icon and uptime come back with the refresh that ended the outage.
+   Only the home page declares an icon, so elsewhere put back a blank one:
+   browsers disagree on whether removing the link resets the tab. */
+function clearNodeLost(banner) {
+  banner.hidden = true;
+  banner.textContent = '';
+  setTabIcon('data:,');
+}
 
 /* bandwidth-control:BEGIN */
 var BW_MIN_BYTES_PER_SEC = 10000;
@@ -1658,6 +1760,62 @@ document.addEventListener('DOMContentLoaded', function () {
     }
   });
 
+  var connectionBanner = createConnectionBanner();
+  var connectionMonitor = createConnectionMonitor({
+    now: function () {
+      return Date.now();
+    },
+    onLost: function (lastAnswerAt) {
+      showNodeLost(connectionBanner, lastAnswerAt);
+    },
+    onRecovered: function () {
+      clearNodeLost(connectionBanner);
+    },
+  });
+
+  /* A hung node accepts the request and never replies, and the scheduler waits
+     for one refresh before starting the next, so without a limit the page would
+     stop refreshing for good. The dashboard is served from memory by a node
+     that is usually on this machine: ten seconds is far beyond a slow reply. */
+  var REFRESH_TIMEOUT_MS = 10000;
+
+  /* Fetch this page again and tell the monitor how it went. Rejects unless the
+     node itself answered: a proxy in front of a stopped node replies 502 or 504
+     with a page of its own. The monitor hears about it here, not after the swap,
+     so that an error in the swap is never mistaken for a silent node. */
+  function fetchDashboard() {
+    var controller = new AbortController();
+    var timer = setTimeout(function () {
+      controller.abort();
+    }, REFRESH_TIMEOUT_MS);
+    return fetch(window.location.href, {
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+      .then(function (r) {
+        if (r.status >= 500) throw new Error('HTTP ' + r.status);
+        return r.text();
+      })
+      .finally(function () {
+        clearTimeout(timer);
+      })
+      .then(function (html) {
+        var doc = new DOMParser().parseFromString(html, 'text/html');
+        if (!doc.querySelector('main')) throw new Error('not a dashboard page');
+        return doc;
+      })
+      .then(
+        function (doc) {
+          connectionMonitor.answered();
+          return doc;
+        },
+        function (e) {
+          connectionMonitor.failed();
+          throw e;
+        },
+      );
+  }
+
   /* Auto-refresh: fetch the page and swap dynamic content without a full reload.
        Uses setTimeout chaining (not setInterval) so slow responses don't overlap.
 
@@ -1673,13 +1831,8 @@ document.addEventListener('DOMContentLoaded', function () {
        dependencies: the fetch + DOM-swap refresh, real timers, and
        document.hidden. */
   function fetchAndSwapDashboard() {
-    return fetch(window.location.href)
-      .then(function (r) {
-        return r.text();
-      })
-      .then(function (html) {
-        var parser = new DOMParser();
-        var doc = parser.parseFromString(html, 'text/html');
+    return fetchDashboard()
+      .then(function (doc) {
         var newMain = doc.querySelector('main');
         var oldMain = document.querySelector('main');
         /* Read the caret position BEFORE the innerHTML write on the next line
@@ -1775,6 +1928,7 @@ document.addEventListener('DOMContentLoaded', function () {
     isHidden: function () {
       return document.hidden;
     },
+    isConfirmingOutage: connectionMonitor.isConfirming,
   });
 
   document.addEventListener(
