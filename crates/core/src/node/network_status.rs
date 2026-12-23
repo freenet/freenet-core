@@ -2655,7 +2655,7 @@ pub fn get_snapshot() -> Option<NetworkStatusSnapshot> {
 /// [`get_snapshot`] as of `now`. Split out so a test can ask what the
 /// dashboard shows some time from now without sleeping or constructing an
 /// `Instant` in the past (which can underflow on a freshly booted machine).
-fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
+pub(crate) fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
     let status = status_cell()?;
     // Call every registered provider BEFORE taking the NETWORK_STATUS read
     // guard. Providers lock ring/connection state (e.g. the ring-stats provider

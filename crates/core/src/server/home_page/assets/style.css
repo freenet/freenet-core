@@ -660,6 +660,35 @@ code {
   border: 1px solid color-mix(in srgb, var(--fn-danger) 30%, transparent);
   color: var(--fn-danger);
 }
+/* Long text: keep the icon by the first line instead of centring it. */
+.health-trouble,
+.health-trouble .dash-status-body {
+  align-items: flex-start;
+}
+/* On a phone the "View diagnostics" link goes below the text, not in a column
+   beside it. */
+@media (max-width: 640px) {
+  .health-trouble .dash-status-body {
+    flex-basis: 100%;
+  }
+}
+/* The cause and the steps when the node cannot connect. Only the first
+   sentence is red; the steps are for reading. */
+.connect-help {
+  color: var(--text-primary);
+  font-weight: 400;
+}
+.connect-help strong {
+  color: var(--fn-danger);
+  font-weight: 600;
+}
+.connect-help ol {
+  margin: 0.4rem 0;
+  padding-left: 1.4rem;
+}
+.connect-help li {
+  margin-bottom: 0.25rem;
+}
 /* ── Demoted diagnostics (when connected) ── */
 .diagnostics-muted {
   margin-top: 0.5rem;
