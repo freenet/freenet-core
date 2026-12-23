@@ -396,9 +396,10 @@ pub(crate) const BACKGROUND_CHANNEL_CAPACITY: usize = 256;
 /// Capacity of the lane carrying `ClientDisconnect` and `EvictContract`. The
 /// loop empties this lane on every iteration, so it only builds up while one
 /// iteration is stuck, by one small event per client that leaves or contract
-/// that is evicted meanwhile. The capacity is far above that, because these
-/// events are cleanup that should not be refused. A full lane holds about
-/// 65 MB, at 1 KB per event (#3333).
+/// that is evicted meanwhile, plus one per minute for each eviction still
+/// waiting in the periodic reclamation retry. The capacity is far above that,
+/// because these events are cleanup that should not be refused. A full lane
+/// holds about 65 MB, at 1 KB per event (#3333).
 pub(crate) const CONTROL_CHANNEL_CAPACITY: usize = 65_536;
 
 static CONTROL_LANE_PEAK: PeakDepth = PeakDepth::new("contract handler control lane");
