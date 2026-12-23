@@ -28,6 +28,7 @@ on:
       - "crates/core/src/bin/commands/report.rs"
       - "crates/core/src/bin/commands/rollback.rs"
       - "crates/core/src/bin/commands/service.rs"
+      - "crates/core/src/bin/commands/service/disable_marker.rs"
       - "crates/core/src/bin/commands/service/single_instance.rs"
       - "crates/core/src/bin/commands/service/windows.rs"
       - "crates/core/src/bin/commands/service/wrapper.rs"
