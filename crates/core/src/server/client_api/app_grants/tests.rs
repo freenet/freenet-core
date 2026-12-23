@@ -710,6 +710,119 @@ async fn approval_page_refuses_framed_and_cross_site_loads() {
     assert_eq!(send(&r, req).await.0, StatusCode::OK);
 }
 
+/// The headers Firefox sends when an extension opens a page with
+/// `tabs.create` (#6910).
+const FIREFOX_TABS_CREATE: [(&str, &str); 3] = [
+    ("sec-fetch-site", "cross-site"),
+    ("sec-fetch-mode", "navigate"),
+    ("sec-fetch-dest", "document"),
+];
+
+fn page_req_with(approve_id: &str, headers: &[(&'static str, &str)]) -> Request<Body> {
+    let mut req = page_req(approve_id);
+    for (name, value) in headers {
+        req.headers_mut().insert(*name, value.parse().unwrap());
+    }
+    req
+}
+
+/// #6910: Firefox reports an extension's `tabs.create` as a cross-site
+/// navigation. The page must open, and Allow on it must complete the grant.
+#[tokio::test]
+async fn firefox_tabs_create_opens_the_page_and_allow_completes_the_grant() {
+    let (state, _) = new_state();
+    let r = router(&state);
+    let (request_id, approve_id) = ext_create(&r, FIREFOX).await;
+
+    let (status, html) = send(&r, page_req_with(&approve_id, &FIREFOX_TABS_CREATE)).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(
+        html.contains(FIREFOX),
+        "the page shows the extension origin"
+    );
+
+    let allow = approve_req(&approve_id, &nonce_of(&html), true, Some(SELF_ORIGIN));
+    let (status, body) = send(&r, allow).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Reloaded before the extension connects, the page says it was answered.
+    let (status, _) = send(&r, page_req_with(&approve_id, &FIREFOX_TABS_CREATE)).await;
+    assert_eq!(status, StatusCode::GONE);
+
+    let (status, _, body) = send_cors(&r, ext_poll_req(&request_id, FIREFOX)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let token = json(&body)["token"].as_str().unwrap().to_string();
+    assert!(matches!(
+        resolve_ext(&state, &token, FIREFOX).await,
+        GrantLookup::Granted(_)
+    ));
+}
+
+/// The cross-site exception is for extension requests only: a native client
+/// opens the page from outside the browser, so no site is ever its initiator.
+/// An id that names no request is refused the same way.
+#[tokio::test]
+async fn cross_site_navigation_is_refused_unless_an_extension_asked() {
+    let (state, _) = new_state();
+    let r = router(&state);
+    let (_, native) = create(&r).await;
+    let nonce = open_page(&r, &native).await;
+    for id in [native.as_str(), &"a".repeat(64)] {
+        let (status, _) = send(&r, page_req_with(id, &FIREFOX_TABS_CREATE)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{id}");
+    }
+    // The refused load did not replace the open page's nonce.
+    let allow = approve_req(&native, &nonce, true, Some(SELF_ORIGIN));
+    assert_eq!(send(&r, allow).await.0, StatusCode::OK);
+}
+
+/// Even for an extension request, a cross-site load is accepted only as a
+/// top-level document navigation that the browser reports as one, and no
+/// refused load replaces the nonce of the page already open.
+#[tokio::test]
+async fn extension_page_refuses_other_cross_site_loads_and_keeps_its_nonce() {
+    let (state, _) = new_state();
+    let r = router(&state);
+    let (_, approve_id) = ext_create(&r, FIREFOX).await;
+    let nonce = open_page(&r, &approve_id).await;
+    let cross = ("sec-fetch-site", "cross-site");
+    let navigate = ("sec-fetch-mode", "navigate");
+    let document = ("sec-fetch-dest", "document");
+    let refused: &[&[(&'static str, &str)]] = &[
+        &[cross, navigate, ("sec-fetch-dest", "iframe")],
+        &[cross, navigate, ("sec-fetch-dest", "object")],
+        &[cross, navigate, ("sec-fetch-dest", "empty")],
+        &[cross, document, ("sec-fetch-mode", "no-cors")],
+        &[cross, document, ("sec-fetch-mode", "cors")],
+        // A header the exception needs is missing.
+        &[cross, navigate],
+        &[cross, document],
+        &[cross],
+        // Another port or scheme on this machine is not the extension.
+        &[("sec-fetch-site", "same-site"), navigate, document],
+    ];
+    for headers in refused {
+        let (status, _) = send(&r, page_req_with(&approve_id, headers)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{headers:?}");
+    }
+    let allow = approve_req(&approve_id, &nonce, true, Some(SELF_ORIGIN));
+    assert_eq!(send(&r, allow).await.0, StatusCode::OK);
+}
+
+/// A refused load is answered before the grant store is consulted, so a full
+/// store does not turn the refusal into a rendered page.
+#[tokio::test]
+async fn cross_site_refusal_comes_before_the_grant_limit() {
+    let (state, caps) = new_state();
+    let r = router(&state);
+    let (_, native) = create(&r).await;
+    let (_, extension) = ext_create(&r, FIREFOX).await;
+    fill_grants(&caps);
+    let (status, _) = send(&r, page_req_with(&native, &FIREFOX_TABS_CREATE)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = send(&r, page_req_with(&extension, &FIREFOX_TABS_CREATE)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
 #[tokio::test]
 async fn approval_nonce_is_single_use_and_tied_to_the_newest_page() {
     let (state, _) = new_state();

@@ -44,11 +44,15 @@
 //! waiting for the user and [`MAX_POLLS_PER_ORIGIN`] polls open, so one
 //! extension the user never approved cannot take every slot.
 //!
-//! The extension should open `approve_url` as a new top-level tab of its own
-//! (`chrome.tabs.create` / `browser.tabs.create`), which the browser reports
-//! as a direct navigation. A link or `window.open` from the extension's page
-//! is reported as a cross-site load, which the approval page refuses like any
-//! other site's.
+//! The extension should open `approve_url` as a new top-level tab
+//! (`chrome.tabs.create` / `browser.tabs.create`). Chromium reports that as a
+//! direct navigation (`Sec-Fetch-Site: none`), but Firefox reports it as a
+//! `cross-site` one (#6910), as both do a link or `window.open` from the
+//! extension's page. So for a request an extension made, the approval page
+//! also accepts a cross-site load that is a top-level document navigation.
+//! The headers do not say which site started it: what keeps other sites out
+//! is that only the extension that asked is given the random `approve_id`,
+//! and that answering needs the page's nonce and the node's own `Origin`.
 //!
 //! On the WebSocket the extension presents the token as the subprotocol
 //! `freenet-grant.<token>` (`new WebSocket(url, ["freenet-grant." + token])`),
@@ -114,7 +118,9 @@
 //! - Approval page and approve POST: loopback peer and loopback `Host` (so a
 //!   DNS-rebound page is refused), no forwarding headers, not hosted. The page
 //!   is refused when the browser says it was requested by another site or not
-//!   as a top-level document. The POST additionally needs an `Origin` exactly
+//!   as a top-level document, except that a request an extension made may be
+//!   opened by a cross-site top-level navigation (see above). A refused load
+//!   changes nothing. The POST additionally needs an `Origin` exactly
 //!   equal to the node's own origin and the single-use nonce minted for the
 //!   page. The page may not be framed.
 //! - The Apps and permissions list and revoke routes use the same loopback
@@ -957,16 +963,48 @@ async fn extension_preflight(
     with_cors(response, &origin)
 }
 
-/// The approval page is meant to be opened directly, as a top-level page,
-/// from the program that asked. Refuse a load the browser reports as coming
-/// from another site or as a subresource/frame (which would also rotate the
-/// page's nonce). Browsers that send no `Sec-Fetch-*` headers are not refused.
-fn page_fetch_is_direct(headers: &HeaderMap) -> bool {
+/// How the browser says the approval page was requested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageFetch {
+    /// Opened directly as a top-level page, or by a client that sends no
+    /// `Sec-Fetch-*` headers.
+    Direct,
+    /// A top-level document navigation started by another site. Firefox
+    /// reports an extension's `tabs.create` this way (#6910).
+    CrossSiteNavigation,
+    /// Anything else: a frame, a subresource, a script's fetch, or a
+    /// same-site load.
+    Other,
+}
+
+/// Classify a load of the approval page from its `Sec-Fetch-*` headers.
+/// `CrossSiteNavigation` needs all three headers present: only a missing
+/// header on an otherwise direct load is given the benefit of the doubt.
+fn classify_page_fetch(headers: &HeaderMap) -> PageFetch {
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let is = |name: &str, want: &str| header(name).is_some_and(|v| v.eq_ignore_ascii_case(want));
     let dest_ok = header("sec-fetch-dest").is_none_or(|d| d.eq_ignore_ascii_case("document"));
     let site_ok = header("sec-fetch-site")
         .is_none_or(|s| s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("same-origin"));
-    dest_ok && site_ok
+    if dest_ok && site_ok {
+        PageFetch::Direct
+    } else if is("sec-fetch-site", "cross-site")
+        && is("sec-fetch-dest", "document")
+        && is("sec-fetch-mode", "navigate")
+    {
+        PageFetch::CrossSiteNavigation
+    } else {
+        PageFetch::Other
+    }
+}
+
+/// Whether `approve_id` names a live request made by a browser extension.
+fn is_extension_request(state: &AppGrantState, approve_id: &str) -> bool {
+    let mut pending = state.0.pending.lock();
+    sweep_expired(&mut pending, Instant::now());
+    pending
+        .values()
+        .any(|p| p.approve_id == approve_id && p.extension_origin.is_some())
 }
 
 #[derive(Deserialize)]
@@ -1581,7 +1619,14 @@ async fn approve_page(
     if let Some(r) = local_gate(connect_info.as_ref(), &headers) {
         return r;
     }
-    if !page_fetch_is_direct(&headers) {
+    // Decided before anything else, so that a refused load reads no storage and
+    // leaves the nonce of a page already open alone.
+    let allowed = match classify_page_fetch(&headers) {
+        PageFetch::Direct => true,
+        PageFetch::CrossSiteNavigation => is_extension_request(&state, &approve_id),
+        PageFetch::Other => false,
+    };
+    if !allowed {
         return refuse(
             StatusCode::FORBIDDEN,
             "open this page directly from the program that asked",
