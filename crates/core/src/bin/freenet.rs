@@ -1433,9 +1433,9 @@ async fn run_network_node_with_signals(
                     // The update task dropped its sender without sending. Every
                     // return in it follows a send and the disabled path pends
                     // forever, so this is a panic. `main` exits
-                    // EXIT_CODE_UPDATE_TASK_ENDED (46), not 0: launchd and the
-                    // Windows wrapper treat 0 as a deliberate stop and would
-                    // leave the node down with no update path (#5974). Every
+                    // EXIT_CODE_UPDATE_TASK_ENDED (46), not 0: launchd treats 0
+                    // as a deliberate stop, and the macOS and Windows wrappers
+                    // relaunch it without ever trying an update (#5974). Every
                     // supervisor restarts 46 with backoff, and the post-update
                     // rollback does not count it as a crash. If an operator
                     // asked the node to stop meanwhile, `finish_run` makes it 0.
@@ -1751,9 +1751,8 @@ fn quic_breaker_exit_is_clean(result: &anyhow::Result<()>) -> bool {
 /// "restart recommended". Neither is distinguishable from an operator stop at the
 /// p2p layer, so this flag is the sole discriminator. Both must keep a non-zero
 /// exit: on Linux that is what still fires the unit's `ExecStopPost` self-heal
-/// and counts the crash toward probation, and on the macOS/Windows wrappers an
-/// exit 0 is read as "normal shutdown" and would leave the node DOWN rather than
-/// relaunching it.
+/// and counts the crash toward probation, and the macOS/Windows wrappers relaunch
+/// an exit 0 without checking for an update or counting a crash (#5228).
 ///
 /// The auto-update exit is untouched: it surfaces as `UpdateNeededError`, not an
 /// `EventLoopExitReason`, so it still exits 42 and still fires the supervisor's
@@ -6298,9 +6297,9 @@ mod tests {
     }
 
     /// #5974: when the update task ends without sending (it panicked), the
-    /// node must exit non-zero. An exit 0 is a deliberate stop to launchd and
-    /// to the Windows wrapper, so neither restarted the node and it stayed down
-    /// with no update path. The select arm must resolve through
+    /// node must exit non-zero. An exit 0 is a deliberate stop to launchd, and
+    /// the macOS and Windows wrappers never try an update after one (before
+    /// #5228 they left the node down). The select arm must resolve through
     /// `update_signal_to_error`, and must not produce `Ok(())`.
     #[test]
     fn a_dropped_update_sender_exits_non_zero() {

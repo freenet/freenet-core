@@ -2131,7 +2131,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     fn test_macos_wrapper_script_generation() {
         let binary_path = PathBuf::from("/usr/local/bin/freenet");
         let script = generate_wrapper_script(&binary_path);
@@ -2164,7 +2164,7 @@ mod tests {
             "wrapper must not use broad pkill -f (#6097)"
         );
         assert!(
-            script.contains("sleep 2"),
+            script.contains("on startup\"\n    sleep_interruptible 2\n"),
             "wrapper must wait after startup kill to let the OS release the port"
         );
 
@@ -2213,7 +2213,7 @@ mod tests {
     /// not restart and poll GitHub forever. Mirrors the in-process run-wrapper's
     /// WRAPPER_MAX_CONSECUTIVE_FAILURES cap.
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     fn test_macos_wrapper_caps_consecutive_failures() {
         let binary_path = PathBuf::from("/usr/local/bin/freenet");
         let script = generate_wrapper_script(&binary_path);
@@ -2246,10 +2246,12 @@ mod tests {
         );
         // The cap must sit above the crash-loop rollback threshold so rollback
         // always fires first.
-        assert!(
-            super::super::rollback::ROLLBACK_CRASH_THRESHOLD < 50,
-            "wrapper cap must exceed the rollback crash threshold"
-        );
+        const {
+            assert!(
+                super::super::rollback::ROLLBACK_CRASH_THRESHOLD < 50,
+                "wrapper cap must exceed the rollback crash threshold"
+            );
+        }
         // The cap must target a tight crash LOOP, not occasional crashes: a child
         // that ran healthily long enough resets the streak so it never
         // accumulates to the cap over a long lifetime.
@@ -4165,7 +4167,7 @@ echo "RC=$?"
         state.consecutive_failures = 3;
         state.backoff_secs = 80;
 
-        let action = next_wrapper_action(&mut state, 42, false, Some(true));
+        let action = next_wrapper_action(&mut state, 42, false, Some(true), false);
         assert_eq!(action, WrapperAction::Update);
         assert_eq!(state.consecutive_failures, 0);
         assert_eq!(state.backoff_secs, WRAPPER_INITIAL_BACKOFF_SECS);
@@ -4177,12 +4179,12 @@ echo "RC=$?"
         let mut state = WrapperState::new();
         assert_eq!(state.backoff_secs, 10);
 
-        let action = next_wrapper_action(&mut state, 42, false, Some(false));
+        let action = next_wrapper_action(&mut state, 42, false, Some(false), false);
         assert_eq!(action, WrapperAction::BackoffAndRelaunch { secs: 10 });
         assert_eq!(state.consecutive_failures, 1);
         assert_eq!(state.backoff_secs, 20); // doubled
 
-        let action = next_wrapper_action(&mut state, 42, false, Some(false));
+        let action = next_wrapper_action(&mut state, 42, false, Some(false), false);
         assert_eq!(action, WrapperAction::BackoffAndRelaunch { secs: 20 });
         assert_eq!(state.backoff_secs, 40);
     }
@@ -4196,7 +4198,7 @@ echo "RC=$?"
         state.consecutive_failures = WRAPPER_MAX_CONSECUTIVE_FAILURES - 1;
         note_child_runtime(&mut state, WRAPPER_MIN_HEALTHY_RUNTIME_SECS);
         assert_eq!(state.consecutive_failures, 0);
-        next_wrapper_action(&mut state, 42, false, Some(false));
+        next_wrapper_action(&mut state, 42, false, Some(false), false);
         assert_eq!(state.consecutive_failures, 1);
     }
 
@@ -4206,7 +4208,7 @@ echo "RC=$?"
         // that cannot leave an old version), so the streak must survive.
         let mut state = WrapperState::new();
         for _ in 0..4 {
-            next_wrapper_action(&mut state, 42, false, Some(false));
+            next_wrapper_action(&mut state, 42, false, Some(false), false);
         }
         let streak = state.identical_failure_streak;
         assert!(state.backoff_secs > WRAPPER_INITIAL_BACKOFF_SECS);
@@ -4251,9 +4253,11 @@ echo "RC=$?"
             }
         }
         let wrapper = &src[open..close.expect("run_wrapper_loop braces never balance")];
+        let wrapper_flat: String = wrapper.split_whitespace().collect();
         let pos = |needle: &str| {
-            wrapper
-                .find(needle)
+            let flat_needle: String = needle.split_whitespace().collect();
+            wrapper_flat
+                .find(&flat_needle)
                 .unwrap_or_else(|| panic!("run_wrapper_loop must contain `{needle}`"))
         };
         let measured = pos("let child_runtime_secs = child_started.elapsed().as_secs();");
@@ -4369,7 +4373,7 @@ echo "RC=$?"
         let mut attempts_at = Vec::new();
         let mut gave_up_at = None;
         for crash in 1..=200u32 {
-            match next_wrapper_action(&mut state, 1, false, None) {
+            match next_wrapper_action(&mut state, 1, false, None, false) {
                 WrapperAction::BackoffAndRelaunch { .. } => {}
                 other @ (WrapperAction::Update
                 | WrapperAction::Exit
@@ -4452,7 +4456,7 @@ echo "RC=$?"
         for exit_num in 1..=250u32 {
             let probation_crash = is_probation_crash(1, true, /* probation_live */ true);
             assert!(!probation_crash);
-            match next_wrapper_action(&mut state, 1, true, None) {
+            match next_wrapper_action(&mut state, 1, true, None, false) {
                 WrapperAction::KillAndRetry => {}
                 WrapperAction::BackoffAndRelaunch { secs } => {
                     if state.consecutive_failures >= WRAPPER_MAX_CONSECUTIVE_FAILURES {
@@ -4499,11 +4503,11 @@ echo "RC=$?"
     fn healthy_runtime_resets_partial_port_conflict_kills_and_restores_fresh_retry_budget() {
         let mut state = WrapperState::new();
         assert_eq!(
-            next_wrapper_action(&mut state, 1, true, None),
+            next_wrapper_action(&mut state, 1, true, None, false),
             WrapperAction::KillAndRetry
         );
         assert_eq!(
-            next_wrapper_action(&mut state, 1, true, None),
+            next_wrapper_action(&mut state, 1, true, None, false),
             WrapperAction::KillAndRetry
         );
         assert_eq!(state.port_conflict_kills, 2);
@@ -4516,7 +4520,7 @@ echo "RC=$?"
         );
         for expected_kills in 1..=WRAPPER_MAX_PORT_CONFLICT_KILLS {
             assert_eq!(
-                next_wrapper_action(&mut state, 1, true, None),
+                next_wrapper_action(&mut state, 1, true, None, false),
                 WrapperAction::KillAndRetry
             );
             assert_eq!(state.port_conflict_kills, expected_kills);
@@ -5037,14 +5041,14 @@ echo "RC=$?"
     #[test]
     fn test_wrapper_exit_43_exits_immediately() {
         let mut state = WrapperState::new();
-        let action = next_wrapper_action(&mut state, 43, false, None);
+        let action = next_wrapper_action(&mut state, 43, false, None, false);
         assert_eq!(action, WrapperAction::Exit);
     }
 
     #[test]
-    fn test_wrapper_exit_0_exits_cleanly() {
+    fn test_wrapper_exit_0_while_terminating_exits_cleanly() {
         let mut state = WrapperState::new();
-        let action = next_wrapper_action(&mut state, 0, false, None);
+        let action = next_wrapper_action(&mut state, 0, false, None, true);
         assert_eq!(action, WrapperAction::Exit);
     }
 
@@ -5053,30 +5057,30 @@ echo "RC=$?"
         let mut state = WrapperState::new();
 
         // First crash: 10s
-        let action = next_wrapper_action(&mut state, 1, false, None);
+        let action = next_wrapper_action(&mut state, 1, false, None, false);
         assert_eq!(action, WrapperAction::BackoffAndRelaunch { secs: 10 });
         assert_eq!(state.backoff_secs, 20);
 
         // Second: 20s
-        let action = next_wrapper_action(&mut state, 1, false, None);
+        let action = next_wrapper_action(&mut state, 1, false, None, false);
         assert_eq!(action, WrapperAction::BackoffAndRelaunch { secs: 20 });
         assert_eq!(state.backoff_secs, 40);
 
         // Keep doubling...
-        let action = next_wrapper_action(&mut state, 1, false, None);
+        let action = next_wrapper_action(&mut state, 1, false, None, false);
         assert_eq!(action, WrapperAction::BackoffAndRelaunch { secs: 40 });
         assert_eq!(state.backoff_secs, 80);
 
-        let action = next_wrapper_action(&mut state, 1, false, None);
+        let action = next_wrapper_action(&mut state, 1, false, None, false);
         assert_eq!(action, WrapperAction::BackoffAndRelaunch { secs: 80 });
         assert_eq!(state.backoff_secs, 160);
 
-        let action = next_wrapper_action(&mut state, 1, false, None);
+        let action = next_wrapper_action(&mut state, 1, false, None, false);
         assert_eq!(action, WrapperAction::BackoffAndRelaunch { secs: 160 });
         assert_eq!(state.backoff_secs, 300); // capped at MAX
 
         // Should stay capped
-        let action = next_wrapper_action(&mut state, 1, false, None);
+        let action = next_wrapper_action(&mut state, 1, false, None, false);
         assert_eq!(action, WrapperAction::BackoffAndRelaunch { secs: 300 });
         assert_eq!(state.backoff_secs, 300);
 
@@ -5088,23 +5092,23 @@ echo "RC=$?"
         let mut state = WrapperState::new();
 
         // First port conflict: kill and retry
-        let action = next_wrapper_action(&mut state, 1, true, None);
+        let action = next_wrapper_action(&mut state, 1, true, None, false);
         assert_eq!(action, WrapperAction::KillAndRetry);
         assert_eq!(state.port_conflict_kills, 1);
         assert_eq!(state.backoff_secs, WRAPPER_INITIAL_BACKOFF_SECS);
 
         // Second: still kill and retry
-        let action = next_wrapper_action(&mut state, 1, true, None);
+        let action = next_wrapper_action(&mut state, 1, true, None, false);
         assert_eq!(action, WrapperAction::KillAndRetry);
         assert_eq!(state.port_conflict_kills, 2);
 
         // Third: still kill and retry (at the limit)
-        let action = next_wrapper_action(&mut state, 1, true, None);
+        let action = next_wrapper_action(&mut state, 1, true, None, false);
         assert_eq!(action, WrapperAction::KillAndRetry);
         assert_eq!(state.port_conflict_kills, 3);
 
         // Fourth: exceeds limit, falls through to backoff
-        let action = next_wrapper_action(&mut state, 1, true, None);
+        let action = next_wrapper_action(&mut state, 1, true, None, false);
         assert_eq!(action, WrapperAction::BackoffAndRelaunch { secs: 10 });
         assert_eq!(state.port_conflict_kills, 0); // reset on fallthrough
         assert_eq!(state.consecutive_failures, 1);
@@ -5115,7 +5119,7 @@ echo "RC=$?"
         let mut state = WrapperState::new();
         state.backoff_secs = 160; // simulate previous crashes
 
-        let action = next_wrapper_action(&mut state, 1, true, None);
+        let action = next_wrapper_action(&mut state, 1, true, None, false);
         assert_eq!(action, WrapperAction::KillAndRetry);
         assert_eq!(state.backoff_secs, WRAPPER_INITIAL_BACKOFF_SECS);
     }
@@ -5127,7 +5131,7 @@ echo "RC=$?"
         let mut state = WrapperState::new();
         // First two identical crashes: below threshold, no stuck signal.
         for expected_streak in 1..WRAPPER_STUCK_NOTIFY_THRESHOLD {
-            next_wrapper_action(&mut state, 1, false, None);
+            next_wrapper_action(&mut state, 1, false, None, false);
             assert!(
                 !state.stuck_just_crossed,
                 "should not fire at streak {expected_streak}"
@@ -5135,14 +5139,14 @@ echo "RC=$?"
             assert_eq!(state.identical_failure_streak, expected_streak);
         }
         // The Nth identical crash crosses the threshold exactly once.
-        next_wrapper_action(&mut state, 1, false, None);
+        next_wrapper_action(&mut state, 1, false, None, false);
         assert!(state.stuck_just_crossed, "must fire at threshold");
         assert_eq!(
             state.identical_failure_streak,
             WRAPPER_STUCK_NOTIFY_THRESHOLD
         );
         // Subsequent identical crashes must NOT re-fire (once per episode).
-        next_wrapper_action(&mut state, 1, false, None);
+        next_wrapper_action(&mut state, 1, false, None, false);
         assert!(!state.stuck_just_crossed, "must not re-fire after crossing");
         assert_eq!(
             state.identical_failure_streak,
@@ -5154,10 +5158,10 @@ echo "RC=$?"
     fn test_stuck_streak_resets_when_failure_cause_changes() {
         let mut state = WrapperState::new();
         // Two crashes with code 1, then a different code resets the streak.
-        next_wrapper_action(&mut state, 1, false, None);
-        next_wrapper_action(&mut state, 1, false, None);
+        next_wrapper_action(&mut state, 1, false, None, false);
+        next_wrapper_action(&mut state, 1, false, None, false);
         assert_eq!(state.identical_failure_streak, 2);
-        next_wrapper_action(&mut state, 7, false, None);
+        next_wrapper_action(&mut state, 7, false, None, false);
         assert_eq!(state.identical_failure_streak, 1, "new cause resets streak");
         assert!(!state.stuck_just_crossed);
     }
@@ -5166,10 +5170,10 @@ echo "RC=$?"
     fn test_stuck_signature_distinguishes_port_conflict() {
         let mut state = WrapperState::new();
         // Same exit code but different port-conflict flag = different signature.
-        next_wrapper_action(&mut state, 1, true, None);
-        next_wrapper_action(&mut state, 1, true, None);
+        next_wrapper_action(&mut state, 1, true, None, false);
+        next_wrapper_action(&mut state, 1, true, None, false);
         assert_eq!(state.identical_failure_streak, 2);
-        next_wrapper_action(&mut state, 1, false, None);
+        next_wrapper_action(&mut state, 1, false, None, false);
         assert_eq!(
             state.identical_failure_streak, 1,
             "port-conflict flag is part of the signature"
@@ -5184,7 +5188,7 @@ echo "RC=$?"
         let mut state = WrapperState::new();
         let mut fired = 0;
         for _ in 0..WRAPPER_STUCK_NOTIFY_THRESHOLD {
-            next_wrapper_action(&mut state, 1, true, None);
+            next_wrapper_action(&mut state, 1, true, None, false);
             if state.stuck_just_crossed {
                 fired += 1;
             }
@@ -5194,22 +5198,24 @@ echo "RC=$?"
 
     #[test]
     fn test_stuck_streak_cleared_by_clean_exit() {
-        let mut state = WrapperState::new();
-        next_wrapper_action(&mut state, 1, false, None);
-        next_wrapper_action(&mut state, 1, false, None);
-        assert_eq!(state.identical_failure_streak, 2);
-        // Clean exit (code 0) resets the streak so a later failure starts fresh.
-        next_wrapper_action(&mut state, 0, false, None);
-        assert_eq!(state.identical_failure_streak, 0);
-        assert!(state.last_failure_signature.is_none());
+        // Whether or not the wrapper was asked to stop (#5228).
+        for terminating in [true, false] {
+            let mut state = WrapperState::new();
+            next_wrapper_action(&mut state, 1, false, None, false);
+            next_wrapper_action(&mut state, 1, false, None, false);
+            assert_eq!(state.identical_failure_streak, 2);
+            next_wrapper_action(&mut state, 0, false, None, terminating);
+            assert_eq!(state.identical_failure_streak, 0);
+            assert!(state.last_failure_signature.is_none());
+        }
     }
 
     #[test]
     fn test_stuck_streak_cleared_by_successful_update() {
         let mut state = WrapperState::new();
-        next_wrapper_action(&mut state, 1, false, None);
-        next_wrapper_action(&mut state, 1, false, None);
-        next_wrapper_action(&mut state, 42, false, Some(true));
+        next_wrapper_action(&mut state, 1, false, None, false);
+        next_wrapper_action(&mut state, 1, false, None, false);
+        next_wrapper_action(&mut state, 42, false, Some(true), false);
         assert_eq!(state.identical_failure_streak, 0);
         assert!(state.last_failure_signature.is_none());
     }
@@ -5272,12 +5278,12 @@ echo "RC=$?"
         let mut state = WrapperState::new();
         // Even if stderr also contained "already in use", exit 47 must NOT
         // return KillAndRetry (the holder is not Freenet).
-        let a1 = next_wrapper_action(&mut state, WRAPPER_EXIT_PORT_IN_USE, true, None);
+        let a1 = next_wrapper_action(&mut state, WRAPPER_EXIT_PORT_IN_USE, true, None, false);
         assert!(matches!(a1, WrapperAction::BackoffAndRelaunch { secs } if secs > 0));
         assert_eq!(state.port_conflict_kills, 0);
         assert_eq!(state.consecutive_failures, 1);
 
-        let a2 = next_wrapper_action(&mut state, WRAPPER_EXIT_PORT_IN_USE, true, None);
+        let a2 = next_wrapper_action(&mut state, WRAPPER_EXIT_PORT_IN_USE, true, None, false);
         assert!(matches!(a2, WrapperAction::BackoffAndRelaunch { .. }));
         assert_eq!(state.port_conflict_kills, 0);
         assert_eq!(state.consecutive_failures, 2);
@@ -5303,7 +5309,7 @@ echo "RC=$?"
         // from the caller), the recorded signature must force the port-conflict
         // flag for honest messaging.
         let mut state = WrapperState::new();
-        let action = next_wrapper_action(&mut state, 43, false, None);
+        let action = next_wrapper_action(&mut state, 43, false, None, false);
         assert_eq!(action, WrapperAction::Exit);
         assert_eq!(
             state.last_failure_signature,
@@ -5467,13 +5473,13 @@ echo "RC=$?"
     fn test_signature_change_flag_set_only_on_change_not_first_failure() {
         let mut state = WrapperState::new();
         // First failure: None -> Some, no stale file to clear.
-        next_wrapper_action(&mut state, 1, false, None);
+        next_wrapper_action(&mut state, 1, false, None, false);
         assert!(!state.signature_changed, "first failure is not a change");
         // Same cause again: still no change.
-        next_wrapper_action(&mut state, 1, false, None);
+        next_wrapper_action(&mut state, 1, false, None, false);
         assert!(!state.signature_changed);
         // Different cause: change flagged.
-        next_wrapper_action(&mut state, 7, false, None);
+        next_wrapper_action(&mut state, 7, false, None, false);
         assert!(state.signature_changed, "cause change must flag");
         assert_eq!(state.identical_failure_streak, 1);
     }
@@ -5703,15 +5709,24 @@ echo "RC=$?"
                 .join("\n")
         };
         // Every wrapper update path builds its command in `update_command`.
-        for spawner in [
-            "pub(super) fn spawn_update_command(",
-            "fn spawn_update_command_until(",
+        for (spawner, via) in [
+            (
+                "pub(super) fn spawn_update_command(",
+                "spawn_update_command_with_shutdown(",
+            ),
+            (
+                "fn spawn_update_command_with_shutdown(",
+                "spawn_update_command_until(exe_path, log_dir, post_stop_env",
+            ),
+            (
+                "fn spawn_update_command_until(",
+                "update_command(exe_path, log_dir, post_stop_env)",
+            ),
         ] {
             let body = body_of(spawner);
             assert!(
-                body.contains("update_command(exe_path, log_dir, post_stop_env)")
-                    && !body.contains("Command::new"),
-                "`{spawner}` must build its command with `update_command`"
+                body.contains(via) && !body.contains("Command::new"),
+                "`{spawner}` must reach `update_command` through `{via}`"
             );
         }
         let spawn = body_of("pub(super) fn update_command(");
@@ -7605,7 +7620,7 @@ malformed line without numbers
                     !is_probation_crash(1, true, probation_active),
                     "run {run_idx}: port conflict must never be treated as a probation crash"
                 );
-                let action = next_wrapper_action(&mut state, 1, true, None);
+                let action = next_wrapper_action(&mut state, 1, true, None, false);
                 if state.stuck_just_crossed {
                     write_stuck_status_file(
                         &log_dir,
@@ -7689,6 +7704,510 @@ malformed line without numbers
             rollback::begin_probation_at(&state_dir, "0.2.180", &prev_180, &exe, &meta_180)
                 .unwrap();
         }
+    }
+
+    // ── #5228 wrapper SIGTERM/SIGINT vs unexpected child exit 0 tests ──
+
+    #[test]
+    fn test_wrapper_unexpected_exit_0_backs_off_and_relaunches() {
+        let mut state = WrapperState::new();
+        let expected_backoffs = [10u64, 20, 40, 80, 160, 300, 300];
+        for (idx, expected_secs) in expected_backoffs.iter().enumerate() {
+            let action = next_wrapper_action(&mut state, 0, false, None, false);
+            assert_eq!(
+                action,
+                WrapperAction::BackoffAndRelaunch {
+                    secs: *expected_secs
+                },
+                "unexpected child exit 0 #{idx} must back off and relaunch"
+            );
+            assert_eq!(state.consecutive_failures, (idx + 1) as u32);
+            assert_eq!(state.identical_failure_streak, 0);
+            assert!(state.last_failure_signature.is_none());
+            assert!(
+                !is_probation_crash(0, false, true),
+                "unexpected child exit 0 must never trigger probation rollback"
+            );
+            assert_eq!(
+                crash_update_wanted(0, false, false, state.consecutive_failures),
+                None,
+                "unexpected child exit 0 must never trigger crash-loop update"
+            );
+        }
+
+        // Advance to the give-up cap so a tight external SIGTERM loop cannot spin forever.
+        while state.consecutive_failures < WRAPPER_MAX_CONSECUTIVE_FAILURES {
+            let action = next_wrapper_action(&mut state, 0, false, None, false);
+            assert_eq!(
+                action,
+                WrapperAction::BackoffAndRelaunch {
+                    secs: WRAPPER_MAX_BACKOFF_SECS
+                }
+            );
+            assert_eq!(
+                crash_update_wanted(0, false, false, state.consecutive_failures),
+                None
+            );
+        }
+        assert_eq!(state.consecutive_failures, WRAPPER_MAX_CONSECUTIVE_FAILURES);
+
+        // Even if stderr happened to contain "already in use", exit 0 must never
+        // trigger KillAndRetry.
+        let mut pc_state = WrapperState::new();
+        let action = next_wrapper_action(&mut pc_state, 0, true, None, false);
+        assert_eq!(
+            action,
+            WrapperAction::BackoffAndRelaunch {
+                secs: WRAPPER_INITIAL_BACKOFF_SECS
+            }
+        );
+        assert_eq!(pc_state.port_conflict_kills, 0);
+    }
+
+    #[test]
+    fn test_wrapper_terminating_exits_for_any_exit_code() {
+        for exit_code in [
+            0,
+            1,
+            WRAPPER_EXIT_UPDATE_NEEDED,
+            WRAPPER_EXIT_ALREADY_RUNNING,
+            WRAPPER_EXIT_PORT_IN_USE,
+            101,
+        ] {
+            for is_port_conflict in [false, true] {
+                let mut state = WrapperState::new();
+                next_wrapper_action(&mut state, 1, false, None, false);
+                assert_eq!(state.identical_failure_streak, 1);
+
+                let action =
+                    next_wrapper_action(&mut state, exit_code, is_port_conflict, None, true);
+                assert_eq!(
+                    action,
+                    WrapperAction::Exit,
+                    "wrapper_terminating=true must Exit for exit_code={exit_code}, is_port_conflict={is_port_conflict}"
+                );
+                assert_eq!(state.identical_failure_streak, 0);
+                assert!(state.last_failure_signature.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn test_wrapper_unexpected_exit_0_after_healthy_run_resets_backoff() {
+        let mut state = WrapperState::new();
+        for _ in 0..3 {
+            assert!(matches!(
+                next_wrapper_action(&mut state, 0, false, None, false),
+                WrapperAction::BackoffAndRelaunch { .. }
+            ));
+        }
+        assert_eq!(state.consecutive_failures, 3);
+        assert_eq!(state.backoff_secs, 80);
+
+        note_child_runtime(&mut state, WRAPPER_MIN_HEALTHY_RUNTIME_SECS);
+        assert_eq!(state.consecutive_failures, 0);
+        assert_eq!(state.backoff_secs, WRAPPER_INITIAL_BACKOFF_SECS);
+
+        let action = next_wrapper_action(&mut state, 0, false, None, false);
+        assert_eq!(
+            action,
+            WrapperAction::BackoffAndRelaunch {
+                secs: WRAPPER_INITIAL_BACKOFF_SECS
+            }
+        );
+    }
+
+    #[test]
+    fn test_sleep_with_jitter_interruptible_wakes_on_shutdown_flag() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::{Duration, Instant};
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_bg = Arc::clone(&flag);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            flag_bg.store(true, Ordering::Release);
+        });
+
+        let started = Instant::now();
+        let res = sleep_with_jitter_interruptible_with_shutdown(4, None, &flag);
+        let elapsed = started.elapsed();
+        handle.join().unwrap();
+
+        assert!(
+            matches!(res, BackoffInterrupt::Quit),
+            "backoff sleep must return BackoffInterrupt::Quit when shutdown flag is set"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "backoff sleep must wake promptly on shutdown flag (took {elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn test_sleep_interruptible_wakes_on_shutdown_flag() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::{Duration, Instant};
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_bg = Arc::clone(&flag);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            flag_bg.store(true, Ordering::Release);
+        });
+
+        let started = Instant::now();
+        let continued = sleep_interruptible_with_shutdown(Duration::from_secs(3), None, &flag);
+        let elapsed = started.elapsed();
+        handle.join().unwrap();
+
+        assert!(
+            !continued,
+            "sleep_interruptible must return false when shutdown flag is set"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "sleep_interruptible must wake promptly on shutdown flag (took {elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn test_wait_for_network_ready_wakes_on_shutdown_flag() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let wait = |flag: &AtomicBool| {
+            wait_for_network_ready_inner_with_shutdown(
+                tmp.path(),
+                "nonexistent.invalid:1",
+                None,
+                flag,
+            )
+        };
+        assert!(!wait(&AtomicBool::new(true)), "stop requested beforehand");
+
+        let flag = AtomicBool::new(false);
+        let started = Instant::now();
+        let ready = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                flag.store(true, Ordering::Release);
+            });
+            wait(&flag)
+        });
+        assert!(!ready, "a stop during the wait must end it");
+        // Generous: a resolver can be slow to refuse the name. The full wait is 60s.
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the wait must end promptly (took {:?})",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_stop_child_gracefully_sends_sigterm_without_sigkill_for_graceful_child() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ready = tmp.path().join("ready");
+        let term_marker = tmp.path().join("got_term");
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                r#"trap 'touch "{}"; exit 0' TERM; touch "{}"; while :; do sleep 0.05; done"#,
+                term_marker.display(),
+                ready.display(),
+            ))
+            .spawn()
+            .expect("spawn graceful child");
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() {
+            assert!(
+                Instant::now() < wait_deadline,
+                "graceful child never became ready"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let started = Instant::now();
+        stop_child_gracefully(&mut child, tmp.path());
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "graceful child should exit promptly on SIGTERM (took {elapsed:?})"
+        );
+        assert!(
+            term_marker.exists(),
+            "child must receive SIGTERM and run its shutdown handler, not be immediately SIGKILLed"
+        );
+        let status = child.try_wait().expect("try_wait").expect("child reaped");
+        assert_eq!(status.code(), Some(0));
+        assert_eq!(status.signal(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_stop_child_gracefully_escalates_to_sigkill_when_sigterm_ignored() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ready = tmp.path().join("ready");
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                r#"trap '' TERM; touch "{}"; while :; do sleep 0.05; done"#,
+                ready.display(),
+            ))
+            .spawn()
+            .expect("spawn stubborn child");
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() {
+            assert!(
+                Instant::now() < wait_deadline,
+                "stubborn child never became ready"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let started = Instant::now();
+        stop_child_gracefully_with_timeout(&mut child, tmp.path(), Duration::from_millis(300));
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_millis(250) && elapsed < Duration::from_secs(3),
+            "must wait the grace period then escalate to SIGKILL (took {elapsed:?})"
+        );
+        let status = child.try_wait().expect("try_wait").expect("child reaped");
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+
+        let logs: String = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("wrapper"))
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .collect();
+        assert!(
+            logs.contains("sending SIGKILL"),
+            "wrapper log must record SIGKILL escalation, got: {logs:?}"
+        );
+    }
+
+    /// #5228: runs in a child process, so the handlers and the global flag do
+    /// not leak into other tests.
+    #[cfg(unix)]
+    #[test]
+    fn stop_signals_set_the_shutdown_flag_instead_of_killing_the_wrapper() {
+        const CHILD: &str = "FREENET_TEST_WRAPPER_SIGNAL_CHILD";
+        const NAME: &str = "commands::service::tests::stop_signals_set_the_shutdown_flag_instead_of_killing_the_wrapper";
+        if std::env::var_os(CHILD).is_some() {
+            install_wrapper_signal_handlers();
+            for sig in [libc::SIGTERM, libc::SIGINT] {
+                WRAPPER_SHUTDOWN_REQUESTED.store(false, std::sync::atomic::Ordering::Release);
+                // SAFETY: the handler installed above only stores to an atomic.
+                assert_eq!(unsafe { libc::raise(sig) }, 0);
+                assert!(wrapper_shutdown_requested(), "signal {sig} must set it");
+            }
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env(CHILD, "1")
+            .output()
+            .expect("re-run this test in a child process");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{:?}\n{stdout}",
+            out.status
+        );
+    }
+
+    /// #5228: the handler only sets a flag, so a running `freenet update` must
+    /// watch it. Stopping one is not an update failure.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_request_ends_a_running_update_without_counting_a_failure() {
+        use crate::commands::update::{
+            UpdateCounterAction, classify_update_subprocess, update_counter_action,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("freenet");
+        let running = tmp.path().join("freenet.running");
+        // Written by a child, so no other test's fork can hold it open for
+        // writing and make running it fail with ETXTBSY.
+        let wrote = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(r##"printf '#!/bin/sh\n: > "$0.running"\nexec sleep 40\n' > "$1" && chmod +x "$1""##)
+            .arg("sh")
+            .arg(&exe)
+            .status()
+            .unwrap();
+        assert!(wrote.success());
+
+        let flag = AtomicBool::new(false);
+        let started = Instant::now();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !running.exists() && started.elapsed() < Duration::from_secs(15) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                flag.store(true, Ordering::Release);
+            });
+            spawn_update_command_with_shutdown(&exe, tmp.path(), PostStopEnv::Unset, &flag)
+        });
+        assert!(running.exists(), "the fake update never ran: {result:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the update must be stopped, not waited for"
+        );
+        assert_eq!(
+            update_counter_action(classify_update_subprocess(&result)),
+            UpdateCounterAction::NoChange,
+            "{result:?}"
+        );
+    }
+
+    /// #5228: once the wrapper loop has ended by itself the tray stays, but it
+    /// must still answer Quit, a closed tray and a stop signal.
+    #[test]
+    fn the_tray_outlives_the_wrapper_loop_until_quit_or_stop() {
+        use crate::commands::tray::TrayAction;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        use std::time::Duration;
+
+        for how in ["quit", "closed", "signal"] {
+            let (tx, rx) = mpsc::channel();
+            let flag = AtomicBool::new(false);
+            let (done_tx, done_rx) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let flag = &flag;
+                scope.spawn(move || {
+                    hold_tray_until_quit(&rx, flag);
+                    done_tx.send(()).unwrap();
+                });
+                tx.send(TrayAction::Start).unwrap();
+                assert!(
+                    done_rx.recv_timeout(Duration::from_millis(400)).is_err(),
+                    "nothing asked the tray to go away yet ({how})"
+                );
+                match how {
+                    "quit" => tx.send(TrayAction::Quit).unwrap(),
+                    "closed" => drop(tx),
+                    _ => flag.store(true, Ordering::Release),
+                }
+                assert!(
+                    done_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+                    "the tray must go away on {how}"
+                );
+            });
+        }
+    }
+
+    /// #5228: a stop signal that lands while `freenet update` runs must not be
+    /// answered by spawning a replacement wrapper that outlives the stop. The
+    /// executable does not exist, so any spawn attempt returns `false`.
+    #[test]
+    fn respawn_after_update_is_skipped_once_shutdown_is_requested() {
+        use std::sync::atomic::AtomicBool;
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("no-such-freenet");
+        let respawn = |stopping: bool| {
+            super::wrapper::spawn_new_wrapper_with_shutdown(
+                &missing,
+                tmp.path(),
+                &AtomicBool::new(stopping),
+            )
+        };
+        assert!(!respawn(false), "without a stop request it tries to spawn");
+        assert!(
+            respawn(true),
+            "with a stop request it must tell the caller to exit without spawning"
+        );
+    }
+
+    #[test]
+    fn test_wrapper_shutdown_signal_path_records_quic_stop_note_and_gates_post_exit() {
+        let src = include_str!("service/wrapper.rs");
+        let run_wrapper_body = quic_breaker_pin_body(src, "pub(super) fn run_wrapper(");
+        assert!(
+            run_wrapper_body.contains("install_wrapper_signal_handlers()"),
+            "run_wrapper must install Unix SIGTERM/SIGINT handlers (#5228)"
+        );
+
+        let run_wrapper_flat: String = run_wrapper_body.split_whitespace().collect();
+        assert!(
+            run_wrapper_flat.contains("cleanup_tx.send(()).ok();drop(status_tx);result"),
+            "cleanup must be signalled before the tray sees the wrapper thread end"
+        );
+
+        let loop_body = quic_breaker_pin_body(src, "fn run_wrapper_loop(");
+        let flat: String = loop_body
+            .split_whitespace()
+            .collect::<String>()
+            .replace(",)", ")");
+        // The tray outlives the loop only where nothing replaces this process:
+        // exit 43 and giving up. Holding after a respawn (or anywhere before
+        // the thread ends) would keep the single-instance lock from the
+        // replacement wrapper and leave no node running.
+        let hold = "ifletSome((action_rx,_))=tray{\
+                    hold_tray_until_quit(action_rx,&WRAPPER_SHUTDOWN_REQUESTED);}\
+                    returnOk(());}";
+        assert_eq!(flat.matches(hold).count(), 2);
+        assert_eq!(flat.matches("hold_tray_until_quit(").count(), 2);
+        assert!(!run_wrapper_flat.contains("hold_tray_until_quit("));
+        for before in [
+            r#"log_wrapper_event(log_dir,reason);#[cfg(any(target_os="windows",target_os="macos"))]"#,
+            r#"state.consecutive_failures));#[cfg(any(target_os="windows",target_os="macos"))]"#,
+        ] {
+            assert!(
+                flat.contains(&format!("{before}{hold}")),
+                "the tray must be held right after `{before}`"
+            );
+        }
+
+        let note = r#"#[cfg(target_os="macos")]freenet::record_quic_breaker_deliberate_stop(&quic_stop_note,child.id());"#;
+        let stop_at = flat
+            .find("stop_child_gracefully(&mutchild,log_dir);")
+            .expect("run_wrapper_loop must call stop_child_gracefully on wrapper shutdown");
+        assert!(
+            flat[..stop_at].ends_with(note),
+            "macOS QUIC breaker stop note must directly precede stop_child_gracefully"
+        );
+        assert!(
+            flat.contains("letwrapper_terminating=wrapper_shutdown_requested();"),
+            "run_wrapper_loop must sample wrapper_shutdown_requested() after child exit"
+        );
+        assert!(
+            flat.contains("!wrapper_terminating&&is_probation_crash("),
+            "probation crash update must be gated on !wrapper_terminating"
+        );
+        assert!(
+            flat.contains("!wrapper_terminating&&exit_code==WRAPPER_EXIT_UPDATE_NEEDED"),
+            "exit-42 update must be gated on !wrapper_terminating"
+        );
+        assert!(
+            flat.contains("next_wrapper_action(&mutstate,exit_code,is_port_conflict,update_succeeded,wrapper_terminating)"),
+            "next_wrapper_action must receive wrapper_terminating"
+        );
     }
 
     /// #5577: `parse_launchctl_list_pids` extracts live job PIDs from column 1

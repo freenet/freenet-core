@@ -40,9 +40,10 @@ pub const EXIT_CODE_UPDATE_NEEDED: i32 = 42;
 /// 47 [`EXIT_CODE_PORT_IN_USE`].
 ///
 /// It has its own code for two reasons:
-/// - It must restart the node under every supervisor. Exit 0 did not: launchd
-///   and the Windows wrapper read 0 as a deliberate stop and left the node
-///   down. None of the systemd unit, the macOS wrapper script, the in-process
+/// - It must restart the node under every supervisor, with an update path.
+///   Exit 0 did not: launchd reads 0 as a deliberate stop, as the macOS and
+///   Windows wrappers did before #5228, and those wrappers never try an update
+///   after a 0. None of the systemd unit, the macOS wrapper script, the in-process
 ///   wrapper, the Docker or the nix wrapper gives 46 a branch of its own, so it
 ///   takes their generic failure path: restart with backoff. Whether
 ///   `freenet update` runs first depends on the supervisor. The systemd unit's

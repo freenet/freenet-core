@@ -32,7 +32,7 @@ pub enum TrayAction {
 }
 
 /// Status updates from the wrapper loop to the tray icon.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum WrapperStatus {
     /// The freenet node is running normally.
@@ -46,6 +46,46 @@ pub enum WrapperStatus {
     /// Update installed — wrapper will re-exec with the new binary.
     /// The tray loop should exit so the process can terminate.
     UpdatedRestarting,
+}
+
+/// Events delivered into the macOS `tao` event loop from the wrapper status
+/// forwarder thread (#5228).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TrayLoopEvent {
+    /// A status update sent by the wrapper loop.
+    Status(WrapperStatus),
+    /// The wrapper thread exited (dropped `status_tx`) without sending a
+    /// terminal status such as `UpdatedRestarting`: after SIGTERM/SIGINT, or a
+    /// crash-loop rollback that started a replacement wrapper. The tray must
+    /// exit promptly, releasing the single-instance lock. (After exit 43 and
+    /// after giving up, the wrapper thread stays until Quit.)
+    WrapperExited,
+}
+
+/// Forward `WrapperStatus` values from `status_rx` into `emit`.
+///
+/// Stops after forwarding `WrapperStatus::UpdatedRestarting` (the macOS loop
+/// already exits after its 1s status display pause for that variant). If
+/// `status_rx` disconnects before any terminal status arrives, emits
+/// `TrayLoopEvent::WrapperExited` so the event loop wakes and exits cleanly.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn forward_status_updates<F>(
+    status_rx: std::sync::mpsc::Receiver<WrapperStatus>,
+    mut emit: F,
+) where
+    F: FnMut(TrayLoopEvent) -> bool,
+{
+    while let Ok(status) = status_rx.recv() {
+        let is_terminal = matches!(&status, WrapperStatus::UpdatedRestarting);
+        if !emit(TrayLoopEvent::Status(status)) {
+            return;
+        }
+        if is_terminal {
+            return;
+        }
+    }
+    let _ = emit(TrayLoopEvent::WrapperExited);
 }
 
 // ── Menu item IDs and dispatch logic (platform-independent) ──
@@ -296,6 +336,102 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn forward_status_updates_emits_wrapper_exited_when_channel_disconnects() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(WrapperStatus::Running).unwrap();
+        drop(tx);
+
+        let mut events = Vec::new();
+        forward_status_updates(rx, |ev| {
+            events.push(ev);
+            true
+        });
+        assert_eq!(
+            events,
+            vec![
+                TrayLoopEvent::Status(WrapperStatus::Running),
+                TrayLoopEvent::WrapperExited,
+            ]
+        );
+    }
+
+    #[test]
+    fn forward_status_updates_stops_on_updated_restarting_without_wrapper_exited() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(WrapperStatus::Updating).unwrap();
+        tx.send(WrapperStatus::UpdatedRestarting).unwrap();
+        drop(tx);
+
+        let mut events = Vec::new();
+        forward_status_updates(rx, |ev| {
+            events.push(ev);
+            true
+        });
+        assert_eq!(
+            events,
+            vec![
+                TrayLoopEvent::Status(WrapperStatus::Updating),
+                TrayLoopEvent::Status(WrapperStatus::UpdatedRestarting),
+            ]
+        );
+    }
+
+    #[test]
+    fn forward_status_updates_stops_when_sink_rejects_event() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(WrapperStatus::Running).unwrap();
+        tx.send(WrapperStatus::Stopped).unwrap();
+        drop(tx);
+
+        let mut events = Vec::new();
+        forward_status_updates(rx, |ev| {
+            events.push(ev);
+            false
+        });
+        assert_eq!(events, vec![TrayLoopEvent::Status(WrapperStatus::Running)]);
+    }
+
+    #[test]
+    fn platform_event_loops_handle_wrapper_exit_without_terminal_status() {
+        let src = include_str!("tray.rs");
+        // Slice the Windows+macOS `mod platform` block below `mod tests`,
+        // avoiding self-matching inside this test and CRLF-sensitive newlines.
+        let start_anchor = concat!("// ── Windows + macOS ", "implementation");
+        let platform_at = src
+            .find(start_anchor)
+            .expect("Windows+macOS platform section not found");
+        let end_anchor = concat!("// ── Stub for platforms ", "without tray support");
+        let stub_at = src[platform_at..]
+            .find(end_anchor)
+            .map(|off| platform_at + off)
+            .expect("stub platform section not found");
+        let platform_src = &src[platform_at..stub_at];
+
+        let flat: String = platform_src
+            .lines()
+            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+            .collect::<String>()
+            .split_whitespace()
+            .collect();
+
+        assert!(
+            flat.contains("Err(std_mpsc::TryRecvError::Disconnected)=>{break;}"),
+            "Windows tray loop must break when status_rx disconnects (#5228)"
+        );
+        assert!(
+            flat.contains("forward_status_updates(status_rx,|ev|proxy.send_event(ev).is_ok());"),
+            "macOS tray loop must use forward_status_updates (#5228)"
+        );
+        assert!(
+            flat.contains(
+                "TrayLoopEvent::WrapperExited=>{cleanup_done_rx.recv().ok();\
+                 *control_flow=ControlFlow::Exit;}"
+            ),
+            "macOS tray loop must exit on TrayLoopEvent::WrapperExited (#5228)"
+        );
+    }
 }
 
 // ── Windows + macOS implementation ──────────────────────────────────
@@ -509,11 +645,20 @@ mod platform {
                 }
             }
 
-            if let Ok(status) = status_rx.try_recv() {
-                let is_terminal = state.apply_status(&status);
-                if is_terminal {
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                    action_tx.send(TrayAction::Quit).ok();
+            match status_rx.try_recv() {
+                Ok(status) => {
+                    let is_terminal = state.apply_status(&status);
+                    if is_terminal {
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        action_tx.send(TrayAction::Quit).ok();
+                        break;
+                    }
+                }
+                Err(std_mpsc::TryRecvError::Empty) => {}
+                Err(std_mpsc::TryRecvError::Disconnected) => {
+                    // The wrapper thread is gone, e.g. after a crash-loop
+                    // rollback started a replacement wrapper, which needs the
+                    // single-instance lock this process holds (#5228).
                     break;
                 }
             }
@@ -550,22 +695,16 @@ mod platform {
         use tao::event_loop::{ControlFlow, EventLoopBuilder};
 
         let started = Instant::now();
-        let event_loop = EventLoopBuilder::<WrapperStatus>::with_user_event().build();
+        let event_loop = EventLoopBuilder::<TrayLoopEvent>::with_user_event().build();
         let proxy = event_loop.create_proxy();
 
         // Forward status updates into the tao event loop so they're
         // delivered on the main thread (AppKit forbids mutating
-        // NSMenuItem off-main).
+        // NSMenuItem off-main). If the wrapper thread exits without a
+        // terminal status (e.g. SIGTERM/SIGINT, crash-loop rollback),
+        // forward `WrapperExited` so the AppKit loop wakes and exits (#5228).
         std::thread::spawn(move || {
-            while let Ok(status) = status_rx.recv() {
-                let is_terminal = matches!(&status, WrapperStatus::UpdatedRestarting);
-                if proxy.send_event(status).is_err() {
-                    break;
-                }
-                if is_terminal {
-                    break;
-                }
-            }
+            forward_status_updates(status_rx, |ev| proxy.send_event(ev).is_ok());
         });
 
         let menu_rx = MenuEvent::receiver();
@@ -687,14 +826,26 @@ mod platform {
             }
 
             // Apply status updates forwarded from the wrapper thread.
-            if let Event::UserEvent(status) = event {
-                let is_terminal = state.apply_status(&status);
-                if is_terminal {
-                    std::thread::sleep(Duration::from_secs(1));
-                    action_tx.send(TrayAction::Quit).ok();
-                    // Same rationale as the Quit handler above.
-                    cleanup_done_rx.recv().ok();
-                    *control_flow = ControlFlow::Exit;
+            if let Event::UserEvent(user_event) = event {
+                match user_event {
+                    TrayLoopEvent::Status(status) => {
+                        let is_terminal = state.apply_status(&status);
+                        if is_terminal {
+                            std::thread::sleep(Duration::from_secs(1));
+                            action_tx.send(TrayAction::Quit).ok();
+                            // Same rationale as the Quit handler above.
+                            cleanup_done_rx.recv().ok();
+                            *control_flow = ControlFlow::Exit;
+                        }
+                    }
+                    TrayLoopEvent::WrapperExited => {
+                        // Wrapper thread already finished cleanup and dropped
+                        // `status_tx`. Wait on `cleanup_done_rx` (already
+                        // signaled on normal exit, or disconnected on panic)
+                        // and exit promptly without the 1s display pause (#5228).
+                        cleanup_done_rx.recv().ok();
+                        *control_flow = ControlFlow::Exit;
+                    }
                 }
             }
         });

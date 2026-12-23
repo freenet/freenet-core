@@ -179,6 +179,10 @@ PORT_CONFLICT_KILLS=0
 EXIT_43_REAP_ATTEMPTS=0
 MAX_PORT_CONFLICT_KILLS=3  # Give up after this many kill attempts
 WRAPPER_CHILD_PID=""
+WRAPPER_SLEEP_PID=""
+# Set when THIS wrapper receives TERM/INT, so an intentional stop (launchctl
+# stop / reboot / Ctrl-C) can be told from a SIGTERM sent only to the node.
+# Both make the node exit 0 (#5227), but only the first ends the wrapper (#5228).
 STOP_REQUESTED=0
 # Grace period (seconds) after SIGTERM before escalating to SIGKILL when reaping
 # an init-adopted orphan node (#5577). Matches linux.rs TimeoutStopSec=45 and
@@ -551,20 +555,44 @@ reap_orphan_nodes() {{
     return 0
 }}
 
-# Sleep $BACKOFF with +/-20% jitter; a TERM interrupts the wait.
-sleep_backoff_jittered() {{
-    sleep "$((BACKOFF * (80 + RANDOM % 41) / 100))" &
-    wait $!
+# Leave cleanly if a stop was requested (#5228, #5577).
+exit_if_terminating() {{
+    if [ "$STOP_REQUESTED" -eq 1 ]; then
+        [ -n "$WRAPPER_SLEEP_PID" ] && kill -TERM "$WRAPPER_SLEEP_PID" 2>/dev/null
+        log_event "Normal shutdown"
+        exit 0
+    fi
 }}
 
-# Forward a SIGTERM (sent by launchd on stop / restart) to the node so it can
-# run its graceful drain, and set STOP_REQUESTED so any in-progress orphan
-# reap or wrapper loop exits cleanly instead of relaunching a new child (#5577).
+# Sleep in the background so forward_term can end the wait at once instead of
+# hanging until launchd's ExitTimeOut SIGKILLs us (#5228).
+sleep_interruptible() {{
+    exit_if_terminating
+    sleep "$1" &
+    WRAPPER_SLEEP_PID=$!
+    # Skip the wait if a stop arrived before the PID was recorded.
+    [ "$STOP_REQUESTED" -eq 1 ] || wait "$WRAPPER_SLEEP_PID" 2>/dev/null || true
+    exit_if_terminating
+    WRAPPER_SLEEP_PID=""
+}}
+
+# Sleep $BACKOFF with +/-20% jitter; a stop interrupts the wait.
+sleep_backoff_jittered() {{
+    sleep_interruptible "$((BACKOFF * (80 + RANDOM % 41) / 100))"
+}}
+
+# Forward a SIGTERM/SIGINT (sent by launchd on stop / restart, or interactive
+# interrupt) to the node so it can run its graceful drain, and wake any active
+# backoff sleep. STOP_REQUESTED makes an in-progress orphan reap or the wrapper
+# loop exit cleanly instead of launching another node (#5228, #5577). Harmless
+# if launchd already group-signals: the child just receives a (deduplicated)
+# TERM either way.
 forward_term() {{
     STOP_REQUESTED=1
     [ -n "$WRAPPER_CHILD_PID" ] && kill -TERM "$WRAPPER_CHILD_PID" 2>/dev/null || true
+    [ -n "$WRAPPER_SLEEP_PID" ] && kill -TERM "$WRAPPER_SLEEP_PID" 2>/dev/null || true
 }}
-trap forward_term TERM
+trap forward_term TERM INT
 
 # Kill any stale freenet network processes before starting.
 # This handles the case where a previous launch daemon restart left a child
@@ -572,22 +600,14 @@ trap forward_term TERM
 # Only targets PPID==1 orphans verified by executable basename, scoped to the current user.
 if reap_orphan_nodes; then
     log_event "Reaped orphaned freenet network process(es) on startup"
-    sleep 2
+    sleep_interruptible 2
 fi
-if [ "$STOP_REQUESTED" -eq 1 ]; then
-    log_event "Stop requested during startup cleanup, exiting cleanly"
-    exit 0
-fi
+exit_if_terminating
 
 while true; do
-    if [ "$STOP_REQUESTED" -eq 1 ]; then
-        log_event "Stop requested via SIGTERM, exiting cleanly"
-        exit 0
-    fi
-    # Launch in the background so we know our own child's PID. This lets the
-    # exit-43 self-heal path avoid mistaking our just-exited child for a
-    # stale orphan still holding the port, and lets the TERM trap above forward
-    # launchd's stop signal to the node for a graceful drain.
+    exit_if_terminating
+    # Launch in the background so we know our own child's PID, which lets the
+    # TERM/INT trap above forward stop signals to the node for a graceful drain.
     CHILD_START=$(date +%s)
     "{binary}" network 2>"$HOME/Library/Logs/freenet/freenet.error.log.last" &
     WRAPPER_CHILD_PID=$!
@@ -597,7 +617,7 @@ while true; do
         /bin/sleep 1
         kill -TERM "$WRAPPER_CHILD_PID" 2>/dev/null || true
     fi
-    # `wait` is interrupted by the trapped TERM; re-wait so we collect the
+    # `wait` is interrupted by the trapped TERM/INT; re-wait so we collect the
     # child's real exit status after it finishes draining.
     wait $WRAPPER_CHILD_PID
     EXIT_CODE=$?
@@ -606,14 +626,15 @@ while true; do
         EXIT_CODE=$?
     done
     WRAPPER_CHILD_PID=""
-    if [ "$STOP_REQUESTED" -eq 1 ]; then
-        log_event "Stop requested via SIGTERM, exiting cleanly"
-        exit 0
-    fi
+
+    # If the wrapper itself received TERM/INT, stop cleanly right here without
+    # running freenet update, reaping orphans, counting failures, or relaunching
+    # regardless of what exit code the child returned while draining (#5228).
+    exit_if_terminating
+
     # How long the child ran this cycle. A long healthy run before a later
-    # non-zero exit clears the consecutive-failure streak and backoff (see
-    # give_up_if_failing / MIN_HEALTHY_RUNTIME) so only a tight crash loop
-    # trips the cap.
+    # unexpected exit clears the consecutive-failure streak and backoff (see
+    # give_up_if_failing / MIN_HEALTHY_RUNTIME) so only a tight loop trips the cap.
     CHILD_RUNTIME=$(( $(date +%s) - CHILD_START ))
     if [ "$CHILD_RUNTIME" -ge "$MIN_HEALTHY_RUNTIME" ]; then
         CONSECUTIVE_FAILURES=0
@@ -629,13 +650,15 @@ while true; do
         # probationary version.
         if run_update; then
             log_event "Update successful, restarting..."
+            exit_if_terminating
             CONSECUTIVE_FAILURES=0
             PORT_CONFLICT_KILLS=0
             EXIT_43_REAP_ATTEMPTS=0
             BACKOFF=10
-            sleep 2
+            sleep_interruptible 2
         else
             UPDATE_RC=$?
+            exit_if_terminating
             if [ "$UPDATE_RC" -eq {already_up_to_date} ]; then
                 if [ "$CHILD_RUNTIME" -ge "$MIN_FAST_CRASH_RUNTIME" ]; then
                     # Benign no-op after a healthy run: `freenet update` exited
@@ -646,7 +669,7 @@ while true; do
                     PORT_CONFLICT_KILLS=0
                     EXIT_43_REAP_ATTEMPTS=0
                     BACKOFF=10
-                    sleep 2
+                    sleep_interruptible 2
                     continue
                 fi
                 CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
@@ -657,7 +680,7 @@ while true; do
                 give_up_if_failing
                 log_event "Update failed (attempt $CONSECUTIVE_FAILURES), backing off $BACKOFF seconds..."
             fi
-            sleep $BACKOFF
+            sleep_interruptible "$BACKOFF"
             BACKOFF=$((BACKOFF * 2))
             [ $BACKOFF -gt $MAX_BACKOFF ] && BACKOFF=$MAX_BACKOFF
         fi
@@ -671,14 +694,12 @@ while true; do
         if [ "$EXIT_43_REAP_ATTEMPTS" -lt "$MAX_PORT_CONFLICT_KILLS" ]; then
             reap_orphan_nodes
             REAP_RC=$?
-            if [ "$REAP_RC" -eq 3 ] || [ "$STOP_REQUESTED" -eq 1 ]; then
-                log_event "Stop requested during exit-43 orphan reap, exiting cleanly"
-                exit 0
-            elif [ "$REAP_RC" -eq 0 ]; then
+            exit_if_terminating
+            if [ "$REAP_RC" -eq 0 ]; then
                 EXIT_43_REAP_ATTEMPTS=$((EXIT_43_REAP_ATTEMPTS + 1))
                 log_event "Reaped orphaned freenet node holding the port on exit 43 (attempt $EXIT_43_REAP_ATTEMPTS/$MAX_PORT_CONFLICT_KILLS), relaunching"
                 [ "$CONSECUTIVE_FAILURES" -eq 0 ] && BACKOFF=10
-                sleep 2
+                sleep_interruptible 2
                 continue
             elif [ "$REAP_RC" -eq 2 ]; then
                 CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
@@ -709,12 +730,22 @@ while true; do
         give_up_if_failing
         PORT_CONFLICT_KILLS=0
         log_event "Dashboard port is already in use by another process (exit $EXIT_CODE); stop that process or configure --ws-api-port. Backing off $BACKOFF seconds..."
-        sleep $BACKOFF
+        sleep_interruptible "$BACKOFF"
         BACKOFF=$((BACKOFF * 2))
         [ $BACKOFF -gt $MAX_BACKOFF ] && BACKOFF=$MAX_BACKOFF
     elif [ $EXIT_CODE -eq 0 ]; then
-        log_event "Normal shutdown"
-        exit 0
+        # Reaching this branch means STOP_REQUESTED is 0 (exit_if_terminating
+        # already handled intentional wrapper shutdown above): the node child
+        # exited 0 on its own (e.g. an external `kill -TERM <node-pid>`).
+        # Relaunch with exponential backoff and the give-up cap, without running
+        # `freenet update`, charging probation, or reaping orphans (#5228).
+        CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
+        give_up_if_failing
+        PORT_CONFLICT_KILLS=0
+        log_event "Node exited cleanly (exit 0) without wrapper shutdown signal (attempt $CONSECUTIVE_FAILURES); restarting after ${{BACKOFF}}s backoff..."
+        sleep_interruptible "$BACKOFF"
+        BACKOFF=$((BACKOFF * 2))
+        [ $BACKOFF -gt $MAX_BACKOFF ] && BACKOFF=$MAX_BACKOFF
     else
         IS_PORT_CONFLICT=0
         # Check if this looks like a port-already-in-use failure.
@@ -724,11 +755,7 @@ while true; do
             if [ $PORT_CONFLICT_KILLS -le $MAX_PORT_CONFLICT_KILLS ]; then
                 log_event "Port conflict detected (attempt $PORT_CONFLICT_KILLS/$MAX_PORT_CONFLICT_KILLS) — reaping orphaned freenet process and retrying..."
                 reap_orphan_nodes || true
-                if [ "$STOP_REQUESTED" -eq 1 ]; then
-                    log_event "Stop requested during port-conflict orphan reap, exiting cleanly"
-                    exit 0
-                fi
-                sleep 2
+                sleep_interruptible 2
                 # Preserve exponential backoff across 4-exit port-conflict cycles
                 # once CONSECUTIVE_FAILURES > 0 (#6877).
                 [ "$CONSECUTIVE_FAILURES" -eq 0 ] && BACKOFF=10
@@ -746,13 +773,15 @@ while true; do
             # restart immediately; any other status => fall through to backoff.
             if run_update; then
                 log_event "Post-crash update/rollback applied (exit $EXIT_CODE); restarting..."
+                exit_if_terminating
                 CONSECUTIVE_FAILURES=0
                 PORT_CONFLICT_KILLS=0
                 EXIT_43_REAP_ATTEMPTS=0
                 BACKOFF=10
-                sleep 2
+                sleep_interruptible 2
                 continue
             fi
+            exit_if_terminating
         fi
         CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
         give_up_if_failing
@@ -767,19 +796,21 @@ while true; do
                 3|6|12|24|48)
                     log_event "$CONSECUTIVE_FAILURES consecutive port-conflict failures; checking for an update before backing off..."
                     if run_update ""; then
+                        exit_if_terminating
                         log_event "Update installed during port-conflict loop; restarting..."
                         CONSECUTIVE_FAILURES=0
                         PORT_CONFLICT_KILLS=0
                         EXIT_43_REAP_ATTEMPTS=0
                         BACKOFF=10
-                        sleep 2
+                        sleep_interruptible 2
                         continue
                     fi
+                    exit_if_terminating
                     ;;
             esac
         fi
         log_event "Exited with code $EXIT_CODE, restarting after backoff..."
-        sleep $BACKOFF
+        sleep_interruptible "$BACKOFF"
         BACKOFF=$((BACKOFF * 2))
         [ $BACKOFF -gt $MAX_BACKOFF ] && BACKOFF=$MAX_BACKOFF
     fi
@@ -1527,6 +1558,58 @@ mod tests {
         fn events(&self) -> String {
             std::fs::read_to_string(&self.events_log).unwrap_or_default()
         }
+
+        fn spawn_with_options(
+            &self,
+            use_real_sleep: bool,
+            extra_env: &[(&str, &std::path::Path)],
+        ) -> std::process::Child {
+            let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+            if use_real_sleep {
+                std::fs::remove_file(self.bin_dir.join("sleep")).ok();
+            }
+            let test_path = format!("{}:{sys_path}", self.bin_dir.display());
+            let syntax = std::process::Command::new("bash")
+                .arg("-n")
+                .arg(&self.wrapper_path)
+                .status()
+                .expect("bash -n");
+            assert!(syntax.success(), "generated wrapper script failed bash -n");
+
+            let mut cmd = std::process::Command::new("bash");
+            cmd.arg(&self.wrapper_path)
+                .env("HOME", &self.home)
+                .env("PATH", test_path)
+                .env("TMPDIR", self._tmp.path())
+                .env("TEST_CLOCK_FILE", &self.clock_file)
+                .env("TEST_SLEEPS_LOG", &self.sleeps_log)
+                .env("TEST_EVENTS_LOG", &self.events_log)
+                .env("TEST_RUNS_LOG", &self.runs_log)
+                .env("TEST_UPDATES_LOG", &self.updates_log)
+                .env_remove("BASH_ENV")
+                .env_remove(super::super::super::auto_update::SYSTEMD_FAST_CRASH_ENV_VAR);
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            // A shell cannot trap a signal that was ignored when it started, so
+            // a test runner launched with SIGINT ignored (e.g. from a shell
+            // background job over ssh) would make the wrapper deaf to SIGINT.
+            // launchd starts jobs with default dispositions; do the same here.
+            // SAFETY: `signal` is async-signal-safe, and the closure touches no
+            // other state between fork and exec.
+            unsafe {
+                use std::os::unix::process::CommandExt;
+                cmd.pre_exec(|| {
+                    for sig in [libc::SIGINT, libc::SIGTERM] {
+                        if libc::signal(sig, libc::SIG_DFL) == libc::SIG_ERR {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            cmd.spawn().expect("spawn wrapper script")
+        }
     }
 
     #[test]
@@ -1658,7 +1741,7 @@ mod tests {
             "#!/bin/sh\n\
              if [ \"$1\" = network ]; then\n\
                  count=$(wc -l < \"$TEST_RUNS_LOG\" 2>/dev/null || echo 0)\n\
-                 if [ \"$count\" -ge 52 ]; then exit 0; fi\n\
+                 if [ \"$count\" -ge 52 ]; then kill -TERM $PPID; exit 0; fi\n\
                  echo run >> \"$TEST_RUNS_LOG\"\n\
                  exit 42\n\
              elif [ \"$1\" = update ]; then\n\
@@ -1702,7 +1785,7 @@ mod tests {
              if [ \"$1\" = network ]; then\n\
                  count=$(wc -l < \"$TEST_RUNS_LOG\" 2>/dev/null || echo 0)\n\
                  echo run >> \"$TEST_RUNS_LOG\"\n\
-                 if [ \"$count\" -eq 0 ]; then exit 45; else exit 0; fi\n\
+                 if [ \"$count\" -eq 0 ]; then exit 45; else kill -TERM $PPID; exit 0; fi\n\
              elif [ \"$1\" = update ]; then\n\
                  echo \"post_stop=${{{post_var}:-unset}}\" >> \"$TEST_UPDATES_LOG\"\n\
                  exit 0\n\
@@ -2006,7 +2089,6 @@ mod tests {
         let harness = format!(
             r#"#!/bin/sh
 HOME="{home}"
-WRAPPER_CHILD_PID=999999
 log_event() {{ :; }}
 sleep() {{ :; }}
 kill() {{
@@ -2036,6 +2118,7 @@ kill() {{
   esac
 }}
 {helpers}
+WRAPPER_CHILD_PID=999999
 reap_orphan_nodes
 echo "RC=$?"
 "#,
@@ -2261,7 +2344,7 @@ esac
                          echo 'Error: Address already in use (os error 48)' >&2\n\
                          exit 1\n\
                      fi\n\
-                     exit 0\n\
+                     kill -TERM $PPID; exit 0\n\
                  fi\n\
                  echo 'Error: Address already in use (os error 48)' >&2\n\
                  exit 1\n\
@@ -2348,7 +2431,7 @@ esac
                      echo 'thread main panicked at boom' >&2\n\
                      exit 7\n\
                  fi\n\
-                 exit 0\n\
+                 kill -TERM $PPID; exit 0\n\
              elif [ \"$1\" = update ]; then\n\
                  echo \"present=${{{post_var}+1}}:val=${{{post_var}-unset}}\" >> \"$TEST_UPDATES_LOG\"\n\
                  exit {already_up_to_date}\n\
@@ -2413,6 +2496,7 @@ esac
 #!/bin/sh\n\
 if [ \"$1\" = network ]; then\n\
     echo v0.2.180 >> \"$TEST_RUNS_LOG\"\n\
+    kill -TERM $PPID\n\
     exit 0\n\
 fi\n\
 exit 0\n\
@@ -2509,6 +2593,345 @@ EOF\n\
         );
         assert_eq!(std::fs::read(&binary_path).unwrap(), v178_bytes);
     }
+    #[cfg(unix)]
+    fn wait_for_pid_lines(path: &std::path::Path, expected_len: usize) -> Vec<u32> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let pids: Vec<u32> = std::fs::read_to_string(path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.trim().parse::<u32>().ok())
+                .collect();
+            if pids.len() >= expected_len {
+                return pids;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {expected_len} pid(s) in {}: saw {pids:?}",
+                path.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_child_exit_timeout(
+        child: &mut std::process::Child,
+        timeout: std::time::Duration,
+    ) -> std::process::ExitStatus {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                return status;
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().ok();
+                child.wait().ok();
+                panic!("wrapper process did not exit within {timeout:?}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
+    #[cfg(unix)]
+    fn pid_is_alive(pid: u32) -> bool {
+        let Ok(raw) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        if raw <= 1 {
+            return false;
+        }
+        // SAFETY: signal 0 checks whether `raw` exists and is signalable without delivering a signal.
+        unsafe { libc::kill(raw, 0) == 0 }
+    }
+
+    /// Regression for #5228: when the child exits 0 without the wrapper itself
+    /// receiving SIGTERM/SIGINT (e.g. an external `pkill -f "freenet network"`),
+    /// the macOS launchd wrapper must NOT exit 0 on the first cycle; it must
+    /// relaunch with exponential backoff, never run `freenet update`, and give
+    /// up cleanly at MAX_CONSECUTIVE_FAILURES=50.
+    #[test]
+    #[cfg(unix)]
+    fn macos_wrapper_relaunches_on_unexpected_child_exit_0_with_backoff_and_cap_5228() {
+        let fake = "#!/bin/sh\n\
+             if [ \"$1\" = network ]; then\n\
+                 echo run >> \"$TEST_RUNS_LOG\"\n\
+                 exit 0\n\
+             elif [ \"$1\" = update ]; then\n\
+                 echo update >> \"$TEST_UPDATES_LOG\"\n\
+                 exit 0\n\
+             fi\n\
+             exit 0\n";
+        let h = WrapperHarness::new(fake, 5);
+        let status = h.run();
+        assert!(
+            status.success(),
+            "wrapper must exit 0 on give-up so launchd does not respawn"
+        );
+        assert_eq!(
+            h.run_lines().len(),
+            50,
+            "unexpected child exit 0 must relaunch up to MAX_CONSECUTIVE_FAILURES=50"
+        );
+        assert!(
+            h.update_lines().is_empty(),
+            "unexpected child exit 0 must never invoke freenet update"
+        );
+        let sleeps = h.sleeps();
+        assert_eq!(
+            sleeps.len(),
+            49,
+            "50th unexpected exit 0 gives up before sleeping, yielding 49 backoff sleeps: {sleeps:?}"
+        );
+        assert_eq!(
+            &sleeps[..6],
+            &[10, 20, 40, 80, 160, 300],
+            "unexpected child exit 0 must back off exponentially up to 300s: {sleeps:?}"
+        );
+        assert!(
+            !sleeps.contains(&2),
+            "unexpected child exit 0 must not enter the 2s orphan-reap retry branch: {sleeps:?}"
+        );
+        let events = h.events();
+        assert!(
+            events.contains("Giving up after 50 consecutive failures"),
+            "wrapper must log give-up event: {events}"
+        );
+    }
+
+    /// Regression for #5228: sending SIGTERM only to the node child causes it to
+    /// exit 0, and the wrapper MUST relaunch a second child (no update); sending
+    /// SIGTERM to the wrapper itself MUST forward SIGTERM to child #2, wait for
+    /// it to exit, leave no orphan, and exit 0 cleanly.
+    #[test]
+    #[cfg(unix)]
+    fn macos_wrapper_child_only_sigterm_relaunches_while_wrapper_sigterm_exits_cleanly_5228() {
+        let fake = "#!/bin/sh\n\
+             if [ \"$1\" = network ]; then\n\
+                 SLEEP_PID=\"\"\n\
+                 on_term() {\n\
+                     echo \"term:$$\" >> \"$TEST_RUNS_LOG\"\n\
+                     [ -n \"$SLEEP_PID\" ] && kill \"$SLEEP_PID\" 2>/dev/null || true\n\
+                     exit 0\n\
+                 }\n\
+                 trap on_term TERM\n\
+                 echo \"$$\" >> \"$TEST_PIDS_LOG\"\n\
+                 /bin/sleep 30 &\n\
+                 SLEEP_PID=$!\n\
+                 wait \"$SLEEP_PID\"\n\
+                 exit 0\n\
+             elif [ \"$1\" = update ]; then\n\
+                 echo update >> \"$TEST_UPDATES_LOG\"\n\
+                 exit 0\n\
+             fi\n\
+             exit 0\n";
+        let h = WrapperHarness::new(fake, 5);
+        let pids_log = h._tmp.path().join("pids.log");
+        let mut wrapper = h.spawn_with_options(false, &[("TEST_PIDS_LOG", &pids_log)]);
+
+        // Step 1: SIGTERM child #1 only -> wrapper must relaunch child #2.
+        let pids1 = wait_for_pid_lines(&pids_log, 1);
+        let child1_pid = pids1[0];
+        assert!(
+            super::super::purge::send_unix_signal(child1_pid, libc::SIGTERM),
+            "must signal child #1"
+        );
+
+        let pids2 = wait_for_pid_lines(&pids_log, 2);
+        let child2_pid = pids2[1];
+        assert_ne!(
+            child1_pid, child2_pid,
+            "wrapper must spawn a fresh child #2"
+        );
+        assert!(
+            h.update_lines().is_empty(),
+            "child-only SIGTERM must not invoke freenet update"
+        );
+
+        // Step 2: SIGTERM the wrapper itself -> forwards SIGTERM to child #2 and exits 0 cleanly.
+        assert!(
+            super::super::purge::send_unix_signal(wrapper.id(), libc::SIGTERM),
+            "must signal wrapper"
+        );
+        let status = wait_for_child_exit_timeout(&mut wrapper, std::time::Duration::from_secs(10));
+        assert!(
+            status.success(),
+            "wrapper must exit 0 on SIGTERM: {status:?}"
+        );
+        assert!(
+            !pid_is_alive(child2_pid),
+            "child #2 (pid {child2_pid}) must be stopped, not orphaned"
+        );
+        assert_eq!(
+            wait_for_pid_lines(&pids_log, 2).len(),
+            2,
+            "wrapper must not spawn a 3rd child after receiving SIGTERM"
+        );
+        assert!(
+            h.events().contains("Normal shutdown"),
+            "wrapper must log Normal shutdown: {}",
+            h.events()
+        );
+    }
+
+    /// Regression for #5228: if SIGTERM arrives at the wrapper while the child
+    /// exits 42 (update needed), the wrapper must NOT run `freenet update` or
+    /// relaunch; it must exit 0 cleanly.
+    #[test]
+    #[cfg(unix)]
+    fn macos_wrapper_sigterm_during_exit_42_does_not_update_or_relaunch_5228() {
+        let fake = "#!/bin/sh\n\
+             if [ \"$1\" = network ]; then\n\
+                 SLEEP_PID=\"\"\n\
+                 on_term() {\n\
+                     [ -n \"$SLEEP_PID\" ] && kill \"$SLEEP_PID\" 2>/dev/null || true\n\
+                     exit 42\n\
+                 }\n\
+                 trap on_term TERM\n\
+                 echo \"$$\" >> \"$TEST_PIDS_LOG\"\n\
+                 /bin/sleep 30 &\n\
+                 SLEEP_PID=$!\n\
+                 wait \"$SLEEP_PID\"\n\
+                 exit 42\n\
+             elif [ \"$1\" = update ]; then\n\
+                 echo update >> \"$TEST_UPDATES_LOG\"\n\
+                 exit 0\n\
+             fi\n\
+             exit 0\n";
+        let h = WrapperHarness::new(fake, 5);
+        let pids_log = h._tmp.path().join("pids.log");
+        let mut wrapper = h.spawn_with_options(false, &[("TEST_PIDS_LOG", &pids_log)]);
+
+        let _ = wait_for_pid_lines(&pids_log, 1);
+        assert!(super::super::purge::send_unix_signal(
+            wrapper.id(),
+            libc::SIGTERM
+        ));
+        let status = wait_for_child_exit_timeout(&mut wrapper, std::time::Duration::from_secs(10));
+        assert!(
+            status.success(),
+            "wrapper must exit 0 on SIGTERM: {status:?}"
+        );
+        assert!(
+            h.update_lines().is_empty(),
+            "wrapper must NOT run freenet update when stopping on SIGTERM"
+        );
+        assert_eq!(
+            wait_for_pid_lines(&pids_log, 1).len(),
+            1,
+            "wrapper must NOT relaunch after SIGTERM"
+        );
+        assert!(
+            h.events().contains("Normal shutdown"),
+            "wrapper must log Normal shutdown: {}",
+            h.events()
+        );
+    }
+
+    /// Regression for #5228: SIGTERM arriving while the wrapper is in backoff
+    /// sleep must wake promptly and exit 0 without waiting for the full sleep or
+    /// spawning another child.
+    #[test]
+    #[cfg(unix)]
+    fn macos_wrapper_sigterm_during_backoff_sleep_exits_promptly_5228() {
+        let fake = "#!/bin/sh\n\
+             if [ \"$1\" = network ]; then\n\
+                 echo \"$$\" >> \"$TEST_PIDS_LOG\"\n\
+                 exit 0\n\
+             fi\n\
+             exit 0\n";
+        let h = WrapperHarness::new(fake, 5);
+        let pids_log = h._tmp.path().join("pids.log");
+        let mut wrapper = h.spawn_with_options(true, &[("TEST_PIDS_LOG", &pids_log)]);
+
+        let _ = wait_for_pid_lines(&pids_log, 1);
+        // Wait briefly so the wrapper enters its 10s backoff sleep.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            wrapper.try_wait().expect("try_wait").is_none(),
+            "wrapper must still be alive in backoff sleep after unexpected child exit 0"
+        );
+
+        let started = std::time::Instant::now();
+        assert!(super::super::purge::send_unix_signal(
+            wrapper.id(),
+            libc::SIGTERM
+        ));
+        let status = wait_for_child_exit_timeout(&mut wrapper, std::time::Duration::from_secs(4));
+        assert!(
+            status.success(),
+            "wrapper must exit 0 on SIGTERM: {status:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "SIGTERM during 10s backoff sleep must exit promptly, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            wait_for_pid_lines(&pids_log, 1).len(),
+            1,
+            "wrapper must not spawn child #2 after SIGTERM during backoff"
+        );
+        assert!(
+            h.events().contains("Normal shutdown"),
+            "wrapper must log Normal shutdown: {}",
+            h.events()
+        );
+    }
+
+    /// Regression for #5228: SIGINT sent to the wrapper must also trigger a
+    /// clean shutdown (forwarding SIGTERM to the child, waiting for it, leaving
+    /// no orphan, and exiting 0).
+    #[test]
+    #[cfg(unix)]
+    fn macos_wrapper_sigint_stops_cleanly_without_orphan_5228() {
+        let fake = "#!/bin/sh\n\
+             if [ \"$1\" = network ]; then\n\
+                 SLEEP_PID=\"\"\n\
+                 on_term() {\n\
+                     echo \"term:$$\" >> \"$TEST_RUNS_LOG\"\n\
+                     [ -n \"$SLEEP_PID\" ] && kill \"$SLEEP_PID\" 2>/dev/null || true\n\
+                     exit 0\n\
+                 }\n\
+                 trap on_term TERM\n\
+                 trap '' INT\n\
+                 echo \"$$\" >> \"$TEST_PIDS_LOG\"\n\
+                 /bin/sleep 30 &\n\
+                 SLEEP_PID=$!\n\
+                 wait \"$SLEEP_PID\"\n\
+                 exit 0\n\
+             fi\n\
+             exit 0\n";
+        let h = WrapperHarness::new(fake, 5);
+        let pids_log = h._tmp.path().join("pids.log");
+        let mut wrapper = h.spawn_with_options(false, &[("TEST_PIDS_LOG", &pids_log)]);
+
+        let pids = wait_for_pid_lines(&pids_log, 1);
+        let child_pid = pids[0];
+        assert!(super::super::purge::send_unix_signal(
+            wrapper.id(),
+            libc::SIGINT
+        ));
+        let status = wait_for_child_exit_timeout(&mut wrapper, std::time::Duration::from_secs(10));
+        assert!(
+            status.success(),
+            "wrapper must exit 0 on SIGINT: {status:?}"
+        );
+        assert!(
+            !pid_is_alive(child_pid),
+            "child (pid {child_pid}) must be stopped, not orphaned"
+        );
+        assert_eq!(
+            h.run_lines(),
+            vec![format!("term:{child_pid}")],
+            "wrapper SIGINT handler must forward SIGTERM to the child"
+        );
+        assert!(
+            h.events().contains("Normal shutdown"),
+            "wrapper must log Normal shutdown: {}",
+            h.events()
+        );
+    }
 
     /// #5577 / #3967: macOS wrapper exit-43 must unify onto version-blind
     /// `reap_orphan_nodes` with a `launchctl list` direct-LaunchAgent guard,
@@ -2586,6 +3009,8 @@ elif [ "$1" = "network" ]; then
     if [ ! -f "{state}/dead.5001" ]; then
         exit 43
     fi
+    # The relaunched node came up: stop the wrapper to end the scenario.
+    kill -TERM "$PPID"
     exit 0
 elif [ "$1" = "update" ]; then
     echo update >> "$TEST_UPDATES_LOG"

@@ -4158,10 +4158,11 @@ pub(crate) mod tests {
             .collect();
         // The decision itself is unit-tested through `is_probation_crash`
         // (`commands::service::tests`); this pins that the loop calls it with
-        // the unexpired-marker predicate and nothing else.
+        // the unexpired-marker predicate, skipped only while the wrapper itself
+        // is being stopped (#5228).
         assert_eq!(
             stmt,
-            "letprobation_crash=is_probation_crash(exit_code,is_port_conflict,\
+            "letprobation_crash=!wrapper_terminating&&is_probation_crash(exit_code,is_port_conflict,\
              super::super::rollback::read_unexpired_probation().is_some(),)",
             "the wrapper's probation gate must be is_probation_crash over \
              read_unexpired_probation (#6667)"
