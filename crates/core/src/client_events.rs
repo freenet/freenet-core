@@ -376,7 +376,8 @@ async fn sweep_disconnected_client(op_manager: &Arc<OpManager>, client_id: Clien
         .ch_outbound
         .send_to_handler_fire_and_forget(ContractHandlerEvent::ClientDisconnect { client_id })
     {
-        tracing::warn!(
+        // A refusal by a full lane is also counted, and logged at powers of two.
+        tracing::debug!(
             %client_id,
             error = %err,
             "Failed to notify contract handler of client disconnect"

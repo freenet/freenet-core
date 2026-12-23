@@ -264,17 +264,11 @@ impl<T: TimeSource> SessionActor<T> {
                     RequestId::new()
                 });
 
-            if let Err(e) = self
+            // A refusal is counted and logged by `deliver`.
+            if self
                 .client_responses
-                .send((client_id, request_id, (*result).clone()))
+                .deliver(client_id, request_id, (*result).clone())
             {
-                tracing::warn!(
-                    "Failed to deliver result to client {} (request {}): {}",
-                    client_id,
-                    request_id,
-                    e
-                );
-            } else {
                 tracing::debug!(
                     "Delivered result for transaction {} to client {} with request correlation {}",
                     tx,
@@ -380,17 +374,11 @@ impl<T: TimeSource> SessionActor<T> {
             self.client_request_ids.remove(&(tx, client_id));
 
             // Deliver result to the specific client
-            if let Err(e) = self
+            // A refusal is counted and logged by `deliver`.
+            if self
                 .client_responses
-                .send((client_id, request_id, (*result).clone()))
+                .deliver(client_id, request_id, (*result).clone())
             {
-                tracing::warn!(
-                    "Failed to deliver result to client {} (request {}): {}",
-                    client_id,
-                    request_id,
-                    e
-                );
-            } else {
                 if !self.pending_results.contains_key(&tx)
                     && self.pending_results.len() >= MAX_PENDING_RESULTS
                 {
@@ -656,6 +644,78 @@ mod tests {
         // Clean up
         drop(session_tx);
         actor_handle.await.unwrap();
+    }
+
+    /// While the client event loop takes nothing, the response queue stops
+    /// growing at its capacity (#3333). The actor drops further responses,
+    /// counts them and keeps going, on both delivery paths, and delivers again
+    /// once the loop is back.
+    ///
+    /// FALSIFY: make `client_responses_channel` unbounded again (the queue
+    /// outgrows its capacity), or make `deliver` wait for room (the actor
+    /// stops and the timeout fires).
+    #[tokio::test]
+    async fn a_stalled_client_event_loop_does_not_grow_the_response_queue_past_its_capacity() {
+        use crate::contract::{
+            CLIENT_RESPONSES_CAPACITY, client_responses_channel, fill_queue_router_snapshot,
+        };
+
+        const OVER: usize = 10;
+        async fn answer(actor: &mut SessionActorImpl, by_request_id: bool) -> RequestId {
+            let tx = Transaction::new::<PutMsg>();
+            let request_id = RequestId::new();
+            let response = Arc::new(Ok(HostResponse::Ok));
+            actor
+                .process_message(SessionMessage::RegisterTransaction {
+                    tx,
+                    client_id: ClientId::FIRST,
+                    request_id,
+                })
+                .await;
+            let delivery = if by_request_id {
+                SessionMessage::DeliverHostResponseWithRequestId {
+                    tx,
+                    response,
+                    request_id,
+                }
+            } else {
+                SessionMessage::DeliverHostResponse { tx, response }
+            };
+            actor.process_message(delivery).await;
+            request_id
+        }
+
+        let (_session_tx, session_rx) = mpsc::channel(1);
+        let (mut responses, responses_tx) = client_responses_channel();
+        let mut actor = SessionActor::new(session_rx, responses_tx);
+        let mut snapshot = crate::router::Router::new(&[]).snapshot();
+        fill_queue_router_snapshot(&mut snapshot);
+        let dropped_before = snapshot.client_responses_dropped_total.unwrap();
+
+        let first = answer(&mut actor, false).await;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            for i in 1..CLIENT_RESPONSES_CAPACITY + OVER {
+                answer(&mut actor, i % 2 == 0).await;
+            }
+        })
+        .await
+        .expect("a full response queue must not block the session actor");
+
+        assert_eq!(responses.len(), CLIENT_RESPONSES_CAPACITY);
+        // Not exact counts: the counters are process-global.
+        fill_queue_router_snapshot(&mut snapshot);
+        assert!(snapshot.client_responses_dropped_total >= Some(dropped_before + OVER as u64));
+        assert!(snapshot.client_response_queue_peak >= Some(CLIENT_RESPONSES_CAPACITY as u64));
+
+        // The oldest responses are the ones kept, and delivery resumes.
+        let (_, request_id, _) = responses.recv().await.expect("queued");
+        assert_eq!(request_id, first);
+        let resumed = answer(&mut actor, false).await;
+        let mut last = None;
+        while let Ok((_, request_id, _)) = responses.try_recv() {
+            last = Some(request_id);
+        }
+        assert_eq!(last, Some(resumed));
     }
 
     #[tokio::test]
