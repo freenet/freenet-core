@@ -169,8 +169,9 @@ pub(crate) fn refuse_on_hosted_node(extensions: &axum::http::Extensions) -> Opti
 }
 
 /// Apply the live-import gate. Pure + unit-testable: takes the request's headers,
-/// the kernel-set source IP, the host/CIDR allowlists, the (raw) query string,
-/// and the origin-contract map, and decides whether the request may import.
+/// the transport's peer ([`ClientPeer`]), the host/CIDR allowlists, the (raw)
+/// query string, and the origin-contract map, and decides whether the request
+/// may import.
 ///
 /// On rejection returns `(StatusCode::FORBIDDEN, reason)` with a fixed,
 /// non-secret reason string (never echoes the key or any token). See the module
