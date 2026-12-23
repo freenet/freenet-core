@@ -6,7 +6,9 @@
 
 use super::homepage_html_for;
 use super::tests::{assert_every_details_has_an_id, base_snapshot};
-use crate::node::network_status::{FailureSnapshot, HealthLevel, NetworkStatusSnapshot};
+use crate::node::network_status::{
+    BanListEntry, BanReasonSnapshot, FailureSnapshot, HealthLevel, NetworkStatusSnapshot,
+};
 
 /// A connected node with a different, recognisable number in every counter.
 fn busy_snapshot() -> NetworkStatusSnapshot {
@@ -146,22 +148,28 @@ fn every_counter_moved_to_the_closed_section_with_its_value() {
 fn a_counter_that_signals_a_problem_shows_in_the_first_card() {
     type Set = fn(&mut NetworkStatusSnapshot);
     let cases: [(&str, Set); 5] = [
-        ("2500 requests are waiting", |s| {
+        ("2500 pieces of work are waiting", |s| {
             s.fair_queue.depth_total = crate::contract::FAIR_QUEUE_BACKLOG_WARN_DEPTH;
         }),
-        ("1 request was refused", |s| {
+        ("1 piece of work was refused", |s| {
             s.fair_queue.rejected_global_capacity = 1;
         }),
-        ("3 updates from peers dropped", |s| {
+        ("3 updates from peers were dropped", |s| {
             s.ring_stats.updates_accepted = 997;
             s.ring_stats.updates_capacity_dropped = 3;
         }),
-        ("1 update let through without the limit on new", |s| {
-            s.ring_stats.updates_sender_budget_unmetered = 1;
-        }),
-        ("1 update let through without the limit on fast", |s| {
-            s.ring_stats.updates_merge_budget_unmetered = 1;
-        }),
+        (
+            "limit on new contracts filled up, so 1 update was not limited",
+            |s| {
+                s.ring_stats.updates_sender_budget_unmetered = 1;
+            },
+        ),
+        (
+            "limit on fast-changing contracts filled up, so 1 update was not limited",
+            |s| {
+                s.ring_stats.updates_merge_budget_unmetered = 1;
+            },
+        ),
     ];
     for (text, set) in cases {
         let mut snap = base_snapshot();
@@ -177,6 +185,62 @@ fn a_counter_that_signals_a_problem_shows_in_the_first_card() {
             "only the counter that is wrong may be named"
         );
         assert!(first.contains(r##"href="#diag-counters""##));
+    }
+}
+
+/// Totals outlive the problem, so the box says what period they cover. A note
+/// about right now must not carry that line.
+#[test]
+fn counter_notes_say_which_period_they_cover() {
+    let mut now = base_snapshot();
+    now.fair_queue.depth_total = crate::contract::FAIR_QUEUE_BACKLOG_WARN_DEPTH;
+    assert!(!section(&page(now), "diag-status").contains("since this node started"));
+
+    let html = page(busy_snapshot());
+    let first = section(&html, "diag-status");
+    let notes = &first[first.find("counter-notes").unwrap()..];
+    assert_eq!(notes.matches("<li>").count(), 5, "{notes}");
+    assert!(notes.contains("7119 pieces of work were refused"));
+    assert!(notes.contains("7111 updates from peers were dropped"));
+    assert!(notes.contains("since this node started"));
+}
+
+/// A firewall or blocked-NAT warning, and the failures that explain it, must
+/// be in the first card, not in the closed section (#6842).
+#[test]
+fn connection_trouble_stays_in_the_first_card() {
+    let failing = || {
+        let mut snap = base_snapshot();
+        snap.open_connections = 1;
+        snap.health = HealthLevel::Degraded;
+        snap.failures.push(FailureSnapshot {
+            address: "198.51.100.4:1234".parse().unwrap(),
+            reason_html: "timed out".to_string(),
+        });
+        snap
+    };
+    let mut gateway_only = failing();
+    gateway_only.gateway_only_persisting = true;
+    let mut nat_blocked = failing();
+    nat_blocked.nat_stats.attempts = 10;
+    nat_blocked.nat_stats.recent_attempts = 10;
+    let mut disconnected = failing();
+    disconnected.open_connections = 0;
+    for (snap, warnings) in [
+        (gateway_only, vec!["Firewall likely blocking"]),
+        (
+            nat_blocked,
+            vec!["0/10 successful", "Port may be blocked", "nat-advice"],
+        ),
+        (disconnected, vec![]),
+    ] {
+        let html = page(snap);
+        let first = section(&html, "diag-status");
+        for text in warnings.iter().chain(&["Connection Issues", "timed out"]) {
+            assert!(first.contains(text), "{text:?} missing from:\n{first}");
+        }
+        let counters = section(&html, "diag-counters");
+        assert!(!counters.contains("(normal)") && !counters.contains("timed out"));
     }
 }
 
@@ -208,6 +272,36 @@ fn normal_counter_values_raise_nothing() {
         let first = section(&html, "diag-status");
         assert!(!first.contains("counter-notes"), "false alarm:\n{first}");
     }
+}
+
+/// Named one by one: links and cards come from the same list, so comparing
+/// them with each other cannot notice a card dropped from it.
+#[test]
+fn every_card_is_on_the_page() {
+    let mut snap = busy_snapshot();
+    snap.hosting.contract_count = 1;
+    snap.telemetry_control.configurable = true;
+    snap.ban_list.entries.push(BanListEntry {
+        instance_id: "BannedContract".to_string(),
+        reason: BanReasonSnapshot::Operator,
+        expires_in_secs: 60,
+    });
+    let html = page(snap);
+    for (id, title) in [
+        ("diag-status", "Connection Status"),
+        ("diag-peers", "Network Peers"),
+        ("diag-transfer", "Data Transfer"),
+        ("diag-telemetry", "Telemetry"),
+        ("diag-hosting", "Contracts this node hosts"),
+        ("diag-bans", "Contract Ban List"),
+        ("diag-subscriptions", "Subscribed Contracts"),
+        ("diag-operations", "Operations"),
+        ("diag-counters", "More counters"),
+    ] {
+        let heading = format!("<h2>{title}</h2>");
+        assert!(section(&html, id).contains(&heading), "{id}");
+    }
+    assert_eq!(html.matches(r#"class="diag-section""#).count(), 9);
 }
 
 #[test]

@@ -1496,7 +1496,7 @@ impl UpdateRateLimiter {
     }
 
     /// Total accepted UPDATEs since creation. Surfaced on the node
-    /// status dashboard via `RingStatsSnapshot` ("UPDATEs relayed").
+    /// status dashboard via `RingStatsSnapshot` ("Updates accepted").
     pub fn accepted_total(&self) -> u64 {
         self.accepted_total.load(Ordering::Relaxed)
     }

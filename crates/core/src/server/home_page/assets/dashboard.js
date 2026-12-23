@@ -630,6 +630,24 @@ function isInViewport(el) {
 
 /* Which filter box had focus, and where the caret was, so the refresh can put
    it back. Read BEFORE the <main> swap; the element does not survive it. */
+/* The refresh replaces <main>, which would drop a keyboard user off a section
+ * heading or a jump link every five seconds. Returns a selector for the same
+ * control in the new content, or null. Only a control that is fully on screen:
+ * focusing one that is not would scroll the page (see isInViewport). */
+function focusedControlSelector() {
+  var el = document.activeElement;
+  if (!el || !el.closest || !el.closest('main') || !isInViewport(el)) {
+    return null;
+  }
+  if (el.tagName === 'SUMMARY' && el.parentElement.id) {
+    return '#' + el.parentElement.id + ' > summary';
+  }
+  if (el.matches('.diag-jump a')) {
+    return '.diag-jump a[href="' + el.getAttribute('href') + '"]';
+  }
+  return null;
+}
+
 function captureFilterFocus() {
   var el = document.activeElement;
   if (!el || !el.classList || !el.classList.contains('tf-input')) return null;
@@ -1888,6 +1906,7 @@ document.addEventListener('DOMContentLoaded', function () {
         /* Read the caret position BEFORE the innerHTML write on the next line
            destroys the element holding it. */
         var focusBeforeSwap = captureFilterFocus();
+        var focusedControl = focusedControlSelector();
         /* Which collapsible sections the reader has opened. The swap rebuilds
            them closed, so without this an opened <details> (the /routing
            diagnostics) snapped shut every five seconds. Keyed by id. */
@@ -1953,6 +1972,11 @@ document.addEventListener('DOMContentLoaded', function () {
         restoreTab();
         restoreSort();
         restoreTableFilters(focusBeforeSwap);
+        /* Last, after the tables are short again. focus() forces a layout, and
+           doing it while they were still expanded moved the page by about
+           1000px in Chromium despite preventScroll. */
+        var control = focusedControl && document.querySelector(focusedControl);
+        if (control) control.focus({ preventScroll: true });
         if (bwPostInFlight) {
           setBwPresetsDisabled(true);
           setBwInlineStatus('Saving...', false);

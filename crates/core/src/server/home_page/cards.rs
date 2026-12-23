@@ -469,59 +469,81 @@ const CAPACITY_DROPS_PER_THOUSAND: u64 = 2;
 /// - a limit let work through unchecked because its own table was full. Both
 ///   such counters are documented as "should be zero".
 ///
-/// Everything else is normal on a healthy busy node and must NOT appear here
-/// (#5770): rate-limited updates, evicted table entries, one peer or one
-/// contract hitting its own limit, background work shed (it is retried), a
-/// past queue peak, failed connection attempts, and a missing ring neighbor
-/// (every node lacks one while it joins).
+/// Nothing else may appear here (#5770). Rate-limited updates, replaced table
+/// entries, background work put off (it is retried), a past queue peak, failed
+/// connection attempts and a missing ring neighbor are normal on a healthy
+/// node. One peer or one contract hitting its own limit is not normal for that
+/// peer or contract, but it means the limit worked: nothing is wrong with this
+/// node, and its owner has nothing to do.
 fn build_counter_notes(snap: &network_status::NetworkStatusSnapshot) -> String {
     let ring = &snap.ring_stats;
     let queue = &snap.fair_queue;
-    let updates = |n: u64| if n == 1 { "update" } else { "updates" };
+    let updates = |n: u64| if n == 1 { "update was" } else { "updates were" };
     let mut notes: Vec<String> = Vec::new();
 
+    // "Work", not "requests": the queue also holds relayed and background work.
     if queue.depth_total >= crate::contract::FAIR_QUEUE_BACKLOG_WARN_DEPTH {
         notes.push(format!(
-            "{} requests are waiting to run right now and the queue is at least half full, so apps may respond slowly.",
+            "{} pieces of work are waiting in this node's queue right now, which is at least half full. Apps may respond slowly.",
             queue.depth_total
         ));
     }
+    let current_notes = notes.len();
+
+    // "Or nearly full": relayed and background work is refused a little before
+    // the end, to keep room for local clients.
     if queue.rejected_global_capacity > 0 {
         let n = queue.rejected_global_capacity;
-        let requests = if n == 1 {
-            "request was"
+        let work = if n == 1 {
+            "piece of work was"
         } else {
-            "requests were"
+            "pieces of work were"
         };
         notes.push(format!(
-            "{n} {requests} refused because the queue was full."
+            "{n} {work} refused because this node's queue was full or nearly full."
         ));
     }
     let dropped = ring.updates_capacity_dropped;
     let considered = ring.updates_accepted.saturating_add(dropped);
     if dropped.saturating_mul(1000) > considered.saturating_mul(CAPACITY_DROPS_PER_THOUSAND) {
         notes.push(format!(
-            "{dropped} {} from peers dropped because the table that tracks them was full.",
-            updates(dropped)
+            "{dropped} {} dropped because the table that tracks them was full.",
+            if dropped == 1 {
+                "update from peers was"
+            } else {
+                "updates from peers were"
+            }
         ));
     }
+    // These two lead with the full table. A peer can inflate the count once
+    // the table is full, so the count is not the finding.
     if ring.updates_sender_budget_unmetered > 0 {
         let n = ring.updates_sender_budget_unmetered;
         notes.push(format!(
-            "{n} {} let through without the limit on new contracts, because that limit's table was full.",
+            "The table behind the limit on new contracts filled up, so {n} {} not limited.",
             updates(n)
         ));
     }
     if ring.updates_merge_budget_unmetered > 0 {
         let n = ring.updates_merge_budget_unmetered;
         notes.push(format!(
-            "{n} {} let through without the limit on fast-changing contracts, because that limit's table was full.",
+            "The table behind the limit on fast-changing contracts filled up, so {n} {} not limited.",
             updates(n)
         ));
     }
     if notes.is_empty() {
         return String::new();
     }
+    // Everything but the current queue depth is a total, so it stays after the
+    // problem is over. Say so, but not beside a note about right now.
+    let period = if notes.len() > current_notes {
+        format!(
+            "Totals cover the {} since this node started, so the problem may be over. ",
+            format_duration(snap.elapsed_secs)
+        )
+    } else {
+        String::new()
+    };
     let items: String = notes
         .iter()
         .map(|n| format!("<li>{}</li>", html_escape(n)))
@@ -530,9 +552,8 @@ fn build_counter_notes(snap: &network_status::NetworkStatusSnapshot) -> String {
         r##"<div class="counter-notes" id="counter-notes">
             <h3>Worth checking</h3>
             <ul>{items}</ul>
-            <p>Counted over the {period} this node has been running. <a href="#diag-counters">See all counters</a>.</p>
+            <p>{period}<a href="#diag-counters">See all counters</a>.</p>
         </div>"##,
-        period = format_duration(snap.elapsed_secs),
     )
 }
 
@@ -643,7 +664,7 @@ pub fn build_counters_card(snap: &Option<network_status::NetworkStatusSnapshot>)
                         "{}/{}",
                         ring.lattice_probe_improvements, ring.lattice_probes_issued
                     ),
-                    "Times a closer neighbor turned up, out of the searches made. Few finds is a good sign: the neighbors are already close.",
+                    "Times this node gained a closer neighbor, then searches made. The two are counted separately, and the first slows down once the neighbors are close.",
                 ),
             ],
         ));
@@ -683,7 +704,7 @@ pub fn build_counters_card(snap: &Option<network_status::NetworkStatusSnapshot>)
             (
                 "Too many new contracts",
                 ring.updates_sender_budget_dropped,
-                "Updates dropped because one peer named unfamiliar contracts faster than this node allows.",
+                "Updates dropped because one peer sent updates for contracts this node was not tracking faster than it allows.",
             ),
             (
                 "New contracts not limited",
@@ -735,12 +756,12 @@ pub fn build_counters_card(snap: &Option<network_status::NetworkStatusSnapshot>)
                 counter_row(
                     "Refused, queue full",
                     &queue.rejected_global_capacity.to_string(),
-                    "Work refused because the whole queue was full. Should be 0.",
+                    "Work refused because the queue was full or nearly full. Should be 0.",
                 ),
                 counter_row(
                     "Refused, one contract too busy",
                     &queue.rejected_per_contract.to_string(),
-                    "Work refused because one contract already had too much waiting. Other contracts are not affected.",
+                    "Work refused because one contract or delegate already had too much waiting. The others are not affected.",
                 ),
                 counter_row(
                     "Background work put off",
@@ -755,7 +776,7 @@ pub fn build_counters_card(snap: &Option<network_status::NetworkStatusSnapshot>)
         r#"<div class="card">
             <details class="counters-details" id="more-counters">
                 <summary><h2>More counters</h2></summary>
-                <p class="note">Totals since this node started, for developers and anyone tracing a problem. Anything here that needs attention is also shown in the first card.</p>
+                <p class="note">For developers and anyone tracing a problem. Most of these are totals since the node started. The ones that point to a problem with this node are repeated in the first card.</p>
                 {body}
             </details>
         </div>"#,
@@ -2207,7 +2228,7 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
             <details class="diagnostics-muted" id="hosting-explainer">
                 <summary>How the node decides what to keep</summary>
                 <p>Retention uses one unified 6-axis optimization decision across contract state bytes on disk, the memory hosted contracts hold in RAM, ongoing update work (CPU, fan-out bandwidth, and update message rate), and the Tier-0 (unsubscribed) contract count bound. When all ceilings have headroom, zero contracts are evicted. Under pressure, unsubscribed contracts are ranked by expected retrievability loss minus shadow-priced resource cost, while subscribed contracts stay protected in higher priority tiers and are never counted against the Tier-0 count bound.</p>
-                <p>State headroom and disk headroom are usually the same number, because the limit on contract state is the disk budget less the space used by contract code and its compile cache. They differ when the operator sets <code>--max-hosting-storage</code>.</p>
+                <p>State headroom and disk headroom are usually the same number, because the limit on contract state is the disk budget less the space used by contract code and its compile cache. They can differ when the operator sets <code>--max-hosting-storage</code> or the disk is nearly full.</p>
             </details>
             {binding}
             <div class="g-verdict-row">

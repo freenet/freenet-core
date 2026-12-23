@@ -1378,13 +1378,17 @@ mod tests {
         let mut snap = base_snapshot();
         snap.open_connections = 2;
         snap.connection_attempts = 7;
-        let html = build_status_card(&Some(snap));
-        assert!(!html.contains("Conn attempts"), "{html}");
-        // Connected: the tile carries the count, not the "Retrying..." line.
+        let snap = Some(snap);
+        // Connected: the count is in "More counters", not on a "Retrying..."
+        // line in the first card.
+        let html = build_status_card(&snap);
         assert!(!html.contains(r#"class="attempts""#), "{html}");
-        let tile = html.find("Failed connection attempts").expect("tile label");
-        let value = html[..tile].rfind("metric-value").expect("tile value");
-        assert!(html[value..tile].contains(">7<"), "{html}");
+        let html = build_counters_card(&snap);
+        assert!(!html.contains("Conn attempts"), "{html}");
+        assert!(
+            html.contains(r#"<dt>Failed connection attempts</dt><dd class="counter-value">7</dd>"#),
+            "{html}"
+        );
 
         // Disconnected, no failure details kept: the sentence stands alone.
         for (count, expected) in [

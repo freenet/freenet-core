@@ -32,6 +32,47 @@ async function nextSwap(page: Page): Promise<void> {
   );
 }
 
+/** The same refresh, without the wait: the page also refreshes at once when its
+ *  tab becomes visible again. The suite shares one time limit, so only one
+ *  test below waits for the timer. */
+async function refreshNow(page: Page): Promise<void> {
+  const swapped = nextSwap(page);
+  await page.evaluate(() =>
+    document.dispatchEvent(new Event("visibilitychange")),
+  );
+  await swapped;
+}
+
+/** Put a long peers-style table above the counters in every response. The test
+ *  node has no peers, and a refresh that restores focus too early only moves
+ *  the page when a long table well above the reader is about to be collapsed
+ *  again. Hence the space below the table. */
+async function addLongTable(page: Page): Promise<void> {
+  const rows = Array.from(
+    { length: 80 },
+    (_, i) => `<tr class="pw-row"><td>row ${i}</td></tr>`,
+  ).join("");
+  const table =
+    '<div class="card"><div class="table-filter" data-filter-for="pwlong">' +
+    '<input type="search" class="tf-input" aria-label="Filter rows">' +
+    '<span class="tf-status"></span>' +
+    '<button type="button" class="tf-toggle" hidden></button></div>' +
+    '<div class="table-wrap"><table class="sortable" data-table-id="pwlong">' +
+    "<thead><tr><th>Row</th></tr></thead>" +
+    `<tbody>${rows}</tbody></table></div></div>` +
+    '<div style="height:4000px"></div>';
+  const marker = '<section class="diag-section" id="diag-counters">';
+  await page.route(`${origin}/`, async (route) => {
+    const response = await route.fetch();
+    const html = await response.text();
+    expect(html).toContain(marker);
+    await route.fulfill({
+      response,
+      body: html.replace(marker, () => table + marker),
+    });
+  });
+}
+
 async function openDiagnostics(page: Page): Promise<void> {
   await page.goto(`${origin}/#diagnostics`, { waitUntil: "domcontentloaded" });
   await expect(page.locator("#dash-panel-diagnostics")).toBeVisible();
@@ -57,7 +98,9 @@ test.describe("Diagnostics tab layout", () => {
   test("More counters opens from the keyboard, explains each row, and stays open or closed across a refresh", async ({
     page,
   }) => {
+    await addLongTable(page);
     await openDiagnostics(page);
+    await expect(page.locator(".pw-row").last()).toBeHidden(); // collapsed
     const summary = page.locator(`${counters} > summary`);
     await summary.focus();
     await page.keyboard.press("Enter");
@@ -72,12 +115,16 @@ test.describe("Diagnostics tab layout", () => {
       await expect(note).not.toBeEmpty();
     }
 
+    const scrollY = await page.evaluate(() => window.scrollY);
     await nextSwap(page);
     await expect(page.locator(firstRow)).toBeVisible();
+    // The reader keeps their place: same control focused, page not moved.
+    await expect(summary).toBeFocused();
+    expect(await page.evaluate(() => window.scrollY)).toBe(scrollY);
 
     await summary.click();
     await expect(page.locator(firstRow)).toBeHidden();
-    await nextSwap(page);
+    await refreshNow(page);
     await expect(page.locator(firstRow)).toBeHidden();
   });
 
@@ -97,7 +144,7 @@ test.describe("Diagnostics tab layout", () => {
       await expect(page.locator("#dash-panel-diagnostics")).toBeVisible();
     }
     // A refresh keeps the reader on this tab, at this address.
-    await nextSwap(page);
+    await refreshNow(page);
     await expect(page.locator("#dash-panel-diagnostics")).toBeVisible();
 
     for (let i = 0; i < count; i++) await page.goBack();
@@ -105,7 +152,7 @@ test.describe("Diagnostics tab layout", () => {
     await expect(page.locator("#dash-panel-diagnostics")).toBeVisible();
   });
 
-  test("the More counters link opens the section, also a second time", async ({
+  test("the More counters link opens the section each time, and a refresh does not", async ({
     page,
   }) => {
     await openDiagnostics(page);
@@ -117,6 +164,10 @@ test.describe("Diagnostics tab layout", () => {
     // The address already ends in #diag-counters, so no hashchange fires.
     await link.click();
     await expect(page.locator(firstRow)).toBeVisible();
+    // Closing it wins over the address: a refresh must not open it again.
+    await page.locator(`${counters} > summary`).click();
+    await refreshNow(page);
+    await expect(page.locator(firstRow)).toBeHidden();
   });
 
   test("a shared link to a card opens the Diagnostics tab at that card", async ({
