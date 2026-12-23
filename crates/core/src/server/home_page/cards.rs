@@ -240,7 +240,7 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         String::new()
     };
 
-    // Ring stats row: connection count, hosted contracts, failed connections.
+    // Ring stats row: connection count, hosted contracts, failed attempts.
     // `connection_attempts` is only incremented when an attempt fails (its one
     // writer is `record_gateway_failure`, called for any peer, not only
     // gateways), so it is labelled as failures (#5538).
@@ -256,7 +256,7 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
             </div>
             <div class="metric-tile">
                 <span class="metric-value">{failed}</span>
-                <span class="metric-label">Failed connections</span>
+                <span class="metric-label">Failed connection attempts</span>
             </div>
         </div>"#,
         conns = snap.ring_stats.connection_count,
@@ -634,12 +634,13 @@ pub(super) fn build_transfer_card_for(
     let ts = &snap.transport_snapshot;
 
     // Its own row, not a note on "Uploaded": it can cover a different period,
-    // and it is the average speed of the fastest single transfer rather than
-    // the peak of the upload total.
+    // and it is the average speed of the fastest single stream rather than the
+    // peak of the upload total. Only outbound streams are recorded, here and in
+    // the row of completed and failed ones, so both say "upload".
     let fastest_str = if ts.peak_throughput_bps > 0 {
         format!(
             r#"<div class="transfer-stat">
-                <span class="transfer-label">Fastest transfer</span>
+                <span class="transfer-label">Fastest upload</span>
                 <span class="transfer-value">{}/s</span>
             </div>"#,
             format_bytes(ts.peak_throughput_bps)
@@ -710,7 +711,7 @@ pub(super) fn build_transfer_card_for(
     let xfer_str = if ts.transfers_completed > 0 || ts.transfers_failed > 0 {
         format!(
             r#"<div class="transfer-stat">
-                <span class="transfer-label">Transfers (avg time)</span>
+                <span class="transfer-label">Uploads (avg time)</span>
                 <span class="transfer-value">{ok} ok / {fail} fail{avg_str}</span>
             </div>"#,
             ok = ts.transfers_completed,
@@ -753,15 +754,18 @@ pub(super) fn build_transfer_card_for(
         String::new()
     };
 
-    // The byte totals count from node start. The rows below them are zeroed at
-    // every telemetry report, so on a node that reports telemetry they cover a
-    // different period and need their own heading (#4860). With telemetry off
-    // nothing resets them and one heading covers every row.
+    // The byte totals count from node start. The rows below them are reset on
+    // the telemetry worker's snapshot timer, so on a node that reports
+    // telemetry they cover a different period and need their own heading
+    // (#4860). With telemetry off nothing resets them and one heading covers
+    // every row. Rounded up, so the stated period is never too short.
     let period_rows = format!("{xfer_str}{fastest_str}{rtt_str}{cwnd_str}{slowdown_str}");
-    let period_heading = if snap.transport_period_reset && !period_rows.is_empty() {
-        r#"<h3 class="transfer-period">Since the last telemetry report</h3>"#
-    } else {
-        ""
+    let period_heading = match snap.transport_period_age {
+        Some(age) if !period_rows.is_empty() => format!(
+            r#"<h3 class="transfer-period">In the last {}</h3>"#,
+            format_duration(age.as_secs() + 1)
+        ),
+        Some(_) | None => String::new(),
     };
 
     format!(

@@ -792,7 +792,7 @@ mod tests {
             ring_stats: RingStatsSnapshot::default(),
             fair_queue: Default::default(),
             transport_snapshot: TransportSnapshot::default(),
-            transport_period_reset: false,
+            transport_period_age: None,
             ban_list: Default::default(),
             hosting: Default::default(),
             compile_isolation_degraded: false,
@@ -1201,7 +1201,7 @@ mod tests {
             "must not label failures '(normal)' when gateway_only_persisting is true"
         );
         assert!(
-            !html.contains("Attempted 0 connection(s)"),
+            !html.contains(r#"class="attempts""#),
             "should not show misleading 0-attempts line when open_connections > 0"
         );
 
@@ -1322,7 +1322,9 @@ mod tests {
         snap.connection_attempts = 7;
         let html = build_status_card(&Some(snap));
         assert!(!html.contains("Conn attempts"), "{html}");
-        let tile = html.find("Failed connections").expect("tile label");
+        // Connected: the tile carries the count, not the "Retrying..." line.
+        assert!(!html.contains(r#"class="attempts""#), "{html}");
+        let tile = html.find("Failed connection attempts").expect("tile label");
         let value = html[..tile].rfind("metric-value").expect("tile value");
         assert!(html[value..tile].contains(">7<"), "{html}");
 
@@ -1589,63 +1591,56 @@ mod tests {
     }
 
     const SINCE_START: &str = "Since this node started";
-    const SINCE_REPORT: &str = "Since the last telemetry report";
-    const PERIOD_ROWS: [&str; 5] = [
-        "Fastest transfer",
-        "Transfers (",
-        "RTT (",
-        "cwnd (",
-        "LEDBAT",
-    ];
+    const SINCE_RESET: &str = "In the last ";
+    const PERIOD_ROWS: [&str; 5] = ["Fastest upload", "Uploads (", "RTT (", "cwnd (", "LEDBAT"];
 
     /// Regression for #4860: byte totals count from node start, while the
-    /// other rows are zeroed at every telemetry report. Each group must sit
+    /// other rows restart at every telemetry snapshot. Each group must sit
     /// under a heading naming its own period.
     #[test]
     fn transfer_card_separates_periods_when_telemetry_resets_counters() {
         let mut snap = transfer_snapshot();
-        snap.transport_period_reset = true;
+        snap.transport_period_age = Some(std::time::Duration::from_millis(22_400));
         let html = build_transfer_card(&Some(snap));
         let pos = |needle: &str| {
             html.find(needle)
                 .unwrap_or_else(|| panic!("{needle}: {html}"))
         };
-        let (start, report) = (pos(SINCE_START), pos(SINCE_REPORT));
+        let (start, reset) = (pos(SINCE_START), pos(SINCE_RESET));
         for row in [">Uploaded<", ">Downloaded<"] {
-            assert!(start < pos(row) && pos(row) < report, "{row}: {html}");
+            assert!(start < pos(row) && pos(row) < reset, "{row}: {html}");
         }
         for row in PERIOD_ROWS {
-            assert!(report < pos(row), "{row}: {html}");
+            assert!(reset < pos(row), "{row}: {html}");
         }
+        // Rounded up: 22.4 s of counting is not "the last 22s".
+        assert!(html.contains("In the last 23s<"), "{html}");
         // The peak used to sit inside the Uploaded row, whose period differs.
         assert!(!html.contains("(peak"), "{html}");
-        assert!(
-            html[pos("Fastest transfer")..].contains("2.0 KB/s"),
-            "{html}"
-        );
+        assert!(html[pos("Fastest upload")..].contains("2.0 KB/s"), "{html}");
     }
 
     /// With telemetry off nothing resets the counters, so every row covers the
-    /// same period and the page must not mention a report that never happens.
+    /// same period and one heading covers them all.
     #[test]
     fn transfer_card_has_one_period_when_counters_were_never_reset() {
         let html = build_transfer_card(&Some(transfer_snapshot()));
-        assert!(!html.contains(SINCE_REPORT), "{html}");
+        assert!(!html.contains(SINCE_RESET), "{html}");
         let start = html.find(SINCE_START).expect("period heading");
         for row in PERIOD_ROWS {
             assert!(start < html.find(row).expect(row), "{row}: {html}");
         }
     }
 
-    /// Nothing recorded since the last report: no heading over an empty group.
+    /// Nothing recorded since the last reset: no heading over an empty group.
     #[test]
-    fn transfer_card_omits_report_heading_with_no_rows_under_it() {
+    fn transfer_card_omits_reset_heading_with_no_rows_under_it() {
         let mut snap = base_snapshot();
         snap.bytes_uploaded = 5000;
-        snap.transport_period_reset = true;
+        snap.transport_period_age = Some(std::time::Duration::from_millis(22_400));
         let html = build_transfer_card(&Some(snap));
         assert!(html.contains(SINCE_START), "{html}");
-        assert!(!html.contains(SINCE_REPORT), "{html}");
+        assert!(!html.contains(SINCE_RESET), "{html}");
     }
 
     /// An all-failures window must NOT render an average.
