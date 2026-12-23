@@ -14,13 +14,13 @@
         <div class="header-left">
             <img src="/dashboard-assets/freenet-logo.svg" alt="Freenet" class="logo">
             <span class="header-title">Freenet</span>
-            <span class="header-scope">Local Peer</span>
+            <span class="header-scope header-scope-home">Local Peer</span>
             <span class="badge" id="version-badge" data-version="{version}">v{version}</span>
             <a class="update-badge" id="update-badge" href="https://github.com/freenet/freenet-core/releases/latest" target="_blank" rel="noopener noreferrer" hidden>Update available</a>
-            <span class="pub-key-label">Peer ID</span>
-            <code class="pub-key" id="peer-id" title="Click to copy">{peer_id}</code>{peer_copy_btn}
-            <span class="pub-key-label">Pub key</span>
-            <code class="pub-key" id="pub-key" title="Click to copy">{pub_key}</code>{pub_copy_btn}
+        </div>
+        <div class="header-ids">
+            <div class="header-id"><span class="pub-key-label">Peer ID</span><code class="pub-key" id="peer-id" title="Click to copy">{peer_id}</code>{peer_copy_btn}</div>
+            <div class="header-id"><span class="pub-key-label">Pub key</span><code class="pub-key" id="pub-key" title="Click to copy">{pub_key}</code>{pub_copy_btn}</div>
         </div>
         <div class="header-right">
             <span class="uptime">Up {uptime}</span>
