@@ -620,6 +620,21 @@ code {
 .link-list a:hover {
   text-decoration: underline;
 }
+.app-list li + li {
+  margin-top: 0.7rem;
+}
+/* The name opens the app. Links inside a description stay in the note's own
+   colour and size, so the name is the one that stands out. */
+.app-list .app-name {
+  display: inline-block;
+  padding: 0.15rem 0;
+  font-size: 1.05rem;
+  font-weight: 600;
+}
+.app-list .note a {
+  color: inherit;
+  text-decoration: underline;
+}
 .note {
   color: var(--text-secondary);
   font-size: 0.8rem;
@@ -1692,9 +1707,29 @@ table.sortable thead th.sort-desc::after {
   color: inherit;
   text-decoration: none;
 }
-.key-link:hover code {
+.key-link:hover code,
+.key-link:hover .known-name {
   color: var(--accent-light);
   text-decoration: underline;
+}
+/* A known app's name beside its contract key (known_apps.rs). */
+.known-name {
+  margin-right: 0.35rem;
+  font-family: var(--font-sans);
+  font-weight: 600;
+  white-space: nowrap;
+}
+@media (max-width: 640px) {
+  td .known-name {
+    display: block;
+  }
+}
+.app-open-row {
+  margin-top: 0.75rem;
+}
+.app-open {
+  color: var(--accent-light);
+  font-weight: 600;
 }
 
 /* Measured GET success rate (#5370). Deliberately styled as a READING, not a

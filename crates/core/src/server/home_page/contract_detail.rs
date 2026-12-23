@@ -4,6 +4,7 @@ use freenet_stdlib::prelude::ContractInstanceId;
 
 use super::assets::{CSS, JS, PEER_CSS};
 use super::cards::format_bytes;
+use super::known_apps::{known_app_name, known_name_html, named_key_html};
 use super::*;
 use crate::conformance::property::{IdempotenceSettling, Severity};
 use crate::conformance::status;
@@ -95,6 +96,7 @@ pub fn contract_detail_html_from(
             CSS = CSS,
             PEER_CSS = PEER_CSS,
             JS = JS,
+            name = known_name_html(key_str),
             key = html_escape(key_str),
         );
     }
@@ -105,16 +107,32 @@ pub fn contract_detail_html_from(
         .or_else(|| hosted.map(|c| c.key_short.clone()))
         .unwrap_or_else(|| abbreviate(key_str));
 
+    let app_name = known_app_name(key_str);
+    let open_app = app_name
+        .map(|name| {
+            format!(
+                r#"<p class="app-open-row"><a class="app-open" href="/v1/contract/web/{key_enc}/">Open {}</a></p>"#,
+                html_escape(name)
+            )
+        })
+        .unwrap_or_default();
+    let heading = match app_name {
+        Some(name) => format!("{name} {short}"),
+        None => short.clone(),
+    };
+
     let identity_card = format!(
         r#"<div class="card">
             <h2>Identity</h2>
-            <div><code>{short}</code><button type="button" class="copy-btn-inline" data-addr="{key_enc}" onclick="copyToClipboard(this.getAttribute('data-addr')).then(function(){{showToast('Contract key copied')}})" title="Copy contract key">⎘</button></div>
+            <div>{named_key}<button type="button" class="copy-btn-inline" data-addr="{key_enc}" onclick="copyToClipboard(this.getAttribute('data-addr')).then(function(){{showToast('Contract key copied')}})" title="Copy contract key">⎘</button></div>
             <div class="info-grid">
                 <div class="info-label">Key</div><div class="info-value"><code class="key-wrap">{key_enc}</code></div>
                 {instance_row}
             </div>
+            {open_app}
         </div>"#,
-        short = html_escape(&short),
+        named_key = named_key_html(key_str, &short),
+        open_app = open_app,
         key_enc = key_enc,
         instance_row = subscribed
             .map(|c| format!(
@@ -193,7 +211,7 @@ pub fn contract_detail_html_from(
         CSS = CSS,
         PEER_CSS = PEER_CSS,
         JS = JS,
-        key_short = html_escape(&short),
+        heading = html_escape(&heading),
         version = env!("CARGO_PKG_VERSION"),
         identity = identity_card,
         subscription = subscription_card,

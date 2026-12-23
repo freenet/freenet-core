@@ -1,3 +1,4 @@
+use super::known_apps::{known_app_name, named_key_html};
 use super::*;
 use crate::transport::bandwidth_history::RateSample;
 
@@ -1812,7 +1813,15 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
     const MAX_ROWS: usize = 20;
     let next_victim_idx = h.contracts.iter().position(|c| c.eviction_eligible);
     let mut rows = String::new();
-    for (i, c) in h.contracts.iter().take(MAX_ROWS).enumerate() {
+    // Known apps are listed wherever they rank, so the cut never drops the
+    // contracts a reader can recognise by name.
+    let listed: Vec<_> = h
+        .contracts
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| *i < MAX_ROWS || known_app_name(&c.key_full).is_some())
+        .collect();
+    for &(i, c) in &listed {
         let next_badge = if Some(i) == next_victim_idx {
             r#" <span class="hz-badge hz-next" title="First eviction-eligible contract (not pinned by a local client or downstream subscriber) in the sweep's order — the over-budget sweep would evict this one first.">next to evict</span>"#
         } else {
@@ -1844,9 +1853,9 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
             r#" <span class="fresh-pill use-active" title="Pinned by a local client or downstream subscriber. The sweep evicts these last, regardless of this row's position.">in use</span>"#
         };
         rows.push_str(&format!(
-            r#"<tr><td title="{full}" data-sort="{full}"><a href="/contract/{full}" class="key-link"><code>{short}</code></a><button type="button" class="copy-key" data-copy="{full}" title="Copy contract key" aria-label="Copy contract key">⧉</button>{next}{pin}</td><td class="right" data-sort="{seq}">{recency}</td><td class="right" data-sort="{size}">{size_fmt}</td><td class="right" data-sort="{reads}">{reads}</td></tr>"#,
+            r#"<tr><td title="{full}" data-sort="{full}"><a href="/contract/{full}" class="key-link">{named_key}</a><button type="button" class="copy-key" data-copy="{full}" title="Copy contract key" aria-label="Copy contract key">⧉</button>{next}{pin}</td><td class="right" data-sort="{seq}">{recency}</td><td class="right" data-sort="{size}">{size_fmt}</td><td class="right" data-sort="{reads}">{reads}</td></tr>"#,
             full = html_escape(&c.key_full),
-            short = html_escape(&c.key_short),
+            named_key = named_key_html(&c.key_full, &c.key_short),
             next = next_badge,
             pin = pin_badge,
             seq = c.recency_seq,
@@ -1857,10 +1866,17 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
         ));
     }
     let shown = (h.contracts.len()).min(MAX_ROWS);
-    let footer = if (h.contract_count as usize) > shown {
+    let added = listed.len() - shown;
+    let footer = if (h.contract_count as usize) > listed.len() {
+        let added = if added > 0 {
+            format!(", plus {added} from the Apps tab")
+        } else {
+            String::new()
+        };
         format!(
-            r#"<p class="empty" style="margin: 0.4rem 0.9rem 0.6rem; font-size: 0.78rem; color: var(--text-muted, #888);">Showing {shown} of {total} hosted contracts, lowest unified net score first (recency tiebreak shown). That recency clock is set by a real GET or PUT and also when a contract loses its last subscriber. Contracts with a local client or downstream subscriber sit in higher priority tiers and are evicted last, so this table reflects the eviction order only among contracts with no subscribers.</p>"#,
+            r#"<p class="empty" style="margin: 0.4rem 0.9rem 0.6rem; font-size: 0.78rem; color: var(--text-muted, #888);">Showing {shown} of {total} hosted contracts, lowest unified net score first (recency tiebreak shown){added}. That recency clock is set by a real GET or PUT and also when a contract loses its last subscriber. Contracts with a local client or downstream subscriber sit in higher priority tiers and are evicted last, so this table reflects the eviction order only among contracts with no subscribers.</p>"#,
             shown = shown,
+            added = added,
             total = h.contract_count,
         )
     } else {
@@ -2179,9 +2195,9 @@ pub fn build_contracts_card(snap: &Option<network_status::NetworkStatusSnapshot>
         // Sort healthiest-first: freshness weighs more than in-use demand.
         let fresh_sort = (c.is_receiving_updates as u8) * 2 + (c.in_use as u8);
         rows.push_str(&format!(
-            r#"<tr><td title="{full}" data-sort="{full}"><a href="/contract/{full}" class="key-link"><code>{short}</code></a><button type="button" class="copy-key" data-copy="{full}" title="Copy contract key" aria-label="Copy contract key">⧉</button></td><td data-sort="{fresh_sort}"><span class="fresh-pill {fresh_class}">{fresh_label}</span> <span class="fresh-pill {use_class}">{use_label}</span></td><td data-sort="{sub_secs}">{subscribed}</td><td data-sort="{last_sort}">{last_update}</td></tr>"#,
+            r#"<tr><td title="{full}" data-sort="{full}"><a href="/contract/{full}" class="key-link">{named_key}</a><button type="button" class="copy-key" data-copy="{full}" title="Copy contract key" aria-label="Copy contract key">⧉</button></td><td data-sort="{fresh_sort}"><span class="fresh-pill {fresh_class}">{fresh_label}</span> <span class="fresh-pill {use_class}">{use_label}</span></td><td data-sort="{sub_secs}">{subscribed}</td><td data-sort="{last_sort}">{last_update}</td></tr>"#,
             full = html_escape(&c.key_full),
-            short = html_escape(&c.key_short),
+            named_key = named_key_html(&c.key_full, &c.key_short),
             fresh_sort = fresh_sort,
             fresh_class = fresh_class,
             fresh_label = fresh_label,
