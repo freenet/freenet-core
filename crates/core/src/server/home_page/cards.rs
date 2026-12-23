@@ -122,6 +122,11 @@ pub(super) fn trouble_help_html(snap: &network_status::NetworkStatusSnapshot) ->
     if has_version_mismatch(snap) {
         return "<span>Version mismatch: this Freenet is older than the network needs. It normally updates itself; to update now, run freenet update, or download the latest from freenet.org.</span>".to_string();
     }
+    if snap.listening_port == 0 {
+        // `freenet local`: there is no connection to fix.
+        return "<span>This node runs in local mode, so it does not connect to other peers.</span>"
+            .to_string();
+    }
     // The steps run from the quickest check to the most work.
     format!(
         r#"<div class="connect-help">
@@ -519,7 +524,13 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
     // "(normal)" alongside a firewall or NAT warning contradicts the warning.
     let failures_html = if !snap.failures.is_empty() {
         // A retried gateway fails the same way each time: one line per distinct
-        // failure, with a count. The list is capped at 20 where it is recorded.
+        // failure, with a count. Once the record is full, older failures have
+        // been dropped from it, so a count is only a lower bound.
+        let or_more = if snap.failures.len() >= network_status::MAX_RECORDED_FAILURES {
+            "+"
+        } else {
+            ""
+        };
         let mut distinct: Vec<(&network_status::FailureSnapshot, usize)> = Vec::new();
         for f in &snap.failures {
             match distinct
@@ -533,7 +544,7 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         let mut items = String::new();
         for (f, count) in distinct {
             let times = if count > 1 {
-                format!(" ({count} times)")
+                format!(" ({count}{or_more} times)")
             } else {
                 String::new()
             };

@@ -5,8 +5,9 @@ import { test, expect } from "@playwright/test";
 // `home_page/assets/style.css`).
 //
 // The harness node is a lone gateway, so it really is in this state once it
-// has been up for a minute: nothing here is injected. The Rust tests check the
-// text for each number of failures. Only a browser can see that both tabs
+// has been up for a minute: nothing here is injected. It makes no connection
+// attempts of its own, so the "normal" check below only guards the banner and
+// fixed text; the Rust tests check the page for each number of failures. Only a browser can see that both tabs
 // render it, that the step numbers are inside the banner (the stylesheet
 // resets list padding to 0), and that it fits on a phone.
 

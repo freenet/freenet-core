@@ -6535,6 +6535,15 @@ mod tests {
             }
             // The banner's steps already say what to do about the port.
             assert!(!diag.contains("nat-advice"), "{failures}: {diag}");
+            // The one gateway is listed once, however often it failed.
+            assert_eq!(
+                diag.matches("<li><code>10.9.8.7:31337</code>").count(),
+                usize::from(failures > 0),
+                "{failures}: {diag}"
+            );
+            if failures > 1 {
+                assert!(diag.contains(&format!("</code> ({failures} times): ")));
+            }
         }
     }
 
@@ -6580,6 +6589,61 @@ mod tests {
         }
     }
 
+    /// The same with recorded events: another gateway that could not be reached
+    /// at all must not bring the port advice back through the failure list.
+    #[test]
+    fn disconnected_version_mismatch_leaves_the_port_out_of_the_failure_list() {
+        use crate::node::network_status as ns;
+        let _lock = ns::lock_global_state_for_test();
+        let _scope = ns::ScopedStatus::new();
+        ns::init(CANNOT_CONNECT_PORT, Default::default(), "0.2.164".into());
+        let unreachable = || {
+            ns::record_gateway_failure(
+                "10.9.8.7:31337".parse().unwrap(),
+                ns::FailureReason::NatTraversalFailed,
+            )
+        };
+        unreachable();
+        let port = format!("UDP port <code>{CANNOT_CONNECT_PORT}</code>");
+        assert!(build_status_card(&ns::get_snapshot()).contains(&port));
+        ns::record_gateway_failure(
+            "10.9.8.8:31337".parse().unwrap(),
+            ns::FailureReason::VersionMismatch {
+                local: "0.2.164".into(),
+                gateway: "0.2.170".into(),
+            },
+        );
+        unreachable();
+        let card = build_status_card(&ns::get_snapshot());
+        assert!(card.contains("Can't reach gateway"), "{card}");
+        assert!(!card.contains("UDP port"), "{card}");
+    }
+
+    /// `freenet local` never joins the network: no port to open, no steps.
+    #[test]
+    fn local_mode_gets_no_connection_steps() {
+        let mut snap = base_snapshot();
+        snap.health = HealthLevel::Trouble;
+        snap.listening_port = 0;
+        let html = homepage_html_for(Some(snap), false);
+        let (apps, diag) = apps_and_diagnostics(&html);
+        for panel in [apps, diag] {
+            assert!(panel.contains("runs in local mode"), "{panel}");
+            assert!(!panel.contains("UDP port") && !panel.contains("Unable to connect"));
+        }
+    }
+
+    /// Only the latest failures are kept, so a full record gives a lower bound.
+    #[test]
+    fn failure_count_is_a_lower_bound_once_the_record_is_full() {
+        let max = crate::node::network_status::MAX_RECORDED_FAILURES as u32;
+        let below = page_after_nat_failures(max - 1, false);
+        assert!(below.contains(&format!("({} times)", max - 1)));
+        for failures in [max, max + 30] {
+            assert!(page_after_nat_failures(failures, false).contains(&format!("({max}+ times)")));
+        }
+    }
+
     /// In the first minute there is no red banner yet, so the advice about a
     /// port that looks blocked still has to come from the NAT line.
     #[test]
@@ -6588,6 +6652,13 @@ mod tests {
         snap.nat_stats.attempts = crate::node::network_status::NAT_MIN_ATTEMPTS_FOR_VERDICT;
         let html = build_status_card(&Some(snap));
         assert!(!html.contains("connect-help") && html.contains("nat-advice"));
+        assert!(!html.contains("are normal"), "no peers: {html}");
+
+        // Nor is it called normal before there are enough failures to blame
+        // the port.
+        let mut snap = base_snapshot();
+        snap.nat_stats.attempts = 1;
+        assert!(!build_status_card(&Some(snap)).contains("are normal"));
     }
 
     /// A connected node with some failures keeps the reassurance.

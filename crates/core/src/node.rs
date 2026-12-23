@@ -6893,9 +6893,10 @@ async fn run_local_node_impl(
 
     // Seed the dashboard so it renders immediately (not "Starting up…"
     // forever). Local mode never joins the ring, so there are no peers,
-    // no contracts, and no transport stats.
+    // no contracts, and no transport stats. Port 0: it has no UDP port either,
+    // and the API port must not appear in the dashboard's firewall advice.
     crate::node::network_status::init(
-        socket.port,
+        0,
         std::collections::HashSet::new(),
         crate::config::PCK_VERSION.to_string(),
     );
