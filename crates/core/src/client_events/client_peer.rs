@@ -19,11 +19,14 @@ use axum::http::request::Parts;
 /// taken as an `Option<ClientPeer>` handler argument. The serve path
 /// (`into_make_service_with_connect_info::<SocketAddr>` in `server.rs`)
 /// installs the peer address for every connection, so it is absent only in
-/// test routers built without it. Every check on a peer treats an absent one
-/// as failing (it cannot be proven local).
+/// test routers built without it. A same-host check treats an absent peer as
+/// not on this host, since it cannot be proven local. Other uses differ: with
+/// no peer, the hosted per-address cap has no address to count and is skipped.
 ///
-/// The representation is private, so outside tests a peer can only come from
-/// the request: a handler cannot make one up from a header or a constant.
+/// The representation is private, so outside tests a peer is built only from
+/// the `ConnectInfo` in a request's extensions, not from a header or a
+/// constant. That `ConnectInfo` is trusted as given: the serve path is what
+/// installs it, and nothing checks one inserted by other code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ClientPeer(Transport);
 
@@ -196,5 +199,103 @@ mod tests {
         let mut ext = Extensions::new();
         ext.insert(ConnectInfo(addr));
         assert_eq!(read(ext).await, Some(ClientPeer::tcp(addr)));
+    }
+
+    /// Production code reads the peer only through [`ClientPeer`]. A second
+    /// copy of the read is a second copy of the same-host rule, free to drift:
+    /// #6900 added one while the refactor that removed the others was open.
+    ///
+    /// The one exception is `private_network_filter` in `server.rs`, which
+    /// matches IP ranges rather than asking whether the caller is local. Both
+    /// allowed sites must still be found, so the scan cannot pass by seeing
+    /// nothing.
+    ///
+    /// Scans every `.rs` file under `src/` up to its `#[cfg(test)] mod`, with
+    /// comments removed, and skips test-only files by name.
+    ///
+    /// FALSIFY: in `custom_domain_middleware`, read
+    /// `req.extensions().get::<ConnectInfo<SocketAddr>>()` again (this test
+    /// names the file); or rename `private_network_filter` (the exception is
+    /// no longer found).
+    #[test]
+    fn production_code_reads_the_peer_only_through_client_peer() {
+        use std::path::{Path, PathBuf};
+
+        fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("readable source directory") {
+                let path = entry.expect("readable entry").path();
+                if path.is_dir() {
+                    rs_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        fn test_only(rel: &str) -> bool {
+            let name = rel.rsplit('/').next().unwrap_or(rel);
+            rel.split('/')
+                .any(|part| part == "tests" || part.ends_with("_tests"))
+                || matches!(name, "tests.rs" | "test.rs" | "test_utils.rs")
+                || name.ends_with("_tests.rs")
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rs_files(&root, &mut files);
+        assert!(
+            files.len() > 50,
+            "the scan found only {} source files, so it is measuring nothing",
+            files.len()
+        );
+
+        let mut readers = Vec::new();
+        let mut exception_reads = None;
+        for file in &files {
+            let rel = file
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if test_only(&rel) {
+                continue;
+            }
+            let text = std::fs::read_to_string(file).expect("readable source file");
+            let production = match text.find("\n#[cfg(test)]\nmod ") {
+                Some(at) => &text[..at],
+                None => &text[..],
+            };
+            let code = crate::contract::source_pin_util::strip_comments(production);
+            let reads: Vec<usize> = code.match_indices("ConnectInfo").map(|(i, _)| i).collect();
+            if reads.is_empty() || rel == "client_events/client_peer.rs" {
+                continue;
+            }
+            if rel == "server.rs" {
+                let sig = "\nasync fn private_network_filter(";
+                let start = code
+                    .find(sig)
+                    .expect("server.rs must still define private_network_filter");
+                let end = start
+                    + 1
+                    + code[start + 1..]
+                        .find("\n}\n")
+                        .expect("end of private_network_filter");
+                exception_reads = Some(reads.iter().filter(|&&i| i > start && i < end).count());
+                if reads.iter().all(|&i| i > start && i < end) {
+                    continue;
+                }
+            }
+            readers.push(rel);
+        }
+        assert!(
+            readers.is_empty(),
+            "read the peer with ClientPeer::from_extensions or an Option<ClientPeer> \
+             argument instead of ConnectInfo, in: {readers:?}"
+        );
+        assert_eq!(
+            exception_reads,
+            Some(1),
+            "private_network_filter's own ConnectInfo read was not found, so the \
+             scan's exception no longer names it"
+        );
     }
 }
