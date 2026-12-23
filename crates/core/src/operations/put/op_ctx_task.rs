@@ -177,12 +177,95 @@ async fn run_client_put(
         htl,
         subscribe,
         blocking_subscribe,
+        PutCaller::Client,
         inflight_put_guard,
     )
     .await;
     #[cfg(any(test, feature = "testing"))]
     client_results::record(*key.id(), classify_put_outcome_for_op_stats(&outcome));
     deliver_outcome(&op_manager, client_tx, outcome);
+}
+
+/// Whose PUT the driver runs, where that changes what it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PutCaller {
+    /// A client, which is told the outcome once.
+    Client,
+    /// `delegate_put` (#6409), which tries again after a failure and tells nobody.
+    Delegate {
+        /// Ask first whether another node has the contract, which can take
+        /// seconds.
+        summary_first: bool,
+    },
+}
+
+impl PutCaller {
+    fn summary_first(self) -> bool {
+        match self {
+            Self::Client => true,
+            Self::Delegate { summary_first } => summary_first,
+        }
+    }
+
+    /// Whether a contract stored on this node counts as a success when no other
+    /// node confirmed it (`exhausted_attempt_is_local_success`). Not for a
+    /// delegate's: another try is the only way it reaches a node that missed it. If
+    /// one has it, that try usually finds out by asking first and sends little.
+    fn accepts_unconfirmed(self) -> bool {
+        self == Self::Client
+    }
+}
+
+/// Drive the PUT of a contract that one of this node's delegates created and
+/// this node has already stored (#6409): the same driver as a client's PUT, with
+/// no client to answer, so a failure is logged. Returns whether it succeeded. That
+/// another node may have the contract, but did not say so, is a failure. As for a
+/// client, it is a success when there was no node to send it to, because this one is
+/// closest to the key or is a gateway without peers.
+///
+/// The related-contract map is empty because a networked node resolves related
+/// state itself and ignores the caller's map.
+pub(super) async fn run_delegate_put(
+    op_manager: &Arc<OpManager>,
+    contract: ContractContainer,
+    value: WrappedState,
+    summary_first: bool,
+) -> bool {
+    let key = contract.key();
+    let tx = Transaction::new::<PutMsg>();
+    let inflight_put_guard = op_manager.track_inflight_put(*key.id());
+    let outcome = drive_client_put(
+        op_manager.clone(),
+        tx,
+        contract,
+        RelatedContracts::default(),
+        value,
+        op_manager.ring.max_hops_to_live,
+        false,
+        false,
+        PutCaller::Delegate { summary_first },
+        Some(inflight_put_guard),
+    )
+    .await;
+    // The counterpart of the count in `deliver_outcome`, which this path skips.
+    let published = classify_put_outcome_for_op_stats(&outcome);
+    crate::node::network_status::record_op_result(
+        crate::node::network_status::OpType::Put,
+        published,
+    );
+    match outcome {
+        DriverOutcome::Publish(Ok(_)) => {
+            tracing::debug!(%tx, contract = %key, "PUT of a delegate's contract succeeded");
+        }
+        DriverOutcome::Publish(Err(err)) => {
+            tracing::warn!(%tx, contract = %key, error = %err, "Failed to publish a contract a delegate PUT");
+        }
+        DriverOutcome::InfrastructureError(err) => {
+            op_manager.completed(tx);
+            tracing::warn!(%tx, contract = %key, error = %err, "Failed to publish a contract a delegate PUT");
+        }
+    }
+    published
 }
 
 /// What this node's own clients were told for their PUTs, per contract, for the
@@ -411,6 +494,7 @@ async fn drive_client_put(
     htl: usize,
     subscribe: bool,
     blocking_subscribe: bool,
+    caller: PutCaller,
     inflight_put_guard: Option<crate::node::InflightPutGuard>,
 ) -> DriverOutcome {
     match drive_client_put_inner(
@@ -422,6 +506,7 @@ async fn drive_client_put(
         htl,
         subscribe,
         blocking_subscribe,
+        caller,
         inflight_put_guard,
     )
     .await
@@ -441,6 +526,7 @@ async fn drive_client_put_inner(
     htl: usize,
     subscribe: bool,
     blocking_subscribe: bool,
+    caller: PutCaller,
     mut inflight_put_guard: Option<crate::node::InflightPutGuard>,
 ) -> Result<DriverOutcome, OpError> {
     // Anchor monotonic local start time on `client_tx` before summary-first
@@ -508,10 +594,11 @@ async fn drive_client_put_inner(
     // per the hosting redesign's demand-driven invariants).
     let mut initial_exclusions: Vec<SocketAddr> = Vec::new();
     if let Some(target_addr) = current_target.socket_addr() {
-        if op_manager
-            .ring
-            .connection_manager
-            .supports_summary_first_put(target_addr)
+        if caller.summary_first()
+            && op_manager
+                .ring
+                .connection_manager
+                .supports_summary_first_put(target_addr)
         {
             let summary_first = try_summary_first_put(
                 op_manager,
@@ -1093,14 +1180,15 @@ async fn drive_client_put_inner(
             // the same local success #5458 gives a silent relay one attempt
             // timeout later, without the wait. The cause is logged, not
             // published.
-            let locally_stored = exhausted_attempt_is_local_success(
-                is_streaming,
-                driver
-                    .stream_progress
-                    .as_ref()
-                    .is_some_and(|p| p.handle().local_store_committed()),
-                driver.isolated_after_undelivered,
-            );
+            let locally_stored = caller.accepts_unconfirmed()
+                && exhausted_attempt_is_local_success(
+                    is_streaming,
+                    driver
+                        .stream_progress
+                        .as_ref()
+                        .is_some_and(|p| p.handle().local_store_committed()),
+                    driver.isolated_after_undelivered,
+                );
             if locally_stored {
                 tracing::info!(
                     tx = %client_tx,
@@ -1132,14 +1220,15 @@ async fn drive_client_put_inner(
             // #5458: see `exhausted_attempt_is_local_success` for why a
             // streaming PUT's watchdog giving up is not the same as the PUT
             // having failed.
-            let locally_stored = exhausted_attempt_is_local_success(
-                is_streaming,
-                driver
-                    .stream_progress
-                    .as_ref()
-                    .is_some_and(|p| p.handle().local_store_committed()),
-                driver.last_failure_undelivered,
-            );
+            let locally_stored = caller.accepts_unconfirmed()
+                && exhausted_attempt_is_local_success(
+                    is_streaming,
+                    driver
+                        .stream_progress
+                        .as_ref()
+                        .is_some_and(|p| p.handle().local_store_committed()),
+                    driver.last_failure_undelivered,
+                );
             // Intended (#5657): the attempts' Timeout labels stand even when
             // this reports a local success. A router label says whether the
             // hop replied within the budget, not what the client was told, and
@@ -2243,9 +2332,10 @@ fn deliver_outcome(op_manager: &OpManager, client_tx: Transaction, outcome: Driv
     //
     // Recording here rather than in the driver's arms is load-bearing:
     // `run_client_put` -> `drive_client_put` -> `drive_client_put_inner`
-    // is the only call chain, so this single funnel sees EVERY terminal
-    // outcome. The pre-#4828 code recorded a hardcoded `true` in the two
-    // success arms instead, which left the `Done((Err(..), _))` #4111
+    // is a client PUT's only call chain, so this single funnel sees EVERY
+    // terminal outcome of one. (`run_delegate_put`, the driver's other
+    // caller, records its own.) The pre-#4828 code recorded a hardcoded
+    // `true` in the two success arms instead, which left the `Done((Err(..), _))` #4111
     // bypass, `Exhausted`, and `InfrastructureError` paths recording
     // nothing at all — so `op_stats.puts.1` (the red "fail" number on the
     // ops card) was structurally unreachable. Do NOT re-inline this into
@@ -9510,7 +9600,8 @@ mod tests {
     /// Issue #4828 (same class as #4009 / #4010): `deliver_outcome` is the
     /// single funnel every client PUT terminal outcome passes through
     /// (`run_client_put` -> `drive_client_put` -> `drive_client_put_inner`
-    /// is the only call chain), so it MUST record the dashboard
+    /// is its only call chain; `run_delegate_put` records its own), so it
+    /// MUST record the dashboard
     /// `op_stats.puts` counter there. Recording in the driver's success
     /// arms instead — which is what this file did before #4828 — left
     /// every failure arm (`Done((Err(..), _))` #4111 bypass,
@@ -13289,6 +13380,7 @@ mod route_attempt_driver_tests {
             3,
             false,
             false,
+            PutCaller::Client,
             None,
         )
         .await
@@ -13790,6 +13882,7 @@ mod route_attempt_driver_tests {
                 3,
                 false,
                 false,
+                PutCaller::Client,
                 None,
             )
             .await
@@ -17649,6 +17742,7 @@ mod overloaded_first_hop_failover_tests {
             3,
             false,
             false,
+            PutCaller::Client,
             None,
         )
         .await

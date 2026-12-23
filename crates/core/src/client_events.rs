@@ -1676,13 +1676,15 @@ async fn process_open_request(
                         // demandless every-hop copy (registers `hosting = true`,
                         // joins anti-entropy, #4744 piece B), a locally-subscribed
                         // copy, or one with a downstream subscriber. This is the
-                        // SAME predicate the TERMINUS serve gate uses
+                        // predicate the TERMINUS serve gate uses
                         // (`check_local_with_interest_gate`), replacing the old
                         // `has_local_client_access` gate that forced a demandless
                         // hosted copy to route a whole GET through the network.
+                        // Only here, a contract that a delegate has PUT and that
+                        // is still being published counts as well (#6409).
                         let has_local_interest = full_key
                             .as_ref()
-                            .map(|k| op_manager.interest_manager.has_local_interest(k))
+                            .map(|k| op_manager.has_local_interest_or_pending_put(k))
                             .unwrap_or(false);
 
                         // Return local cache if we have valid state AND any of:
@@ -5993,5 +5995,59 @@ mod pre_join_and_logging_tests {
             hit_entry.local_client_access,
             "locally served client GET hit must mark local_client_access"
         );
+    }
+
+    /// #6409. A contract that a delegate here has PUT is read locally while it is
+    /// still being published. This node does not host it yet and no other node
+    /// has it, so a GET sent to the network would find nothing.
+    ///
+    /// FALSIFY: gate the client GET on `interest_manager.has_local_interest`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_delegates_contract_is_served_locally_while_it_is_being_published() {
+        let key = test_contract().key();
+        let (op_manager, _guards) =
+            build_test_node("get-pending-delegate-put", true, true, Ok(Vec::new())).await;
+        let _ = op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::new(0.4),
+            "127.0.0.1:41998".parse().unwrap(),
+            crate::transport::TransportPublicKey::from_bytes([0x56; 32]),
+            false,
+        );
+        let get = || {
+            OpenRequest::new(
+                ClientId::next(),
+                Box::new(ClientRequest::ContractOp(ContractRequest::Get {
+                    key: *key.id(),
+                    return_contract_code: false,
+                    subscribe: false,
+                    blocking_subscribe: false,
+                })),
+            )
+        };
+
+        let pending = op_manager
+            .delegate_puts
+            .hold_for_test(*key.id(), &test_delegate_key());
+        let served = process_open_request(get(), op_manager.clone(), None)
+            .await
+            .await;
+        assert!(matches!(served, Ok(Some(_))), "{served:?}");
+
+        drop(pending);
+        let routed = process_open_request(get(), op_manager.clone(), None)
+            .await
+            .await;
+        assert!(!matches!(routed, Ok(Some(_))), "{routed:?}");
+
+        let _pending = op_manager
+            .delegate_puts
+            .hold_for_test(*key.id(), &test_delegate_key());
+        op_manager.ring.contract_ban_list.ban(
+            *key.id(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(3600),
+            crate::ring::contract_ban_list::BanReason::AutoMad,
+        );
+        let banned = process_open_request(get(), op_manager, None).await.await;
+        assert!(!matches!(banned, Ok(Some(_))), "{banned:?}");
     }
 }

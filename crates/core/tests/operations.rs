@@ -3767,7 +3767,7 @@ enum DelegateCommandResponse {
 /// Verifies the full delegate->contract capability pipeline:
 /// 1. Register a real WASM delegate (test-delegate-capabilities)
 /// 2. The delegate issues a PutContractRequest for a real WASM contract (test-contract-integration)
-/// 3. The runtime processes the PUT via upsert_contract_state (with BroadcastStateChange)
+/// 3. The runtime stores the PUT via upsert_contract_state and queues it to be published
 /// 4. A direct GET confirms the contract state was stored
 /// 5. The delegate issues an UpdateContractRequest with new state
 /// 6. A direct GET confirms the updated state
@@ -5311,6 +5311,160 @@ async fn test_delegate_get_reaches_the_network_for_an_unseen_contract(
         other => bail!("expected ContractState from the delegate, got {other:?}"),
     }
 
+    Ok(())
+}
+
+/// GET `key` through `client`, returning the state, or `None` if the node
+/// answered that it could not find the contract.
+async fn get_state(client: &mut WebApi, key: ContractKey) -> anyhow::Result<Option<WrappedState>> {
+    make_get(client, key, true, false).await?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while std::time::Instant::now() < deadline {
+        match timeout(Duration::from_secs(5), client.recv()).await {
+            Ok(Ok(HostResponse::ContractResponse(ContractResponse::GetResponse {
+                key: got,
+                state,
+                ..
+            }))) => {
+                ensure!(got == key, "GET response for the wrong contract");
+                return Ok(Some(state));
+            }
+            Ok(Ok(HostResponse::ContractResponse(ContractResponse::NotFound { .. }))) => {
+                return Ok(None);
+            }
+            Ok(Ok(other)) => tracing::debug!(?other, "ignoring while awaiting GET"),
+            Ok(Err(e)) => {
+                tracing::warn!("GET failed: {e}");
+                return Ok(None);
+            }
+            Err(_) => {}
+        }
+    }
+    bail!("no answer to a GET within 120s")
+}
+
+/// Regression test for #6409: a contract a delegate creates is published to the
+/// network, and the delegate's own node serves it to its clients at once.
+///
+/// Before the fix the node only stored the contract. No other node received
+/// it, and because the node did not host it, a GET from the node's own client
+/// went to the network and came back NotFound.
+///
+/// The key is chosen so that every other node is closer to it than node-a: a
+/// routed PUT has to leave node-a. Another node HOLDING the contract is the
+/// evidence, checked before any other node asks for it, because a GET that
+/// reaches node-a is answered from its store with or without the fix.
+#[freenet_test(
+    precompile_delegates = ["test-delegate-capabilities"],
+    health_check_readiness = true,
+    nodes = ["gateway", "node-a", "node-b", "node-c", "node-d"],
+    timeout_secs = 600,
+    startup_wait_secs = 40,
+    tokio_flavor = "multi_thread",
+    tokio_worker_threads = 4
+)]
+async fn test_delegate_put_of_a_new_contract_reaches_the_network(
+    ctx: &mut TestContext,
+) -> TestResult {
+    const TEST_DELEGATE: &str = "test-delegate-capabilities";
+    const TEST_CONTRACT: &str = "test-contract-integration";
+    const ALL: [&str; 5] = ["gateway", "node-a", "node-b", "node-c", "node-d"];
+    const OTHERS: [&str; 4] = ["gateway", "node-b", "node-c", "node-d"];
+
+    let views = settled_ring_views(ctx, &ALL, "node-a").await?;
+    let mut chosen = None;
+    for salt in 0..=u8::MAX {
+        let mut raw = b"delegate-put-new-contract".to_vec();
+        raw.push(salt);
+        let contract = load_contract(TEST_CONTRACT, Parameters::from(raw))?;
+        let key_location = freenet::dev_tool::Location::from(&contract.key());
+        let distance = |view: &RingView| {
+            freenet::dev_tool::Location::new(view.position)
+                .distance(key_location)
+                .as_f64()
+        };
+        let own = views
+            .iter()
+            .find(|view| view.name == "node-a")
+            .map(&distance)
+            .expect("node-a was read");
+        if views
+            .iter()
+            .filter(|view| view.name != "node-a")
+            .all(|view| distance(view) + RING_DISTANCE_MARGIN < own)
+        {
+            chosen = Some(contract);
+            break;
+        }
+    }
+    let Some(contract) = chosen else {
+        bail!("no key among 256 salts puts node-a farthest from it; ring: {views:?}");
+    };
+    let contract_key = contract.key();
+
+    let params = Parameters::from(b"delegate-put-new-contract".to_vec());
+    let delegate = load_delegate(TEST_DELEGATE, params.clone())?;
+    let delegate_key = delegate.key().clone();
+    let (stream, _) = connect_async(&ctx.node("node-a")?.ws_url()).await?;
+    let mut client_a = WebApi::start(stream);
+    register_delegate(&mut client_a, &delegate, &delegate_key).await?;
+
+    let state = test_utils::create_todo_list_with_item("Created by a delegate");
+    let response = run_delegate_command(
+        &mut client_a,
+        &delegate_key,
+        &params,
+        &DelegateCommand::PutContractState {
+            contract,
+            state: state.clone(),
+        },
+        Duration::from_secs(120),
+    )
+    .await?;
+    ensure!(
+        matches!(
+            response,
+            DelegateCommandResponse::ContractPutResult { success: true, .. }
+        ),
+        "the delegate's PUT failed: {response:?}"
+    );
+
+    // The delegate has been told the PUT succeeded, so its app may read the
+    // contract straight away.
+    let own_read = get_state(&mut client_a, contract_key).await?;
+
+    let mut holder = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while holder.is_none() && std::time::Instant::now() < deadline {
+        for name in OTHERS {
+            let (stream, _) = connect_async(&ctx.node(name)?.ws_url()).await?;
+            let mut client = WebApi::start(stream);
+            if node_has_contract_locally(&mut client, contract_key).await? {
+                holder = Some(name);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    ensure!(
+        holder.is_some() && own_read.is_some(),
+        "#6409: contract created by a delegate on node-a: held by another node = {holder:?}, readable by node-a's own client = {}",
+        own_read.is_some()
+    );
+    ensure!(
+        own_read.is_some_and(|read| read.as_ref() == state.as_slice()),
+        "node-a's own client read a different state from the one its delegate PUT"
+    );
+
+    // And every other node can read it.
+    for name in OTHERS {
+        let (stream, _) = connect_async(&ctx.node(name)?.ws_url()).await?;
+        let mut client = WebApi::start(stream);
+        ensure!(
+            get_state(&mut client, contract_key).await?.is_some(),
+            "{name} could not GET the contract a delegate on node-a created (#6409)"
+        );
+    }
     Ok(())
 }
 

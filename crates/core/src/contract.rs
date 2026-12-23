@@ -810,7 +810,7 @@ fn upsert_response_msg(
                 contract = %contract_id,
                 error = %err,
                 is_put,
-                "Failed to upsert contract for a delegate contract request"
+                "A delegate's contract request failed"
             );
             Err(format!("{err}"))
         }
@@ -830,6 +830,38 @@ fn upsert_response_msg(
     }
 }
 
+/// Publish a contract a delegate PUT, once the upsert that stored it succeeded
+/// (#6409). Every path that answers a delegate's PUT goes through here.
+///
+/// The upsert stores the state and broadcasts it to nodes that already hold the
+/// contract. For a new contract there are none, so without this it would stay on
+/// this node. The publish runs off the loop; see
+/// `operations::put::delegate_put`.
+///
+/// A failed upsert is returned as it is. A publish that could not be queued
+/// turns the success into an error, so that the delegate knows to PUT again. An
+/// executor with no `OpManager` has no network to publish to.
+fn publish_delegate_put<CH>(
+    contract_handler: &mut CH,
+    delegate_key: &DelegateKey,
+    key: ContractKey,
+    upserted: Result<UpsertResult, ExecutorError>,
+) -> Result<UpsertResult, ExecutorError>
+where
+    CH: ContractHandler + Send + 'static,
+{
+    let stored = upserted?;
+    if let Some(op_manager) = contract_handler.executor().op_manager_handle() {
+        crate::operations::put::delegate_put::start_delegate_put(&op_manager, delegate_key, key)
+            .map_err(|err| {
+                ExecutorError::other(anyhow::anyhow!(
+                    "contract stored on this node but not published: {err}"
+                ))
+            })?;
+    }
+    Ok(stored)
+}
+
 /// Run a deferred upsert INLINE, related fetch and all.
 ///
 /// The fallback when there is no parking context, or when the node-wide park
@@ -838,6 +870,7 @@ fn upsert_response_msg(
 /// beats dropping a delegate's write.
 async fn run_deferred_upsert_inline<CH>(
     contract_handler: &mut CH,
+    delegate_key: &DelegateKey,
     pending: delegate_park::PendingUpsert,
 ) -> InboundDelegateMsg<'static>
 where
@@ -853,6 +886,11 @@ where
             pending.code,
         )
         .await;
+    let result = if pending.is_put {
+        publish_delegate_put(contract_handler, delegate_key, pending.key, result)
+    } else {
+        result
+    };
     upsert_response_msg(pending.is_put, contract_id, pending.context, result)
 }
 
@@ -864,6 +902,7 @@ where
 /// `handle_deferred_resume` uses for the client-driven path (#4391).
 async fn apply_resolved_upsert<CH>(
     contract_handler: &mut CH,
+    delegate_key: &DelegateKey,
     resolved: delegate_park::ResolvedUpsert,
 ) -> InboundDelegateMsg<'static>
 where
@@ -932,6 +971,11 @@ where
         // The fetch failed or timed out: surface it to the delegate rather than
         // retrying, matching the all-or-nothing semantics of the inline path.
         Err(err) => Err(err),
+    };
+    let result = if pending.is_put {
+        publish_delegate_put(contract_handler, delegate_key, pending.key, result)
+    } else {
+        result
     };
     upsert_response_msg(pending.is_put, contract_id, pending.context, result)
 }
@@ -1166,7 +1210,9 @@ pub(crate) fn record_delegate_demand(
 /// `operations.rs`: a banned contract can neither receive new state via this
 /// node nor transmit new state via it.
 ///
-/// The delegate paths call the INTERNAL drivers — `start_delegate_sub_op_get`
+/// A delegate's PUT is gated in its own entry point,
+/// `put::delegate_put::start_delegate_put`. The other delegate paths call the
+/// INTERNAL drivers — `start_delegate_sub_op_get`
 /// and `run_executor_subscribe` — rather than those client entry points, so they
 /// sat underneath the gate entirely. A delegate could originate GET, SUBSCRIBE
 /// and the UPDATE self-heal fetch for a contract this node has banned, which
@@ -1896,10 +1942,10 @@ fn split_hop_output(
 ///
 /// When a delegate emits contract request messages, this function:
 /// 1. For GET: Fetches the contract state and sends GetContractResponse back
-/// 2. For PUT: Upserts the contract state via `upsert_contract_state` (which automatically
-///    propagates to the network via `BroadcastStateChange`), sends PutContractResponse back
-/// 3. For UPDATE: Applies a state update via `upsert_contract_state` (same propagation),
-///    sends UpdateContractResponse back
+/// 2. For PUT: Upserts the contract state via `upsert_contract_state`, queues the contract to
+///    be published (`publish_delegate_put`, #6409), sends PutContractResponse back
+/// 3. For UPDATE: Applies a state update via `upsert_contract_state` (which broadcasts it to
+///    the nodes that hold the contract), sends UpdateContractResponse back
 /// 4. For SUBSCRIBE: Registers in subscription registry, sends SubscribeContractResponse back
 /// 5. Repeats until no more contract request messages
 ///
@@ -2265,10 +2311,10 @@ where
         // pre-#5542 local-only answers rather than pretending to have tried.
         let can_reach_network = contract_handler.executor().op_manager_handle().is_some();
 
-        // Process PUT requests (fire-and-forget: upsert state, send result back).
-        // This calls upsert_contract_state which stores locally AND automatically
-        // propagates to the network via BroadcastStateChange — the same mechanism
-        // used by normal client PUT operations (ContractHandlerEvent::PutQuery).
+        // Process PUT requests: store the state here, queue it to be published,
+        // and send the result back. The store broadcasts the change to nodes that
+        // already hold the contract; `publish_delegate_put` runs the PUT that
+        // takes a new contract to the network (#6409).
         if !put_requests.is_empty() {
             tracing::debug!(
                 delegate_key = %delegate_key,
@@ -2279,6 +2325,26 @@ where
             for req in put_requests {
                 let contract_key = req.contract.key();
                 let context = req.context;
+
+                // Refused as for a client's PUT (#2257): the PUT driver would
+                // refuse to publish it, after the delegate was told `Ok`.
+                if contains_debug_sections(req.contract.data()) {
+                    let sections = debug_sections(req.contract.data()).join(", ");
+                    let err = ContractError::DebugWasmRejected { sections };
+                    tracing::warn!(
+                        contract = %contract_key,
+                        error = %err,
+                        "A delegate's PutContractRequest failed"
+                    );
+                    inbound_responses.push(InboundDelegateMsg::PutContractResponse(
+                        PutContractResponse {
+                            contract_id: *contract_key.id(),
+                            result: Err(err.to_string()),
+                            context,
+                        },
+                    ));
+                    continue;
+                }
 
                 // Deferrable: on a missing related contract this returns
                 // immediately with the ids instead of awaiting a network GET on
@@ -2351,13 +2417,18 @@ where
                     Err(err) => Err(err),
                 };
 
-                let put_result = match result {
+                let put_result = match publish_delegate_put(
+                    contract_handler,
+                    delegate_key,
+                    contract_key,
+                    result,
+                ) {
                     Ok(_) => Ok(()),
                     Err(err) => {
                         tracing::warn!(
                             contract = %contract_key,
                             error = %err,
-                            "Failed to upsert contract for delegate PutContractRequest"
+                            "A delegate's PutContractRequest failed"
                         );
                         Err(format!("{err}"))
                     }
@@ -2507,7 +2578,7 @@ where
         }
 
         // Process UPDATE requests (fire-and-forget: apply update, send result back).
-        // Like PUT, this calls upsert_contract_state which propagates to the network
+        // This calls upsert_contract_state which propagates to the network
         // automatically via BroadcastStateChange when the state actually changes.
         // Only UpdateData::State and UpdateData::Delta are supported; compound variants
         // (StateAndDelta, Related*) are rejected because the delegate API doesn't
@@ -3870,7 +3941,9 @@ where
             // Inline fallback: no parking context (direct unit-test calls), or
             // the park cap was hit.
             for pending in std::mem::take(&mut deferred_upserts) {
-                inbound_responses.push(run_deferred_upsert_inline(contract_handler, pending).await);
+                inbound_responses.push(
+                    run_deferred_upsert_inline(contract_handler, delegate_key, pending).await,
+                );
             }
             if !user_input_requests.is_empty() {
                 let sink = std::sync::Mutex::new(Vec::new());
@@ -7409,11 +7482,14 @@ where
         // succeeded, and a stall for this one operation (#5831).
         match resolved.fetched {
             delegate_park::FetchDisposition::RetryInline => {
-                all_inbound
-                    .push(run_deferred_upsert_inline(contract_handler, resolved.pending).await);
+                all_inbound.push(
+                    run_deferred_upsert_inline(contract_handler, &delegate_key, resolved.pending)
+                        .await,
+                );
             }
             delegate_park::FetchDisposition::Resolved(_) => {
-                all_inbound.push(apply_resolved_upsert(contract_handler, resolved).await);
+                all_inbound
+                    .push(apply_resolved_upsert(contract_handler, &delegate_key, resolved).await);
             }
         }
     }
@@ -19078,6 +19154,146 @@ mod hol_4391_tests {
         }
     }
 
+    /// #6409. A delegate PUT that waited for related contracts is published like
+    /// any other, on both ways it can finish, and until this node hosts the
+    /// contract its own clients read the stored copy. An UPDATE is not a PUT.
+    #[tokio::test]
+    async fn a_deferred_delegate_put_is_published_and_an_update_is_not() {
+        let (op_manager, _guards) = build_op_manager("d6409-deferred").await;
+        let (_send, rcv_halve, _wait) = handler::contract_handler_channel();
+        let mut handler = MockWasmContractHandler::new_test(
+            rcv_halve,
+            Some(op_manager.clone()),
+            "d6409_deferred",
+        )
+        .await;
+        let delegate = test_delegate_key();
+        let related = ContractInstanceId::new([71u8; 32]);
+
+        let resumed = make_contract(b"d6409_resumed");
+        let key = resumed.key();
+        assert!(!op_manager.has_local_interest_or_pending_put(&key));
+        let msg = apply_resolved_upsert(
+            &mut handler,
+            &delegate,
+            resolved_put(resumed, related, Ok(vec![])),
+        )
+        .await;
+        assert!(
+            matches!(&msg, InboundDelegateMsg::PutContractResponse(r) if r.result.is_ok()),
+            "{msg:?}"
+        );
+        assert!(!op_manager.interest_manager.has_local_interest(&key));
+        assert!(op_manager.has_local_interest_or_pending_put(&key));
+
+        let inline = make_contract(b"d6409_inline");
+        let key = inline.key();
+        let pending = resolved_put(inline.clone(), related, Ok(vec![])).pending;
+        run_deferred_upsert_inline(&mut handler, &delegate, pending).await;
+        assert!(op_manager.delegate_puts.is_pending(key.id()));
+
+        let updated = make_contract(b"d6409_updated");
+        let key = updated.key();
+        let mut update = resolved_put(updated, related, Ok(vec![]));
+        update.pending.is_put = false;
+        apply_resolved_upsert(&mut handler, &delegate, update).await;
+        assert!(!op_manager.delegate_puts.is_pending(key.id()));
+    }
+
+    /// #6409. The ordinary delegate PUT, through the contract loop: it is stored
+    /// and queued to be published. A debug build is refused before it is stored,
+    /// as a client's is, because the PUT driver would never publish it.
+    ///
+    /// FALSIFY: answer the PUT without `publish_delegate_put`, or drop the
+    /// `contains_debug_sections` check.
+    #[tokio::test]
+    async fn a_delegate_put_is_stored_and_queued_and_a_debug_build_is_refused() {
+        let _guard = TEST_GUARD.lock().await;
+        let (op_manager, _guards) = build_op_manager("d6409-loop").await;
+        let (send, rcv_halve, _wait) = handler::contract_handler_channel();
+        let mut handler =
+            MockWasmContractHandler::new_test(rcv_halve, Some(op_manager.clone()), "d6409_loop")
+                .await;
+        let release = make_contract(b"d6409_release");
+        // A module holding one empty custom section named `.debug_info`.
+        let debug = make_contract(b"\0asm\x01\0\0\0\0\x0c\x0b.debug_info");
+        assert!(contains_debug_sections(debug.data()), "fixture");
+        let puts: Vec<_> = [&release, &debug]
+            .map(|contract| {
+                OutboundDelegateMsg::PutContractRequest(PutContractRequest::new(
+                    contract.clone(),
+                    WrappedState::new(b"state".to_vec()),
+                    RelatedContracts::default(),
+                ))
+            })
+            .into();
+        let script = handler.runtime_mut().delegate_script.clone();
+        script.lock().unwrap().push_back(puts.into());
+        let handle = GlobalExecutor::spawn(contract_handling(
+            handler,
+            crate::contract::user_input::AutoApprovePrompter,
+        ));
+
+        send.send_to_handler(delegate_event(&test_delegate_key()))
+            .await
+            .expect("the delegate run answers");
+        for (contract, accepted) in [(&release, true), (&debug, false)] {
+            let id = *contract.key().id();
+            assert_eq!(op_manager.delegate_puts.is_pending(&id), accepted);
+            let stored = send
+                .send_to_handler(ContractHandlerEvent::GetQuery {
+                    instance_id: id,
+                    return_contract_code: false,
+                })
+                .await
+                .expect("GET answers");
+            let ContractHandlerEvent::GetResponse {
+                response: Ok(stored),
+                ..
+            } = stored
+            else {
+                panic!("unexpected answer {stored}");
+            };
+            assert_eq!(stored.state.is_some(), accepted);
+        }
+        handle.abort();
+    }
+
+    /// #6409. A delegate is told when its PUT will not be published: the
+    /// contract is banned here, the upsert itself failed, or too many of the
+    /// delegate's contracts are waiting already.
+    #[tokio::test]
+    async fn a_delegate_put_that_will_not_be_published_is_reported_as_failed() {
+        let (op_manager, _guards) = build_op_manager("d6409-refused").await;
+        let (_send, rcv_halve, _wait) = handler::contract_handler_channel();
+        let mut handler =
+            MockWasmContractHandler::new_test(rcv_halve, Some(op_manager.clone()), "d6409_refused")
+                .await;
+        let delegate = test_delegate_key();
+
+        let banned = make_contract(b"d6409_banned").key();
+        op_manager.ring.contract_ban_list.ban(
+            *banned.id(),
+            tokio::time::Instant::now() + Duration::from_secs(3600),
+            crate::ring::contract_ban_list::BanReason::AutoMad,
+        );
+        let err = publish_delegate_put(&mut handler, &delegate, banned, Ok(UpsertResult::NoChange))
+            .expect_err("a banned contract must not be published");
+        assert!(err.to_string().contains("not published"), "{err}");
+        assert!(!op_manager.delegate_puts.is_pending(banned.id()));
+
+        let failed = make_contract(b"d6409_failed").key();
+        let upsert = Err(ExecutorError::missing_related(*failed.id()));
+        assert!(publish_delegate_put(&mut handler, &delegate, failed, upsert).is_err());
+        assert!(!op_manager.delegate_puts.is_pending(failed.id()));
+
+        let _queued = op_manager.delegate_puts.fill_for_test(&delegate);
+        let extra = make_contract(b"d6409_extra").key();
+        let err = publish_delegate_put(&mut handler, &delegate, extra, Ok(UpsertResult::NoChange))
+            .expect_err("the delegate's queue is full");
+        assert!(err.to_string().contains("too many contracts"), "{err}");
+    }
+
     /// The SUCCESS arm of `apply_resolved_upsert` — the happy path of one of
     /// the two stalls #5544 removes, and it had no coverage at all.
     ///
@@ -19143,7 +19359,7 @@ mod hol_4391_tests {
             id_b,
             Ok(vec![(id_b, WrappedState::new(b"b_state".to_vec()))]),
         );
-        let msg = apply_resolved_upsert(&mut handler, resolved).await;
+        let msg = apply_resolved_upsert(&mut handler, &test_delegate_key(), resolved).await;
 
         let InboundDelegateMsg::PutContractResponse(response) = msg else {
             panic!("a resolved PUT must answer with PutContractResponse, got {msg:?}");
@@ -19209,7 +19425,7 @@ mod hol_4391_tests {
             id_b,
             Ok(vec![(id_b, WrappedState::new(b"b_state".to_vec()))]),
         );
-        let msg = apply_resolved_upsert(&mut handler, resolved).await;
+        let msg = apply_resolved_upsert(&mut handler, &test_delegate_key(), resolved).await;
 
         let InboundDelegateMsg::PutContractResponse(response) = msg else {
             panic!("a resolved PUT must answer with PutContractResponse, got {msg:?}");

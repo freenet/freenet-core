@@ -48,6 +48,7 @@ Driver entry points:
                               start_sub_op_get, start_targeted_sub_op_get
   put/op_ctx_task.rs        → start_client_put, start_relay_put,
                               start_relay_put_streaming
+  put/delegate_put.rs       → start_delegate_put
   update/op_ctx_task.rs     → start_client_update,
                               start_relay_request_update,
                               start_relay_broadcast_to,
