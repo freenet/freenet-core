@@ -50,9 +50,9 @@
 //! `cross-site` one (#6910), as both do a link or `window.open` from the
 //! extension's page. So for a request an extension made, the approval page
 //! also accepts a cross-site load that is a top-level document navigation.
-//! The headers do not say which site started it: what keeps other sites out
-//! is that only the extension that asked is given the random `approve_id`,
-//! and that answering needs the page's nonce and the node's own `Origin`.
+//! The headers do not say who started it: what keeps web sites out is that
+//! only the extension that asked is given the random `approve_id`, and that
+//! answering needs the page's nonce and the node's own `Origin`.
 //!
 //! On the WebSocket the extension presents the token as the subprotocol
 //! `freenet-grant.<token>` (`new WebSocket(url, ["freenet-grant." + token])`),
@@ -1619,8 +1619,8 @@ async fn approve_page(
     if let Some(r) = local_gate(connect_info.as_ref(), &headers) {
         return r;
     }
-    // Decided before anything else, so that a refused load reads no storage and
-    // leaves the nonce of a page already open alone.
+    // Decided before the grant store is read or a nonce is minted, so that a
+    // refused load leaves a page that is already open usable.
     let allowed = match classify_page_fetch(&headers) {
         PageFetch::Direct => true,
         PageFetch::CrossSiteNavigation => is_extension_request(&state, &approve_id),
@@ -1629,7 +1629,10 @@ async fn approve_page(
     if !allowed {
         return refuse(
             StatusCode::FORBIDDEN,
-            "open this page directly from the program that asked",
+            // The same for every refused load, so the answer does not say
+            // whether the request is a native one, expired or unknown.
+            "open this page directly from the program that asked; if the request has expired, \
+             start again there",
         );
     }
     if at_grant_limit(state.capabilities()).await {

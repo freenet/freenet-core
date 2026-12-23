@@ -770,6 +770,12 @@ async fn cross_site_navigation_is_refused_unless_an_extension_asked() {
         let (status, _) = send(&r, page_req_with(id, &FIREFOX_TABS_CREATE)).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{id}");
     }
+    // An expired extension request is refused like an unknown one.
+    let (request_id, expired) = ext_create(&r, FIREFOX).await;
+    state.0.pending.lock().get_mut(&request_id).unwrap().expires = Instant::now();
+    let (status, body) = send(&r, page_req_with(&expired, &FIREFOX_TABS_CREATE)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.contains("expired"), "{body}");
     // The refused load did not replace the open page's nonce.
     let allow = approve_req(&native, &nonce, true, Some(SELF_ORIGIN));
     assert_eq!(send(&r, allow).await.0, StatusCode::OK);
@@ -797,7 +803,8 @@ async fn extension_page_refuses_other_cross_site_loads_and_keeps_its_nonce() {
         &[cross, navigate],
         &[cross, document],
         &[cross],
-        // Another port or scheme on this machine is not the extension.
+        // Never how a browser reports an extension: another port or subdomain
+        // of this host.
         &[("sec-fetch-site", "same-site"), navigate, document],
     ];
     for headers in refused {
@@ -1916,8 +1923,24 @@ async fn head_does_not_rotate_the_approval_nonce() {
         .body(Body::empty())
         .unwrap();
     assert_eq!(send(&r, unknown).await.0, StatusCode::GONE);
+    // The same holds for the cross-site loads Firefox reports (#6910).
+    let firefox_head = |id: &str| {
+        let mut req = page_req_with(id, &FIREFOX_TABS_CREATE);
+        *req.method_mut() = axum::http::Method::HEAD;
+        req
+    };
+    let (_, extension) = ext_create(&r, FIREFOX).await;
+    let nonce = open_page(&r, &extension).await;
+    assert_eq!(send(&r, firefox_head(&extension)).await.0, StatusCode::OK);
+    let allow = approve_req(&extension, &nonce, true, Some(SELF_ORIGIN));
+    assert_eq!(send(&r, allow).await.0, StatusCode::OK);
+
     let (_, approve_id) = create(&r).await;
     let nonce = open_page(&r, &approve_id).await;
+    assert_eq!(
+        send(&r, firefox_head(&approve_id)).await.0,
+        StatusCode::FORBIDDEN
+    );
     let head = Request::head(format!("/v1/app-grants/approve/{approve_id}"))
         .header("host", HOST)
         .body(Body::empty())
