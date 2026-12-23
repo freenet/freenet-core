@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page, type Route } from "@playwright/test";
 
 // What the dashboard says when the node stops answering while the page is open.
 //
@@ -22,13 +22,13 @@ test.skip(
   "FREENET_SHELL_URL is not set — run via `cargo test --test playwright_shell`",
 );
 
-type Reply = "answer" | "refuse" | "hang" | "bad gateway";
+type Reply = "answer" | "refuse" | "hang" | "bad gateway" | "login page";
 
 /// Open `path`, then take over its refresh requests. `replies` is consumed one
 /// refresh at a time; when it runs out, `link.then` applies.
-async function openWithLink(page: Page, path = "/") {
+async function openWithLink(page: Page, path = "/", time?: Date) {
   const link = { attempts: 0, replies: [] as Reply[], then: "answer" as Reply };
-  await page.clock.install();
+  await page.clock.install({ time });
   await page.goto(`${origin}${path}`, { waitUntil: "domcontentloaded" });
   await page.route(
     (url) => url.origin === origin && url.pathname === path,
@@ -44,6 +44,13 @@ async function openWithLink(page: Page, path = "/") {
           body: "<title>502 Bad Gateway</title><main>Bad Gateway</main>",
         });
       }
+      if (reply === "login page") {
+        return route.fulfill({
+          status: 200,
+          contentType: "text/html",
+          body: "<title>Sign in</title><p>Sign in</p>",
+        });
+      }
       return route.continue();
     },
   );
@@ -55,7 +62,7 @@ async function openWithLink(page: Page, path = "/") {
     const banner = document.getElementById("connection-banner");
     if (!banner) return;
     new MutationObserver(() => {
-      w.bannerLog.push(banner.hidden ? "" : (banner.textContent ?? ""));
+      w.bannerLog.push(banner.textContent ?? "");
     }).observe(banner, {
       attributes: true,
       childList: true,
@@ -108,7 +115,9 @@ test.describe("dashboard when the node stops answering", () => {
   }) => {
     const link = await openWithLink(page);
     const banner = page.locator("#connection-banner");
+    // Takes no space, but is already a live region a screen reader can know.
     await expect(banner).toBeHidden();
+    await expect(page.getByRole("alert").and(banner)).toHaveCount(1);
     const title = await page.title();
     const icon = await iconHref(page);
     await expect(page.locator(".uptime")).toHaveText(/^Up /);
@@ -176,15 +185,80 @@ test.describe("dashboard when the node stops answering", () => {
     await expect(page.locator("#connection-banner")).toBeHidden();
   });
 
-  test("does not take a proxy's error page for the dashboard", async ({
+  test("notices a reply that starts and never finishes", async ({ page }) => {
+    await openWithLink(page);
+    // Playwright cannot stall a body part-way, so stand in for fetch itself.
+    await page.evaluate(() => {
+      window.fetch = (_url, init) =>
+        Promise.resolve(
+          new Response(
+            new ReadableStream({
+              start(body) {
+                init!.signal!.addEventListener("abort", () =>
+                  body.error(new Error("aborted")),
+                );
+              },
+            }),
+          ),
+        );
+    });
+    // Three downloads of up to a minute each, plus the waits between them.
+    await page.clock.runFor(100_000);
+    await expect(page.locator("#connection-banner")).toBeEmpty();
+    await untilBanner(page);
+  });
+
+  test("is patient with a node that takes a few seconds to answer", async ({
     page,
   }) => {
-    const link = await openWithLink(page);
-    link.then = "bad gateway";
+    await openWithLink(page);
+    const waiting: Route[] = [];
+    await page.route(`${origin}/`, (route) => void waiting.push(route));
+    for (let i = 0; i < 4; i++) {
+      await expect
+        .poll(
+          async () => {
+            if (waiting.length === 0) await page.clock.runFor(1000);
+            return waiting.length;
+          },
+          { intervals: [50] },
+        )
+        .toBe(1);
+      await page.clock.runFor(7000);
+      await page.evaluate(() => {
+        document.querySelector("main")!.innerHTML = '<p id="pw-old">old</p>';
+      });
+      await waiting.pop()!.continue();
+      // The late answer is still used.
+      await expect(page.locator("#pw-old")).toHaveCount(0);
+    }
+    expect(await bannerLog(page)).toEqual([]);
+  });
+
+  for (const reply of ["bad gateway", "login page"] as const) {
+    test(`does not take a proxy's ${reply} for the dashboard`, async ({
+      page,
+    }) => {
+      const link = await openWithLink(page);
+      link.then = reply;
+      await untilBanner(page);
+      await expect(page).toHaveTitle("⚠ Node not responding");
+      await expect(page.locator("main")).not.toContainText("Bad Gateway");
+      await expect(page.locator("#dash-panel-apps")).toBeVisible();
+    });
+  }
+
+  test("dates the numbers to the last answer, not to the outage", async ({
+    page,
+  }) => {
+    const link = await openWithLink(page, "/", new Date(2026, 2, 4, 10, 15));
+    link.then = "refuse";
+    // As when a laptop sleeps: the next refresh runs ten minutes late.
+    await page.clock.fastForward("10:00");
     await untilBanner(page);
-    await expect(page).toHaveTitle("⚠ Node not responding");
-    await expect(page.locator("main")).not.toContainText("Bad Gateway");
-    await expect(page.locator("#dash-panel-apps")).toBeVisible();
+    await expect(page.locator("#connection-banner")).toContainText(
+      /last answered Mar 4, 10:15\sAM,/,
+    );
   });
 
   test("covers the pages below the dashboard too", async ({ page }) => {

@@ -1024,9 +1024,9 @@ function runImport() {
      VISIBLE_REFRESH_MS (#3353), and becoming visible refreshes immediately
      unless a refresh is already running (then it just reschedules);
    - a hidden tab whose last refresh failed retries at VISIBLE_REFRESH_MS
-     until the outage is confirmed or over, so that its title and icon do not
-     take minutes to change. createConnectionMonitor limits this to two quick
-     retries per outage. */
+     until the outage is confirmed or over, so that its title and icon change
+     sooner (browsers may still slow the timers of a long-hidden tab).
+     createConnectionMonitor limits this to two quick retries per outage. */
 /* refresh-scheduler:BEGIN */
 function createRefreshScheduler(deps) {
   var VISIBLE_REFRESH_MS = 5000;
@@ -1127,9 +1127,10 @@ function createRefreshScheduler(deps) {
    dependencies injected, so connection_monitor.test.mjs can extract and drive
    it under Node.
 
-   One failed refresh means little (a busy node, a laptop waking up, a restart
-   for an update), so the loss is reported on the third in a row: about 15
-   seconds after a crash in a visible tab. onLost gets the time of the last
+   One failed refresh means little (a busy node, a laptop waking up, a quick
+   restart), so the loss is reported on the third in a row. In a visible tab
+   that is about 15 seconds after a crash and 45 after a hang, or sooner if the
+   reader keeps switching to the tab, which refreshes it each time. onLost gets the time of the last
    answer. It and onRecovered each run once per outage, which is what keeps a
    screen reader from hearing the banner again on every retry. */
 /* connection-monitor:BEGIN */
@@ -1166,15 +1167,15 @@ var LOST_ICON =
 
 /* The "cannot reach the node" banner. Built here rather than in the HTML
    templates because every dashboard page (home, routing, peer, contract and
-   their not-found pages) refreshes itself with this script. It goes in empty
-   at load, so that assistive technology already knows the live region when its
-   text arrives. */
+   their not-found pages) refreshes itself with this script. It goes in at load,
+   empty: a screen reader announces text that arrives in a live region it
+   already knows. So it is never `hidden`, which would remove it from the
+   accessibility tree; style.css collapses it while it is empty. */
 function createConnectionBanner() {
   var banner = document.createElement('div');
   banner.id = 'connection-banner';
   banner.className = 'connection-banner';
   banner.setAttribute('role', 'alert');
-  banner.hidden = true;
   var header = document.querySelector('header');
   if (header) header.insertAdjacentElement('afterend', banner);
   return banner;
@@ -1198,7 +1199,6 @@ function showNodeLost(banner, lastAnswerAt) {
     hour: 'numeric',
     minute: '2-digit',
   });
-  banner.hidden = false;
   banner.textContent =
     'This page cannot reach the Freenet node. The node last answered ' +
     since +
@@ -1214,7 +1214,6 @@ function showNodeLost(banner, lastAnswerAt) {
    Only the home page declares an icon, so elsewhere put back a blank one:
    browsers disagree on whether removing the link resets the tab. */
 function clearNodeLost(banner) {
-  banner.hidden = true;
   banner.textContent = '';
   setTabIcon('data:,');
 }
@@ -1775,25 +1774,33 @@ document.addEventListener('DOMContentLoaded', function () {
 
   /* A hung node accepts the request and never replies, and the scheduler waits
      for one refresh before starting the next, so without a limit the page would
-     stop refreshing for good. The dashboard is served from memory by a node
-     that is usually on this machine: ten seconds is far beyond a slow reply. */
-  var REFRESH_TIMEOUT_MS = 10000;
+     stop refreshing for good. A live node starts its reply well within ten
+     seconds. Once it has, the rest gets longer, because a slow link to a remote
+     node can need it. */
+  var REPLY_TIMEOUT_MS = 10000;
+  var DOWNLOAD_TIMEOUT_MS = 60000;
 
   /* Fetch this page again and tell the monitor how it went. Rejects unless the
-     node itself answered: a proxy in front of a stopped node replies 502 or 504
-     with a page of its own. The monitor hears about it here, not after the swap,
+     dashboard itself came back (always a 200 with a <main>): a proxy in front of
+     a stopped node replies 502 or 504, or with a login page. The monitor hears about it here, not after the swap,
      so that an error in the swap is never mistaken for a silent node. */
   function fetchDashboard() {
     var controller = new AbortController();
-    var timer = setTimeout(function () {
-      controller.abort();
-    }, REFRESH_TIMEOUT_MS);
+    var timer = null;
+    function giveUpAfter(ms) {
+      clearTimeout(timer);
+      timer = setTimeout(function () {
+        controller.abort();
+      }, ms);
+    }
+    giveUpAfter(REPLY_TIMEOUT_MS);
     return fetch(window.location.href, {
       cache: 'no-store',
       signal: controller.signal,
     })
       .then(function (r) {
-        if (r.status >= 500) throw new Error('HTTP ' + r.status);
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        giveUpAfter(DOWNLOAD_TIMEOUT_MS);
         return r.text();
       })
       .finally(function () {

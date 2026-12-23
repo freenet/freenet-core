@@ -4767,22 +4767,20 @@ mod tests {
         }
 
         // Routes outside the contract subtree keep their own cache policy. The
-        // node's homepage is HTML, so it is the case that catches the layer
-        // being widened to the whole router; the node's own pages are out of
-        // scope (#4289). The notification worker is deliberately cacheable.
+        // notification worker is deliberately cacheable. The homepage used to be
+        // the case that caught the layer being widened to the whole router. It
+        // now sends `no-store` itself (`dashboard_html_response`), as the node's
+        // other pages do, so widening the layer would no longer change them;
+        // `no_store_html`'s own test pins that it wraps only its routes.
         // (Whether the 404 fallback is wrapped depends on merge order here, so
         // `no_store_html`'s own test pins that.)
         let resp = get("/freenet-notify-sw.js".to_string(), None).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(cache_control(&resp).as_deref(), Some("max-age=3600"));
-        for (uri, status) in [("/", StatusCode::OK), ("/v1/version", StatusCode::OK)] {
+        for (uri, expected) in [("/", Some("no-store")), ("/v1/version", None)] {
             let resp = get(uri.to_string(), None).await;
-            assert_eq!(resp.status(), status, "{uri}");
-            assert_ne!(
-                cache_control(&resp).as_deref(),
-                Some("no-store"),
-                "{uri} is outside the contract subtree and must not get its no-store"
-            );
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            assert_eq!(cache_control(&resp).as_deref(), expected, "{uri}");
         }
 
         node.abort();
