@@ -191,6 +191,53 @@ fn parse_service_user(run_script: &str) -> Option<String> {
     (!user.is_empty() && !user.contains('\'')).then(|| user.to_string())
 }
 
+/// What starts the node in a run script.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NodeCommand {
+    pub(crate) binary: PathBuf,
+    pub(crate) home: PathBuf,
+    /// Flags added after `network`, all literal.
+    pub(crate) flags: String,
+}
+
+/// Read back the node's command from `run_script`, or `None` if anything in
+/// the script but its comments and literal flags after `network` differs from
+/// what [`generate_run_script`] writes: shell code can move the node's config
+/// directory in more ways than a text search can find.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn node_command(run_script: &str) -> Option<NodeCommand> {
+    fn code(script: &str) -> Vec<&str> {
+        script
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect()
+    }
+    // Undoes `sh_quote`, without its outer quotes.
+    let path = |quoted: &str| PathBuf::from(quoted.replace(r"'\''", "'"));
+
+    let lines = code(run_script);
+    let (_, home) = lines
+        .iter()
+        .find_map(|line| line.split_once(" env HOME='"))?;
+    let (home, _) = home.split_once("' USER=")?;
+    let (_, command) = lines.last()?.split_once("=1 '")?;
+    let (binary, flags) = command.rsplit_once("' network")?;
+    let literal = |c: char| c.is_ascii_alphanumeric() || " -_=.,:/".contains(c);
+    if !(flags.is_empty() || flags.starts_with(' ')) || !flags.chars().all(literal) {
+        return None;
+    }
+    let command = NodeCommand {
+        binary: path(binary),
+        home: path(home),
+        flags: flags.to_string(),
+    };
+    let user = parse_service_user(run_script)?;
+    let generated = generate_run_script(&command.binary, &user, &command.home, STATE_DIR);
+    (code(&format!("{}{flags}", generated.trim_end())) == lines).then_some(command)
+}
+
 const FINISH_TEMPLATE: &str = r#"#!/bin/sh
 # Runs after every exit of ./run and before runsv restarts it (runsv(8)):
 #   $1 = exit code of ./run, or -1 if a signal killed it
@@ -759,7 +806,7 @@ const WAITS: Waits = Waits {
     start: 2 * 10,
 };
 
-fn require_installed(layout: &RunitLayout) -> Result<()> {
+pub(crate) fn require_installed(layout: &RunitLayout) -> Result<()> {
     if layout.installed() {
         return Ok(());
     }

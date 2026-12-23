@@ -3017,11 +3017,13 @@ fn freenet_main() -> anyhow::Result<()> {
             // Commands like `sudo freenet service install --system` must not
             // eagerly create root-owned 0o700 data directories inside $HOME
             // before their own handler runs (see #3717).
+            let named_config_dir = cli.config.config_paths.config_dir.clone();
             cmd.run(
                 build_info::VERSION,
                 build_info::GIT_COMMIT,
                 build_info::GIT_DIRTY,
                 build_info::BUILD_TIMESTAMP,
+                named_config_dir,
                 || {
                     Ok(std::sync::Arc::new(
                         cli.config.config_paths.build(cli.config.id.as_deref())?,

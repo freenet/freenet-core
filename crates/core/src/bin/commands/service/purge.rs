@@ -1373,10 +1373,18 @@ pub(super) fn linux_purge_home(
 pub(super) fn linux_system_purge_dirs(home: &Path) -> [(&'static str, PathBuf); 4] {
     [
         ("data", home.join(".local/share/freenet")),
-        ("config", home.join(".config/freenet")),
+        ("config", linux_config_dir(home)),
         ("cache", home.join(".cache/freenet")),
         ("logs", home.join(".local/state/freenet")),
     ]
+}
+
+/// The config directory of a Linux node whose `HOME` is `home`, for when that is
+/// not this process's own user. Must match `ProjectDirs` as described on
+/// [`linux_system_purge_dirs`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn linux_config_dir(home: &Path) -> PathBuf {
+    home.join(".config/freenet")
 }
 
 /// The full set of leaf directories `purge_data_dirs` needs to touch in

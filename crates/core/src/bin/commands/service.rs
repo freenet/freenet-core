@@ -13,6 +13,7 @@
 //! - `single_instance` – macOS wrapper single-instance lock (flock-based)
 //! - `launch_at_login` – macOS Launch at Login, plist helpers, legacy migration
 //! - `cli_symlinks` – macOS first-launch `freenet`/`fdev` PATH symlink setup
+//! - `disable_marker` – where the daemon-disabled marker goes and who writes it
 //! - `wrapper` – process wrapper loop, state machine, log events
 //! - `purge` – data purge, doctor, process-reaping
 //! - `linux` – Linux/systemd service management
@@ -21,6 +22,7 @@
 //! - `windows` – Windows registry/task service management
 
 mod cli_symlinks;
+mod disable_marker;
 mod launch_at_login;
 mod linux;
 mod log_utils;
@@ -39,6 +41,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::report::ReportCommand;
+use disable_marker::MarkerSite;
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum ServiceCommand {
@@ -105,6 +108,9 @@ pub enum ServiceCommand {
     /// cannot bring the node back on reboot or re-login. The running service is restarted so the
     /// change takes effect straight away: the supervisor stays alive and only
     /// the node stops doing work. Re-enable with `freenet service enable`.
+    ///
+    /// On Linux with `--system` the config directory is that of the account the
+    /// service runs as, so this needs root unless you are that account.
     Disable {
         /// Target the system-wide service instead of the user service
         #[arg(long)]
@@ -154,6 +160,15 @@ pub enum ServiceCommand {
     /// and on Windows shows a system tray icon.
     #[command(hide = true)]
     RunWrapper,
+    /// Internal: write or remove the daemon-disabled marker in a config
+    /// directory. `sudo freenet service disable --system` runs this as the
+    /// service account.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    DisableMarker {
+        action: disable_marker::MarkerAction,
+        config_dir: PathBuf,
+    },
 }
 
 impl ServiceCommand {
@@ -177,9 +192,13 @@ impl ServiceCommand {
         git_commit: &str,
         git_dirty: &str,
         build_timestamp: &str,
+        named_config_dir: Option<PathBuf>,
         build_config_dirs: impl FnOnce() -> Result<Arc<ConfigPaths>>,
     ) -> Result<()> {
-        let config_dirs = if self.needs_config_paths() {
+        let system_marker = self.system_marker_site(named_config_dir.as_deref());
+        // Not for the system service: root's own directories have no part in
+        // it, and building them would create them.
+        let config_dirs = if self.needs_config_paths() && system_marker.is_none() {
             Some(build_config_dirs()?)
         } else {
             None
@@ -191,27 +210,18 @@ impl ServiceCommand {
                 purge,
                 keep_data,
             } => uninstall_service(*system, *purge, *keep_data),
-            ServiceCommand::Status { system } => service_status_reporting(
-                *system,
-                config_dirs
-                    .as_ref()
-                    .expect("Status requires ConfigPaths per needs_config_paths"),
-            ),
+            ServiceCommand::Status { system } => {
+                service_status_reporting(*system, marker_site(system_marker, config_dirs))
+            }
             ServiceCommand::Start { system } => start_service(*system),
             ServiceCommand::Stop { system } => stop_service(*system),
             ServiceCommand::Restart { system } => restart_service(*system),
-            ServiceCommand::Disable { system } => disable_daemon(
-                *system,
-                config_dirs
-                    .as_ref()
-                    .expect("Disable requires ConfigPaths per needs_config_paths"),
-            ),
-            ServiceCommand::Enable { system } => enable_daemon(
-                *system,
-                config_dirs
-                    .as_ref()
-                    .expect("Enable requires ConfigPaths per needs_config_paths"),
-            ),
+            ServiceCommand::Disable { system } => {
+                disable_daemon(*system, &marker_site(system_marker, config_dirs)?)
+            }
+            ServiceCommand::Enable { system } => {
+                enable_daemon(*system, &marker_site(system_marker, config_dirs)?)
+            }
             ServiceCommand::Doctor { system } => service_doctor(*system),
             ServiceCommand::Logs { err } => service_logs(*err),
             ServiceCommand::Report(cmd) => cmd.run(
@@ -223,8 +233,52 @@ impl ServiceCommand {
             ),
             ServiceCommand::UrlHandler(cmd) => cmd.run(),
             ServiceCommand::RunWrapper => run_wrapper(version),
+            #[cfg(target_os = "linux")]
+            ServiceCommand::DisableMarker { action, config_dir } => {
+                disable_marker::run_as_child(*action, config_dir)
+            }
         }
     }
+
+    /// The marker of the system-wide service, if this is a command that acts on
+    /// one (see [`disable_marker`]).
+    #[cfg(target_os = "linux")]
+    fn system_marker_site(&self, named_dir: Option<&Path>) -> Option<Result<MarkerSite>> {
+        #[allow(clippy::wildcard_enum_match_arm)] // no other command has a marker
+        let (system, subcommand) = match self {
+            ServiceCommand::Status { system } => (system, "status"),
+            ServiceCommand::Disable { system } => (system, "disable"),
+            ServiceCommand::Enable { system } => (system, "enable"),
+            _ => return None,
+        };
+        // SAFETY: `geteuid(2)` is always safe and touches no memory.
+        let euid = unsafe { libc::geteuid() };
+        disable_marker::system_marker_site(
+            linux::use_system_mode(*system),
+            named_dir,
+            euid,
+            subcommand,
+            linux::system_service_node,
+        )
+    }
+
+    /// Only Linux has services that run as another account.
+    #[cfg(not(target_os = "linux"))]
+    fn system_marker_site(&self, _named_dir: Option<&Path>) -> Option<Result<MarkerSite>> {
+        None
+    }
+}
+
+/// The marker a status, disable or enable command acts on: the system
+/// service's, else the one in the caller's own config directory.
+fn marker_site(
+    system_marker: Option<Result<MarkerSite>>,
+    config_dirs: Option<Arc<ConfigPaths>>,
+) -> Result<MarkerSite> {
+    system_marker.unwrap_or_else(|| {
+        let config_dirs = config_dirs.expect("ConfigPaths are built per needs_config_paths");
+        Ok(MarkerSite::own(config_dirs.config_dir()))
+    })
 }
 
 // ── Run-wrapper: compiled process wrapper for auto-update + tray icon ──
@@ -473,32 +527,27 @@ fn service_doctor(system: bool) -> Result<()> {
 // These are platform-independent: the disable state is a marker file in the
 // config dir (see `super::daemon_control`), honored by `freenet network` itself
 // at startup, so it works the same whether the node is supervised by systemd, a
-// launchd agent, or the tray wrapper. The `system` flag only selects which
-// service to restart so the change takes effect without waiting for a reboot.
+// launchd agent, or the tray wrapper. The `system` flag selects which service to
+// restart so the change takes effect without waiting for a reboot and, on Linux,
+// whose config dir holds the marker (see `disable_marker`).
 
 /// `freenet service disable`: write the persistent disable marker, then restart
 /// the running service so the node drops into its idle state immediately.
-fn disable_daemon(system: bool, config_dirs: &ConfigPaths) -> Result<()> {
-    let config_dir = config_dirs.config_dir();
-    let already = super::daemon_control::write_disabled_marker(&config_dir).with_context(|| {
-        format!(
-            "failed to write daemon-disabled marker in {}",
-            config_dir.display()
-        )
-    })?;
+fn disable_daemon(system: bool, marker: &MarkerSite) -> Result<()> {
+    // An error here must end the command: restarting a node that has no marker
+    // starts it.
+    let already = marker.disable()?;
 
     if already {
         println!("Freenet background daemon was already disabled.");
     } else {
         println!(
             "Freenet background daemon disabled. It will stay stopped across restarts and \
-             reboots until you run `freenet service enable`."
+             reboots until you run `{}`.",
+            marker.enable_command()
         );
     }
-    println!(
-        "Marker: {}",
-        super::daemon_control::disabled_marker_path(&config_dir).display()
-    );
+    println!("Marker: {}", marker.path().display());
 
     // Best-effort: restart the (still-supervised) service so the node re-reads
     // the marker and stops serving now instead of at the next reboot/relaunch.
@@ -525,15 +574,8 @@ fn disable_daemon(system: bool, config_dirs: &ConfigPaths) -> Result<()> {
 
 /// `freenet service enable`: remove the disable marker, then restart the service
 /// so the node comes back immediately.
-fn enable_daemon(system: bool, config_dirs: &ConfigPaths) -> Result<()> {
-    let config_dir = config_dirs.config_dir();
-    let was_disabled =
-        super::daemon_control::remove_disabled_marker(&config_dir).with_context(|| {
-            format!(
-                "failed to remove daemon-disabled marker in {}",
-                config_dir.display()
-            )
-        })?;
+fn enable_daemon(system: bool, marker: &MarkerSite) -> Result<()> {
+    let was_disabled = marker.enable()?;
 
     if !was_disabled {
         println!("Freenet background daemon was not disabled; nothing to do.");
@@ -558,16 +600,23 @@ fn enable_daemon(system: bool, config_dirs: &ConfigPaths) -> Result<()> {
 /// `freenet service status`, augmented with the persistent-disable state. When
 /// the daemon is disabled the underlying service may still report "active"
 /// (a supervised-but-idle node), so surface the disable explicitly first.
-fn service_status_reporting(system: bool, config_dirs: &ConfigPaths) -> Result<()> {
-    let config_dir = config_dirs.config_dir();
-    if super::daemon_control::is_daemon_disabled(&config_dir) {
+///
+/// Not knowing whether the node is disabled does not stop the status report.
+fn service_status_reporting(system: bool, marker: Result<MarkerSite>) -> Result<()> {
+    let disabled = marker.and_then(|marker| {
+        let disabled = marker
+            .is_disabled()
+            .with_context(|| format!("could not look for {}", marker.path().display()))?;
+        Ok(disabled.then_some(marker))
+    });
+    if let Err(e) = &disabled {
+        eprintln!("Note: cannot tell whether the node is disabled: {e:#}");
+    }
+    if let Ok(Some(marker)) = disabled {
         println!("Freenet background daemon: DISABLED (via `freenet service disable`).");
         println!("The node stays idle and will not join the network until you re-enable it:");
-        println!("    freenet service enable");
-        println!(
-            "Marker: {}",
-            super::daemon_control::disabled_marker_path(&config_dir).display()
-        );
+        println!("    {}", marker.enable_command());
+        println!("Marker: {}", marker.path().display());
         println!();
     }
     service_status(system)
