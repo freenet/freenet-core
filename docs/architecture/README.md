@@ -122,7 +122,7 @@ See [transport/README.md](transport/README.md) for detailed documentation.
 DHT implementation with small-world routing:
 
 - **Location-based routing** – Peers and contracts positioned on 1D ring [0, 1]
-- **Connection management** – Maintains 25-200 peer connections
+- **Connection management** – Maintains 25-64 peer connections by default (25-200 on gateways)
 - **Performance-aware routing** – Learns from routing history to optimize peer selection
 - **Small-world topology** – Kleinberg 1/d connection distribution, built by targeting and accepting connections that fill gaps in log-distance coverage
 

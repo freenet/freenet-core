@@ -4278,7 +4278,7 @@ fn max_connections_long_help() -> String {
          1 GiB, 80 at 2 GiB, 161 at 4 GiB; desktop peers cap effective QUIC \
          memory at 2 GiB so {DEFAULT_MAX_CONNECTIONS} is kept on >=2 GiB machines \
          while explicit values above 80 are capped at 80; gateways and hosted-mode \
-         servers scale with full RAM, keeping {DEFAULT_GATEWAY_MAX_CONNECTIONS} \
+         servers scale with full RAM, so {DEFAULT_GATEWAY_MAX_CONNECTIONS} fits \
          from about 5 GiB up), with a line in the log, but never below \
          min-number-of-connections. The configured value is kept.",
         summary = max_connections_help_summary()
