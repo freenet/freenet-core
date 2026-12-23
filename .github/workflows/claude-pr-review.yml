@@ -43,6 +43,8 @@ name: Claude PR Rule Review
 #   without the actor (PR author) needing write access. Without this, the
 #   action exits with "Actor does not have write permissions" on every
 #   first-party fork PR run (see freenet/freenet-core#4129).
+# - `allow_fork_prs: "true"` is needed as well: the action skips fork PRs
+#   by default, whoever opened them.
 # - The threat is prompt injection: a fork PR controls the diff content,
 #   and that content is fed to Claude. The defenses, in layers:
 #
@@ -422,6 +424,10 @@ jobs:
           # the top of this file. Only safe in combination with the read-only
           # `settings.permissions` lockdown below.
           allowed_non_write_users: '*'
+          # The action also skips every fork PR unless this is set, and
+          # `allowed_non_write_users` does not imply it. Without it a fork PR
+          # is never reviewed ("Review did not run").
+          allow_fork_prs: "true"
           # Lock Claude to read-only file inspection, scoped to the repo tree.
           #
           # `allow` grants ONLY Read/Glob/Grep — no Bash. With no Bash granted
