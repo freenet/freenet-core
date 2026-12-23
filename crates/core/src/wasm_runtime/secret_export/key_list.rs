@@ -1,0 +1,134 @@
+//! Combining a delegate's own list of its keys on import.
+//!
+//! A delegate that serves a key-value store to its app cannot enumerate its
+//! secrets on older nodes, so it keeps the list of stored keys in a secret of
+//! its own. River's chat delegate stores it as `<app contract id>:::key_index`,
+//! the CBOR map `{"keys": [<key bytes>, ...]}`, and shows only the rooms listed
+//! there.
+//!
+//! Import treats every other secret as opaque: on a collision one side wins. For
+//! the key list that loses data from the user's point of view. Someone who
+//! opened River on their own peer and then moved their rooms there kept the
+//! peer's list, so the moved rooms were stored and never shown, while the import
+//! reported success. The list is therefore the one secret that is combined.
+//!
+//! The fix is here rather than in River's delegate because changing that
+//! delegate's code changes its key, and it would not help the delegates already
+//! deployed.
+
+use std::collections::HashSet;
+
+use freenet_stdlib::prelude::{DelegateKey, SecretsId};
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
+
+use super::TargetScope;
+use crate::wasm_runtime::secrets_store::SecretsStore;
+
+/// How the raw name of a key list ends.
+const KEY_LIST_NAME_SUFFIX: &[u8] = b"::key_index";
+
+/// The stored form of a key list. Unknown fields make it something else, which
+/// is left alone rather than rewritten without them.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyList {
+    keys: Vec<Vec<u8>>,
+}
+
+/// Decrypted bytes, so wiped like the rest of the import's plaintext.
+impl Drop for KeyList {
+    fn drop(&mut self) {
+        self.keys.zeroize();
+    }
+}
+
+impl KeyList {
+    /// `None` unless `bytes` is exactly one key list.
+    fn decode(mut bytes: &[u8]) -> Option<Self> {
+        let list = ciborium::de::from_reader(&mut bytes).ok()?;
+        bytes.is_empty().then_some(list)
+    }
+
+    fn encode(&self) -> Option<Zeroizing<Vec<u8>>> {
+        let mut out = Zeroizing::new(Vec::new());
+        ciborium::ser::into_writer(self, &mut *out).ok()?;
+        Some(out)
+    }
+}
+
+/// Whether `plaintext` has the form of a key list.
+pub(super) fn is_key_list(plaintext: &[u8]) -> bool {
+    KeyList::decode(plaintext).is_some()
+}
+
+/// The value to store for a key list that both sides hold: the stored keys in
+/// their order, then the keys only `incoming` has.
+///
+/// `None` leaves the entry to the ordinary collision rule: `incoming` is not a
+/// key list, nothing (or something else) is stored under this name, or the
+/// stored list already has every key. With `overwrite` that last case is
+/// combined too, since the ordinary rule would drop the stored keys the bundle
+/// lacks.
+pub(super) fn combine(
+    store: &SecretsStore,
+    delegate: &DelegateKey,
+    secret_hash: &[u8; 32],
+    target_scope: &TargetScope,
+    incoming: &[u8],
+    overwrite: bool,
+) -> Option<Zeroizing<Vec<u8>>> {
+    let incoming = KeyList::decode(incoming)?;
+    // An unreadable stored value falls to the ordinary rule as well: kept and
+    // reported as skipped, or replaced under `overwrite`.
+    let stored = store
+        .read_secret_by_hash(delegate, secret_hash, &target_scope.as_scope())
+        .ok()?;
+    let mut list = KeyList::decode(&stored)?;
+    if known_by_another_name(store, delegate, secret_hash, target_scope) {
+        return None;
+    }
+
+    let before = list.keys.len();
+    let additions: Vec<Vec<u8>> = {
+        let mut seen: HashSet<&[u8]> = list.keys.iter().map(Vec::as_slice).collect();
+        incoming
+            .keys
+            .iter()
+            .filter(|key| seen.insert(key.as_slice()))
+            .cloned()
+            .collect()
+    };
+    list.keys.extend(additions);
+    let added = list.keys.len() - before;
+    if added == 0 && !overwrite {
+        return None;
+    }
+    tracing::info!(
+        delegate = %delegate.encode(),
+        kept = before,
+        added,
+        "Import combined a delegate's key list with the one already stored"
+    );
+    list.encode()
+}
+
+/// Whether the store knows this secret's raw name and it is not a key list's.
+///
+/// The name is unknown for a secret that itself arrived in an import (a bundle
+/// carries only name hashes) and was not rewritten since. Its form alone then
+/// decides, so that a second move still combines.
+fn known_by_another_name(
+    store: &SecretsStore,
+    delegate: &DelegateKey,
+    secret_hash: &[u8; 32],
+    target_scope: &TargetScope,
+) -> bool {
+    store
+        .list_secret_keys(delegate, target_scope.as_scope(), b"")
+        .unwrap_or_default()
+        .into_iter()
+        .map(SecretsId::new)
+        .find(|id| id.hash() == secret_hash)
+        .is_some_and(|id| !id.key().ends_with(KEY_LIST_NAME_SUFFIX))
+}

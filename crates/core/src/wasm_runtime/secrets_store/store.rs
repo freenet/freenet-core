@@ -2946,7 +2946,7 @@ impl SecretsStore {
     /// the export enumeration only ever recovers the hash, never a `SecretsId`.
     /// Decrypt logic (cipher selection + legacy-fallback chain) is identical to
     /// `get_secret`.
-    fn read_secret_by_hash(
+    pub(in crate::wasm_runtime) fn read_secret_by_hash(
         &self,
         delegate: &DelegateKey,
         secret_hash: &SecretKey,

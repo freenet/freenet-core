@@ -412,7 +412,11 @@ bundle FILE, by contrast, is never written in plaintext.
 
 **Collision handling.** On import, a secret that already exists at the
 same delegate+id is left untouched and reported as skipped, unless
-`--overwrite` is passed. For `--local` imports, `--overwrite` snapshots the
+`--overwrite` is passed. The one exception is a delegate's own list of its
+keys (a secret named `<app>:::key_index` holding the CBOR map
+`{"keys": [...]}`, as River's chat delegate keeps): the two lists are combined,
+with or without `--overwrite`, because either list alone would hide the other
+side's secrets from the app. For `--local` imports, `--overwrite` snapshots the
 prior value first (unconditionally, even if content matches, because foreign
 data is landing on top of local data) and then thins snapshot history per
 the retention policy. For `--into-user` imports, snapshots are disabled
