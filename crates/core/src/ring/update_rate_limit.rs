@@ -1502,7 +1502,7 @@ impl UpdateRateLimiter {
     }
 
     /// Total rejected UPDATEs since creation. Surfaced on the node
-    /// status dashboard via `RingStatsSnapshot` ("Rate-limited") — a
+    /// status dashboard via `RingStatsSnapshot` ("Over the rate limit") — a
     /// rising value is the operator's signal that the per-(sender,
     /// contract) limiter may be dropping legitimate relayed traffic.
     pub fn rejected_total(&self) -> u64 {
@@ -1512,7 +1512,7 @@ impl UpdateRateLimiter {
     /// Total UPDATEs dropped because the tracking map was at capacity
     /// and eviction could not free a slot for a new `(sender, contract)`
     /// pair. Surfaced separately from `rejected_total` on the dashboard
-    /// ("Capacity-dropped").
+    /// ("Dropped, table full").
     ///
     /// Since #4981 a full map is no longer sufficient to land here — the
     /// oldest entries are evicted instead — so a rising value means the
@@ -1526,7 +1526,7 @@ impl UpdateRateLimiter {
     }
 
     /// Total entries evicted to admit new pairs at capacity. Surfaced on
-    /// the dashboard ("Capacity-evicted") as the saturation signal: a
+    /// the dashboard ("Table entries replaced") as the saturation signal: a
     /// rising value means the node is relaying for more `(sender,
     /// contract)` pairs than [`MAX_TRACKED_PAIRS`], which is expected on
     /// a busy node and no longer costs those pairs their UPDATEs.
@@ -1536,7 +1536,7 @@ impl UpdateRateLimiter {
 
     /// Total UPDATEs dropped because the sending peer was over its
     /// budget for introducing brand-new `(sender, contract)` pairs.
-    /// Surfaced on the dashboard ("Fresh-id-dropped").
+    /// Surfaced on the dashboard ("Too many new contracts").
     ///
     /// This is the fresh-id-churn signal, and it is the one counter here
     /// that genuinely does suggest a peer is churning identities — the
@@ -1549,7 +1549,7 @@ impl UpdateRateLimiter {
 
     /// Total new pairs admitted WITHOUT a budget check because the
     /// sender map was full. Surfaced on the dashboard
-    /// ("Fresh-id-unmetered") because a safety valve nobody can see
+    /// ("New contracts not limited") because a safety valve nobody can see
     /// firing is the #4981 failure mode: this should be zero, and a
     /// non-zero value means `max_tracked_senders` is undersized for this
     /// node, so the budget is not actually bounding those senders.

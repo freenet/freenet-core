@@ -718,7 +718,11 @@ pub(crate) fn global_stats() -> FairQueueStats {
 /// per-sample line would be pure noise. The point is a single breadcrumb of the
 /// form "the client-dispatch queue got deep", which is precisely what #4912's
 /// logs could not show.
-const DEPTH_WARN_BANDS: [usize; 2] = [MAX_TOTAL_FAIR_QUEUE / 2, MAX_TOTAL_FAIR_QUEUE * 9 / 10];
+const DEPTH_WARN_BANDS: [usize; 2] = [BACKLOG_WARN_DEPTH, MAX_TOTAL_FAIR_QUEUE * 9 / 10];
+
+/// The first [`DEPTH_WARN_BANDS`] threshold. The dashboard says the queue is
+/// backed up from this CURRENT depth, so the page and the log agree.
+pub(crate) const BACKLOG_WARN_DEPTH: usize = MAX_TOTAL_FAIR_QUEUE / 2;
 
 /// After this many consecutive `ClientLocal` pops (while lower-tier work is
 /// waiting), `pop()` serves one lower-tier event regardless of pending

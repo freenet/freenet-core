@@ -394,10 +394,6 @@ main {
   font-size: 0.85rem;
   color: var(--fn-danger);
 }
-.nat-recent {
-  color: var(--text-muted);
-  font-size: 0.8rem;
-}
 .nat-verdict {
   display: inline-block;
   font-size: 0.75rem;
@@ -2120,6 +2116,118 @@ table.sortable thead th.sort-desc::after {
   color: var(--accent-light);
   border-bottom-color: var(--accent-primary);
   font-weight: 600;
+}
+/* Links at the top of the Diagnostics tab, one per card. */
+.diag-jump ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.diag-jump a {
+  display: inline-block;
+  padding: 0.3rem 0.65rem;
+  font-size: 0.8rem;
+  color: var(--accent-light);
+  text-decoration: none;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-color);
+  border-radius: 999px;
+}
+.diag-jump a:hover {
+  border-color: var(--accent-primary);
+}
+.diag-jump a:focus-visible,
+.counters-details > summary:focus-visible {
+  outline: 2px solid var(--fn-focus);
+  outline-offset: 2px;
+}
+.diag-section {
+  min-width: 0;
+  scroll-margin-top: 0.75rem;
+}
+/* Counters that mean something is wrong, shown in the first card because
+ * "More counters" is closed by default. Which ones: `build_counter_notes`. */
+.counter-notes {
+  margin-top: 0.75rem;
+  padding: 0.6rem 0.9rem;
+  font-size: 0.85rem;
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--fn-warning) 7%, transparent);
+  border: 1px solid color-mix(in srgb, var(--fn-warning) 30%, transparent);
+  border-left: 3px solid var(--fn-warning);
+  border-radius: 6px;
+}
+.counter-notes h3,
+.counter-group {
+  font-family: var(--font-sans);
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.counter-notes ul {
+  margin: 0.3rem 0;
+  padding-left: 1.2rem;
+}
+.counter-notes p {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+.counter-notes a {
+  color: var(--accent-light);
+}
+.counters-details > summary {
+  cursor: pointer;
+}
+.counters-details > summary h2 {
+  display: inline;
+}
+.counters-details > .note {
+  margin-top: 0.5rem;
+}
+.counter-group {
+  margin-top: 1rem;
+}
+.counters {
+  margin: 0.3rem 0 0;
+}
+.counter {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  column-gap: 1rem;
+  align-items: baseline;
+  padding: 0.45rem 0;
+  border-top: 1px solid var(--border-color);
+}
+.counter dt {
+  font-size: 0.85rem;
+  color: var(--text-primary);
+}
+.counter dd {
+  margin: 0;
+}
+.counter-value {
+  font-family: var(--font-mono);
+  font-size: 0.9rem;
+  text-align: right;
+  color: var(--text-primary);
+}
+.counter-note {
+  grid-column: 1 / -1;
+  font-size: 0.78rem;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  max-width: 70ch;
+}
+.diagnostics-muted + .hz-binding {
+  margin-top: 0.75rem;
+}
+.diagnostics-muted p {
+  margin: 0.4rem 0;
+  line-height: 1.45;
+  color: var(--text-secondary);
 }
 .dash-status-notice {
   margin-bottom: 0;

@@ -26,8 +26,8 @@ pub(super) use std::fmt::Write;
 
 use assets::{CSS, JS};
 use cards::{
-    build_ban_list_card, build_contracts_card, build_hosting_card, build_ops_card,
-    build_peers_card, build_status_card,
+    build_ban_list_card, build_contracts_card, build_counters_card, build_hosting_card,
+    build_ops_card, build_peers_card, build_status_card,
 };
 use contract_detail::contract_detail_html;
 use favicon::{build_dashboard_title, build_favicon_data_uri};
@@ -276,6 +276,31 @@ fn apps_card(hosted: bool) -> &'static str {
     }
 }
 
+/// The Diagnostics tab: links that jump to each card, then the cards.
+///
+/// Takes `(id, link text, card html)`. A card that renders nothing (an empty
+/// string) gets neither a section nor a link, so a link never points at a card
+/// that is not on the page. Ids start with `diag-`, which is how `dashboard.js`
+/// knows that a URL ending in one of them belongs to the Diagnostics tab.
+fn diagnostics_sections(sections: &[(&str, &str, String)]) -> String {
+    let mut links = String::new();
+    let mut cards = String::new();
+    for (id, label, card) in sections {
+        if card.is_empty() {
+            continue;
+        }
+        write!(links, r##"<li><a href="#{id}">{label}</a></li>"##).unwrap();
+        write!(
+            cards,
+            r#"<section class="diag-section" id="{id}">{card}</section>"#
+        )
+        .unwrap();
+    }
+    format!(
+        r#"<nav class="diag-jump" aria-label="Diagnostics sections"><ul>{links}</ul></nav>{cards}"#
+    )
+}
+
 /// Renders the homepage from an explicit snapshot rather than reading the
 /// process-global `network_status` state directly. Split out so tests can
 /// pass a known snapshot (including `None`) instead of relying on nothing
@@ -299,15 +324,30 @@ fn homepage_html_for(snap: Option<network_status::NetworkStatusSnapshot>, hosted
     let favicon = build_favicon_data_uri(&snap);
     let title = build_dashboard_title(&snap);
 
-    let status_card = build_status_card(&snap);
-    let peers_card = build_peers_card(&snap);
-    let hosting_card = build_hosting_card(&snap);
-    let ban_list_card = build_ban_list_card(&snap);
-    let contracts_card = build_contracts_card(&snap);
-    let ops_card = build_ops_card(&snap);
-    let transfer_card = cards::build_transfer_card_for(&snap, hosted);
+    let diagnostics = diagnostics_sections(&[
+        ("diag-status", "Status", build_status_card(&snap)),
+        ("diag-peers", "Peers", build_peers_card(&snap)),
+        (
+            "diag-transfer",
+            "Data transfer",
+            cards::build_transfer_card_for(&snap, hosted),
+        ),
+        (
+            "diag-telemetry",
+            "Telemetry",
+            cards::build_telemetry_card_for(&snap, hosted),
+        ),
+        ("diag-hosting", "Hosting", build_hosting_card(&snap)),
+        ("diag-bans", "Ban list", build_ban_list_card(&snap)),
+        (
+            "diag-subscriptions",
+            "Subscriptions",
+            build_contracts_card(&snap),
+        ),
+        ("diag-operations", "Operations", build_ops_card(&snap)),
+        ("diag-counters", "More counters", build_counters_card(&snap)),
+    ]);
     let telemetry_prompt = cards::build_telemetry_prompt_for(&snap, hosted);
-    let telemetry_card = cards::build_telemetry_card_for(&snap, hosted);
 
     let peer_id = snap
         .as_ref()
@@ -358,20 +398,16 @@ fn homepage_html_for(snap: Option<network_status::NetworkStatusSnapshot>, hosted
         peer_copy_btn = peer_copy_btn,
         pub_key = html_escape(pub_key),
         pub_copy_btn = pub_copy_btn,
-        status_card = status_card,
-        peers_card = peers_card,
-        transfer_card = transfer_card,
-        telemetry_card = telemetry_card,
-        hosting_card = hosting_card,
-        ban_list_card = ban_list_card,
-        contracts_card = contracts_card,
-        ops_card = ops_card,
+        diagnostics = diagnostics,
         apps_status_notice = apps_status_notice(&snap),
         telemetry_prompt = telemetry_prompt,
         app_list = known_apps::app_list_html(),
         apps_card = apps_card(hosted),
     )
 }
+
+#[cfg(test)]
+mod diagnostics_tab_tests;
 
 #[cfg(test)]
 mod tests {
@@ -710,7 +746,8 @@ mod tests {
             snap.open_connections = 1;
             snap.nat_stats.attempts = attempts as _;
             snap.nat_stats.successes = successes as _;
-            build_status_card(&Some(snap))
+            let snap = Some(snap);
+            build_status_card(&snap) + &build_counters_card(&snap)
         };
         assert!(html_for(3, 10).contains(NOTE), "some failures: note shown");
         assert!(
@@ -1167,7 +1204,12 @@ mod tests {
             address: "1.2.3.4:1234".parse().unwrap(),
             reason_html: "NAT traversal failed".to_string(),
         });
-        let html = build_status_card(&Some(snap));
+        let snap = Some(snap);
+        assert!(
+            !build_status_card(&snap).contains("NAT traversal failed"),
+            "ordinary failures do not belong in the first card"
+        );
+        let html = build_counters_card(&snap);
         // Should use <details> (collapsed) instead of prominent .diagnostics
         assert!(
             html.contains("diagnostics-muted"),
@@ -1186,6 +1228,13 @@ mod tests {
 
     #[test]
     fn failures_prominent_when_gateway_only_or_nat_blocked() {
+        // Both cards: the warning is in the first, routine failures are in
+        // "More counters", and neither may contradict the other.
+        let connection_cards = |snap: NetworkStatusSnapshot| {
+            let snap = Some(snap);
+            build_status_card(&snap) + &build_counters_card(&snap)
+        };
+
         // Connected only to gateways with persisting firewall warning:
         // failures must be prominent diagnostics, NOT demoted with "(normal)".
         let mut snap = base_snapshot();
@@ -1196,7 +1245,7 @@ mod tests {
             address: "1.2.3.4:1234".parse().unwrap(),
             reason_html: "NAT traversal failed".to_string(),
         });
-        let html = build_status_card(&Some(snap));
+        let html = connection_cards(snap);
         assert!(
             html.contains(r#"class="diagnostics""#),
             "failures should be prominent when gateway_only_persisting is true"
@@ -1228,7 +1277,7 @@ mod tests {
             address: "5.6.7.8:5678".parse().unwrap(),
             reason_html: "timeout".to_string(),
         });
-        let html = build_status_card(&Some(snap));
+        let html = connection_cards(snap);
         assert!(
             html.contains(r#"class="diagnostics""#),
             "failures should be prominent when NAT looks blocked"
@@ -1251,7 +1300,7 @@ mod tests {
         snap.gateway_only_persisting = true;
         snap.nat_stats.attempts = 2;
         snap.nat_stats.successes = 0;
-        let html = build_status_card(&Some(snap));
+        let html = connection_cards(snap);
         assert!(
             !html.contains("Failed attempts are normal"),
             "must not say 'Failed attempts are normal' while showing firewall warning"
@@ -1270,7 +1319,7 @@ mod tests {
             address: "5.6.7.8:5678".parse().unwrap(),
             reason_html: "timeout".to_string(),
         });
-        let html = build_status_card(&Some(snap));
+        let html = connection_cards(snap);
         assert!(html.contains(r#"class="diagnostics""#));
         assert!(!html.contains("diagnostics-muted"));
         assert!(!html.contains("(normal)"));
@@ -1289,7 +1338,7 @@ mod tests {
             address: "5.6.7.8:5678".parse().unwrap(),
             reason_html: "timeout".to_string(),
         });
-        let html = build_status_card(&Some(snap));
+        let html = connection_cards(snap);
         assert!(
             html.contains(r#"class="diagnostics-muted""#),
             "healthy connected node should still demote routine failures"
@@ -1313,7 +1362,7 @@ mod tests {
             address: "5.6.7.8:5678".parse().unwrap(),
             reason_html: "timeout".to_string(),
         });
-        let html = build_status_card(&Some(snap));
+        let html = connection_cards(snap);
         assert!(html.contains(r#"class="diagnostics""#));
         assert!(
             html.contains("5 connection attempts have failed since this node started 12s ago"),
@@ -1366,9 +1415,9 @@ mod tests {
         // UPDATE rate-limiter row — keeps the idle dashboard uncluttered.
         let snap = base_snapshot();
         assert_eq!(snap.ring_stats.updates_accepted, 0);
-        let html = build_status_card(&Some(snap));
+        let html = build_counters_card(&Some(snap));
         assert!(
-            !html.contains("Rate-limited"),
+            !html.contains("Over the rate limit"),
             "rate-limit row should be hidden when the limiter has seen no traffic"
         );
     }
@@ -1379,9 +1428,9 @@ mod tests {
         // uncluttered-dashboard rule as the rate limiter above.
         let snap = base_snapshot();
         assert_eq!(snap.fair_queue.high_water, 0);
-        let html = build_status_card(&Some(snap));
+        let html = build_counters_card(&Some(snap));
         assert!(
-            !html.contains("Queue depth"),
+            !html.contains("Waiting now"),
             "queue row should be hidden until the queue has been used"
         );
     }
@@ -1395,14 +1444,17 @@ mod tests {
         snap.fair_queue.depth_total = 0;
         snap.fair_queue.high_water = 4096;
         snap.fair_queue.rejected_global_capacity = 17;
-        let html = build_status_card(&Some(snap));
-        assert!(html.contains("Peak depth"), "peak-depth label missing");
+        let html = build_counters_card(&Some(snap));
         assert!(
-            html.contains("4096</span>"),
+            html.contains("Most waiting at once"),
+            "peak-depth label missing"
+        );
+        assert!(
+            html.contains("4096</dd>"),
             "peak depth must be shown even though the queue has since drained"
         );
         assert!(
-            html.contains("Queue-full rejects") && html.contains("17</span>"),
+            html.contains("Refused, queue full") && html.contains("17</dd>"),
             "queue-full reject count missing"
         );
     }
@@ -1418,13 +1470,13 @@ mod tests {
         snap.fair_queue.high_water = 100;
         snap.fair_queue.rejected_per_contract = 42;
         snap.fair_queue.rejected_global_capacity = 0;
-        let html = build_status_card(&Some(snap));
+        let html = build_counters_card(&Some(snap));
         assert!(
-            html.contains("Contract-cap rejects"),
+            html.contains("Refused, one contract too busy"),
             "per-contract rejections need their own label"
         );
         assert!(
-            html.contains("42</span>"),
+            html.contains("42</dd>"),
             "per-contract reject count must be displayed, not silently dropped"
         );
     }
@@ -1437,16 +1489,19 @@ mod tests {
         snap.ring_stats.updates_accepted = 1234;
         snap.ring_stats.updates_rate_limited = 56;
         snap.ring_stats.updates_capacity_dropped = 7;
-        let html = build_status_card(&Some(snap));
-        assert!(html.contains("UPDATEs relayed"), "accepted label missing");
-        assert!(html.contains("1234</span>"), "accepted count missing");
-        assert!(html.contains("Rate-limited"), "rate-limited label missing");
-        assert!(html.contains("56</span>"), "rate-limited count missing");
+        let html = build_counters_card(&Some(snap));
+        assert!(html.contains("Updates accepted"), "accepted label missing");
+        assert!(html.contains("1234</dd>"), "accepted count missing");
         assert!(
-            html.contains("Capacity-dropped"),
+            html.contains("Over the rate limit"),
+            "rate-limited label missing"
+        );
+        assert!(html.contains("56</dd>"), "rate-limited count missing");
+        assert!(
+            html.contains("Dropped, table full"),
             "capacity-dropped label missing"
         );
-        assert!(html.contains("7</span>"), "capacity-dropped count missing");
+        assert!(html.contains("7</dd>"), "capacity-dropped count missing");
     }
 
     #[test]
@@ -1455,9 +1510,9 @@ mod tests {
         // (operators want to see the limiter is active and healthy).
         let mut snap = base_snapshot();
         snap.ring_stats.updates_accepted = 10;
-        let html = build_status_card(&Some(snap));
+        let html = build_counters_card(&Some(snap));
         assert!(
-            html.contains("UPDATEs relayed"),
+            html.contains("Updates accepted"),
             "row should render once any UPDATE has been accepted"
         );
     }
@@ -1471,12 +1526,12 @@ mod tests {
         // surface the signal.
         let mut snap = base_snapshot();
         snap.ring_stats.updates_rate_limited = 1;
-        let html = build_status_card(&Some(snap));
+        let html = build_counters_card(&Some(snap));
         assert!(
-            html.contains("Rate-limited"),
+            html.contains("Over the rate limit"),
             "row must render when the limiter has rate-limited traffic"
         );
-        assert!(html.contains("1</span>"), "rate-limited count missing");
+        assert!(html.contains("1</dd>"), "rate-limited count missing");
     }
 
     #[test]
@@ -1486,12 +1541,12 @@ mod tests {
         // node that has ONLY ever capacity-dropped must still surface it.
         let mut snap = base_snapshot();
         snap.ring_stats.updates_capacity_dropped = 1;
-        let html = build_status_card(&Some(snap));
+        let html = build_counters_card(&Some(snap));
         assert!(
-            html.contains("Capacity-dropped"),
+            html.contains("Dropped, table full"),
             "row must render when the limiter has capacity-dropped traffic"
         );
-        assert!(html.contains("1</span>"), "capacity-dropped count missing");
+        assert!(html.contains("1</dd>"), "capacity-dropped count missing");
     }
 
     #[test]
@@ -3212,7 +3267,7 @@ mod tests {
         };
         let html = build_hosting_card(&Some(snap));
         assert!(
-            html.contains("Unified hosting decision"),
+            html.contains("Contracts this node hosts"),
             "card title — got:\n{html}"
         );
         assert!(
@@ -3550,7 +3605,7 @@ mod tests {
         };
         let html = build_hosting_card(&Some(snap));
         assert!(
-            html.contains("Unified hosting decision"),
+            html.contains("Contracts this node hosts"),
             "card still renders (hosting > 0) — got:\n{html}"
         );
         assert!(
@@ -4391,7 +4446,8 @@ mod tests {
             snap.nat_stats.successes = 0;
             snap.nat_stats.recent_attempts = attempts;
             snap.nat_stats.recent_successes = 0;
-            build_status_card(&Some(snap))
+            let snap = Some(snap);
+            build_status_card(&snap) + &build_counters_card(&snap)
         };
 
         for attempts in [1, NAT_MIN_ATTEMPTS_FOR_VERDICT - 1] {
