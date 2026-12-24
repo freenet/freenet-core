@@ -104,6 +104,11 @@ pub(super) const RABBIT_SVG_PATH: &str = concat!(
 /// Wrap a dashboard HTML page with anti-framing and MIME-sniffing headers so
 /// the local/hosted status UI (including the secret import modal) cannot be
 /// embedded in a cross-origin iframe.
+///
+/// `no-store` because the page shows the node's state at one moment, and
+/// `dashboard.js` takes loading it as proof that the node answered just now.
+/// Without it, Back shows an old copy from the browser's cache and dates it to
+/// the moment of going back.
 fn dashboard_html_response(body: String) -> impl IntoResponse {
     (
         [
@@ -118,6 +123,10 @@ fn dashboard_html_response(body: String) -> impl IntoResponse {
             (
                 axum::http::header::X_CONTENT_TYPE_OPTIONS,
                 axum::http::HeaderValue::from_static("nosniff"),
+            ),
+            (
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
             ),
         ],
         Html(body),
@@ -6422,7 +6431,8 @@ mod tests {
     #[tokio::test]
     async fn dashboard_html_routes_set_anti_framing_headers() {
         use axum::http::header::{
-            CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+            CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
+            X_FRAME_OPTIONS,
         };
 
         let responses = [
@@ -6465,6 +6475,14 @@ mod tests {
                     .and_then(|v| v.to_str().ok()),
                 Some("nosniff"),
                 "{route} must set X-Content-Type-Options: nosniff"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
+                "{route} must not be cached: dashboard.js takes a page load as \
+                 proof that the node answered"
             );
             let ct = resp
                 .headers()
