@@ -151,12 +151,13 @@ function makeFakeRefresh() {
 function makeWorld({ hidden }) {
   const timers = makeFakeTimers();
   const fake = makeFakeRefresh();
-  const vis = { hidden };
+  const vis = { hidden, confirming: false };
   const scheduler = createRefreshScheduler({
     setTimeout: timers.setTimeout,
     clearTimeout: timers.clearTimeout,
     refresh: fake.refresh,
     isHidden: () => vis.hidden,
+    isConfirmingOutage: () => vis.confirming,
   });
   return { timers, fake, vis, scheduler };
 }
@@ -317,6 +318,28 @@ const HIDDEN_MS = 60000;
   check(
     fake.started >= 6 && fake.started <= 18,
     `no-fork: sane total refresh count (${fake.started})`,
+  );
+}
+
+// --- 5. A hidden tab whose last refresh failed retries at the visible cadence
+//        until the outage is confirmed or over, then backs off again. --------
+{
+  const { timers, fake, vis, scheduler } = makeWorld({ hidden: true });
+  scheduler.scheduleRefresh();
+  await timers.advance(HIDDEN_MS);
+  vis.confirming = true; // that refresh failed
+  await fake.settleAll();
+  check(
+    timers.delays.at(-1) === VISIBLE_MS,
+    `confirming: hidden tab retries at ${VISIBLE_MS}ms, got ${timers.delays.at(-1)}`,
+  );
+  await timers.advance(VISIBLE_MS);
+  check(fake.started === 2, 'confirming: the quick retry ran');
+  vis.confirming = false;
+  await fake.settleAll();
+  check(
+    timers.delays.at(-1) === HIDDEN_MS,
+    `confirming: hidden cadence resumes, got ${timers.delays.at(-1)}`,
   );
 }
 

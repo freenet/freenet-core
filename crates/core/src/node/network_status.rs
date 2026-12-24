@@ -1197,6 +1197,9 @@ pub enum FailureReason {
 
 /// Initialize the global network status tracker.
 ///
+/// `listening_port` is the node's UDP port, or 0 for a node that has none
+/// because it never joins the network (`freenet local`).
+///
 /// In production `init()` runs exactly once, at node startup, on one of the
 /// two mutually-exclusive bring-up paths (`run_local_node` or `run_node`),
 /// so the first call installs the tracker. If it is called again — which in
@@ -1286,6 +1289,9 @@ pub fn is_known_gateway(addr: &SocketAddr) -> bool {
     })
 }
 
+/// How many of the most recent connection failures are kept, to bound memory.
+pub const MAX_RECORDED_FAILURES: usize = 20;
+
 /// Record a gateway connection failure with a classified reason.
 pub fn record_gateway_failure(address: SocketAddr, reason: FailureReason) {
     if let Some(status) = status_cell() {
@@ -1296,8 +1302,7 @@ pub fn record_gateway_failure(address: SocketAddr, reason: FailureReason) {
                 s.nat_stats.record(false);
             }
             s.gateway_failures.push(GatewayFailure { address, reason });
-            // Keep only the most recent failures to avoid unbounded growth
-            if s.gateway_failures.len() > 20 {
+            if s.gateway_failures.len() > MAX_RECORDED_FAILURES {
                 s.gateway_failures.remove(0);
             }
         }
@@ -2659,7 +2664,7 @@ pub fn get_snapshot() -> Option<NetworkStatusSnapshot> {
 /// [`get_snapshot`] as of `now`. Split out so a test can ask what the
 /// dashboard shows some time from now without sleeping or constructing an
 /// `Instant` in the past (which can underflow on a freshly booted machine).
-fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
+pub(crate) fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
     let status = status_cell()?;
     // Call every registered provider BEFORE taking the NETWORK_STATUS read
     // guard. Providers lock ring/connection state (e.g. the ring-stats provider
@@ -2722,6 +2727,10 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
 
     let s = status.read().ok()?;
 
+    let has_version_mismatch = s
+        .gateway_failures
+        .iter()
+        .any(|f| matches!(f.reason, FailureReason::VersionMismatch { .. }));
     let failures = s
         .gateway_failures
         .iter()
@@ -2747,6 +2756,10 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
                              port <code>{}</code> is open in your firewall.",
                             s.listening_port
                         )
+                    } else if has_version_mismatch {
+                        // The banner gives the cause and the fix; advice about
+                        // the port here would compete with it.
+                        "<strong>NAT traversal failed</strong>: Can't reach gateway.".to_string()
                     } else {
                         format!(
                             "<strong>NAT traversal failed</strong>: Can't reach gateway. \
@@ -2795,10 +2808,6 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
         gateway_only && gateway_only_is_persisting(s.gateway_only_since, now);
 
     let elapsed_secs = now.saturating_duration_since(s.started_at).as_secs();
-    let has_version_mismatch = s
-        .gateway_failures
-        .iter()
-        .any(|f| matches!(f.reason, FailureReason::VersionMismatch { .. }));
     let nat_stats = NatStatsSnapshot {
         attempts: s.nat_stats.attempts,
         successes: s.nat_stats.successes,

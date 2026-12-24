@@ -104,6 +104,11 @@ pub(super) const RABBIT_SVG_PATH: &str = concat!(
 /// Wrap a dashboard HTML page with anti-framing and MIME-sniffing headers so
 /// the local/hosted status UI (including the secret import modal) cannot be
 /// embedded in a cross-origin iframe.
+///
+/// `no-store` because the page shows the node's state at one moment, and
+/// `dashboard.js` takes loading it as proof that the node answered just now.
+/// Without it, Back shows an old copy from the browser's cache and dates it to
+/// the moment of going back.
 fn dashboard_html_response(body: String) -> impl IntoResponse {
     (
         [
@@ -118,6 +123,10 @@ fn dashboard_html_response(body: String) -> impl IntoResponse {
             (
                 axum::http::header::X_CONTENT_TYPE_OPTIONS,
                 axum::http::HeaderValue::from_static("nosniff"),
+            ),
+            (
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
             ),
         ],
         Html(body),
@@ -208,6 +217,7 @@ fn homepage_html() -> String {
 /// compile-isolation warning, or trouble). Returns an empty string when the
 /// node is healthy so the default view stays focused on apps.
 fn apps_status_notice(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
+    let trouble_help;
     let (class, icon, text) = match snap {
         None => ("health-connecting", "&#x231B;", "Starting up..."),
         Some(s) => match s.health {
@@ -242,17 +252,13 @@ fn apps_status_notice(snap: &Option<network_status::NetworkStatusSnapshot>) -> S
                 ("health-degraded", "&#x26A0;", detail)
             }
             network_status::HealthLevel::Trouble => {
-                let detail = if cards::has_version_mismatch(s) {
-                    "Version mismatch: this Freenet is older than the network needs. It normally updates itself; to update now, run freenet update, or download the latest from freenet.org."
-                } else {
-                    "Unable to connect: check firewall and network settings"
-                };
-                ("health-trouble", "&#x2716;", detail)
+                trouble_help = cards::trouble_help_html(s);
+                ("health-trouble", "&#x2716;", trouble_help.as_str())
             }
         },
     };
     format!(
-        r##"<div class="health-banner {class} dash-status-notice" id="dash-status-notice"><span class="dash-status-body"><span class="health-icon" aria-hidden="true">{icon}</span><span>{text}</span></span><a class="dash-status-link" href="#diagnostics">View diagnostics</a></div>"##
+        r##"<div class="health-banner {class} dash-status-notice" id="dash-status-notice"><div class="dash-status-body"><span class="health-icon" aria-hidden="true">{icon}</span><div>{text}</div></div><a class="dash-status-link" href="#diagnostics">View diagnostics</a></div>"##
     )
 }
 
@@ -699,6 +705,7 @@ mod tests {
         const NOTE: &str = "Failed attempts are normal";
         let html_for = |successes: u64, attempts: u64| {
             let mut snap = base_snapshot();
+            snap.open_connections = 1;
             snap.nat_stats.attempts = attempts as _;
             snap.nat_stats.successes = successes as _;
             build_status_card(&Some(snap))
@@ -6565,7 +6572,8 @@ mod tests {
     #[tokio::test]
     async fn dashboard_html_routes_set_anti_framing_headers() {
         use axum::http::header::{
-            CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+            CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
+            X_FRAME_OPTIONS,
         };
 
         let responses = [
@@ -6609,6 +6617,14 @@ mod tests {
                 Some("nosniff"),
                 "{route} must set X-Content-Type-Options: nosniff"
             );
+            assert_eq!(
+                resp.headers()
+                    .get(CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
+                "{route} must not be cached: dashboard.js takes a page load as \
+                 proof that the node answered"
+            );
             let ct = resp
                 .headers()
                 .get(CONTENT_TYPE)
@@ -6621,9 +6637,268 @@ mod tests {
         }
     }
 
+    const CANNOT_CONNECT_PORT: u16 = 31361;
+
+    /// The home page a minute and a bit after start, built the way the node
+    /// builds it (recorded events -> snapshot -> page), after `failures`
+    /// failed attempts to reach one gateway. With `connected`, a peer connects
+    /// before the failures.
+    fn page_after_nat_failures(failures: u32, connected: bool) -> String {
+        use crate::node::network_status as ns;
+        let _lock = ns::lock_global_state_for_test();
+        let _scope = ns::ScopedStatus::new();
+        ns::init(CANNOT_CONNECT_PORT, Default::default(), "0.2.180".into());
+        if connected {
+            ns::record_peer_connected("10.9.8.1:31337".parse().unwrap(), None, None);
+            ns::record_nat_attempt(true);
+        }
+        for _ in 0..failures {
+            ns::record_gateway_failure(
+                "10.9.8.7:31337".parse().unwrap(),
+                ns::FailureReason::NatTraversalFailed,
+            );
+        }
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        homepage_html_for(ns::snapshot_at(later), false)
+    }
+
+    /// Splits a home page into its Apps and Diagnostics panels.
+    fn apps_and_diagnostics(html: &str) -> (&str, &str) {
+        let apps = html.find(r#"id="dash-panel-apps""#).unwrap();
+        let diag = html.find(r#"id="dash-panel-diagnostics""#).unwrap();
+        (&html[apps..diag], &html[diag..])
+    }
+
+    /// The "cannot connect" text of a panel, from its opening tag to its end.
+    fn connection_help(panel: &str) -> &str {
+        let start = panel
+            .find(r#"<div class="connect-help">"#)
+            .unwrap_or_else(|| panic!("no connection help in:\n{panel}"));
+        let end = panel[start..].find("</div>").unwrap();
+        &panel[start..start + end]
+    }
+
+    /// Regression: with 0 peers the page said "Unable to connect" in red and
+    /// "Failed attempts are normal" just below, until the fifth failure.
+    #[test]
+    fn disconnected_page_gives_one_cause_at_any_number_of_failures() {
+        for failures in [0, 1, 2, 5, 12] {
+            let html = page_after_nat_failures(failures, false);
+            let (apps, diag) = apps_and_diagnostics(&html);
+            for panel in [apps, diag] {
+                assert!(panel.contains("health-trouble"), "{failures}: {panel}");
+                assert!(
+                    !panel.contains("are normal")
+                        && !panel.contains("is normal")
+                        && !panel.contains("(normal)"),
+                    "{failures} failure(s): the page calls them normal: {panel}"
+                );
+            }
+            // The banner's steps already say what to do about the port.
+            assert!(!diag.contains("nat-advice"), "{failures}: {diag}");
+            // The one gateway is listed once, however often it failed.
+            assert_eq!(
+                diag.matches("<li><code>10.9.8.7:31337</code>").count(),
+                usize::from(failures > 0),
+                "{failures}: {diag}"
+            );
+            if failures > 1 {
+                assert!(diag.contains(&format!("</code> ({failures} times): ")));
+            }
+        }
+    }
+
+    /// Both tabs name the port and give the same steps, in the same order.
+    #[test]
+    fn disconnected_banner_names_the_port_and_the_same_steps_on_both_tabs() {
+        let html = page_after_nat_failures(2, false);
+        let (apps, diag) = apps_and_diagnostics(&html);
+        let help = connection_help(apps);
+        assert_eq!(help, connection_help(diag));
+        assert!(help.contains("Unable to connect"), "{help}");
+        assert!(
+            help.contains(&format!("UDP port <code>{CANNOT_CONNECT_PORT}</code>")),
+            "{help}"
+        );
+        let steps = ["is online", "firewall", "router"].map(|s| help.find(s).expect(s));
+        assert!(steps.is_sorted(), "steps out of order: {help}");
+        assert_eq!(help.matches("<li>").count(), steps.len());
+        assert!(!help.contains('\u{2014}') && !help.contains("&mdash;"));
+    }
+
+    /// A version mismatch has its own fix, so the port steps and the blocked
+    /// port verdict must not compete with it.
+    #[test]
+    fn disconnected_version_mismatch_does_not_also_blame_the_port() {
+        use crate::node::network_status::NAT_MIN_ATTEMPTS_FOR_VERDICT;
+        let mut snap = base_snapshot();
+        snap.health = HealthLevel::Trouble;
+        snap.nat_stats.attempts = NAT_MIN_ATTEMPTS_FOR_VERDICT;
+        snap.nat_stats.recent_attempts = NAT_MIN_ATTEMPTS_FOR_VERDICT;
+        snap.failures.push(FailureSnapshot {
+            address: "10.0.0.1:31337".parse().unwrap(),
+            reason_html: "<strong>Version mismatch</strong>".to_string(),
+        });
+        let html = homepage_html_for(Some(snap), false);
+        assert!(html.contains("Version mismatch: this Freenet is older"));
+        for port_blame in [
+            r#"class="connect-help""#,
+            "Port may be blocked",
+            r#"class="nat-advice""#,
+        ] {
+            assert!(!html.contains(port_blame), "{port_blame} shown");
+        }
+    }
+
+    /// The same with recorded events: another gateway that could not be reached
+    /// at all must not bring the port advice back through the failure list.
+    #[test]
+    fn disconnected_version_mismatch_leaves_the_port_out_of_the_failure_list() {
+        use crate::node::network_status as ns;
+        let _lock = ns::lock_global_state_for_test();
+        let _scope = ns::ScopedStatus::new();
+        ns::init(CANNOT_CONNECT_PORT, Default::default(), "0.2.164".into());
+        let unreachable = || {
+            ns::record_gateway_failure(
+                "10.9.8.7:31337".parse().unwrap(),
+                ns::FailureReason::NatTraversalFailed,
+            )
+        };
+        unreachable();
+        let port = format!("UDP port <code>{CANNOT_CONNECT_PORT}</code>");
+        assert!(build_status_card(&ns::get_snapshot()).contains(&port));
+        ns::record_gateway_failure(
+            "10.9.8.8:31337".parse().unwrap(),
+            ns::FailureReason::VersionMismatch {
+                local: "0.2.164".into(),
+                gateway: "0.2.170".into(),
+            },
+        );
+        unreachable();
+        let card = build_status_card(&ns::get_snapshot());
+        assert!(card.contains("Can't reach gateway"), "{card}");
+        assert!(!card.contains("UDP port"), "{card}");
+    }
+
+    /// `freenet local` never joins the network: no port to open, no steps.
+    #[test]
+    fn local_mode_gets_no_connection_steps() {
+        let mut snap = base_snapshot();
+        snap.health = HealthLevel::Trouble;
+        snap.listening_port = 0;
+        let html = homepage_html_for(Some(snap), false);
+        let (apps, diag) = apps_and_diagnostics(&html);
+        for panel in [apps, diag] {
+            assert!(panel.contains("runs in local mode"), "{panel}");
+            assert!(!panel.contains("UDP port") && !panel.contains("Unable to connect"));
+        }
+    }
+
+    /// Only the latest failures are kept, so a full record gives a lower bound.
+    #[test]
+    fn failure_count_is_a_lower_bound_once_the_record_is_full() {
+        let max = crate::node::network_status::MAX_RECORDED_FAILURES as u32;
+        let below = page_after_nat_failures(max - 1, false);
+        assert!(below.contains(&format!("({} times)", max - 1)));
+        for failures in [max, max + 30] {
+            assert!(page_after_nat_failures(failures, false).contains(&format!("({max}+ times)")));
+        }
+    }
+
+    /// In the first minute there is no red banner yet, so the advice about a
+    /// port that looks blocked still has to come from the NAT line.
+    #[test]
+    fn connecting_node_keeps_the_port_advice_until_the_banner_gives_it() {
+        let mut snap = base_snapshot();
+        snap.nat_stats.attempts = crate::node::network_status::NAT_MIN_ATTEMPTS_FOR_VERDICT;
+        let html = build_status_card(&Some(snap));
+        assert!(!html.contains("connect-help") && html.contains("nat-advice"));
+        assert!(!html.contains("are normal"), "no peers: {html}");
+
+        // Nor is it called normal before there are enough failures to blame
+        // the port.
+        let mut snap = base_snapshot();
+        snap.nat_stats.attempts = 1;
+        assert!(!build_status_card(&Some(snap)).contains("are normal"));
+    }
+
+    /// A connected node with some failures keeps the reassurance.
+    #[test]
+    fn connected_node_with_some_failures_keeps_the_reassuring_note() {
+        for failures in [1, 2, 5] {
+            let html = page_after_nat_failures(failures, true);
+            let (apps, diag) = apps_and_diagnostics(&html);
+            assert!(!apps.contains("health-trouble") && !diag.contains("health-trouble"));
+            assert!(diag.contains("Failed attempts are normal"), "{diag}");
+            assert!(
+                diag.contains(&format!("{failures} recent connection attempt(s) failed")),
+                "the summary counts attempts, not lines: {diag}"
+            );
+        }
+    }
+
+    /// Regression: the same gateway failure was listed once per attempt.
+    #[test]
+    fn identical_failures_are_listed_once_with_a_count() {
+        let failure = |address: &str, reason: &str| FailureSnapshot {
+            address: address.parse().unwrap(),
+            reason_html: reason.to_string(),
+        };
+        let mut snap = base_snapshot();
+        snap.failures = vec![
+            failure("10.0.0.1:31337", "timed out"),
+            failure("10.0.0.2:31337", "timed out"),
+            failure("10.0.0.1:31337", "timed out"),
+            failure("10.0.0.1:31337", "refused"),
+            failure("10.0.0.1:31337", "timed out"),
+        ];
+        let html = build_status_card(&Some(snap));
+        let items: Vec<&str> = html
+            .split("<li>")
+            .skip(1)
+            .map(|rest| rest.split("</li>").next().unwrap())
+            .collect();
+        assert_eq!(
+            items,
+            [
+                "<code>10.0.0.1:31337</code> (3 times): timed out",
+                "<code>10.0.0.2:31337</code>: timed out",
+                "<code>10.0.0.1:31337</code>: refused",
+            ],
+        );
+    }
+
+    /// The telemetry request waits for a connection, then still appears.
+    #[test]
+    fn telemetry_prompt_waits_until_the_node_is_connected() {
+        let shown = |health, open_connections| {
+            let mut snap = base_snapshot();
+            snap.health = health;
+            snap.open_connections = open_connections;
+            snap.telemetry_control.configurable = true;
+            let html = homepage_html_for(Some(snap), false);
+            assert!(
+                html.contains(r#"id="telemetry-card""#),
+                "the setting itself is always available"
+            );
+            html.contains(r#"id="telemetry-prompt""#)
+        };
+        assert!(!shown(HealthLevel::Connecting, 0));
+        assert!(!shown(HealthLevel::Trouble, 0));
+        assert!(
+            !shown(HealthLevel::Connecting, 1),
+            "the page still says it is connecting"
+        );
+        assert!(!shown(HealthLevel::Trouble, 1), "version mismatch");
+        assert!(shown(HealthLevel::Healthy, 1));
+        assert!(shown(HealthLevel::Degraded, 1));
+    }
+
     #[test]
     fn telemetry_prompt_and_card_respect_hosted_prompted_and_restart_state() {
         let mut snap = Some(base_snapshot());
+        snap.as_mut().unwrap().health = HealthLevel::Healthy;
+        snap.as_mut().unwrap().open_connections = 1;
         snap.as_mut().unwrap().telemetry_control = network_status::TelemetryControlSnapshot {
             running_enabled: false,
             saved_enabled: false,

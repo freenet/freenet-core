@@ -130,6 +130,32 @@ fn failed_connections_line(snap: &network_status::NetworkStatusSnapshot) -> Stri
     )
 }
 
+/// What the red banner says, on both the Apps and the Diagnostics tab: one
+/// cause and what to do about it.
+pub(super) fn trouble_help_html(snap: &network_status::NetworkStatusSnapshot) -> String {
+    if has_version_mismatch(snap) {
+        return "<span>Version mismatch: this Freenet is older than the network needs. It normally updates itself; to update now, run freenet update, or download the latest from freenet.org.</span>".to_string();
+    }
+    if snap.listening_port == 0 {
+        // `freenet local`: there is no connection to fix.
+        return "<span>This node runs in local mode, so it does not connect to other peers.</span>"
+            .to_string();
+    }
+    // The steps run from the quickest check to the most work.
+    format!(
+        r#"<div class="connect-help">
+            <strong>Unable to connect to Freenet.</strong> Your internet connection may be down, or something may be blocking UDP port <code>{port}</code>. Try these in order:
+            <ol>
+                <li>Check that this computer is online.</li>
+                <li>Allow Freenet to use UDP port <code>{port}</code> in this computer's firewall.</li>
+                <li>Forward UDP port <code>{port}</code> to this computer on your router.</li>
+            </ol>
+            Freenet keeps trying to connect in the meantime.
+        </div>"#,
+        port = snap.listening_port,
+    )
+}
+
 pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
     let Some(snap) = snap else {
         return r#"<div class="card">
@@ -181,15 +207,11 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
             </div>"#
             .to_string(),
         network_status::HealthLevel::Trouble => {
-            let detail = if has_version_mismatch(snap) {
-                "Version mismatch: this Freenet is older than the network needs. It normally updates itself; to update now, run freenet update, or download the latest from freenet.org."
-            } else {
-                "Unable to connect — check firewall and network settings"
-            };
+            let detail = trouble_help_html(snap);
             format!(
                 r#"<div class="health-banner health-trouble">
                     <span class="health-icon">&#x2716;</span>
-                    <span>{detail}</span>
+                    {detail}
                 </div>"#,
             )
         }
@@ -451,7 +473,13 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         // routinely, so one or two failures are not a verdict on the port.
         let all_failed = snap.nat_stats.looks_blocked();
         let class = if all_failed { " nat-fail" } else { "" };
-        let extra = if all_failed && !snap.gateway_only_persisting {
+        // With no peers the red banner gives the cause and the steps, so this
+        // line must not add its own advice, nor blame the port when the cause
+        // is a version mismatch.
+        let disconnected = snap.open_connections == 0;
+        let banner_gives_steps =
+            disconnected && matches!(snap.health, network_status::HealthLevel::Trouble);
+        let extra = if all_failed && !snap.gateway_only_persisting && !banner_gives_steps {
             format!(
                 r#"<p class="nat-advice">All NAT traversal attempts have failed. Try forwarding UDP port <code>{}</code> on your router.</p>"#,
                 snap.listening_port
@@ -464,7 +492,8 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         let (recent, verdict) = if snap.nat_stats.recent_attempts > 0 {
             let rs = snap.nat_stats.recent_successes;
             let ra = snap.nat_stats.recent_attempts;
-            let verdict = if rs == 0 && all_failed {
+            let verdict = if rs == 0 && all_failed && !(disconnected && has_version_mismatch(snap))
+            {
                 r#" <span class="nat-verdict nat-verdict-bad">Port may be blocked</span>"#
                     .to_string()
             } else {
@@ -485,11 +514,13 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
             a = snap.nat_stats.attempts,
             recent = recent,
             verdict = verdict,
-            // Only when some attempts failed but not all, and not while the
-            // persisting gateway-only firewall warning is active: with no
-            // failures the note would describe something that did not happen,
-            // and when blocked or gateway-only it contradicts the warning.
-            note = if all_failed
+            // Only on a connected node where some attempts failed but not all,
+            // and not while the persisting gateway-only firewall warning is
+            // active: with no failures the note would describe something that
+            // did not happen, and when disconnected, blocked or gateway-only
+            // it contradicts the warning.
+            note = if disconnected
+                || all_failed
                 || snap.gateway_only_persisting
                 || snap.nat_stats.successes >= snap.nat_stats.attempts
             {
@@ -509,10 +540,33 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
     // degraded by a persisting gateway-only or blocked-NAT state. Showing
     // "(normal)" alongside a firewall or NAT warning contradicts the warning.
     let failures_html = if !snap.failures.is_empty() {
-        let mut items = String::new();
+        // A retried gateway fails the same way each time: one line per distinct
+        // failure, with a count. Once the record is full, older failures have
+        // been dropped from it, so a count is only a lower bound.
+        let or_more = if snap.failures.len() >= network_status::MAX_RECORDED_FAILURES {
+            "+"
+        } else {
+            ""
+        };
+        let mut distinct: Vec<(&network_status::FailureSnapshot, usize)> = Vec::new();
         for f in &snap.failures {
+            match distinct
+                .iter_mut()
+                .find(|(d, _)| d.address == f.address && d.reason_html == f.reason_html)
+            {
+                Some((_, count)) => *count += 1,
+                None => distinct.push((f, 1)),
+            }
+        }
+        let mut items = String::new();
+        for (f, count) in distinct {
+            let times = if count > 1 {
+                format!(" ({count}{or_more} times)")
+            } else {
+                String::new()
+            };
             items.push_str(&format!(
-                "<li><code>{}</code>: {}</li>",
+                "<li><code>{}</code>{times}: {}</li>",
                 f.address, f.reason_html
             ));
         }
@@ -806,6 +860,9 @@ pub(super) fn build_transfer_card_for(
 /// One-time telemetry opt-in prompt for existing users upgrading to the
 /// opt-in default (#6516). Shown only on local (non-hosted) nodes until
 /// the user answers or dismisses it, or if telemetry is already enabled.
+///
+/// Held back while the banner says the node is connecting or cannot connect,
+/// so the request never competes with a problem the user has to fix first.
 pub(super) fn build_telemetry_prompt_for(
     snap: &Option<network_status::NetworkStatusSnapshot>,
     hosted: bool,
@@ -816,6 +873,12 @@ pub(super) fn build_telemetry_prompt_for(
     let Some(snap) = snap else {
         return String::new();
     };
+    match snap.health {
+        network_status::HealthLevel::Healthy | network_status::HealthLevel::Degraded => {}
+        network_status::HealthLevel::Connecting | network_status::HealthLevel::Trouble => {
+            return String::new();
+        }
+    }
     let t = snap.telemetry_control;
     if !t.configurable || t.prompted || t.running_enabled || t.saved_enabled {
         return String::new();
