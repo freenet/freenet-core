@@ -401,6 +401,7 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
 fn nat_counts(nat: &network_status::NatStatsSnapshot) -> String {
     let mut counts = format!("{}/{} successful", nat.successes, nat.attempts);
     if nat.recent_attempts > 0 {
+        // Infallible: writing to a String cannot fail.
         write!(
             counts,
             " ({}/{} recent)",
@@ -633,6 +634,7 @@ pub fn build_counters_card(snap: &Option<network_status::NetworkStatusSnapshot>)
         ],
     ));
     if failures_are_ordinary(snap) && !snap.failures.is_empty() {
+        // Infallible: writing to a String cannot fail.
         write!(
             body,
             r#"<details class="diagnostics-muted" id="connection-failures">

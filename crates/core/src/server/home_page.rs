@@ -289,7 +289,9 @@ fn diagnostics_sections(sections: &[(&str, &str, String)]) -> String {
         if card.is_empty() {
             continue;
         }
+        // Infallible: writing to a String cannot fail.
         write!(links, r##"<li><a href="#{id}">{label}</a></li>"##).unwrap();
+        // Infallible: writing to a String cannot fail.
         write!(
             cards,
             r#"<section class="diag-section" id="{id}">{card}</section>"#
