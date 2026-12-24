@@ -257,20 +257,28 @@ same user, which can open and answer the approval page itself.
 A browser extension cannot use the native routes: the browser sends `Origin`
 and `Sec-Fetch-*` on its requests and cannot set an `Authorization` header on a
 WebSocket. It asks for a grant on `POST /v1/app-grants/extension-request` and
-polls `GET /v1/app-grants/extension-request/<id>` instead (#6861). These two
-routes have the same loopback, `Host`, forwarding-header and hosted-node
-refusals as the native ones, but require an `Origin` that is exactly one
-extension's origin (`chrome-extension://<32-letter id>` or
+polls `POST /v1/app-grants/extension-request/<id>`, with an empty body, instead
+(#6861). These two routes have the same loopback, `Host`, forwarding-header and
+hosted-node refusals as the native ones, but require an `Origin` that is
+exactly one extension's origin (`chrome-extension://<32-letter id>` or
 `moz-extension://<uuid>`), and answer CORS, including the preflight, for that
 origin only. One extension origin may have at most two requests waiting for
 the user and two polls open. The approval page shows the extension's origin
 next to the app, and the grant is bound to that origin and listed with it on
 the Apps and permissions page. Extension grants count toward the same limit
-as native grants. The extension should open the approval page with
-`tabs.create`. Firefox reports that as a cross-site load (#6910), so for a
-request an extension made, the page accepts a cross-site load that is a
-top-level document navigation. It refuses every other cross-site load, such as
-a frame or a script's fetch, and refuses all of them for a native request.
+as native grants.
+
+Poll with POST, not GET. The node answers a GET poll the same way, but Chrome
+and other Chromium browsers leave `Origin` off a GET from an extension that has
+`host_permissions` for the node, so the node refuses it with 403 (#6938). They
+send `Origin` on a POST, even an empty one. Nodes up to 0.2.181 accept only GET
+on this route and answer a POST poll with 405.
+
+The extension should open the approval page with `tabs.create`. Firefox reports
+that as a cross-site load (#6910), so for a request an extension made, the page
+accepts a cross-site load that is a top-level document navigation. It refuses
+every other cross-site load, such as a frame or a script's fetch, and refuses
+all of them for a native request.
 
 An upgrade whose `Origin` is an extension's is never accepted for its scheme
 alone. It is accepted only when its single `freenet-grant.<token>` WebSocket

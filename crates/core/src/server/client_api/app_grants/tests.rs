@@ -121,6 +121,20 @@ fn ext_poll_req(request_id: &str, origin: &str) -> Request<Body> {
         .unwrap()
 }
 
+/// The same poll sent as an empty POST, with the headers Chromium sends for an
+/// extension that has `host_permissions` for the node (#6938). Its GET would
+/// carry no `Origin`.
+fn ext_post_poll_req(request_id: &str, origin: &str) -> Request<Body> {
+    Request::post(format!("/v1/app-grants/extension-request/{request_id}"))
+        .header("host", HOST)
+        .header("origin", origin)
+        .header("sec-fetch-mode", "cors")
+        .header("sec-fetch-site", "none")
+        .header("content-length", "0")
+        .body(Body::empty())
+        .unwrap()
+}
+
 fn preflight_req(path: &str, origin: &str, method: &str) -> Request<Body> {
     Request::builder()
         .method("OPTIONS")
@@ -549,6 +563,7 @@ async fn every_route(r: &Router) -> Vec<(&'static str, Request<Body>)> {
     vec![
         ("ext-request", ext_create_req(CHROME)),
         ("ext-poll", ext_poll_req(&ext_request_id, CHROME)),
+        ("ext-post-poll", ext_post_poll_req(&ext_request_id, CHROME)),
         (
             "ext-preflight",
             preflight_req(ROUTE_EXT_REQUEST, CHROME, "POST"),
@@ -2099,6 +2114,7 @@ async fn extension_routes_refuse_anything_but_an_extension_origin() {
         for req in [
             strip(ext_create_req(CHROME)),
             strip(ext_poll_req(&request_id, CHROME)),
+            strip(ext_post_poll_req(&request_id, CHROME)),
             strip(preflight_req(ROUTE_EXT_REQUEST, CHROME, "POST")),
         ] {
             let (status, acao, _) = send_cors(&r, req).await;
@@ -2123,19 +2139,29 @@ async fn a_request_is_polled_only_by_the_origin_that_made_it() {
     let (native_request, native_approve) = create(&r).await;
     approve(&r, &native_approve).await;
 
-    let (status, acao, _) = send_cors(&r, ext_poll_req(&ext_request, FIREFOX)).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "another extension");
-    assert_eq!(acao.as_deref(), Some(FIREFOX));
+    for req in [
+        ext_poll_req(&ext_request, FIREFOX),
+        ext_post_poll_req(&ext_request, FIREFOX),
+    ] {
+        let (status, acao, _) = send_cors(&r, req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "another extension");
+        assert_eq!(acao.as_deref(), Some(FIREFOX));
+    }
     assert_eq!(
         send(&r, poll_req(&ext_request)).await.0,
         StatusCode::NOT_FOUND,
         "a native poll of an extension request"
     );
-    assert_eq!(
-        send_cors(&r, ext_poll_req(&native_request, CHROME)).await.0,
-        StatusCode::NOT_FOUND,
-        "an extension poll of a native request"
-    );
+    for req in [
+        ext_poll_req(&native_request, CHROME),
+        ext_post_poll_req(&native_request, CHROME),
+    ] {
+        assert_eq!(
+            send_cors(&r, req).await.0,
+            StatusCode::NOT_FOUND,
+            "an extension poll of a native request"
+        );
+    }
     // The right pollers still collect.
     assert_eq!(
         send_cors(&r, ext_poll_req(&ext_request, CHROME)).await.0,
@@ -2155,6 +2181,10 @@ async fn extension_preflight_allows_only_the_routes_methods_and_header() {
         (
             format!("/v1/app-grants/extension-request/{}", "a".repeat(64)),
             "GET",
+        ),
+        (
+            format!("/v1/app-grants/extension-request/{}", "a".repeat(64)),
+            "POST",
         ),
     ] {
         let resp = r
@@ -2262,21 +2292,33 @@ async fn extension_polls_are_capped_per_origin() {
     let r = router(&state);
     let (request_id, _) = ext_create(&r, CHROME).await;
     let (other_id, _) = ext_create(&r, FIREFOX).await;
+    // GET and POST polls share one cap.
     let held: Vec<_> = (0..MAX_POLLS_PER_ORIGIN)
-        .map(|_| {
+        .map(|i| {
             let r = r.clone();
-            let req = ext_poll_req(&request_id, CHROME);
+            let req = if i % 2 == 0 {
+                ext_post_poll_req(&request_id, CHROME)
+            } else {
+                ext_poll_req(&request_id, CHROME)
+            };
             tokio::spawn(async move { send_cors(&r, req).await })
         })
         .collect();
     let deadline = Instant::now() + Duration::from_secs(5);
     while state.0.polls.load(Ordering::SeqCst) < MAX_POLLS_PER_ORIGIN {
         assert!(Instant::now() < deadline, "the polls are open");
-        tokio::task::yield_now().await;
+        // A sleep, not a yield: the paused clock moves only when every task
+        // waits, so with a yield a refused poll would hang the test.
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    let (status, acao, _) = send_cors(&r, ext_poll_req(&request_id, CHROME)).await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(acao.as_deref(), Some(CHROME));
+    for req in [
+        ext_poll_req(&request_id, CHROME),
+        ext_post_poll_req(&request_id, CHROME),
+    ] {
+        let (status, acao, _) = send_cors(&r, req).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(acao.as_deref(), Some(CHROME));
+    }
     assert_eq!(
         state.0.polls.load(Ordering::SeqCst),
         MAX_POLLS_PER_ORIGIN,
@@ -2325,4 +2367,70 @@ async fn answered_requests_do_not_count_against_the_per_origin_cap() {
             StatusCode::OK
         );
     }
+}
+
+/// Chromium leaves `Origin` off a GET from an extension that has
+/// `host_permissions` for the node, but sends it on a POST (#6938). Such an
+/// extension must be able to collect its grant by POST alone, with the answers
+/// a GET poll gets.
+#[tokio::test(start_paused = true)]
+async fn extension_with_host_permissions_collects_its_grant_by_post() {
+    let (state, caps) = new_state();
+    let r = router(&state);
+    let (request_id, approve_id) = ext_create(&r, CHROME).await;
+
+    // Its GET poll has no `Origin`, and stays refused even though it names a
+    // real request.
+    let mut get = ext_poll_req(&request_id, CHROME);
+    get.headers_mut().remove("origin");
+    let (status, acao, _) = send_cors(&r, get).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(acao, None);
+
+    let (status, acao, body) = send_cors(&r, ext_post_poll_req(&request_id, CHROME)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(acao.as_deref(), Some(CHROME), "the extension may read it");
+    assert_eq!(json(&body)["status"], "pending");
+
+    approve(&r, &approve_id).await;
+    let (status, acao, body) = send_cors(&r, ext_post_poll_req(&request_id, CHROME)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(acao.as_deref(), Some(CHROME));
+    assert_eq!(json(&body)["status"], "approved");
+    let token = json(&body)["token"].as_str().unwrap().to_string();
+    assert_eq!(caps.native_grant_count().unwrap(), 1);
+
+    // A lost answer can be collected again, by either method.
+    for req in [
+        ext_post_poll_req(&request_id, CHROME),
+        ext_poll_req(&request_id, CHROME),
+    ] {
+        let (_, _, body) = send_cors(&r, req).await;
+        assert_eq!(json(&body)["token"], token.as_str());
+    }
+    assert_eq!(caps.native_grant_count().unwrap(), 1, "stored once");
+
+    // The grant is bound to the extension, as one collected by GET is.
+    assert!(matches!(
+        resolve_ext(&state, &token, FIREFOX).await,
+        GrantLookup::NotFound
+    ));
+    assert!(matches!(
+        resolve_ext(&state, &token, CHROME).await,
+        GrantLookup::Granted(_)
+    ));
+}
+
+/// Only the extension poll route takes POST: a native client sends no
+/// `Origin`, so it has no use for it.
+#[tokio::test]
+async fn native_poll_route_stays_get_only() {
+    let (state, _) = new_state();
+    let r = router(&state);
+    let (request_id, approve_id) = create(&r).await;
+    approve(&r, &approve_id).await;
+    let mut post = poll_req(&request_id);
+    *post.method_mut() = axum::http::Method::POST;
+    assert_eq!(send(&r, post).await.0, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(send(&r, poll_req(&request_id)).await.0, StatusCode::OK);
 }
