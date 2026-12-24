@@ -11,7 +11,8 @@
         --card: #1a2028;
         --accent: #60a5fa;
         --border: #2d3748;
-        --muted: #6b7280;
+        --muted: #9ca3af;
+        --error: #f87171;
       }
       @media (prefers-color-scheme: light) {
         :root {
@@ -21,6 +22,7 @@
           --accent: #2563eb;
           --border: #d1d5db;
           --muted: #6b7280;
+          --error: #dc2626;
         }
       }
       * {
@@ -104,7 +106,7 @@
         padding: 12px 0;
       }
       .error {
-        color: #ef4444;
+        color: var(--error);
         font-size: 14px;
         padding: 8px 0;
       }

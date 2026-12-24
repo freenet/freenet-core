@@ -154,6 +154,11 @@ body {
   color: var(--text-primary);
   line-height: 1.5;
 }
+/* Every link without a colour of its own: the browser's default blue is under
+ * 4.5:1 on both grounds. */
+a {
+  color: var(--accent-primary);
+}
 header {
   display: flex;
   justify-content: space-between;
@@ -168,6 +173,20 @@ header {
   display: flex;
   align-items: center;
   gap: 0.5rem;
+}
+/* Peer ID and public key. Beside the name on a wide screen, a second row of
+ * their own on a phone; each label stays with its value in both. */
+.header-ids {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  margin: 0 auto 0 0.5rem;
+}
+.header-id {
+  display: flex;
+  align-items: center;
+  min-width: 0;
 }
 .header-right {
   display: flex;
@@ -207,6 +226,7 @@ header {
   text-transform: uppercase;
   font-family: var(--font-sans);
   margin-right: 0.3rem;
+  white-space: nowrap;
 }
 .pub-key {
   font-family: var(--font-mono);
@@ -225,7 +245,11 @@ header {
 .pub-key:hover {
   color: var(--accent-light);
 }
+/* All three copy buttons are at least 24x24 px, the WCAG 2.2 minimum target. */
 .copy-btn {
+  flex: none;
+  min-width: 24px;
+  min-height: 24px;
   font-family: var(--font-sans);
   font-size: 0.7rem;
   color: var(--text-secondary);
@@ -372,8 +396,9 @@ main {
   color: var(--text-secondary);
   margin-top: 0.5rem;
 }
+/* Quiet by colour, never by opacity: fading the muted colour takes it under
+ * 4.5:1. */
 .external-addr.muted {
-  opacity: 0.6;
   font-style: italic;
 }
 .nat-stat {
@@ -749,7 +774,7 @@ code {
   margin-bottom: 0.25rem;
 }
 .muted-hint {
-  opacity: 0.6;
+  color: var(--text-muted);
   font-style: italic;
 }
 /* ── Ring stats metric row ── */
@@ -1220,11 +1245,12 @@ p:last-child {
   .header-right {
     margin-left: auto;
   }
-  .pub-key-label {
-    display: none;
+  .header-ids {
+    order: 1;
+    flex: 0 0 100%;
+    margin: 0;
   }
   .pub-key {
-    max-width: 10ch;
     font-size: 0.65rem;
   }
   .copy-btn {
@@ -1313,6 +1339,22 @@ p:last-child {
     padding: 0.4rem 0;
   }
 }
+/* What a phone's first header row has no room for: the "Local Peer" tag, and,
+ * while an update is on offer, the uptime and (on the narrowest) the logo. With
+ * all of them the row needs about 540 px, and without the uptime 350 px. */
+@media (max-width: 600px) {
+  .header-scope-home {
+    display: none;
+  }
+  header:has(.update-badge:not([hidden])) .uptime {
+    display: none;
+  }
+}
+@media (max-width: 360px) {
+  header:has(.update-badge:not([hidden])) .logo {
+    display: none;
+  }
+}
 @media (max-width: 400px) {
   .header-title {
     font-size: 0.9rem;
@@ -1380,6 +1422,8 @@ p:last-child {
 }
 
 .copy-btn-inline {
+  min-width: 24px;
+  min-height: 24px;
   font-family: var(--font-mono);
   font-size: 0.65rem;
   color: var(--text-muted);
@@ -1426,10 +1470,14 @@ table.sortable thead th.sort-desc::after {
 }
 /* ── Copy-to-clipboard contract button ── */
 .copy-key {
+  min-width: 24px;
+  min-height: 24px;
   background: none;
   border: none;
   padding: 0 0.25rem;
-  margin-left: 0.35rem;
+  /* The negative margins let the button use the row's padding, so rows do not
+   * grow with it. */
+  margin: -0.25rem 0 -0.25rem 0.35rem;
   cursor: copy;
   font: inherit;
   font-size: 0.85em;
@@ -2174,6 +2222,8 @@ table.sortable thead th.sort-desc::after {
   margin: 0;
 }
 .telemetry-dismiss-btn {
+  min-width: 24px;
+  min-height: 24px;
   background: transparent;
   border: none;
   color: var(--text-secondary);

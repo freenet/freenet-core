@@ -222,6 +222,9 @@ details.diag .info-grid {
   flex: 0 0 auto;
   width: 170px;
   height: auto;
+  /* A browser that rounds glyph widths up draws "this peer" a few pixels past
+   * the drawing's edge; the gap beside it has the room. */
+  overflow: visible;
 }
 .mini-ring text {
   font: 15px var(--font-mono);

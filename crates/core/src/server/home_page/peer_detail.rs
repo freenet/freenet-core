@@ -1643,6 +1643,8 @@ fn mini_ring(own: Option<f64>, peer: Option<f64>) -> String {
         let close = (own_at.1 - peer_at.1).abs() < 16.0 && (own_at.0 >= cx) == (peer_at.0 >= cx);
         let own_dy = if close && own_at.1 <= peer_at.1 {
             -5.0
+        } else if close {
+            16.0
         } else {
             4.0
         };
@@ -2049,6 +2051,57 @@ mod tests {
         let fallback = response_tile(&view, &Learned::of(&view));
         assert!(fallback.contains("emergency fallback"), "{fallback}");
         assert!(!fallback.contains("no specific record in"));
+    }
+
+    /// Every pair of positions on a 1/96 grid: both labels lie inside the
+    /// drawing and never on top of each other. Widths are nominal (0.6 em per
+    /// character); a browser that rounds glyph widths up draws slightly wider,
+    /// which `dashboard-readability.spec.ts` covers.
+    #[test]
+    fn mini_ring_labels_fit_and_never_overlap() {
+        const STEPS: u32 = 96;
+        // (left, right, top, bottom) of each label in viewBox units.
+        let boxes = |svg: &str| -> Vec<(f64, f64, f64, f64)> {
+            svg.split("<text ")
+                .skip(1)
+                .map(|t| {
+                    let attr = |name: &str| {
+                        let rest = t.split_once(&format!(r#"{name}=""#)).unwrap().1;
+                        rest.split_once('"').unwrap().0
+                    };
+                    let x: f64 = attr("x").parse().unwrap();
+                    let y: f64 = attr("y").parse().unwrap();
+                    let text = t.split_once('>').unwrap().1.split_once('<').unwrap().0;
+                    let width = 9.0 * text.len() as f64;
+                    let left = match attr("text-anchor") {
+                        "start" => x,
+                        "end" => x - width,
+                        other => panic!("unexpected anchor {other}"),
+                    };
+                    (left, left + width, y - 11.0, y + 4.0)
+                })
+                .collect()
+        };
+        let at = |i: u32| f64::from(i) / f64::from(STEPS);
+        for peer in 0..STEPS {
+            assert_eq!(boxes(&mini_ring(None, Some(at(peer)))).len(), 1);
+            for own in 0..STEPS {
+                let labels = boxes(&mini_ring(Some(at(own)), Some(at(peer))));
+                let pair = format!("you at {}, peer at {}", at(own), at(peer));
+                assert_eq!(labels.len(), 2, "{pair}");
+                for (left, right, top, bottom) in &labels {
+                    assert!(
+                        *left >= 0.0 && *right <= 240.0 && *top >= 0.0 && *bottom <= 100.0,
+                        "label outside the drawing: {pair}"
+                    );
+                }
+                let (a, b) = (labels[0], labels[1]);
+                assert!(
+                    a.1 <= b.0 || b.1 <= a.0 || a.3 <= b.2 || b.3 <= a.2,
+                    "labels overlap: {pair}"
+                );
+            }
+        }
     }
 
     /// A peer with a key but no ring location: routing predicts nothing, and
