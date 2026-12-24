@@ -13,9 +13,7 @@
 //! 5. Writes through the per-node `ExportOpManagerHandle` extension so
 //!    concurrent in-process nodes never clobber each other.
 
-use std::net::SocketAddr;
-
-use axum::extract::{ConnectInfo, DefaultBodyLimit};
+use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -26,6 +24,7 @@ use super::hosted_export::ExportOpManagerHandle;
 use super::hosted_import::{import_gate_or_reject, refuse_on_hosted_node};
 use super::permission_prompts::origin_is_exactly_same_origin;
 use super::{ApiVersion, OriginContractMap};
+use crate::client_events::client_peer::ClientPeer;
 use crate::server::{AllowedHosts, AllowedSourceCidrs};
 
 /// Small upper bound on the JSON request body (4 KiB).
@@ -73,24 +72,21 @@ async fn set_telemetry_preference_handler(req: axum::extract::Request) -> Respon
     let (parts, body) = req.into_parts();
     let headers = &parts.headers;
 
-    let source_ip = parts
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip());
+    let peer = ClientPeer::from_extensions(&parts.extensions);
     let allowed_hosts = parts.extensions.get::<AllowedHosts>();
     let allowed_source_cidrs = parts.extensions.get::<AllowedSourceCidrs>();
     let origin_contracts = parts.extensions.get::<OriginContractMap>();
 
     if let Err((status, reason)) = import_gate_or_reject(
         headers,
-        source_ip,
+        peer,
         allowed_hosts,
         allowed_source_cidrs,
         parts.uri.query(),
         origin_contracts,
     ) {
         tracing::warn!(
-            source_ip = ?source_ip,
+            source_ip = ?peer.and_then(|p| p.ip()),
             reason,
             "Rejected telemetry preference request"
         );
@@ -103,7 +99,7 @@ async fn set_telemetry_preference_handler(req: axum::extract::Request) -> Respon
 
     if !origin_is_exactly_same_origin(headers) {
         tracing::warn!(
-            source_ip = ?source_ip,
+            source_ip = ?peer.and_then(|p| p.ip()),
             "Rejected telemetry preference request: cross-port or mismatched Origin"
         );
         return (
@@ -195,7 +191,8 @@ async fn set_telemetry_preference_handler(req: axum::extract::Request) -> Respon
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{IpAddr, Ipv4Addr};
+    use axum::extract::ConnectInfo;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Arc;
 
     use axum::Extension;

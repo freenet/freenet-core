@@ -54,13 +54,12 @@
 //!   bytes), so an authenticated token-holder cannot exhaust node memory by
 //!   minting repeatedly; minting also shares the per-user EXPORT rate limit.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit},
+    extract::DefaultBodyLimit,
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header::CONTENT_TYPE},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -71,6 +70,7 @@ use serde_json::json;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
+use crate::client_events::client_peer::ClientPeer;
 use crate::client_events::user_op_rate_limit::UserOpRateLimiter;
 use crate::contract::BundleKeyKind;
 use crate::server::{AllowedHosts, AllowedSourceCidrs, HostedMode};
@@ -362,23 +362,23 @@ async fn mint_handler(req: axum::extract::Request) -> Response {
         .get::<HostedMode>()
         .map(|hm| hm.0)
         .unwrap_or(false);
-    let source_ip = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip());
+    let peer = ClientPeer::from_extensions(req.extensions());
     let headers = req.headers();
 
     // Same gate as the live export (hosted + loopback + XFP:https + valid
     // token). We take the user CONTEXT (the scope) and DISCARD the durable token
     // — the bundle is sealed under a fresh ephemeral key instead.
-    let (user_context, durable_token) =
-        match export_user_context_or_reject(headers, source_ip, hosted_mode) {
-            Ok(v) => v,
-            Err((status, reason)) => {
-                tracing::warn!(source_ip = ?source_ip, reason, "Rejected migration mint");
-                return (status, reason).into_response();
-            }
-        };
+    let (user_context, durable_token) = match export_user_context_or_reject(
+        headers,
+        peer,
+        hosted_mode,
+    ) {
+        Ok(v) => v,
+        Err((status, reason)) => {
+            tracing::warn!(source_ip = ?peer.and_then(|p| p.ip()), reason, "Rejected migration mint");
+            return (status, reason).into_response();
+        }
+    };
     // The durable token is only used to authenticate + scope; it is NEVER the
     // bundle key here (the mint seals under a fresh ephemeral key). Wipe it now
     // so it does not linger in freed memory — it must not leave this node.
@@ -601,10 +601,7 @@ async fn pull_import_handler(req: axum::extract::Request) -> Response {
     let (parts, body) = req.into_parts();
     let headers = &parts.headers;
 
-    let source_ip = parts
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip());
+    let peer = ClientPeer::from_extensions(&parts.extensions);
     let allowed_hosts = parts.extensions.get::<AllowedHosts>();
     let allowed_source_cidrs = parts.extensions.get::<AllowedSourceCidrs>();
     let origin_contracts = parts.extensions.get::<OriginContractMap>();
@@ -614,13 +611,13 @@ async fn pull_import_handler(req: axum::extract::Request) -> Response {
     // sandboxed contract iframe presents Origin: null and is rejected).
     if let Err((status, reason)) = import_gate_or_reject(
         headers,
-        source_ip,
+        peer,
         allowed_hosts,
         allowed_source_cidrs,
         parts.uri.query(),
         origin_contracts,
     ) {
-        tracing::warn!(source_ip = ?source_ip, reason, "Rejected migration pull-import");
+        tracing::warn!(source_ip = ?peer.and_then(|p| p.ip()), reason, "Rejected migration pull-import");
         return (status, reason).into_response();
     }
 

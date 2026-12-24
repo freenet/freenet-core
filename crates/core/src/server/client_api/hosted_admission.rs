@@ -91,6 +91,7 @@ use axum::response::{IntoResponse, Response};
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 
+use crate::client_events::client_peer::ClientPeer;
 use crate::server::ApiVersion;
 use crate::wasm_runtime::UserId;
 
@@ -402,13 +403,13 @@ pub(crate) fn for_node(hosted_mode: bool, max_users: u64) -> Option<HostedAdmiss
     }
 }
 
-/// The client's address: from [`CLIENT_IP_HEADER`] when the peer is loopback
-/// (the reverse proxy; IPv4-mapped loopback counts, as it does for the token
-/// gate), otherwise the peer itself. `None` when the peer is unknown, or
-/// loopback without a usable header.
-pub(crate) fn client_source(peer: Option<IpAddr>, headers: &HeaderMap) -> ClientSource {
+/// The client's address: from [`CLIENT_IP_HEADER`] when the peer is on this
+/// host ([`ClientPeer::is_same_host`]: the reverse proxy; IPv4-mapped loopback
+/// counts, as it does for the token gate), otherwise the peer's own address.
+/// `None` when the peer is unknown, or on this host without a usable header.
+pub(crate) fn client_source(peer: Option<ClientPeer>, headers: &HeaderMap) -> ClientSource {
     ClientSource(match peer {
-        Some(peer) if crate::client_events::websocket::is_loopback_source(peer) => {
+        Some(peer) if peer.is_same_host() => {
             let mut values = headers.get_all(CLIENT_IP_HEADER).iter();
             match (values.next(), values.next()) {
                 (None, _) => None,
@@ -430,7 +431,7 @@ pub(crate) fn client_source(peer: Option<IpAddr>, headers: &HeaderMap) -> Client
                 }
             }
         }
-        other => other,
+        other => other.and_then(|p| p.ip()),
     })
 }
 
@@ -542,7 +543,11 @@ const BUSY_PAGE_TEMPLATE: &str = include_str!("hosted_admission/busy.html");
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    fn tcp(ip: IpAddr) -> ClientPeer {
+        ClientPeer::tcp(SocketAddr::new(ip, 40000))
+    }
 
     fn valid_key() -> String {
         freenet_stdlib::prelude::ContractInstanceId::new([0u8; 32]).to_string()
@@ -802,28 +807,29 @@ mod tests {
     fn the_client_address_comes_from_the_header_only_behind_a_loopback_proxy() {
         let mut headers = HeaderMap::new();
         headers.insert(CLIENT_IP_HEADER, HeaderValue::from_static(" 198.51.100.7 "));
-        let loopback = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
-        let remote = Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        let loopback = Some(tcp(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        let remote_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let remote = Some(tcp(remote_ip));
         assert_eq!(
             client_source(loopback, &headers),
             ClientSource(Some("198.51.100.7".parse().unwrap()))
         );
         assert_eq!(
-            client_source(Some(IpAddr::V6(Ipv6Addr::LOCALHOST)), &headers),
+            client_source(Some(tcp(IpAddr::V6(Ipv6Addr::LOCALHOST))), &headers),
             ClientSource(Some("198.51.100.7".parse().unwrap()))
         );
         // A dual-stack listener reports the proxy as IPv4-mapped loopback;
         // the token gate trusts that form, so this must too.
         assert_eq!(
             client_source(
-                Some(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped())),
+                Some(tcp(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()))),
                 &headers
             ),
             ClientSource(Some("198.51.100.7".parse().unwrap()))
         );
         assert_eq!(
             client_source(remote, &headers),
-            ClientSource(remote),
+            ClientSource(Some(remote_ip)),
             "a client off-host cannot choose its own address"
         );
         assert_eq!(

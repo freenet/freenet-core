@@ -79,7 +79,7 @@
 //! [`MAX_APPS_PER_DELEGATE`] or [`MAX_DELEGATES_PER_CLIENT`] is now held for
 //! the life of the connection rather than for 30 minutes after its last
 //! request, and both caps refuse newcomers. Behind a colocated reverse proxy
-//! every client is `Local` (see `ConnectionScope::from_source_ip`), so
+//! every client is `Local` (see `ConnectionScope::from_peer`), so
 //! [`LOCAL_RESERVED_SLOTS`] does not help there, and the 129th concurrent
 //! connection to one delegate is refused until one of the 128 disconnects. The
 //! refusal is silent to the app: its direct replies still arrive, but it gets

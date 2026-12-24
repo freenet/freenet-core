@@ -55,9 +55,7 @@ async fn web_home_v2(
         ApiVersion::V2,
         query,
         hosted,
-        extensions
-            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-            .map(|ci| ci.0),
+        crate::client_events::client_peer::ClientPeer::from_extensions(&extensions),
         host_trusted,
         origin_contracts,
         extensions.get::<crate::server::custom_domains::CustomDomainRequest>(),
@@ -92,9 +90,7 @@ async fn web_subpages_v2(
         &config,
         rs,
         hosted,
-        extensions
-            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-            .map(|ci| ci.0),
+        crate::client_events::client_peer::ClientPeer::from_extensions(&extensions),
         host_trusted,
         origin_contracts,
         extensions.get::<crate::server::custom_domains::CustomDomainRequest>(),
