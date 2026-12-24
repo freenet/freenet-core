@@ -17,11 +17,17 @@
 //!
 //! The chunk is refused and the stream it belongs to is dropped, since it can no
 //! longer complete. The client gets one error; the rest of that stream's chunks
-//! are ignored. Refusing (rather than evicting someone else's stream) cannot
-//! lock newcomers out: a held stream only ages, nothing a client sends renews
-//! it, so its bytes are free again after [`STREAM_TTL`] plus about one ping
-//! interval, and the client can retry. Requests small enough to need no
-//! chunking are unaffected.
+//! are ignored. The same happens to a stream that takes longer than
+//! [`STREAM_TTL`]. Requests small enough to need no chunking are unaffected.
+//!
+//! Nothing a client sends renews a stream, so held bytes always come free, but a
+//! client may start another upload as soon as they do. One user is therefore
+//! limited to half of the node's budget (or one largest upload, where half is
+//! less than that), which leaves the rest to others.
+//!
+//! Expiry runs when a chunk arrives and on every ping tick. While the connection
+//! loop is busy sending a response it runs late; the bytes stay charged until
+//! then, so the limits hold regardless.
 //!
 //! # What is not counted
 //!
@@ -29,13 +35,13 @@
 //! being received or decoded, and the copy made when a stream completes, are
 //! bounded by [`WEBSOCKET_MAX_MESSAGE_SIZE`] per connection as for any request.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use freenet_stdlib::client_api::streaming::{
-    MAX_CONCURRENT_STREAMS, ReassemblyBuffer, StreamError,
+    CHUNK_SIZE, MAX_CONCURRENT_STREAMS, MAX_TOTAL_CHUNKS, ReassemblyBuffer, StreamError,
 };
 use parking_lot::Mutex;
 // Connection state of the client API, which the simulation does not drive; its
@@ -51,19 +57,28 @@ use crate::wasm_runtime::UserId;
 /// 64 MiB in chunks and send one request's chunks before the next one's.
 const PER_CONNECTION_BYTES: usize = WEBSOCKET_MAX_MESSAGE_SIZE;
 
-/// Bytes of unfinished chunked requests one hosted user may hold over all their
-/// connections: room for the largest upload from two tabs at once.
-const PER_USER_BYTES: usize = 2 * PER_CONNECTION_BYTES;
+/// The largest request the stdlib clients send in chunks: 64 MiB.
+const LARGEST_UPLOAD_BYTES: usize = MAX_TOTAL_CHUNKS as usize * CHUNK_SIZE;
+
+/// Most bytes of unfinished chunked requests one hosted user may hold over all
+/// their connections, however large the node's budget: room for the largest
+/// upload from several tabs at once.
+const PER_USER_MAX_BYTES: usize = 2 * PER_CONNECTION_BYTES;
 
 /// Share of the node's memory limit that unfinished chunked requests of all
 /// connections together may use, as a divisor: one eighth, the share hosted
 /// contracts get by default (`DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE`).
 const NODE_MEMORY_DIVISOR: usize = 8;
 
+/// Most the node-wide budget grows to on a large host: 2 GiB, or 32 of the
+/// largest uploads in progress at once.
+const CHUNK_REASSEMBLY_MAX_BYTES: usize = 32 * LARGEST_UPLOAD_BYTES;
+
 /// How long a stream may take to complete, counted from its first chunk. Equal
 /// to the stdlib buffer's own (private) limit, which it applies only when a
 /// chunk arrives. If the stdlib drops a stream a moment before this module
 /// does, its bytes stay charged until the next [`BoundedReassembly::expire`].
+/// A largest upload therefore needs about 9 Mbit/s, as it did before.
 pub(super) const STREAM_TTL: Duration = Duration::from_secs(60);
 
 /// Bytes held per node and per hosted user. One per node, shared by all its
@@ -78,6 +93,8 @@ struct Inner {
     held: Mutex<Held>,
 }
 
+/// One lock for both totals, not a `DashMap` of users, because a charge has to
+/// check and change the two together. It is held for a few additions.
 #[derive(Default)]
 struct Held {
     node: usize,
@@ -89,10 +106,9 @@ struct Held {
 impl ReassemblyBudget {
     /// The budget for a node on this host.
     pub(super) fn for_host() -> Self {
-        Self::new(
-            node_limit_for(crate::wasm_runtime::read_total_ram_bytes()),
-            PER_USER_BYTES,
-        )
+        let node_limit =
+            chunk_reassembly_budget_for(crate::wasm_runtime::read_total_ram_bytes().unwrap_or(0));
+        Self::new(node_limit, user_limit_within(node_limit))
     }
 
     fn new(node_limit: usize, user_limit: usize) -> Self {
@@ -153,11 +169,16 @@ impl ReassemblyBudget {
     }
 }
 
-/// The node-wide limit for a node that may use `memory` bytes (`None` when that
-/// cannot be read). Never less than one connection's limit, so the largest
-/// request still fits on a small host.
-fn node_limit_for(memory: Option<usize>) -> usize {
-    (memory.unwrap_or(0) / NODE_MEMORY_DIVISOR).max(PER_CONNECTION_BYTES)
+/// The node-wide budget for a node that may use `memory_limit` bytes. Never less
+/// than one connection's limit, so the largest request still fits on a small
+/// host (or one whose memory cannot be read, given as 0).
+pub(crate) fn chunk_reassembly_budget_for(memory_limit: usize) -> usize {
+    (memory_limit / NODE_MEMORY_DIVISOR).clamp(PER_CONNECTION_BYTES, CHUNK_REASSEMBLY_MAX_BYTES)
+}
+
+/// One hosted user's limit on a node whose budget is `node_limit`.
+fn user_limit_within(node_limit: usize) -> usize {
+    (node_limit / 2).clamp(LARGEST_UPLOAD_BYTES, PER_USER_MAX_BYTES)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -170,20 +191,32 @@ pub(super) enum ReassemblyError {
     UserLimit { max: usize },
     #[error("the node is receiving too many large requests; retry shortly")]
     NodeLimit,
+    #[error("chunked request took longer than {} seconds to arrive", STREAM_TTL.as_secs())]
+    Expired,
 }
 
-enum StreamState {
-    /// Chunks are held in the stdlib buffer.
-    Receiving { bytes: usize, opened: Instant },
-    /// A chunk was refused; the rest of the stream is ignored.
-    Refused { at: Instant },
+/// A stream whose chunks so far are in the stdlib buffer.
+struct Receiving {
+    bytes: usize,
+    opened: Instant,
+}
+
+/// A stream that was dropped before it completed. It holds no bytes.
+struct Dropped {
+    stream_id: u32,
+    /// The client has been sent the error.
+    reported: bool,
 }
 
 /// One connection's chunked requests. Dropping it, however the connection
 /// ends, returns its bytes to the budget.
 pub(super) struct BoundedReassembly {
     buffer: ReassemblyBuffer,
-    streams: HashMap<u32, StreamState>,
+    streams: HashMap<u32, Receiving>,
+    /// The last few dropped streams, oldest first, whose remaining chunks are
+    /// ignored. As many as can be in progress at once; forgetting one early
+    /// only means its next chunk is judged again.
+    dropped: VecDeque<Dropped>,
     /// Sum of `bytes` over the receiving streams.
     held: usize,
     budget: ReassemblyBudget,
@@ -196,6 +229,7 @@ impl BoundedReassembly {
         Self {
             buffer: ReassemblyBuffer::new(),
             streams: HashMap::new(),
+            dropped: VecDeque::new(),
             held: 0,
             budget,
             user,
@@ -211,18 +245,23 @@ impl BoundedReassembly {
         data: Bytes,
     ) -> Result<Option<Vec<u8>>, ReassemblyError> {
         self.expire();
-        if let Some(StreamState::Refused { .. }) = self.streams.get(&stream_id) {
+        if let Some(at) = self.dropped.iter().position(|d| d.stream_id == stream_id) {
             if index != 0 {
-                return Ok(None);
+                let reported = std::mem::replace(&mut self.dropped[at].reported, true);
+                return if reported {
+                    Ok(None)
+                } else {
+                    Err(ReassemblyError::Expired)
+                };
             }
             // Clients send chunks in order, so this is a new request reusing
             // the id.
-            self.streams.remove(&stream_id);
+            self.dropped.remove(at);
         }
 
         let len = data.len();
         if let Err(refused) = self.charge(len) {
-            self.refuse(stream_id);
+            self.drop_stream(stream_id, true);
             return Err(refused);
         }
         // Read before the stdlib reads its own clock, so that this module
@@ -230,18 +269,13 @@ impl BoundedReassembly {
         let now = Instant::now();
         match self.buffer.receive_chunk(stream_id, index, total, data) {
             Ok(None) => {
-                match self.streams.get_mut(&stream_id) {
-                    Some(StreamState::Receiving { bytes, .. }) => *bytes += len,
-                    Some(StreamState::Refused { .. }) | None => {
-                        self.streams.insert(
-                            stream_id,
-                            StreamState::Receiving {
-                                bytes: len,
-                                opened: now,
-                            },
-                        );
-                    }
-                }
+                self.streams
+                    .entry(stream_id)
+                    .or_insert(Receiving {
+                        bytes: 0,
+                        opened: now,
+                    })
+                    .bytes += len;
                 Ok(None)
             }
             Ok(Some(payload)) => {
@@ -257,47 +291,36 @@ impl BoundedReassembly {
         }
     }
 
-    /// Drop streams that have been incomplete for [`STREAM_TTL`].
+    /// Drop streams that have been incomplete for [`STREAM_TTL`]. The client is
+    /// told if it sends another chunk of one.
     pub(super) fn expire(&mut self) {
         let expired: Vec<u32> = self
             .streams
             .iter()
-            .filter(|(_, state)| {
-                let since = match state {
-                    StreamState::Receiving { opened, .. } => opened,
-                    StreamState::Refused { at } => at,
-                };
-                since.elapsed() >= STREAM_TTL
-            })
+            .filter(|(_, stream)| stream.opened.elapsed() >= STREAM_TTL)
             .map(|(id, _)| *id)
             .collect();
         for id in expired {
-            self.forget(id);
+            self.drop_stream(id, false);
         }
     }
 
-    /// Drop a stream and ignore the rest of its chunks.
-    fn refuse(&mut self, stream_id: u32) {
+    /// Drop an incomplete stream and ignore the rest of its chunks.
+    fn drop_stream(&mut self, stream_id: u32, reported: bool) {
         self.forget(stream_id);
-        // Remember as many refused streams as could be in progress at once.
-        // Forgetting one early only means its next chunk is judged again.
-        let refused = self.streams.iter().filter_map(|(id, state)| match state {
-            StreamState::Refused { at } => Some((*at, *id)),
-            StreamState::Receiving { .. } => None,
-        });
-        if refused.clone().count() >= MAX_CONCURRENT_STREAMS
-            && let Some((_, oldest)) = refused.min()
-        {
-            self.streams.remove(&oldest);
+        if self.dropped.len() >= MAX_CONCURRENT_STREAMS {
+            self.dropped.pop_front();
         }
-        self.streams
-            .insert(stream_id, StreamState::Refused { at: Instant::now() });
+        self.dropped.push_back(Dropped {
+            stream_id,
+            reported,
+        });
     }
 
-    /// Drop everything known about a stream and return its bytes.
+    /// Remove a stream and return its bytes.
     fn forget(&mut self, stream_id: u32) {
         self.buffer.remove_stream(stream_id);
-        if let Some(StreamState::Receiving { bytes, .. }) = self.streams.remove(&stream_id) {
+        if let Some(Receiving { bytes, .. }) = self.streams.remove(&stream_id) {
             self.release(bytes);
         }
     }
@@ -329,7 +352,6 @@ impl Drop for BoundedReassembly {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freenet_stdlib::client_api::streaming::{CHUNK_SIZE, MAX_TOTAL_CHUNKS};
 
     const MIB: usize = 1024 * 1024;
 
@@ -348,7 +370,8 @@ mod tests {
     /// The largest request a stdlib client sends in chunks still arrives.
     #[test]
     fn the_largest_client_upload_fits_every_limit() {
-        let budget = ReassemblyBudget::new(node_limit_for(None), PER_USER_BYTES);
+        let node_limit = chunk_reassembly_budget_for(0);
+        let budget = ReassemblyBudget::new(node_limit, user_limit_within(node_limit));
         let mut conn = BoundedReassembly::new(budget.clone(), user(b"a"));
         let piece = chunk(CHUNK_SIZE);
         for index in 0..MAX_TOTAL_CHUNKS - 1 {
@@ -427,15 +450,32 @@ mod tests {
     async fn an_unfinished_stream_expires_without_another_chunk() {
         let budget = ReassemblyBudget::new(100, 100);
         let mut conn = BoundedReassembly::new(budget.clone(), None);
-        conn.receive_chunk(1, 0, 2, chunk(30)).unwrap();
+        conn.receive_chunk(1, 0, 3, chunk(30)).unwrap();
         tokio::time::advance(STREAM_TTL - Duration::from_millis(1)).await;
         conn.expire();
         assert_eq!(budget.held_bytes(), 30);
         tokio::time::advance(Duration::from_millis(1)).await;
         conn.expire();
         assert_eq!(budget.held_bytes(), 0);
-        // The stdlib buffer dropped it too: the last chunk completes nothing.
-        assert!(conn.receive_chunk(1, 1, 2, chunk(1)).unwrap().is_none());
+        // The client is told once, and nothing more is stored for the stream.
+        assert!(matches!(
+            conn.receive_chunk(1, 1, 3, chunk(1)),
+            Err(ReassemblyError::Expired)
+        ));
+        assert!(conn.receive_chunk(1, 2, 3, chunk(1)).unwrap().is_none());
+        assert_eq!(budget.held_bytes(), 0);
+    }
+
+    /// A chunk of one stream expires the others, so their bytes are available
+    /// to it.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_chunk_expires_old_streams_first() {
+        let budget = ReassemblyBudget::new(100, 100);
+        let mut conn = BoundedReassembly::new(budget.clone(), None);
+        conn.receive_chunk(1, 0, 2, chunk(100)).unwrap();
+        tokio::time::advance(STREAM_TTL).await;
+        conn.receive_chunk(2, 0, 2, chunk(100)).unwrap();
+        assert_eq!(budget.held_bytes(), 100);
     }
 
     /// More chunks do not extend a stream's life.
@@ -468,6 +508,8 @@ mod tests {
         assert_eq!(whole.map(|w| w.len()), Some(4));
     }
 
+    /// Only the latest refused streams are remembered: their chunks are still
+    /// ignored, while one of a forgotten stream is judged again.
     #[test]
     fn refused_streams_do_not_accumulate() {
         let budget = ReassemblyBudget::new(10, 10);
@@ -475,7 +517,10 @@ mod tests {
         for id in 0..1000 {
             assert!(conn.receive_chunk(id, 0, 2, chunk(11)).is_err());
         }
-        assert_eq!(conn.streams.len(), MAX_CONCURRENT_STREAMS);
+        assert!(conn.streams.is_empty());
+        assert_eq!(conn.dropped.len(), MAX_CONCURRENT_STREAMS);
+        assert!(conn.receive_chunk(999, 1, 2, chunk(11)).unwrap().is_none());
+        assert!(conn.receive_chunk(0, 1, 2, chunk(11)).is_err());
     }
 
     /// A chunk the stdlib rejects costs nothing and leaves its stream usable.
@@ -497,10 +542,30 @@ mod tests {
     }
 
     #[test]
-    fn the_node_limit_follows_memory_and_always_fits_one_connection() {
-        assert_eq!(node_limit_for(None), PER_CONNECTION_BYTES);
-        assert_eq!(node_limit_for(Some(512 * MIB)), PER_CONNECTION_BYTES);
-        assert_eq!(node_limit_for(Some(2048 * MIB)), 256 * MIB);
+    fn the_node_limit_follows_memory_between_its_bounds() {
+        assert_eq!(chunk_reassembly_budget_for(0), PER_CONNECTION_BYTES);
+        assert_eq!(chunk_reassembly_budget_for(512 * MIB), PER_CONNECTION_BYTES);
+        assert_eq!(chunk_reassembly_budget_for(2048 * MIB), 256 * MIB);
+        assert_eq!(
+            chunk_reassembly_budget_for(usize::MAX / 2),
+            CHUNK_REASSEMBLY_MAX_BYTES
+        );
+    }
+
+    /// On every size of host a user can send the largest upload, and cannot use
+    /// up the node's budget.
+    #[test]
+    fn one_user_never_gets_the_whole_node_budget() {
+        for memory_mib in [0, 512, 1024, 1600, 2048, 4096] {
+            let node = chunk_reassembly_budget_for(memory_mib * MIB);
+            let user = user_limit_within(node);
+            assert!(user >= LARGEST_UPLOAD_BYTES, "{memory_mib} MiB");
+            assert!(user < node, "{memory_mib} MiB: {user} of {node}");
+        }
+        assert_eq!(
+            user_limit_within(CHUNK_REASSEMBLY_MAX_BYTES),
+            PER_USER_MAX_BYTES
+        );
     }
 
     #[test]

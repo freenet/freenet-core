@@ -3286,6 +3286,32 @@ mod tests {
                 "OUTBOUND_PAYLOAD_FALLBACK_TOTAL_RAM_BYTES",
                 "RAM fallback for outbound_payload_budget_for",
             ),
+            // Chunked client requests still arriving. Transfer memory like the
+            // outbound budget above: normally near zero, and dropped when a
+            // request has taken `STREAM_TTL`. Not a cache, but its limit is
+            // checked beside the summed budgets in
+            // `declared_caches_plus_hosting_budget_leave_room_for_the_runtime`.
+            (
+                "chunk_reassembly_budget_for",
+                "node-wide bound on unfinished chunked client requests; transfer \
+                 memory, not a cache (see comment)",
+            ),
+            (
+                "CHUNK_REASSEMBLY_MAX_BYTES",
+                "clamp inside chunk_reassembly_budget_for",
+            ),
+            (
+                "PER_CONNECTION_BYTES",
+                "floor of, and one connection's limit within, chunk_reassembly_budget_for",
+            ),
+            (
+                "PER_USER_MAX_BYTES",
+                "one hosted user's limit within chunk_reassembly_budget_for",
+            ),
+            (
+                "LARGEST_UPLOAD_BYTES",
+                "floor of one hosted user's limit within chunk_reassembly_budget_for",
+            ),
             // Functions.
             ("disk_budget_for", "DISK, not resident memory"),
             (

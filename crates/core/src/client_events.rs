@@ -2,7 +2,7 @@
 
 // pub(crate) mod admin_endpoints; // TODO: Add axum dependencies
 #[cfg(feature = "websocket")]
-mod chunk_reassembly;
+pub(crate) mod chunk_reassembly;
 pub(crate) mod client_put_admission;
 pub(crate) mod combinator;
 pub(crate) mod error;
