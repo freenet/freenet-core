@@ -1502,7 +1502,7 @@ table.sortable thead th:hover {
 .copy-key:hover {
   color: var(--accent-light);
 }
-.copy-key:focus {
+.copy-key:focus-visible {
   outline: 1px dashed var(--accent-light);
   outline-offset: 2px;
 }

@@ -177,6 +177,18 @@ test.describe("dashboard focus across a refresh", () => {
     });
   }
 
+  test("a copy button used with the mouse does not keep an outline", async ({
+    page,
+  }) => {
+    await openDashboard(page);
+    const copy = page.locator('.copy-key[data-copy="10.9.0.3"]');
+    await copy.click();
+    await refresh(page);
+    expect(await copy.evaluate((el) => getComputedStyle(el).outlineStyle)).toBe(
+      "none",
+    );
+  });
+
   test("focus outside the main area is left alone", async ({ page }) => {
     await openDashboard(page);
     await page.locator("#dash-tab-apps").focus();
@@ -335,6 +347,35 @@ test.describe("selected text across a refresh", () => {
       (document.querySelector("[data-bw-cap]") as HTMLElement).click(),
     );
     await swapped.gone();
+  });
+
+  test("a selection that only reaches the edge of the main area does not stop updates", async ({
+    page,
+  }) => {
+    await openDashboard(page);
+    // What a triple click beside the tabs selects in Chromium and WebKit.
+    const selected = await page.evaluate(() => {
+      const range = document.createRange();
+      range.setStart(document.querySelector("header")!, 0);
+      range.setEnd(document.querySelector("main")!, 0);
+      const sel = window.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+      return sel.toString().trim();
+    });
+    expect(selected).not.toBe("");
+    await refresh(page);
+    await expect(pausedNotice(page)).toHaveCount(0);
+  });
+
+  test("Escape clears a selection of the whole page", async ({ page }) => {
+    await openDashboard(page);
+    expect(await selectText(page, "body")).not.toBe("");
+    await requestRefresh(page);
+    await expect(pausedNotice(page)).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(pausedNotice(page)).toHaveCount(0);
+    await refresh(page);
   });
 });
 

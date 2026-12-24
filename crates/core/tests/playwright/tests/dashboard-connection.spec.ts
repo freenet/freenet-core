@@ -261,6 +261,37 @@ test.describe("dashboard when the node stops answering", () => {
     );
   });
 
+  test("dates numbers that selected text held back to when they arrived", async ({
+    page,
+  }) => {
+    const link = await openWithLink(page, "/", new Date(2026, 2, 4, 10, 15));
+    await page.evaluate(() => {
+      const text = document.querySelector("#dash-panel-apps a")!;
+      window.getSelection()!.selectAllChildren(text);
+    });
+    // The node answers ten minutes later, but the page keeps its old numbers.
+    await page.clock.fastForward("10:00");
+    await expect(
+      page.getByText("Updates paused while text is selected"),
+    ).toBeVisible();
+    link.then = "refuse";
+    await untilBanner(page);
+    await expect(page.locator("#connection-banner")).toContainText(
+      /last answered Mar 4, 10:25\sAM, and the numbers below are from Mar 4, 10:15\sAM\. This page/,
+    );
+
+    // Once the selection is gone, the next answer replaces the old numbers.
+    await page.evaluate(() => window.getSelection()!.removeAllRanges());
+    link.then = "answer";
+    await untilAttempts(page, link, link.attempts + 1);
+    await expect(page.locator("#connection-banner")).toBeHidden();
+    link.then = "refuse";
+    await untilBanner(page);
+    await expect(page.locator("#connection-banner")).toContainText(
+      /last answered Mar 4, 10:2\d\sAM, and the numbers below are from then\. This page/,
+    );
+  });
+
   test("covers the pages below the dashboard too", async ({ page }) => {
     const link = await openWithLink(page, "/routing");
     const title = await page.title();

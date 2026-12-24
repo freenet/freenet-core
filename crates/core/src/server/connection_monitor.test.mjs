@@ -67,6 +67,38 @@ function makeWorld() {
   assert.deepEqual(w.events.slice(2), ['lost since 95000']);
 }
 
+// An answer that never reached the screen does not make its numbers newer.
+{
+  const times = [];
+  let now = 1000;
+  const monitor = createConnectionMonitor({
+    now: () => now,
+    onLost: (answered, shown) => times.push([answered, shown]),
+    onRecovered: () => {},
+  });
+  const lose = () => {
+    for (let i = 0; i < 3; i++) monitor.failed();
+  };
+  now = 2000;
+  monitor.answered();
+  lose();
+  now = 3000;
+  monitor.answered();
+  monitor.shown();
+  now = 4000;
+  monitor.answered();
+  lose();
+  now = 5000;
+  monitor.answered();
+  monitor.shown();
+  lose();
+  assert.deepEqual(times, [
+    [2000, 1000],
+    [4000, 3000],
+    [5000, 5000],
+  ]);
+}
+
 // With no refresh answered yet, the page load itself was the last answer.
 {
   const w = makeWorld();

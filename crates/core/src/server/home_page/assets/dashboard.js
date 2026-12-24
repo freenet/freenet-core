@@ -745,12 +745,19 @@ function restoreMainFocus(saved) {
 /* Is any text selected that the reader can see in `root`? Text stays selected
    when a tab, a row or a <details> hides it, and must not hold up the refresh
    then. Hidden text reads as an empty string, and a double click on blank space
-   in Chromium selects only a line break. */
+   in Chromium selects only a line break. A triple click just above `root` can
+   end at its edge with none of its text, so count only the part inside. */
 function hasVisibleSelection(root) {
   var sel = window.getSelection();
   if (!sel || sel.isCollapsed || sel.toString().trim() === '') return false;
   for (var i = 0; i < sel.rangeCount; i++) {
-    if (sel.getRangeAt(i).intersectsNode(root)) return true;
+    if (!sel.getRangeAt(i).intersectsNode(root)) continue;
+    var part = sel.getRangeAt(i).cloneRange();
+    if (!root.contains(part.startContainer)) part.setStart(root, 0);
+    if (!root.contains(part.endContainer)) {
+      part.setEnd(root, root.childNodes.length);
+    }
+    if (part.toString().trim() !== '') return true;
   }
   return false;
 }
@@ -1324,25 +1331,34 @@ function createRefreshScheduler(deps) {
    restart), so the loss is reported on the third in a row. In a visible tab
    that is about 15 seconds after a crash and 45 after a hang, or sooner if the
    reader keeps switching to the tab, which refreshes it each time. onLost gets the time of the last
-   answer. It and onRecovered each run once per outage, which is what keeps a
-   screen reader from hearing the banner again on every retry. */
+   answer, and of the answer whose numbers are on screen: they differ when
+   selected text held back the swap. It and onRecovered each run once per outage,
+   which is what keeps a screen reader from hearing the banner again on every
+   retry. */
 /* connection-monitor:BEGIN */
 function createConnectionMonitor(deps) {
   var FAILURES_BEFORE_LOST = 3;
   var failures = 0;
   /* The page itself came from the node, so loading it was an answer. */
   var lastAnswerAt = deps.now();
+  var shownAnswerAt = lastAnswerAt;
 
   return {
     failed: function () {
       failures += 1;
-      if (failures === FAILURES_BEFORE_LOST) deps.onLost(lastAnswerAt);
+      if (failures === FAILURES_BEFORE_LOST) {
+        deps.onLost(lastAnswerAt, shownAnswerAt);
+      }
     },
     answered: function () {
       var wasLost = failures >= FAILURES_BEFORE_LOST;
       failures = 0;
       lastAnswerAt = deps.now();
       if (wasLost) deps.onRecovered();
+    },
+    /* The last answer is now on screen. */
+    shown: function () {
+      shownAnswerAt = lastAnswerAt;
     },
     isConfirming: function () {
       return failures > 0 && failures < FAILURES_BEFORE_LOST;
@@ -1384,18 +1400,25 @@ function setTabIcon(href) {
   icon.setAttribute('href', href);
 }
 
-function showNodeLost(banner, lastAnswerAt) {
-  /* With the date: the page may sit open for days. */
-  var since = new Date(lastAnswerAt).toLocaleString([], {
+/* With the date: the page may sit open for days. */
+function formatAnswerTime(ms) {
+  return new Date(ms).toLocaleString([], {
     month: 'short',
     day: 'numeric',
     hour: 'numeric',
     minute: '2-digit',
   });
+}
+
+function showNodeLost(banner, lastAnswerAt, shownAnswerAt) {
+  var since = formatAnswerTime(lastAnswerAt);
+  var shown = formatAnswerTime(shownAnswerAt);
   banner.textContent =
     'This page cannot reach the Freenet node. The node last answered ' +
     since +
-    ', and the numbers below are from then. This page will update by itself when the node answers again.';
+    ', and the numbers below are from ' +
+    (shown === since ? 'then' : shown) +
+    '. This page will update by itself when the node answers again.';
   document.title = '\u26A0 Node not responding';
   setTabIcon(LOST_ICON);
   /* "Up 23s" sits above the banner, so "the numbers below" does not cover it. */
@@ -1899,6 +1922,14 @@ document.addEventListener('DOMContentLoaded', function () {
       return;
     }
     if (ev.key !== 'Escape') return;
+    /* The only way to resume updates from the keyboard after Ctrl+A. */
+    if (!document.querySelector('.modal-overlay:not([hidden])')) {
+      var main = document.querySelector('main');
+      if (main && hasVisibleSelection(main)) {
+        window.getSelection().removeAllRanges();
+      }
+      return;
+    }
     var modal = document.getElementById('import-modal');
     if (modal && !modal.hidden) closeImportModal();
     var bwModal = document.getElementById('bw-custom-modal');
@@ -2025,8 +2056,8 @@ document.addEventListener('DOMContentLoaded', function () {
     now: function () {
       return Date.now();
     },
-    onLost: function (lastAnswerAt) {
-      showNodeLost(connectionBanner, lastAnswerAt);
+    onLost: function (lastAnswerAt, shownAnswerAt) {
+      showNodeLost(connectionBanner, lastAnswerAt, shownAnswerAt);
     },
     onRecovered: function () {
       clearNodeLost(connectionBanner);
@@ -2171,6 +2202,7 @@ document.addEventListener('DOMContentLoaded', function () {
           if (active && typeof active.blur === 'function') active.blur();
         }
         if (newMain && oldMain) oldMain.innerHTML = newMain.innerHTML;
+        connectionMonitor.shown();
         openDetails.forEach(function (id) {
           var d = document.getElementById(id);
           if (d) d.open = true;
