@@ -150,9 +150,11 @@ warn_runit_service() {
 }
 
 warn_openrc_service() {
+    # Alpine ships doas, not sudo.
+    if ! has_cmd sudo && has_cmd doas; then as_root=doas; else as_root=sudo; fi
     warn "A system-wide OpenRC service exists at ${OPENRC_INIT}.
        This script only manages the user-level install. Remove the OpenRC service with:
-         sudo rc-service freenet stop; sudo rc-update del freenet default; sudo rm -f ${OPENRC_INIT} ${OPENRC_SUPERVISOR}"
+         ${as_root} rc-service freenet stop; ${as_root} rc-update del freenet default; ${as_root} rm -f ${OPENRC_INIT} ${OPENRC_SUPERVISOR}"
 }
 
 # scripts/test-uninstall-sh.sh sources this file with

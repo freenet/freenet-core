@@ -467,8 +467,15 @@ openrc_warn=$(FREENET_UNINSTALL_SH_LIB=1 sh -c '
     . "$1"
     OPENRC_INIT="$2/openrc/init-freenet"
     OPENRC_SUPERVISOR="$2/openrc/openrc-supervisor"
+    has_cmd() { [ "$1" = sudo ]; }
+    warn_openrc_service
+    has_cmd() { [ "$1" = doas ]; }
     warn_openrc_service
 ' _ "$UNINSTALL" "$hint_tmp" 2>&1 || true)
+case "$openrc_warn" in
+    *"doas rc-service freenet stop"*) pass "warn_openrc_service: names doas where there is no sudo" ;;
+    *) fail "warn_openrc_service: names doas where there is no sudo" "got: $openrc_warn" ;;
+esac
 case "$openrc_warn" in
     *"service uninstall"*) fail "warn_openrc_service: no command that runs the deleted binary" "got: $openrc_warn" ;;
     *"sudo rc-service freenet stop"*"sudo rc-update del freenet default"*"sudo rm -f $hint_tmp/openrc/init-freenet $hint_tmp/openrc/openrc-supervisor"*) pass "warn_openrc_service: prints native OpenRC removal command" ;;

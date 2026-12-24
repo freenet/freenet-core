@@ -1375,22 +1375,25 @@ pub(super) fn system_service_start_command(exe_path: &Path) -> String {
 /// The user who ran this command: under sudo or doas, `USER` is root.
 #[cfg(target_os = "linux")]
 fn invoking_username(var: impl Fn(&str) -> Option<String>) -> Option<String> {
-    ["SUDO_USER", "DOAS_USER", "USER", "LOGNAME"]
-        .into_iter()
-        .find_map(var)
+    sudo_or_doas_user(&var).or_else(|| ["USER", "LOGNAME"].into_iter().find_map(&var))
+}
+
+#[cfg(target_os = "linux")]
+fn sudo_or_doas_user(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    ["SUDO_USER", "DOAS_USER"].into_iter().find_map(var)
 }
 
 /// The non-root account a system-wide service runs as, resolved for
 /// `freenet service install --system`: `SUDO_USER` or `DOAS_USER` (the user who
-/// ran sudo or doas, Alpine's usual one), else `USER` / `LOGNAME`. Returns `(username, uid, gid, home_dir)` and fails
-/// closed if the account does not exist or is UID 0. Shared by the systemd unit
-/// and the runit and OpenRC services (#5125) so all run the node as the same
-/// account.
+/// ran sudo or doas, Alpine's usual one), else `USER` / `LOGNAME`. Returns
+/// `(username, uid, gid, home_dir)` and fails closed if the account does not
+/// exist or is UID 0. Shared by the systemd unit and the runit and OpenRC
+/// services (#5125) so all run the node as the same account.
 #[cfg(target_os = "linux")]
 pub(super) fn resolve_system_service_account() -> Result<(String, u32, u32, std::path::PathBuf)> {
     let username = invoking_username(|name| std::env::var(name).ok()).context(
         "Could not determine username. Set the USER environment variable \
-         or run with sudo (which sets SUDO_USER).",
+         or run with sudo or doas (which set SUDO_USER or DOAS_USER).",
     )?;
 
     validate_service_username(&username)?;
@@ -2191,7 +2194,7 @@ pub(crate) fn system_service_user_account() -> Option<(u32, u32, std::path::Path
             }
         }
     }
-    let sudo_user = std::env::var("SUDO_USER").ok();
+    let sudo_user = sudo_or_doas_user(|name| std::env::var(name).ok());
     let username =
         resolve_system_service_username(Path::new(SYSTEM_SERVICE_PATH), sudo_user.as_deref())?;
     lookup_passwd_entry(&username)
@@ -2481,11 +2484,7 @@ impl UninstallTarget {
             self.system_account
                 .as_ref()
                 .map(|(_, _, home)| home.as_path()),
-            || {
-                std::env::var("SUDO_USER")
-                    .ok()
-                    .map(|u| home_dir_for_user(&u))
-            },
+            || sudo_or_doas_user(|name| std::env::var(name).ok()).map(|u| home_dir_for_user(&u)),
         )
     }
 }
