@@ -150,6 +150,8 @@ mod sampler_tests;
 mod tests;
 #[cfg(test)]
 mod wasm_tests;
+#[cfg(test)]
+mod website_contract_tests;
 
 pub use bundle::{ReplayBundle, Transition};
 pub use capture::{CaptureHandle, Observation};
