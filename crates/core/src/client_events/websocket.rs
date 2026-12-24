@@ -444,6 +444,7 @@ use crate::{
     },
 };
 
+use super::chunk_reassembly::{BoundedReassembly, ReassemblyBudget};
 use super::{ClientError, ClientEventsProxy, ClientId, ConnectionScope, HostResult, OpenRequest};
 use crate::client_events::user_op_rate_limit::UserOpRateLimiter;
 use crate::contract::delegate_capabilities::is_extension_origin;
@@ -771,8 +772,10 @@ fn is_client_disconnect_error(error: &anyhow::Error) -> bool {
     false
 }
 
+/// What every client connection shares: the queue to the node, and the node's
+/// budget for unfinished chunked requests.
 #[derive(Clone)]
-struct WebSocketRequest(mpsc::Sender<ClientConnection>);
+struct WebSocketRequest(mpsc::Sender<ClientConnection>, ReassemblyBudget);
 
 impl std::ops::Deref for WebSocketRequest {
     type Target = mpsc::Sender<ClientConnection>;
@@ -841,7 +844,7 @@ impl WebSocketProxy {
     ) -> (Self, Router) {
         let (proxy_request_sender, proxy_server_request) = mpsc::channel(PARALLELISM);
 
-        let ws_request = WebSocketRequest(proxy_request_sender);
+        let ws_request = WebSocketRequest(proxy_request_sender, ReassemblyBudget::for_host());
 
         // Each version route gets its own Extension<ApiVersion> via a nested router,
         // eliminating the need for per-version wrapper functions.
@@ -2082,12 +2085,14 @@ async fn websocket_interface(
     // task alone (no lock) and polled event-driven from the select! below.
     let mut listeners = SubscriptionListeners::default();
 
-    // ReassemblyBuffer evicts incomplete streams after STREAM_TTL (60s) via
-    // evict_stale(), called on every receive_chunk(). Concurrent streams are
-    // capped at MAX_CONCURRENT_STREAMS (8).
+    // Bounded in bytes and in time; the ping tick below expires what the client
+    // leaves unfinished.
     let mut conn_state = ConnectionState {
         encoding_protoc,
-        reassembly: freenet_stdlib::client_api::streaming::ReassemblyBuffer::new(),
+        reassembly: BoundedReassembly::new(
+            request_sender.1.clone(),
+            user_context.as_ref().map(|ctx| *ctx.user_id()),
+        ),
         next_stream_id: 0,
         blocked_node_queries_logged: false,
     };
@@ -2402,6 +2407,8 @@ async fn websocket_interface(
             // answering them (#5922). Checked here rather than in a timer
             // branch of its own, which would add wake-ups (#5795).
             _ = ping_interval.tick() => {
+                // Here because an idle client sends no chunk that would do it.
+                conn_state.reassembly.expire();
                 if client_ignored_pings(&mut client_stream, unanswered_ping) {
                     tracing::info!(
                         %client_id,
@@ -2833,7 +2840,7 @@ impl futures::Stream for SubscriptionListener {
 
 struct ConnectionState {
     encoding_protoc: EncodingProtocol,
-    reassembly: freenet_stdlib::client_api::streaming::ReassemblyBuffer,
+    reassembly: BoundedReassembly,
     next_stream_id: u32,
     blocked_node_queries_logged: bool,
 }
@@ -2875,7 +2882,7 @@ fn extract_stream_content(
 ///   proxy allowlist (P4), not here.
 ///
 /// Everything else — `Authenticate`, `Disconnect`, `Close`, `StreamChunk`
-/// (control / reassembly, already bounded per-connection by the stdlib) — does
+/// (control / reassembly, bounded in bytes by `chunk_reassembly`) — does
 /// not count, so a client can always authenticate and disconnect even while
 /// throttled.
 /// Stamp a hosted user's durable last-activity marker (#4561, P5 of #4381,
@@ -3022,13 +3029,9 @@ async fn process_client_request(
     // (>512 KiB), and the server always reassembles them. Both directions
     // (client→server and server→client) chunk transparently above the threshold.
     //
-    // TODO(#4561): StreamChunk reassembly runs BEFORE the per-user op rate limit
-    // below, and StreamChunk is intentionally NOT counted as an op (it's
-    // transport framing, not a request). Reassembly is bounded per connection by
-    // the stdlib (MAX_CONCURRENT_STREAMS = 8, STREAM_TTL eviction) but there is
-    // no per-chunk BYTE cap, so a hosted user could stream many large chunks to
-    // pressure memory without ever completing a rate-limited request. Bounding
-    // chunk bytes per user is follow-up hardening, tracked under #4561 P5.
+    // Chunks are transport framing, not operations, so they are not counted by
+    // the per-user op rate limit below. `chunk_reassembly` limits the bytes
+    // they may hold per connection, per hosted user and per node.
     let req = if let ClientRequest::StreamChunk {
         stream_id,
         index,
@@ -4755,7 +4758,10 @@ mod tests {
 
         let app = Router::new()
             .route("/ws", get(ws_handler))
-            .layer(Extension(WebSocketRequest(req_tx)));
+            .layer(Extension(WebSocketRequest(
+                req_tx,
+                ReassemblyBudget::for_host(),
+            )));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -5733,7 +5739,10 @@ mod tests {
 
         let app = Router::new()
             .route("/ws", get(ws_handler))
-            .layer(Extension(WebSocketRequest(req_tx)));
+            .layer(Extension(WebSocketRequest(
+                req_tx,
+                ReassemblyBudget::for_host(),
+            )));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -5779,7 +5788,7 @@ mod tests {
     fn test_conn_state(encoding: EncodingProtocol) -> ConnectionState {
         ConnectionState {
             encoding_protoc: encoding,
-            reassembly: ReassemblyBuffer::new(),
+            reassembly: BoundedReassembly::new(ReassemblyBudget::for_host(), None),
             next_stream_id: 0,
             blocked_node_queries_logged: false,
         }
@@ -7189,6 +7198,67 @@ mod tests {
         );
     }
 
+    // --- Bounds on chunked request memory ---
+
+    /// Send one chunk through `process_client_request` and return the text of
+    /// the error the client gets back, or `None` when the chunk was accepted.
+    async fn send_chunk(
+        conn: &mut ConnectionState,
+        stream_id: u32,
+        index: u32,
+        total: u32,
+        len: usize,
+    ) -> Option<String> {
+        let msg = encode_req(ClientRequest::StreamChunk {
+            stream_id,
+            index,
+            total,
+            data: vec![0u8; len].into(),
+        });
+        let (tx, _rx) = mpsc::channel::<ClientConnection>(4);
+        let reply = process_client_request(
+            ClientId::next(),
+            Ok(msg),
+            &tx,
+            None,
+            None,
+            ConnectionScope::Local,
+            None,
+            None,
+            None,
+            ApiVersion::V1,
+            &mut DelegateRateLimiter::new(),
+            conn,
+        )
+        .await
+        .expect("a chunk must never end the connection")?;
+        let Message::Binary(bytes) = reply else {
+            panic!("expected a binary error frame");
+        };
+        Some(
+            bincode::deserialize::<Result<HostResponse, ClientError>>(&bytes)
+                .expect("native error frame")
+                .expect_err("a reply to a chunk is an error")
+                .to_string(),
+        )
+    }
+
+    /// The limit applies to all of a connection's unfinished requests together.
+    #[tokio::test]
+    async fn unfinished_chunked_requests_on_one_connection_are_limited_by_bytes() {
+        let mut conn = test_conn_state(EncodingProtocol::Native);
+        let half = WEBSOCKET_MAX_MESSAGE_SIZE / 2;
+        assert_eq!(send_chunk(&mut conn, 1, 0, 4, half).await, None);
+        assert_eq!(send_chunk(&mut conn, 2, 0, 4, half).await, None);
+        let error = send_chunk(&mut conn, 2, 1, 4, 1)
+            .await
+            .expect("a byte over the connection limit must be refused");
+        assert!(
+            error.contains("stream reassembly error"),
+            "unexpected error: {error}"
+        );
+    }
+
     // --- FBS chunked serialization validation ---
 
     #[test]
@@ -8123,6 +8193,7 @@ mod tests {
         /// The connection's own queue to the fake node. Reserving all of it
         /// blocks the connection task on its next message to the node.
         requests: mpsc::Sender<ClientConnection>,
+        chunk_budget: ReassemblyBudget,
     }
 
     /// The server half of a [`WsHarness`], before a client connects.
@@ -8131,6 +8202,7 @@ mod tests {
         opened: tokio::sync::oneshot::Receiver<(ClientId, mpsc::Sender<HostCallbackResult>)>,
         forwarded: mpsc::UnboundedReceiver<ClientRequest<'static>>,
         requests: mpsc::Sender<ClientConnection>,
+        chunk_budget: ReassemblyBudget,
     }
 
     impl WsHarnessServer {
@@ -8146,6 +8218,7 @@ mod tests {
                 callbacks,
                 forwarded: self.forwarded,
                 requests: self.requests,
+                chunk_budget: self.chunk_budget,
             }
         }
     }
@@ -8158,7 +8231,7 @@ mod tests {
         encoding: EncodingProtocol,
         token_check: TokenCheck,
     ) -> WsHarness {
-        let server = ws_harness_server(encoding, token_check, None);
+        let server = ws_harness_server(encoding, token_check, None, None);
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -8201,7 +8274,19 @@ mod tests {
     async fn start_in_memory_ws_harness(
         live_grant: Option<LiveGrantGuard>,
     ) -> WsHarness<tokio::io::DuplexStream> {
-        let server = ws_harness_server(EncodingProtocol::Native, TokenCheck::Valid, live_grant);
+        start_in_memory_ws_harness_for(live_grant, None).await
+    }
+
+    async fn start_in_memory_ws_harness_for(
+        live_grant: Option<LiveGrantGuard>,
+        user_context: Option<UserSecretContext>,
+    ) -> WsHarness<tokio::io::DuplexStream> {
+        let server = ws_harness_server(
+            EncodingProtocol::Native,
+            TokenCheck::Valid,
+            live_grant,
+            user_context,
+        );
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let app = server.app.clone();
         tokio::spawn(async move {
@@ -8219,6 +8304,7 @@ mod tests {
         encoding: EncodingProtocol,
         token_check: TokenCheck,
         live_grant: Option<LiveGrantGuard>,
+        user_context: Option<UserSecretContext>,
     ) -> WsHarnessServer {
         use tokio::sync::oneshot;
 
@@ -8250,6 +8336,7 @@ mod tests {
 
         let live_grant = Arc::new(std::sync::Mutex::new(live_grant));
         let requests = req_tx.clone();
+        let chunk_budget = ReassemblyBudget::for_host();
         let app = Router::new()
             .route(
                 "/ws",
@@ -8261,7 +8348,7 @@ mod tests {
                                 websocket_interface(
                                     rs,
                                     None,
-                                    None,
+                                    user_context,
                                     ConnectionScope::Local,
                                     None,
                                     None,
@@ -8277,12 +8364,13 @@ mod tests {
                     },
                 ),
             )
-            .layer(Extension(WebSocketRequest(req_tx)));
+            .layer(Extension(WebSocketRequest(req_tx, chunk_budget.clone())));
         WsHarnessServer {
             app,
             opened,
             forwarded,
             requests,
+            chunk_budget,
         }
     }
 
@@ -8445,6 +8533,50 @@ mod tests {
         assert!(size > TUNGSTENITE_DEFAULT_MAX_FRAME && size < WEBSOCKET_MAX_MESSAGE_SIZE);
         let mut h = start_ws_harness().await;
         h.assert_large_frame_arrives(size).await;
+    }
+
+    /// A chunk whose request is never finished is charged to the connection's
+    /// user, and is dropped although the client, which keeps answering pings,
+    /// sends nothing more. A later one is dropped when the client leaves.
+    ///
+    /// FALSIFY by removing the `expire` call on the ping tick.
+    #[tokio::test(start_paused = true)]
+    async fn unfinished_chunked_requests_are_dropped_on_expiry_and_on_close() {
+        const LEN: usize = 1000;
+        let user = test_user_context(b"chunk-user");
+        let mut h = start_in_memory_ws_harness_for(None, Some(user.clone())).await;
+        let budget = h.chunk_budget.clone();
+        let held_reaches = async |bytes: usize| {
+            tokio::time::timeout(WS_STEP, async {
+                while budget.held_by(user.user_id()) != bytes {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the user's held bytes never became {bytes}"));
+        };
+        let unfinished = |stream_id| {
+            let request = ClientRequest::StreamChunk {
+                stream_id,
+                index: 0,
+                total: 2,
+                data: vec![0u8; LEN].into(),
+            };
+            tokio_tungstenite::tungstenite::Message::Binary(
+                bincode::serialize(&request).unwrap().into(),
+            )
+        };
+
+        h.client.send(unfinished(1)).await.unwrap();
+        held_reaches(LEN).await;
+        h.pings_within(super::super::chunk_reassembly::STREAM_TTL + WEBSOCKET_PING_INTERVAL)
+            .await;
+        assert_eq!(budget.held_bytes(), 0);
+
+        h.client.send(unfinished(2)).await.unwrap();
+        held_reaches(LEN).await;
+        h.client.close(None).await.unwrap();
+        held_reaches(0).await;
     }
 
     /// A client that goes away while it holds a subscription: the connection
@@ -9723,7 +9855,10 @@ mod tests {
 
             let app = Router::new()
                 .route("/ws", get(ws_handler))
-                .layer(Extension(WebSocketRequest(req_tx)))
+                .layer(Extension(WebSocketRequest(
+                    req_tx,
+                    ReassemblyBudget::for_host(),
+                )))
                 .layer(Extension(upgrade_auth));
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
                 .await
