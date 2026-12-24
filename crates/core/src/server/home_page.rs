@@ -6422,7 +6422,7 @@ mod tests {
         assert!(!page.contains("Contract Ban List"));
     }
 
-    // Superseded: the empty card is no longer rendered (#4830). Replaced by
+    // Superseded by #6932: the empty card is no longer rendered (#4830). Replaced by
     // ban_list_card_hidden_while_list_is_empty.
     #[ignore]
     #[test]
