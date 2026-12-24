@@ -2316,6 +2316,10 @@ pub struct NetworkStatusSnapshot {
     pub fair_queue: crate::contract::FairQueueStats,
     /// Period transport metrics (current values, not reset on read).
     pub transport_snapshot: TransportSnapshot,
+    /// How long ago the period counters in `transport_snapshot` were last
+    /// reset. `None` (always, with telemetry off) means never: they cover the
+    /// time since the node started, like `bytes_uploaded`.
+    pub transport_period_age: Option<Duration>,
     /// Contract ban list (Phase 7, #4302). Drives the "N contracts on
     /// ban list" tile and the per-entry list in the dashboard's ban-list
     /// card. Read from the canonical `Ring::contract_ban_list` via the
@@ -2829,6 +2833,8 @@ pub(crate) fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
     let bytes_uploaded = TRANSPORT_METRICS.cumulative_bytes_sent();
     let bytes_downloaded = TRANSPORT_METRICS.cumulative_bytes_received();
 
+    // Age first: see `period_age` for why the order matters.
+    let transport_period_age = TRANSPORT_METRICS.period_age();
     let transport_snapshot = TRANSPORT_METRICS.read_snapshot();
 
     Some(NetworkStatusSnapshot {
@@ -2875,6 +2881,7 @@ pub(crate) fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
         health,
         ring_stats,
         transport_snapshot,
+        transport_period_age,
         ban_list,
         hosting,
         compile_isolation_degraded: compile_isolation_degraded(),
@@ -4124,6 +4131,19 @@ mod tests {
         let snap = get_snapshot().unwrap();
         assert_eq!(snap.nat_stats.attempts, 3);
         assert_eq!(snap.nat_stats.successes, 1);
+    }
+
+    /// The dashboard picks the period it prints above the transport numbers
+    /// from this field, so the snapshot must carry the live value. Only marks
+    /// the reset: a real `take_snapshot` would zero counters other tests read.
+    #[test]
+    fn snapshot_carries_the_age_of_the_transport_counters() {
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
+        init(31342, HashSet::new(), "0.1.148".to_string());
+
+        TRANSPORT_METRICS.mark_period_reset();
+        assert!(get_snapshot().unwrap().transport_period_age.is_some());
     }
 
     #[test]

@@ -1036,6 +1036,10 @@ pub(crate) struct InboundConcurrencyPeak {
 /// is never called since TelemetryWorker doesn't run.
 #[derive(Debug)]
 pub struct TransportMetrics {
+    /// When [`Self::take_snapshot`] last reset the period counters. `None` if
+    /// it never has, which is every node that does not report telemetry.
+    period_reset_at: parking_lot::Mutex<Option<tokio::time::Instant>>,
+
     // Transfer counters (reset each snapshot)
     transfers_completed: AtomicU32,
     transfers_failed: AtomicU32,
@@ -1944,6 +1948,7 @@ impl TransportMetrics {
     /// Create a new metrics collector.
     pub fn new() -> Self {
         Self {
+            period_reset_at: parking_lot::Mutex::new(None),
             transfers_completed: AtomicU32::new(0),
             transfers_failed: AtomicU32::new(0),
             bytes_sent: AtomicU64::new(0),
@@ -4186,6 +4191,22 @@ impl TransportMetrics {
         }
     }
 
+    /// How long the period counters in [`Self::read_snapshot`] have been
+    /// accumulating since they were last reset. `None` means never reset, so
+    /// they cover the whole time since the node started: only the telemetry
+    /// worker resets them, and telemetry is off by default.
+    ///
+    /// Read this BEFORE the counters. A reset between the two reads then pairs
+    /// new counters with the older, longer period, which is still true of them.
+    pub fn period_age(&self) -> Option<std::time::Duration> {
+        self.period_reset_at.lock().map(|at| at.elapsed())
+    }
+
+    /// Record that the period counters have just been reset.
+    pub(crate) fn mark_period_reset(&self) {
+        *self.period_reset_at.lock() = Some(tokio::time::Instant::now());
+    }
+
     /// Read-only snapshot for the local dashboard. Does NOT reset counters
     /// (unlike `take_snapshot` which is consumed by the telemetry worker).
     ///
@@ -4195,7 +4216,9 @@ impl TransportMetrics {
     /// resets every `transport_snapshot_interval_secs` (default 30s; longer
     /// when a slow collector delays the worker, see `take_snapshot`).  Between
     /// resets these reflect recent activity; the dashboard sees the current
-    /// window, not a lifetime aggregate.
+    /// window, not a lifetime aggregate. With telemetry off (the default)
+    /// nothing calls `take_snapshot`, so they do cover the node's lifetime:
+    /// [`Self::period_age`] tells the two cases apart.
     /// `cumulative_bytes_sent/received` are never reset and reflect totals.
     pub fn read_snapshot(&self) -> TransportSnapshot {
         let transfers_completed = self.transfers_completed.load(Ordering::Relaxed);
@@ -4356,6 +4379,7 @@ impl TransportMetrics {
             self.cwnd_sum.store(0, Ordering::Relaxed);
             self.cwnd_samples.store(0, Ordering::Relaxed);
             self.slowdowns_triggered.store(0, Ordering::Relaxed);
+            self.mark_period_reset();
             return None;
         }
 
@@ -4376,6 +4400,8 @@ impl TransportMetrics {
         let rtt_samples = self.rtt_samples.swap(0, Ordering::Relaxed);
         let min_rtt_us = self.min_rtt_us.swap(u64::MAX, Ordering::Relaxed);
         let max_rtt_us = self.max_rtt_us.swap(0, Ordering::Relaxed);
+        // After the swaps, for the reason given on `period_age`.
+        self.mark_period_reset();
 
         // Compute averages. `None` (JSON null) when no bounded cwnd was
         // sampled, e.g. every transfer ran under FixedRate.
@@ -7075,6 +7101,27 @@ mod tests {
                 "concurrent writers must not resurrect per_peer_stats after end_peer_session"
             );
         }
+    }
+
+    /// The dashboard reads `period_age` to say which period the counters cover.
+    /// Reading must not start a new period; a reset must, including one with no
+    /// activity (which returns `None`), and a later reset must restart it.
+    #[tokio::test(start_paused = true)]
+    async fn period_age_counts_from_the_last_take_snapshot() {
+        use std::time::Duration;
+        let metrics = TransportMetrics::new();
+        metrics.record_rtt_sample(1_000);
+        metrics.read_snapshot();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(metrics.period_age(), None);
+
+        assert!(metrics.take_snapshot().is_some());
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert_eq!(metrics.period_age(), Some(Duration::from_secs(20)));
+
+        assert!(metrics.take_snapshot().is_none(), "no activity since");
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert_eq!(metrics.period_age(), Some(Duration::from_secs(3)));
     }
 
     /// Sentinel values (`u32::MAX` / `u64::MAX`) must be mapped to 0 in the

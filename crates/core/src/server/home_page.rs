@@ -801,6 +801,7 @@ mod tests {
             ring_stats: RingStatsSnapshot::default(),
             fair_queue: Default::default(),
             transport_snapshot: TransportSnapshot::default(),
+            transport_period_age: None,
             ban_list: Default::default(),
             hosting: Default::default(),
             compile_isolation_degraded: false,
@@ -1209,7 +1210,7 @@ mod tests {
             "must not label failures '(normal)' when gateway_only_persisting is true"
         );
         assert!(
-            !html.contains("Attempted 0 connection(s)"),
+            !html.contains(r#"class="attempts""#),
             "should not show misleading 0-attempts line when open_connections > 0"
         );
 
@@ -1315,9 +1316,48 @@ mod tests {
         let html = build_status_card(&Some(snap));
         assert!(html.contains(r#"class="diagnostics""#));
         assert!(
-            html.contains("Attempted 5 connection(s)"),
-            "disconnected node must retain attempts summary line"
+            html.contains("5 connection attempts have failed since this node started 12s ago"),
+            "disconnected node must retain the failure summary line: {html}"
         );
+    }
+
+    /// Regression for #5538: `connection_attempts` is only ever incremented
+    /// when an attempt fails, so the page must not present it as a count of
+    /// attempts. A node that connected first time would read "0 attempts".
+    #[test]
+    fn status_card_presents_failed_connections_as_failures() {
+        let mut snap = base_snapshot();
+        snap.open_connections = 2;
+        snap.connection_attempts = 7;
+        let html = build_status_card(&Some(snap));
+        assert!(!html.contains("Conn attempts"), "{html}");
+        // Connected: the tile carries the count, not the "Retrying..." line.
+        assert!(!html.contains(r#"class="attempts""#), "{html}");
+        let tile = html.find("Failed connection attempts").expect("tile label");
+        let value = html[..tile].rfind("metric-value").expect("tile value");
+        assert!(html[value..tile].contains(">7<"), "{html}");
+
+        // Disconnected, no failure details kept: the sentence stands alone.
+        for (count, expected) in [
+            (
+                1,
+                "1 connection attempt has failed since this node started 10s ago. Retrying...",
+            ),
+            (
+                2,
+                "2 connection attempts have failed since this node started 10s ago. Retrying...",
+            ),
+        ] {
+            let mut snap = base_snapshot();
+            snap.connection_attempts = count;
+            let html = build_status_card(&Some(snap));
+            assert!(html.contains(expected), "{html}");
+            assert!(!html.contains("Attempted"), "{html}");
+        }
+
+        // Nothing has failed: no sentence at all.
+        let html = build_status_card(&Some(base_snapshot()));
+        assert!(!html.contains(r#"class="attempts""#), "{html}");
     }
 
     #[test]
@@ -1512,7 +1552,7 @@ mod tests {
         );
     }
 
-    /// Non-zero transport metrics must render RTT, cwnd, slowdown, and
+    /// Non-zero transport metrics must render RTT, cwnd, and
     /// transfer sub-sections — currently every test uses default zeros,
     /// which skips those branches entirely.
     #[test]
@@ -1536,14 +1576,104 @@ mod tests {
         assert!(html.contains("8.0ms"), "min RTT missing");
         assert!(html.contains("45.0ms"), "max RTT missing");
         assert!(html.contains("cwnd"), "cwnd row missing");
-        assert!(html.contains("LEDBAT"), "slowdown row missing");
-        assert!(html.contains("23</span>"), "slowdown count missing");
+        assert!(
+            html.contains("32.0 KB / 11.0 KB"),
+            "avg and min cwnd: {html}"
+        );
+        // Neither figure belongs to the period the card states (#4860): the
+        // peak is a connection's all-time one, and the slowdown count repeats
+        // each connection's running total once per upload.
+        assert!(!html.contains("96.0 KB"), "{html}");
+        assert!(!html.contains("slowdowns"), "{html}");
         assert!(html.contains("847"), "transfers completed missing");
         assert!(html.contains("3"), "transfers failed missing");
         assert!(
             html.contains("1.200s avg"),
             "a real average must still render when transfers completed"
         );
+    }
+
+    /// A snapshot with every transport row present.
+    fn transfer_snapshot() -> NetworkStatusSnapshot {
+        let mut snap = base_snapshot();
+        snap.bytes_uploaded = 5000;
+        snap.bytes_downloaded = 6000;
+        snap.transport_snapshot.avg_rtt_us = 12500;
+        snap.transport_snapshot.avg_cwnd_bytes = Some(32768);
+        snap.transport_snapshot.transfers_completed = 847;
+        snap.transport_snapshot.peak_throughput_bps = 2048;
+        snap
+    }
+
+    const SINCE_START: &str = "Since this node started";
+    const SINCE_RESET: &str = "Recorded in the last ";
+    const PERIOD_ROWS: [&str; 4] = ["Fastest upload", "Uploads (", "RTT (", "cwnd ("];
+
+    /// Regression for #4860: byte totals count from node start, while the
+    /// other rows restart at every telemetry snapshot. Each group must sit
+    /// under a heading naming its own period.
+    #[test]
+    fn transfer_card_separates_periods_when_telemetry_resets_counters() {
+        let mut snap = transfer_snapshot();
+        snap.transport_period_age = Some(std::time::Duration::from_millis(22_400));
+        let html = build_transfer_card(&Some(snap));
+        let pos = |needle: &str| {
+            html.find(needle)
+                .unwrap_or_else(|| panic!("{needle}: {html}"))
+        };
+        let (start, reset) = (pos(SINCE_START), pos(SINCE_RESET));
+        for row in [">Uploaded<", ">Downloaded<"] {
+            assert!(start < pos(row) && pos(row) < reset, "{row}: {html}");
+        }
+        for row in PERIOD_ROWS {
+            assert!(reset < pos(row), "{row}: {html}");
+        }
+        // The peak used to sit inside the Uploaded row, whose period differs.
+        assert!(!html.contains("(peak"), "{html}");
+        assert!(html[pos("Fastest upload")..].contains("2.0 KB/s"), "{html}");
+    }
+
+    /// The stated period is rounded up, never down, also past one hour where
+    /// `format_duration` drops the seconds.
+    #[test]
+    fn transfer_card_never_understates_the_period() {
+        for (millis, shown) in [
+            (0, "1s"),
+            (22_400, "23s"),
+            (3_598_500, "59m 59s"),
+            (3_599_500, "1h"),
+            (3_658_000, "1h 1m"),
+            (86_459_000, "24h 1m"),
+        ] {
+            let mut snap = transfer_snapshot();
+            snap.transport_period_age = Some(std::time::Duration::from_millis(millis));
+            let html = build_transfer_card(&Some(snap));
+            let expected = format!("Recorded in the last {shown}</h3>");
+            assert!(html.contains(&expected), "{expected}: {html}");
+        }
+    }
+
+    /// With telemetry off nothing resets the counters, so every row covers the
+    /// same period and one heading covers them all.
+    #[test]
+    fn transfer_card_has_one_period_when_counters_were_never_reset() {
+        let html = build_transfer_card(&Some(transfer_snapshot()));
+        assert!(!html.contains(SINCE_RESET), "{html}");
+        let start = html.find(SINCE_START).expect("period heading");
+        for row in PERIOD_ROWS {
+            assert!(start < html.find(row).expect(row), "{row}: {html}");
+        }
+    }
+
+    /// Nothing recorded since the last reset: no heading over an empty group.
+    #[test]
+    fn transfer_card_omits_reset_heading_with_no_rows_under_it() {
+        let mut snap = base_snapshot();
+        snap.bytes_uploaded = 5000;
+        snap.transport_period_age = Some(std::time::Duration::from_millis(22_400));
+        let html = build_transfer_card(&Some(snap));
+        assert!(html.contains(SINCE_START), "{html}");
+        assert!(!html.contains(SINCE_RESET), "{html}");
     }
 
     /// An all-failures window must NOT render an average.
@@ -6284,6 +6414,19 @@ mod tests {
         }
     }
 
+    /// Regression for #4830: nothing outside tests adds to the ban list, so
+    /// the card stood empty on every node while saying the mechanism was
+    /// "active and currently idle".
+    #[test]
+    fn ban_list_card_hidden_while_list_is_empty() {
+        assert_eq!(build_ban_list_card(&Some(base_snapshot())), "");
+        let page = homepage_html_for(Some(base_snapshot()), false);
+        assert!(!page.contains("Contract Ban List"));
+    }
+
+    // Superseded by #6932: the empty card is no longer rendered (#4830). Replaced by
+    // ban_list_card_hidden_while_list_is_empty.
+    #[ignore]
     #[test]
     fn ban_list_card_empty_state_renders_count_zero_and_idle_message() {
         // Empty list still renders the card so operators can tell the

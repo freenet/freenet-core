@@ -117,6 +117,20 @@ pub(super) fn has_version_mismatch(snap: &network_status::NetworkStatusSnapshot)
         .any(|f| f.reason_html.contains("Version mismatch"))
 }
 
+/// How many connection attempts have failed, for a node with no connections.
+fn failed_connections_line(snap: &network_status::NetworkStatusSnapshot) -> String {
+    let failed = snap.connection_attempts;
+    let attempts_have = if failed == 1 {
+        "attempt has"
+    } else {
+        "attempts have"
+    };
+    format!(
+        r#"<p class="attempts">{failed} connection {attempts_have} failed since this node started {elapsed} ago. Retrying...</p>"#,
+        elapsed = format_duration(snap.elapsed_secs),
+    )
+}
+
 /// What the red banner says, on both the Apps and the Diagnostics tab: one
 /// cause and what to do about it.
 pub(super) fn trouble_help_html(snap: &network_status::NetworkStatusSnapshot) -> String {
@@ -249,7 +263,10 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         String::new()
     };
 
-    // Ring stats row: connection count, hosted contracts, connection attempts
+    // Ring stats row: connection count, hosted contracts, failed attempts.
+    // `connection_attempts` is only incremented when an attempt fails (its one
+    // writer is `record_gateway_failure`, called for any peer, not only
+    // gateways), so it is labelled as failures (#5538).
     let ring_stats_html = format!(
         r#"<div class="metrics-row">
             <div class="metric-tile">
@@ -261,13 +278,13 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
                 <span class="metric-label">Hosted contracts</span>
             </div>
             <div class="metric-tile">
-                <span class="metric-value">{attempts}</span>
-                <span class="metric-label">Conn attempts</span>
+                <span class="metric-value">{failed}</span>
+                <span class="metric-label">Failed connection attempts</span>
             </div>
         </div>"#,
         conns = snap.ring_stats.connection_count,
         hosted = snap.ring_stats.hosted_contracts,
-        attempts = snap.connection_attempts,
+        failed = snap.connection_attempts,
     );
 
     // UPDATE rate-limiter stats: only shown once the limiter has seen
@@ -572,11 +589,7 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
             // Prominent: when disconnected or degraded (gateway-only / blocked NAT),
             // failures are actionable diagnostics rather than normal churn.
             let attempts_line = if snap.open_connections == 0 {
-                format!(
-                    r#"<p class="attempts">Attempted {attempts} connection(s) over {elapsed}. Retrying...</p>"#,
-                    attempts = snap.connection_attempts,
-                    elapsed = format_duration(snap.elapsed_secs),
-                )
+                failed_connections_line(snap)
             } else {
                 String::new()
             };
@@ -591,11 +604,7 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
             )
         }
     } else if snap.open_connections == 0 && snap.connection_attempts > 0 {
-        format!(
-            r#"<p class="attempts">Attempted {} connection(s) over {}. Retrying...</p>"#,
-            snap.connection_attempts,
-            format_duration(snap.elapsed_secs),
-        )
+        failed_connections_line(snap)
     } else {
         String::new()
     };
@@ -658,6 +667,18 @@ const BANDWIDTH_PRESETS: &[(&str, &str, Option<u64>)] = &[
     ("Mobile / Metered", "250 KB/s", Some(250_000)),
 ];
 
+/// `age` in seconds, rounded up to what `format_duration` can show, so the
+/// period printed is never shorter than the real one. It drops the seconds from
+/// one hour up.
+fn whole_period_secs(age: std::time::Duration) -> u64 {
+    let secs = age.as_secs() + 1;
+    if secs < 3600 {
+        secs
+    } else {
+        secs.div_ceil(60) * 60
+    }
+}
+
 #[cfg(test)]
 pub fn build_transfer_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
     build_transfer_card_for(snap, false)
@@ -679,9 +700,16 @@ pub(super) fn build_transfer_card_for(
 
     let ts = &snap.transport_snapshot;
 
-    let peak_tput = if ts.peak_throughput_bps > 0 {
+    // Its own row, not a note on "Uploaded": it can cover a different period,
+    // and it is the average speed of the fastest single stream rather than the
+    // peak of the upload total. Only outbound streams are recorded, here and in
+    // the row of completed and failed ones, so both say "upload".
+    let fastest_str = if ts.peak_throughput_bps > 0 {
         format!(
-            " <span class=\"transfer-detail\">(peak {}/s)</span>",
+            r#"<div class="transfer-stat">
+                <span class="transfer-label">Fastest upload</span>
+                <span class="transfer-value">{}/s</span>
+            </div>"#,
             format_bytes(ts.peak_throughput_bps)
         )
     } else {
@@ -702,29 +730,21 @@ pub(super) fn build_transfer_card_for(
         String::new()
     };
 
-    // `avg_cwnd_bytes` is `None` when no bounded window was sampled, so the
-    // row is hidden.
+    // Sampled at the end of each upload. `avg_cwnd_bytes` is `None` when no
+    // bounded window was sampled, so the row is hidden.
+    //
+    // Two figures in the snapshot are left out because no period describes
+    // them. `peak_cwnd_bytes` can be a connection's all-time peak, however long
+    // ago. `slowdowns_triggered` adds a LEDBAT connection's running total again
+    // for every upload it finishes, so it is not a count of slowdowns.
     let cwnd_str = if let Some(avg_cwnd) = ts.avg_cwnd_bytes.filter(|v| *v > 0) {
         format!(
             r#"<div class="transfer-stat">
-                <span class="transfer-label">cwnd (avg/peak/min)</span>
-                <span class="transfer-value">{avg} / {peak} / {min}</span>
+                <span class="transfer-label">cwnd (avg/min)</span>
+                <span class="transfer-value">{avg} / {min}</span>
             </div>"#,
             avg = format_bytes(avg_cwnd as u64),
-            peak = format_bytes(ts.peak_cwnd_bytes as u64),
             min = format_bytes(ts.min_cwnd_bytes as u64),
-        )
-    } else {
-        String::new()
-    };
-
-    let slowdown_str = if ts.slowdowns_triggered > 0 {
-        format!(
-            r#"<div class="transfer-stat">
-                <span class="transfer-label">LEDBAT slowdowns</span>
-                <span class="transfer-value">{s}</span>
-            </div>"#,
-            s = ts.slowdowns_triggered,
         )
     } else {
         String::new()
@@ -750,7 +770,7 @@ pub(super) fn build_transfer_card_for(
     let xfer_str = if ts.transfers_completed > 0 || ts.transfers_failed > 0 {
         format!(
             r#"<div class="transfer-stat">
-                <span class="transfer-label">Transfers (avg time)</span>
+                <span class="transfer-label">Uploads (avg time)</span>
                 <span class="transfer-value">{ok} ok / {fail} fail{avg_str}</span>
             </div>"#,
             ok = ts.transfers_completed,
@@ -793,24 +813,37 @@ pub(super) fn build_transfer_card_for(
         String::new()
     };
 
+    // The byte totals count from node start. The rows below them are reset on
+    // the telemetry worker's snapshot timer, so on a node that reports
+    // telemetry they cover a different period and need their own heading
+    // (#4860). With telemetry off nothing resets them and one heading covers
+    // every row.
+    let period_rows = format!("{xfer_str}{fastest_str}{rtt_str}{cwnd_str}");
+    let period_heading = match snap.transport_period_age {
+        Some(age) if !period_rows.is_empty() => format!(
+            r#"<h3 class="transfer-period">Recorded in the last {}</h3>"#,
+            format_duration(whole_period_secs(age))
+        ),
+        Some(_) | None => String::new(),
+    };
+
     format!(
         r#"<div class="card">
             <h2>Data Transfer</h2>
             {bandwidth}
             {cap_control}
             {totals_rows}
+            <h3 class="transfer-period">Since this node started</h3>
             <div class="transfer-stat">
                 <span class="transfer-label">Uploaded</span>
-                <span class="transfer-value">{uploaded}{peak_tput}</span>
+                <span class="transfer-value">{uploaded}</span>
             </div>
             <div class="transfer-stat">
                 <span class="transfer-label">Downloaded</span>
                 <span class="transfer-value">{downloaded}</span>
             </div>
-            {xfer_str}
-            {rtt_str}
-            {cwnd_str}
-            {slowdown_str}
+            {period_heading}
+            {period_rows}
         </div>"#,
         bandwidth = bandwidth_section(
             &snap.bandwidth_history,
@@ -821,12 +854,7 @@ pub(super) fn build_transfer_card_for(
         cap_control = cap_control,
         totals_rows = totals_rows,
         uploaded = format_bytes(snap.bytes_uploaded),
-        peak_tput = peak_tput,
         downloaded = format_bytes(snap.bytes_downloaded),
-        xfer_str = xfer_str,
-        rtt_str = rtt_str,
-        cwnd_str = cwnd_str,
-        slowdown_str = slowdown_str,
     )
 }
 
@@ -2122,24 +2150,28 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
 }
 
 /// Contract ban-list card (#4302). Surfaces the canonical
-/// `Ring::contract_ban_list` so operators can see whether the Phase 7
-/// hardening mechanism is catching abusers or sitting idle.
+/// `Ring::contract_ban_list` so operators can see which contracts this node
+/// refuses, and why.
 ///
 /// Two concrete asks from the issue: a count tile ("N contracts on ban
 /// list") and a per-entry list (key, reason, time remaining). The
 /// governance-state-machine drill-down is deferred (the ban list stores
 /// only the current entry, not the transition history that led to it).
 ///
-/// The card is rendered whenever a snapshot exists — including when the
-/// list is empty — so an idle-but-active mechanism is distinguishable
-/// from one that isn't wired. Every value here comes from the ban list's
-/// own accessors via the provider closure; nothing is invented at render
-/// time.
+/// The card is hidden while the list is empty, which today is always: only
+/// tests call `ContractBanList::ban` (the governance reaper that used to is
+/// gone, and the operator command in #4274 is not built). It used to render
+/// regardless and call the mechanism "active and currently idle" (#4830).
+/// Every value here comes from the ban list's own accessors via the provider
+/// closure; nothing is invented at render time.
 pub fn build_ban_list_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
     let Some(snap) = snap else {
         return String::new();
     };
     let b = &snap.ban_list;
+    if b.entries.is_empty() {
+        return String::new();
+    }
 
     let plural = |n: usize| if n == 1 { "contract" } else { "contracts" };
 
@@ -2160,10 +2192,7 @@ pub fn build_ban_list_card(snap: &Option<network_status::NetworkStatusSnapshot>)
         String::new()
     };
 
-    let body = if b.entries.is_empty() {
-        r#"<p class="empty" style="margin: 0.6rem 0.9rem;">No contracts banned. The mechanism is active and currently idle.</p>"#
-            .to_string()
-    } else {
+    let body = {
         let mut rows = String::new();
         for e in &b.entries {
             let reason_txt = match e.reason {
@@ -2351,9 +2380,9 @@ pub fn build_ops_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> S
         put = op_cell("PUT", ops.puts.0, ops.puts.1),
         update = update_cell,
         subscribe = {
-            // Show active subscription count as primary metric since the cumulative
-            // operation count includes periodic lease renewals (every 2 min per contract)
-            // which inflates the number and confuses users.
+            // Show the active subscription count as the primary metric. The
+            // operation count is client SUBSCRIBE requests only: lease renewals
+            // and sub-operations are not recorded (see `record_op_result`).
             let active = snap.contracts.len() as u32;
             let total_ops = ops.subscribes.0.saturating_add(ops.subscribes.1);
             if total_ops > 0 {

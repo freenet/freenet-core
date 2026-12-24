@@ -990,6 +990,13 @@ svg.mchart .bw-hit:hover {
   border-radius: 6px;
   border: 1px solid var(--border-color);
 }
+.transfer-period {
+  margin: 0.6rem 0 0.1rem;
+  font-family: var(--font-sans);
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
 .transfer-label {
   font-size: 0.75rem;
   color: var(--text-secondary);
