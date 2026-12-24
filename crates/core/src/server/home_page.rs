@@ -2926,7 +2926,7 @@ mod tests {
         }];
         let html = build_peers_card(&Some(snap));
         assert!(
-            html.contains("data-sort=\"\">—"),
+            html.contains("data-sort=\"\">-<"),
             "peer row with unknown location must emit empty data-sort, got: {html}"
         );
     }
@@ -2994,7 +2994,7 @@ mod tests {
     fn contracts_table_never_updated_sorts_last() {
         // Contracts that have never been updated (last_updated_secs = None)
         // should sink to the bottom in ascending order — represented as
-        // u64::MAX in the data-sort attribute. If we emitted "—" or 0,
+        // u64::MAX in the data-sort attribute. If we emitted "-" or 0,
         // the row would jump to the top and look "freshest".
         use crate::node::network_status::ContractSnapshot;
         let mut snap = base_snapshot();
@@ -3020,7 +3020,7 @@ mod tests {
             },
         ];
         let html = build_contracts_card(&Some(snap));
-        let sentinel = format!("data-sort=\"{}\">—", u64::MAX);
+        let sentinel = format!("data-sort=\"{}\">-<", u64::MAX);
         assert!(
             html.contains(&sentinel),
             "never-updated contract must emit data-sort=\"{}\" so it sorts last in ascending order, got: {html}",
