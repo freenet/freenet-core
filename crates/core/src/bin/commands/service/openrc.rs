@@ -1378,7 +1378,11 @@ mod tests {
 
     #[test]
     fn sudo_hint_quotes_paths_with_spaces() {
-        let hint = sudo_hint_for(Path::new("/opt/My Apps/freenet"), "install");
+        let exe = Path::new("/opt/My Apps/freenet");
+        let hint = as_root(
+            super::super::linux::system_service_command(exe, "install"),
+            None,
+        );
         assert_eq!(hint, "sudo '/opt/My Apps/freenet' service install --system");
     }
 
@@ -1409,6 +1413,8 @@ mod tests {
             DRAIN_SECS,
         );
         assert!(init.contains(MANAGED_INIT_MARKER));
+        // A TERM can be swallowed between fork and exec, too rarely to test.
+        assert!(!sup.contains("kill -TERM \"$sleep_pid\""));
         assert!(sup.contains("\nulimit -S -n \"$(ulimit -H -n)\""));
         assert_eq!(parse_service_user(&sup).as_deref(), Some("alice"));
 
@@ -1439,6 +1445,17 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    /// Fails, rather than hangs, if `done` does not come true.
+    fn wait_until(done: impl Fn() -> bool) {
+        for _ in 0..600 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("the fake node did not start, or was not recorded, within 30s");
     }
 
     /// Whether `pid`, not our child, ends within a few seconds. A killed process
@@ -1666,9 +1683,7 @@ mod tests {
         );
         let logs = rig.tmp.path().join("logs");
         let mut killed = rig.command(&logs).spawn().unwrap();
-        while !rig.tmp.path().join("held").exists() || rig.get("node_pid").is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        wait_until(|| rig.tmp.path().join("held").exists() && !rig.get("node_pid").is_empty());
         killed.kill().unwrap();
         killed.wait().unwrap();
         let orphan: i32 = rig.get("node_pid").parse().unwrap();
@@ -1711,22 +1726,19 @@ mod tests {
             })
             .spawn()
             .unwrap();
-        while !rig.tmp.path().join("held").exists() {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        wait_until(|| rig.tmp.path().join("held").exists());
         let begun = std::time::Instant::now();
-        for _ in 0..2 {
-            // SAFETY: `sup` has not been waited on yet.
-            unsafe { libc::kill(sup.id() as i32, libc::SIGTERM) };
-            std::thread::sleep(std::time::Duration::from_secs(5));
-        }
+        // SAFETY: `sup` has not been waited on yet.
+        let stop = |sup: &std::process::Child| unsafe {
+            libc::kill(sup.id() as i32, libc::SIGTERM);
+        };
+        stop(&sup);
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        stop(&sup);
         assert!(sup.wait().unwrap().success());
         // About 6s; 11s or more if the second signal started over.
         let elapsed = begun.elapsed();
-        assert!(
-            elapsed < std::time::Duration::from_millis(10_800),
-            "{elapsed:?}"
-        );
+        assert!(elapsed < std::time::Duration::from_secs(9), "{elapsed:?}");
     }
 
     #[test]
