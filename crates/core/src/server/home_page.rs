@@ -1,6 +1,6 @@
 //! Homepage served at `/` when a user navigates to their local Freenet node.
 //!
-//! Renders a tabbed dashboard with an Apps view (Freenet links, data import,
+//! Renders a tabbed dashboard with an Apps view (links to apps, data import,
 //! and app permissions) as the default tab and node diagnostics (connection
 //! status, peers, data transfer, hosting decisions, ban list, subscriptions,
 //! and operation stats) under the Diagnostics tab. Styled to match the global
@@ -12,6 +12,7 @@ mod charts;
 mod contract_detail;
 mod estimator;
 mod favicon;
+mod known_apps;
 mod peer_detail;
 mod routing;
 
@@ -367,6 +368,7 @@ fn homepage_html_for(snap: Option<network_status::NetworkStatusSnapshot>, hosted
         ops_card = ops_card,
         apps_status_notice = apps_status_notice(&snap),
         telemetry_prompt = telemetry_prompt,
+        app_list = known_apps::app_list_html(),
         apps_card = apps_card(hosted),
     )
 }
@@ -543,12 +545,12 @@ mod tests {
         );
         let diag_slice = &html[diag_panel..];
         assert!(
-            apps_slice.contains("Freenet Links")
+            apps_slice.contains("<h2>Apps</h2>")
                 && apps_slice.contains("River Chat")
                 && apps_slice.contains("Import your data")
                 && apps_slice.contains("import-open-btn")
                 && apps_slice.contains("Apps and permissions"),
-            "Freenet Links, Import your data, and Apps and permissions must live inside the default Apps panel"
+            "Apps, Import your data, and Apps and permissions must live inside the default Apps panel"
         );
         assert!(
             !apps_slice.contains(r#"id="dash-status-notice""#),
@@ -572,7 +574,7 @@ mod tests {
         let hosted_html = homepage_html_for(Some(make_healthy_snap()), true);
         let h_apps = hosted_html.find(r#"id="dash-panel-apps""#).unwrap();
         let h_diag = hosted_html.find(r#"id="dash-panel-diagnostics""#).unwrap();
-        assert!(hosted_html[h_apps..h_diag].contains("Freenet Links"));
+        assert!(hosted_html[h_apps..h_diag].contains("<h2>Apps</h2>"));
         assert!(!hosted_html[h_apps..h_diag].contains("Apps and permissions"));
         assert!(
             extract_element_line(&hosted_html, r#"id="dash-panel-diagnostics""#).contains("hidden")
@@ -774,7 +776,7 @@ mod tests {
         assert!(!html.contains("Compile isolation"));
     }
 
-    fn base_snapshot() -> NetworkStatusSnapshot {
+    pub(super) fn base_snapshot() -> NetworkStatusSnapshot {
         NetworkStatusSnapshot {
             failures: Vec::new(),
             connection_attempts: 0,
