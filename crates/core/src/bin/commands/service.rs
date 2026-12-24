@@ -572,10 +572,48 @@ fn disable_daemon(system: bool, marker: &MarkerSite) -> Result<()> {
     Ok(())
 }
 
+/// Remove a daemon-disabled marker an older CLI wrote to the legacy Roaming
+/// config dir on Windows (see `freenet::config::legacy_cli_config_dir`). The
+/// node never read that marker, so it never disabled anything; clearing it
+/// only stops `status` from reporting it. Best-effort: returns the removed
+/// marker's path, if any.
+fn clear_legacy_disabled_marker(legacy_dir: Option<&Path>) -> Option<PathBuf> {
+    let legacy_dir = legacy_dir?;
+    let marker = super::daemon_control::disabled_marker_path(legacy_dir);
+    match super::daemon_control::remove_disabled_marker(legacy_dir) {
+        Ok(true) => Some(marker),
+        Ok(false) => None,
+        Err(e) => {
+            println!(
+                "Note: could not remove the stale disable marker {} ({e}); it has no effect \
+                 and can be deleted by hand.",
+                marker.display()
+            );
+            None
+        }
+    }
+}
+
+/// The legacy-dir disable marker, if one exists while the node's own marker
+/// does not (see [`clear_legacy_disabled_marker`]).
+fn stale_legacy_disabled_marker(config_dir: &Path, legacy_dir: Option<&Path>) -> Option<PathBuf> {
+    let legacy_dir = legacy_dir?;
+    (!super::daemon_control::is_daemon_disabled(config_dir)
+        && super::daemon_control::is_daemon_disabled(legacy_dir))
+    .then(|| super::daemon_control::disabled_marker_path(legacy_dir))
+}
+
 /// `freenet service enable`: remove the disable marker, then restart the service
 /// so the node comes back immediately.
 fn enable_daemon(system: bool, marker: &MarkerSite) -> Result<()> {
     let was_disabled = marker.enable()?;
+    let legacy_dir = freenet::config::legacy_cli_config_dir(marker.config_dir());
+    if let Some(stale) = clear_legacy_disabled_marker(legacy_dir.as_deref()) {
+        println!(
+            "Removed a disable marker an older version left at {} (it had no effect).",
+            stale.display()
+        );
+    }
 
     if !was_disabled {
         println!("Freenet background daemon was not disabled; nothing to do.");
@@ -603,21 +641,35 @@ fn enable_daemon(system: bool, marker: &MarkerSite) -> Result<()> {
 ///
 /// Not knowing whether the node is disabled does not stop the status report.
 fn service_status_reporting(system: bool, marker: Result<MarkerSite>) -> Result<()> {
-    let disabled = marker.and_then(|marker| {
+    let state = marker.and_then(|marker| {
         let disabled = marker
             .is_disabled()
             .with_context(|| format!("could not look for {}", marker.path().display()))?;
-        Ok(disabled.then_some(marker))
+        Ok((marker, disabled))
     });
-    if let Err(e) = &disabled {
-        eprintln!("Note: cannot tell whether the node is disabled: {e:#}");
-    }
-    if let Ok(Some(marker)) = disabled {
-        println!("Freenet background daemon: DISABLED (via `freenet service disable`).");
-        println!("The node stays idle and will not join the network until you re-enable it:");
-        println!("    {}", marker.enable_command());
-        println!("Marker: {}", marker.path().display());
-        println!();
+    match state {
+        Err(e) => eprintln!("Note: cannot tell whether the node is disabled: {e:#}"),
+        Ok((marker, true)) => {
+            println!("Freenet background daemon: DISABLED (via `freenet service disable`).");
+            println!("The node stays idle and will not join the network until you re-enable it:");
+            println!("    {}", marker.enable_command());
+            println!("Marker: {}", marker.path().display());
+            println!();
+        }
+        Ok((marker, false)) => {
+            let legacy_dir = freenet::config::legacy_cli_config_dir(marker.config_dir());
+            if let Some(stale) =
+                stale_legacy_disabled_marker(marker.config_dir(), legacy_dir.as_deref())
+            {
+                println!(
+                    "Note: an older version wrote a disable marker to {}, where the node never \
+                     looked, so the daemon is NOT disabled. `freenet service enable` removes it; \
+                     run `freenet service disable` again if you meant to disable it.",
+                    stale.display()
+                );
+                println!();
+            }
+        }
     }
     service_status(system)
 }
@@ -4206,6 +4258,102 @@ echo "RC=$?"
             )),
             None,
         );
+    }
+
+    /// Regression: the CLI's default config dir (`ConfigPathsArgs::build`
+    /// with no `--config-dir`, as `service status/disable/enable/report` and
+    /// `set-telemetry-preference` use it) must be the dir the node reads
+    /// `config.toml`, the daemon-disabled marker and the telemetry preference
+    /// from: `config_local_dir`. On Windows it was the Roaming `config_dir`,
+    /// so `service disable` and the installer's telemetry choice never reached
+    /// the node. Runs on the Windows Service Unit CI job, where the two differ.
+    #[test]
+    fn cli_default_config_dir_is_the_node_config_dir() {
+        let proj = directories::ProjectDirs::from("", "The Freenet Project Inc", "Freenet")
+            .expect("home dir resolvable on CI");
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = freenet::config::ConfigPathsArgs {
+            // Set so `build` creates nothing under the real profile and skips
+            // the Roaming->Local data migration.
+            data_dir: Some(tmp.path().join("data")),
+            log_dir: Some(tmp.path().join("logs")),
+            ..Default::default()
+        }
+        .build_with_default_dirs(None, || Ok(either::Either::Left(proj.clone())))
+        .unwrap();
+
+        assert_eq!(paths.config_dir(), proj.config_local_dir());
+        assert_eq!(
+            paths.config_dir(),
+            freenet::config::default_config_dir_for(&proj),
+            "CLI and node (ConfigArgs::build) must share one default"
+        );
+        #[cfg(target_os = "windows")]
+        {
+            assert_ne!(
+                paths.config_dir(),
+                proj.config_dir(),
+                "Windows CLI default must be Local AppData, not Roaming"
+            );
+            // The legacy (Roaming) dir is offered for the default dir only.
+            assert_eq!(
+                freenet::config::legacy_cli_config_dir(&paths.config_dir()),
+                Some(proj.config_dir().to_path_buf())
+            );
+        }
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(
+            freenet::config::legacy_cli_config_dir(&paths.config_dir()),
+            None
+        );
+    }
+
+    #[test]
+    fn legacy_cli_config_dir_only_for_default_dir_when_roaming_differs() {
+        let local = Path::new("/l/config");
+        let roaming = Path::new("/r/config");
+        assert_eq!(
+            freenet::config::legacy_cli_config_dir_from(local, local, roaming),
+            Some(roaming.to_path_buf())
+        );
+        // A custom --config-dir never falls back to the Roaming dir.
+        assert_eq!(
+            freenet::config::legacy_cli_config_dir_from(Path::new("/custom"), local, roaming),
+            None
+        );
+        // Linux/macOS: the two defaults coincide, so there is no legacy dir.
+        assert_eq!(
+            freenet::config::legacy_cli_config_dir_from(local, local, local),
+            None
+        );
+    }
+
+    /// A disable marker an older CLI wrote to the legacy dir never disabled
+    /// the node. `status` reports it as stale and `enable` clears it, without
+    /// touching the node's own marker semantics.
+    #[test]
+    fn legacy_disabled_marker_is_reported_stale_and_cleared() {
+        use super::super::daemon_control::{is_daemon_disabled, write_disabled_marker};
+        let tmp = tempfile::tempdir().unwrap();
+        let node_dir = tmp.path().join("local");
+        let legacy_dir = tmp.path().join("roaming");
+        write_disabled_marker(&legacy_dir).unwrap();
+
+        assert!(!is_daemon_disabled(&node_dir), "node must not honor it");
+        assert!(stale_legacy_disabled_marker(&node_dir, Some(&legacy_dir)).is_some());
+        assert!(stale_legacy_disabled_marker(&node_dir, None).is_none());
+
+        // When the node's own marker exists, that is what status reports.
+        write_disabled_marker(&node_dir).unwrap();
+        assert!(stale_legacy_disabled_marker(&node_dir, Some(&legacy_dir)).is_none());
+
+        assert!(clear_legacy_disabled_marker(Some(&legacy_dir)).is_some());
+        assert!(!is_daemon_disabled(&legacy_dir));
+        assert!(
+            is_daemon_disabled(&node_dir),
+            "enable's legacy cleanup is separate"
+        );
+        assert!(clear_legacy_disabled_marker(Some(&legacy_dir)).is_none());
     }
 
     // ── Wrapper backoff state machine tests ──

@@ -1,0 +1,76 @@
+name: Windows service E2E
+
+# Runs scripts/windows-service-disable-e2e.ps1 (#5133): `freenet service
+# disable` / `enable` / `status` / `report` against the real autostart entry,
+# wrapper, tray and node on Windows, then a manual `freenet update --force`. It
+# does not cover the automatic update; old-updater-rehearsal.yml, started by
+# hand, does for released binaries. `Windows Service Unit` in ci.yml cannot
+# cover this: its debug binary has no default config directory, which is
+# exactly what #5133 got wrong.
+#
+# Not a required check, so it may have a path filter (a required one must not:
+# see .github/scripts/check_required_check_path_filters.py). It installs the
+# latest published release and joins the live network as an ordinary peer for a
+# few minutes, so it needs github.com to be reachable.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/windows-service-e2e.yml"
+      - "scripts/windows-service-disable-e2e.ps1"
+      - "crates/core/src/config.rs"
+      - "crates/core/src/config/report_redaction.rs"
+      - "crates/core/src/bin/freenet.rs"
+      - "crates/core/src/bin/commands/auto_update.rs"
+      - "crates/core/src/bin/commands/daemon_control.rs"
+      - "crates/core/src/bin/commands/open_link.rs"
+      - "crates/core/src/bin/commands/report.rs"
+      - "crates/core/src/bin/commands/rollback.rs"
+      - "crates/core/src/bin/commands/service.rs"
+      - "crates/core/src/bin/commands/service/disable_marker.rs"
+      - "crates/core/src/bin/commands/service/single_instance.rs"
+      - "crates/core/src/bin/commands/service/windows.rs"
+      - "crates/core/src/bin/commands/service/wrapper.rs"
+      - "crates/core/src/bin/commands/tray.rs"
+      - "crates/core/src/bin/commands/update.rs"
+      - "scripts/install.ps1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  service-disable:
+    name: Windows service disable E2E
+    runs-on: windows-latest
+    # The cold build takes about 25 minutes, the script about 10.
+    timeout-minutes: 75
+    env:
+      # Reported as a modified build, so the node does not update itself before
+      # the script tells it to.
+      FREENET_GIT_IS_DIRTY: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+
+      # Debug assertions off for this crate only: the default directories are
+      # then the ones a release uses, without paying for a release build.
+      - name: Build freenet with release default directories
+        env:
+          # As in ci.yml, for rustc. Only on this step: a node that inherited it
+          # would get larger thread stacks than users have.
+          RUST_MIN_STACK: 268435456
+        run: cargo build --locked -p freenet --bin freenet --config 'profile.dev.package.freenet.debug-assertions=false'
+
+      - name: Service disable, enable, report and update
+        shell: pwsh
+        run: ./scripts/windows-service-disable-e2e.ps1 -Exe target\debug\freenet.exe

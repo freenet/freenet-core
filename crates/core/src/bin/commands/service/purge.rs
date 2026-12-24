@@ -1401,12 +1401,11 @@ pub(super) struct DataLeaves {
     /// `config_dir` (Roaming on Windows, e.g.
     /// `%APPDATA%\...\Freenet\config`). Only populated when it differs
     /// from both data paths (matches the macOS case where
-    /// `config_dir == data_dir`). On Windows the running node does
-    /// not write here — it writes to `config_local` — but several
-    /// other call sites (`config.rs:1661` id-set fallback, `report.rs`
-    /// config-file scan) still resolve through `config_dir()`, and an
-    /// older install may have written to it before the live node
-    /// switched to Local AppData. Cleaning both is correct.
+    /// `config_dir == data_dir`). Nothing writes here any more: the node
+    /// and the CLI both use `config_local`. Until #5133 the CLI resolved
+    /// this directory instead, so an older `service disable` or
+    /// `set-telemetry-preference` may have left files in it. Cleaning
+    /// both is correct.
     pub(super) config: Option<PathBuf>,
     /// `config_local_dir` (Local on Windows, e.g.
     /// `%LOCALAPPDATA%\...\Freenet\config`). This is what the running

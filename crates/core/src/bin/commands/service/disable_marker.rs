@@ -149,6 +149,11 @@ impl MarkerSite {
         }
     }
 
+    /// The config directory that holds the marker.
+    pub(super) fn config_dir(&self) -> &Path {
+        &self.config_dir
+    }
+
     pub(super) fn path(&self) -> PathBuf {
         daemon_control::disabled_marker_path(&self.config_dir)
     }
