@@ -128,6 +128,44 @@ test.describe("Diagnostics tab layout", () => {
     await expect(page.locator(firstRow)).toBeHidden();
   });
 
+  test("a refresh keeps focus on a link the reader can see, and does not scroll to one they cannot", async ({
+    page,
+  }) => {
+    // The test node has nothing to warn about, so add the box that links to
+    // the counters.
+    const marker = '<section class="diag-section" id="diag-status">';
+    await page.route(`${origin}/`, async (route) => {
+      const response = await route.fetch();
+      const html = await response.text();
+      expect(html).toContain(marker);
+      await route.fulfill({
+        response,
+        body: html.replace(
+          marker,
+          (section) =>
+            '<div class="counter-notes"><a href="#diag-counters">See all counters</a></div>' +
+            section +
+            '<div style="height:4000px"></div>',
+        ),
+      });
+    });
+    await openDiagnostics(page);
+    for (const link of [
+      page.locator('.diag-jump a[href="#diag-operations"]'),
+      page.locator(".counter-notes a"),
+    ]) {
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await link.focus();
+      await refreshNow(page);
+      await expect(link).toBeFocused();
+
+      await page.evaluate(() => window.scrollTo(0, 2000));
+      await refreshNow(page);
+      await expect(link).not.toBeFocused();
+      expect(await page.evaluate(() => window.scrollY)).toBe(2000);
+    }
+  });
+
   test("each link at the top jumps to its card, and Back returns", async ({
     page,
   }) => {

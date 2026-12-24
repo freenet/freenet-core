@@ -85,7 +85,9 @@ fn first_card_is_a_short_summary() {
         .map(|(at, m)| first[at + m.len()..].split('<').next().unwrap())
         .collect();
     assert_eq!(tiles, ["Peers", "Contracts hosted"]);
-    assert!(first.contains("7105</span>") && first.contains("7106</span>"));
+    // The tile repeats the banner's count; the ring's own count is a counter.
+    assert!(first.contains("7101</span>") && first.contains("7106</span>"));
+    assert!(!first.contains("7105"), "two peer counts in one card");
     assert_eq!(
         first.matches("g-norm").count() + first.matches("counter-value").count(),
         0,
@@ -102,6 +104,7 @@ fn every_counter_moved_to_the_closed_section_with_its_value() {
     let html = page(busy_snapshot());
     let counters = section(&html, "diag-counters");
     for (label, value) in [
+        ("Peers in the ring", "7105"),
         ("Failed connection attempts", "7102"),
         ("NAT hole punching", "3104/7103 successful (13/19 recent)"),
         ("Neighbor above", "yes (0.0123)"),
@@ -133,7 +136,7 @@ fn every_counter_moved_to_the_closed_section_with_its_value() {
     // Every row explains itself in visible text. A tooltip cannot be read by
     // touch or keyboard.
     let rows = counters.matches(r#"<div class="counter">"#).count();
-    assert_eq!(rows, 18);
+    assert_eq!(rows, 19);
     assert_eq!(
         counters.matches(r#"<dd class="counter-note">"#).count(),
         rows
@@ -226,6 +229,12 @@ fn connection_trouble_stays_in_the_first_card() {
     nat_blocked.nat_stats.recent_attempts = 10;
     let mut disconnected = failing();
     disconnected.open_connections = 0;
+    let mut old_version = failing();
+    old_version.health = HealthLevel::Trouble;
+    old_version.failures.push(FailureSnapshot {
+        address: "198.51.100.5:1234".parse().unwrap(),
+        reason_html: "Version mismatch: needs 9.9.9".to_string(),
+    });
     for (snap, warnings) in [
         (gateway_only, vec!["Firewall likely blocking"]),
         (
@@ -233,6 +242,7 @@ fn connection_trouble_stays_in_the_first_card() {
             vec!["0/10 successful", "Port may be blocked", "nat-advice"],
         ),
         (disconnected, vec![]),
+        (old_version, vec!["needs 9.9.9"]),
     ] {
         let html = page(snap);
         let first = section(&html, "diag-status");

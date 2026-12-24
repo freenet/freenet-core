@@ -628,10 +628,8 @@ function isInViewport(el) {
   );
 }
 
-/* Which filter box had focus, and where the caret was, so the refresh can put
-   it back. Read BEFORE the <main> swap; the element does not survive it. */
 /* The refresh replaces <main>, which would drop a keyboard user off a section
- * heading or a jump link every five seconds. Returns a selector for the same
+ * heading or a link between cards every five seconds. Returns a selector for the same
  * control in the new content, or null. Only a control that is fully on screen:
  * focusing one that is not would scroll the page (see isInViewport). */
 function focusedControlSelector() {
@@ -642,12 +640,15 @@ function focusedControlSelector() {
   if (el.tagName === 'SUMMARY' && el.parentElement.id) {
     return '#' + el.parentElement.id + ' > summary';
   }
-  if (el.matches('.diag-jump a')) {
-    return '.diag-jump a[href="' + el.getAttribute('href') + '"]';
+  var box = el.closest('.diag-jump, .counter-notes');
+  if (box && el.tagName === 'A') {
+    return '.' + box.className + ' a[href="' + el.getAttribute('href') + '"]';
   }
   return null;
 }
 
+/* Which filter box had focus, and where the caret was, so the refresh can put
+   it back. Read BEFORE the <main> swap; the element does not survive it. */
 function captureFilterFocus() {
   var el = document.activeElement;
   if (!el || !el.classList || !el.classList.contains('tf-input')) return null;
@@ -1360,7 +1361,7 @@ document.addEventListener('DOMContentLoaded', function () {
   /* A link to the More counters card also opens it: jumping to a closed
      section would show the reader nothing. */
   function openCountersFor(hash) {
-    if (hash !== '#diag-counters') return;
+    if (hash.toLowerCase() !== '#diag-counters') return;
     var details = document.getElementById('more-counters');
     if (details) details.open = true;
   }

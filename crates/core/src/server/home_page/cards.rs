@@ -277,7 +277,10 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
                 <span class="metric-label">Contracts hosted</span>
             </div>
         </div>"#,
-        conns = snap.ring_stats.connection_count,
+        // The banner's number, so the card never gives two peer counts. The ring
+        // count leaves out connections with no place in the ring yet, and is in
+        // "More counters".
+        conns = snap.open_connections,
         hosted = snap.ring_stats.hosted_contracts,
     );
 
@@ -344,8 +347,8 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         String::new()
     };
 
-    // Prominent when the node is disconnected or degraded (gateway-only or
-    // blocked NAT): the failures are then something to act on. Ordinary ones
+    // Prominent when the node is disconnected or in trouble (version mismatch,
+    // gateway-only or blocked NAT): the failures are then something to act on. Ordinary ones
     // are listed in the "More counters" card.
     let failures_html = if failures_are_ordinary(snap) {
         String::new()
@@ -409,10 +412,13 @@ fn nat_counts(nat: &network_status::NatStatsSnapshot) -> String {
 }
 
 /// Whether failed connections are normal churn on this node: it is connected
-/// and not degraded by a persisting gateway-only or blocked-NAT state. Calling
-/// failures normal beside a firewall or NAT warning contradicts the warning.
+/// and has no version mismatch, persisting gateway-only or blocked-NAT state.
+/// Calling failures normal beside one of those warnings contradicts it.
 fn failures_are_ordinary(snap: &network_status::NetworkStatusSnapshot) -> bool {
-    snap.open_connections > 0 && !snap.gateway_only_persisting && !snap.nat_stats.looks_blocked()
+    snap.open_connections > 0
+        && !has_version_mismatch(snap)
+        && !snap.gateway_only_persisting
+        && !snap.nat_stats.looks_blocked()
 }
 
 /// The recent connection failures as list items. A retried gateway fails the
@@ -600,13 +606,18 @@ pub fn build_counters_card(snap: &Option<network_status::NetworkStatusSnapshot>)
     // node is disconnected, looks blocked or has only gateways it would
     // contradict the first card.
     let nat_note = if nat.successes < nat.attempts && failures_are_ordinary(snap) {
-        "Direct paths opened through a router, out of the attempts made. Failed attempts are normal: many peers sit behind routers that block unsolicited connections, and your node keeps trying others."
+        "Direct connections opened to other peers, out of the attempts made. Failed attempts are normal: many peers sit behind routers that block unsolicited connections, and your node keeps trying others."
     } else {
-        "Direct paths opened through a router, out of the attempts made."
+        "Direct connections opened to other peers, out of the attempts made."
     };
     body.push_str(&counter_group(
         "Connections",
         &[
+            counter_row(
+                "Peers in the ring",
+                &ring.connection_count.to_string(),
+                "Connected peers that have a place in this node's routing ring. A new connection may not have one yet, so this can differ from the count in the first card.",
+            ),
             // `connection_attempts` is only incremented when an attempt FAILS
             // (`record_gateway_failure`), so the label says so (#5538).
             counter_row(
