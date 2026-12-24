@@ -2408,7 +2408,10 @@ mod tests {
             })
             .sum();
         assert_eq!(narrow_titles, 0, "phone copies carry no tooltips");
-        assert!(html.len() < 300_000, "page is {} bytes", html.len());
+        // The script and stylesheet every dashboard page embeds are not this
+        // peer's history, so growth in them must not use up its allowance.
+        let own = html.len() - JS.len() - CSS.len();
+        assert!(own < 180_000, "page is {own} bytes without shared assets");
     }
 
     #[test]

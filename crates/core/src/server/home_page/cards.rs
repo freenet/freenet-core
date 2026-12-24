@@ -191,7 +191,7 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         }
         network_status::HealthLevel::Degraded => {
             let detail = if snap.gateway_only_persisting {
-                "Only connected to gateways — no peer-to-peer connections yet"
+                "Only connected to gateways: no peer-to-peer connections yet"
             } else {
                 "Connected but NAT traversal is failing"
             };
@@ -253,7 +253,7 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
     // External address info (shown once discovered via NAT traversal)
     let external_addr_html = if let Some(addr) = snap.external_address {
         format!(
-            r#"<p class="external-addr">External address: <code>{ip}</code> &mdash; UDP port: <code>{port}</code></p><p class="muted-hint">Peers you connect to can see your IP address, and the Peers list below shows theirs. Freenet is not an anonymity network. <a href="https://freenet.org/about/faq/#does-freenet-provide-anonymity-like-tor-or-i2p" target="_blank" rel="noopener noreferrer">Learn more</a>.</p>"#,
+            r#"<p class="external-addr">External address: <code>{ip}</code>, UDP port: <code>{port}</code></p><p class="muted-hint">Peers you connect to can see your IP address, and the Peers list below shows theirs. Freenet is not an anonymity network. <a href="https://freenet.org/about/faq/#does-freenet-provide-anonymity-like-tor-or-i2p" target="_blank" rel="noopener noreferrer">Learn more</a>.</p>"#,
             ip = addr.ip(),
             port = addr.port(),
         )
@@ -263,185 +263,28 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         String::new()
     };
 
-    // Ring stats row: connection count, hosted contracts, failed attempts.
-    // `connection_attempts` is only incremented when an attempt fails (its one
-    // writer is `record_gateway_failure`, called for any peer, not only
-    // gateways), so it is labelled as failures (#5538).
+    // The only two tiles in this card. Every other counter lives in the "More
+    // counters" card (`build_counters_card`), so a node owner reads the state
+    // of the node here without wading through internals (#6927).
     let ring_stats_html = format!(
         r#"<div class="metrics-row">
             <div class="metric-tile">
                 <span class="metric-value">{conns}</span>
-                <span class="metric-label">Ring peers</span>
+                <span class="metric-label">Peers</span>
             </div>
             <div class="metric-tile">
                 <span class="metric-value">{hosted}</span>
-                <span class="metric-label">Hosted contracts</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{failed}</span>
-                <span class="metric-label">Failed connection attempts</span>
+                <span class="metric-label">Contracts hosted</span>
             </div>
         </div>"#,
-        conns = snap.ring_stats.connection_count,
+        // The banner's number, so the card never gives two peer counts. The ring
+        // count leaves out connections with no place in the ring yet, and is in
+        // "More counters".
+        conns = snap.open_connections,
         hosted = snap.ring_stats.hosted_contracts,
-        failed = snap.connection_attempts,
     );
 
-    // UPDATE rate-limiter stats: only shown once the limiter has seen
-    // traffic, so idle nodes stay uncluttered. A non-zero "Rate-limited"
-    // or "Capacity-dropped" count is the operator's signal that the
-    // per-(sender, contract) UPDATE limiter is dropping relayed traffic.
-    let rate_limit_html = if snap.ring_stats.updates_accepted > 0
-        || snap.ring_stats.updates_rate_limited > 0
-        || snap.ring_stats.updates_capacity_dropped > 0
-        || snap.ring_stats.updates_capacity_evicted > 0
-        || snap.ring_stats.updates_sender_budget_dropped > 0
-        || snap.ring_stats.updates_sender_budget_unmetered > 0
-        || snap.ring_stats.updates_merge_budget_dropped > 0
-        || snap.ring_stats.updates_merge_budget_unmetered > 0
-    {
-        format!(
-            r#"<div class="metrics-row">
-            <div class="metric-tile">
-                <span class="metric-value">{accepted}</span>
-                <span class="metric-label">UPDATEs relayed</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{rate_limited}</span>
-                <span class="metric-label">Rate-limited</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{capacity_dropped}</span>
-                <span class="metric-label">Capacity-dropped</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{capacity_evicted}</span>
-                <span class="metric-label">Capacity-evicted</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{sender_budget_dropped}</span>
-                <span class="metric-label">Fresh-id-dropped</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{sender_budget_unmetered}</span>
-                <span class="metric-label">Fresh-id-unmetered</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{merge_budget_dropped}</span>
-                <span class="metric-label">Merge-budget-dropped</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{merge_budget_unmetered}</span>
-                <span class="metric-label">Merge-budget-unmetered</span>
-            </div>
-        </div>"#,
-            accepted = snap.ring_stats.updates_accepted,
-            rate_limited = snap.ring_stats.updates_rate_limited,
-            capacity_dropped = snap.ring_stats.updates_capacity_dropped,
-            capacity_evicted = snap.ring_stats.updates_capacity_evicted,
-            sender_budget_dropped = snap.ring_stats.updates_sender_budget_dropped,
-            sender_budget_unmetered = snap.ring_stats.updates_sender_budget_unmetered,
-            merge_budget_dropped = snap.ring_stats.updates_merge_budget_dropped,
-            merge_budget_unmetered = snap.ring_stats.updates_merge_budget_unmetered,
-        )
-    } else {
-        String::new()
-    };
-
-    // Contract-handler queue occupancy (#4917). Every client operation passes
-    // through this queue on its way to the single-threaded WASM executor, so a
-    // sustained backlog here is what a user experiences as a slow or
-    // timed-out request — the #4912 failure mode, where a client PUT waited
-    // ~2 minutes behind it with no way to see the queue at all.
-    //
-    // Hidden while the queue has never been used AND has never rejected
-    // anything, so an idle node shows nothing. `high_water` is the load-bearing
-    // number: this page is polled, and a burst between two polls would leave
-    // no trace in the instantaneous depth.
-    let fair_queue_html = if snap.fair_queue.high_water > 0
-        || snap.fair_queue.rejected_global_capacity > 0
-        || snap.fair_queue.rejected_per_contract > 0
-    {
-        format!(
-            r#"<div class="metrics-row">
-            <div class="metric-tile">
-                <span class="metric-value">{depth}</span>
-                <span class="metric-label">Queue depth</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{high_water}</span>
-                <span class="metric-label">Peak depth</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{rejected_capacity}</span>
-                <span class="metric-label">Queue-full rejects</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{rejected_contract}</span>
-                <span class="metric-label">Contract-cap rejects</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{shed}</span>
-                <span class="metric-label">Background shed</span>
-            </div>
-        </div>"#,
-            depth = snap.fair_queue.depth_total,
-            high_water = snap.fair_queue.high_water,
-            // Shown as its own tile rather than folded into the total: the
-            // whole point of splitting the two causes is that node-wide
-            // backpressure and one contract hitting its own cap call for
-            // different responses. Summing them would put the misdiagnosis
-            // this split exists to prevent back on the dashboard.
-            rejected_capacity = snap.fair_queue.rejected_global_capacity,
-            rejected_contract = snap.fair_queue.rejected_per_contract,
-            shed = snap.fair_queue.background_shed,
-        )
-    } else {
-        String::new()
-    };
-
-    // Nearest-neighbor ring lattice completeness. A peer with BOTH a successor
-    // (closest-higher) and predecessor (closest-lower) ring edge has the base
-    // lattice greedy routing needs. Shown once the node has any connections.
-    let lattice_html = if snap.open_connections > 0 {
-        let mark = |held: bool, dist: Option<f64>| -> String {
-            match (held, dist) {
-                (true, Some(d)) => format!("yes ({d:.4})"),
-                (true, None) => "yes".to_string(),
-                (false, _) => "no".to_string(),
-            }
-        };
-        let (probes, improvements) = (
-            snap.ring_stats.lattice_probes_issued,
-            snap.ring_stats.lattice_probe_improvements,
-        );
-        format!(
-            r#"<div class="metrics-row">
-            <div class="metric-tile">
-                <span class="metric-value">{succ}</span>
-                <span class="metric-label">Lattice successor</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{pred}</span>
-                <span class="metric-label">Lattice predecessor</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{improvements}/{probes}</span>
-                <span class="metric-label">Discovery hits/probes</span>
-            </div>
-        </div>"#,
-            succ = mark(
-                snap.ring_stats.lattice_has_successor,
-                snap.ring_stats.lattice_successor_distance
-            ),
-            pred = mark(
-                snap.ring_stats.lattice_has_predecessor,
-                snap.ring_stats.lattice_predecessor_distance
-            ),
-        )
-    } else {
-        String::new()
-    };
+    let counter_notes_html = build_counter_notes(snap);
 
     let spinner = if snap.open_connections == 0 {
         r#"<div class="spinner"></div>"#
@@ -468,141 +311,61 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         String::new()
     };
 
-    // NAT stats with rolling trend
-    let nat_html = if snap.nat_stats.attempts > 0 {
-        // `looks_blocked`, not "no successes yet": single attempts fail
-        // routinely, so one or two failures are not a verdict on the port.
-        let all_failed = snap.nat_stats.looks_blocked();
-        let class = if all_failed { " nat-fail" } else { "" };
+    // Only the verdict that the port looks blocked belongs in this card. The
+    // ordinary hole-punching counts are in the "More counters" card.
+    // `looks_blocked`, not "no successes yet": single attempts fail routinely,
+    // so one or two failures are not a verdict on the port.
+    let nat_html = if snap.nat_stats.looks_blocked() {
         // With no peers the red banner gives the cause and the steps, so this
         // line must not add its own advice, nor blame the port when the cause
         // is a version mismatch.
         let disconnected = snap.open_connections == 0;
         let banner_gives_steps =
             disconnected && matches!(snap.health, network_status::HealthLevel::Trouble);
-        let extra = if all_failed && !snap.gateway_only_persisting && !banner_gives_steps {
+        let verdict = if snap.nat_stats.recent_attempts > 0
+            && snap.nat_stats.recent_successes == 0
+            && !(disconnected && has_version_mismatch(snap))
+        {
+            r#" <span class="nat-verdict nat-verdict-bad">Port may be blocked</span>"#
+        } else {
+            ""
+        };
+        // `gateway_warning` above already says which port to forward.
+        let extra = if snap.gateway_only_persisting || banner_gives_steps {
+            String::new()
+        } else {
             format!(
                 r#"<p class="nat-advice">All NAT traversal attempts have failed. Try forwarding UDP port <code>{}</code> on your router.</p>"#,
                 snap.listening_port
             )
-        } else {
-            String::new()
         };
-
-        // Rolling trend: recent window stats; only show verdict when truly blocked
-        let (recent, verdict) = if snap.nat_stats.recent_attempts > 0 {
-            let rs = snap.nat_stats.recent_successes;
-            let ra = snap.nat_stats.recent_attempts;
-            let verdict = if rs == 0 && all_failed && !(disconnected && has_version_mismatch(snap))
-            {
-                r#" <span class="nat-verdict nat-verdict-bad">Port may be blocked</span>"#
-                    .to_string()
-            } else {
-                String::new()
-            };
-            (
-                format!(r#" <span class="nat-recent">({rs}/{ra} recent)</span>"#),
-                verdict,
-            )
-        } else {
-            (String::new(), String::new())
-        };
-
         format!(
-            r#"<p class="nat-stat{class}">NAT hole punching: {s}/{a} successful{recent} {verdict}</p>{note}{extra}"#,
-            class = class,
-            s = snap.nat_stats.successes,
-            a = snap.nat_stats.attempts,
-            recent = recent,
-            verdict = verdict,
-            // Only on a connected node where some attempts failed but not all,
-            // and not while the persisting gateway-only firewall warning is
-            // active: with no failures the note would describe something that
-            // did not happen, and when disconnected, blocked or gateway-only
-            // it contradicts the warning.
-            note = if disconnected
-                || all_failed
-                || snap.gateway_only_persisting
-                || snap.nat_stats.successes >= snap.nat_stats.attempts
-            {
-                ""
-            } else {
-                r#"<p class="muted-hint">Failed attempts are normal: many peers sit behind routers that block unsolicited connections, and your node keeps trying others.</p>"#
-            },
-            extra = extra,
+            r#"<p class="nat-stat nat-fail">NAT hole punching: {counts}{verdict}</p>{extra}"#,
+            counts = nat_counts(&snap.nat_stats),
         )
-    } else if snap.open_connections == 0 {
-        r#"<p class="nat-stat">No NAT traversal attempts yet</p>"#.to_string()
     } else {
         String::new()
     };
 
-    // Failure diagnostics: demoted only when the node is connected and not
-    // degraded by a persisting gateway-only or blocked-NAT state. Showing
-    // "(normal)" alongside a firewall or NAT warning contradicts the warning.
-    let failures_html = if !snap.failures.is_empty() {
-        // A retried gateway fails the same way each time: one line per distinct
-        // failure, with a count. Once the record is full, older failures have
-        // been dropped from it, so a count is only a lower bound.
-        let or_more = if snap.failures.len() >= network_status::MAX_RECORDED_FAILURES {
-            "+"
+    // Prominent when the node is disconnected or in trouble (version mismatch,
+    // gateway-only or blocked NAT): the failures are then something to act on. Ordinary ones
+    // are listed in the "More counters" card.
+    let failures_html = if failures_are_ordinary(snap) {
+        String::new()
+    } else if !snap.failures.is_empty() {
+        let attempts_line = if snap.open_connections == 0 {
+            failed_connections_line(snap)
         } else {
-            ""
+            String::new()
         };
-        let mut distinct: Vec<(&network_status::FailureSnapshot, usize)> = Vec::new();
-        for f in &snap.failures {
-            match distinct
-                .iter_mut()
-                .find(|(d, _)| d.address == f.address && d.reason_html == f.reason_html)
-            {
-                Some((_, count)) => *count += 1,
-                None => distinct.push((f, 1)),
-            }
-        }
-        let mut items = String::new();
-        for (f, count) in distinct {
-            let times = if count > 1 {
-                format!(" ({count}{or_more} times)")
-            } else {
-                String::new()
-            };
-            items.push_str(&format!(
-                "<li><code>{}</code>{times}: {}</li>",
-                f.address, f.reason_html
-            ));
-        }
-        let demote_failures = snap.open_connections > 0
-            && !snap.gateway_only_persisting
-            && !snap.nat_stats.looks_blocked();
-        if demote_failures {
-            // Demoted: muted style when node is otherwise connected and healthy.
-            // The id lets dashboard.js keep it open across the 5 s refresh.
-            format!(
-                r#"<details class="diagnostics-muted" id="connection-failures">
-                    <summary>{n} recent connection attempt(s) failed <span class="muted-hint">(normal)</span></summary>
-                    <ul>{items}</ul>
-                </details>"#,
-                n = snap.failures.len(),
-                items = items,
-            )
-        } else {
-            // Prominent: when disconnected or degraded (gateway-only / blocked NAT),
-            // failures are actionable diagnostics rather than normal churn.
-            let attempts_line = if snap.open_connections == 0 {
-                failed_connections_line(snap)
-            } else {
-                String::new()
-            };
-            format!(
-                r#"<div class="diagnostics">
-                    <h3>Connection Issues</h3>
-                    <ul>{items}</ul>
-                    {attempts_line}
-                </div>"#,
-                items = items,
-                attempts_line = attempts_line,
-            )
-        }
+        format!(
+            r#"<div class="diagnostics">
+                <h3>Connection Issues</h3>
+                <ul>{items}</ul>
+                {attempts_line}
+            </div>"#,
+            items = failure_items(snap),
+        )
     } else if snap.open_connections == 0 && snap.connection_attempts > 0 {
         failed_connections_line(snap)
     } else {
@@ -615,9 +378,7 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
             {health_banner}
             {get_success}
             {ring_stats_html}
-            {lattice_html}
-            {rate_limit_html}
-            {fair_queue_html}
+            {counter_notes_html}
             {external_addr_html}
             {spinner}
             {gateway_warning}
@@ -627,14 +388,411 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         health_banner = health_banner,
         get_success = get_success,
         ring_stats_html = ring_stats_html,
-        lattice_html = lattice_html,
-        rate_limit_html = rate_limit_html,
-        fair_queue_html = fair_queue_html,
+        counter_notes_html = counter_notes_html,
         external_addr_html = external_addr_html,
         spinner = spinner,
         gateway_warning = gateway_warning,
         nat_html = nat_html,
         failures_html = failures_html,
+    )
+}
+
+/// Hole-punching results as text, e.g. "31/71 successful (4/10 recent)".
+fn nat_counts(nat: &network_status::NatStatsSnapshot) -> String {
+    let mut counts = format!("{}/{} successful", nat.successes, nat.attempts);
+    if nat.recent_attempts > 0 {
+        // Infallible: writing to a String cannot fail.
+        write!(
+            counts,
+            " ({}/{} recent)",
+            nat.recent_successes, nat.recent_attempts
+        )
+        .unwrap();
+    }
+    counts
+}
+
+/// Whether failed connections are normal churn on this node: it is connected
+/// and has no version mismatch, persisting gateway-only or blocked-NAT state.
+/// Calling failures normal beside one of those warnings contradicts it.
+fn failures_are_ordinary(snap: &network_status::NetworkStatusSnapshot) -> bool {
+    snap.open_connections > 0
+        && !has_version_mismatch(snap)
+        && !snap.gateway_only_persisting
+        && !snap.nat_stats.looks_blocked()
+}
+
+/// The recent connection failures as list items. A retried gateway fails the
+/// same way each time: one line per distinct failure, with a count. Once the
+/// record is full, older failures have been dropped from it, so a count is only
+/// a lower bound.
+fn failure_items(snap: &network_status::NetworkStatusSnapshot) -> String {
+    let or_more = if snap.failures.len() >= network_status::MAX_RECORDED_FAILURES {
+        "+"
+    } else {
+        ""
+    };
+    let mut distinct: Vec<(&network_status::FailureSnapshot, usize)> = Vec::new();
+    for f in &snap.failures {
+        match distinct
+            .iter_mut()
+            .find(|(d, _)| d.address == f.address && d.reason_html == f.reason_html)
+        {
+            Some((_, count)) => *count += 1,
+            None => distinct.push((f, 1)),
+        }
+    }
+    distinct
+        .into_iter()
+        .map(|(f, count)| {
+            let times = if count > 1 {
+                format!(" ({count}{or_more} times)")
+            } else {
+                String::new()
+            };
+            format!(
+                "<li><code>{}</code>{times}: {}</li>",
+                f.address, f.reason_html
+            )
+        })
+        .collect()
+}
+
+/// More than this many dropped updates per thousand is worth showing. Below
+/// it the drops are the odd admission that lost a race for a slot, which the
+/// limiter's own stress test accepts (`ring::update_rate_limit`).
+const CAPACITY_DROPS_PER_THOUSAND: u64 = 2;
+
+/// The counters that mean something is wrong, in words, for the first card.
+///
+/// "More counters" is closed by default, so a counter that signals a real
+/// problem has to say so outside it. These are the only ones that do:
+///
+/// - the work queue is at least half full now, the depth at which the queue
+///   itself logs a warning;
+/// - the work queue filled up and refused work;
+/// - updates were lost because the rate limiter's table was full, beyond the
+///   odd lost race;
+/// - a limit let work through unchecked because its own table was full. Both
+///   such counters are documented as "should be zero".
+///
+/// Nothing else may appear here (#5770). Rate-limited updates, replaced table
+/// entries, background work put off (it is retried), a past queue peak, failed
+/// connection attempts and a missing ring neighbor are normal on a healthy
+/// node. One peer or one contract hitting its own limit is not normal for that
+/// peer or contract, but it means the limit worked: nothing is wrong with this
+/// node, and its owner has nothing to do.
+fn build_counter_notes(snap: &network_status::NetworkStatusSnapshot) -> String {
+    let ring = &snap.ring_stats;
+    let queue = &snap.fair_queue;
+    let updates = |n: u64| if n == 1 { "update was" } else { "updates were" };
+    let mut notes: Vec<String> = Vec::new();
+
+    // "Work", not "requests": the queue also holds relayed and background work.
+    if queue.depth_total >= crate::contract::FAIR_QUEUE_BACKLOG_WARN_DEPTH {
+        notes.push(format!(
+            "{} pieces of work are waiting in this node's queue right now, which is at least half full. Apps may respond slowly.",
+            queue.depth_total
+        ));
+    }
+    let current_notes = notes.len();
+
+    // "Or nearly full": relayed and background work is refused a little before
+    // the end, to keep room for local clients.
+    if queue.rejected_global_capacity > 0 {
+        let n = queue.rejected_global_capacity;
+        let work = if n == 1 {
+            "piece of work was"
+        } else {
+            "pieces of work were"
+        };
+        notes.push(format!(
+            "{n} {work} refused because this node's queue was full or nearly full."
+        ));
+    }
+    let dropped = ring.updates_capacity_dropped;
+    let considered = ring.updates_accepted.saturating_add(dropped);
+    if dropped.saturating_mul(1000) > considered.saturating_mul(CAPACITY_DROPS_PER_THOUSAND) {
+        notes.push(format!(
+            "{dropped} {} dropped because the table that tracks them was full.",
+            if dropped == 1 {
+                "update from peers was"
+            } else {
+                "updates from peers were"
+            }
+        ));
+    }
+    // These two lead with the full table. A peer can inflate the count once
+    // the table is full, so the count is not the finding.
+    if ring.updates_sender_budget_unmetered > 0 {
+        let n = ring.updates_sender_budget_unmetered;
+        notes.push(format!(
+            "The table behind the limit on new contracts filled up, so {n} {} not limited.",
+            updates(n)
+        ));
+    }
+    if ring.updates_merge_budget_unmetered > 0 {
+        let n = ring.updates_merge_budget_unmetered;
+        notes.push(format!(
+            "The table behind the limit on fast-changing contracts filled up, so {n} {} not limited.",
+            updates(n)
+        ));
+    }
+    if notes.is_empty() {
+        return String::new();
+    }
+    // Everything but the current queue depth is a total, so it stays after the
+    // problem is over. Say so, but not beside a note about right now.
+    let period = if notes.len() > current_notes {
+        format!(
+            "Totals cover the {} since this node started, so the problem may be over. ",
+            format_duration(snap.elapsed_secs)
+        )
+    } else {
+        String::new()
+    };
+    let items: String = notes
+        .iter()
+        .map(|n| format!("<li>{}</li>", html_escape(n)))
+        .collect();
+    format!(
+        r##"<div class="counter-notes" id="counter-notes">
+            <h3>Worth checking</h3>
+            <ul>{items}</ul>
+            <p>{period}<a href="#diag-counters">See all counters</a>.</p>
+        </div>"##,
+    )
+}
+
+/// One row of the "More counters" card. The explanation is always visible
+/// text, never a tooltip: a `title` cannot be read by touch or keyboard.
+fn counter_row(label: &str, value: &str, explanation: &str) -> String {
+    format!(
+        r#"<div class="counter"><dt>{label}</dt><dd class="counter-value">{value}</dd><dd class="counter-note">{explanation}</dd></div>"#,
+        label = html_escape(label),
+        value = html_escape(value),
+        explanation = html_escape(explanation),
+    )
+}
+
+fn counter_group(title: &str, rows: &[String]) -> String {
+    format!(
+        r#"<h3 class="counter-group">{}</h3><dl class="counters">{}</dl>"#,
+        html_escape(title),
+        rows.concat(),
+    )
+}
+
+/// The internal counters, closed by default and grouped by subject (#6927).
+///
+/// The ids matter: `dashboard.js` reopens a `<details>` after the 5 second
+/// refresh only if it has one, and opens `#more-counters` when a link points
+/// at this card.
+pub fn build_counters_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
+    let Some(snap) = snap else {
+        return String::new();
+    };
+    let ring = &snap.ring_stats;
+    let queue = &snap.fair_queue;
+    let mut body = String::new();
+
+    let nat = &snap.nat_stats;
+    let nat_value = if nat.attempts > 0 {
+        nat_counts(nat)
+    } else {
+        "none yet".to_string()
+    };
+    // The reassurance only when some attempts failed and nothing is wrong: with
+    // no failures it would describe something that did not happen, and when the
+    // node is disconnected, looks blocked or has only gateways it would
+    // contradict the first card.
+    let nat_note = if nat.successes < nat.attempts && failures_are_ordinary(snap) {
+        "Direct connections opened to other peers, out of the attempts made. Failed attempts are normal: many peers sit behind routers that block unsolicited connections, and your node keeps trying others."
+    } else {
+        "Direct connections opened to other peers, out of the attempts made."
+    };
+    body.push_str(&counter_group(
+        "Connections",
+        &[
+            counter_row(
+                "Peers in the ring",
+                &ring.connection_count.to_string(),
+                "Connected peers that have a place in this node's routing ring. A new connection may not have one yet, so this can differ from the count in the first card.",
+            ),
+            // `connection_attempts` is only incremented when an attempt FAILS
+            // (`record_gateway_failure`), so the label says so (#5538).
+            counter_row(
+                "Failed connection attempts",
+                &snap.connection_attempts.to_string(),
+                if failures_are_ordinary(snap) {
+                    "Attempts to reach another node that did not connect. Some always fail, because nodes come and go."
+                } else {
+                    "Attempts to reach another node that did not connect."
+                },
+            ),
+            counter_row("NAT hole punching", &nat_value, nat_note),
+        ],
+    ));
+    if failures_are_ordinary(snap) && !snap.failures.is_empty() {
+        // Infallible: writing to a String cannot fail.
+        write!(
+            body,
+            r#"<details class="diagnostics-muted" id="connection-failures">
+                <summary>{n} recent connection attempt(s) failed <span class="muted-hint">(normal)</span></summary>
+                <ul>{items}</ul>
+            </details>"#,
+            n = snap.failures.len(),
+            items = failure_items(snap),
+        )
+        .unwrap();
+    }
+
+    // A peer with BOTH a nearest higher and a nearest lower neighbor has the
+    // base lattice greedy routing needs. Shown once it has any connections.
+    if snap.open_connections > 0 {
+        let held = |held: bool, dist: Option<f64>| match (held, dist) {
+            (true, Some(d)) => format!("yes ({d:.4})"),
+            (true, None) => "yes".to_string(),
+            (false, _) => "no".to_string(),
+        };
+        body.push_str(&counter_group(
+            "Place in the network",
+            &[
+                counter_row(
+                    "Neighbor above",
+                    &held(ring.lattice_has_successor, ring.lattice_successor_distance),
+                    "Whether this node has a peer just above it on the ring, and how far away it is (0.5 is the far side). \u{201c}No\u{201d} is normal while joining.",
+                ),
+                counter_row(
+                    "Neighbor below",
+                    &held(
+                        ring.lattice_has_predecessor,
+                        ring.lattice_predecessor_distance,
+                    ),
+                    "The same, for the peer just below it on the ring.",
+                ),
+                counter_row(
+                    "Closer neighbors found",
+                    &format!(
+                        "{}/{}",
+                        ring.lattice_probe_improvements, ring.lattice_probes_issued
+                    ),
+                    "Times this node gained a closer neighbor, then searches made. The two are counted separately, and the first slows down once the neighbors are close.",
+                ),
+            ],
+        ));
+    }
+
+    // Shown once the limiter has seen traffic, so an idle node stays short.
+    if ring.updates_accepted > 0
+        || ring.updates_rate_limited > 0
+        || ring.updates_capacity_dropped > 0
+        || ring.updates_capacity_evicted > 0
+        || ring.updates_sender_budget_dropped > 0
+        || ring.updates_sender_budget_unmetered > 0
+        || ring.updates_merge_budget_dropped > 0
+        || ring.updates_merge_budget_unmetered > 0
+    {
+        let rows: Vec<String> = [
+            (
+                "Updates accepted",
+                ring.updates_accepted,
+                "Contract updates from peers that passed this node's rate limit.",
+            ),
+            (
+                "Over the rate limit",
+                ring.updates_rate_limited,
+                "Updates dropped because one peer sent them too fast for one contract. Some are normal on a busy node.",
+            ),
+            (
+                "Dropped, table full",
+                ring.updates_capacity_dropped,
+                "Updates dropped because the table that tracks peers and contracts was full and could not make room.",
+            ),
+            (
+                "Table entries replaced",
+                ring.updates_capacity_evicted,
+                "Oldest entries removed from that table to make room. Normal on a busy node, and no update is lost.",
+            ),
+            (
+                "Too many new contracts",
+                ring.updates_sender_budget_dropped,
+                "Updates dropped because one peer sent updates for contracts this node was not tracking faster than it allows.",
+            ),
+            (
+                "New contracts not limited",
+                ring.updates_sender_budget_unmetered,
+                "Updates let through without that limit because its table was full. Should be 0.",
+            ),
+            (
+                "Contract changing too fast",
+                ring.updates_merge_budget_dropped,
+                "Updates dropped because one contract was changing faster than this node allows.",
+            ),
+            (
+                "Fast changes not limited",
+                ring.updates_merge_budget_unmetered,
+                "Updates let through without that limit because its table was full. Should be 0.",
+            ),
+        ]
+        .into_iter()
+        .map(|(label, value, note)| counter_row(label, &value.to_string(), note))
+        .collect();
+        body.push_str(&counter_group("Updates from peers", &rows));
+    }
+
+    // Contract-handler queue occupancy (#4917). Every client operation passes
+    // through this queue on its way to the single-threaded WASM executor, so a
+    // sustained backlog here is what a user experiences as a slow or
+    // timed-out request (#4912).
+    //
+    // Hidden while the queue has never been used AND has never rejected
+    // anything. The peak is the load-bearing number: this page is polled, and
+    // a burst between two polls leaves no trace in the current depth. The two
+    // causes of a refusal stay separate because they call for different
+    // responses: the whole node is behind, or one contract is.
+    if queue.high_water > 0 || queue.rejected_global_capacity > 0 || queue.rejected_per_contract > 0
+    {
+        body.push_str(&counter_group(
+            "Work queue",
+            &[
+                counter_row(
+                    "Waiting now",
+                    &queue.depth_total.to_string(),
+                    "Work waiting for the part of the node that runs contracts.",
+                ),
+                counter_row(
+                    "Most waiting at once",
+                    &queue.high_water.to_string(),
+                    "The most work that has waited at one time since the node started.",
+                ),
+                counter_row(
+                    "Refused, queue full",
+                    &queue.rejected_global_capacity.to_string(),
+                    "Work refused because the queue was full or nearly full. Should be 0.",
+                ),
+                counter_row(
+                    "Refused, one contract too busy",
+                    &queue.rejected_per_contract.to_string(),
+                    "Work refused because one contract or delegate already had too much waiting. The others are not affected.",
+                ),
+                counter_row(
+                    "Background work put off",
+                    &queue.background_shed.to_string(),
+                    "Low-priority work set aside to make room for requests. The node tries it again later.",
+                ),
+            ],
+        ));
+    }
+
+    format!(
+        r#"<div class="card">
+            <details class="counters-details" id="more-counters">
+                <summary><h2>More counters</h2></summary>
+                <p class="note">For developers and anyone tracing a problem. Most of these are totals since the node started. The ones that point to a problem with this node are repeated in the first card.</p>
+                {body}
+            </details>
+        </div>"#,
     )
 }
 
@@ -1708,7 +1866,7 @@ impl LimitAxis {
             .map(|n| format!(r#"<div class="hz-binding-note">{}</div>"#, html_escape(n)))
             .unwrap_or_default();
         format!(
-            r#"<div class="hz-binding" title="{tooltip}"><div class="hz-binding-head">{lead}: <strong>{name}</strong> — {detail} ({shown:.0}%)</div><div class="hz-bar" role="img" aria-label="{name} at {shown:.0} percent of its limit"><span class="hz-bar-fill" style="width: {bar_pct:.1}%; background: {tone};"></span></div>{note}</div>"#,
+            r#"<div class="hz-binding" title="{tooltip}"><div class="hz-binding-head">{lead}: <strong>{name}</strong>, {detail} ({shown:.0}%)</div><div class="hz-bar" role="img" aria-label="{name} at {shown:.0} percent of its limit"><span class="hz-bar-fill" style="width: {bar_pct:.1}%; background: {tone};"></span></div>{note}</div>"#,
             lead = html_escape(lead),
             name = html_escape(self.name),
             detail = html_escape(&self.detail),
@@ -1804,7 +1962,7 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
                 kind: CeilingKind::Admission,
                 utilisation: u,
                 detail: format!("{} of {}", format_bytes(used), format_bytes(disk_budget)),
-                tooltip: "Filling this rejects new writes — the disk admission gates refuse \
+                tooltip: "Filling this rejects new writes: the disk admission gates refuse \
                  state and WASM growth once the projected total would exceed the \
                  budget. The live contract-state eviction ceiling tracks disk budget \
                  minus WASM and compile-cache bytes.",
@@ -1914,7 +2072,7 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
         .collect();
     for &(i, c) in &listed {
         let next_badge = if Some(i) == next_victim_idx {
-            r#" <span class="hz-badge hz-next" title="First eviction-eligible contract (not pinned by a local client or downstream subscriber) in the sweep's order — the over-budget sweep would evict this one first.">next to evict</span>"#
+            r#" <span class="hz-badge hz-next" title="First eviction-eligible contract (not pinned by a local client or downstream subscriber) in the sweep's order: the over-budget sweep would evict this one first.">next to evict</span>"#
         } else {
             ""
         };
@@ -2078,13 +2236,18 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
 
     format!(
         r##"<div class="card">
-            <div class="card-header"><h2>Unified hosting decision</h2></div>
-            <p class="empty" style="margin: 0.2rem 0.9rem 0.4rem; font-size: 0.82rem; color: var(--text-muted, #888);">Retention uses one unified 6-axis optimization decision across contract state bytes on disk, the memory hosted contracts hold in RAM, ongoing update work (CPU, fan-out bandwidth, and update message rate), and the Tier-0 (unsubscribed) contract count bound. When all ceilings have headroom, zero contracts are evicted. Under pressure, unsubscribed contracts are ranked by expected retrievability loss minus shadow-priced resource cost, while subscribed contracts stay protected in higher priority tiers and are never counted against the Tier-0 count bound.</p>
+            <div class="card-header"><h2>Contracts this node hosts</h2></div>
+            <p class="note">Your node keeps copies of contracts so that other people can reach them. When it runs short of room, it drops the least useful copies first and keeps the ones someone is subscribed to for as long as it can.</p>
+            <details class="diagnostics-muted" id="hosting-explainer">
+                <summary>How the node decides what to keep</summary>
+                <p>Retention uses one unified 6-axis optimization decision across contract state bytes on disk, the memory hosted contracts hold in RAM, ongoing update work (CPU, fan-out bandwidth, and update message rate), and the Tier-0 (unsubscribed) contract count bound. When all ceilings have headroom, zero contracts are evicted. Under pressure, unsubscribed contracts are ranked by expected retrievability loss minus shadow-priced resource cost, while subscribed contracts stay protected in higher priority tiers and are never counted against the Tier-0 count bound.</p>
+                <p>State headroom and disk headroom are usually the same number, because the limit on contract state is the disk budget less the space used by contract code and its compile cache. They can differ when the operator sets <code>--max-hosting-storage</code> or the disk is nearly full.</p>
+            </details>
             {binding}
             <div class="g-verdict-row">
                 <div class="g-norms">
                     <div class="g-norm" title="{state_tooltip}"><div class="g-norm-label">Contract state</div><div class="g-norm-value">{used} / {budget} ({pct:.0}%)</div></div>
-                    <div class="g-norm"><div class="g-norm-label">Headroom</div><div class="g-norm-value">{headroom}</div></div>
+                    <div class="g-norm"><div class="g-norm-label">State headroom</div><div class="g-norm-value">{headroom}</div></div>
                     <div class="g-norm" title="Total hosted contracts ({tier0_count} unsubscribed / {tier0_cap} Tier-0 bound; {tier0_count_evictions} count-bound evictions)."><div class="g-norm-label">Hosted</div><div class="g-norm-value">{count}</div></div>
                     <div class="g-norm" title="{shadow_tooltip}"><div class="g-norm-label">Evictions ({active_shadow_axes} tight)</div><div class="g-norm-value">{budget_evictions}</div></div>
                     <div class="g-norm" title="Evictions of a contract that had been read at least twice while this node held it."><div class="g-norm-label">Evicted w/ demand</div><div class="g-norm-value">{recently_read}</div></div>

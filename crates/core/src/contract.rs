@@ -23,7 +23,10 @@ pub(crate) use fair_queue::Priority;
 /// Fair-queue occupancy for the status snapshot (#4917). Re-exported rather
 /// than widening `fair_queue` itself, which is otherwise private to this
 /// module.
-pub(crate) use fair_queue::{FairQueueStats, global_stats as fair_queue_stats};
+pub(crate) use fair_queue::{
+    BACKLOG_WARN_DEPTH as FAIR_QUEUE_BACKLOG_WARN_DEPTH, FairQueueStats,
+    global_stats as fair_queue_stats,
+};
 mod handler;
 pub(crate) mod related_fetch;
 mod state_size_metrics;

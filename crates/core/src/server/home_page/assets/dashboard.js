@@ -91,10 +91,17 @@ function normalizeDashboardTab(value) {
   return null;
 }
 
+/* A hash names a tab, or a card inside the Diagnostics tab ('#diag-peers'),
+ * which has to open that tab or the link would scroll to something hidden. */
+function dashboardTabFromHash(hash) {
+  if (typeof hash !== 'string') return null;
+  var raw = hash.replace(/^#/, '').toLowerCase();
+  if (raw.indexOf('diag-') === 0) return 'diagnostics';
+  return normalizeDashboardTab(raw);
+}
+
 function resolveDashboardTab(hash, storedTab) {
-  var rawHash =
-    typeof hash === 'string' ? hash.replace(/^#/, '').toLowerCase() : '';
-  var fromHash = normalizeDashboardTab(rawHash);
+  var fromHash = dashboardTabFromHash(hash);
   if (fromHash) return fromHash;
   var fromStore = normalizeDashboardTab(
     typeof storedTab === 'string' ? storedTab.toLowerCase() : '',
@@ -619,6 +626,25 @@ function isInViewport(el) {
     r.bottom <= h + slack &&
     r.right <= w + slack
   );
+}
+
+/* The refresh replaces <main>, which would drop a keyboard user off a section
+ * heading or a link between cards every five seconds. Returns a selector for the same
+ * control in the new content, or null. Only a control that is fully on screen:
+ * focusing one that is not would scroll the page (see isInViewport). */
+function focusedControlSelector() {
+  var el = document.activeElement;
+  if (!el || !el.closest || !el.closest('main') || !isInViewport(el)) {
+    return null;
+  }
+  if (el.tagName === 'SUMMARY' && el.parentElement.id) {
+    return '#' + el.parentElement.id + ' > summary';
+  }
+  var box = el.closest('.diag-jump, .counter-notes');
+  if (box && el.tagName === 'A') {
+    return '.' + box.className + ' a[href="' + el.getAttribute('href') + '"]';
+  }
+  return null;
 }
 
 /* Which filter box had focus, and where the caret was, so the refresh can put
@@ -1310,9 +1336,7 @@ document.addEventListener('DOMContentLoaded', function () {
     applyDashboardTab(tab, { persist: false, updateHash: false });
   }
 
-  var initialHashTab = normalizeDashboardTab(
-    window.location.hash.replace(/^#/, '').toLowerCase(),
-  );
+  var initialHashTab = dashboardTabFromHash(window.location.hash);
   var initialDashTab = resolveDashboardTab(window.location.hash, dashTabGet());
   applyDashboardTab(initialDashTab, {
     persist: initialHashTab !== null,
@@ -1334,9 +1358,19 @@ document.addEventListener('DOMContentLoaded', function () {
     }
   }
 
+  /* A link to the More counters card also opens it: jumping to a closed
+     section would show the reader nothing. */
+  function openCountersFor(hash) {
+    if (hash.toLowerCase() !== '#diag-counters') return;
+    var details = document.getElementById('more-counters');
+    if (details) details.open = true;
+  }
+  openCountersFor(window.location.hash);
+
   window.addEventListener('hashchange', function () {
+    openCountersFor(window.location.hash);
     var raw = window.location.hash.replace(/^#/, '').toLowerCase();
-    var fromHash = normalizeDashboardTab(raw);
+    var fromHash = dashboardTabFromHash(raw);
     if (fromHash) {
       applyDashboardTab(fromHash, { persist: true, updateHash: false });
     } else if (raw === '') {
@@ -1363,7 +1397,7 @@ document.addEventListener('DOMContentLoaded', function () {
       return;
     }
     var raw = window.location.hash.replace(/^#/, '').toLowerCase();
-    var fromHash = normalizeDashboardTab(raw);
+    var fromHash = dashboardTabFromHash(raw);
     if (fromHash) {
       applyDashboardTab(fromHash, { persist: true, updateHash: false });
     } else if (raw === '') {
@@ -1680,6 +1714,15 @@ document.addEventListener('DOMContentLoaded', function () {
   });
 
   document.addEventListener('click', function (ev) {
+    /* `hashchange` does not fire when the address already ends in this hash,
+       so a second click on the same link is handled here. The browser still
+       does the scrolling. */
+    var countersLink =
+      ev.target.closest && ev.target.closest('a[href="#diag-counters"]');
+    if (countersLink) {
+      openCountersFor('#diag-counters');
+      return;
+    }
     var dashTab =
       ev.target.closest && ev.target.closest('.dash-tab[data-dash-tab]');
     if (dashTab) {
@@ -1864,6 +1907,7 @@ document.addEventListener('DOMContentLoaded', function () {
         /* Read the caret position BEFORE the innerHTML write on the next line
            destroys the element holding it. */
         var focusBeforeSwap = captureFilterFocus();
+        var focusedControl = focusedControlSelector();
         /* Which collapsible sections the reader has opened. The swap rebuilds
            them closed, so without this an opened <details> (the /routing
            diagnostics) snapped shut every five seconds. Keyed by id. */
@@ -1929,6 +1973,11 @@ document.addEventListener('DOMContentLoaded', function () {
         restoreTab();
         restoreSort();
         restoreTableFilters(focusBeforeSwap);
+        /* Last, after the tables are short again. focus() forces a layout, and
+           doing it while they were still expanded moved the page by about
+           1000px in Chromium despite preventScroll. */
+        var control = focusedControl && document.querySelector(focusedControl);
+        if (control) control.focus({ preventScroll: true });
         if (bwPostInFlight) {
           setBwPresetsDisabled(true);
           setBwInlineStatus('Saving...', false);

@@ -53,6 +53,12 @@ assert.equal(resolveDashboardTab('#unknown', 'diagnostics'), 'diagnostics');
 assert.equal(resolveDashboardTab('#unknown', 'apps'), 'apps');
 assert.equal(resolveDashboardTab('#unknown', null), 'apps');
 
+// A card inside the Diagnostics tab opens that tab, whatever was stored.
+assert.equal(resolveDashboardTab('#diag-peers', null), 'diagnostics');
+assert.equal(resolveDashboardTab('#diag-peers', 'apps'), 'diagnostics');
+assert.equal(resolveDashboardTab('#DIAG-COUNTERS', 'apps'), 'diagnostics');
+assert.equal(resolveDashboardTab('#diagram', 'apps'), 'apps');
+
 // Stored choice is honoured when hash is empty, ignoring bogus values.
 assert.equal(resolveDashboardTab('', 'diagnostics'), 'diagnostics');
 assert.equal(resolveDashboardTab('', 'DIAGNOSTICS'), 'diagnostics');

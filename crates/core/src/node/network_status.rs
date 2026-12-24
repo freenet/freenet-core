@@ -130,8 +130,8 @@ pub struct RingStatsSnapshot {
     /// limiter since startup (see `ring::update_rate_limit`).
     pub updates_accepted: u64,
     /// Total relayed UPDATEs dropped because the per-(sender, contract)
-    /// rate exceeded the limit. A rising value means legitimate traffic
-    /// may be getting dropped — operators should watch this.
+    /// rate exceeded the limit. Some are normal on a busy node; a fast rise
+    /// means legitimate traffic may be getting dropped.
     pub updates_rate_limited: u64,
     /// Total relayed UPDATEs dropped because the limiter's tracking map
     /// was at capacity (`MAX_TRACKED_PAIRS`) and eviction could not free
