@@ -15189,6 +15189,311 @@ fn test_subscribe_through_stranded_host_reroots_it_promptly() {
     );
 }
 
+// =============================================================================
+// #6841: an update made just before two groups of hosts link
+// =============================================================================
+
+/// Where the newer state is when the link forms (#6841).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NewerSide {
+    /// The unlinked host already holds the newer state; the key's hosts are old.
+    UnlinkedHost,
+    /// A host at the key updates, then a subscribe through the unlinked host
+    /// (which holds the old state) makes that host link.
+    KeyHosts,
+    /// As `KeyHosts`, but the subscribe is answered first and the update falls
+    /// in the up to 15 s before the re-root it triggers runs. This is the order
+    /// seen in the live 381 s case.
+    KeyHostsAfterSubscribe,
+}
+
+/// What [`run_update_before_link`] observed. Versions are indexed by node
+/// number (index 0 unused).
+#[derive(Debug)]
+struct UpdateBeforeLinkRun {
+    versions: Vec<Option<u64>>,
+    /// The unlinked host completed a subscribe of its own, after the update
+    /// when there was one.
+    linked_after_update: bool,
+    /// Nodes the unlinked host and the bridge had ring connections to at the end.
+    unlinked_neighbours: Vec<usize>,
+    bridge_neighbours: Vec<usize>,
+}
+
+const LINK_READER: usize = 4;
+const LINK_UNLINKED: usize = 6;
+const LINK_SUBSCRIBER: usize = 7;
+const LINK_BRIDGE: usize = 8;
+
+/// Two groups of hosts that link only after one side has a newer state. The
+/// node positions are those of
+/// [`test_subscribe_through_stranded_host_reroots_it_promptly`]: nodes 1..=4
+/// sit on the key (4 is the subscribed reader), node 6 is the unlinked host,
+/// node 7 subscribes through it, and node 8 is node 6's closer neighbour.
+/// Partitions keep node 6 off the key's hosts and node 7 off every other peer
+/// but node 6. With `old_copy_on_bridge`, node 8 also holds an old copy nobody
+/// subscribed to, as a PUT passing through leaves behind.
+///
+/// The run ends 45 s after the last operation: below the ~5 min anti-entropy
+/// heartbeat and the ~6 min subscription renewal, so neither can be what
+/// carried the state across.
+fn run_update_before_link(
+    name: &'static str,
+    seed: u64,
+    newer: NewerSide,
+    old_copy_on_bridge: bool,
+) -> UpdateBeforeLinkRun {
+    use freenet::dev_tool::{
+        Location, NodeLabel, ScheduledOperation, SimNetwork, SimOperation, register_crdt_contract,
+    };
+    use freenet::simulation::{FaultConfig, Partition};
+    use freenet::tracing::EventKind;
+
+    const UPDATER: usize = 1;
+
+    setup_deterministic_state(seed);
+    let contract = SimOperation::create_test_contract(0x44);
+    let key = contract.key();
+    register_crdt_contract(*key.id());
+    let k = Location::from(&key).as_f64();
+    let locations = [-0.010, -0.004, 0.004, 0.010, 0.12, 0.25, 0.38, 0.18, 0.70]
+        .map(|offset: f64| (k + offset).rem_euclid(1.0));
+
+    let rt = create_runtime();
+    let mut sim = rt.block_on(SimNetwork::new_with_node_locations(
+        name,
+        1,
+        locations.len(),
+        10,
+        7,
+        5,
+        2,
+        seed,
+        &locations,
+    ));
+    let label = |n: usize| NodeLabel::node(name, n);
+    let addr = |n: usize| sim.node_address(&label(n)).expect("node address");
+    let group =
+        |nodes: &[usize]| -> HashSet<SocketAddr> { nodes.iter().map(|n| addr(*n)).collect() };
+    let faults = FaultConfig::builder()
+        .partition(
+            Partition::new(
+                group(&[LINK_UNLINKED, LINK_SUBSCRIBER]),
+                group(&[1, 2, 3, 4]),
+            )
+            .permanent(0),
+        )
+        .partition(
+            Partition::new(group(&[LINK_SUBSCRIBER]), group(&[5, LINK_BRIDGE, 9])).permanent(0),
+        )
+        .build();
+    let (updater, unlinked) = (addr(UPDATER), addr(LINK_UNLINKED));
+    sim.with_fault_injection(faults);
+    sim.enable_seeded_host_advertisements();
+    sim.with_controlled_op_interval(Duration::from_secs(3));
+    sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
+    sim.wait_for_links_before_ops(
+        vec![
+            (label(LINK_BRIDGE), label(LINK_UNLINKED)),
+            (label(LINK_UNLINKED), label(LINK_SUBSCRIBER)),
+        ],
+        Duration::from_secs(300),
+    );
+
+    let state = |version: u64| SimOperation::create_crdt_state(version, 0x44);
+    let get_and_subscribe = || SimOperation::Get {
+        contract_id: *key.id(),
+        return_contract_code: true,
+        subscribe: true,
+    };
+    let seed_copy = |version: u64| SimOperation::SeedDemandlessCopy {
+        contract: contract.clone(),
+        state: state(version),
+    };
+    let update = || SimOperation::Update {
+        key,
+        data: state(42),
+    };
+    let mut operations = vec![
+        ScheduledOperation::new(
+            label(1),
+            SimOperation::Put {
+                contract: contract.clone(),
+                state: state(1),
+                subscribe: true,
+            },
+        ),
+        ScheduledOperation::new(label(LINK_READER), get_and_subscribe()),
+    ];
+    let unlinked_version = if newer == NewerSide::UnlinkedHost {
+        42
+    } else {
+        1
+    };
+    operations.push(ScheduledOperation::new(
+        label(LINK_UNLINKED),
+        seed_copy(unlinked_version),
+    ));
+    if old_copy_on_bridge {
+        operations.push(ScheduledOperation::new(label(LINK_BRIDGE), seed_copy(1)));
+    }
+    let subscribe = ScheduledOperation::new(label(LINK_SUBSCRIBER), get_and_subscribe());
+    let update = ScheduledOperation::new(label(UPDATER), update());
+    match newer {
+        NewerSide::UnlinkedHost => operations.push(subscribe),
+        NewerSide::KeyHosts => operations.extend([update, subscribe]),
+        NewerSide::KeyHostsAfterSubscribe => operations.extend([subscribe, update]),
+    }
+
+    let logs = sim.event_logs_handle();
+    let result = sim.run_controlled_simulation(
+        seed,
+        operations,
+        Duration::from_secs(900),
+        Duration::from_secs(45),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+    result
+        .link_wait
+        .as_ref()
+        .expect("the link barrier ran")
+        .assert_formed();
+
+    // Log order, not timestamps: did the unlinked host's own subscribe succeed,
+    // and after the update?
+    let logs = rt.block_on(async { logs.lock().await.clone() });
+    let about_key = |kind: &EventKind| kind.contract_key() == Some(key);
+    let updated_at = logs.iter().position(|l| {
+        l.peer_id.socket_addr() == updater
+            && about_key(&l.kind)
+            // `UpdateEvent` is private, so match the client request by name.
+            && format!("{:?}", l.kind).starts_with("Update(Request")
+    });
+    let linked_at = logs.iter().position(|l| {
+        l.peer_id.socket_addr() == unlinked
+            && about_key(&l.kind)
+            && l.kind.subscribe_outcome() == Some(true)
+    });
+    let linked_after_update = match (newer, updated_at, linked_at) {
+        (NewerSide::UnlinkedHost, _, linked) => linked.is_some(),
+        (_, Some(updated), Some(linked)) => updated < linked,
+        _ => false,
+    };
+
+    let versions = std::iter::once(None)
+        .chain((1..=locations.len()).map(|n| {
+            result
+                .node_storages
+                .get(&label(n))
+                .and_then(|s| s.get_stored_state(&key))
+                .map(|s| u64::from_le_bytes(s.as_ref()[..8].try_into().unwrap()))
+        }))
+        .collect();
+    let neighbours = |of: usize| {
+        (1..=locations.len())
+            .filter(|n| result.node_is_connected_to(&label(of), &label(*n)))
+            .collect()
+    };
+    UpdateBeforeLinkRun {
+        versions,
+        linked_after_update,
+        unlinked_neighbours: neighbours(LINK_UNLINKED),
+        bridge_neighbours: neighbours(LINK_BRIDGE),
+    }
+}
+
+/// When linking the unlinked host makes a NEW host (node 8 or 9, which held
+/// nothing), the newer state crosses at once, whichever side has it: the new host
+/// fetches one side's copy and announces itself, and that exchange syncs the
+/// other side.
+#[test_log::test]
+fn test_update_before_link_crosses_when_the_link_makes_a_new_host() {
+    for (name, seed, newer) in [
+        ("link-new-host-a", 0x1520_0001, NewerSide::UnlinkedHost),
+        ("link-new-host-b", 0x1520_0001, NewerSide::KeyHosts),
+        (
+            "link-new-host-c",
+            0x1520_0003,
+            NewerSide::KeyHostsAfterSubscribe,
+        ),
+    ] {
+        let run = run_update_before_link(name, seed, newer, false);
+        assert!(
+            run.linked_after_update,
+            "precondition: the link must form after the update: {newer:?} {run:?}"
+        );
+        for node in [LINK_READER, LINK_SUBSCRIBER] {
+            assert_eq!(
+                run.versions[node],
+                Some(42),
+                "node {node} must get the newer state within 45 s of the link: {newer:?} {run:?}"
+            );
+        }
+    }
+}
+
+/// The unlinked host subscribes straight to a peer that ALREADY hosts a newer
+/// state. That peer answers `Subscribed` from its own copy, but neither side
+/// compares states, and the peer's hosting-overlap sync skips a copy that is not
+/// subscribed itself. So the subscriber keeps the old state until a later update
+/// or the ~5 min interest heartbeat.
+// Ignored: known gap, #6841. The fix changes what a SUBSCRIBE does, which needs
+// a maintainer decision. Remove the attribute with the fix.
+#[ignore = "known gap: a subscribe to a host with newer state does not bring that state, #6841"]
+#[test_log::test]
+fn test_subscribe_to_a_host_with_newer_state_brings_that_state() {
+    let run = run_update_before_link("link-newer-host", 0x1520_0010, NewerSide::KeyHosts, false);
+    assert!(
+        run.linked_after_update,
+        "precondition: the subscribe must succeed after the update: {run:?}"
+    );
+    assert!(
+        run.unlinked_neighbours
+            .iter()
+            .any(|n| *n <= 5 && run.versions[*n] == Some(42)),
+        "precondition: a neighbour of the unlinked host holds the newer state: {run:?}"
+    );
+    assert_eq!(
+        run.versions[LINK_SUBSCRIBER],
+        Some(42),
+        "the subscriber must get the state its host's new upstream already holds: {run:?}"
+    );
+}
+
+/// The bridge holds an old copy and none of its ring neighbours is closer to the
+/// key, so it counts itself the subscription root: it answers the unlinked host's
+/// subscribe from that copy and never subscribes onward. The two groups stay
+/// apart until the bridge gains a closer neighbour. Without the old copy the same
+/// subscribe is routed on through node 9 and links them
+/// ([`test_update_before_link_crosses_when_the_link_makes_a_new_host`]).
+// Ignored: known gap, #6841. The fix changes subscribe routing, which needs a
+// maintainer decision. Remove the attribute with the fix.
+#[ignore = "known gap: an old copy with no closer neighbour ends the subscribe, #6841"]
+#[test_log::test]
+fn test_old_copy_with_no_closer_neighbour_does_not_end_the_subscribe() {
+    for (name, newer) in [
+        ("link-old-bridge-a", NewerSide::KeyHosts),
+        ("link-old-bridge-b", NewerSide::UnlinkedHost),
+    ] {
+        let run = run_update_before_link(name, 0x1520_0001, newer, true);
+        assert!(
+            run.bridge_neighbours.iter().all(|n| *n > 5) && run.bridge_neighbours.contains(&9),
+            "precondition: node 9 is the bridge's only way on: {newer:?} {run:?}"
+        );
+        for node in [LINK_READER, LINK_SUBSCRIBER] {
+            assert_eq!(
+                run.versions[node],
+                Some(42),
+                "node {node} must get the newer state: {newer:?} {run:?}"
+            );
+        }
+    }
+}
+
 /// §5d(b) recovery, the positive case (#5846): a far holder with real demand
 /// re-roots its contract near the key.
 ///
