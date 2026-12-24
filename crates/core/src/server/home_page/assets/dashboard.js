@@ -744,20 +744,28 @@ function restoreMainFocus(saved) {
 
 /* Is any text selected that the reader can see in `root`? Text stays selected
    when a tab, a row or a <details> hides it, and must not hold up the refresh
-   then. Hidden text reads as an empty string, and a double click on blank space
-   in Chromium selects only a line break. A triple click just above `root` can
-   end at its edge with none of its text, so count only the part inside. */
+   then. A selection can also cross a hidden panel on its way to the edge of a
+   visible one, or cover only blank space. So look for a selected character in
+   text that is on screen. The first check is for a closed <details>, whose
+   content can still have a size. */
 function hasVisibleSelection(root) {
   var sel = window.getSelection();
   if (!sel || sel.isCollapsed || sel.toString().trim() === '') return false;
   for (var i = 0; i < sel.rangeCount; i++) {
-    if (!sel.getRangeAt(i).intersectsNode(root)) continue;
-    var part = sel.getRangeAt(i).cloneRange();
-    if (!root.contains(part.startContainer)) part.setStart(root, 0);
-    if (!root.contains(part.endContainer)) {
-      part.setEnd(root, root.childNodes.length);
+    var range = sel.getRangeAt(i);
+    var texts = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (texts.nextNode()) {
+      var text = texts.currentNode;
+      if (!range.intersectsNode(text)) continue;
+      var from = text === range.startContainer ? range.startOffset : 0;
+      var to = text === range.endContainer ? range.endOffset : text.length;
+      if (
+        text.data.slice(from, to).trim() !== '' &&
+        text.parentElement.getClientRects().length > 0
+      ) {
+        return true;
+      }
     }
-    if (part.toString().trim() !== '') return true;
   }
   return false;
 }
@@ -2115,20 +2123,6 @@ document.addEventListener('DOMContentLoaded', function () {
       );
   }
 
-  /* Auto-refresh: fetch the page and swap dynamic content without a full reload.
-       Uses setTimeout chaining (not setInterval) so slow responses don't overlap.
-
-       Refresh cadence follows tab visibility (#3353): a hidden/backgrounded tab
-       backs off to a much longer interval since nobody is watching, and polling
-       every 5s while backgrounded only burns CPU/battery and spams the local
-       node with requests nobody reads. The moment the tab becomes visible again
-       we refresh immediately (rather than waiting out the stale timer) so the
-       user sees current data right away, then resume the fast cadence.
-
-       Scheduling policy (intervals, in-flight dedup, timer bookkeeping) lives
-       in createRefreshScheduler above; this block supplies the browser-real
-       dependencies: the fetch + DOM-swap refresh, real timers, and
-       document.hidden. */
   function refreshHeader(doc) {
     /* Update the tab title (connection state + count, #3509) so a
        backgrounded tab still surfaces the current status at a glance. */
@@ -2152,6 +2146,20 @@ document.addEventListener('DOMContentLoaded', function () {
       oldIcon.setAttribute('href', newIcon.getAttribute('href'));
   }
 
+  /* Auto-refresh: fetch the page and swap dynamic content without a full reload.
+       Uses setTimeout chaining (not setInterval) so slow responses don't overlap.
+
+       Refresh cadence follows tab visibility (#3353): a hidden/backgrounded tab
+       backs off to a much longer interval since nobody is watching, and polling
+       every 5s while backgrounded only burns CPU/battery and spams the local
+       node with requests nobody reads. The moment the tab becomes visible again
+       we refresh immediately (rather than waiting out the stale timer) so the
+       user sees current data right away, then resume the fast cadence.
+
+       Scheduling policy (intervals, in-flight dedup, timer bookkeeping) lives
+       in createRefreshScheduler above; this block supplies the browser-real
+       dependencies: the fetch + DOM-swap refresh, real timers, and
+       document.hidden. */
   function fetchAndSwapDashboard() {
     return fetchDashboard()
       .then(function (doc) {

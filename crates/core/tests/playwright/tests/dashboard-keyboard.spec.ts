@@ -353,17 +353,35 @@ test.describe("selected text across a refresh", () => {
     page,
   }) => {
     await openDashboard(page);
-    // What a triple click beside the tabs selects in Chromium and WebKit.
     const selected = await page.evaluate(() => {
       const range = document.createRange();
       range.setStart(document.querySelector("header")!, 0);
-      range.setEnd(document.querySelector("main")!, 0);
+      const first = document.createElement("p");
+      first.textContent = "First text in the main area";
+      document.querySelector("main")!.prepend(first);
+      range.setEnd(first.firstChild!, 0);
       const sel = window.getSelection()!;
       sel.removeAllRanges();
       sel.addRange(range);
       return sel.toString().trim();
     });
     expect(selected).not.toBe("");
+    await refresh(page);
+    await expect(pausedNotice(page)).toHaveCount(0);
+  });
+
+  test("a triple click beside the tabs does not stop updates", async ({
+    page,
+  }) => {
+    await openDashboard(page);
+    const tab = page.locator("#dash-tab-diagnostics");
+    await tab.click();
+    // Chromium and WebKit select from the tab's label to the first text of the
+    // open panel, across the hidden Apps panel. Firefox selects nothing.
+    const bar = (await tab.locator("..").boundingBox())!;
+    await page.mouse.click(bar.x + bar.width - 5, bar.y + bar.height / 2, {
+      clickCount: 3,
+    });
     await refresh(page);
     await expect(pausedNotice(page)).toHaveCount(0);
   });
