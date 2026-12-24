@@ -112,10 +112,11 @@ async function smallButtons(page: Page): Promise<string[]> {
 }
 
 /// The harness node has no peers and no public address, so it never renders
-/// these hints or a filled contract table. The markup is what `cards.rs` and
-/// `peer_detail.rs` emit.
+/// these hints or a filled contract table. The markup is modelled on what
+/// `cards.rs` and `peer_detail.rs` emit. The update badge is shown too.
 async function addDiagnostics(page: Page) {
   await page.evaluate(() => {
+    document.getElementById("update-badge")!.hidden = false;
     const card = document.createElement("div");
     card.className = "card";
     card.id = "pw-hints";
@@ -129,6 +130,7 @@ async function addDiagnostics(page: Page) {
       '<details class="diagnostics-muted" open><summary>3 recent connection attempt(s) failed ' +
       '<span class="muted-hint">(normal)</span></summary><ul><li><code>203.0.113.8:1</code>: timed out</li></ul></details>' +
       '<div><code>203.0.113.8:1</code><button type="button" class="copy-btn-inline" title="Copy address">&#x2398;</button></div>' +
+      '<div class="telemetry-prompt-header"><h2>Telemetry</h2><button type="button" class="telemetry-dismiss-btn">&times;</button></div>' +
       `<div class="table-wrap"><table><tbody>${row}${row}${row}</tbody></table></div>`;
     document.querySelector("#dash-panel-diagnostics")!.appendChild(card);
   });
@@ -202,6 +204,14 @@ test.describe("readable text", () => {
           .replace('<details class="tech">', '<details class="tech" open>'),
       );
       await expectReadable(page, "#prompt", 10);
+      // The pointer is on a button when it is read most closely.
+      for (const button of await page.locator(".btn").all()) {
+        await button.hover();
+        await page.evaluate(() =>
+          Promise.all(document.getAnimations().map((a) => a.finished)),
+        );
+        await expectReadable(page, "#prompt .buttons", 2);
+      }
     });
   }
 });
@@ -232,10 +242,11 @@ test.describe("buttons", () => {
   }
 });
 
-// One page load for every width: the suite shares a 900 s limit on one node.
+// One page load for every width, to keep the shared suite short. 344 and 500 px
+// sit just above widths where the row once ran out of room again.
 test("the phone header fits two rows and labels both ids", async ({ page }) => {
   await openHome(page);
-  for (const width of [390, 360, 320]) {
+  for (const width of [500, 390, 360, 344, 320]) {
     for (const update of [false, true]) {
       const at = `at ${width} px${update ? " with an update offered" : ""}`;
       await page.setViewportSize({ width, height: 844 });

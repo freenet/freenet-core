@@ -1318,14 +1318,17 @@ p:last-child {
   }
 }
 /* What a phone's first header row has no room for: the "Local Peer" tag, and,
- * while an update is on offer, the uptime and (at 320 px) the logo. */
-@media (max-width: 480px) {
-  .header-scope-home,
+ * while an update is on offer, the uptime and (on the narrowest) the logo. With
+ * all of them the row needs about 540 px, and without the uptime 350 px. */
+@media (max-width: 600px) {
+  .header-scope-home {
+    display: none;
+  }
   header:has(.update-badge:not([hidden])) .uptime {
     display: none;
   }
 }
-@media (max-width: 340px) {
+@media (max-width: 360px) {
   header:has(.update-badge:not([hidden])) .logo {
     display: none;
   }
