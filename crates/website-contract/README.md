@@ -44,8 +44,9 @@ continue to work, but users cannot update them with a new fdev version unless th
 Never sign two different archives at the same version. Peers that hold different archives at one
 version refuse each other's copy, and their state summaries (which hold only the version) match, so
 they stay split until a higher version is published. `fdev website` uses the current Unix time in
-seconds as the version, so this takes two publishes signed in the same second.
+seconds as the version, so this takes two publishes whose clocks read the same second.
 
 The tests in `crates/core/src/conformance/website_contract_tests.rs` record this behaviour against
 the committed WASM. Fixing it changes the WASM, and so every contract key
-([freenet/river#884](https://github.com/freenet/river/issues/884)).
+([freenet/river#884](https://github.com/freenet/river/issues/884) reports the same defect in River's
+copy of this contract).

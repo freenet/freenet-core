@@ -460,7 +460,8 @@ mod tests {
             "crates/netcheck/src/ephemeral.rs",
             // A real built contract, read only by the
             // `wasm_runtime::engine::{compile_limits, wasmtime_engine}` tests that
-            // check the compile limits do not refuse modules shipped in this tree.
+            // check the compile limits do not refuse modules shipped in this tree,
+            // and by `conformance::website_contract_tests`.
             "crates/fdev/resources/website_contract.wasm",
         ];
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));

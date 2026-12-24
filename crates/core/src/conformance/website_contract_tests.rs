@@ -1,14 +1,15 @@
 //! The merge behaviour of the website contract that `fdev website` publishes with.
 //!
 //! These run the COMMITTED artifact (`crates/fdev/resources/website_contract.wasm`),
-//! because that is the code every published site is keyed by. They record what the
-//! deployed bytes do, including one known defect, and change nothing: fixing the
-//! contract gives it a new code hash and so moves every site to a new address.
+//! because that is the code every site published with the default contract is keyed
+//! by. They record what the deployed bytes do, including one known defect, and
+//! change nothing: fixing the contract gives it a new code hash and so moves every
+//! site to a new address.
 //!
-//! Known defect (freenet/river#884): two different archives signed at the SAME
-//! version never reconcile. Each refuses the other, and because the summary holds
-//! only the version, anti-entropy sees two equal peers. Publishing a higher version
-//! is the only repair.
+//! Known defect: two different archives signed at the SAME version never reconcile.
+//! Each refuses the other, and because the summary holds only the version,
+//! anti-entropy sees two equal peers. Publishing a higher version is the only
+//! repair. freenet/river#884 reports the same defect in River's copy of the contract.
 
 use std::sync::Arc;
 
@@ -17,7 +18,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use freenet_stdlib::prelude::{RelatedContracts, State, StateDelta, UpdateData, ValidateResult};
 
 use super::oracle::{ConformanceOracle, OracleError, OracleErrorKind};
-use super::property::{ConformanceProperty, PropertyOutcome};
+use super::property::{ConformanceProperty, Inconclusive, PropertyOutcome};
 use super::runtime_oracle::RuntimeOracle;
 use super::verifier::{ConformanceCase, verify_case};
 
@@ -143,18 +144,24 @@ async fn newer_site_is_refused_as_a_delta_but_accepted_as_a_whole_state() {
             &old,
             UpdateData::Delta(StateDelta::from(delta)),
         ),
-        "",
+        "invalid contract update",
     );
 
     assert_eq!(merge(&mut oracle, &old, whole(&new)).unwrap(), new);
     // The older state cannot roll the newer one back.
     assert_refused(merge(&mut oracle, &new, whole(&old)), "must be higher than");
 
-    // Order does not matter for differing versions: both peers end on the newer one.
+    // Order does not matter for differing versions. The verifier sees the refusal of
+    // the older state, exchanges states, and finds the peers agree, which it reports
+    // as an inconclusive contract error rather than a violation.
     let case = ConformanceCase::new(
         ConformanceProperty::StateCommutativity,
         vec![Arc::from(old.as_slice()), Arc::from(new.as_slice())],
     );
     let outcome = verify_case(&mut oracle, &case);
-    assert!(!outcome.is_violation(), "{outcome:?}");
+    assert!(
+        matches!(&outcome, PropertyOutcome::Inconclusive(Inconclusive::ContractError(reason))
+            if reason.contains("must be higher than")),
+        "{outcome:?}"
+    );
 }
