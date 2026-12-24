@@ -1970,7 +1970,9 @@ mod tests {
 
         // Custom cap activates Custom button with formatted speed.
         let custom_html = cards::build_transfer_card_for(&Some(make_snap(Some(750_000))), false);
-        assert!(custom_html.contains("bw-custom-open-btn bw-preset-active"));
+        assert!(custom_html.contains(
+            r#"class="bw-preset bw-custom-open-btn bw-preset-active" data-bw-current="750000""#
+        ));
         assert!(custom_html.contains("750 KB/s"));
 
         // Unlimited (None or defensive Some(0)) activates Unlimited and omits cap legend/line.
@@ -2716,6 +2718,54 @@ mod tests {
         assert!(html.contains(r#"href="/routing""#), "{html}");
     }
 
+    /// A `<th>` cannot take keyboard focus, so sorting needs a button in it.
+    /// What the button does is tested in `dashboard-keyboard.spec.ts`.
+    #[test]
+    fn every_sortable_column_header_holds_a_button() {
+        use crate::node::network_status::{ContractSnapshot, HostedContractEntry};
+        let mut snap = base_snapshot();
+        snap.open_connections = 1;
+        snap.peers = vec![sample_peer("127.0.0.1:31337", 0.25)];
+        snap.contracts = vec![ContractSnapshot {
+            key_short: "ABC1...".to_string(),
+            key_full: "ABC123XYZ".to_string(),
+            instance_id: "ABC123XYZ".to_string(),
+            subscribed_secs: 100,
+            last_updated_secs: Some(5),
+            is_receiving_updates: true,
+            in_use: true,
+        }];
+        snap.hosting.budget_bytes = 1024 * 1024;
+        snap.hosting.contract_count = 1;
+        snap.hosting.contracts = vec![HostedContractEntry {
+            key_full: "ABC123XYZ".to_string(),
+            key_short: "ABC1...".to_string(),
+            size_bytes: 1024,
+            read_count: 0,
+            recency_seq: 0,
+            eviction_eligible: true,
+        }];
+        let snap = Some(snap);
+        for (html, columns) in [
+            (build_peers_card(&snap), 6),
+            (build_hosting_card(&snap), 4),
+            (build_contracts_card(&snap), 4),
+        ] {
+            let (_, table) = html
+                .split_once(r#"<table class="sortable""#)
+                .expect("card has a sortable table");
+            let (head, _) = table.split_once("</thead>").expect("table has a header");
+            let headers: Vec<&str> = head.split("<th ").skip(1).collect();
+            assert_eq!(headers.len(), columns, "{head}");
+            for header in headers {
+                assert!(
+                    header.contains(r#"<button type="button" class="sort-btn">"#),
+                    "column header without a sort button: {header}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn contracts_table_has_copy_button() {
         use crate::node::network_status::ContractSnapshot;
@@ -3375,12 +3425,12 @@ mod tests {
         let html = build_hosting_card(&Some(snap));
 
         assert!(
-            html.contains(">Recency</th>"),
+            html.contains(">Recency</button></th>"),
             "the ordering column must be a visible header — got:\n{html}"
         );
         // The dormant estimator must not be presented as a ranking column.
         assert!(
-            !html.contains(">Keep-score</th>") && !html.contains(">Demand</th>"),
+            !html.contains(">Keep-score<") && !html.contains(">Demand<"),
             "keep-score/demand are telemetry-only and must not be shown as \
              eviction ranking columns — got:\n{html}"
         );
@@ -6360,8 +6410,9 @@ mod tests {
         snap.peers = vec![sample_peer("10.0.0.1:31337", 0.25)];
         let html = build_peers_card(&Some(snap));
 
-        // Every selector `dashboard-table-filter.spec.ts` depends on. Keep
-        // this list and the spec's `fixtureCardHtml` in lockstep.
+        // Every selector `dashboard-table-filter.spec.ts` and
+        // `dashboard-keyboard.spec.ts` depend on. Keep this list, the first
+        // spec's `fixtureCardHtml` and the second's `fixtureHtml` in lockstep.
         for hook in [
             r#"class="table-filter""#,
             r#"data-filter-for="#,
@@ -6374,6 +6425,7 @@ mod tests {
             r#"class="sortable""#,
             r#"data-table-id="#,
             r#"data-sort-type="#,
+            r#"<button type="button" class="sort-btn">"#,
         ] {
             assert!(
                 html.contains(hook),
@@ -6991,6 +7043,11 @@ mod tests {
         );
 
         let card = cards::build_telemetry_card_for(&snap, false);
+        // `dashboard-keyboard.spec.ts` has a copy of this button.
+        assert!(
+            card.contains(r#"telemetry-choice-btn" data-telemetry-choice="true""#),
+            "{card}"
+        );
         assert!(card.contains("id=\"telemetry-card\""));
         assert!(card.contains("Currently Off"));
         assert!(

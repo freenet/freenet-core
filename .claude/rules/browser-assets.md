@@ -217,3 +217,15 @@ geolocation while the page loads runs before the shim and gets the browser's
 refusal. The shim exchanges messages only with a parent on its own origin.
 Browser coverage is `tests/playwright/tests/geolocation.spec.ts`, which needs
 the second fixture contract (`FREENET_SHELL_URL_B`) for the per-app test.
+
+### 9. The dashboard refresh replaces `<main>` every 5 seconds
+
+`fetchAndSwapDashboard` in `home_page/assets/dashboard.js` puts back what the
+reader would lose: open sections (by `id`), sort order, filter text and caret,
+sideways table scroll and focus. Focus is put back by `focusKey`, which recognises an element by its
+tag, nearest named container and the value it acts on. If you add a repeated
+control that acts on a value (one button per row, say), put that value in one
+of the attributes `focusKey` lists, or focus will follow the position and not
+the row. The swap is skipped while text in `<main>` is selected. Dialogs live
+outside `<main>` and close through `hideDialog`. Browser coverage is
+`tests/playwright/tests/dashboard-keyboard.spec.ts`.

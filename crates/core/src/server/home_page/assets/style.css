@@ -1439,29 +1439,48 @@ p:last-child {
 table.sortable thead th {
   cursor: pointer;
   user-select: none;
-  position: relative;
-  padding-right: 1.1rem;
 }
 table.sortable thead th:hover {
   color: var(--text-primary);
 }
-table.sortable thead th::after {
-  content: '';
+.sort-btn {
+  position: relative;
+  min-height: 24px;
+  /* Use the cell's padding, so the header row does not grow. */
+  margin: -0.25rem 0;
+  padding: 0 1rem 0 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-align: inherit;
+  text-transform: inherit;
+  cursor: inherit;
+}
+.sort-btn:focus-visible {
+  outline: 2px solid var(--fn-focus);
+  outline-offset: 2px;
+}
+/* The empty alternative text keeps the arrow out of the button's name:
+ * aria-sort already reports the order. */
+.sort-btn::after {
+  content: '↕';
+  content: '↕' / '';
   position: absolute;
-  right: 0.4rem;
+  right: 0;
   top: 50%;
   transform: translateY(-50%);
-  opacity: 0.35;
   font-size: 0.7rem;
 }
-table.sortable thead th.sort-asc::after {
+.sort-asc .sort-btn::after {
   content: '▲';
-  opacity: 1;
+  content: '▲' / '';
   color: var(--accent-light);
 }
-table.sortable thead th.sort-desc::after {
+.sort-desc .sort-btn::after {
   content: '▼';
-  opacity: 1;
+  content: '▼' / '';
   color: var(--accent-light);
 }
 /* ── Copy-to-clipboard contract button ── */

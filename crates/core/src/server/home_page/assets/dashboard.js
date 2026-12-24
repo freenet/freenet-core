@@ -236,7 +236,7 @@ function toggleTheme() {
 }
 
 /* ── Toast notifications ── */
-function showToast(msg, opts) {
+function toastContainer() {
   var container = document.getElementById('toast-container');
   if (!container) {
     container = document.createElement('div');
@@ -244,6 +244,11 @@ function showToast(msg, opts) {
     container.className = 'toast-container';
     document.body.appendChild(container);
   }
+  return container;
+}
+
+function showToast(msg, opts) {
+  var container = toastContainer();
   var t = document.createElement('div');
   t.className = 'toast' + (opts && opts.error ? ' toast-error' : '');
   t.textContent = msg;
@@ -319,8 +324,10 @@ function applySort(table, colIndex, dir) {
   });
   ths.forEach(function (h) {
     h.classList.remove('sort-asc', 'sort-desc');
+    h.removeAttribute('aria-sort');
   });
   th.classList.add(dir === 'desc' ? 'sort-desc' : 'sort-asc');
+  th.setAttribute('aria-sort', dir === 'desc' ? 'descending' : 'ascending');
 }
 
 function sortKey(table) {
@@ -562,9 +569,10 @@ function restoreTableFilters(focusState) {
          filtered and then scrolled down to read the matches was thrown back
          every five seconds. Measured: scrollY 3000 -> 231.
 
-         Suppressing that scroll turned out not to be portable. `preventScroll`
-         is honoured by Chromium and Firefox but not WebKit, and neither a
-         synchronous scroll reassignment nor one on the next animation frame
+         Suppressing that scroll turned out not to be portable for a text
+         field. (For links and buttons it is: see restoreMainFocus.)
+         `preventScroll` is honoured by Chromium and Firefox, but WebKit still
+         scrolls to the caret, and neither a synchronous scroll reassignment nor one on the next animation frame
          beat WebKit's deferred scroll-into-view — it still landed on 1341,
          deterministically, once the test stopped racing it.
 
@@ -598,8 +606,8 @@ function restoreTableFilters(focusState) {
  * Containment, not intersection, and the difference is the whole point. The
  * browser scrolls a focused element into view unless it is ENTIRELY visible,
  * so a box with only its top half on screen still gets scrolled — and WebKit
- * ignores `preventScroll`, so nothing stops it there. An intersection test
- * (`bottom > 0 && top < h`) would call that box "visible", let the focus
+ * ignores `preventScroll` for a text field, so nothing stops it there. An
+ * intersection test (`bottom > 0 && top < h`) would call that box "visible", let the focus
  * through, and reintroduce the jump for the partial-visibility band. It would
  * also make the claim at the focus() call ("focusing it cannot scroll
  * anywhere") false, which is how the bug would survive review: the comment
@@ -628,25 +636,6 @@ function isInViewport(el) {
   );
 }
 
-/* The refresh replaces <main>, which would drop a keyboard user off a section
- * heading or a link between cards every five seconds. Returns a selector for the same
- * control in the new content, or null. Only a control that is fully on screen:
- * focusing one that is not would scroll the page (see isInViewport). */
-function focusedControlSelector() {
-  var el = document.activeElement;
-  if (!el || !el.closest || !el.closest('main') || !isInViewport(el)) {
-    return null;
-  }
-  if (el.tagName === 'SUMMARY' && el.parentElement.id) {
-    return '#' + el.parentElement.id + ' > summary';
-  }
-  var box = el.closest('.diag-jump, .counter-notes');
-  if (box && el.tagName === 'A') {
-    return '.' + box.className + ' a[href="' + el.getAttribute('href') + '"]';
-  }
-  return null;
-}
-
 /* Which filter box had focus, and where the caret was, so the refresh can put
    it back. Read BEFORE the <main> swap; the element does not survive it. */
 function captureFilterFocus() {
@@ -666,6 +655,184 @@ function captureFilterFocus() {
        and the replacement occupies the same position. */
     visible: isInViewport(el),
   };
+}
+
+/* ── Keeping the reader's place across a refresh ──
+   The refresh replaces every element in <main>, so focus is kept by describing
+   the focused element, then focusing the element in the new content that fits
+   the same description. Filter boxes are handled above, because they also
+   have a caret. */
+
+/* What stays the same about an element from one refresh to the next: its tag,
+   the nearest named container, and the value it acts on. Something that acts
+   on no value (a column header, the import button) is described by its
+   classes, without the ones that only show its current state. */
+function focusKey(el) {
+  var scope =
+    el.parentElement &&
+    el.parentElement.closest(
+      '[id], [data-table-id], [data-filter-for], .diag-jump, .counter-notes',
+    );
+  var parts = [
+    el.localName,
+    scope
+      ? scope.id ||
+        scope.getAttribute('data-table-id') ||
+        scope.getAttribute('data-filter-for') ||
+        scope.className
+      : '',
+  ];
+  var named = [
+    'id',
+    'href',
+    'data-copy',
+    'data-addr',
+    'data-bw-cap',
+    'data-telemetry-choice',
+  ].filter(function (name) {
+    return el.hasAttribute(name);
+  });
+  if (named.length > 0) {
+    named.forEach(function (name) {
+      parts.push(name + '=' + el.getAttribute(name));
+    });
+  } else {
+    el.classList.forEach(function (name) {
+      if (name !== 'copied' && name !== 'bw-preset-active') parts.push(name);
+    });
+  }
+  return parts.join('\n');
+}
+
+function elementsWithFocusKey(tag, key) {
+  return Array.prototype.filter.call(
+    document.querySelectorAll('main ' + tag),
+    function (el) {
+      return focusKey(el) === key;
+    },
+  );
+}
+
+/* Describe the focused element, or return null if it is not in <main>. Two
+   elements can share a description (the two column headers of one table), so
+   the position among those is part of it. */
+function captureMainFocus() {
+  var el = document.activeElement;
+  if (!el || !el.closest('main *') || el.classList.contains('tf-input')) {
+    return null;
+  }
+  var key = focusKey(el);
+  return {
+    tag: el.localName,
+    key: key,
+    index: elementsWithFocusKey(el.localName, key).indexOf(el),
+  };
+}
+
+/* Focus stays lost if the element is gone or hidden, for example the row of a
+   peer that disconnected or fell out of a collapsed table: moving to a
+   neighbour would put a different action under the reader's Enter key. */
+function restoreMainFocus(saved) {
+  if (!saved) return;
+  var el = elementsWithFocusKey(saved.tag, saved.key)[saved.index];
+  if (!el) return;
+  /* Reading its size makes the browser lay out the new content. Firefox lets a
+     wide table's scroll area take focus only once it knows that it scrolls. */
+  el.getBoundingClientRect();
+  el.focus({ preventScroll: true });
+}
+
+/* Is any text selected that the reader can see in `root`? Text stays selected
+   when a tab, a row or a <details> hides it, and must not hold up the refresh
+   then. Hidden text reads as an empty string, and a double click on blank space
+   in Chromium selects only a line break. */
+function hasVisibleSelection(root) {
+  var sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.toString().trim() === '') return false;
+  for (var i = 0; i < sel.rangeCount; i++) {
+    if (sel.getRangeAt(i).intersectsNode(root)) return true;
+  }
+  return false;
+}
+
+/* While text is selected the page stops updating, so say so. The status region
+   is added empty when the page loads, because screen readers announce text that
+   appears in a region they already know. */
+function addPausedRegion() {
+  var region = document.createElement('div');
+  region.id = 'refresh-paused';
+  region.setAttribute('role', 'status');
+  toastContainer().appendChild(region);
+}
+
+function setPausedNotice(paused) {
+  var region = document.getElementById('refresh-paused');
+  if (!region || paused === region.hasChildNodes()) return;
+  region.textContent = '';
+  if (!paused) return;
+  var notice = document.createElement('div');
+  notice.className = 'toast';
+  notice.textContent = 'Updates paused while text is selected';
+  region.appendChild(notice);
+}
+
+/* How far each wide table is scrolled sideways. The refresh puts it back to
+   zero, which on a phone would leave a focused column header off screen. */
+function captureTableScroll() {
+  var saved = {};
+  document.querySelectorAll('main .table-wrap').forEach(function (wrap) {
+    var table = wrap.querySelector('table[data-table-id]');
+    if (table) saved[table.getAttribute('data-table-id')] = wrap.scrollLeft;
+  });
+  return saved;
+}
+
+function restoreTableScroll(saved) {
+  document.querySelectorAll('main .table-wrap').forEach(function (wrap) {
+    var table = wrap.querySelector('table[data-table-id]');
+    var left = table && saved[table.getAttribute('data-table-id')];
+    if (left) wrap.scrollLeft = left;
+  });
+}
+
+/* ── Dialogs ── */
+
+/* Keep Tab inside the open dialog. Every step is made here and none is left to
+   the browser: Safari on macOS skips buttons by default, so its own next step
+   can leave the dialog from a control that is not the last. Focus can also be
+   on nothing, after a click on the dialog's text; Tab then starts at an end. */
+function trapTab(ev, modal) {
+  ev.preventDefault();
+  var controls = Array.prototype.filter.call(
+    modal.querySelectorAll('a[href], button, input, select, textarea'),
+    function (el) {
+      return !el.disabled && el.getClientRects().length > 0;
+    },
+  );
+  if (controls.length === 0) return;
+  var at = controls.indexOf(document.activeElement);
+  var next = ev.shiftKey ? (at === -1 ? 0 : at) - 1 : at + 1;
+  controls[(next + controls.length) % controls.length].focus();
+}
+
+/* Enable a dialog button again after its request failed. Disabling it dropped
+   its focus, so give that back unless the reader has moved on. */
+function enableAgain(button) {
+  if (!button) return;
+  button.disabled = false;
+  var active = document.activeElement;
+  if (!active || active === document.body) button.focus();
+}
+
+/* Hide a dialog and return focus to the button that opened it. The button is
+   looked up now, because a refresh may have replaced the one that was used. A
+   dialog that is already hidden must not take focus: an import can finish
+   after the reader closed its dialog and moved on. */
+function hideDialog(modal, openerSelector) {
+  if (!modal || modal.hidden) return;
+  modal.hidden = true;
+  var opener = document.querySelector(openerSelector);
+  if (opener) opener.focus({ preventScroll: true });
 }
 
 function handleFilterInput(input) {
@@ -946,7 +1113,7 @@ function openImportModal() {
 function closeImportModal() {
   var modal = document.getElementById('import-modal');
   if (!modal) return;
-  modal.hidden = true;
+  hideDialog(modal, '.import-open-btn');
   /* Clear the secret key (and the rest of the form) from the DOM on close. */
   var key = document.getElementById('import-key');
   if (key) key.value = '';
@@ -997,7 +1164,7 @@ function runImport() {
       });
     })
     .then(function (res) {
-      if (submit) submit.disabled = false;
+      enableAgain(submit);
       if (res.ok) {
         var imported = 0;
         var skipped = 0;
@@ -1024,7 +1191,7 @@ function runImport() {
       }
     })
     .catch(function (e) {
-      if (submit) submit.disabled = false;
+      enableAgain(submit);
       setImportStatus(
         'Import failed: ' + (e && e.message ? e.message : 'network error'),
         true,
@@ -1460,6 +1627,7 @@ document.addEventListener('DOMContentLoaded', function () {
   restoreTableFilters();
   checkForUpdate();
   checkVersionMismatch();
+  addPausedRegion();
 
   /* Import modal controls. These elements live OUTSIDE <main> (see home.html),
      so they are stable across auto-refresh and can be bound directly, once. */
@@ -1510,6 +1678,28 @@ document.addEventListener('DOMContentLoaded', function () {
     }
   }
 
+  /* Refresh after the reader changed a setting, so the page shows it. Selected
+     text would hold the refresh up, so drop the selection. */
+  function showSavedSetting() {
+    var main = document.querySelector('main');
+    if (main && hasVisibleSelection(main)) {
+      window.getSelection().removeAllRanges();
+    }
+    return refreshScheduler.refreshNow();
+  }
+
+  /* The setting buttons are disabled while a change is saved, which drops
+     focus from the one just pressed. Give it back unless focus has moved. */
+  function returnFocusAfterSave(saved) {
+    var active = document.activeElement;
+    if (
+      (!active || active === document.body) &&
+      !document.querySelector('.modal-overlay:not([hidden])')
+    ) {
+      restoreMainFocus(saved);
+    }
+  }
+
   var telemetryUpdateInFlight = false;
 
   function setTelemetryButtonsDisabled(disabled) {
@@ -1532,6 +1722,7 @@ document.addEventListener('DOMContentLoaded', function () {
   function applyTelemetryChoice(enabled) {
     if (telemetryUpdateInFlight) return;
     telemetryUpdateInFlight = true;
+    var focusBeforeSave = captureMainFocus();
     setTelemetryButtonsDisabled(true);
     setTelemetryInlineStatus('Saving...', false);
     fetch('/v1/config/telemetry', {
@@ -1556,7 +1747,7 @@ document.addEventListener('DOMContentLoaded', function () {
         } else {
           showToast(enabled ? 'Telemetry is On' : 'Telemetry kept off');
         }
-        return refreshScheduler.refreshNow();
+        return showSavedSetting();
       })
       .catch(function (err) {
         setTelemetryInlineStatus(err.message || 'Save failed', true);
@@ -1567,6 +1758,7 @@ document.addEventListener('DOMContentLoaded', function () {
       .finally(function () {
         telemetryUpdateInFlight = false;
         setTelemetryButtonsDisabled(false);
+        returnFocusAfterSave(focusBeforeSave);
       });
   }
 
@@ -1595,6 +1787,7 @@ document.addEventListener('DOMContentLoaded', function () {
     if (bwUpdateInFlight) return;
     bwUpdateInFlight = true;
     bwPostInFlight = true;
+    var focusBeforeSave = captureMainFocus();
     setBwPresetsDisabled(true);
     setBwInlineStatus('Saving...', false);
     postBandwidthLimit(bytesPerSec)
@@ -1604,7 +1797,7 @@ document.addEventListener('DOMContentLoaded', function () {
         showToast(
           bytesPerSec === 0 ? 'Upload limit removed' : 'Upload limit updated',
         );
-        return refreshScheduler.refreshNow();
+        return showSavedSetting();
       })
       .catch(function (err) {
         bwPostInFlight = false;
@@ -1617,6 +1810,7 @@ document.addEventListener('DOMContentLoaded', function () {
         bwPostInFlight = false;
         bwUpdateInFlight = false;
         setBwPresetsDisabled(false);
+        returnFocusAfterSave(focusBeforeSave);
       });
   }
 
@@ -1635,10 +1829,10 @@ document.addEventListener('DOMContentLoaded', function () {
 
   function closeBwCustomModal() {
     if (bwUpdateInFlight) return;
-    var modal = document.getElementById('bw-custom-modal');
-    if (modal) modal.hidden = true;
-    var trigger = document.querySelector('.bw-custom-open-btn');
-    if (trigger && typeof trigger.focus === 'function') trigger.focus();
+    hideDialog(
+      document.getElementById('bw-custom-modal'),
+      '.bw-custom-open-btn',
+    );
   }
 
   function submitBwCustomModal() {
@@ -1662,14 +1856,14 @@ document.addEventListener('DOMContentLoaded', function () {
         bwUpdateInFlight = false;
         closeBwCustomModal();
         showToast('Upload limit updated');
-        return refreshScheduler.refreshNow();
+        return showSavedSetting();
       })
       .catch(function (err) {
         setBwModalStatus(err.message || 'Update failed', true);
       })
       .finally(function () {
         bwUpdateInFlight = false;
-        if (submitBtn) submitBtn.disabled = false;
+        enableAgain(submitBtn);
         if (cancelBtn) cancelBtn.disabled = false;
       });
   }
@@ -1699,6 +1893,11 @@ document.addEventListener('DOMContentLoaded', function () {
   }
 
   document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Tab') {
+      var open = document.querySelector('.modal-overlay:not([hidden])');
+      if (open) trapTab(ev, open);
+      return;
+    }
     if (ev.key !== 'Escape') return;
     var modal = document.getElementById('import-modal');
     if (modal && !modal.hidden) closeImportModal();
@@ -1899,15 +2098,48 @@ document.addEventListener('DOMContentLoaded', function () {
        in createRefreshScheduler above; this block supplies the browser-real
        dependencies: the fetch + DOM-swap refresh, real timers, and
        document.hidden. */
+  function refreshHeader(doc) {
+    /* Update the tab title (connection state + count, #3509) so a
+       backgrounded tab still surfaces the current status at a glance. */
+    if (doc.title) document.title = doc.title;
+    /* Update header elements (outside <main>) */
+    var newUp = doc.querySelector('.uptime');
+    var oldUp = document.querySelector('.uptime');
+    if (newUp && oldUp) oldUp.textContent = newUp.textContent;
+    refreshHeaderKey(doc, 'peer-id');
+    refreshHeaderKey(doc, 'pub-key');
+    var newBadge = doc.querySelector('#version-badge');
+    var oldBadge = document.getElementById('version-badge');
+    if (newBadge && oldBadge) {
+      oldBadge.textContent = newBadge.textContent;
+      var nv = newBadge.getAttribute('data-version');
+      if (nv) oldBadge.setAttribute('data-version', nv);
+    }
+    var newIcon = doc.querySelector('link[rel="icon"]');
+    var oldIcon = document.querySelector('link[rel="icon"]');
+    if (newIcon && oldIcon)
+      oldIcon.setAttribute('href', newIcon.getAttribute('href'));
+  }
+
   function fetchAndSwapDashboard() {
     return fetchDashboard()
       .then(function (doc) {
         var newMain = doc.querySelector('main');
         var oldMain = document.querySelector('main');
+        refreshHeader(doc);
+        /* Replacing <main> would drop the reader's selection, often in the
+           middle of copying an address. Leave it until the next refresh. */
+        var paused = !!oldMain && hasVisibleSelection(oldMain);
+        setPausedNotice(paused);
+        if (paused) {
+          checkVersionMismatch();
+          return;
+        }
         /* Read the caret position BEFORE the innerHTML write on the next line
            destroys the element holding it. */
         var focusBeforeSwap = captureFilterFocus();
-        var focusedControl = focusedControlSelector();
+        var mainFocusBeforeSwap = captureMainFocus();
+        var tableScroll = captureTableScroll();
         /* Which collapsible sections the reader has opened. The swap rebuilds
            them closed, so without this an opened <details> (the /routing
            diagnostics) snapped shut every five seconds. Keyed by id. */
@@ -1943,26 +2175,6 @@ document.addEventListener('DOMContentLoaded', function () {
           var d = document.getElementById(id);
           if (d) d.open = true;
         });
-        /* Update the tab title (connection state + count, #3509) so a
-           backgrounded tab still surfaces the current status at a glance. */
-        if (doc.title) document.title = doc.title;
-        /* Update header elements (outside <main>) */
-        var newUp = doc.querySelector('.uptime');
-        var oldUp = document.querySelector('.uptime');
-        if (newUp && oldUp) oldUp.textContent = newUp.textContent;
-        refreshHeaderKey(doc, 'peer-id');
-        refreshHeaderKey(doc, 'pub-key');
-        var newBadge = doc.querySelector('#version-badge');
-        var oldBadge = document.getElementById('version-badge');
-        if (newBadge && oldBadge) {
-          oldBadge.textContent = newBadge.textContent;
-          var nv = newBadge.getAttribute('data-version');
-          if (nv) oldBadge.setAttribute('data-version', nv);
-        }
-        var newIcon = doc.querySelector('link[rel="icon"]');
-        var oldIcon = document.querySelector('link[rel="icon"]');
-        if (newIcon && oldIcon)
-          oldIcon.setAttribute('href', newIcon.getAttribute('href'));
         /* Restore tab selection, table sort and table filters after the
            content swap. The filter restore is NOT optional here: the swap
            destroys the input element, so without this the box empties and the
@@ -1973,15 +2185,16 @@ document.addEventListener('DOMContentLoaded', function () {
         restoreTab();
         restoreSort();
         restoreTableFilters(focusBeforeSwap);
-        /* Last, after the tables are short again. focus() forces a layout, and
-           doing it while they were still expanded moved the page by about
-           1000px in Chromium despite preventScroll. */
-        var control = focusedControl && document.querySelector(focusedControl);
-        if (control) control.focus({ preventScroll: true });
         if (bwPostInFlight) {
           setBwPresetsDisabled(true);
           setBwInlineStatus('Saving...', false);
         }
+        restoreTableScroll(tableScroll);
+        /* Last. An element that is still hidden or disabled cannot take focus,
+           and focus() forces a layout: doing it while the tables were still
+           expanded moved the page by about 1000px in Chromium despite
+           preventScroll. */
+        restoreMainFocus(mainFocusBeforeSwap);
         /* Re-check the live runtime version so the stale-assets banner
                  appears (or clears) if the serving process changes while the
                  page stays open. The banner's data-asset-version stays anchored
@@ -2006,6 +2219,10 @@ document.addEventListener('DOMContentLoaded', function () {
       return document.hidden;
     },
     isConfirmingOutage: connectionMonitor.isConfirming,
+  });
+
+  document.addEventListener('selectionchange', function () {
+    if (window.getSelection().isCollapsed) setPausedNotice(false);
   });
 
   document.addEventListener(

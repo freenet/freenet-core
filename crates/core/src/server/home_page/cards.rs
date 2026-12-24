@@ -1468,7 +1468,7 @@ pub fn build_peers_card(snap: &Option<network_status::NetworkStatusSnapshot>) ->
             {filter_controls}
             <div class="table-wrap">
                 <table class="sortable" data-table-id="peers">
-                    <thead><tr><th data-sort-type="text">Address</th><th data-sort-type="num">Location</th><th data-sort-type="text">Type</th><th data-sort-type="num">Sent</th><th data-sort-type="num">Recv</th><th data-sort-type="num">Connected</th></tr></thead>
+                    <thead><tr><th data-sort-type="text"><button type="button" class="sort-btn">Address</button></th><th data-sort-type="num"><button type="button" class="sort-btn">Location</button></th><th data-sort-type="text"><button type="button" class="sort-btn">Type</button></th><th data-sort-type="num"><button type="button" class="sort-btn">Sent</button></th><th data-sort-type="num"><button type="button" class="sort-btn">Recv</button></th><th data-sort-type="num"><button type="button" class="sort-btn">Connected</button></th></tr></thead>
                     <tbody>{rows}</tbody>
                 </table>
             </div>
@@ -2272,7 +2272,7 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
             </div>
             <div class="table-wrap">
                 <table class="sortable" data-table-id="hosting">
-                    <thead><tr><th data-sort-type="text">Contract</th><th class="right" data-sort-type="num" title="Per-run recency tiebreak sequence used when unified net scores tie.">Recency</th><th class="right" data-sort-type="num">Size</th><th class="right" data-sort-type="num">Reads</th></tr></thead>
+                    <thead><tr><th data-sort-type="text"><button type="button" class="sort-btn">Contract</button></th><th class="right" data-sort-type="num" title="Per-run recency tiebreak sequence used when unified net scores tie."><button type="button" class="sort-btn">Recency</button></th><th class="right" data-sort-type="num"><button type="button" class="sort-btn">Size</button></th><th class="right" data-sort-type="num"><button type="button" class="sort-btn">Reads</button></th></tr></thead>
                     <tbody>{rows}</tbody>
                 </table>
             </div>
@@ -2471,7 +2471,7 @@ pub fn build_contracts_card(snap: &Option<network_status::NetworkStatusSnapshot>
             {filter_controls}
             <div class="table-wrap">
                 <table class="sortable" data-table-id="contracts">
-                    <thead><tr><th data-sort-type="text">Contract</th><th data-sort-type="num">Freshness</th><th data-sort-type="num">Subscribed</th><th data-sort-type="num">Last Update</th></tr></thead>
+                    <thead><tr><th data-sort-type="text"><button type="button" class="sort-btn">Contract</button></th><th data-sort-type="num"><button type="button" class="sort-btn">Freshness</button></th><th data-sort-type="num"><button type="button" class="sort-btn">Subscribed</button></th><th data-sort-type="num"><button type="button" class="sort-btn">Last Update</button></th></tr></thead>
                     <tbody>{rows}</tbody>
                 </table>
             </div>

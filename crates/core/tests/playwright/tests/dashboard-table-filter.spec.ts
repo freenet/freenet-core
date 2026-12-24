@@ -101,8 +101,8 @@ function fixtureCardHtml(rows: number): string {
     '<button type="button" class="tf-toggle" hidden aria-expanded="false"></button>' +
     "</div>" +
     `<div class="table-wrap"><table class="sortable" data-table-id="${FIXTURE_TABLE_ID}">` +
-    '<thead><tr><th data-sort-type="text">Address</th>' +
-    '<th data-sort-type="num">Connected</th></tr></thead>' +
+    '<thead><tr><th data-sort-type="text"><button type="button" class="sort-btn">Address</button></th>' +
+    '<th data-sort-type="num"><button type="button" class="sort-btn">Connected</button></th></tr></thead>' +
     `<tbody>${body}</tbody></table></div>` +
     /* A spacer with a FIXED height, inside the fixture so it is re-injected on
        every refresh and its height never changes.

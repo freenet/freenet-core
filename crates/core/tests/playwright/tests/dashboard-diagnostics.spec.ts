@@ -128,7 +128,7 @@ test.describe("Diagnostics tab layout", () => {
     await expect(page.locator(firstRow)).toBeHidden();
   });
 
-  test("a refresh keeps focus on a link the reader can see, and does not scroll to one they cannot", async ({
+  test("a refresh keeps focus on a link, and does not scroll to one the reader cannot see", async ({
     page,
   }) => {
     // The test node has nothing to warn about, so add the box that links to
@@ -161,7 +161,7 @@ test.describe("Diagnostics tab layout", () => {
 
       await page.evaluate(() => window.scrollTo(0, 2000));
       await refreshNow(page);
-      await expect(link).not.toBeFocused();
+      await expect(link).toBeFocused();
       expect(await page.evaluate(() => window.scrollY)).toBe(2000);
     }
   });
