@@ -2,7 +2,8 @@
 //!
 //! Supports:
 //! - Linux: systemd user service (default) or system-wide service (--system),
-//!   or a runit service where runit, not systemd, runs the host (#5125)
+//!   or a runit or OpenRC service where one of those, not systemd, runs the
+//!   host (#5125)
 //! - macOS: launchd user agent
 //!
 //! # Module layout
@@ -18,6 +19,7 @@
 //! - `purge` – data purge, doctor, process-reaping
 //! - `linux` – Linux/systemd service management
 //! - `runit` – Linux/runit service management (Void Linux and others)
+//! - `openrc` – Linux/OpenRC service management (Alpine, Gentoo and others)
 //! - `macos` – macOS/launchd service management
 //! - `windows` – Windows registry/task service management
 
@@ -27,6 +29,8 @@ mod launch_at_login;
 mod linux;
 mod log_utils;
 mod macos;
+#[cfg(target_os = "linux")]
+mod openrc;
 mod purge;
 #[cfg(target_os = "linux")]
 mod runit;

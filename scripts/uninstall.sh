@@ -62,19 +62,58 @@ has_cmd() {
     command -v "$1" >/dev/null 2>&1
 }
 
-# The system-wide unit that `freenet service install --system` writes.
+# System-wide service paths that `freenet service install --system` writes on
+# systemd, runit (Void/Debian /etc/sv, Artix /etc/runit/sv), and OpenRC.
 SYSTEM_UNIT=/etc/systemd/system/freenet.service
+RUNIT_SV_DIR=/etc/sv/freenet
+RUNIT_ARTIX_SV_DIR=/etc/runit/sv/freenet
+OPENRC_INIT=/etc/init.d/freenet
+OPENRC_SUPERVISOR=/etc/freenet/openrc-supervisor
+
+# True if Freenet's OpenRC system service files exist (ignoring a foreign
+# /etc/init.d/freenet without Freenet's managed-file marker).
+has_openrc_system_service() {
+    [ -f "$OPENRC_SUPERVISOR" ] ||
+        { [ -f "$OPENRC_INIT" ] &&
+            grep -q '^# Managed by freenet service install$' "$OPENRC_INIT" 2>/dev/null; }
+}
+
+# True if `freenet service install` wrote the runit service in $1.
+is_our_runit_service() {
+    # shellcheck disable=SC2016  # literal text, not an expansion
+    [ -f "$1/run" ] && grep -q '^# `freenet service install --system`;' "$1/run" 2>/dev/null
+}
 
 # Print the start of a command that runs the freenet binary under sudo:
 # `sudo <absolute path>`. A bare `sudo freenet` fails with "command not
 # found", because sudo's secure_path does not include ~/.local/bin, where
-# install.sh puts the binary. Prefer the binary the system unit runs (its
-# ExecStart), then an absolute `freenet` on PATH, else the bare name.
+# install.sh puts the binary. Prefer the binary the installed system service
+# runs (systemd unit, OpenRC supervisor, or runit run script), then an
+# absolute `freenet` on PATH, else the bare name.
 sudo_freenet_cmd() {
     fn_bin=""
     if [ -r "$SYSTEM_UNIT" ]; then
         fn_bin=$(sed -n 's/^ExecStart=\([^[:space:]]*\).*/\1/p' "$SYSTEM_UNIT" | head -n 1)
     fi
+    case "$fn_bin" in
+        /*) ;;
+        *)
+            if [ -r "$OPENRC_SUPERVISOR" ]; then
+                fn_bin=$(sed -n "s/^BINARY='\(.*\)'$/\1/p" "$OPENRC_SUPERVISOR" | head -n 1 | sed "s/'\\\\''/'/g")
+            fi
+            ;;
+    esac
+    case "$fn_bin" in
+        /*) ;;
+        *)
+            for fn_runit_dir in "$RUNIT_SV_DIR" "$RUNIT_ARTIX_SV_DIR"; do
+                if [ -r "$fn_runit_dir/run" ]; then
+                    fn_bin=$(sed -n "s/.*FREENET_SYSTEMD_FAST_CRASH=1 '\(.*\)' network$/\1/p" "$fn_runit_dir/run" | head -n 1 | sed "s/'\\\\''/'/g")
+                    case "$fn_bin" in /*) break ;; esac
+                fi
+            done
+            ;;
+    esac
     case "$fn_bin" in
         /*) ;;
         *) fn_bin=$(command -v freenet 2>/dev/null || true) ;;
@@ -94,14 +133,28 @@ sudo_freenet_cmd() {
     esac
 }
 
-# Warn that a system-wide unit exists and say how to remove it. The command
-# uses systemctl, not the freenet binary: Step 2 below deletes the binary the
-# unit runs (~/.local/bin/freenet), so a `sudo <that path> service uninstall
-# --system` hint would fail with "command not found" once this script ends.
+# Warn that a system-wide service exists and say how to remove it natively.
+# Never invoke the freenet binary here: Step 2 below deletes ~/.local/bin/freenet,
+# so `sudo <that path> service uninstall --system` would fail with "command not
+# found" once this script ends.
 warn_system_unit() {
     warn "A system-wide service unit exists at ${SYSTEM_UNIT}.
        This script only manages the user-level install. Remove the system unit with:
          sudo systemctl disable --now freenet && sudo rm ${SYSTEM_UNIT} && sudo systemctl daemon-reload"
+}
+
+warn_runit_service() {
+    warn "A system-wide runit service exists at $1.
+       This script only manages the user-level install. Remove the runit service with:
+         sudo sv down $1; sudo rm -f /var/service/freenet /run/runit/service/freenet /etc/service/freenet /service/freenet && sleep 6 && sudo rm -rf $1"
+}
+
+warn_openrc_service() {
+    # Alpine ships doas, not sudo.
+    if ! has_cmd sudo && has_cmd doas; then as_root=doas; else as_root=sudo; fi
+    warn "A system-wide OpenRC service exists at ${OPENRC_INIT}.
+       This script only manages the user-level install. Remove the OpenRC service with:
+         ${as_root} rc-service freenet stop; ${as_root} rc-update del freenet default; ${as_root} rm -f ${OPENRC_INIT} ${OPENRC_SUPERVISOR}"
 }
 
 # scripts/test-uninstall-sh.sh sources this file with
@@ -241,9 +294,17 @@ if [ "$OS" = "linux" ]; then
         info "Removed ${UNIT}"
         removed_service="${removed_service:-user systemd}"
     fi
-    # System-wide unit - leave alone by default; needs sudo.
+    # System-wide services - leave alone by default; need sudo.
     if [ -f "$SYSTEM_UNIT" ]; then
         warn_system_unit
+    fi
+    for runit_dir in "$RUNIT_SV_DIR" "$RUNIT_ARTIX_SV_DIR"; do
+        if is_our_runit_service "$runit_dir"; then
+            warn_runit_service "$runit_dir"
+        fi
+    done
+    if has_openrc_system_service; then
+        warn_openrc_service
     fi
 elif [ "$OS" = "macos" ]; then
     # Legacy install.sh / `freenet service install` plist (pre-DMG):

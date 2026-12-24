@@ -78,8 +78,8 @@ enum Command {
     /// ask for an update, and something else has to apply it. That something is
     /// a supervisor which catches exit code 42, runs `freenet update`, and
     /// restarts the node. `freenet service install` sets one up: a systemd unit
-    /// on Linux (a runit service where runit runs the host), a launchd wrapper
-    /// on macOS, the tray wrapper on Windows.
+    /// on Linux (a runit or OpenRC service where one of those runs the host), a
+    /// launchd wrapper on macOS, the tray wrapper on Windows.
     ///
     /// A bare `freenet network` run has no supervisor, so it spots an update,
     /// exits, and is never restarted, leaving it on its current version. To keep

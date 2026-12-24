@@ -1007,30 +1007,32 @@ pub(super) fn home_dir_for_user(username: &str) -> std::path::PathBuf {
 }
 
 /// Resolve whether to use system or user mode.
-/// If `--system` is passed, use system mode. An installed runit service is
-/// always system-wide (#5125). Otherwise auto-detect based on which service
+/// If `--system` is passed, use system mode. An installed runit or OpenRC
+/// service is always system-wide (#5125). Otherwise auto-detect based on which service
 /// file exists, defaulting to user mode.
 #[cfg(target_os = "linux")]
 pub(crate) fn use_system_mode(system_flag: bool) -> bool {
     system_mode_from(
         system_flag,
-        runit_host().is_some_and(|layout| layout.installed()),
+        runit_host().is_some_and(|layout| layout.installed())
+            || openrc_host().is_some_and(|layout| layout.installed()),
         has_system_service(),
         has_user_service(),
     )
 }
 
-/// [`use_system_mode`]'s decision. Only an installed runit service counts: a
-/// runit host without one (a node run by hand) keeps the per-user cleanup.
+/// [`use_system_mode`]'s decision. Only an installed runit or OpenRC service
+/// counts: such a host without one (a node run by hand) keeps the per-user
+/// cleanup.
 #[cfg(target_os = "linux")]
 fn system_mode_from(
     system_flag: bool,
-    runit_service: bool,
+    non_systemd_service: bool,
     has_system_unit: bool,
     has_user_unit: bool,
 ) -> bool {
     // Auto-detect: if only system service exists, use system mode
-    system_flag || runit_service || (has_system_unit && !has_user_unit)
+    system_flag || non_systemd_service || (has_system_unit && !has_user_unit)
 }
 
 /// Run a systemctl command, using --user or not based on system mode.
@@ -1093,11 +1095,21 @@ fn runit_host() -> Option<super::runit::RunitLayout> {
     super::runit::host_layout(Path::new("/"))
 }
 
+/// The OpenRC layout when OpenRC, not systemd or runit, runs this host (#5125).
+#[cfg(target_os = "linux")]
+fn openrc_host() -> Option<super::openrc::OpenrcLayout> {
+    super::openrc::host_layout(Path::new("/"))
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn install_service(system: bool, no_linger: bool) -> Result<()> {
     if let Some(layout) = runit_host() {
         // runit has only system-wide services, so `--system` is implied.
         return super::runit::install(&layout);
+    }
+    if let Some(layout) = openrc_host() {
+        // Freenet supports only system-wide OpenRC services.
+        return super::openrc::install(&layout);
     }
     if system {
         // A system service runs at boot independent of any login session, so
@@ -1360,22 +1372,29 @@ pub(super) fn system_service_start_command(exe_path: &Path) -> String {
     system_service_command(exe_path, "start")
 }
 
+/// The user who ran this command: under sudo or doas, `USER` is root.
+#[cfg(target_os = "linux")]
+fn invoking_username(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    sudo_or_doas_user(&var).or_else(|| ["USER", "LOGNAME"].into_iter().find_map(&var))
+}
+
+#[cfg(target_os = "linux")]
+fn sudo_or_doas_user(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    ["SUDO_USER", "DOAS_USER"].into_iter().find_map(var)
+}
+
 /// The non-root account a system-wide service runs as, resolved for
-/// `freenet service install --system`: `SUDO_USER` (the user who ran sudo),
-/// else `USER` / `LOGNAME`. Returns `(username, uid, gid, home_dir)` and fails
-/// closed if the account does not exist or is UID 0. Shared by the systemd unit
-/// and the runit service (#5125) so both run the node as the same account.
+/// `freenet service install --system`: `SUDO_USER` or `DOAS_USER` (the user who
+/// ran sudo or doas, Alpine's usual one), else `USER` / `LOGNAME`. Returns
+/// `(username, uid, gid, home_dir)` and fails closed if the account does not
+/// exist or is UID 0. Shared by the systemd unit and the runit and OpenRC
+/// services (#5125) so all run the node as the same account.
 #[cfg(target_os = "linux")]
 pub(super) fn resolve_system_service_account() -> Result<(String, u32, u32, std::path::PathBuf)> {
-    // Get the user to run the service as.
-    // When running with sudo, SUDO_USER has the original (non-root) user.
-    let username = std::env::var("SUDO_USER")
-        .or_else(|_| std::env::var("USER"))
-        .or_else(|_| std::env::var("LOGNAME"))
-        .context(
-            "Could not determine username. Set the USER environment variable \
-             or run with sudo (which sets SUDO_USER).",
-        )?;
+    let username = invoking_username(|name| std::env::var(name).ok()).context(
+        "Could not determine username. Set the USER environment variable \
+         or run with sudo or doas (which set SUDO_USER or DOAS_USER).",
+    )?;
 
     validate_service_username(&username)?;
 
@@ -2094,6 +2113,9 @@ fn stop_and_remove_service(system: bool) -> Result<bool> {
     if let Some(layout) = runit_host() {
         return super::runit::remove(&layout);
     }
+    if let Some(layout) = openrc_host() {
+        return super::openrc::remove(&layout);
+    }
 
     let system_mode = use_system_mode(system);
 
@@ -2161,15 +2183,18 @@ fn resolve_system_service_username(unit_path: &Path, sudo_user: Option<&str>) ->
 /// that user's `freenet://` handler without touching `/root`.
 #[cfg(target_os = "linux")]
 pub(crate) fn system_service_user_account() -> Option<(u32, u32, std::path::PathBuf)> {
-    // A runit service names its account in its `run` script (#5125).
-    if let Some(user) = runit_host().and_then(|layout| super::runit::service_user(&layout)) {
+    // A runit or OpenRC service names its account in its script (#5125).
+    if let Some(user) = runit_host()
+        .and_then(|layout| super::runit::service_user(&layout))
+        .or_else(|| openrc_host().and_then(|layout| super::openrc::service_user(&layout)))
+    {
         if validate_service_username(&user).is_ok() {
             if let Some(account) = lookup_passwd_entry(&user) {
                 return Some(account);
             }
         }
     }
-    let sudo_user = std::env::var("SUDO_USER").ok();
+    let sudo_user = sudo_or_doas_user(|name| std::env::var(name).ok());
     let username =
         resolve_system_service_username(Path::new(SYSTEM_SERVICE_PATH), sudo_user.as_deref())?;
     lookup_passwd_entry(&username)
@@ -2182,7 +2207,7 @@ pub(crate) fn system_service_user_account() -> Option<(u32, u32, std::path::Path
 /// means reporting a node as off while it runs.
 ///
 /// It cannot see variables the service manager itself passes on (systemd's
-/// `DefaultEnvironment=`, runsvdir's environment), another view of the file
+/// `DefaultEnvironment=`, runsvdir's environment, `/etc/rc.conf`), another view of the file
 /// system (`RootDirectory=`), nor into a wrapper that is itself named `freenet`.
 #[cfg(target_os = "linux")]
 pub(super) fn system_service_node() -> Result<SystemNode> {
@@ -2194,6 +2219,10 @@ pub(super) fn system_service_node() -> Result<SystemNode> {
         let user = super::runit::service_user(&layout)
             .with_context(|| format!("could not find the service account in {}", run.display()))?;
         return system_node_from_run_script(&user, &script, lookup_node_account);
+    }
+    if let Some(layout) = openrc_host() {
+        super::openrc::require_runnable(&layout)?;
+        return system_node_from_openrc(&layout, Path::new(OPENRC_CONF_D), lookup_node_account);
     }
     // systemd's own view of the service: it includes drop-ins (`systemctl edit
     // freenet`, which docs/client-api-exposure.md recommends) and is what the
@@ -2366,6 +2395,55 @@ fn system_node_from_run_script(
     Ok(node)
 }
 
+/// Settings OpenRC sources before the init script; an `export` there reaches
+/// the node.
+#[cfg(target_os = "linux")]
+const OPENRC_CONF_D: &str = "/etc/conf.d/freenet";
+
+/// [`system_service_node`] from the OpenRC init and supervisor scripts.
+#[cfg(target_os = "linux")]
+fn system_node_from_openrc(
+    layout: &super::openrc::OpenrcLayout,
+    conf_d: &Path,
+    lookup: impl FnOnce(&str) -> Option<(u32, u32, std::path::PathBuf)>,
+) -> Result<SystemNode> {
+    let read = |path: &Path| {
+        std::fs::read_to_string(path).with_context(|| format!("could not read {}", path.display()))
+    };
+    let supervisor = read(&layout.supervisor_script)?;
+    let init = read(&layout.init_script)?;
+    let user = super::openrc::service_user(layout).with_context(|| {
+        format!(
+            "could not find the service account in {}",
+            layout.supervisor_script.display()
+        )
+    })?;
+    // OpenRC runs the node as the init script's account, so with another one
+    // there the marker would go to the wrong user.
+    let account = format!("command_user='{user}'");
+    if !init.lines().any(|line| line.trim() == account) {
+        anyhow::bail!(
+            "{} and {} name different service accounts",
+            layout.init_script.display(),
+            layout.supervisor_script.display()
+        );
+    }
+    let mut node = system_node_for(&user, lookup)?;
+    let Some((binary, home)) = super::openrc::node_command(&supervisor) else {
+        node.moved_by = Some("possibly an edit to the supervisor script".into());
+        return Ok(node);
+    };
+    node.home = home;
+    node.moved_by = if !super::openrc::init_script_unedited(layout, &init, &user) {
+        Some("possibly an edit to the init script".into())
+    } else if conf_d.exists() {
+        Some(format!("possibly in {}", conf_d.display()))
+    } else {
+        wrapper(&binary).map(|path| format!("possibly in {path}, which the supervisor script runs"))
+    };
+    Ok(node)
+}
+
 #[cfg(target_os = "linux")]
 fn system_node_for(
     user: &str,
@@ -2406,11 +2484,7 @@ impl UninstallTarget {
             self.system_account
                 .as_ref()
                 .map(|(_, _, home)| home.as_path()),
-            || {
-                std::env::var("SUDO_USER")
-                    .ok()
-                    .map(|u| home_dir_for_user(&u))
-            },
+            || sudo_or_doas_user(|name| std::env::var(name).ok()).map(|u| home_dir_for_user(&u)),
         )
     }
 }
@@ -2473,6 +2547,9 @@ pub(super) fn service_status(system: bool) -> Result<()> {
     if let Some(layout) = runit_host() {
         return super::runit::status(&layout);
     }
+    if let Some(layout) = openrc_host() {
+        return super::openrc::status(&layout);
+    }
     let system_mode = use_system_mode(system);
     let status = systemctl(system_mode, &["status", "freenet"])?;
     std::process::exit(status.code().unwrap_or(1));
@@ -2482,6 +2559,12 @@ pub(super) fn service_status(system: bool) -> Result<()> {
 pub(super) fn start_service(system: bool) -> Result<()> {
     if let Some(layout) = runit_host() {
         super::runit::start(&layout)?;
+        println!("Freenet service started.");
+        println!("Open http://127.0.0.1:7509/ in your browser to view your Freenet dashboard.");
+        return Ok(());
+    }
+    if let Some(layout) = openrc_host() {
+        super::openrc::start(&layout)?;
         println!("Freenet service started.");
         println!("Open http://127.0.0.1:7509/ in your browser to view your Freenet dashboard.");
         return Ok(());
@@ -2497,6 +2580,11 @@ pub(super) fn start_service(system: bool) -> Result<()> {
 pub(super) fn stop_service(system: bool) -> Result<()> {
     if let Some(layout) = runit_host() {
         super::runit::stop(&layout)?;
+        println!("Freenet service stopped.");
+        return Ok(());
+    }
+    if let Some(layout) = openrc_host() {
+        super::openrc::stop(&layout)?;
         println!("Freenet service stopped.");
         return Ok(());
     }
@@ -2523,6 +2611,9 @@ pub(super) fn restart_service_quiet(system: bool) -> Result<()> {
     if let Some(layout) = runit_host() {
         return super::runit::restart(&layout);
     }
+    if let Some(layout) = openrc_host() {
+        return super::openrc::restart(&layout);
+    }
     let system_mode = use_system_mode(system);
     systemctl_with_hint(system_mode, &["restart", "freenet"], "restart service")?;
     Ok(())
@@ -2546,10 +2637,10 @@ pub(super) fn service_logs(error_only: bool) -> Result<()> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     #[test]
-    fn system_mode_from_counts_only_an_installed_runit_service() {
-        // The runit service is always system-wide (#5125)...
+    fn system_mode_from_counts_only_an_installed_non_systemd_service() {
+        // A runit or OpenRC service is always system-wide (#5125)...
         assert!(super::system_mode_from(false, true, false, false));
-        // ...but a runit host without it keeps the per-user default, so a
+        // ...but such a host without one keeps the per-user default, so a
         // hand-run node's uninstall still unregisters the user's handler.
         assert!(!super::system_mode_from(false, false, false, false));
         // The systemd rules are unchanged.
@@ -2790,6 +2881,77 @@ mod tests {
             let node = system_node_from_show(&shown, passwd).unwrap();
             assert_eq!(node.moved_by, None, "{lines}");
         }
+    }
+
+    #[test]
+    fn invoking_username_prefers_the_user_behind_sudo_or_doas() {
+        let user = |vars: &[(&str, &str)]| {
+            super::invoking_username(|name| {
+                let (_, value) = vars.iter().find(|(var, _)| *var == name)?;
+                Some(value.to_string())
+            })
+        };
+        let root = ("USER", "root");
+        assert_eq!(user(&[root, ("SUDO_USER", "al")]).as_deref(), Some("al"));
+        assert_eq!(user(&[root, ("DOAS_USER", "al")]).as_deref(), Some("al"));
+        assert_eq!(user(&[("LOGNAME", "al")]).as_deref(), Some("al"));
+        assert_eq!(user(&[]), None);
+    }
+
+    #[test]
+    fn system_node_from_openrc_uses_its_home_and_notices_edits() {
+        use super::super::openrc;
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["run/openrc", "etc/init.d", "etc/freenet", "etc/conf.d"] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        let layout = openrc::host_layout(root.path()).unwrap();
+        let conf_d = root.path().join("etc/conf.d/freenet");
+        // A home that differs from passwd's proves the script's is used.
+        let sup = openrc::installed_supervisor_script(
+            Path::new("/home/alice/.local/bin/freenet"),
+            "alice",
+            Path::new("/srv/o'l d"),
+        );
+        let init = openrc::generate_init_script(
+            &layout.supervisor_script,
+            "alice",
+            openrc::STATE_DIR,
+            openrc::LOG_DIR,
+        );
+        let node = |sup: &str, init: &str| {
+            std::fs::write(&layout.supervisor_script, sup).unwrap();
+            std::fs::write(&layout.init_script, init).unwrap();
+            super::system_node_from_openrc(&layout, &conf_d, passwd)
+        };
+        let plain = node(&sup, &init).unwrap();
+        assert_eq!(plain.home, Path::new("/srv/o'l d"));
+        assert_eq!(plain.moved_by, None);
+        // Comments move nothing.
+        assert_eq!(node(&format!("{sup}# hi\n"), &init).unwrap().moved_by, None);
+
+        for (sup, init) in [
+            (
+                sup.replace(" network ", " network --config-dir /x "),
+                init.clone(),
+            ),
+            (
+                sup.replace("cd / || :", "export CONFIG_DIR=/x"),
+                init.clone(),
+            ),
+            (sup.replace("/bin/freenet'", "/bin/run-node'"), init.clone()),
+            (sup.clone(), format!("{init}export CONFIG_DIR=/x\n")),
+        ] {
+            assert!(node(&sup, &init).unwrap().moved_by.is_some());
+        }
+        // Another account in the init script: refuse, rather than mark the
+        // wrong user's directory.
+        let other = init.replace("command_user='alice'", "command_user='bob'");
+        assert_ne!(other, init);
+        assert!(node(&sup, &other).is_err());
+
+        std::fs::write(&conf_d, "export CONFIG_DIR=/x\n").unwrap();
+        assert!(node(&sup, &init).unwrap().moved_by.is_some());
     }
 
     #[test]

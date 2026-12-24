@@ -797,11 +797,11 @@ fn sanitize_report(report: &mut DiagnosticReport, homes: &[String], logins: &[St
 }
 
 /// The login names this process runs under, from the environment
-/// (`USER`, `USERNAME`, `LOGNAME`, and `SUDO_USER` for a report run under
-/// sudo). The profile folder can differ from the login (`bob.CORP`, a
+/// (`USER`, `USERNAME`, `LOGNAME`, and `SUDO_USER` or `DOAS_USER` for a report
+/// run under sudo or doas). The profile folder can differ from the login (`bob.CORP`, a
 /// Microsoft account's `bobsm`), so the home alone does not name the user.
 fn login_names() -> Vec<String> {
-    ["USER", "USERNAME", "LOGNAME", "SUDO_USER"]
+    ["USER", "USERNAME", "LOGNAME", "SUDO_USER", "DOAS_USER"]
         .iter()
         .filter_map(|var| std::env::var(var).ok())
         .filter(|name| !name.is_empty())
