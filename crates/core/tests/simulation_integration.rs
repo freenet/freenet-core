@@ -15212,11 +15212,12 @@ enum NewerSide {
 #[derive(Debug)]
 struct UpdateBeforeLinkRun {
     versions: Vec<Option<u64>>,
-    /// The unlinked host completed a subscribe of its own, after the update
-    /// when there was one.
-    linked_after_update: bool,
-    /// Nodes the unlinked host and the bridge had ring connections to at the end.
-    unlinked_neighbours: Vec<usize>,
+    /// The unlinked host's own subscribe succeeded, after the update when there
+    /// was one. It does not show that the two groups are linked.
+    subscribed_onward_after_update: bool,
+    /// The node that answered that subscribe directly, 0 for the gateway.
+    answered_by: Option<usize>,
+    /// Nodes the bridge had ring connections to at the end.
     bridge_neighbours: Vec<usize>,
 }
 
@@ -15230,13 +15231,20 @@ const LINK_BRIDGE: usize = 8;
 /// [`test_subscribe_through_stranded_host_reroots_it_promptly`]: nodes 1..=4
 /// sit on the key (4 is the subscribed reader), node 6 is the unlinked host,
 /// node 7 subscribes through it, and node 8 is node 6's closer neighbour.
-/// Partitions keep node 6 off the key's hosts and node 7 off every other peer
-/// but node 6. With `old_copy_on_bridge`, node 8 also holds an old copy nobody
-/// subscribed to, as a PUT passing through leaves behind.
+/// Partitions keep node 6 off nodes 1..=4 and node 7 off every other numbered
+/// node but node 6. With `old_copy_on_bridge`, node 8 also holds an old copy.
 ///
-/// The run ends 45 s after the last operation: below the ~5 min anti-entropy
-/// heartbeat and the ~6 min subscription renewal, so neither can be what
-/// carried the state across.
+/// The seeded copies have no subscription, like one a passing PUT leaves behind,
+/// but unlike that one they are NOT announced to neighbours until something
+/// subscribes through them. That stands in for two hosts that connect only after
+/// the update: had node 6's copy been announced to a connected host of the key,
+/// that host would have sent it the update directly. So a fix that relies on the
+/// first announcement arriving after the update can pass here and still miss the
+/// live case.
+///
+/// The run ends 45 s after the last operation, and the setup is checked to be
+/// short, so it is over before the first ~5 min anti-entropy heartbeat and the
+/// ~6 min subscription renewal. Neither can be what carried the state across.
 fn run_update_before_link(
     name: &'static str,
     seed: u64,
@@ -15287,9 +15295,9 @@ fn run_update_before_link(
             Partition::new(group(&[LINK_SUBSCRIBER]), group(&[5, LINK_BRIDGE, 9])).permanent(0),
         )
         .build();
+    let addrs: Vec<SocketAddr> = (1..=locations.len()).map(addr).collect();
     let (updater, unlinked) = (addr(UPDATER), addr(LINK_UNLINKED));
     sim.with_fault_injection(faults);
-    sim.enable_seeded_host_advertisements();
     sim.with_controlled_op_interval(Duration::from_secs(3));
     sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
     sim.wait_for_links_before_ops(
@@ -15362,6 +15370,15 @@ fn run_update_before_link(
         .as_ref()
         .expect("the link barrier ran")
         .assert_formed();
+    let setup = result.link_wait.as_ref().unwrap().waited
+        + result
+            .join_convergence
+            .expect("the join barrier ran")
+            .waited;
+    assert!(
+        setup < Duration::from_secs(120),
+        "precondition: the run must end before the first heartbeat: setup took {setup:?}"
+    );
 
     // Log order, not timestamps: did the unlinked host's own subscribe succeed,
     // and after the update?
@@ -15373,16 +15390,32 @@ fn run_update_before_link(
             // `UpdateEvent` is private, so match the client request by name.
             && format!("{:?}", l.kind).starts_with("Update(Request")
     });
-    let linked_at = logs.iter().position(|l| {
+    let subscribed_at = logs.iter().position(|l| {
         l.peer_id.socket_addr() == unlinked
             && about_key(&l.kind)
             && l.kind.subscribe_outcome() == Some(true)
     });
-    let linked_after_update = match (newer, updated_at, linked_at) {
+    let subscribed_onward_after_update = match (newer, updated_at, subscribed_at) {
         (NewerSide::UnlinkedHost, _, linked) => linked.is_some(),
         (_, Some(updated), Some(linked)) => updated < linked,
         _ => false,
     };
+
+    // The last `Subscribed` sent to the unlinked host before that success.
+    let to_unlinked = format!("{unlinked} ");
+    let answered_by = subscribed_at.and_then(|end| {
+        logs[..end].iter().rev().find_map(|l| {
+            let event = format!("{:?}", l.kind);
+            let to = event
+                .strip_prefix("Subscribe(ResponseSent")?
+                .split_once("to: ")?
+                .1;
+            to.split_once('@')?.1.starts_with(&to_unlinked).then(|| {
+                let from = l.peer_id.socket_addr();
+                addrs.iter().position(|a| *a == from).map_or(0, |i| i + 1)
+            })
+        })
+    });
 
     let versions = std::iter::once(None)
         .chain((1..=locations.len()).map(|n| {
@@ -15393,23 +15426,21 @@ fn run_update_before_link(
                 .map(|s| u64::from_le_bytes(s.as_ref()[..8].try_into().unwrap()))
         }))
         .collect();
-    let neighbours = |of: usize| {
-        (1..=locations.len())
-            .filter(|n| result.node_is_connected_to(&label(of), &label(*n)))
-            .collect()
-    };
     UpdateBeforeLinkRun {
         versions,
-        linked_after_update,
-        unlinked_neighbours: neighbours(LINK_UNLINKED),
-        bridge_neighbours: neighbours(LINK_BRIDGE),
+        subscribed_onward_after_update,
+        answered_by,
+        bridge_neighbours: (1..=locations.len())
+            .filter(|n| result.node_is_connected_to(&label(LINK_BRIDGE), &label(*n)))
+            .collect(),
     }
 }
 
 /// When linking the unlinked host makes a NEW host (node 8 or 9, which held
 /// nothing), the newer state crosses at once, whichever side has it: the new host
 /// fetches one side's copy and announces itself, and that exchange syncs the
-/// other side.
+/// other side. The seeds are ones where the subscribe takes that path; on others
+/// it goes straight to an existing host and hits the first gap below.
 #[test_log::test]
 fn test_update_before_link_crosses_when_the_link_makes_a_new_host() {
     for (name, seed, newer) in [
@@ -15423,24 +15454,30 @@ fn test_update_before_link_crosses_when_the_link_makes_a_new_host() {
     ] {
         let run = run_update_before_link(name, seed, newer, false);
         assert!(
-            run.linked_after_update,
-            "precondition: the link must form after the update: {newer:?} {run:?}"
+            run.subscribed_onward_after_update,
+            "precondition: the unlinked host must subscribe after the update: {newer:?} {run:?}"
+        );
+        assert!(
+            run.answered_by
+                .is_some_and(|n| [LINK_BRIDGE, 9].contains(&n) && run.versions[n].is_some()),
+            "precondition: a node that held nothing must answer and become a host:              {newer:?} {run:?}"
         );
         for node in [LINK_READER, LINK_SUBSCRIBER] {
             assert_eq!(
                 run.versions[node],
                 Some(42),
-                "node {node} must get the newer state within 45 s of the link: {newer:?} {run:?}"
+                "node {node} must get the newer state within 45 s: {newer:?} {run:?}"
             );
         }
     }
 }
 
 /// The unlinked host subscribes straight to a peer that ALREADY hosts a newer
-/// state. That peer answers `Subscribed` from its own copy, but neither side
-/// compares states, and the peer's hosting-overlap sync skips a copy that is not
-/// subscribed itself. So the subscriber keeps the old state until a later update
-/// or the ~5 min interest heartbeat.
+/// state. That peer answers `Subscribed` from its own copy without comparing
+/// states, and its hosting-overlap sync skips a contract it neither receives
+/// updates for nor serves downstream. So the subscriber keeps the old state until
+/// a later update or the ~5 min interest heartbeat. See
+/// [`run_update_before_link`] for how the seeded copy differs from a live one.
 // Ignored: known gap, #6841. The fix changes what a SUBSCRIBE does, which needs
 // a maintainer decision. Remove the attribute with the fix.
 #[ignore = "known gap: a subscribe to a host with newer state does not bring that state, #6841"]
@@ -15448,14 +15485,13 @@ fn test_update_before_link_crosses_when_the_link_makes_a_new_host() {
 fn test_subscribe_to_a_host_with_newer_state_brings_that_state() {
     let run = run_update_before_link("link-newer-host", 0x1520_0010, NewerSide::KeyHosts, false);
     assert!(
-        run.linked_after_update,
+        run.subscribed_onward_after_update,
         "precondition: the subscribe must succeed after the update: {run:?}"
     );
     assert!(
-        run.unlinked_neighbours
-            .iter()
-            .any(|n| *n <= 5 && run.versions[*n] == Some(42)),
-        "precondition: a neighbour of the unlinked host holds the newer state: {run:?}"
+        run.answered_by
+            .is_some_and(|n| (1..=5).contains(&n) && run.versions[n] == Some(42)),
+        "precondition: a host with the newer state must answer the subscribe: {run:?}"
     );
     assert_eq!(
         run.versions[LINK_SUBSCRIBER],
@@ -15475,23 +15511,32 @@ fn test_subscribe_to_a_host_with_newer_state_brings_that_state() {
 #[ignore = "known gap: an old copy with no closer neighbour ends the subscribe, #6841"]
 #[test_log::test]
 fn test_old_copy_with_no_closer_neighbour_does_not_end_the_subscribe() {
+    let mut apart = Vec::new();
     for (name, newer) in [
         ("link-old-bridge-a", NewerSide::KeyHosts),
         ("link-old-bridge-b", NewerSide::UnlinkedHost),
     ] {
         let run = run_update_before_link(name, 0x1520_0001, newer, true);
         assert!(
-            run.bridge_neighbours.iter().all(|n| *n > 5) && run.bridge_neighbours.contains(&9),
-            "precondition: node 9 is the bridge's only way on: {newer:?} {run:?}"
+            run.subscribed_onward_after_update,
+            "precondition: the unlinked host must subscribe after the update: {newer:?} {run:?}"
         );
-        for node in [LINK_READER, LINK_SUBSCRIBER] {
-            assert_eq!(
-                run.versions[node],
-                Some(42),
-                "node {node} must get the newer state: {newer:?} {run:?}"
-            );
+        if [LINK_READER, LINK_SUBSCRIBER].map(|n| run.versions[n]) == [Some(42); 2] {
+            continue;
         }
+        // Only a failure has to be this gap: a fix may give the bridge new links.
+        assert!(
+            run.answered_by == Some(LINK_BRIDGE)
+                && run.bridge_neighbours.iter().all(|n| *n > 5)
+                && run.bridge_neighbours.contains(&9),
+            "precondition: the bridge must answer, with node 9 its only numbered way on:              {newer:?} {run:?}"
+        );
+        apart.push((newer, run));
     }
+    assert!(
+        apart.is_empty(),
+        "the reader and the subscriber must both get the newer state: {apart:#?}"
+    );
 }
 
 /// §5d(b) recovery, the positive case (#5846): a far holder with real demand
