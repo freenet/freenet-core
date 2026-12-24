@@ -358,7 +358,9 @@ Request state that lives only in the HTTP handlers under
 `crates/core/src/server/client_api/` (the native app grant requests in
 `app_grants.rs`, and the delegate permission prompts in
 `contract/user_input.rs` they mirror) and `crates/core/src/server/custom_domains/`
-(its DNS caches and certificate budget, which only HTTP requests drive) may read
+(its DNS caches and certificate budget, which only HTTP requests drive), and the
+WebSocket connection state in `crates/core/src/client_events/websocket.rs` and
+`chunk_reassembly.rs`, may read
 `tokio::time::Instant` directly instead of `TimeSource`. The simulation harness does not drive these routes,
 and tokio's clock is what their tests pause and advance
 (`#[tokio::test(start_paused = true)]`, `tokio::time::advance`), so they stay

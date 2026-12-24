@@ -2778,6 +2778,20 @@ mod tests {
                     "{label} with {pool_size} workers: caches {caches} + hosting {hosting} \
                      + QUIC transport {transport} must stay within 75% of {limit}"
                 );
+                // Short-lived, so outside the 75%, but a node full of client
+                // uploads must still have room to run.
+                #[cfg(feature = "websocket")]
+                {
+                    let uploads =
+                        crate::client_events::chunk_reassembly::chunk_reassembly_budget_for(
+                            limit as usize,
+                        ) as u64;
+                    assert!(
+                        caches + hosting + transport + uploads <= limit / 8 * 7,
+                        "{label} with {pool_size} workers: unfinished chunked requests \
+                         ({uploads}) must leave an eighth of {limit} free"
+                    );
+                }
             }
         }
     }
