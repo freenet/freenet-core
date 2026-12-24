@@ -334,13 +334,25 @@ with `no-store` is not remembered by browsers, so it can be undone. If the
 site block refuses some paths before proxying, repeat those conditions in the
 matcher, since `redir` runs before `handle` and `reverse_proxy`.
 
-Two effects to expect:
+Check both halves afterwards. Use GET, because the rule ignores the HEAD
+request that `curl -I` sends:
+
+- `curl -s -o /dev/null -D - https://try.freenet.org/` must answer `302` with
+  a `Location` on the new hostname.
+- `curl -s -o /dev/null -D - https://try.freenet.org/v1/hosted/handoff` must
+  still answer `200`.
+
+Effects to expect:
 
 - The Account menu on the old hostname can no longer be reached by an ordinary
-  visit, so neither can "Copy key" there. The old key itself stays in the
-  browser's storage for that origin.
-- A browser that already has different keys on the two hostnames uses the one
-  on the new hostname.
+  visit, so neither can "Copy key" there. A user whose one handoff attempt
+  failed, or who already had a different key on the new hostname, can then no
+  longer recover the old identity on their own. The old key stays in the
+  browser's storage for the old origin, so lifting the redirect makes "Copy
+  key" available again.
+- Reloading a tab still open on the old hostname moves it to the new one. That
+  includes the reload after "Restore from key" or "New ID": if the new
+  hostname already has a key, that key is used instead.
 
 ### Limits
 
