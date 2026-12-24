@@ -272,7 +272,8 @@ How it works:
   fresh identity on the new origin. In that case, and when a user already
   had a key on the new origin, the old identity can still be recovered with
   "Copy key" on the old origin and "Restore" in the Account menu on the new
-  one.
+  one, for as long as the old origin still shows its pages (see "Redirecting
+  the old hostname" below).
 
 **Only list origins you control.** The key unlocks every app's data for that
 user. Never list a custom domain owned by someone else, and never derive the
@@ -304,6 +305,42 @@ gives each new visitor a fresh identity, once, with no retry:
 Step 2 turns on the receiving side too, for anyone already visiting a
 receiving origin, which is why the proxy change comes first. If the `curl`
 check fails, remove the two settings again until the proxy is fixed.
+
+#### Redirecting the old hostname
+
+Once the handoff works, the source host can send page visits to the new
+hostname. Redirect only top-level page loads. The handoff page must keep
+answering on the source host, because the new hostname reads the old key
+through it, and tabs already open there still need their WebSockets, assets,
+`/permission/*`, `/v1/hosted/*` and app iframes (`__sandbox`). For Caddy, inside
+the site block that serves both names:
+
+```caddyfile
+@old_name_page {
+    host try.freenet.org
+    method GET
+    path / /v1/contract/web/* /v2/contract/web/*
+    not path /v1/contract/web/*/assets/* /v2/contract/web/*/assets/*
+    not vars_regexp {http.request.uri.query} (^|&)__sandbox
+    expression `header({'Sec-Fetch-Dest': 'document'}) || (!header({'Sec-Fetch-Dest': '*'}) && path_regexp('^/(v[12]/contract/web/[^/]+/)?$'))`
+}
+header @old_name_page Cache-Control no-store
+redir @old_name_page https://web.freenet.org{uri} 302
+```
+
+Browsers mark a page load with `Sec-Fetch-Dest: document`. For a client that
+sends no such header, only `/` and an app's root page are redirected. A `302`
+with `no-store` is not remembered by browsers, so it can be undone. If the
+site block refuses some paths before proxying, repeat those conditions in the
+matcher, since `redir` runs before `handle` and `reverse_proxy`.
+
+Two effects to expect:
+
+- The Account menu on the old hostname can no longer be reached by an ordinary
+  visit, so neither can "Copy key" there. The old key itself stays in the
+  browser's storage for that origin.
+- A browser that already has different keys on the two hostnames uses the one
+  on the new hostname.
 
 ### Limits
 
