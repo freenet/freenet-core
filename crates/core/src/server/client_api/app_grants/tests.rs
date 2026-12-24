@@ -2400,9 +2400,14 @@ async fn extension_with_host_permissions_collects_its_grant_by_post() {
     let token = json(&body)["token"].as_str().unwrap().to_string();
     assert_eq!(caps.native_grant_count().unwrap(), 1);
 
-    // A lost answer can be collected again, by either method.
+    // A lost answer can be collected again, by either method. A body is
+    // ignored, whatever it holds.
+    let mut with_body = ext_post_poll_req(&request_id, CHROME);
+    with_body.headers_mut().remove("content-length");
+    *with_body.body_mut() = Body::from("not json");
     for req in [
         ext_post_poll_req(&request_id, CHROME),
+        with_body,
         ext_poll_req(&request_id, CHROME),
     ] {
         let (_, _, body) = send_cors(&r, req).await;

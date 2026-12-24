@@ -28,8 +28,8 @@
 //!
 //! # Browser extensions (#6861)
 //!
-//! A browser extension cannot use the native routes: a browser always sends
-//! `Origin` (and `Sec-Fetch-*`) on its requests, and cannot set an
+//! A browser extension cannot use the native routes: a browser sends
+//! `Sec-Fetch-*` (and usually `Origin`) on its requests, and cannot set an
 //! `Authorization` header on a WebSocket. It uses a parallel pair of routes
 //! instead, `POST /v1/app-grants/extension-request` and
 //! `POST /v1/app-grants/extension-request/<request_id>`, with the same request
@@ -37,13 +37,13 @@
 //! request whose `Origin` is exactly one extension's origin
 //! (`chrome-extension://<id>` or `moz-extension://<uuid>`, see
 //! `is_extension_origin`), and answer CORS preflights and responses for that
-//! origin alone. The grant records that
-//! origin; the approval page shows it next to the app, and the Apps and
-//! permissions page lists and revokes it like a native grant. Both kinds share
-//! [`MAX_NATIVE_GRANTS`] and the pending-request and poll caps, and one
-//! extension origin may have at most [`MAX_PENDING_PER_ORIGIN`] requests
-//! waiting for the user and [`MAX_POLLS_PER_ORIGIN`] polls open, so one
-//! extension the user never approved cannot take every slot.
+//! origin alone. The grant records that origin; the approval page shows it
+//! next to the app, and the Apps and permissions page lists and revokes it
+//! like a native grant. Both kinds share [`MAX_NATIVE_GRANTS`] and the
+//! pending-request and poll caps, and one extension origin may have at most
+//! [`MAX_PENDING_PER_ORIGIN`] requests waiting for the user and
+//! [`MAX_POLLS_PER_ORIGIN`] polls open, so one extension the user never
+//! approved cannot take every slot.
 //!
 //! An extension should poll with an empty POST. The poll route also answers
 //! GET, in the same way, but Chromium leaves `Origin` off a GET from an

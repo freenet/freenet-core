@@ -254,10 +254,11 @@ same user, which can open and answer the approval page itself.
 
 ## Browser extension grants
 
-A browser extension cannot use the native routes: the browser sends `Origin`
-and `Sec-Fetch-*` on its requests and cannot set an `Authorization` header on a
-WebSocket. It asks for a grant on `POST /v1/app-grants/extension-request` and
-polls `POST /v1/app-grants/extension-request/<id>`, with an empty body, instead
+A browser extension cannot use the native routes: the browser sends
+`Sec-Fetch-*` and usually `Origin` on its requests and cannot set an
+`Authorization` header on a WebSocket. It asks for a grant on
+`POST /v1/app-grants/extension-request` and polls
+`POST /v1/app-grants/extension-request/<id>`, with an empty body, instead
 (#6861). These two routes have the same loopback, `Host`, forwarding-header and
 hosted-node refusals as the native ones, but require an `Origin` that is
 exactly one extension's origin (`chrome-extension://<32-letter id>` or
@@ -272,7 +273,8 @@ Poll with POST, not GET. The node answers a GET poll the same way, but Chrome
 and other Chromium browsers leave `Origin` off a GET from an extension that has
 `host_permissions` for the node, so the node refuses it with 403 (#6938). They
 send `Origin` on a POST, even an empty one. Nodes up to 0.2.181 accept only GET
-on this route and answer a POST poll with 405.
+on this route and answer a POST poll with 405; an extension that supports them
+can fall back to GET then, which works wherever the browser sends `Origin`.
 
 The extension should open the approval page with `tabs.create`. Firefox reports
 that as a cross-site load (#6910), so for a request an extension made, the page
