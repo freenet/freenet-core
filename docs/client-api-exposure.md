@@ -272,9 +272,13 @@ as native grants.
 Poll with POST, not GET. The node answers a GET poll the same way, but Chrome
 and other Chromium browsers leave `Origin` off a GET from an extension that has
 `host_permissions` for the node, so the node refuses it with 403 (#6938). They
-send `Origin` on a POST, even an empty one. Nodes up to 0.2.181 accept only GET
-on this route and answer a POST poll with 405; an extension that supports them
-can fall back to GET then, which works wherever the browser sends `Origin`.
+send `Origin` on a POST, even an empty one.
+
+Nodes 0.2.180 and 0.2.181 accept only GET on this route. They answer a POST
+poll with a 405 that has no CORS headers, so an extension without host access
+sees `fetch` fail with a network error, not a 405. An extension that supports
+those nodes should try GET after either one; that works wherever the browser
+sends `Origin` on a GET.
 
 The extension should open the approval page with `tabs.create`. Firefox reports
 that as a cross-site load (#6910), so for a request an extension made, the page
