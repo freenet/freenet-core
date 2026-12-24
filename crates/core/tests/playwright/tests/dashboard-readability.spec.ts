@@ -26,8 +26,8 @@ const THEMES = ["light", "dark"] as const;
 type Reading = { what: string; ratio: number };
 
 /// Contrast of every visible text element under `root`, as painted: each
-/// ancestor's background and opacity is composited in order. Disabled controls
-/// are left out, as WCAG 1.4.3 does.
+/// ancestor's background, `brightness()` and opacity is composited in order.
+/// Disabled controls are left out, as WCAG 1.4.3 does.
 async function contrastReadings(page: Page, root: string): Promise<Reading[]> {
   return page.evaluate((rootSel) => {
     type Rgb = [number, number, number];
@@ -64,7 +64,10 @@ async function contrastReadings(page: Page, root: string): Promise<Reading[]> {
         }
         const style = getComputedStyle(chain[i]);
         const [bg, alpha] = parse(style.backgroundColor);
-        const inner = paint(i + 1, mix(backdrop, bg, alpha), withText);
+        const light = Number(/brightness\(([\d.]+)\)/.exec(style.filter)?.[1] ?? 1);
+        const inner = paint(i + 1, mix(backdrop, bg, alpha), withText).map((v) =>
+          Math.min(255, v * light),
+        ) as Rgb;
         return mix(backdrop, inner, Number(style.opacity));
       };
       const a = luminance(paint(0, [255, 255, 255], true));
@@ -99,6 +102,20 @@ async function expectReadable(page: Page, root: string, atLeast: number) {
       .map((r) => `${r.ratio.toFixed(2)}:1 ${r.what}`),
     `text under 4.5:1 in ${root}`,
   ).toEqual([]);
+}
+
+/// The same check with the pointer on each button under `root` in turn, which is
+/// when it is read most closely: a hover style can change the colours.
+async function expectReadableOnHover(page: Page, root: string) {
+  const buttons = await page.locator(`${root} button`).all();
+  expect(buttons.length, `no buttons under ${root}`).toBeGreaterThan(0);
+  for (const button of buttons) {
+    await button.hover();
+    await page.evaluate(() =>
+      Promise.all(document.getAnimations().map((a) => a.finished)),
+    );
+    await expectReadable(page, root, 2);
+  }
 }
 
 /// Visible buttons under 24x24 px.
@@ -204,14 +221,64 @@ test.describe("readable text", () => {
           .replace('<details class="tech">', '<details class="tech" open>'),
       );
       await expectReadable(page, "#prompt", 10);
-      // The pointer is on a button when it is read most closely.
-      for (const button of await page.locator(".btn").all()) {
-        await button.hover();
-        await page.evaluate(() =>
-          Promise.all(document.getAnimations().map((a) => a.finished)),
-        );
-        await expectReadable(page, "#prompt .buttons", 2);
-      }
+      await expectReadableOnHover(page, "#prompt .buttons");
+    });
+
+    test(`the prompt shown over an app reaches 4.5:1 in the ${theme} theme`, async ({
+      page,
+    }) => {
+      // Stand in for the node's permission socket, so the shell builds a real
+      // card without a delegate asking for one.
+      let push: ((frame: string) => void) | null = null;
+      await page.routeWebSocket(/\/permission\/events\/ws/, (ws) => {
+        push = (frame) => ws.send(frame);
+      });
+      const reconciled = page.waitForResponse(/\/permission\/pending$/);
+      await page.emulateMedia({ colorScheme: theme });
+      await page.goto(shellUrl!);
+      await expect.poll(() => push !== null).toBe(true);
+      // The shell hides cards the node does not list, so let that finish first.
+      await (await reconciled).finished();
+      push!(
+        JSON.stringify({
+          event: "prompt_added",
+          data: {
+            nonce: "0".repeat(32),
+            author: "delegate",
+            message: "Playwright test prompt",
+            labels: ["Allow", "Deny"],
+            delegate_key: "test-delegate-key",
+            caller: { kind: "none", hash: null },
+          },
+        }),
+      );
+      const buttons = "#__freenet_perm_overlay .fn-btns";
+      await expect(page.locator(`${buttons} button.primary`)).toBeVisible();
+      await expectReadable(page, buttons, 2);
+      await expectReadableOnHover(page, buttons);
+    });
+
+    // Rendered from the template: the page needs a program asking for access.
+    test(`program approval text reaches 4.5:1 in the ${theme} theme`, async ({
+      page,
+    }) => {
+      const template = readFileSync(
+        join(
+          __dirname,
+          "../../../src/server/client_api/app_grants/assets/approve.html",
+        ),
+        "utf8",
+      );
+      await page.emulateMedia({ colorScheme: theme });
+      await page.setContent(
+        template
+          .replace(/<script[\s\S]*<\/script>/, "")
+          // The page's script enables Allow after a short delay.
+          .replace('id="allow" disabled', 'id="allow"'),
+      );
+      await expect(page.locator("button.allow")).toBeEnabled();
+      await expectReadable(page, ".card", 7);
+      await expectReadableOnHover(page, ".card .buttons");
     });
   }
 });
@@ -246,17 +313,25 @@ test.describe("buttons", () => {
 // sit just above widths where the row once ran out of room again.
 test("the phone header fits two rows and labels both ids", async ({ page }) => {
   await openHome(page);
-  for (const width of [500, 390, 360, 344, 320]) {
-    for (const update of [false, true]) {
-      const at = `at ${width} px${update ? " with an update offered" : ""}`;
+  // The second is what the page puts there when the node stops answering.
+  const uptimes = ["Up 123d 23h", "Not responding"];
+  const states = uptimes.flatMap((uptime) =>
+    [false, true].map((update) => ({ uptime, update })),
+  );
+  for (const width of [500, 390, 360, 344, 321, 320]) {
+    for (const { uptime, update } of states) {
+      const at = `at ${width} px with "${uptime}"${update ? " and an update offered" : ""}`;
       await page.setViewportSize({ width, height: 844 });
-      await page.evaluate((offerUpdate) => {
-        document.querySelector(".uptime")!.textContent = "Up 123d 23h";
+      await page.evaluate(({ uptime, update: offerUpdate }) => {
+        document.querySelector(".uptime")!.textContent = uptime;
         document.getElementById("version-badge")!.textContent = "v0.2.180";
         const badge = document.getElementById("update-badge")!;
         badge.textContent = "Update: v0.2.181";
         badge.hidden = !offerUpdate;
-      }, update);
+      }, { uptime, update });
+      if (!update) {
+        await expect(page.locator(".uptime"), `uptime ${at}`).toBeVisible();
+      }
       // Rows: visible header items whose vertical extents do not overlap.
       const rows = await page.evaluate(() => {
         const boxes = [...document.querySelectorAll("header *")]

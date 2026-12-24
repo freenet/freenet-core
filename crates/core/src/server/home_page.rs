@@ -6611,6 +6611,23 @@ mod tests {
         );
     }
 
+    /// The dashboard's text does not use em-dashes. `cards.rs` is checked whole,
+    /// comments included, so no card has to be rendered in every state.
+    #[test]
+    fn cards_have_no_em_dashes() {
+        let src = include_str!("home_page/cards.rs");
+        assert!(src.contains("fn build_peers_card"), "wrong file");
+        let found: Vec<_> = (1..)
+            .zip(src.lines())
+            .filter(|(_, line)| {
+                ["\u{2014}", "&mdash;", "&#8212;", "&#x2014;", "\\u{2014}"]
+                    .iter()
+                    .any(|dash| line.contains(dash))
+            })
+            .collect();
+        assert!(found.is_empty(), "em-dashes in cards.rs: {found:#?}");
+    }
+
     #[test]
     fn ban_list_card_hides_capacity_note_when_zero() {
         // Common case: no capacity pressure → no clutter.
