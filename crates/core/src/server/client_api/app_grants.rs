@@ -28,21 +28,29 @@
 //!
 //! # Browser extensions (#6861)
 //!
-//! A browser extension cannot use the native routes: a browser always sends
-//! `Origin` (and `Sec-Fetch-*`) on its requests, and cannot set an
+//! A browser extension cannot use the native routes: a browser sends
+//! `Sec-Fetch-*` (and usually `Origin`) on its requests, and cannot set an
 //! `Authorization` header on a WebSocket. It uses a parallel pair of routes
 //! instead, `POST /v1/app-grants/extension-request` and
-//! `GET /v1/app-grants/extension-request/<request_id>`, with the same body,
-//! answers and approval page as the native ones. They accept only a request
-//! whose `Origin` is exactly one extension's origin (`chrome-extension://<id>`
-//! or `moz-extension://<uuid>`, see `is_extension_origin`), and answer CORS
-//! preflights and responses for that origin alone. The grant records that
-//! origin; the approval page shows it next to the app, and the Apps and
-//! permissions page lists and revokes it like a native grant. Both kinds share
-//! [`MAX_NATIVE_GRANTS`] and the pending-request and poll caps, and one
-//! extension origin may have at most [`MAX_PENDING_PER_ORIGIN`] requests
-//! waiting for the user and [`MAX_POLLS_PER_ORIGIN`] polls open, so one
-//! extension the user never approved cannot take every slot.
+//! `POST /v1/app-grants/extension-request/<request_id>`, with the same request
+//! body, answers and approval page as the native ones. They accept only a
+//! request whose `Origin` is exactly one extension's origin
+//! (`chrome-extension://<id>` or `moz-extension://<uuid>`, see
+//! `is_extension_origin`), and answer CORS preflights and responses for that
+//! origin alone. The grant records that origin; the approval page shows it
+//! next to the app, and the Apps and permissions page lists and revokes it
+//! like a native grant. Both kinds share [`MAX_NATIVE_GRANTS`] and the
+//! pending-request and poll caps, and one extension origin may have at most
+//! [`MAX_PENDING_PER_ORIGIN`] requests waiting for the user and
+//! [`MAX_POLLS_PER_ORIGIN`] polls open, so one extension the user never
+//! approved cannot take every slot.
+//!
+//! An extension should poll with an empty POST. The poll route also answers
+//! GET, in the same way, but Chromium leaves `Origin` off a GET from an
+//! extension that has `host_permissions` for the node, so that poll is refused
+//! (#6938). It does send `Origin` on a POST. A GET without `Origin` is not let
+//! through on the strength of its `request_id`, so that every request on these
+//! routes says which extension sent it.
 //!
 //! The extension should open `approve_url` as a new top-level tab
 //! (`chrome.tabs.create` / `browser.tabs.create`). Chromium reports that as a
@@ -698,7 +706,10 @@ pub(super) fn routes() -> Router {
         )
         .route(
             ROUTE_EXT_POLL,
+            // POST for Chromium extensions, whose GET may carry no `Origin`
+            // (#6938). The gate and the answers are the same for both.
             get(poll_extension_request)
+                .post(poll_extension_request)
                 .options(extension_preflight)
                 .layer(refused()),
         )
@@ -1307,8 +1318,9 @@ async fn poll_request(
     poll(&state, &request_id, None).await
 }
 
-/// `GET /v1/app-grants/extension-request/<request_id>`: [`poll_request`] for
-/// a browser extension (#6861). Sees only requests made from the same origin.
+/// `POST` or `GET /v1/app-grants/extension-request/<request_id>`:
+/// [`poll_request`] for a browser extension (#6861). Sees only requests made
+/// from the same origin. A body is ignored.
 async fn poll_extension_request(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Extension(state): Extension<AppGrantState>,
