@@ -1355,6 +1355,10 @@ p:last-child {
   .header-title {
     font-size: 0.9rem;
   }
+  /* Room for "Not responding", which is wider than any uptime, at 320 px. */
+  .header-right {
+    gap: 0.3rem;
+  }
   .header-scope {
     font-size: 0.65rem;
     padding: 0.1rem 0.35rem;

@@ -2917,7 +2917,7 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     'justify-content:center;padding:20px;overflow:auto;' +
     'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;}' +
     '#__freenet_perm_overlay .fn-card{--bg:#0f1419;--fg:#e6e8eb;--card:#1a2028;' +
-    '--accent:#3b82f6;--border:#2d3748;--warn:#f59e0b;--muted:#9ca3af;' +
+    '--accent:#2563eb;--border:#2d3748;--warn:#f59e0b;--muted:#9ca3af;' +
     'background:var(--card);color:var(--fg);border:1px solid var(--border);' +
     'border-radius:14px;padding:28px;max-width:520px;width:100%;margin:12px 0;' +
     'box-shadow:0 12px 40px rgba(0,0,0,0.5);box-sizing:border-box;}' +

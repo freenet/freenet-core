@@ -14,13 +14,13 @@ use crate::transport::bandwidth_history::RateSample;
 /// on rather than rounding across it.
 fn answered_share(ok: u32, total: u32) -> String {
     // Defence in depth. The only caller gates on `total >= MIN_SAMPLE`, so
-    // zero cannot reach here today — but without this the `ok == total` arm
+    // zero cannot reach here today, but without this the `ok == total` arm
     // below would answer "100%" for nothing at all, which is the worst
     // possible wrong answer from a panel whose entire purpose is not
     // overstating success. A future caller that forgets the guard should get
     // an honest dash, not a perfect score.
     if total == 0 {
-        return "—".to_string();
+        return "-".to_string();
     }
     if ok == total {
         return "100%".to_string();
@@ -30,7 +30,7 @@ fn answered_share(ok: u32, total: u32) -> String {
     }
     // Inspect what would ACTUALLY be displayed rather than reasoning about
     // where the boundary falls. Comparing against 99.5 / 0.5 by hand gets the
-    // exact-half case wrong — 1 of 200 is precisely 0.5%, and Rust's `{:.0}`
+    // exact-half case wrong: 1 of 200 is precisely 0.5%, and Rust's `{:.0}`
     // rounds half to even, so it renders "0" while a hand-written `pct < 0.5`
     // does not catch it. Formatting first removes the second guess.
     let pct = (ok as f64 / total as f64) * 100.0;
@@ -85,7 +85,7 @@ fn build_get_success_line(snap: &network_status::NetworkStatusSnapshot) -> Strin
     // low. Two reasons it has to be visible rather than a tooltip.
     //
     // First, an unanswered GET is frequently the NETWORK failing to route,
-    // not this node failing to serve — dead-ends dominate the not-found mode
+    // not this node failing to serve: dead-ends dominate the not-found mode
     // today. A bare "GET success 1%" invites the operator to conclude their
     // own node is broken and report it, which is a support burden built out
     // of our own phrasing.
@@ -96,7 +96,7 @@ fn build_get_success_line(snap: &network_status::NetworkStatusSnapshot) -> Strin
     // and it says "not by itself" rather than "not your fault", because on a
     // node with no connections it genuinely is this node.
     // Plain text, not a <span>. An earlier draft wrapped this in
-    // `class="gsr-caveat"`, which no stylesheet rule ever matched — a dead
+    // `class="gsr-caveat"`, which no stylesheet rule ever matched. A dead
     // class name reads as if it carries styling and invites someone to
     // "restore" formatting that never existed. The wrapping <p> is styled.
     let caveat = "Unanswered includes requests the network could not route, so a low share does not by itself mean this node is faulty.";
@@ -167,12 +167,12 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
             .to_string();
     };
 
-    // Health banner — the primary "everything looks good" indicator
+    // Health banner: the primary "everything looks good" indicator
     let health_banner = match snap.health {
         network_status::HealthLevel::Healthy => {
             // Deliberately NOT a verdict. This used to read "Node is healthy",
             // with a tick, on the strength of four connectivity inputs that
-            // say nothing about whether the node can actually serve reads —
+            // say nothing about whether the node can actually serve reads:
             // four live v0.2.128 peers displayed it while answering between
             // 1.3% and 89% of their GETs (#5370).
             //
@@ -850,7 +850,7 @@ pub(super) fn build_transfer_card_for(
         return String::new();
     };
     // Always show the card once the node has been up for more than a few
-    // seconds — initial connection flapping shouldn't make the panel
+    // seconds: initial connection flapping shouldn't make the panel
     // appear/disappear rhythmically during auto-refresh.
     if snap.bytes_uploaded == 0 && snap.bytes_downloaded == 0 && snap.elapsed_secs < 10 {
         return String::new();
@@ -911,7 +911,7 @@ pub(super) fn build_transfer_card_for(
     // Only render the average when something actually completed.
     // `avg_transfer_time_ms` is a sentinel 0 when `transfers_completed == 0`
     // (metrics.rs guards the division), so an all-failures window would
-    // otherwise render "0 ok / 3 fail (0.000s avg)" — presenting the sentinel
+    // otherwise render "0 ok / 3 fail (0.000s avg)", presenting the sentinel
     // as a measured timing. That window became reachable when #4827 gave
     // `transfers_failed` a writer: before that the counter was structurally 0,
     // so this row only ever rendered with >=1 completion and the avg was always
@@ -1434,16 +1434,16 @@ pub fn build_peers_card(snap: &Option<network_status::NetworkStatusSnapshot>) ->
         let loc = p
             .location
             .map(|l| format!("{:.4}", l))
-            .unwrap_or_else(|| "—".to_string());
+            .unwrap_or_else(|| "-".to_string());
         let sent = if p.bytes_sent > 0 {
             format_bytes(p.bytes_sent)
         } else {
-            "—".to_string()
+            "-".to_string()
         };
         let recv = if p.bytes_received > 0 {
             format_bytes(p.bytes_received)
         } else {
-            "—".to_string()
+            "-".to_string()
         };
         rows.push_str(&format!(
             r#"<tr class="peer-row" onclick="window.location='/peer/{addr_enc}'"><td data-sort="{addr_enc}"><code>{addr}</code></td><td data-sort="{loc_sort}">{loc}</td><td data-sort="{ptype}">{ptype}</td><td data-sort="{bytes_sent}">{sent}</td><td data-sort="{bytes_recv}">{recv}</td><td data-sort="{conn_secs}">{connected}</td></tr>"#,
@@ -1482,7 +1482,7 @@ pub fn build_peers_card(snap: &Option<network_status::NetworkStatusSnapshot>) ->
 
 /// Filter + collapse controls for a long table.
 ///
-/// The peers and subscribed-contracts tables are unbounded — a production
+/// The peers and subscribed-contracts tables are unbounded: a production
 /// gateway rendered 210 peer rows, 70% of an 11,780px page, with no way to
 /// locate one row. The rows are still all rendered (truncating server-side
 /// would make the filter lie about what it searched); `dashboard.js`
@@ -1514,7 +1514,7 @@ fn table_filter_controls(table_id: &str, label: &str) -> String {
 ///
 /// Lines (Bezier curves through the interior) go YOU → peer (outer)
 /// and YOU → contract (inner). All curves originate from or terminate
-/// at YOU — a node only sees its own traffic, so anything else would
+/// at YOU: a node only sees its own traffic, so anything else would
 /// be fabricated.
 ///
 /// Falls back to outer-ring-only rendering when no governance
@@ -1655,7 +1655,7 @@ pub fn build_ring_svg(
     // flagged will get a brighter overlay drawn on top below.
     //
     // This addresses the "inner ring looks broken" finding from the
-    // UI feedback doc — operators saw the CONTRACTS wordmark with
+    // UI feedback doc: operators saw the CONTRACTS wordmark with
     // no dots beneath it and assumed the renderer was unfinished.
     for c in hosted_contracts {
         let loc = hash_to_loc(&c.instance_id);
@@ -1694,7 +1694,7 @@ pub fn build_ring_svg(
         }
     }
 
-    // === YOU marker — drawn last so it sits above everything ===
+    // === YOU marker, drawn last so it sits above everything ===
     if let Some(own_loc) = own_location {
         let (ox, oy) = loc_to_xy(own_loc, r_outer);
         write!(
@@ -1889,7 +1889,7 @@ impl LimitAxis {
 /// rework, and left the table sorted by a column it did not display (#4830).
 /// `recency_seq` is the ordering input the cache actually sorts these rows by.
 ///
-/// Hidden when the node hosts nothing (a fresh/idle node) — the budget still
+/// Hidden when the node hosts nothing (a fresh/idle node): the budget still
 /// exists but there's nothing to retain, so the panel would just be noise.
 pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
     let Some(snap) = snap else {
@@ -1905,7 +1905,7 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
     // is a state the operator most needs to see accurately; clamping rendered
     // "150 B / 100 B (100%)", which contradicts its own numerator and hides
     // how far over the node is. (Found when the binding strip below started
-    // reporting the true figure and the two disagreed — the clamp here
+    // reporting the true figure and the two disagreed: the clamp here
     // predates this change.)
     let used_pct = h.used_bytes as f64 / budget as f64 * 100.0;
     let headroom = h.budget_bytes.saturating_sub(h.used_bytes);
@@ -1915,7 +1915,7 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
     // saying which one binds. On a real low-RAM peer that is not academic: a
     // measured framework node sat at 34% of its state-byte budget, 1% of its
     // disk budget, and 99.2% of its then contract-slot ceiling (since #5647 the
-    // contract-memory ceiling) — the one number
+    // contract-memory ceiling), the one number
     // that mattered, rendered in the same muted grey as the two that had room
     // to spare.
     //
@@ -2007,7 +2007,7 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
     //
     // The closest axis is always shown. Any OTHER axis that is in a warning
     // state is shown as well: a cache axis renders neutral however full it is,
-    // so a full contract-memory ceiling would otherwise outrank — and hide — a disk at
+    // so a full contract-memory ceiling would otherwise outrank, and hide, a disk at
     // 95%, which is the one axis here where nearly-full is a real problem.
     axes.sort_by(|a, b| b.utilisation.total_cmp(&a.utilisation));
     let binding: String = axes
@@ -2029,7 +2029,7 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
     // Deliberately NOT coloured. This used to go red whenever it was non-zero,
     // as "the miscalibration alarm (#4338)". But it is a lifetime counter that
     // increments for any evicted contract read twice or more over its whole
-    // residency, however long ago — so on a node running at its ceiling it is
+    // residency, however long ago. So on a node running at its ceiling it is
     // non-zero after a while and stays that way, which made the tile
     // permanently red on a healthy peer. The signal `HostingCacheStats`
     // documents is a rising RATE against budget evictions, and a bare count
@@ -2037,25 +2037,25 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
     let recently_read_value = h.evictions_of_recently_read_total.to_string();
 
     // Per-contract table, bounded. Rows arrive from the cache already sorted
-    // ascending by `(recency_seq, key)` — so `recency_seq` is the column that
+    // ascending by `(recency_seq, key)`, so `recency_seq` is the column that
     // explains each row's position, and it is the one shown. `keep_score` and
     // `predicted_demand` are the DEMOTED telemetry-only estimator: eviction
     // reads neither, so rendering them here as though they ranked anything
     // described a mechanism that was retired by the subscriber-primary rework
-    // (#4830). They are gone from this projection entirely — they survive only
+    // (#4830). They are gone from this projection entirely: they survive only
     // on the cache-side `HostedContract`, where they still drive the
     // Greedy-Dual `eviction_floor` ratchet.
     //
     // Caveat the footer states rather than hides: the cache-side sort is only
     // the ordering WITHIN the zero-subscriber tier. `victim_order` ranks
     // local-subscription count and downstream-subscriber count above recency,
-    // and those counts are computed transiently during the sweep — the cache
+    // and those counts are computed transiently during the sweep. The cache
     // cannot see them, so they are not available to render.
     //
     // The "next to evict" badge marks the first EVICTION-ELIGIBLE row. A
     // contract still in use (a local client / downstream subscriber) is ordered
-    // LAST by the sweep — shed only as a last resort when nothing with fewer
-    // subscribers is eligible — so it is not the common-case next victim.
+    // LAST by the sweep (shed only as a last resort when nothing with fewer
+    // subscribers is eligible), so it is not the common-case next victim.
     // `is_eviction_eligible` reflects that (not in use; there is no longer a
     // `min_ttl` age gate). When nothing is currently eligible (every hosted
     // contract is in use), no row is badged.
@@ -2092,7 +2092,7 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
         };
         // A contract pinned by a local client or downstream subscriber is
         // ordered LAST by the real sweep, but the cache-side sort this table
-        // shows cannot see subscriber counts — so a pinned, never-read contract
+        // shows cannot see subscriber counts, so a pinned, never-read contract
         // lands at the top reading "never", looking exactly like the most
         // evictable row. Mark it, or the ordering caveat in the footer is the
         // only thing standing between the operator and the wrong conclusion.
@@ -2343,7 +2343,7 @@ pub fn build_ban_list_card(snap: &Option<network_status::NetworkStatusSnapshot>)
     // that the bounded list (MAX_BANNED_CONTRACTS) is overflowing.
     let capacity_note = if b.capacity_rejected_total > 0 {
         format!(
-            r#"<p class="empty" style="margin: 0 0.9rem 0.6rem; font-size: 0.82rem; color: var(--danger, #c0392b);">{n} ban{s} rejected — list at capacity.</p>"#,
+            r#"<p class="empty" style="margin: 0 0.9rem 0.6rem; font-size: 0.82rem; color: var(--danger, #c0392b);">{n} ban{s} rejected: list at capacity.</p>"#,
             n = b.capacity_rejected_total,
             s = if b.capacity_rejected_total == 1 {
                 ""
@@ -2360,7 +2360,7 @@ pub fn build_ban_list_card(snap: &Option<network_status::NetworkStatusSnapshot>)
         for e in &b.entries {
             let reason_txt = match e.reason {
                 // The MAD auto-ban path is dormant (governance default-Off,
-                // being replaced by demand-driven eviction — #4296/#4642), so
+                // being replaced by demand-driven eviction, #4296/#4642), so
                 // in practice only the operator path produces live entries.
                 network_status::BanReasonSnapshot::AutoMad => "auto (legacy governance, dormant)",
                 network_status::BanReasonSnapshot::Operator => "operator",
@@ -2429,11 +2429,11 @@ pub fn build_contracts_card(snap: &Option<network_status::NetworkStatusSnapshot>
         let last_update = c
             .last_updated_secs
             .map(format_ago)
-            .unwrap_or_else(|| "—".to_string());
+            .unwrap_or_else(|| "-".to_string());
         let last_update_sort = c.last_updated_secs.unwrap_or(u64::MAX);
         // Freshness / demand cell (replaces the retired MAD-governance
         // column). `is_receiving_updates` is the REAL per-contract freshness
-        // signal — only an active subscription keeps the cached state current
+        // signal: only an active subscription keeps the cached state current
         // (is_hosting is NOT a freshness signal, PR #3699). `in_use` shows
         // whether real demand (a local client or a downstream subscriber)
         // pins the contract, vs. a network-only subscription with no reader.

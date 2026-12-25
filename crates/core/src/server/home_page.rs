@@ -2976,7 +2976,7 @@ mod tests {
         }];
         let html = build_peers_card(&Some(snap));
         assert!(
-            html.contains("data-sort=\"\">—"),
+            html.contains("data-sort=\"\">-<"),
             "peer row with unknown location must emit empty data-sort, got: {html}"
         );
     }
@@ -3044,7 +3044,7 @@ mod tests {
     fn contracts_table_never_updated_sorts_last() {
         // Contracts that have never been updated (last_updated_secs = None)
         // should sink to the bottom in ascending order — represented as
-        // u64::MAX in the data-sort attribute. If we emitted "—" or 0,
+        // u64::MAX in the data-sort attribute. If we emitted "-" or 0,
         // the row would jump to the top and look "freshest".
         use crate::node::network_status::ContractSnapshot;
         let mut snap = base_snapshot();
@@ -3070,7 +3070,7 @@ mod tests {
             },
         ];
         let html = build_contracts_card(&Some(snap));
-        let sentinel = format!("data-sort=\"{}\">—", u64::MAX);
+        let sentinel = format!("data-sort=\"{}\">-<", u64::MAX);
         assert!(
             html.contains(&sentinel),
             "never-updated contract must emit data-sort=\"{}\" so it sorts last in ascending order, got: {html}",
@@ -6661,6 +6661,23 @@ mod tests {
             html.contains("list at capacity"),
             "capacity note must explain the cause — got:\n{html}"
         );
+    }
+
+    /// The dashboard's text does not use em-dashes. `cards.rs` is checked whole,
+    /// comments included, so no card has to be rendered in every state.
+    #[test]
+    fn cards_have_no_em_dashes() {
+        let src = include_str!("home_page/cards.rs");
+        assert!(src.contains("fn build_peers_card"), "wrong file");
+        let found: Vec<_> = (1..)
+            .zip(src.lines())
+            .filter(|(_, line)| {
+                ["\u{2014}", "&mdash;", "&#8212;", "&#x2014;", "\\u{2014}"]
+                    .iter()
+                    .any(|dash| line.contains(dash))
+            })
+            .collect();
+        assert!(found.is_empty(), "em-dashes in cards.rs: {found:#?}");
     }
 
     #[test]
