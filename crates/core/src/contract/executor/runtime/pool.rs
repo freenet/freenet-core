@@ -3689,4 +3689,162 @@ mod tests {
 
         drop(task_monitor);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runtime_pool_forwards_upsert_broadcast_policy() {
+        use crate::contract::executor::{ContractExecutor, UpsertBroadcastPolicy};
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+        use either::Either;
+
+        let config_args = ConfigArgs {
+            id: Some("pool-upsert-broadcast-policy".to_string()),
+            mode: Some(OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let config = node_config.config.clone();
+        let (mut notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = Arc::new(
+            OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        let mut pool = RuntimePool::new(
+            config,
+            op_manager.clone(),
+            NonZeroUsize::new(2).expect("nonzero pool size"),
+        )
+        .await
+        .expect("build RuntimePool");
+
+        let load_with_param = |tag: u8| async move {
+            tokio::task::spawn_blocking(move || {
+                crate::test_utils::load_contract(
+                    "test-contract-update-validates-off",
+                    Parameters::from(vec![tag]),
+                )
+            })
+            .await
+            .expect("join contract load")
+            .expect("load fixture contract")
+        };
+
+        let c_direct_suppress = load_with_param(1).await;
+        let k_direct_suppress = c_direct_suppress.key();
+        let c_direct_always = load_with_param(2).await;
+        let k_direct_always = c_direct_always.key();
+        let c_defer_suppress = load_with_param(3).await;
+        let k_defer_suppress = c_defer_suppress.key();
+        let c_defer_always = load_with_param(4).await;
+        let k_defer_always = c_defer_always.key();
+
+        let count_broadcasts = |rx: &mut crate::node::EventLoopNotificationsReceiver,
+                                target: ContractKey| {
+            let mut n = 0usize;
+            while let Ok(ev) = rx.notifications_receiver.try_recv() {
+                if let Either::Right(crate::message::NodeEvent::BroadcastStateChange {
+                    key, ..
+                }) = ev
+                {
+                    if key == target {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+
+        // 1. Direct upsert_contract_state_with_policy(SuppressFreshInstall)
+        pool.upsert_contract_state_with_policy(
+            k_direct_suppress,
+            Either::Left(WrappedState::new(vec![1u8; 4])),
+            RelatedContracts::default(),
+            Some(c_direct_suppress),
+            UpsertBroadcastPolicy::SuppressFreshInstall,
+        )
+        .await
+        .expect("direct suppress upsert");
+        assert_eq!(count_broadcasts(&mut notification_rx, k_direct_suppress), 0);
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(k_direct_suppress.id())
+                .get(Ev::SuppressedFreshInstallBroadcast),
+            1
+        );
+
+        // 2. Direct upsert_contract_state_with_policy(Always)
+        pool.upsert_contract_state_with_policy(
+            k_direct_always,
+            Either::Left(WrappedState::new(vec![2u8; 4])),
+            RelatedContracts::default(),
+            Some(c_direct_always),
+            UpsertBroadcastPolicy::Always,
+        )
+        .await
+        .expect("direct always upsert");
+        assert_eq!(count_broadcasts(&mut notification_rx, k_direct_always), 1);
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(k_direct_always.id())
+                .get(Ev::SuppressedFreshInstallBroadcast),
+            0
+        );
+
+        // 3. Deferrable upsert_contract_state_deferrable_with_policy(SuppressFreshInstall)
+        pool.upsert_contract_state_deferrable_with_policy(
+            k_defer_suppress,
+            Either::Left(WrappedState::new(vec![3u8; 4])),
+            RelatedContracts::default(),
+            Some(c_defer_suppress),
+            UpsertBroadcastPolicy::SuppressFreshInstall,
+        )
+        .await
+        .expect("deferrable suppress upsert");
+        assert_eq!(count_broadcasts(&mut notification_rx, k_defer_suppress), 0);
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(k_defer_suppress.id())
+                .get(Ev::SuppressedFreshInstallBroadcast),
+            1
+        );
+
+        // 4. Deferrable upsert_contract_state_deferrable_with_policy(Always)
+        pool.upsert_contract_state_deferrable_with_policy(
+            k_defer_always,
+            Either::Left(WrappedState::new(vec![4u8; 4])),
+            RelatedContracts::default(),
+            Some(c_defer_always),
+            UpsertBroadcastPolicy::Always,
+        )
+        .await
+        .expect("deferrable always upsert");
+        assert_eq!(count_broadcasts(&mut notification_rx, k_defer_always), 1);
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(k_defer_always.id())
+                .get(Ev::SuppressedFreshInstallBroadcast),
+            0
+        );
+
+        drop(task_monitor);
+    }
 }

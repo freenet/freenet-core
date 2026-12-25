@@ -2849,21 +2849,20 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         contract: &ContractKey,
         peer: &PeerKey,
         ours: &[u8],
-    ) -> Option<crate::operations::update::propagation_stats::PropagationEvent> {
-        use crate::operations::update::propagation_stats::PropagationEvent;
+    ) -> bool {
         let their_summary = {
-            let entry = self.interested_peers.get(contract)?;
-            let summary = entry.get(peer)?.summary()?;
+            let Some(entry) = self.interested_peers.get(contract) else {
+                return false;
+            };
+            let Some(summary) = entry.get(peer).and_then(|i| i.summary()) else {
+                return false;
+            };
             if summary.as_ref() == ours {
-                return Some(PropagationEvent::SkipSummaryEqual);
+                return true;
             }
             summary.clone()
         };
-        if self.cached_staleness_verdict(contract, their_summary.as_ref(), ours) == Some(false) {
-            Some(PropagationEvent::SkipCachedConverged)
-        } else {
-            None
-        }
+        self.cached_staleness_verdict(contract, their_summary.as_ref(), ours) == Some(false)
     }
 
     /// Whether we hold a cached summary for `peer` on `contract`, WITHOUT

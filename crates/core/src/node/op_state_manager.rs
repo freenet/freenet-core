@@ -2183,18 +2183,31 @@ impl OpManager {
     /// re-broadcast, retry, re-emit, or earlier leg). On a brand-new mutation
     /// whose summary has not yet been computed, this misses cleanly and returns
     /// `None` so callers fall back conservatively without invoking WASM.
+    ///
+    /// Event-loop bounds:
+    /// - Refuses states larger than `ASYNC_HASH_OFFLOAD_THRESHOLD` so hashing
+    ///   never stalls the caller.
+    /// - Hashes `state` BEFORE acquiring the shared summary-cache mutex, and
+    ///   compares hashes under the lock so misses never clone a summary.
+    /// - Refuses cached summaries larger than `ASYNC_HASH_OFFLOAD_THRESHOLD`
+    ///   so an oversized summary is never cloned under the mutex.
     pub(crate) fn cached_summary_for_state(
         &self,
         key: &ContractKey,
         state: &WrappedState,
     ) -> Option<freenet_stdlib::prelude::StateSummary<'static>> {
+        let limit = crate::operations::update::stream_offer::ASYNC_HASH_OFFLOAD_THRESHOLD;
+        if state.as_ref().len() > limit {
+            return None;
+        }
         let cache = self.summary_cache.get()?;
-        let (cached_hash, summary) = {
-            let guard = crate::contract::executor::lock_fast_path_cache(cache);
-            let (hash, summary) = guard.peek(key)?;
-            (*hash, summary.clone())
-        };
-        (cached_hash == crate::wasm_runtime::state_hash(state)).then_some(summary)
+        let hash = crate::wasm_runtime::state_hash(state);
+        let guard = crate::contract::executor::lock_fast_path_cache(cache);
+        let (cached_hash, summary) = guard.peek(key)?;
+        if *cached_hash != hash || summary.as_ref().len() > limit {
+            return None;
+        }
+        Some(summary.clone())
     }
 
     /// Record the on-disk `contracts/` directory owned by `RuntimePool` so

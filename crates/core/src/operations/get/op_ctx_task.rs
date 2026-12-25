@@ -28141,4 +28141,150 @@ mod not_found_backoff_driver_tests {
             "a repair GET still searches while the key is backed off"
         );
     }
+
+    /// Both the inline (`GetMsg::Response`) and streaming (`GetMsg::ResponseStreaming`)
+    /// sub-op GET paths must thread `PutOrigin::UpdateAutoFetch` all the way to
+    /// `ContractHandlerEvent::PutQuery.origin` so UPDATE auto-fetch recovery still
+    /// broadcasts recovered state to downstream subscribers.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn sub_op_get_threads_update_auto_fetch_origin_inline_and_streaming() {
+        use crate::contract::PutOrigin;
+        use crate::operations::route_attempt::driver_test_support::{
+            Answer, Step, put_origins, serve_attempts,
+        };
+        use crate::transport::peer_connection::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
+
+        // 1. Inline path (`Terminal::InlineFound`)
+        let inline_label = "subop-autofetch-inline";
+        let (op_inline, rx_inline, peers_inline, _guards_inline, _store_inline) =
+            op_manager_with_peers_and_store(inline_label, 1).await;
+        let c_inline = crate::operations::test_utils::make_test_contract(&[101u8; 8]);
+        let k_inline = c_inline.key();
+        let c_inline_clone = c_inline.clone();
+        let hop_inline = peers_inline[0].clone();
+        serve_attempts(
+            op_inline.clone(),
+            rx_inline,
+            crate::message::TransactionType::Get,
+            move |_, msg, _| {
+                if let NetMessage::V1(NetMessageV1::Get(GetMsg::Request { id, .. })) = msg {
+                    return Step {
+                        hop: Some(hop_inline.clone()),
+                        answer: Answer::Reply(NetMessage::from(GetMsg::Response {
+                            id: *id,
+                            instance_id: *k_inline.id(),
+                            result: GetMsgResult::Found {
+                                key: k_inline,
+                                value: StoreResponse {
+                                    state: Some(WrappedState::new(vec![11u8; 32])),
+                                    contract: Some(c_inline_clone.clone()),
+                                },
+                            },
+                            hop_count: 1,
+                        })),
+                    };
+                }
+                Step {
+                    hop: None,
+                    answer: Answer::DropWaiter,
+                }
+            },
+        );
+        let outcome_inline = drive_sub_op_get(
+            &op_inline,
+            Transaction::new::<GetMsg>(),
+            *k_inline.id(),
+            true,
+            Some(peers_inline[0].clone()),
+            false,
+            crate::ring::DemandOrigin::RepairSubOp,
+            PutOrigin::UpdateAutoFetch,
+        )
+        .await;
+        assert!(
+            matches!(outcome_inline, SubOpGetOutcome::Found(_)),
+            "inline auto-fetch sub-op GET must succeed, got {outcome_inline:?}"
+        );
+        assert_eq!(
+            put_origins(inline_label),
+            vec![PutOrigin::UpdateAutoFetch],
+            "inline sub-op GET must forward PutOrigin::UpdateAutoFetch to PutQuery"
+        );
+
+        // 2. Streaming path (`Terminal::Streaming` -> `assemble_and_cache_stream`)
+        let stream_label = "subop-autofetch-stream";
+        let (op_stream, rx_stream, peers_stream, _guards_stream, _store_stream) =
+            op_manager_with_peers_and_store(stream_label, 1).await;
+        let c_stream = crate::operations::test_utils::make_test_contract(&[102u8; 8]);
+        let k_stream = c_stream.key();
+        let peer_addr = peers_stream[0].socket_addr().unwrap();
+        let payload = GetStreamingPayload {
+            key: k_stream,
+            value: StoreResponse {
+                state: Some(WrappedState::new(vec![22u8; 64])),
+                contract: Some(c_stream),
+            },
+        };
+        let bytes = bincode::serialize(&payload).expect("serialize GetStreamingPayload");
+        let sid = StreamId::next();
+        let handle = crate::transport::peer_connection::streaming::StreamHandle::new(
+            sid,
+            bytes.len() as u64,
+        );
+        for (idx, chunk) in bytes.chunks(FRAGMENT_PAYLOAD_SIZE).enumerate() {
+            handle
+                .push_fragment(idx as u32 + 1, bytes::Bytes::copy_from_slice(chunk))
+                .expect("push stream fragment");
+        }
+        op_stream
+            .orphan_stream_registry()
+            .register_test_orphan(peer_addr, sid, handle);
+
+        let hop_stream = peers_stream[0].clone();
+        let total_size = bytes.len() as u64;
+        serve_attempts(
+            op_stream.clone(),
+            rx_stream,
+            crate::message::TransactionType::Get,
+            move |_, msg, _| {
+                if let NetMessage::V1(NetMessageV1::Get(GetMsg::Request { id, .. })) = msg {
+                    return Step {
+                        hop: Some(hop_stream.clone()),
+                        answer: Answer::Reply(NetMessage::from(GetMsg::ResponseStreaming {
+                            id: *id,
+                            instance_id: *k_stream.id(),
+                            stream_id: sid,
+                            key: k_stream,
+                            total_size,
+                            includes_contract: true,
+                        })),
+                    };
+                }
+                Step {
+                    hop: None,
+                    answer: Answer::DropWaiter,
+                }
+            },
+        );
+        let outcome_stream = drive_sub_op_get(
+            &op_stream,
+            Transaction::new::<GetMsg>(),
+            *k_stream.id(),
+            true,
+            Some(peers_stream[0].clone()),
+            false,
+            crate::ring::DemandOrigin::RepairSubOp,
+            PutOrigin::UpdateAutoFetch,
+        )
+        .await;
+        assert!(
+            matches!(outcome_stream, SubOpGetOutcome::Found(_)),
+            "streaming auto-fetch sub-op GET must succeed, got {outcome_stream:?}"
+        );
+        assert_eq!(
+            put_origins(stream_label),
+            vec![PutOrigin::UpdateAutoFetch],
+            "streaming sub-op GET must forward PutOrigin::UpdateAutoFetch to PutQuery"
+        );
+    }
 }

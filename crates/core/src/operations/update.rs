@@ -5181,4 +5181,29 @@ mod broadcast_dedup_forget_tests {
         assert_eq!(cache.sweep_expired(t_later), super::DEDUP_MAX_CONTRACTS);
         assert_eq!(cache.len(), 0);
     }
+
+    #[test]
+    fn try_auto_fetch_contract_passes_update_auto_fetch_put_origin_pin() {
+        let src = include_str!("update.rs");
+        let start = src
+            .find("pub(crate) fn try_auto_fetch_contract(")
+            .expect("try_auto_fetch_contract");
+        let end = src[start..]
+            .find("pub(crate) fn try_auto_fetch_contract_for_originator(")
+            .map(|off| start + off)
+            .expect("try_auto_fetch_contract_for_originator after try_auto_fetch_contract");
+        let body = &src[start..end];
+        assert!(
+            body.contains("start_targeted_sub_op_get("),
+            "try_auto_fetch_contract must spawn start_targeted_sub_op_get"
+        );
+        assert!(
+            body.contains("PutOrigin::UpdateAutoFetch"),
+            "try_auto_fetch_contract must pass PutOrigin::UpdateAutoFetch so recovered              subscriptions still broadcast to downstream subscribers"
+        );
+        assert!(
+            !body.contains("PutOrigin::GetCacheWrite"),
+            "try_auto_fetch_contract must not pass PutOrigin::GetCacheWrite"
+        );
+    }
 }

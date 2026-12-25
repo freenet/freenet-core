@@ -1011,8 +1011,12 @@ where
                                          installed state; not emitting it twice"
                                     );
                                 } else {
-                                    let broadcast = broadcast_policy
-                                        == super::UpsertBroadcastPolicy::Always
+                                    let in_use = self
+                                        .op_manager
+                                        .as_ref()
+                                        .is_some_and(|op| op.ring.contract_in_use(&key));
+                                    let broadcast = in_use
+                                        || broadcast_policy == super::UpsertBroadcastPolicy::Always
                                         || incoming_full_state.as_ref().is_none_or(|inc| {
                                             installed_state.as_ref() != inc.as_ref()
                                         });
@@ -1585,7 +1589,7 @@ where
             // corrupted-state recoveries) ALWAYS emit `BroadcastStateChange`:
             // `SuppressFreshInstall` applies only to fresh initial installs so
             // downstream subscribers never stay stuck on stale state.
-            self.commit_state_update(&key, &params, &updated_state, true)
+            self.commit_state_update(&key, &params, &updated_state)
                 .await?;
             if trusted_stored && !recovery_performed {
                 // The new stored state came from an update the contract vouches
@@ -2699,7 +2703,6 @@ where
         key: &ContractKey,
         parameters: &Parameters<'_>,
         new_state: &WrappedState,
-        broadcast: bool,
     ) -> Result<(), ExecutorError> {
         let state_size = new_state.as_ref().len();
         if state_size > MAX_STATE_SIZE {
@@ -2766,7 +2769,7 @@ where
             "Contract state updated"
         );
 
-        self.finalize_state_commit(key, parameters, new_state, broadcast)
+        self.finalize_state_commit(key, parameters, new_state, true)
             .await;
 
         Ok(())
@@ -2831,9 +2834,10 @@ where
     ///
     /// Local fan-out legs (telemetry, WebSocket clients, subscribed delegates)
     /// always run on every successful state commit. Leg 4 (`BroadcastStateChange`)
-    /// is gated by `broadcast_network`, which is `false` only for
+    /// is gated by `broadcast`, which is `false` only for
     /// [`UpsertBroadcastPolicy::SuppressFreshInstall`] on a fresh initial install
-    /// whose committed bytes match the incoming payload.
+    /// whose committed bytes match the incoming payload and for which
+    /// `!ring.contract_in_use(key)`.
     pub(super) async fn finalize_state_commit(
         &mut self,
         key: &ContractKey,
@@ -2865,6 +2869,12 @@ where
         // 4. The network.
         if broadcast {
             self.broadcast_state_change(*key, new_state.clone()).await;
+        } else if let Some(op_manager) = &self.op_manager {
+            crate::operations::update::propagation_stats::record_propagation_event(
+                op_manager,
+                key.id(),
+                crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast,
+            );
         }
     }
 
@@ -3103,10 +3113,7 @@ where
                     };
 
                     if valid && new_state.as_ref() != installed_state.as_ref() {
-                        match self
-                            .commit_state_update(&key, params, &new_state, true)
-                            .await
-                        {
+                        match self.commit_state_update(&key, params, &new_state).await {
                             Ok(()) => {
                                 *installed_state = new_state;
                                 replay_committed = true;

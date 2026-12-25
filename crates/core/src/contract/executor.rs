@@ -1130,11 +1130,12 @@ pub(crate) enum UpsertBroadcastPolicy {
     Always,
     /// Suppress `BroadcastStateChange` only on a fresh initial install
     /// (`is_new_contract`) whose committed state is byte-identical to the
-    /// incoming full state (e.g. `PutOrigin::GetCacheWrite`, where the network
-    /// already holds that state and no local subscribers depended on this node
-    /// previously serving stale state). Overwrites, CRDT merges, and
-    /// corrupted-state recoveries on an already-hosted contract always
-    /// broadcast so downstream subscribers do not stay stuck on stale state.
+    /// incoming full state AND for which `!ring.contract_in_use(&key)` at
+    /// commit time (e.g. cold `PutOrigin::GetCacheWrite`, where the network
+    /// already holds that state and no local client or downstream peer is
+    /// subscribed to this node for the contract). Overwrites, CRDT merges,
+    /// corrupted-state recoveries, and installs for already-subscribed
+    /// contracts always broadcast so downstream subscribers do not stay stuck.
     SuppressFreshInstall,
 }
 

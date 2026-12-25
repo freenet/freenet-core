@@ -769,12 +769,25 @@ where
         if let Ok(ref upsert_result) = result {
             match upsert_result {
                 UpsertResult::Updated(state) => {
-                    let suppress = was_new_contract
+                    let in_use = self
+                        .op_manager
+                        .as_ref()
+                        .is_some_and(|op| op.ring.contract_in_use(&key));
+                    let suppress = !in_use
+                        && was_new_contract
                         && broadcast_policy == super::UpsertBroadcastPolicy::SuppressFreshInstall
                         && incoming_full_state
                             .as_ref()
                             .is_some_and(|inc| state.as_ref() == inc.as_ref());
-                    if !suppress {
+                    if suppress {
+                        if let Some(op_manager) = &self.op_manager {
+                            crate::operations::update::propagation_stats::record_propagation_event(
+                                op_manager,
+                                key.id(),
+                                crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast,
+                            );
+                        }
+                    } else {
                         self.broadcast_state_change(key, state).await;
                     }
                 }
