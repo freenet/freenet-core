@@ -242,21 +242,22 @@ identity-handoff-origins = ["https://web.freenet.org", "https://river.freenet.or
 
 (CLI: `--identity-handoff-source`, `--identity-handoff-origin` (repeatable);
 env `FREENET_IDENTITY_HANDOFF_SOURCE`, `FREENET_IDENTITY_HANDOFF_ORIGIN`.
-The environment variable takes one origin, like
+`FREENET_IDENTITY_HANDOFF_ORIGIN` takes one origin, like
 `FREENET_CUSTOM_DOMAIN_TARGET`; list several with the repeated flag or the
-config file.) Each value is `https://` plus a hostname and an
-optional port, with no path. An invalid value turns the feature off and
-is logged at `error!`.
+config file.) Each origin is `https://` plus a hostname and an optional port,
+with no path. An invalid one turns the feature off and is logged at `error!`.
 
 `identity-handoff-source` takes one origin, or several separated by commas in
 order of preference. An origin may be in both settings: it then receives from
 the other sources and never asks itself. In the example, `river.freenet.org`
 asks `web.freenet.org` and `try.freenet.org`, and `web.freenet.org` asks only
 `try.freenet.org`. A visitor with a different key on each gets the one from
-`web.freenet.org`, the first in the list. List every hostname on which visitors
-get their first key: one that is left out gives them a new, empty identity on
-the receiving origins. A source must be one of the node's own hosts, not a
-custom domain. Versions up to 0.2.181 accept only one source, and turn the
+`web.freenet.org`, the first in the list. List every one of the node's own
+hosts on which visitors get their first key: a visitor whose key is on one that
+is left out gets a new, empty identity on the receiving origins. A custom domain
+cannot be a source, because it never serves the handoff page, so a visitor who
+starts on `river.freenet.org` still gets a separate identity on
+`web.freenet.org`. Versions up to 0.2.181 accept only one source, and turn the
 handoff off if they are given more.
 
 How it works:
@@ -311,9 +312,12 @@ gives each new visitor a fresh identity, once, with no retry:
 2. Configure the node with `identity-handoff-source` and
    `identity-handoff-origins`, restart it, and check that the page of each
    source is served through the proxy:
-   `curl -sI https://try.freenet.org/v1/hosted/handoff` must answer `200`
+   `curl -sI https://web.freenet.org/v1/hosted/handoff` and
+   `curl -sI https://try.freenet.org/v1/hosted/handoff` must each answer `200`
    with a `Content-Security-Policy` header ending in
-   `frame-ancestors <receiving origins other than that source>`.
+   `frame-ancestors <receiving origins other than that source>`. A redirect is
+   a failure too: a host whose pages redirect elsewhere must still answer this
+   path itself.
 3. Only then send users to the receiving origins.
 
 Step 2 turns on the receiving side too, for anyone already visiting a
