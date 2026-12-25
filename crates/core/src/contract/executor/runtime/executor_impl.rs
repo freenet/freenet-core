@@ -1015,6 +1015,10 @@ where
                                         .op_manager
                                         .as_ref()
                                         .is_some_and(|op| op.ring.contract_in_use(&key));
+                                    // Defensive byte-identity guard: a queued replay that
+                                    // changes state sets `replay_committed` and takes the
+                                    // branch above, but checking here ensures we never
+                                    // suppress a fresh install whose bytes differ from input.
                                     let broadcast = in_use
                                         || broadcast_policy == super::UpsertBroadcastPolicy::Always
                                         || incoming_full_state.as_ref().is_none_or(|inc| {

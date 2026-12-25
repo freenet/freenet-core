@@ -4340,6 +4340,9 @@ pub(crate) fn start_targeted_sub_op_get_with_outcome(
         Some(target),
         Some(out_tx),
         crate::ring::DemandOrigin::RepairSubOp,
+        // Originator auto-fetch uses GetCacheWrite because the client's UPDATE
+        // is immediately applied on top as an existing-contract merge, which
+        // always broadcasts when state changes.
         crate::contract::PutOrigin::GetCacheWrite,
     ));
 

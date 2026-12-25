@@ -1585,9 +1585,11 @@ pub(crate) enum PutOrigin {
     /// This node's own client's PUT (or a store made on its behalf).
     LocalClient,
     /// Caching the result of a GET this node ran. Fresh initial installs whose
-    /// stored bytes match the fetched payload suppress `BroadcastStateChange`
-    /// (the network already holds that state), while overwrites/merges of
-    /// already-hosted state still broadcast.
+    /// stored bytes match the fetched payload and whose contract is not
+    /// currently in use (`!ring.contract_in_use`) suppress
+    /// `BroadcastStateChange` (stale co-hosts are repaired via
+    /// `ChangeInterests` / summary sync), while overwrites/merges of
+    /// already-hosted state and in-use contracts still broadcast.
     GetCacheWrite,
     /// Auto-fetch triggered when an inbound UPDATE/Broadcast arrives for a
     /// contract this node does not yet hold (`OpManager::try_auto_fetch_contract`).

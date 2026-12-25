@@ -67,7 +67,7 @@
 //! and the receivers' `rx_*` counts across the fleet.
 //!
 //! A client update whose legs were all skipped as converged
-//! (`skip_summary_equal` and the like) is suspect: it changed this node's
+//! (`skip_summary_equal`, `skip_pre_enqueue_converged`, and the like) is suspect: it changed this node's
 //! state, so no peer can already hold it, and the skip says this node's
 //! belief about the peer is wrong. (The #6143 root cause was transport stream
 //! ids, #6269. A belief poisoned by lost legs is what the verify-soon check's
@@ -1088,6 +1088,17 @@ impl UpdatePropagationStats {
                 phase = "summary_contract",
                 "update_propagation_summary contract detail"
             );
+            let c_skip_pre_enqueue = e.get(PropagationEvent::SkipPreEnqueueConverged);
+            let c_suppressed_fresh = e.get(PropagationEvent::SuppressedFreshInstallBroadcast);
+            if c_skip_pre_enqueue > 0 || c_suppressed_fresh > 0 {
+                tracing::info!(
+                    contract = %format!("{:.8}", c.contract),
+                    skip_pre_enqueue_converged = c_skip_pre_enqueue,
+                    suppressed_fresh_install_broadcast = c_suppressed_fresh,
+                    phase = "summary_contract_broadcast_filter",
+                    "update_propagation_summary contract broadcast_filter"
+                );
+            }
         }
 
         if summary.others > 0 {

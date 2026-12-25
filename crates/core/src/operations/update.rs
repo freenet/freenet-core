@@ -5199,7 +5199,7 @@ mod broadcast_dedup_forget_tests {
         );
         assert!(
             body.contains("PutOrigin::UpdateAutoFetch"),
-            "try_auto_fetch_contract must pass PutOrigin::UpdateAutoFetch so recovered              subscriptions still broadcast to downstream subscribers"
+            "try_auto_fetch_contract must pass PutOrigin::UpdateAutoFetch so recovered subscriptions still broadcast to downstream subscribers"
         );
         assert!(
             !body.contains("PutOrigin::GetCacheWrite"),

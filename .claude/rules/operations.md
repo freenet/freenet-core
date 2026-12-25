@@ -864,7 +864,10 @@ The fields: `client_originated` (a client apply that changed
 state); `sent_delta` / `sent_full` (handed to the bridge); the skips
 `skip_summary_equal`, `skip_cached_converged`, `skip_probe_converged`,
 `skip_empty_delta`, `skip_not_hosted`, `skip_no_address`, `skip_superseded`,
-`skip_evicted`; `budget_deferred` (first deferral of a #5057 per-contract byte
+`skip_evicted`, `skip_pre_enqueue_converged`; `suppressed_fresh_install_broadcast`
+(logged alongside `skip_pre_enqueue_converged` on `summary_broadcast_filter` and
+per-contract `summary_contract_broadcast_filter` lines when non-zero);
+`budget_deferred` (first deferral of a #5057 per-contract byte
 budget pacing episode, logged on its own `summary_budget` line when non-zero);
 `send_failed`; transport `wire_short` (one packet),
 `wire_stream` and its fate `wire_stream_delivered` / `_failed` /
@@ -903,8 +906,8 @@ analysis there. Diagnose from the INFO line and telemetry instead:
   without recording anything while its (contract, peer) pair is busy (a
   stream keeps it busy for up to `stream_completion_timeout`) or while it
   waits for the large lane's permits (held up to 120 s each).
-- All legs of a client update skipped as converged (`skip_summary_equal` and
-  the like) is suspect: the update changed this node's state, so no peer can
+- All legs of a client update skipped as converged (`skip_summary_equal`,
+  `skip_pre_enqueue_converged`, and the like) is suspect: the update changed this node's state, so no peer can
   already hold it, and the skip means this node's belief about the peer is
   stale. Exception: a contract with a lossy summary (two states can share
   one) can legitimately match. (The #6143 root cause was transport stream ids,
@@ -986,8 +989,10 @@ modifying `NeighborHostingManager` or `advertised_cohost_pub_keys`.
 
 Key invariants:
 - `CoveredPeers` (#5147) in `handle_broadcast_state_change` is built from
-  `eager_targets` only; lazy targets are excluded because they only receive a
-  delayed `OfferState` (`IHAVE`) rather than the payload.
+  `eager_targets` only, BEFORE `filter_converged_eager_targets` runs so
+  already-converged eager peers stay covered and are not relayed back; lazy
+  targets are excluded because they only receive a delayed `OfferState`
+  (`IHAVE`) rather than the payload.
 - Do not auto-promote a lazy peer inside `partition_targets` when
   `eager_targets` is empty (normal for a leaf in a cycle once the inbound
   sender is excluded). Enforce `MIN_EAGER_PEERS = 1` over the full connected

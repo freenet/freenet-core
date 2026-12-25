@@ -1034,6 +1034,10 @@ impl P2pConnManager {
     /// - Conservative on every miss: if `verify_soon` holds a live forced mark
     ///   for `(key, peer)`, the peer stays in `eager_targets` so `take_forced`
     ///   runs in `broadcast_to_single_peer`.
+    /// - Compares peers against the cached summary of the event's `new_state`
+    ///   rather than re-reading stored state; if a newer commit's best-effort
+    ///   notification was dropped or a non-monotone transition is in flight,
+    ///   opportunistic repair falls back to `InterestSync`.
     pub(super) fn filter_converged_eager_targets(
         op_manager: &Arc<OpManager>,
         key: &freenet_stdlib::prelude::ContractKey,
@@ -1054,12 +1058,15 @@ impl P2pConnManager {
         if !has_candidate {
             return 0;
         }
-        if !super::super::broadcast_queue::should_broadcast_contract(op_manager, key) {
-            return 0;
-        }
+        // Probe the in-memory summary cache before the disk-backed hosting
+        // gate so cold-cache mutations avoid a redb lookup on the event loop;
+        // `should_broadcast_contract` still gates every skip and TTL refresh.
         let Some(our_summary) = op_manager.cached_summary_for_state(key, new_state) else {
             return 0;
         };
+        if !super::super::broadcast_queue::should_broadcast_contract(op_manager, key) {
+            return 0;
+        }
         let mut skipped = 0usize;
         eager_targets.retain(|target| {
             let peer_key = crate::ring::PeerKey::from(target.pub_key().clone());
@@ -2145,6 +2152,7 @@ mod broadcast_fanout_cost_pin_tests {
         let our_summary = StateSummary::from(b"summary-v1".to_vec());
         let alt_converged_summary = StateSummary::from(b"summary-v1-nondet".to_vec());
         let stale_summary = StateSummary::from(b"summary-v0-stale".to_vec());
+        let divergent_summary = StateSummary::from(b"summary-v0-divergent".to_vec());
 
         op_manager.ring.host_contract(
             key,
@@ -2166,10 +2174,15 @@ mod broadcast_fanout_cost_pin_tests {
             TransportPublicKey::from_bytes([3u8; 32]),
             "127.0.0.1:48103".parse::<SocketAddr>().unwrap(),
         );
+        let p_divergent = PeerKeyLocation::new(
+            TransportPublicKey::from_bytes([4u8; 32]),
+            "127.0.0.1:48104".parse::<SocketAddr>().unwrap(),
+        );
 
         let pk_equal = PeerKey::from(p_equal.pub_key().clone());
         let pk_cached = PeerKey::from(p_cached.pub_key().clone());
         let pk_stale = PeerKey::from(p_stale.pub_key().clone());
+        let pk_divergent = PeerKey::from(p_divergent.pub_key().clone());
 
         op_manager.interest_manager.register_peer_interest(
             &key,
@@ -2198,11 +2211,29 @@ mod broadcast_fanout_cost_pin_tests {
             false,
         );
 
+        op_manager.interest_manager.register_peer_interest(
+            &key,
+            pk_divergent.clone(),
+            Some(divergent_summary.clone()),
+            false,
+        );
+        op_manager.interest_manager.cache_delta(
+            &key,
+            divergent_summary.as_ref(),
+            our_summary.as_ref(),
+            StateDelta::from(b"non-empty-delta".to_vec()),
+        );
+
         // Advance more than half of INTEREST_TTL (20 min) so only refreshed
         // peers survive a subsequent half-TTL advance.
         tokio::time::advance(Duration::from_secs(12 * 60)).await;
 
-        let mut eager = vec![p_equal.clone(), p_cached.clone(), p_stale.clone()];
+        let mut eager = vec![
+            p_equal.clone(),
+            p_cached.clone(),
+            p_stale.clone(),
+            p_divergent.clone(),
+        ];
         let now = op_manager.ring.time_source.now();
         let skipped = P2pConnManager::filter_converged_eager_targets(
             &op_manager,
@@ -2218,10 +2249,11 @@ mod broadcast_fanout_cost_pin_tests {
         );
         assert_eq!(
             eager.len(),
-            1,
-            "only stale peer should remain in eager_targets"
+            2,
+            "stale and cached-divergent peers must remain in eager_targets"
         );
         assert_eq!(eager[0].pub_key(), p_stale.pub_key());
+        assert_eq!(eager[1].pub_key(), p_divergent.pub_key());
 
         let counts = op_manager
             .update_propagation_stats
@@ -2496,11 +2528,11 @@ mod broadcast_fanout_cost_pin_tests {
                 && fanout_at < filter_at
                 && filter_at < meter_at
                 && meter_at < enqueue_at,
-            "CoveredPeers fanout must be built after partition_targets and BEFORE              filter_converged_eager_targets, which must run before BroadcastMessagesSent              and broadcast_queue.enqueue"
+            "CoveredPeers fanout must be built after partition_targets and BEFORE filter_converged_eager_targets, which must run before BroadcastMessagesSent and broadcast_queue.enqueue"
         );
         assert!(
             !heal_body.contains(filter_needle),
-            "handle_sync_state_to_peer must NOT pre-filter converged targets (targeted heals              and verify_soon forced legs must reach broadcast_to_single_peer)"
+            "handle_sync_state_to_peer must NOT pre-filter converged targets (targeted heals and verify_soon forced legs must reach broadcast_to_single_peer)"
         );
     }
 
