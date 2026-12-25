@@ -970,10 +970,11 @@ async fn custom_domain_clean_urls_via_playwright() -> anyhow::Result<()> {
 // Identity-handoff pass
 // ---------------------------------------------------------------------------
 
-/// The handoff source, one of the node's own hosts.
+/// A handoff source, one of the node's own hosts.
 #[cfg(all(debug_assertions, feature = "testing"))]
 const HANDOFF_SOURCE_HOST: &str = "try.example.test";
-/// A receiving origin that is one of the node's own hosts.
+/// A receiving origin that is one of the node's own hosts, and the preferred
+/// source for the other receiver.
 #[cfg(all(debug_assertions, feature = "testing"))]
 const HANDOFF_WEB_HOST: &str = "web.example.test";
 
@@ -983,7 +984,9 @@ fn identity_handoff_config(ws: &mut freenet::config::WebsocketApiArgs) {
         HANDOFF_SOURCE_HOST.to_string(),
         HANDOFF_WEB_HOST.to_string(),
     ]);
-    ws.identity_handoff_source = Some(format!("https://{HANDOFF_SOURCE_HOST}"));
+    ws.identity_handoff_source = Some(format!(
+        "https://{HANDOFF_WEB_HOST},https://{HANDOFF_SOURCE_HOST}"
+    ));
     ws.identity_handoff_origins = Some(vec![
         format!("https://{HANDOFF_WEB_HOST}"),
         // A custom domain the operator owns (river.freenet.org in production).
@@ -996,8 +999,8 @@ fn identity_handoff_config(ws: &mut freenet::config::WebsocketApiArgs) {
 ///
 /// Like the custom-domain pass: a hosted node behind the TLS proxy's CONNECT
 /// tunnel, with `try.example.test` and `web.example.test` as its own hosts,
-/// `try.example.test` as the handoff source, and `web.example.test` and
-/// `river.example.test` as receivers. The test DNS maps three custom domains
+/// `web.example.test` then `try.example.test` as the handoff sources, and
+/// `web.example.test` and `river.example.test` as receivers. The test DNS maps three custom domains
 /// to the fixture: `river.example.test` (allowlisted), `app.example.test`
 /// (same site, not allowlisted) and `app.other.test` (another site). Runs the
 /// `@identity-handoff` specs.
@@ -1061,7 +1064,7 @@ async fn identity_handoff_via_playwright() -> anyhow::Result<()> {
             .text()
             .await?;
         anyhow::ensure!(
-            web_shell.contains("freenetIdentityHandoff(\"https://try.example.test\""),
+            web_shell.contains("freenetIdentityHandoff([\"https://try.example.test\"]"),
             "the receiving origin's shell does not run the handoff: {web_shell}"
         );
         let source_page = client

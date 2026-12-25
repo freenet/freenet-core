@@ -5,9 +5,9 @@ import { test, expect, type Page } from "@playwright/test";
 //
 // Run only by `identity_handoff_via_playwright` in
 // crates/core/tests/playwright_shell.rs, which starts a hosted node with
-//   identity-handoff-source  = https://try.example.test
+//   identity-handoff-source  = https://web.example.test, https://try.example.test
 //   identity-handoff-origins = https://web.example.test, https://river.example.test
-// where try. and web. are the node's own hosts and river., app. (same site,
+// so web. asks try., and river. asks web. first and then try.; try. and web. are the node's own hosts and river., app. (same site,
 // not allowlisted) and app.other.test (another site) are custom domains mapped
 // to the fixture by the test DNS. The browser reaches every name through the
 // TLS proxy's CONNECT tunnel (FREENET_HTTP_PROXY), so origins carry no port,
@@ -75,8 +75,10 @@ async function probeFrom(
   page: Page,
   origin: string,
   expectReply = false,
+  source = SOURCE,
 ): Promise<unknown[]> {
   const url = `${origin}/handoff-probe`;
+  await page.unroute(url);
   await page.route(url, (route) =>
     route.fulfill({
       status: 200,
@@ -93,7 +95,7 @@ async function probeFrom(
               { type: 'freenet-identity-handoff-request' }, '*');
           } catch (e) {}
         });
-        f.src = ${JSON.stringify(SOURCE + HANDOFF_PATH)};
+        f.src = ${JSON.stringify(source + HANDOFF_PATH)};
         document.body.appendChild(f);
       </script></body></html>`,
     }),
@@ -119,6 +121,74 @@ test("@identity-handoff a key on the source origin is adopted on web. and river.
 
   expect(await shellToken(page, shellUrl(WEB))).toBe(t);
   // river. is a custom domain: the app is at its root.
+  expect(await shellToken(page, `${RIVER}/`)).toBe(t);
+});
+
+// In production visits to try. are redirected to web. (since 2026-12-24), so a new
+// visitor's key is made on web. and try. never has one.
+test("@identity-handoff a key made on web. is adopted on river.", async ({
+  page,
+}) => {
+  const w = await shellToken(page, shellUrl(WEB));
+  expect(w, "web. mints a key").toBeTruthy();
+  expect(await sourceToken(page), "try. has none").toBeNull();
+  expect(await shellToken(page, `${RIVER}/`)).toBe(w);
+});
+
+test("@identity-handoff a key only on try. reaches river. without a visit to web.", async ({
+  page,
+}) => {
+  const t = await shellToken(page, shellUrl(SOURCE));
+  expect(t).toBeTruthy();
+  expect(await shellToken(page, `${RIVER}/`)).toBe(t);
+  expect(await shellToken(page, shellUrl(WEB))).toBe(t);
+});
+
+test("@identity-handoff different keys on web. and try.: river. gets web.'s", async ({
+  page,
+}) => {
+  const w = await shellToken(page, shellUrl(WEB));
+  const t = await shellToken(page, shellUrl(SOURCE));
+  expect(w).toBeTruthy();
+  expect(t).toBeTruthy();
+  expect(t).not.toBe(w);
+  expect(await shellToken(page, `${RIVER}/`)).toBe(w);
+});
+
+test("@identity-handoff no key anywhere: river. asks both and mints its own at once", async ({
+  page,
+}) => {
+  const asked: string[] = [];
+  page.on("request", (r) => {
+    if (r.url().includes(HANDOFF_PATH)) asked.push(new URL(r.url()).origin);
+  });
+  // Hold back the timers' limits: with every source answering, the shell must
+  // not need one. A wait that ran into a limit would never end here.
+  await page.addInitScript(() => {
+    const real = window.setTimeout;
+    (window as unknown as { setTimeout: unknown }).setTimeout = (
+      f: TimerHandler,
+      ms?: number,
+      ...rest: unknown[]
+    ) =>
+      real(
+        f,
+        window.top === window && (ms === 5000 || ms === 1000) ? 600000 : ms,
+        ...rest,
+      );
+  });
+  const r = await shellToken(page, `${RIVER}/`);
+  expect(r, "river. mints a key").toBeTruthy();
+  expect(asked.sort()).toEqual([SOURCE, WEB]);
+});
+
+test("@identity-handoff web. not answering: river. still gets try.'s key", async ({
+  page,
+}) => {
+  const t = await shellToken(page, shellUrl(SOURCE));
+  expect(t).toBeTruthy();
+  // Never fulfilled: the frame does not load, so the load limit ends the wait.
+  await page.route(`${WEB}${HANDOFF_PATH}`, () => {});
   expect(await shellToken(page, `${RIVER}/`)).toBe(t);
 });
 
@@ -204,6 +274,24 @@ test("@identity-handoff only an allowlisted parent gets the key", async ({
   expect(await probeFrom(page, "https://evil.example.test")).toEqual([]);
   // Another site.
   expect(await probeFrom(page, "https://evil.other.test")).toEqual([]);
+});
+
+test("@identity-handoff web. as a source gives its key only to river.", async ({
+  page,
+}) => {
+  const t = await shellToken(page, shellUrl(WEB));
+  expect(t).toBeTruthy();
+  expect(await probeFrom(page, RIVER, true, WEB)).toEqual([
+    { origin: WEB, data: { type: "freenet-identity-handoff", token: t } },
+  ]);
+  for (const origin of [
+    "https://evil.example.test",
+    "https://evil.other.test",
+    SAME_SITE_CUSTOM,
+    SOURCE,
+  ]) {
+    expect(await probeFrom(page, origin, false, WEB), origin).toEqual([]);
+  }
 });
 
 test("@identity-handoff custom domains not on the allowlist never receive the key", async ({

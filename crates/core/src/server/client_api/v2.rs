@@ -44,8 +44,8 @@ async fn web_home_v2(
 ) -> Result<axum::response::Response, WebSocketApiError> {
     let host_trusted = request_host_trusted(&headers, &extensions);
     let hosted = hosted_mode_or_default(hosted_mode);
-    let handoff_source =
-        crate::server::identity_handoff::receiver_source(&headers, &extensions, hosted);
+    let handoff_sources =
+        crate::server::identity_handoff::receiver_sources(&headers, &extensions, hosted);
     let origin_contracts = extensions.get::<OriginContractMap>();
     web_home(
         key,
@@ -61,7 +61,7 @@ async fn web_home_v2(
         host_trusted,
         origin_contracts,
         extensions.get::<crate::server::custom_domains::CustomDomainRequest>(),
-        handoff_source,
+        handoff_sources,
         extensions.get::<super::hosted_admission::HostedAdmission>(),
     )
     .await
@@ -80,8 +80,8 @@ async fn web_subpages_v2(
 ) -> Result<axum::response::Response, WebSocketApiError> {
     let host_trusted = request_host_trusted(&headers, &extensions);
     let hosted = hosted_mode_or_default(hosted_mode);
-    let handoff_source =
-        crate::server::identity_handoff::receiver_source(&headers, &extensions, hosted);
+    let handoff_sources =
+        crate::server::identity_handoff::receiver_sources(&headers, &extensions, hosted);
     let origin_contracts = extensions.get::<OriginContractMap>();
     web_subpages(
         key,
@@ -98,7 +98,7 @@ async fn web_subpages_v2(
         host_trusted,
         origin_contracts,
         extensions.get::<crate::server::custom_domains::CustomDomainRequest>(),
-        handoff_source,
+        handoff_sources,
         extensions.get::<super::hosted_admission::HostedAdmission>(),
     )
     .await

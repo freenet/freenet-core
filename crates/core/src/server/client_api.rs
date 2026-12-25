@@ -51,18 +51,19 @@ use super::{
 /// `data:` or any remote source.
 const SHELL_PAGE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; frame-src 'self' blob:; style-src 'unsafe-inline'; img-src data:; connect-src 'self' ws: wss:; worker-src 'self'; frame-ancestors 'none'";
 
-/// [`SHELL_PAGE_CSP`], with the identity-handoff source origin added to
-/// `frame-src` when the shell may load the handoff page. The origin is
-/// validated (`https://` + hostname + optional port), so it cannot add a
-/// directive; if it ever failed to form a header value the plain policy is
-/// served, and the handoff iframe is then refused (a fresh key is minted).
-pub(super) fn shell_page_csp(handoff_source: Option<&str>) -> axum::http::HeaderValue {
-    let Some(source) = handoff_source else {
+/// [`SHELL_PAGE_CSP`], with the identity-handoff source origins added to
+/// `frame-src` when the shell may load the handoff pages. The origins are
+/// validated (`https://` + hostname + optional port), so they cannot add a
+/// directive; if they ever failed to form a header value the plain policy is
+/// served, and the handoff iframes are then refused (a fresh key is minted).
+pub(super) fn shell_page_csp(handoff_sources: &[String]) -> axum::http::HeaderValue {
+    if handoff_sources.is_empty() {
         return axum::http::HeaderValue::from_static(SHELL_PAGE_CSP);
-    };
+    }
+    let sources = handoff_sources.join(" ");
     let csp = SHELL_PAGE_CSP.replacen(
         "frame-src 'self' blob:;",
-        &format!("frame-src 'self' blob: {source};"),
+        &format!("frame-src 'self' blob: {sources};"),
         1,
     );
     axum::http::HeaderValue::from_str(&csp)
@@ -664,7 +665,7 @@ async fn web_home(
     host_trusted: bool,
     origin_contracts: Option<&OriginContractMap>,
     custom_domain: Option<&crate::server::custom_domains::CustomDomainRequest>,
-    handoff_source: Option<&str>,
+    handoff_sources: &[String],
     admission: Option<&hosted_admission::HostedAdmission>,
 ) -> Result<axum::response::Response, WebSocketApiError> {
     // Check if this is the sandboxed iframe requesting its content
@@ -700,7 +701,7 @@ async fn web_home(
         host_trusted,
         origin_contracts,
         custom_domain,
-        handoff_source,
+        handoff_sources,
         gate,
     )
     .await
@@ -735,8 +736,8 @@ async fn render_shell_response(
     // Set when the request arrived on a verified custom domain.
     custom_domain: Option<&crate::server::custom_domains::CustomDomainRequest>,
     // Set when this request is for an identity-handoff receiving origin: the
-    // source origin the shell asks for an existing access key.
-    handoff_source: Option<&str>,
+    // source origins the shell asks for an existing access key. Empty otherwise.
+    handoff_sources: &[String],
     // Hosted-mode admission control (#5773). `None` outside hosted mode or
     // when the active-user cap is disabled.
     admission: Option<hosted_admission::ShellGate<'_>>,
@@ -790,7 +791,7 @@ async fn render_shell_response(
         hosted_mode,
         &config.webapp_cache,
         custom_domain,
-        handoff_source,
+        handoff_sources,
     )
     .await?;
 
@@ -834,10 +835,10 @@ async fn render_shell_response(
     //   - ws: / wss: so the bridge can open the real WebSocket on behalf of
     //     the sandboxed iframe.
     //   - on an identity-handoff receiving origin, frame-src also names the
-    //     handoff source origin, whose page the shell loads in a hidden iframe.
+    //     handoff source origins, whose pages the shell loads in hidden iframes.
     response.headers_mut().insert(
         axum::http::header::CONTENT_SECURITY_POLICY,
-        shell_page_csp(handoff_source),
+        shell_page_csp(handoff_sources),
     );
     // Shell page must not be framed itself
     response.headers_mut().insert(
@@ -982,7 +983,7 @@ async fn web_subpages(
     host_trusted: bool,
     origin_contracts: Option<&OriginContractMap>,
     custom_domain: Option<&crate::server::custom_domains::CustomDomainRequest>,
-    handoff_source: Option<&str>,
+    handoff_sources: &[String],
     admission: Option<&hosted_admission::HostedAdmission>,
 ) -> Result<axum::response::Response, WebSocketApiError> {
     let is_sandbox = query_string
@@ -1044,7 +1045,7 @@ async fn web_subpages(
             host_trusted,
             origin_contracts,
             custom_domain,
-            handoff_source,
+            handoff_sources,
             gate,
         )
         .await;
@@ -2517,7 +2518,7 @@ mod tests {
                     true,
                     None,
                     None,
-                    None,
+                    &[],
                     None,
                 )
                 .await
@@ -2557,7 +2558,7 @@ mod tests {
             true,
             None,
             None,
-            None,
+            &[],
             None,
         )
         .await
@@ -2583,7 +2584,7 @@ mod tests {
             true,
             None,
             None,
-            None,
+            &[],
             None,
         )
         .await;
@@ -2629,7 +2630,7 @@ mod tests {
             false,
             None,
             None,
-            None,
+            &[],
             None,
         )
         .await
@@ -2653,7 +2654,7 @@ mod tests {
             false,
             None,
             None,
-            None,
+            &[],
             None,
         )
         .await
@@ -2755,7 +2756,7 @@ mod tests {
                             true,
                             origin,
                             None,
-                            None,
+                            &[],
                             admission,
                         )
                         .await
@@ -2781,7 +2782,7 @@ mod tests {
                             true,
                             origin,
                             None,
-                            None,
+                            &[],
                             admission,
                         )
                         .await
@@ -3961,7 +3962,7 @@ mod tests {
             true,
             None,
             None,
-            None,
+            &[],
             None,
         )
         .await
@@ -4046,7 +4047,7 @@ mod tests {
                     true,
                     None,
                     None,
-                    None,
+                    &[],
                     None,
                 )
                 .await

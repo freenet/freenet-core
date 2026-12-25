@@ -101,7 +101,7 @@ pub const KNOWN_REDACTED_CONFIG_KEYS: &[(&str, &str)] = &[
     ("allowed-host", "host names"),
     ("allowed-source-cidrs", "network ranges"),
     ("custom-domain-targets", "domains"),
-    ("identity-handoff-source", "a URL"),
+    ("identity-handoff-source", "URLs"),
     ("identity-handoff-origins", "URLs"),
     ("transport-keypair", "path to the node's private key"),
     ("nonce", "path to secret material"),
