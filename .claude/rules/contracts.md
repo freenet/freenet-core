@@ -435,7 +435,9 @@ Parameters are charged to the hosting disk tracker with the state.
 2. Execute contract with delta
 3. Validate new state (contract's validate_state function)
 4. Store new state
-5. Emit BroadcastStateChange if changed
+5. Emit BroadcastStateChange if changed (omitted for fresh `PutOrigin::GetCacheWrite`
+   installs whose committed bytes match the fetched GET payload; overwrites/merges
+   of already-hosted state and `PutOrigin::UpdateAutoFetch` still broadcast)
 
 If validation fails:
   → Reject update

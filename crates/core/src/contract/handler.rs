@@ -1584,8 +1584,17 @@ impl std::fmt::Debug for ImportBundle {
 pub(crate) enum PutOrigin {
     /// This node's own client's PUT (or a store made on its behalf).
     LocalClient,
-    /// Caching the result of a GET this node ran.
+    /// Caching the result of a GET this node ran. Fresh initial installs whose
+    /// stored bytes match the fetched payload suppress `BroadcastStateChange`
+    /// (the network already holds that state), while overwrites/merges of
+    /// already-hosted state still broadcast.
     GetCacheWrite,
+    /// Auto-fetch triggered when an inbound UPDATE/Broadcast arrives for a
+    /// contract this node does not yet hold (`OpManager::try_auto_fetch_contract`).
+    /// Unlike [`PutOrigin::GetCacheWrite`], a fresh install here MUST still emit
+    /// `BroadcastStateChange` so downstream subscribers waiting on this relay
+    /// receive the fetched update.
+    UpdateAutoFetch,
     /// The local store of a PUT relayed by another peer.
     RelayedPutStore,
 }

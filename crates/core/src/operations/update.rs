@@ -372,8 +372,12 @@ impl OpManager {
             // for any retries. Fire-and-forget — the side effect (contract cached
             // locally via `cache_contract_locally`) is what callers depend on.
             // Outcome is logged inside the driver.
-            let _tx =
-                super::get::op_ctx_task::start_targeted_sub_op_get(self, *key.id(), sender_pkl);
+            let _tx = super::get::op_ctx_task::start_targeted_sub_op_get(
+                self,
+                *key.id(),
+                sender_pkl,
+                crate::contract::PutOrigin::UpdateAutoFetch,
+            );
         }
     }
 

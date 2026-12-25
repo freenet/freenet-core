@@ -1581,11 +1581,11 @@ where
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .invalidate(&key);
-            let broadcast = broadcast_policy == super::UpsertBroadcastPolicy::Always
-                || incoming_full_state
-                    .as_ref()
-                    .is_none_or(|inc| updated_state.as_ref() != inc.as_ref());
-            self.commit_state_update(&key, &params, &updated_state, broadcast)
+            // Existing-contract updates (merges, stale-state overwrites, and
+            // corrupted-state recoveries) ALWAYS emit `BroadcastStateChange`:
+            // `SuppressFreshInstall` applies only to fresh initial installs so
+            // downstream subscribers never stay stuck on stale state.
+            self.commit_state_update(&key, &params, &updated_state, true)
                 .await?;
             if trusted_stored && !recovery_performed {
                 // The new stored state came from an update the contract vouches
@@ -2828,6 +2828,12 @@ where
     /// and metered, over a WASM `get_state_delta` trap for some OTHER
     /// client's subscription. The merge path has always logged and continued
     /// in exactly that situation; this makes the two agree.
+    ///
+    /// Local fan-out legs (telemetry, WebSocket clients, subscribed delegates)
+    /// always run on every successful state commit. Leg 4 (`BroadcastStateChange`)
+    /// is gated by `broadcast_network`, which is `false` only for
+    /// [`UpsertBroadcastPolicy::SuppressFreshInstall`] on a fresh initial install
+    /// whose committed bytes match the incoming payload.
     pub(super) async fn finalize_state_commit(
         &mut self,
         key: &ContractKey,

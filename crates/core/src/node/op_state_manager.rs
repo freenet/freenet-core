@@ -2166,12 +2166,23 @@ impl OpManager {
         }
     }
 
+    /// Return the installed shared summary cache handle for tests.
+    #[cfg(test)]
+    pub(crate) fn summary_cache_handle(
+        &self,
+    ) -> Option<&crate::contract::executor::SharedSummaryCache> {
+        self.summary_cache.get()
+    }
+
     /// Look up our cached summary for `(key, state)` without blocking on the
     /// contract loop or invoking WASM.
     ///
-    /// Returns `Some(summary)` only when a shared summary cache is installed
-    /// and its cached `state_hash` matches `state` right now. Returns `None`
-    /// on any miss or mismatch so callers fall back conservatively.
+    /// Narrow cache-warmth scope: this hits only when the executor's shared
+    /// summary cache ALREADY holds an entry matching `state_hash(state)` (for
+    /// example, from an earlier summarize call for the same state during a
+    /// re-broadcast, retry, re-emit, or earlier leg). On a brand-new mutation
+    /// whose summary has not yet been computed, this misses cleanly and returns
+    /// `None` so callers fall back conservatively without invoking WASM.
     pub(crate) fn cached_summary_for_state(
         &self,
         key: &ContractKey,

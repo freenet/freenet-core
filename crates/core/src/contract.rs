@@ -5350,7 +5350,13 @@ where
         return DeferStep::Completed(
             contract_handler
                 .executor()
-                .upsert_contract_state(key, update, related_contracts, code)
+                .upsert_contract_state_with_policy(
+                    key,
+                    update,
+                    related_contracts,
+                    code,
+                    broadcast_policy,
+                )
                 .instrument(tracing::info_span!("upsert_contract_state", %key))
                 .await,
         );
@@ -7995,7 +8001,7 @@ where
                 true,
                 origin == PutOrigin::RelayedPutStore,
                 if origin == PutOrigin::GetCacheWrite {
-                    executor::UpsertBroadcastPolicy::SuppressIfUnchangedFromIncoming
+                    executor::UpsertBroadcastPolicy::SuppressFreshInstall
                 } else {
                     executor::UpsertBroadcastPolicy::Always
                 },
@@ -12496,13 +12502,13 @@ mod hol_4391_tests {
         out
     }
 
-    /// Backlog #666 Part 1: `PutOrigin::GetCacheWrite` stores locally fetched GET
-    /// state without triggering a network `BroadcastStateChange` (the network
-    /// already holds that state), while still running local fan-out (subscribed
-    /// delegates and WebSocket clients). When a `GetCacheWrite` CRDT-merges with
-    /// local state to synthesize a state strictly different from the incoming GET
-    /// payload, it DOES broadcast. `LocalClient` and `RelayedPutStore` always
-    /// broadcast.
+    /// Fresh `PutOrigin::GetCacheWrite` installs store locally fetched GET state
+    /// without triggering a network `BroadcastStateChange` (the network already
+    /// holds that state), while still running local fan-out (subscribed
+    /// delegates and WebSocket clients). Overwrites and CRDT merges of an
+    /// already-hosted contract ALWAYS broadcast so downstream subscribers do not
+    /// stay stuck on stale state. `LocalClient`, `RelayedPutStore`, and
+    /// `UpdateAutoFetch` always broadcast.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn get_cache_write_suppresses_broadcast_while_preserving_local_fanout_and_merges() {
         use crate::contract::executor::mock_wasm_runtime::UpdateOverride;
@@ -12535,6 +12541,8 @@ mod hol_4391_tests {
         let key_local = contract_local.key();
         let contract_relayed = make_contract(b"gcw_suppress_contract_relayed");
         let key_relayed = contract_relayed.key();
+        let contract_autofetch = make_contract(b"gcw_suppress_contract_autofetch");
+        let key_autofetch = contract_autofetch.key();
 
         // Register a local delegate and a local WebSocket notifier on contract_a.
         let delegate = DelegateKey::new([0x41; 32], CodeHash::new([0x41; 32]));
@@ -12640,8 +12648,9 @@ mod hol_4391_tests {
             "expected WS UpdateNotification, got {ws_note:?}"
         );
 
-        // 2. Stale overwrite via GetCacheWrite (updated_state == incoming): still no broadcast,
-        //    delegate still receives the update.
+        // 2. Stale overwrite via GetCacheWrite on an already-hosted contract:
+        //    MUST broadcast so downstream subscribers do not stay stuck on stale
+        //    state, AND local delegate still receives the update.
         send_put(
             &send,
             contract_a.clone(),
@@ -12650,11 +12659,12 @@ mod hol_4391_tests {
         )
         .await;
         let bcasts_a2 = drain_broadcasts_for(&mut notifications, key_a);
-        assert!(
-            bcasts_a2.is_empty(),
-            "GetCacheWrite overwrite matching incoming must NOT emit BroadcastStateChange; got {}",
-            bcasts_a2.len()
+        assert_eq!(
+            bcasts_a2.len(),
+            1,
+            "GetCacheWrite overwrite of already-hosted contract MUST emit BroadcastStateChange"
         );
+        assert_eq!(bcasts_a2[0].as_ref(), b"gcw_v2");
         let d_note2 = tokio::time::timeout(Duration::from_secs(2), delegate_rx.recv())
             .await
             .expect("delegate notification must arrive on GetCacheWrite overwrite")
@@ -12712,12 +12722,27 @@ mod hol_4391_tests {
             "RelayedPutStore PUT must emit BroadcastStateChange"
         );
 
+        // 6. UpdateAutoFetch PUT (fresh install from UPDATE auto-fetch) MUST broadcast.
+        send_put(
+            &send,
+            contract_autofetch,
+            b"autofetch_put",
+            PutOrigin::UpdateAutoFetch,
+        )
+        .await;
+        let bcasts_autofetch = drain_broadcasts_for(&mut notifications, key_autofetch);
+        assert_eq!(
+            bcasts_autofetch.len(),
+            1,
+            "UpdateAutoFetch PUT must emit BroadcastStateChange"
+        );
+
         handle.abort();
     }
 
-    /// Backlog #666 Part 1: a `PutOrigin::GetCacheWrite` that defers for a
-    /// missing related contract must preserve `broadcast_network = false`
-    /// through `ResumePayload` / `DeferredResume` / `handle_deferred_resume`.
+    /// A `PutOrigin::GetCacheWrite` that defers for a missing related contract
+    /// must preserve `UpsertBroadcastPolicy::SuppressFreshInstall` through
+    /// `ResumePayload` / `DeferredResume` / `handle_deferred_resume`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn deferred_get_cache_write_preserves_broadcast_suppression_across_resume() {
         let _guard = TEST_GUARD.lock().await;
@@ -12739,9 +12764,13 @@ mod hol_4391_tests {
 
         let b_stored = Arc::new(tokio::sync::Notify::new());
         let b_stored_inner = b_stored.clone();
+        let fetch_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fetch_count_inner = fetch_count.clone();
         let _override_guard = OverrideGuard::install(Arc::new(move |missing| {
             let b_stored = b_stored_inner.clone();
+            let fetch_count = fetch_count_inner.clone();
             Box::pin(async move {
+                fetch_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 b_stored.notified().await;
                 Ok(missing
                     .into_iter()
@@ -12797,6 +12826,11 @@ mod hol_4391_tests {
         assert_eq!(
             saw_b, 1,
             "LocalClient store of B must emit BroadcastStateChange"
+        );
+        assert_eq!(
+            fetch_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "off-loop related-contract fetch must have actually deferred and resumed"
         );
         assert_eq!(
             saw_a, 0,

@@ -622,6 +622,7 @@ async fn drive_client_get_inner(
         /* emit_route_failure_on_retry */ true,
         crate::ring::HostingCause::ClientGet,
         crate::ring::DemandOrigin::ClientGet,
+        crate::contract::PutOrigin::GetCacheWrite,
     )
     .await;
 
@@ -692,6 +693,7 @@ async fn drive_client_get_inner(
                         crate::ring::HostingCause::ClientGet,
                         false,
                         crate::ring::DemandOrigin::ClientGet,
+                        crate::contract::PutOrigin::GetCacheWrite,
                     )
                     .await;
                     driver.note_stored_state(key, state_stored.accepted_remote);
@@ -2489,6 +2491,7 @@ async fn resolve_originator_code_hash(
     emit_route_failure_on_retry: bool,
     cause: crate::ring::HostingCause,
     demand_origin: crate::ring::DemandOrigin,
+    put_origin: crate::contract::PutOrigin,
     terminal: CodeHashTerminal,
 ) -> CodeHashOriginatorStep {
     let is_streaming = matches!(terminal, CodeHashTerminal::Streaming { .. });
@@ -2584,6 +2587,7 @@ async fn resolve_originator_code_hash(
                     cause,
                     false,
                     demand_origin,
+                    put_origin,
                 )
                 .await;
                 progress.state_stored = cached.accepted_remote;
@@ -2722,6 +2726,7 @@ async fn resolve_originator_code_hash(
 /// loop (every remaining candidate NotFound / timeout) is converted
 /// back to the remembered `Done(Streaming)` header. Either way the
 /// client sees an operation error carrying the assembly cause.
+#[allow(clippy::too_many_arguments)]
 async fn drive_get_with_assembly_retry(
     op_manager: &OpManager,
     first_tx: Transaction,
@@ -2734,6 +2739,7 @@ async fn drive_get_with_assembly_retry(
     // `ClientGet` marks local client access (#5846).
     cause: crate::ring::HostingCause,
     demand_origin: crate::ring::DemandOrigin,
+    put_origin: crate::contract::PutOrigin,
 ) -> (RetryLoopOutcome<Terminal>, AssemblyOutcome) {
     let mut attempt_tx = first_tx;
     let mut assembly = AssemblyOutcome::default();
@@ -2771,6 +2777,7 @@ async fn drive_get_with_assembly_retry(
                 emit_route_failure_on_retry,
                 cause,
                 demand_origin,
+                put_origin,
                 CodeHashTerminal::Inline {
                     key,
                     state,
@@ -2797,6 +2804,7 @@ async fn drive_get_with_assembly_retry(
                 emit_route_failure_on_retry,
                 cause,
                 demand_origin,
+                put_origin,
                 CodeHashTerminal::Streaming {
                     key,
                     stream_id,
@@ -2917,6 +2925,7 @@ async fn drive_get_with_assembly_retry(
             includes_contract,
             cause,
             demand_origin,
+            put_origin,
         )
         .await
         {
@@ -3343,6 +3352,7 @@ async fn cache_contract_locally(
     cause: crate::ring::HostingCause,
     for_subscription: bool,
     demand_origin: crate::ring::DemandOrigin,
+    put_origin: crate::contract::PutOrigin,
 ) -> CacheOutcome {
     // EXPERIMENT-ONLY (findability_probe): suppress RELAY-path GET-return caching
     // so the seeded copy cannot self-scatter along successful GET return paths
@@ -3457,7 +3467,7 @@ async fn cache_contract_locally(
                 state: state.clone(),
                 related_contracts: RelatedContracts::default(),
                 contract: Some(contract_code),
-                origin: crate::contract::PutOrigin::GetCacheWrite,
+                origin: put_origin,
             })
             .await
         {
@@ -3711,6 +3721,7 @@ async fn assemble_and_cache_stream(
     // Hosting attribution for the store below; see `cache_contract_locally`.
     cause: crate::ring::HostingCause,
     demand_origin: crate::ring::DemandOrigin,
+    put_origin: crate::contract::PutOrigin,
 ) -> Result<StreamProgress, AssemblyFailure> {
     if expected_key.id() != requested {
         note_reply_not_for_request();
@@ -3886,6 +3897,7 @@ async fn assemble_and_cache_stream(
         cause,
         false,
         demand_origin,
+        put_origin,
     )
     .await;
     Ok(StreamProgress {
@@ -4212,6 +4224,7 @@ pub(crate) fn start_sub_op_get(
         None,
         Some(out_tx),
         crate::ring::DemandOrigin::RepairSubOp,
+        crate::contract::PutOrigin::GetCacheWrite,
     ));
 
     (tx, out_rx)
@@ -4246,6 +4259,7 @@ pub(crate) fn start_delegate_sub_op_get(
         None,
         Some(out_tx),
         crate::ring::DemandOrigin::DelegateGet,
+        crate::contract::PutOrigin::GetCacheWrite,
     ));
 
     (tx, out_rx)
@@ -4270,6 +4284,7 @@ pub(crate) fn start_targeted_sub_op_get(
     op_manager: &OpManager,
     instance_id: ContractInstanceId,
     target: PeerKeyLocation,
+    put_origin: crate::contract::PutOrigin,
 ) -> Transaction {
     let op_manager = Arc::new(op_manager.clone());
 
@@ -4279,6 +4294,7 @@ pub(crate) fn start_targeted_sub_op_get(
         %tx,
         contract = %instance_id,
         ?target,
+        ?put_origin,
         "get: spawning targeted sub-op task (UPDATE auto-fetch)"
     );
 
@@ -4290,6 +4306,7 @@ pub(crate) fn start_targeted_sub_op_get(
         Some(target),
         None,
         crate::ring::DemandOrigin::RepairSubOp,
+        put_origin,
     ));
 
     tx
@@ -4323,6 +4340,7 @@ pub(crate) fn start_targeted_sub_op_get_with_outcome(
         Some(target),
         Some(out_tx),
         crate::ring::DemandOrigin::RepairSubOp,
+        crate::contract::PutOrigin::GetCacheWrite,
     ));
 
     (tx, out_rx)
@@ -4374,6 +4392,7 @@ pub(crate) fn start_pinned_sub_op_get<G: Send + 'static>(
                 Some(target),
                 true,
                 crate::ring::DemandOrigin::RepairSubOp,
+                crate::contract::PutOrigin::GetCacheWrite,
             ),
         )
         .await
@@ -4389,6 +4408,7 @@ pub(crate) fn start_pinned_sub_op_get<G: Send + 'static>(
     (tx, out_rx)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_sub_op_get(
     op_manager: Arc<OpManager>,
     tx: Transaction,
@@ -4397,6 +4417,7 @@ async fn run_sub_op_get(
     initial_target: Option<PeerKeyLocation>,
     out_tx: Option<tokio::sync::oneshot::Sender<SubOpGetOutcome>>,
     demand_origin: crate::ring::DemandOrigin,
+    put_origin: crate::contract::PutOrigin,
 ) {
     // A targeted sub-op: an UPDATE auto-fetch (fire-and-forget, or the
     // originator's awaited form, #5809), or subscribe's stranded-holder fetch.
@@ -4415,6 +4436,7 @@ async fn run_sub_op_get(
         initial_target,
         false,
         demand_origin,
+        put_origin,
     )
     .await;
 
@@ -4586,6 +4608,7 @@ fn sub_op_driver<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive_sub_op_get(
     op_manager: &Arc<OpManager>,
     tx: Transaction,
@@ -4594,6 +4617,7 @@ async fn drive_sub_op_get(
     initial_target: Option<PeerKeyLocation>,
     pinned_only: bool,
     demand_origin: crate::ring::DemandOrigin,
+    put_origin: crate::contract::PutOrigin,
 ) -> SubOpGetOutcome {
     // Anchor monotonic local start time on `tx` before per-attempt wire txs are
     // minted so sub-op `GetEvent::ClientTerminal.elapsed_ms` is accurate (#6514),
@@ -4630,6 +4654,7 @@ async fn drive_sub_op_get(
         false,
         crate::ring::HostingCause::SubOpGet,
         demand_origin,
+        put_origin,
     )
     .await;
 
@@ -4656,6 +4681,7 @@ async fn drive_sub_op_get(
                         crate::ring::HostingCause::SubOpGet,
                         false,
                         demand_origin,
+                        put_origin,
                     )
                     .await;
                 }
@@ -7178,6 +7204,7 @@ async fn cache_piped_code_hash_stream(
         hosting_cause,
         subscribe,
         demand_origin,
+        crate::contract::PutOrigin::GetCacheWrite,
     )
     .await;
     copy
@@ -7469,6 +7496,7 @@ where
                 hosting_cause,
                 subscribe,
                 demand_origin,
+                crate::contract::PutOrigin::GetCacheWrite,
             )
             .await;
         }
@@ -7552,6 +7580,7 @@ where
                     hosting_cause,
                     subscribe,
                     demand_origin,
+                    crate::contract::PutOrigin::GetCacheWrite,
                 )
                 .await;
             }
@@ -7758,6 +7787,7 @@ where
                             hosting_cause,
                             subscribe,
                             demand_origin,
+                            crate::contract::PutOrigin::GetCacheWrite,
                         )
                         .await;
                     }
@@ -8314,6 +8344,7 @@ where
                         hosting_cause,
                         subscribe,
                         demand_origin,
+                        crate::contract::PutOrigin::GetCacheWrite,
                     )
                     .await
                 } else {
@@ -8497,6 +8528,7 @@ where
                                         hosting_cause,
                                         subscribe,
                                         demand_origin,
+                                        crate::contract::PutOrigin::GetCacheWrite,
                                     )
                                     .await
                                     .accepted_remote;
@@ -8673,6 +8705,7 @@ where
                                     hosting_cause,
                                     subscribe,
                                     demand_origin,
+                                    crate::contract::PutOrigin::GetCacheWrite,
                                 )
                                 .await;
                                 // Existence proof (#5657) requires state from
@@ -12963,10 +12996,15 @@ mod tests {
             }
             assert_eq!(
                 args.len(),
-                9,
-                "relay callsite #{idx} should pass nine arguments (op_manager, \
+                10,
+                "relay callsite #{idx} should pass ten arguments (op_manager, \
                  requested, key, state, contract, is_client_requester, cause, \
-                 for_subscription, demand_origin). Call text: {call}"
+                 for_subscription, demand_origin, put_origin). Call text: {call}"
+            );
+            assert_eq!(
+                args[9], "crate::contract::PutOrigin::GetCacheWrite",
+                "Relay callsite #{idx} of cache_contract_locally must pass \
+                 `crate::contract::PutOrigin::GetCacheWrite`. Call text: {call}"
             );
             assert_eq!(
                 args[1], "&instance_id",
@@ -13815,6 +13853,7 @@ mod route_attempt_driver_tests {
             true,
             crate::ring::HostingCause::ClientGet,
             crate::ring::DemandOrigin::ClientGet,
+            crate::contract::PutOrigin::GetCacheWrite,
         )
         .await
     }
@@ -14042,6 +14081,7 @@ mod route_attempt_driver_tests {
             None,
             false,
             crate::ring::DemandOrigin::RepairSubOp,
+            crate::contract::PutOrigin::GetCacheWrite,
         )
         .await;
         // `Found` or not depends on the store, which is a stub here.
@@ -14736,6 +14776,7 @@ mod route_attempt_driver_tests {
             Some(peers[0].clone()),
             false,
             crate::ring::DemandOrigin::RepairSubOp,
+            crate::contract::PutOrigin::GetCacheWrite,
         )
         .await;
         assert!(
@@ -21892,6 +21933,7 @@ mod reply_hosting_gate_tests {
             crate::ring::HostingCause::Other,
             false,
             crate::ring::DemandOrigin::Other,
+            crate::contract::PutOrigin::GetCacheWrite,
         )
         .await;
         let hosted_count = op_manager.ring.hosting_contracts_count();
@@ -22050,6 +22092,7 @@ mod reply_hosting_gate_tests {
             crate::ring::HostingCause::Other,
             false,
             crate::ring::DemandOrigin::Other,
+            crate::contract::PutOrigin::GetCacheWrite,
         )
         .await;
         assert!(outcome.accepted_remote && outcome.local_copy);
@@ -22108,6 +22151,7 @@ mod reply_hosting_gate_tests {
             crate::ring::HostingCause::Other,
             false,
             crate::ring::DemandOrigin::Other,
+            crate::contract::PutOrigin::GetCacheWrite,
         )
         .await;
         assert!(held.local_copy && !held.accepted_remote);
@@ -22135,6 +22179,7 @@ mod reply_hosting_gate_tests {
             false,
             crate::ring::HostingCause::ClientGet,
             crate::ring::DemandOrigin::ClientGet,
+            crate::contract::PutOrigin::GetCacheWrite,
         )
         .await
         .expect_err("a header for another contract must be refused");
@@ -23013,6 +23058,7 @@ mod code_hash_first_get_tests {
             false,
             crate::ring::HostingCause::ClientGet,
             crate::ring::DemandOrigin::ClientGet,
+            crate::contract::PutOrigin::GetCacheWrite,
             CodeHashTerminal::Streaming {
                 key,
                 stream_id: sid_orig,
@@ -23044,6 +23090,7 @@ mod code_hash_first_get_tests {
             false,
             crate::ring::HostingCause::ClientGet,
             crate::ring::DemandOrigin::ClientGet,
+            crate::contract::PutOrigin::GetCacheWrite,
             CodeHashTerminal::Inline {
                 key,
                 state: state.clone(),
@@ -23067,6 +23114,7 @@ mod code_hash_first_get_tests {
             false,
             crate::ring::HostingCause::ClientGet,
             crate::ring::DemandOrigin::ClientGet,
+            crate::contract::PutOrigin::GetCacheWrite,
             CodeHashTerminal::Inline {
                 key,
                 state,
@@ -25985,6 +26033,7 @@ mod code_hash_first_get_tests {
             crate::ring::HostingCause::TransitGet,
             false,
             crate::ring::DemandOrigin::TransitGet,
+            crate::contract::PutOrigin::GetCacheWrite,
         )
         .await;
         assert!(
@@ -26015,6 +26064,7 @@ mod code_hash_first_get_tests {
             crate::ring::HostingCause::SubOpGet,
             false,
             crate::ring::DemandOrigin::RepairSubOp,
+            crate::contract::PutOrigin::GetCacheWrite,
         )
         .await;
         assert!(sub_op_outcome.local_copy);
@@ -26047,6 +26097,7 @@ mod code_hash_first_get_tests {
             crate::ring::HostingCause::TransitGet,
             true,
             crate::ring::DemandOrigin::TransitGet,
+            crate::contract::PutOrigin::GetCacheWrite,
         )
         .await;
         assert!(sub_transit_outcome.local_copy);
@@ -26082,6 +26133,7 @@ mod code_hash_first_get_tests {
             crate::ring::HostingCause::TransitGet,
             false,
             crate::ring::DemandOrigin::TransitGet,
+            crate::contract::PutOrigin::GetCacheWrite,
         )
         .await;
         assert!(in_use_outcome.local_copy);
@@ -26115,6 +26167,7 @@ mod code_hash_first_get_tests {
             crate::ring::HostingCause::ClientGet,
             false,
             crate::ring::DemandOrigin::ClientGet,
+            crate::contract::PutOrigin::GetCacheWrite,
         )
         .await;
         assert!(client_outcome.local_copy);
@@ -26581,6 +26634,7 @@ mod code_hash_first_get_tests {
             false,
             crate::ring::HostingCause::ClientGet,
             crate::ring::DemandOrigin::ClientGet,
+            crate::contract::PutOrigin::GetCacheWrite,
         )
         .await;
         assert!(res.is_err(), "inactivity timeout must return Err");
@@ -26720,6 +26774,7 @@ mod code_hash_first_get_tests {
                     false,
                     crate::ring::HostingCause::ClientGet,
                     crate::ring::DemandOrigin::ClientGet,
+                    crate::contract::PutOrigin::GetCacheWrite,
                 )
                 .await
                 .map(|_| ())
@@ -26893,6 +26948,7 @@ mod code_hash_first_get_tests {
             crate::ring::HostingCause::TransitGet,
             false,
             crate::ring::DemandOrigin::TransitGet,
+            crate::contract::PutOrigin::GetCacheWrite,
         )
         .await;
         assert_eq!(
@@ -26954,6 +27010,7 @@ mod code_hash_first_get_tests {
             crate::ring::HostingCause::TransitGet,
             false,
             crate::ring::DemandOrigin::TransitGet,
+            crate::contract::PutOrigin::GetCacheWrite,
         )
         .await;
         assert_eq!(outcome, CacheOutcome::default());
@@ -27033,6 +27090,7 @@ mod code_hash_first_get_tests {
             Some(peers[0].clone()),
             false,
             crate::ring::DemandOrigin::DelegateGet,
+            crate::contract::PutOrigin::GetCacheWrite,
         )
         .await;
         let _ = drive_sub_op_get(
@@ -27043,6 +27101,7 @@ mod code_hash_first_get_tests {
             Some(peers[0].clone()),
             false,
             crate::ring::DemandOrigin::RepairSubOp,
+            crate::contract::PutOrigin::GetCacheWrite,
         )
         .await;
 
@@ -27256,6 +27315,7 @@ mod code_hash_first_get_tests {
                 crate::ring::HostingCause::TransitGet,
                 false,
                 crate::ring::DemandOrigin::TransitGet,
+                crate::contract::PutOrigin::GetCacheWrite,
             )
             .await;
             assert_eq!(
@@ -27310,6 +27370,7 @@ mod code_hash_first_get_tests {
                 crate::ring::HostingCause::TransitGet,
                 false,
                 crate::ring::DemandOrigin::TransitGet,
+                crate::contract::PutOrigin::GetCacheWrite,
             )
             .await
         });
@@ -27364,6 +27425,7 @@ mod code_hash_first_get_tests {
                 crate::ring::HostingCause::TransitGet,
                 false,
                 crate::ring::DemandOrigin::TransitGet,
+                crate::contract::PutOrigin::GetCacheWrite,
             )
             .await
         });
@@ -27515,6 +27577,7 @@ mod not_found_backoff_driver_tests {
             None,
             false,
             origin,
+            crate::contract::PutOrigin::GetCacheWrite,
         )
         .await
     }

@@ -3015,6 +3015,13 @@ mod tests {
                 "the lane must run on the pool's own delegate runner"
             );
         }
+        let op_cache = op_manager
+            .summary_cache_handle()
+            .expect("RuntimePool::new must install shared_summary_cache on OpManager");
+        assert!(
+            Arc::ptr_eq(op_cache, &pool.delegate_runner.factory.shared_summary_cache),
+            "OpManager must share the pool's exact SharedSummaryCache Arc"
+        );
         for slot in &pool.runtimes {
             let executor = slot.as_ref().expect("executor present");
             assert!(Arc::ptr_eq(
