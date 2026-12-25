@@ -271,6 +271,11 @@ pub(crate) struct OpManager {
     /// Verify-soon checks of this node's own originated UPDATEs (#6143),
     /// driven by `verify_soon::run_verify_soon`.
     pub(crate) verify_soon: Arc<crate::operations::update::verify_soon::VerifySoon>,
+    /// Read-only handle to the `RuntimePool`'s shared contract summary cache
+    /// (`ContractKey -> (state_hash, StateSummary)`), used for non-blocking
+    /// pre-enqueue summary checks in broadcast dispatch without touching the
+    /// serialized contract loop.
+    summary_cache: Arc<OnceLock<crate::contract::executor::SharedSummaryCache>>,
     /// Bounded per-contract UPDATE-propagation counters. Fed from the
     /// broadcast fan-out path and drained by a periodic background task that
     /// emits an INFO `update_propagation_summary` line per window. Restores
@@ -518,6 +523,7 @@ impl Clone for OpManager {
             broadcast_spacing: self.broadcast_spacing.clone(),
             broadcast_budget: self.broadcast_budget.clone(),
             verify_soon: self.verify_soon.clone(),
+            summary_cache: self.summary_cache.clone(),
             update_propagation_stats: self.update_propagation_stats.clone(),
             pending_broadcasts: self.pending_broadcasts.clone(),
             request_router: self.request_router.clone(),
@@ -1076,6 +1082,7 @@ impl OpManager {
                 crate::ring::broadcast_coverage::BroadcastCoverageStore::new(),
             ),
             verify_soon: Arc::new(crate::operations::update::verify_soon::VerifySoon::new()),
+            summary_cache: Arc::new(OnceLock::new()),
             // The spacing waits on tokio time (`tokio::time::sleep`), so
             // it reads the same clock rather than the hosting override, which
             // sims advance by hand.
@@ -2149,6 +2156,34 @@ impl OpManager {
             }
         }
         sent.is_ok()
+    }
+
+    /// Install the executor's shared summary cache for non-blocking
+    /// pre-enqueue summary lookups in broadcast dispatch. First call wins.
+    pub(crate) fn set_summary_cache(&self, cache: crate::contract::executor::SharedSummaryCache) {
+        if self.summary_cache.set(cache).is_err() {
+            tracing::debug!("summary_cache was already initialized");
+        }
+    }
+
+    /// Look up our cached summary for `(key, state)` without blocking on the
+    /// contract loop or invoking WASM.
+    ///
+    /// Returns `Some(summary)` only when a shared summary cache is installed
+    /// and its cached `state_hash` matches `state` right now. Returns `None`
+    /// on any miss or mismatch so callers fall back conservatively.
+    pub(crate) fn cached_summary_for_state(
+        &self,
+        key: &ContractKey,
+        state: &WrappedState,
+    ) -> Option<freenet_stdlib::prelude::StateSummary<'static>> {
+        let cache = self.summary_cache.get()?;
+        let (cached_hash, summary) = {
+            let guard = crate::contract::executor::lock_fast_path_cache(cache);
+            let (hash, summary) = guard.peek(key)?;
+            (*hash, summary.clone())
+        };
+        (cached_hash == crate::wasm_runtime::state_hash(state)).then_some(summary)
     }
 
     /// Record the on-disk `contracts/` directory owned by `RuntimePool` so

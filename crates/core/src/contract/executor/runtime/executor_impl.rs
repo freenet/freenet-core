@@ -313,8 +313,34 @@ where
         related_contracts: RelatedContracts<'static>,
         code: Option<ContractContainer>,
     ) -> Result<UpsertResult, ExecutorError> {
-        self.bridged_upsert_contract_state_inner(key, update, related_contracts, code, false)
-            .await
+        self.bridged_upsert_contract_state_inner(
+            key,
+            update,
+            related_contracts,
+            code,
+            false,
+            super::UpsertBroadcastPolicy::Always,
+        )
+        .await
+    }
+
+    pub(in crate::contract::executor) async fn bridged_upsert_contract_state_with_policy(
+        &mut self,
+        key: ContractKey,
+        update: Either<WrappedState, StateDelta<'static>>,
+        related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        broadcast_policy: super::UpsertBroadcastPolicy,
+    ) -> Result<UpsertResult, ExecutorError> {
+        self.bridged_upsert_contract_state_inner(
+            key,
+            update,
+            related_contracts,
+            code,
+            false,
+            broadcast_policy,
+        )
+        .await
     }
 
     /// Inner implementation of [`bridged_upsert_contract_state`].
@@ -328,6 +354,9 @@ where
     ///   return [`ExecutorError::defer_related_fetch`] carrying the missing ids,
     ///   so the caller can off-load the GET from the serial event loop and
     ///   re-run the upsert with the states supplied. See issue #4391.
+    ///
+    /// `broadcast_policy` controls leg 4 (`BroadcastStateChange`) of
+    /// `finalize_state_commit`. Local fan-out legs always run.
     pub(in crate::contract::executor) async fn bridged_upsert_contract_state_inner(
         &mut self,
         key: ContractKey,
@@ -335,6 +364,7 @@ where
         related_contracts: RelatedContracts<'static>,
         code: Option<ContractContainer>,
         defer_related_fetch: bool,
+        broadcast_policy: super::UpsertBroadcastPolicy,
     ) -> Result<UpsertResult, ExecutorError> {
         // CRITICAL: When a ContractContainer is provided, use its key instead of the passed-in key.
         let key = if let Some(ref container) = code {
@@ -981,8 +1011,18 @@ where
                                          installed state; not emitting it twice"
                                     );
                                 } else {
-                                    self.finalize_state_commit(&key, &params, &installed_state)
-                                        .await;
+                                    let broadcast = broadcast_policy
+                                        == super::UpsertBroadcastPolicy::Always
+                                        || incoming_full_state.as_ref().is_none_or(|inc| {
+                                            installed_state.as_ref() != inc.as_ref()
+                                        });
+                                    self.finalize_state_commit(
+                                        &key,
+                                        &params,
+                                        &installed_state,
+                                        broadcast,
+                                    )
+                                    .await;
                                 }
 
                                 // NOTE: the RETURN value stays `incoming_state`
@@ -1541,7 +1581,11 @@ where
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .invalidate(&key);
-            self.commit_state_update(&key, &params, &updated_state)
+            let broadcast = broadcast_policy == super::UpsertBroadcastPolicy::Always
+                || incoming_full_state
+                    .as_ref()
+                    .is_none_or(|inc| updated_state.as_ref() != inc.as_ref());
+            self.commit_state_update(&key, &params, &updated_state, broadcast)
                 .await?;
             if trusted_stored && !recovery_performed {
                 // The new stored state came from an update the contract vouches
@@ -2655,6 +2699,7 @@ where
         key: &ContractKey,
         parameters: &Parameters<'_>,
         new_state: &WrappedState,
+        broadcast: bool,
     ) -> Result<(), ExecutorError> {
         let state_size = new_state.as_ref().len();
         if state_size > MAX_STATE_SIZE {
@@ -2721,7 +2766,8 @@ where
             "Contract state updated"
         );
 
-        self.finalize_state_commit(key, parameters, new_state).await;
+        self.finalize_state_commit(key, parameters, new_state, broadcast)
+            .await;
 
         Ok(())
     }
@@ -2787,6 +2833,7 @@ where
         key: &ContractKey,
         parameters: &Parameters<'_>,
         new_state: &WrappedState,
+        broadcast: bool,
     ) {
         // 1. Dashboard "last updated" telemetry.
         if let Some(op_manager) = &self.op_manager {
@@ -2810,7 +2857,9 @@ where
         self.send_delegate_contract_notifications(key, new_state);
 
         // 4. The network.
-        self.broadcast_state_change(*key, new_state.clone()).await;
+        if broadcast {
+            self.broadcast_state_change(*key, new_state.clone()).await;
+        }
     }
 
     /// Send notifications to delegates subscribed to a contract's state changes.
@@ -3048,7 +3097,10 @@ where
                     };
 
                     if valid && new_state.as_ref() != installed_state.as_ref() {
-                        match self.commit_state_update(&key, params, &new_state).await {
+                        match self
+                            .commit_state_update(&key, params, &new_state, true)
+                            .await
+                        {
                             Ok(()) => {
                                 *installed_state = new_state;
                                 replay_committed = true;

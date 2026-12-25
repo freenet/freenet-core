@@ -338,6 +338,7 @@ where
         key: &ContractKey,
         current_state: &WrappedState,
         incoming_state: &WrappedState,
+        broadcast_policy: super::UpsertBroadcastPolicy,
     ) -> Result<UpsertResult, ExecutorError> {
         let (current_version, current_data) = crdt_encoding::decode_state(current_state.as_ref())
             .ok_or_else(|| {
@@ -390,7 +391,15 @@ where
         // upsert_contract_state bypasses the BSC emission after the match.
         if let Ok(ref upsert_result) = result {
             match upsert_result {
-                UpsertResult::Updated(state) | UpsertResult::CurrentWon(state) => {
+                UpsertResult::Updated(state) => {
+                    let suppress = broadcast_policy
+                        == super::UpsertBroadcastPolicy::SuppressIfUnchangedFromIncoming
+                        && state.as_ref() == incoming_state.as_ref();
+                    if !suppress {
+                        self.broadcast_state_change(*key, state).await;
+                    }
+                }
+                UpsertResult::CurrentWon(state) => {
                     self.broadcast_state_change(*key, state).await;
                 }
                 UpsertResult::NoChange => {}
@@ -542,9 +551,31 @@ where
         &mut self,
         key: ContractKey,
         state: Either<WrappedState, StateDelta<'static>>,
-        _related_contracts: RelatedContracts<'static>,
+        related_contracts: RelatedContracts<'static>,
         code: Option<ContractContainer>,
     ) -> Result<UpsertResult, ExecutorError> {
+        self.upsert_contract_state_with_policy(
+            key,
+            state,
+            related_contracts,
+            code,
+            super::UpsertBroadcastPolicy::Always,
+        )
+        .await
+    }
+
+    async fn upsert_contract_state_with_policy(
+        &mut self,
+        key: ContractKey,
+        state: Either<WrappedState, StateDelta<'static>>,
+        _related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        broadcast_policy: super::UpsertBroadcastPolicy,
+    ) -> Result<UpsertResult, ExecutorError> {
+        let incoming_full_state = match &state {
+            Either::Left(s) => Some(s.clone()),
+            Either::Right(_) => None,
+        };
         // Mock runtime implements a simple CRDT-like merge strategy to ensure
         // deterministic convergence in simulation tests:
         // - Compare incoming state with current state using blake3 hash
@@ -571,7 +602,12 @@ where
                         // with the delta path. See #3070.
                         if is_crdt_contract(key.id()) {
                             return self
-                                .apply_crdt_full_state(&key, &current_state, &incoming_state)
+                                .apply_crdt_full_state(
+                                    &key,
+                                    &current_state,
+                                    &incoming_state,
+                                    broadcast_policy,
+                                )
                                 .await;
                         }
 
@@ -609,7 +645,12 @@ where
                         // with the delta path. See #3070.
                         if is_crdt_contract(key.id()) {
                             return self
-                                .apply_crdt_full_state(&key, &current_state, &incoming_state)
+                                .apply_crdt_full_state(
+                                    &key,
+                                    &current_state,
+                                    &incoming_state,
+                                    broadcast_policy,
+                                )
                                 .await;
                         }
 
@@ -742,7 +783,17 @@ where
         // Echo-back prevention is handled by summary comparison in p2p_protoc.
         if let Ok(ref upsert_result) = result {
             match upsert_result {
-                UpsertResult::Updated(state) | UpsertResult::CurrentWon(state) => {
+                UpsertResult::Updated(state) => {
+                    let suppress = broadcast_policy
+                        == super::UpsertBroadcastPolicy::SuppressIfUnchangedFromIncoming
+                        && incoming_full_state
+                            .as_ref()
+                            .is_some_and(|inc| state.as_ref() == inc.as_ref());
+                    if !suppress {
+                        self.broadcast_state_change(key, state).await;
+                    }
+                }
+                UpsertResult::CurrentWon(state) => {
                     self.broadcast_state_change(key, state).await;
                 }
                 UpsertResult::NoChange => {}

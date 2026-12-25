@@ -884,6 +884,7 @@ impl RuntimePool {
             super::summary_budget_for(effective_ram, pool_size_usize),
             Some(exec_metrics.summary_cache_gauges().clone()),
         );
+        op_manager.set_summary_cache(shared_summary_cache.clone());
         let shared_delta_cache = super::new_delta_cache(
             super::pool_delta_budget_for(effective_ram, pool_size_usize),
             super::delta_budget_for(effective_ram, pool_size_usize),
@@ -1646,10 +1647,34 @@ impl ContractExecutor for RuntimePool {
         related_contracts: RelatedContracts<'static>,
         code: Option<ContractContainer>,
     ) -> Result<UpsertResult, ExecutorError> {
+        self.upsert_contract_state_with_policy(
+            key,
+            update,
+            related_contracts,
+            code,
+            super::UpsertBroadcastPolicy::Always,
+        )
+        .await
+    }
+
+    async fn upsert_contract_state_with_policy(
+        &mut self,
+        key: ContractKey,
+        update: Either<WrappedState, StateDelta<'static>>,
+        related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        broadcast_policy: super::UpsertBroadcastPolicy,
+    ) -> Result<UpsertResult, ExecutorError> {
         self.track_contract_checkout(&key);
         let mut executor = self.pop_executor().await;
         let result = executor
-            .upsert_contract_state(key, update, related_contracts, code)
+            .upsert_contract_state_with_policy(
+                key,
+                update,
+                related_contracts,
+                code,
+                broadcast_policy,
+            )
             .await;
         self.return_checked(executor, "upsert_contract_state").await;
         self.track_contract_return(&key);
@@ -1663,11 +1688,36 @@ impl ContractExecutor for RuntimePool {
         related_contracts: RelatedContracts<'static>,
         code: Option<ContractContainer>,
     ) -> Result<UpsertOutcome, ExecutorError> {
+        self.upsert_contract_state_deferrable_with_policy(
+            key,
+            update,
+            related_contracts,
+            code,
+            super::UpsertBroadcastPolicy::Always,
+        )
+        .await
+    }
+
+    async fn upsert_contract_state_deferrable_with_policy(
+        &mut self,
+        key: ContractKey,
+        update: Either<WrappedState, StateDelta<'static>>,
+        related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        broadcast_policy: super::UpsertBroadcastPolicy,
+    ) -> Result<UpsertOutcome, ExecutorError> {
         self.track_contract_checkout(&key);
         let mut executor = self.pop_executor().await;
         let result = bridged_upsert_outcome(
             executor
-                .bridged_upsert_contract_state_inner(key, update, related_contracts, code, true)
+                .bridged_upsert_contract_state_inner(
+                    key,
+                    update,
+                    related_contracts,
+                    code,
+                    true,
+                    broadcast_policy,
+                )
                 .await,
         );
         self.return_checked(executor, "upsert_contract_state_deferrable")

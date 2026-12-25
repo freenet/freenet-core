@@ -1492,6 +1492,24 @@ impl ContractExecutor for Executor<MockWasmRuntime, MockStateStorage> {
             .await
     }
 
+    async fn upsert_contract_state_with_policy(
+        &mut self,
+        key: ContractKey,
+        update: Either<WrappedState, StateDelta<'static>>,
+        related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        broadcast_policy: super::UpsertBroadcastPolicy,
+    ) -> Result<UpsertResult, ExecutorError> {
+        self.bridged_upsert_contract_state_with_policy(
+            key,
+            update,
+            related_contracts,
+            code,
+            broadcast_policy,
+        )
+        .await
+    }
+
     async fn upsert_contract_state_deferrable(
         &mut self,
         key: ContractKey,
@@ -1500,8 +1518,36 @@ impl ContractExecutor for Executor<MockWasmRuntime, MockStateStorage> {
         code: Option<ContractContainer>,
     ) -> Result<UpsertOutcome, ExecutorError> {
         super::runtime::bridged_upsert_outcome(
-            self.bridged_upsert_contract_state_inner(key, update, related_contracts, code, true)
-                .await,
+            self.bridged_upsert_contract_state_inner(
+                key,
+                update,
+                related_contracts,
+                code,
+                true,
+                super::UpsertBroadcastPolicy::Always,
+            )
+            .await,
+        )
+    }
+
+    async fn upsert_contract_state_deferrable_with_policy(
+        &mut self,
+        key: ContractKey,
+        update: Either<WrappedState, StateDelta<'static>>,
+        related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        broadcast_policy: super::UpsertBroadcastPolicy,
+    ) -> Result<UpsertOutcome, ExecutorError> {
+        super::runtime::bridged_upsert_outcome(
+            self.bridged_upsert_contract_state_inner(
+                key,
+                update,
+                related_contracts,
+                code,
+                true,
+                broadcast_policy,
+            )
+            .await,
         )
     }
 

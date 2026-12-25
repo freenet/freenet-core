@@ -900,6 +900,20 @@ impl P2pConnManager {
             }
         }
 
+        // Pre-enqueue convergence filter: drop eager targets already known to
+        // hold `new_state`'s summary using only the shared summary cache and
+        // `InterestManager`, avoiding wasted `BroadcastQueue` entries and
+        // `GetSummaryQuery` trips through the serialized contract loop.
+        if !eager_targets.is_empty() {
+            let _ = Self::filter_converged_eager_targets(
+                op_manager,
+                &key,
+                &new_state,
+                &mut eager_targets,
+                now,
+            );
+        }
+
         // Cost telemetry (cost-aware eviction, #4861): attribute eager fan-out
         // message COUNT here; lazy OfferState messages are attributed when
         // actually flushed by `broadcast_tree::flush_due_lazy_offers_once`.
@@ -986,6 +1000,65 @@ impl P2pConnManager {
                 .await;
             }
         }
+    }
+
+    /// Pre-enqueue convergence filter for eager broadcast targets.
+    ///
+    /// Drops peers already known to be converged with `new_state` (byte-equal
+    /// cached summary or cached empty-delta verdict) without touching the
+    /// serialized contract loop. Conservative on every miss: if our shared
+    /// summary cache is absent or does not match `new_state`'s hash, a peer
+    /// lacks a cached summary, or `verify_soon` holds a live forced mark for
+    /// `(key, peer)`, the peer remains in `eager_targets` for the normal leg.
+    pub(super) fn filter_converged_eager_targets(
+        op_manager: &OpManager,
+        key: &freenet_stdlib::prelude::ContractKey,
+        new_state: &freenet_stdlib::prelude::WrappedState,
+        eager_targets: &mut Vec<crate::ring::PeerKeyLocation>,
+        now: tokio::time::Instant,
+    ) -> usize {
+        let Some(our_summary) = op_manager.cached_summary_for_state(key, new_state) else {
+            return 0;
+        };
+        let mut skipped = 0usize;
+        eager_targets.retain(|target| {
+            let peer_key = crate::ring::PeerKey::from(target.pub_key().clone());
+            // #6143 verify-soon escalation: a live forced mark must reach
+            // `broadcast_to_single_peer` so `take_forced` consumes it and sends
+            // full state regardless of cached summaries.
+            if op_manager.verify_soon.has_forced(key, &peer_key, now) {
+                return true;
+            }
+            let Some(skip_ev) = op_manager
+                .interest_manager
+                .peer_known_converged_with_summary(key, &peer_key, our_summary.as_ref())
+            else {
+                return true;
+            };
+            crate::config::GlobalTestMetrics::record_fanout_summary_skip();
+            crate::operations::update::propagation_stats::record_propagation_event(
+                op_manager,
+                key.id(),
+                skip_ev,
+            );
+            // Refresh interest TTL just like `broadcast_to_single_peer` does
+            // on a converged skip (#3046, #3093), so skipping an unchanged
+            // peer never ages its interest entry past `INTEREST_TTL`.
+            op_manager
+                .interest_manager
+                .refresh_peer_interest(key, &peer_key);
+            skipped += 1;
+            false
+        });
+        if skipped > 0 {
+            tracing::trace!(
+                contract = %key,
+                skipped,
+                remaining = eager_targets.len(),
+                "Pre-enqueue broadcast filter skipped converged eager targets"
+            );
+        }
+        skipped
     }
 
     /// Send state to a specific peer that reported a stale summary.
@@ -1958,6 +2031,354 @@ mod broadcast_fanout_cost_pin_tests {
                 t0 + P2pConnManager::BROADCAST_RETRY_TTL,
             ),
             "expired-but-unswept entry on is_retry=true must abort instead of resetting"
+        );
+    }
+
+    async fn make_broadcast_filter_test_op_manager(
+        id: &str,
+    ) -> std::sync::Arc<crate::node::OpManager> {
+        let config_args = crate::config::ConfigArgs {
+            id: Some(id.to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let (_notifications, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(16);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = std::sync::Arc::new(
+            crate::node::OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager.ring.attach_op_manager(&op_manager);
+        op_manager
+    }
+
+    fn install_test_summary(
+        op_manager: &crate::node::OpManager,
+        key: freenet_stdlib::prelude::ContractKey,
+        state: &freenet_stdlib::prelude::WrappedState,
+        summary: freenet_stdlib::prelude::StateSummary<'static>,
+    ) {
+        let cache = crate::contract::executor::new_summary_cache(1024 * 1024, 1024 * 1024, None);
+        let hash = crate::wasm_runtime::state_hash(state);
+        {
+            let mut guard = crate::contract::executor::lock_fast_path_cache(&cache);
+            guard.put(key, (hash, summary));
+        }
+        op_manager.set_summary_cache(cache);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn filter_converged_eager_targets_skips_warm_converged_peers_and_refreshes_ttl() {
+        use super::P2pConnManager;
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+        use crate::ring::{PeerKey, PeerKeyLocation};
+        use crate::transport::TransportPublicKey;
+        use freenet_stdlib::prelude::{
+            CodeHash, ContractInstanceId, ContractKey, StateDelta, StateSummary, WrappedState,
+        };
+        use std::net::SocketAddr;
+        use std::time::Duration;
+
+        let op_manager = make_broadcast_filter_test_op_manager("filter-warm").await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xA1; 32]),
+            CodeHash::new([0xB2; 32]),
+        );
+        let state = WrappedState::new(b"current-state-v1".to_vec());
+        let our_summary = StateSummary::from(b"summary-v1".to_vec());
+        let alt_converged_summary = StateSummary::from(b"summary-v1-nondet".to_vec());
+        let stale_summary = StateSummary::from(b"summary-v0-stale".to_vec());
+
+        install_test_summary(&op_manager, key, &state, our_summary.clone());
+
+        let p_equal = PeerKeyLocation::new(
+            TransportPublicKey::from_bytes([1u8; 32]),
+            "127.0.0.1:48101".parse::<SocketAddr>().unwrap(),
+        );
+        let p_cached = PeerKeyLocation::new(
+            TransportPublicKey::from_bytes([2u8; 32]),
+            "127.0.0.1:48102".parse::<SocketAddr>().unwrap(),
+        );
+        let p_stale = PeerKeyLocation::new(
+            TransportPublicKey::from_bytes([3u8; 32]),
+            "127.0.0.1:48103".parse::<SocketAddr>().unwrap(),
+        );
+
+        let pk_equal = PeerKey::from(p_equal.pub_key().clone());
+        let pk_cached = PeerKey::from(p_cached.pub_key().clone());
+        let pk_stale = PeerKey::from(p_stale.pub_key().clone());
+
+        op_manager.interest_manager.register_peer_interest(
+            &key,
+            pk_equal.clone(),
+            Some(our_summary.clone()),
+            false,
+        );
+
+        op_manager.interest_manager.register_peer_interest(
+            &key,
+            pk_cached.clone(),
+            Some(alt_converged_summary.clone()),
+            false,
+        );
+        op_manager.interest_manager.cache_delta(
+            &key,
+            alt_converged_summary.as_ref(),
+            our_summary.as_ref(),
+            StateDelta::from(Vec::<u8>::new()),
+        );
+
+        op_manager.interest_manager.register_peer_interest(
+            &key,
+            pk_stale.clone(),
+            Some(stale_summary),
+            false,
+        );
+
+        // Advance more than half of INTEREST_TTL (20 min) so only refreshed
+        // peers survive a subsequent half-TTL advance.
+        tokio::time::advance(Duration::from_secs(12 * 60)).await;
+
+        let mut eager = vec![p_equal.clone(), p_cached.clone(), p_stale.clone()];
+        let now = op_manager.ring.time_source.now();
+        let skipped = P2pConnManager::filter_converged_eager_targets(
+            &op_manager,
+            &key,
+            &state,
+            &mut eager,
+            now,
+        );
+
+        assert_eq!(
+            skipped, 2,
+            "byte-equal and cached-converged peers must be skipped"
+        );
+        assert_eq!(
+            eager.len(),
+            1,
+            "only stale peer should remain in eager_targets"
+        );
+        assert_eq!(eager[0].pub_key(), p_stale.pub_key());
+
+        let counts = op_manager
+            .update_propagation_stats
+            .events_for_test(key.id());
+        assert_eq!(counts.get(Ev::SkipSummaryEqual), 1);
+        assert_eq!(counts.get(Ev::SkipCachedConverged), 1);
+
+        // Advance another 10 minutes (total 22 min > 20 min INTEREST_TTL):
+        // p_stale (not refreshed by filter) expires, while p_equal and p_cached
+        // (refreshed at t=12m) must still be live!
+        tokio::time::advance(Duration::from_secs(10 * 60)).await;
+        let expired = op_manager.interest_manager.sweep_expired_interests();
+        assert!(
+            expired.iter().any(|(k, p)| k == &key && p == &pk_stale),
+            "unrefreshed stale peer should expire past INTEREST_TTL"
+        );
+        assert!(
+            !expired.iter().any(|(k, p)| k == &key && p == &pk_equal),
+            "skipped byte-equal peer must have its interest TTL refreshed"
+        );
+        assert!(
+            !expired.iter().any(|(k, p)| k == &key && p == &pk_cached),
+            "skipped cached-converged peer must have its interest TTL refreshed"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn filter_converged_eager_targets_falls_back_when_cache_cold_or_mismatched() {
+        use super::P2pConnManager;
+        use crate::ring::{PeerKey, PeerKeyLocation};
+        use crate::transport::TransportPublicKey;
+        use freenet_stdlib::prelude::{
+            CodeHash, ContractInstanceId, ContractKey, StateSummary, WrappedState,
+        };
+        use std::net::SocketAddr;
+
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xC3; 32]),
+            CodeHash::new([0xD4; 32]),
+        );
+        let state_v1 = WrappedState::new(b"state-v1".to_vec());
+        let state_v2 = WrappedState::new(b"state-v2".to_vec());
+        let summary_v1 = StateSummary::from(b"summary-v1".to_vec());
+
+        let peer = PeerKeyLocation::new(
+            TransportPublicKey::from_bytes([4u8; 32]),
+            "127.0.0.1:48104".parse::<SocketAddr>().unwrap(),
+        );
+        let peer_key = PeerKey::from(peer.pub_key().clone());
+
+        // Case A: no summary_cache installed on OpManager -> keep all targets.
+        let op_cold = make_broadcast_filter_test_op_manager("filter-cold").await;
+        op_cold.interest_manager.register_peer_interest(
+            &key,
+            peer_key.clone(),
+            Some(summary_v1.clone()),
+            false,
+        );
+        let mut eager = vec![peer.clone()];
+        let skipped = P2pConnManager::filter_converged_eager_targets(
+            &op_cold,
+            &key,
+            &state_v1,
+            &mut eager,
+            op_cold.ring.time_source.now(),
+        );
+        assert_eq!(skipped, 0);
+        assert_eq!(eager.len(), 1);
+
+        // Case B: summary_cache holds state_v1, broadcast is for state_v2 -> hash mismatch, keep.
+        install_test_summary(&op_cold, key, &state_v1, summary_v1.clone());
+        let mut eager = vec![peer.clone()];
+        let skipped = P2pConnManager::filter_converged_eager_targets(
+            &op_cold,
+            &key,
+            &state_v2,
+            &mut eager,
+            op_cold.ring.time_source.now(),
+        );
+        assert_eq!(
+            skipped, 0,
+            "stale summary cache entry must not suppress newer state"
+        );
+        assert_eq!(eager.len(), 1);
+
+        // Case C: summary_cache matches state_v1, but peer has no cached summary -> keep.
+        let peer_no_sum = PeerKeyLocation::new(
+            TransportPublicKey::from_bytes([5u8; 32]),
+            "127.0.0.1:48105".parse::<SocketAddr>().unwrap(),
+        );
+        op_cold.interest_manager.register_peer_interest(
+            &key,
+            PeerKey::from(peer_no_sum.pub_key().clone()),
+            None,
+            false,
+        );
+        let mut eager = vec![peer_no_sum];
+        let skipped = P2pConnManager::filter_converged_eager_targets(
+            &op_cold,
+            &key,
+            &state_v1,
+            &mut eager,
+            op_cold.ring.time_source.now(),
+        );
+        assert_eq!(skipped, 0);
+        assert_eq!(eager.len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn filter_converged_eager_targets_preserves_peer_with_live_verify_soon_forced_mark() {
+        use super::P2pConnManager;
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+        use crate::ring::{PeerKey, PeerKeyLocation};
+        use crate::transport::TransportPublicKey;
+        use freenet_stdlib::prelude::{
+            CodeHash, ContractInstanceId, ContractKey, StateSummary, WrappedState,
+        };
+        use std::net::SocketAddr;
+
+        let op_manager = make_broadcast_filter_test_op_manager("filter-forced").await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xE5; 32]),
+            CodeHash::new([0xF6; 32]),
+        );
+        let state = WrappedState::new(b"forced-state".to_vec());
+        let summary = StateSummary::from(b"forced-summary".to_vec());
+        install_test_summary(&op_manager, key, &state, summary.clone());
+
+        let peer = PeerKeyLocation::new(
+            TransportPublicKey::from_bytes([6u8; 32]),
+            "127.0.0.1:48106".parse::<SocketAddr>().unwrap(),
+        );
+        let peer_key = PeerKey::from(peer.pub_key().clone());
+        op_manager.interest_manager.register_peer_interest(
+            &key,
+            peer_key.clone(),
+            Some(summary),
+            false,
+        );
+
+        let now = op_manager.ring.time_source.now();
+        op_manager
+            .verify_soon
+            .arm_forced_for_test(key, peer_key, now);
+
+        let mut eager = vec![peer.clone()];
+        let skipped = P2pConnManager::filter_converged_eager_targets(
+            &op_manager,
+            &key,
+            &state,
+            &mut eager,
+            now,
+        );
+        assert_eq!(
+            skipped, 0,
+            "peer with live verify_soon forced mark must bypass pre-enqueue convergence skip"
+        );
+        assert_eq!(eager.len(), 1);
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key.id())
+                .get(Ev::SkipSummaryEqual),
+            0
+        );
+    }
+
+    #[test]
+    fn handle_broadcast_state_change_filters_converged_eager_targets_before_enqueue_pin() {
+        let fn_start = BROADCAST_SRC
+            .find("pub(super) async fn handle_broadcast_state_change(")
+            .expect("handle_broadcast_state_change");
+        let heal_start = BROADCAST_SRC
+            .find("pub(super) async fn handle_sync_state_to_peer(")
+            .expect("handle_sync_state_to_peer");
+        let heal_end = BROADCAST_SRC[heal_start..]
+            .find("async fn broadcast_state_to_peers(")
+            .map(|offset| heal_start + offset)
+            .expect("broadcast_state_to_peers after handle_sync_state_to_peer");
+
+        let fanout_body = &BROADCAST_SRC[fn_start..heal_start];
+        let heal_body = &BROADCAST_SRC[heal_start..heal_end];
+
+        let partition_at = fanout_body
+            .find("partition_targets(")
+            .expect("partition_targets call");
+        let filter_needle = concat!("filter_converged_", "eager_targets(");
+        let filter_at = fanout_body
+            .find(filter_needle)
+            .expect("filter_converged_eager_targets call");
+        let meter_at = fanout_body
+            .find(concat!("ResourceType::", "Broadcast", "MessagesSent"))
+            .expect("BroadcastMessagesSent meter report");
+        let enqueue_at = fanout_body
+            .find("self.broadcast_queue\n                    .enqueue(")
+            .expect("broadcast_queue.enqueue call");
+
+        assert!(
+            partition_at < filter_at && filter_at < meter_at && meter_at < enqueue_at,
+            "filter_converged_eager_targets must run after partition_targets and before              BroadcastMessagesSent and broadcast_queue.enqueue"
+        );
+        assert!(
+            !heal_body.contains(filter_needle),
+            "handle_sync_state_to_peer must NOT pre-filter converged targets (targeted heals              and verify_soon forced legs must reach broadcast_to_single_peer)"
         );
     }
 }

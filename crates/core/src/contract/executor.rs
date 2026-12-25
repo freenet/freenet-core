@@ -1120,6 +1120,20 @@ pub(crate) enum UpsertResult {
     CurrentWon(WrappedState),
 }
 
+/// Controls whether a committed upsert emits the network `BroadcastStateChange`
+/// fan-out leg (leg 4 of `finalize_state_commit`). Local fan-out legs
+/// (telemetry, WebSocket clients, subscribed delegates) always run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UpsertBroadcastPolicy {
+    /// Always emit `BroadcastStateChange` when state is stored or updated.
+    Always,
+    /// Suppress `BroadcastStateChange` when the stored state matches the
+    /// incoming state (e.g. `PutOrigin::GetCacheWrite`, where the network
+    /// already holds that state), while still broadcasting when a CRDT merge
+    /// synthesizes a state different from the incoming bytes.
+    SuppressIfUnchangedFromIncoming,
+}
+
 /// Outcome of a *deferrable* upsert (see
 /// [`ContractExecutor::upsert_contract_state_deferrable`]).
 ///
@@ -1184,6 +1198,21 @@ pub(crate) trait ContractExecutor: Send + 'static {
         code: Option<ContractContainer>,
     ) -> impl Future<Output = Result<UpsertResult, ExecutorError>> + Send;
 
+    /// Like [`upsert_contract_state`](Self::upsert_contract_state), with an explicit
+    /// [`UpsertBroadcastPolicy`] controlling leg 4 (`BroadcastStateChange`) of
+    /// `finalize_state_commit`. Local fan-out legs (telemetry, WebSocket clients,
+    /// subscribed delegates) always run.
+    fn upsert_contract_state_with_policy(
+        &mut self,
+        key: ContractKey,
+        update: Either<WrappedState, StateDelta<'static>>,
+        related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        _broadcast_policy: UpsertBroadcastPolicy,
+    ) -> impl Future<Output = Result<UpsertResult, ExecutorError>> + Send {
+        self.upsert_contract_state(key, update, related_contracts, code)
+    }
+
     /// Like [`upsert_contract_state`](Self::upsert_contract_state), but when the
     /// upsert needs related contracts that are not held locally, it does NOT
     /// await the network GET inline. Instead it rolls back any partial work and
@@ -1208,6 +1237,30 @@ pub(crate) trait ContractExecutor: Send + 'static {
             self.upsert_contract_state(key, update, related_contracts, code)
                 .await
                 .map(UpsertOutcome::Completed)
+        }
+    }
+
+    /// Like [`upsert_contract_state_deferrable`](Self::upsert_contract_state_deferrable),
+    /// with an explicit [`UpsertBroadcastPolicy`] controlling leg 4
+    /// (`BroadcastStateChange`) of `finalize_state_commit`.
+    fn upsert_contract_state_deferrable_with_policy(
+        &mut self,
+        key: ContractKey,
+        update: Either<WrappedState, StateDelta<'static>>,
+        related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        broadcast_policy: UpsertBroadcastPolicy,
+    ) -> impl Future<Output = Result<UpsertOutcome, ExecutorError>> + Send {
+        async move {
+            self.upsert_contract_state_with_policy(
+                key,
+                update,
+                related_contracts,
+                code,
+                broadcast_policy,
+            )
+            .await
+            .map(UpsertOutcome::Completed)
         }
     }
 

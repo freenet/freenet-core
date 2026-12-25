@@ -415,7 +415,7 @@ fn the_install_reset_precedes_the_store() {
 fn the_recovery_reset_precedes_the_commit() {
     let src = include_str!("../runtime/executor_impl.rs");
     let commit_at = src
-        .find("self.commit_state_update(&key, &params, &updated_state)")
+        .find("self.commit_state_update(&key, &params, &updated_state,")
         .expect("final commit of the merge path");
     let before = &src[..commit_at];
     let gate = before
