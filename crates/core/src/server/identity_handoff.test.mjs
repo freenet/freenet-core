@@ -60,7 +60,7 @@ const TOKEN = '5Hb8vGJ1rQ2kz7mN9pXwYtLcA3dFeR6sUjKhVgB4nCo';
 
 const recv = new Function(
   `${region(receiverSrc, 'identity-handoff:BEGIN', 'identity-handoff:END', 'function isPlausibleToken(')}
-return { isPlausibleToken, classifyReply };`,
+return { isPlausibleToken, classifyReply, pickKey };`,
 )();
 const srcHelpers = new Function(
   `${region(sourceSrc, 'identity-handoff-source:BEGIN', 'identity-handoff-source:END', 'function isPlausibleToken(')}
@@ -117,6 +117,21 @@ check(
   recv.classifyReply('freenet-identity-handoff', SOURCE, true, SOURCE) ===
     undefined,
 );
+
+check('one source waiting: wait', recv.pickKey([undefined]) === undefined);
+check('one source without a key: none', recv.pickKey([null]) === null);
+check('one source with a key: that key', recv.pickKey(['a']) === 'a');
+check('both have a key: the first', recv.pickKey(['a', 'b']) === 'a');
+check('first has none: the second', recv.pickKey([null, 'b']) === 'b');
+check(
+  'a key from the second waits for the first',
+  recv.pickKey([undefined, 'b']) === undefined,
+);
+check(
+  'a key from the first does not wait for the second',
+  recv.pickKey(['a', undefined]) === 'a',
+);
+check('nobody has a key: none', recv.pickKey([null, null]) === null);
 
 const req = { type: 'freenet-identity-handoff-request' };
 let reads = 0;
@@ -177,16 +192,21 @@ function makeStorage(initial) {
   };
 }
 
-function runReceiver({ origin = WEB, protocol = 'https:', storage }) {
+function runReceiver({
+  origin = WEB,
+  protocol = 'https:',
+  storage,
+  sources = [SOURCE],
+}) {
   const listeners = [];
   const timers = [];
   const frames = [];
-  const frameWindow = {
+  const makeFrameWindow = () => ({
     posted: [],
     postMessage(msg, target) {
       this.posted.push({ msg, target });
     },
-  };
+  });
   const window = {
     addEventListener: (t, f) => t === 'message' && listeners.push(f),
     removeEventListener: (t, f) => {
@@ -201,7 +221,7 @@ function runReceiver({ origin = WEB, protocol = 'https:', storage }) {
         style: {},
         loadListeners: [],
         parentNode: null,
-        contentWindow: frameWindow,
+        contentWindow: makeFrameWindow(),
         setAttribute(k, v) {
           this.attrs[k] = v;
         },
@@ -240,16 +260,19 @@ function runReceiver({ origin = WEB, protocol = 'https:', storage }) {
     `${receiverSrc}\nreturn freenetIdentityHandoff;`,
   )(window, document, { origin, protocol }, storage, setTimeout, clearTimeout);
   let doneCount = 0;
-  fn(SOURCE, () => doneCount++);
+  fn(sources, () => doneCount++);
   return {
     get doneCount() {
       return doneCount;
     },
     frames,
-    frameWindow,
+    // The first source's frame.
+    get frameWindow() {
+      return frames[0].contentWindow;
+    },
     listeners,
-    load() {
-      frames[0].loadListeners.forEach((f) => f());
+    load(i = 0) {
+      frames[i].loadListeners.forEach((f) => f());
     },
     // Delays of the timers still pending.
     pending() {
@@ -436,6 +459,178 @@ console.log('receiver');
   check(
     'storage throws: done synchronously',
     r.doneCount === 1 && r.frames.length === 0,
+  );
+}
+
+// Several sources: river. asks web. first, then try.
+console.log('receiver, two sources');
+const RIVER = 'https://river.example.test';
+const WEB_KEY = 'web-key';
+const TRY_KEY = 'try-key';
+// One river. shell with both frames created, and `answer(i, token)` as the
+// source behind frame i.
+function runRiver(initial) {
+  const storage = makeStorage(initial);
+  const r = runReceiver({ origin: RIVER, storage, sources: [WEB, SOURCE] });
+  return {
+    r,
+    storage,
+    key: () => storage.getItem('__freenet_user_token__'),
+    answer(i, token) {
+      r.deliver({
+        source: r.frames[i].contentWindow,
+        origin: [WEB, SOURCE][i],
+        data: { type: 'freenet-identity-handoff', token },
+      });
+    },
+    clean: () =>
+      r.doneCount === 1 &&
+      r.pending().length === 0 &&
+      r.listeners.length === 0 &&
+      r.frames.every((f) => f.parentNode === null) &&
+      storage.getItem('__freenet_identity_handoff__') === '1',
+  };
+}
+{
+  const { r } = runRiver();
+  check(
+    'both sources are asked at the same time, so the limits do not add up',
+    r.frames.map((f) => f.src).join() ===
+      `${WEB}/v1/hosted/handoff,${SOURCE}/v1/hosted/handoff` &&
+      r.pending().join() === '5000,5000',
+  );
+  r.load(0);
+  r.load(1);
+  check(
+    'each frame is asked with its own source as the target',
+    r.frames[0].contentWindow.posted.map((p) => p.target).join() === WEB &&
+      r.frames[1].contentWindow.posted.map((p) => p.target).join() === SOURCE,
+  );
+}
+{
+  const t = runRiver();
+  t.r.load(0);
+  t.answer(0, WEB_KEY);
+  check(
+    'key on web.: used at once, without waiting for try.',
+    t.key() === WEB_KEY && t.clean(),
+  );
+  t.r.load(1);
+  t.answer(1, TRY_KEY);
+  check(
+    'a later answer from try. changes nothing',
+    t.key() === WEB_KEY && t.clean(),
+  );
+}
+{
+  const t = runRiver();
+  t.r.load(0);
+  t.r.load(1);
+  t.answer(1, TRY_KEY);
+  check(
+    'try. answers first: its key waits for web.',
+    t.r.doneCount === 0 && t.key() === null,
+  );
+  t.answer(0, WEB_KEY);
+  check('different keys on both: web. wins', t.key() === WEB_KEY && t.clean());
+}
+{
+  const t = runRiver();
+  t.r.load(0);
+  t.r.load(1);
+  t.answer(1, TRY_KEY);
+  t.answer(0, null);
+  check('key only on try.: used', t.key() === TRY_KEY && t.clean());
+}
+{
+  const t = runRiver();
+  t.r.load(0);
+  t.r.load(1);
+  t.answer(0, null);
+  check('web. has none: still waiting for try.', t.r.doneCount === 0);
+  t.answer(1, null);
+  check(
+    'no key anywhere: done as soon as both have said so',
+    t.key() === null && t.clean(),
+  );
+}
+{
+  const t = runRiver();
+  t.r.load(1);
+  t.answer(1, TRY_KEY);
+  check('web. never loads: waiting', t.r.pending().join() === '5000');
+  t.r.fireTimer(5000);
+  check(
+    'web. never loads: the key from try. at the load limit',
+    t.key() === TRY_KEY && t.clean(),
+  );
+}
+{
+  const t = runRiver();
+  t.r.load(0);
+  t.r.load(1);
+  t.answer(1, TRY_KEY);
+  t.r.fireTimer(1000);
+  check(
+    'web. loads but is silent (404): the key from try. at the reply grace',
+    t.key() === TRY_KEY && t.clean(),
+  );
+}
+{
+  const t = runRiver();
+  t.r.load(0);
+  t.r.fireTimer(1000);
+  t.answer(0, WEB_KEY);
+  check(
+    'web. out of time: its late answer is ignored, try. still awaited',
+    t.key() === null && t.r.doneCount === 0,
+  );
+  t.r.fireTimer(5000);
+  check('neither answers: done with no key', t.key() === null && t.clean());
+}
+{
+  const t = runRiver();
+  t.r.load(0);
+  t.r.load(1);
+  // The right window with the other source's origin, both ways round.
+  t.r.deliver({
+    source: t.r.frames[0].contentWindow,
+    origin: SOURCE,
+    data: reply,
+  });
+  t.r.deliver({
+    source: t.r.frames[1].contentWindow,
+    origin: WEB,
+    data: reply,
+  });
+  check(
+    'a source cannot answer through another source\'s frame',
+    t.r.doneCount === 0 && t.key() === null,
+  );
+}
+{
+  const t = runRiver({ __freenet_user_token__: 'existing' });
+  check(
+    'existing key: neither source is asked',
+    t.r.doneCount === 1 && t.r.frames.length === 0 && t.key() === 'existing',
+  );
+}
+{
+  const t = runRiver();
+  t.r.load(0);
+  t.storage.setItem('__freenet_user_token__', 'minted-by-other-tab');
+  t.answer(0, WEB_KEY);
+  check(
+    'a key stored meanwhile is not overwritten',
+    t.key() === 'minted-by-other-tab' && t.r.doneCount === 1,
+  );
+}
+{
+  const r = runReceiver({ storage: makeStorage(), sources: [WEB, SOURCE] });
+  check(
+    'on web. itself: only the other source is asked',
+    r.frames.length === 1 &&
+      r.frames[0].src === `${SOURCE}/v1/hosted/handoff`,
   );
 }
 

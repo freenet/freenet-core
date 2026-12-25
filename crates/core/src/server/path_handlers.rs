@@ -1776,7 +1776,7 @@ pub(super) async fn contract_home(
     hosted_mode: bool,
     cache: &WebappCache,
     custom_domain: Option<&super::custom_domains::CustomDomainRequest>,
-    handoff_source: Option<&str>,
+    handoff_sources: &[String],
 ) -> Result<impl IntoResponse + use<>, WebSocketApiError> {
     let instance_id = ContractInstanceId::from_base58(&key).map_err(|err| {
         debug!("contract_home: Failed to parse contract key: {}", err);
@@ -1825,7 +1825,7 @@ pub(super) async fn contract_home(
         sub_path,
         hosted_mode,
         custom_domain,
-        handoff_source,
+        handoff_sources,
     ) {
         Ok(b) => Ok(b.into_response()),
         Err(err) => {
@@ -3103,7 +3103,7 @@ pub(super) fn sanitize_shell_sub_path(sub_path: &str) -> Result<String, WebSocke
 #[cfg(test)]
 pub(crate) async fn shell_html_for_handoff_test(
     hosted_mode: bool,
-    handoff_source: Option<&str>,
+    handoff_sources: &[String],
 ) -> String {
     let token = AuthToken::generate();
     let resp = shell_page_for(
@@ -3114,7 +3114,7 @@ pub(crate) async fn shell_html_for_handoff_test(
         None,
         hosted_mode,
         None,
-        handoff_source,
+        handoff_sources,
     )
     .expect("shell page renders")
     .into_response();
@@ -3139,7 +3139,7 @@ pub(crate) async fn shell_html_for_custom_domain_test(
         None,
         true,
         Some(custom),
-        None,
+        &[],
     )
     .expect("shell page renders")
     .into_response();
@@ -3155,7 +3155,7 @@ pub(crate) async fn shell_html_for_custom_domain_test(
 pub(crate) async fn shell_html_for_trusted_domain_test(
     contract_key: &str,
     custom: &super::custom_domains::CustomDomainRequest,
-    handoff_source: &str,
+    handoff_sources: &[String],
 ) -> String {
     let token = AuthToken::generate();
     let resp = shell_page_for(
@@ -3166,7 +3166,7 @@ pub(crate) async fn shell_html_for_trusted_domain_test(
         None,
         true,
         Some(custom),
-        Some(handoff_source),
+        handoff_sources,
     )
     .expect("shell page renders")
     .into_response();
@@ -3195,7 +3195,7 @@ fn shell_page(
         sub_path,
         hosted_mode,
         None,
-        None,
+        &[],
     )
 }
 
@@ -3286,9 +3286,10 @@ fn shell_page_for(
     sub_path: Option<&str>,
     hosted_mode: bool,
     custom_domain: Option<&super::custom_domains::CustomDomainRequest>,
-    // The identity-handoff source origin, when this shell is on a receiving
-    // origin (see `server::identity_handoff`). Only honoured in hosted mode.
-    handoff_source: Option<&str>,
+    // The identity-handoff source origins, in order of preference, when this
+    // shell is on a receiving origin (see `server::identity_handoff`); empty
+    // otherwise. Only honoured in hosted mode.
+    handoff_sources: &[String],
 ) -> Result<impl IntoResponse, WebSocketApiError> {
     let version_prefix = api_version.prefix();
     // For a deep-link reload (#3841) the iframe must load the requested
@@ -3411,31 +3412,30 @@ fn shell_page_for(
 
     // Identity handoff (`server::identity_handoff`): on a receiving origin the
     // key is loaded or minted only after the handoff script has asked the
-    // source origin for an existing one, so the token snippet and the bridge
+    // source origins for an existing one, so the token snippet and the bridge
     // call run inside its completion callback. The snippet declares its `var`
     // inside that callback, so the global the hosted bar reads is set
     // explicitly. Hosted mode only: without it there is no token at all.
-    let (user_token_script, bridge_call) = match handoff_source.filter(|_| hosted_mode) {
-        None => (user_token_script, bridge_call),
-        Some(source) => {
-            // A validated origin, JSON-encoded with `<` escaped so it can never
-            // close the `<script>`.
-            let source = serde_json::to_string(source)
-                .unwrap_or_else(|_| "\"\"".to_string())
-                .replace('<', "\\u003c");
-            (
-                format!(
-                    "<script>\n{}\n</script>\n",
-                    super::identity_handoff::RECEIVER_JS
-                ),
-                format!(
-                    "freenetIdentityHandoff({source}, function () {{\n\
+    let (user_token_script, bridge_call) = if hosted_mode && !handoff_sources.is_empty() {
+        // Validated origins, JSON-encoded with `<` escaped so it can never
+        // close the `<script>`.
+        let sources = serde_json::to_string(handoff_sources)
+            .unwrap_or_else(|_| "[]".to_string())
+            .replace('<', "\\u003c");
+        (
+            format!(
+                "<script>\n{}\n</script>\n",
+                super::identity_handoff::RECEIVER_JS
+            ),
+            format!(
+                "freenetIdentityHandoff({sources}, function () {{\n\
                      {SHELL_USER_TOKEN_JS}\n\
                      window.__freenet_user_token = __freenet_user_token;\n\
                      {bridge_call}\n}});"
-                ),
-            )
-        }
+            ),
+        )
+    } else {
+        (user_token_script, bridge_call)
     };
 
     // Hosted-mode "shell chrome": a thin, host-controlled bar rendered OUTSIDE
@@ -3459,7 +3459,7 @@ fn shell_page_for(
         // same bundle. Elsewhere the bar uses the page's own origin.
         let migrate_source = hosted_bar_migrate_source(custom_domain);
         // An identity-handoff receiving origin is the operator's own.
-        let bar_html = hosted_bar_html(custom_domain.filter(|_| handoff_source.is_none()));
+        let bar_html = hosted_bar_html(custom_domain.filter(|_| handoff_sources.is_empty()));
         (
             format!("\n<style>{HOSTED_BAR_STYLES}</style>"),
             format!(
@@ -5106,7 +5106,7 @@ mod tests {
                     false,
                     &webapp_cache,
                     None,
-                    None,
+                    &[],
                 )
                 .await
                 .map(|_| ())
@@ -8861,9 +8861,10 @@ mod tests {
 
         // The node's own hosts, and domains the operator listed as identity
         // handoff receivers (their own), keep every control.
-        let plain = shell_html_for_handoff_test(true, None).await;
+        let plain = shell_html_for_handoff_test(true, &[]).await;
         let trusted =
-            shell_html_for_trusted_domain_test(key, &req, "https://try.example.org").await;
+            shell_html_for_trusted_domain_test(key, &req, &["https://try.example.org".to_string()])
+                .await;
         for html in [plain, trusted] {
             for id in ["id=\"fncopy\"", "id=\"fnrestore\"", "id=\"fnnewid\""] {
                 assert!(html.contains(id), "{id} missing: {html}");
@@ -8890,7 +8891,7 @@ mod tests {
             "FREENET_MIGRATE_SOURCE must be set before the bar runs"
         );
 
-        let plain = shell_html_for_handoff_test(true, None).await;
+        let plain = shell_html_for_handoff_test(true, &[]).await;
         assert!(
             plain.contains("var FREENET_MIGRATE_SOURCE = null;"),
             "a non-custom hosted shell must leave the bar on the page origin: {plain}"
@@ -9577,7 +9578,7 @@ mod tests {
                     false,
                     &test_webapp_cache(),
                     None,
-                    None,
+                    &[],
                 )
                 .await
                 .map(|resp| resp.into_response())
@@ -12732,7 +12733,7 @@ mod tests {
                     false,
                     &cache,
                     None,
-                    None,
+                    &[],
                 )
                 .await
             })
@@ -12781,7 +12782,7 @@ mod tests {
                     false,
                     &zero_slot_cache,
                     None,
-                    None,
+                    &[],
                 )
                 .await
             })

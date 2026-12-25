@@ -5831,8 +5831,11 @@ pub struct WebsocketApiArgs {
     /// `https://try.freenet.org`. It serves `/v1/hosted/handoff`, which hands
     /// a user's key to a page on one of `identity-handoff-origins` so the
     /// user keeps their data when the service moves to another hostname of
-    /// this node. Must be set together with `identity-handoff-origins`; unset
-    /// (the default) turns the handoff off.
+    /// this node. Several origins may be given, separated by commas, in order
+    /// of preference: a visitor with a different key on each gets the first
+    /// one's. A source may also be listed in `identity-handoff-origins`; it
+    /// then asks the other sources. Must be set together with
+    /// `identity-handoff-origins`; unset (the default) turns the handoff off.
     #[arg(
         long = "identity-handoff-source",
         env = "FREENET_IDENTITY_HANDOFF_SOURCE"
@@ -6320,8 +6323,10 @@ pub struct WebsocketApiConfig {
     pub custom_domain_targets: Vec<String>,
 
     /// The origin whose stored access keys may be handed to
-    /// `identity_handoff_origins` (see `server::identity_handoff`). `None`
-    /// means the handoff is off.
+    /// `identity_handoff_origins` (see `server::identity_handoff`), or several
+    /// separated by commas. `None` means the handoff is off. Kept a string
+    /// rather than a list so that an older build can still read a config file
+    /// this one wrote.
     #[serde(
         default,
         rename = "identity-handoff-source",
@@ -15487,7 +15492,9 @@ shutdown-drain-secs = 42
                 per_user_export_min_interval_secs: 17,
                 hosted_max_active_users: 19,
                 custom_domain_targets: vec!["try.example.org".to_string()],
-                identity_handoff_source: Some("https://try.example.org".to_string()),
+                identity_handoff_source: Some(
+                    "https://web.example.org,https://try.example.org".to_string(),
+                ),
                 identity_handoff_origins: vec!["https://web.example.org".to_string()],
                 // serde-skip runtime field; repopulated by build() and not
                 // asserted in the round-trip (bound to `_` in the destructure).

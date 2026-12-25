@@ -16,6 +16,17 @@ fn handoff() -> IdentityHandoff {
         .expect("configured")
 }
 
+/// As on the public node: `web.` is preferred to `try.` and also receives.
+fn two_sources() -> IdentityHandoff {
+    IdentityHandoff::from_config(
+        Some(&format!("{WEB}, {SOURCE}")),
+        &[WEB.to_string(), RIVER.to_string()],
+        true,
+    )
+    .expect("valid")
+    .expect("configured")
+}
+
 fn host(h: &str) -> HeaderMap {
     let mut m = HeaderMap::new();
     m.insert(header::HOST, HeaderValue::from_str(h).unwrap());
@@ -116,7 +127,7 @@ fn receivers_are_matched_on_the_exact_host() {
         "web.example.org.",
         "river.example.org",
     ] {
-        assert_eq!(h.source_for_receiver(&host(yes)), Some(SOURCE), "{yes}");
+        assert_eq!(h.sources_for_receiver(&host(yes)), [SOURCE], "{yes}");
     }
     for no in [
         "try.example.org",
@@ -128,27 +139,87 @@ fn receivers_are_matched_on_the_exact_host() {
         "[::1]:7509",
         "localhost",
     ] {
-        assert_eq!(h.source_for_receiver(&host(no)), None, "{no}");
+        assert!(h.sources_for_receiver(&host(no)).is_empty(), "{no}");
     }
-    assert_eq!(h.source_for_receiver(&HeaderMap::new()), None);
-    assert!(h.is_source_request(&host("try.example.org")));
-    assert!(h.is_source_request(&host("TRY.example.org:443")));
-    assert!(!h.is_source_request(&host("web.example.org")));
-    assert!(!h.is_source_request(&HeaderMap::new()));
+    assert!(h.sources_for_receiver(&HeaderMap::new()).is_empty());
+    assert!(h.requested_source(&host("try.example.org")).is_some());
+    assert!(h.requested_source(&host("TRY.example.org:443")).is_some());
+    assert!(h.requested_source(&host("web.example.org")).is_none());
+    assert!(h.requested_source(&HeaderMap::new()).is_none());
 }
 
 #[test]
-fn receiver_source_is_off_without_hosted_mode_or_configuration() {
+fn receiver_sources_are_off_without_hosted_mode_or_configuration() {
     let mut ext = axum::http::Extensions::new();
     let web = host("web.example.org");
-    assert_eq!(receiver_source(&web, &ext, true), None, "not configured");
+    assert!(
+        receiver_sources(&web, &ext, true).is_empty(),
+        "not configured"
+    );
     ext.insert(Arc::new(handoff()));
-    assert_eq!(receiver_source(&web, &ext, true), Some(SOURCE));
-    assert_eq!(receiver_source(&web, &ext, false), None, "hosted mode off");
-    assert_eq!(
-        receiver_source(&host("evil.example.org"), &ext, true),
-        None,
+    assert_eq!(receiver_sources(&web, &ext, true), [SOURCE]);
+    assert!(
+        receiver_sources(&web, &ext, false).is_empty(),
+        "hosted mode off"
+    );
+    assert!(
+        receiver_sources(&host("evil.example.org"), &ext, true).is_empty(),
         "not a receiver"
+    );
+}
+
+#[test]
+fn several_sources_are_asked_in_order_and_never_by_themselves() {
+    let h = two_sources();
+    assert_eq!(h.source_origins().collect::<Vec<_>>(), [WEB, SOURCE]);
+    assert_eq!(
+        h.sources_for_receiver(&host("river.example.org")),
+        [WEB, SOURCE],
+        "the order is the operator's"
+    );
+    assert_eq!(
+        h.sources_for_receiver(&host("web.example.org")),
+        [SOURCE],
+        "an origin that is also a source does not ask itself"
+    );
+    assert!(
+        h.sources_for_receiver(&host("try.example.org")).is_empty(),
+        "a source that is not a receiver asks nobody"
+    );
+}
+
+#[test]
+fn several_sources_are_validated() {
+    let both = [WEB.to_string(), RIVER.to_string()];
+    let parse = |source: &str, receivers: &[String]| {
+        IdentityHandoff::from_config(Some(source), receivers, true)
+    };
+    for bad in [
+        format!("{WEB},http://try.example.org"),
+        format!("{WEB},"),
+        format!(",{WEB}"),
+        format!("{WEB},,{SOURCE}"),
+        format!("{WEB} {SOURCE}"),
+        format!("{WEB};{SOURCE}"),
+        ",".to_string(),
+    ] {
+        assert!(parse(&bad, &both).is_err(), "{bad:?} must be refused");
+    }
+    // A repeat, in another spelling, is one source: the first keeps its place.
+    let dup = parse(
+        &format!("{WEB},{SOURCE},https://WEB.example.org:443/"),
+        &both,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(dup.source_origins().collect::<Vec<_>>(), [WEB, SOURCE]);
+    assert!(
+        parse(&format!("{WEB},{WEB}"), &both).is_err(),
+        "web. would have only itself to ask"
+    );
+    assert!(
+        parse(&format!("{WEB},{SOURCE}"), &[WEB.to_string()]).is_err(),
+        "web. as a source would have nobody to answer"
     );
 }
 
@@ -218,6 +289,47 @@ async fn source_page_is_served_only_on_the_source_host() {
     );
 }
 
+/// Each source's page answers the receivers other than itself, and says so in
+/// both places that enforce it: the header and the script's allowlist.
+#[tokio::test]
+async fn each_of_several_sources_serves_its_own_page() {
+    for (req_host, origin, allowed) in [
+        ("web.example.org", WEB, vec![RIVER]),
+        ("try.example.org", SOURCE, vec![WEB, RIVER]),
+    ] {
+        let resp = get(router(Some(two_sources()), true), req_host, false).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{req_host}");
+        let csp = resp.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            csp.ends_with(&format!("; frame-ancestors {}", allowed.join(" "))),
+            "{req_host}: {csp}"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        let args = serde_json::to_string(&(origin, &allowed)).unwrap();
+        assert!(
+            body.contains(&format!(
+                "freenetIdentityHandoffSource.apply(null, {args});"
+            )),
+            "{req_host}: {body}"
+        );
+    }
+    for (req_host, custom) in [
+        ("river.example.org", false),
+        ("evil.example.org", false),
+        ("web.example.org", true),
+        ("river.example.org", true),
+    ] {
+        let resp = get(router(Some(two_sources()), true), req_host, custom).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{req_host} {custom}");
+    }
+}
+
 #[tokio::test]
 async fn source_page_is_refused_everywhere_else() {
     let cases: [(&str, Option<IdentityHandoff>, bool, &str, bool); 6] = [
@@ -273,12 +385,12 @@ async fn source_page_is_refused_everywhere_else() {
 #[test]
 fn shell_csp_frames_the_source_only_on_a_receiver() {
     use super::super::client_api::shell_page_csp;
-    let plain = shell_page_csp(None);
+    let plain = shell_page_csp(&[]);
     assert!(
         plain.to_str().unwrap().contains("frame-src 'self' blob:;"),
         "{plain:?}"
     );
-    let with = shell_page_csp(Some(SOURCE));
+    let with = shell_page_csp(&[SOURCE.to_string()]);
     let with = with.to_str().unwrap();
     assert!(
         with.contains(&format!("frame-src 'self' blob: {SOURCE};")),
@@ -290,17 +402,27 @@ fn shell_csp_frames_the_source_only_on_a_receiver() {
         plain.to_str().unwrap(),
         "only frame-src changes"
     );
+    let two = shell_page_csp(&[WEB.to_string(), SOURCE.to_string()]);
+    let two = two.to_str().unwrap();
+    assert!(
+        two.contains(&format!("frame-src 'self' blob: {WEB} {SOURCE};")),
+        "{two}"
+    );
 }
 
 #[tokio::test]
 async fn shell_runs_the_token_snippet_after_the_handoff_on_a_receiver() {
-    let html = crate::server::path_handlers::shell_html_for_handoff_test(true, Some(SOURCE)).await;
+    let html = crate::server::path_handlers::shell_html_for_handoff_test(
+        true,
+        &[WEB.to_string(), SOURCE.to_string()],
+    )
+    .await;
     assert!(html.contains("function freenetIdentityHandoff("), "{html}");
     let call = html
         .find(&format!(
-            "freenetIdentityHandoff(\"{SOURCE}\", function () {{"
+            "freenetIdentityHandoff([\"{WEB}\",\"{SOURCE}\"], function () {{"
         ))
-        .expect("the shell calls the handoff with the source origin");
+        .expect("the shell calls the handoff with the source origins in order");
     let mint = html
         .find("var __freenet_user_token = (function")
         .expect("token snippet present");
@@ -322,11 +444,12 @@ async fn shell_runs_the_token_snippet_after_the_handoff_on_a_receiver() {
 
 #[tokio::test]
 async fn shell_is_unchanged_off_a_receiver_or_without_hosted_mode() {
-    let plain = crate::server::path_handlers::shell_html_for_handoff_test(true, None).await;
+    let plain = crate::server::path_handlers::shell_html_for_handoff_test(true, &[]).await;
     assert!(!plain.contains("freenetIdentityHandoff"));
     assert!(plain.contains("var __freenet_user_token = (function"));
     let not_hosted =
-        crate::server::path_handlers::shell_html_for_handoff_test(false, Some(SOURCE)).await;
+        crate::server::path_handlers::shell_html_for_handoff_test(false, &[SOURCE.to_string()])
+            .await;
     assert!(!not_hosted.contains("freenetIdentityHandoff"));
     assert!(!not_hosted.contains("__freenet_user_token = (function"));
 }
