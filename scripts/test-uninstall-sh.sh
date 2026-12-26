@@ -845,8 +845,8 @@ STUB
     start_updater
     mac_fast="$mac/fast:"
     mac_uninstall --purge && fail "$case_name" "reported success"
-    mac_fast=""
     grep -q 'still being installed' "$home/out.log" || fail "$case_name" "got: $(cat "$home/out.log")"
+    mac_fast=""
     alive "$(cat "$mac/updater")" || fail "$case_name" "killed the updater"
     [ ! -e "$mac/updater-stopped" ] || fail "$case_name" "signalled the updater"
     mac_data || fail "$case_name" "purged the data"
@@ -870,6 +870,18 @@ STUB
         [ "$fails" -eq "$before" ] && pass "$case_name"
     done
 
+    case_name="macOS: nothing is purged while an updater that ps cannot inspect runs"
+    before=$fails
+    new_mac_home
+    echo "$(id -u) $$ S /bin/bash /x/macos-bundle-updater.sh /x/Freenet.app" > "$mac/extra"
+    echo 5 > "$mac/extra-from"
+    touch "$mac/comm-broken"
+    mac_uninstall --purge && fail "$case_name" "reported success"
+    rm "$mac/extra-from" "$mac/comm-broken"
+    grep -q "using the data (pid $$)" "$home/out.log" || fail "$case_name" "got: $(cat "$home/out.log")"
+    mac_data || fail "$case_name" "purged the data"
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
     case_name="macOS: other users' nodes, zombies and a viewer of the updater are not ours"
     before=$fails
     new_mac_home
@@ -890,6 +902,11 @@ STUB
     echo "$(id -u) $other_pid S $others/freenet network" > "$mac/extra"
     mac_uninstall --purge && fail "$case_name" "the rows are not read"
     alive "$other_pid" || fail "$case_name" "killed the node"
+    # Root's is not ours to stop, but it may use our data.
+    echo "0 $other_pid S $others/freenet network" > "$mac/extra"
+    mac_uninstall --keep-data || fail "$case_name" "exit $?: $(cat "$home/out.log")"
+    mac_uninstall --purge && fail "$case_name" "purged data that root's node may use"
+    grep -q "using the data (pid $other_pid)" "$home/out.log" || fail "$case_name" "got: $(cat "$home/out.log")"
     rm -f "$mac/extra-from"
     kill "$other_pid" "$tail_pid"
     wait "$other_pid" "$tail_pid" 2>/dev/null
@@ -899,12 +916,12 @@ STUB
     case_name="macOS: an app link it may not delete in FREENET_INSTALL_DIR is reported"
     before=$fails
     new_mac_home
-    mkdir "$home/links"
-    ln -s "$app_bin" "$home/links/freenet"
-    chmod 555 "$home/links"
-    FREENET_INSTALL_DIR="$home/links" mac_uninstall --purge || fail "$case_name" "exit $?: $(cat "$home/out.log")"
-    chmod 755 "$home/links"
-    grep -qF "sudo rm '$home/links/freenet'" "$home/out.log" || fail "$case_name" "got: $(cat "$home/out.log")"
+    mkdir "$home/ian's"
+    ln -s "$app_bin" "$home/ian's/freenet"
+    chmod 555 "$home/ian's"
+    FREENET_INSTALL_DIR="$home/ian's" mac_uninstall --purge || fail "$case_name" "exit $?: $(cat "$home/out.log")"
+    chmod 755 "$home/ian's"
+    grep -qF "sudo rm '$home/ian'\\''s/freenet'" "$home/out.log" || fail "$case_name" "got: $(cat "$home/out.log")"
     grep -qi 'denied' "$home/out.log" && fail "$case_name" "tried to delete it anyway"
     mac_data && fail "$case_name" "data was kept"
     [ "$fails" -eq "$before" ] && pass "$case_name"

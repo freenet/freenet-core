@@ -100,8 +100,9 @@ const PASSING_SUBCOMMANDS: [&str; 9] = [
     "help",
 ];
 
-/// Options that print something and exit.
-const PRINTING_OPTIONS: [&str; 5] = ["--help", "-h", "--version", "-v", "-V"];
+/// Options that print something and exit, but see [`classify_args`].
+const HELP_OPTIONS: [&str; 2] = ["--help", "-h"];
+const VERSION_OPTIONS: [&str; 3] = ["--version", "-v", "-V"];
 
 /// `command` split after every word or file name that is a Freenet binary's.
 fn freenet_names(command: &str) -> impl Iterator<Item = (&str, &str)> {
@@ -135,8 +136,8 @@ fn executable_splits(command: &str) -> impl Iterator<Item = (&str, &str)> {
 fn classify_args(exe: &str, args: &str) -> Option<Option<ProcessKind>> {
     let in_bundle = exe.starts_with('/') && exe.ends_with(".app/Contents/MacOS/freenet-bin");
     let args: Vec<&str> = args.split_ascii_whitespace().collect();
-    let is_subcommand =
-        |arg: &str| matches!(arg, "network" | "local") || PASSING_SUBCOMMANDS.contains(&arg);
+    let runs_a_node = |arg: &str| matches!(arg, "network" | "local");
+    let is_subcommand = |arg: &str| runs_a_node(arg) || PASSING_SUBCOMMANDS.contains(&arg);
     let Some(&first) = args.first() else {
         // LaunchServices starts the app with no arguments; anywhere else a bare
         // `freenet` runs a node.
@@ -149,22 +150,39 @@ fn classify_args(exe: &str, args: &str) -> Option<Option<ProcessKind>> {
     if !first.starts_with('-') && !is_subcommand(first) {
         return None;
     }
-    if args.iter().any(|arg| PRINTING_OPTIONS.contains(arg)) {
+    if args.iter().any(|arg| HELP_OPTIONS.contains(arg)) {
         return Some(None);
     }
     // A word right after an option can be its value, as in `--id update
-    // network`. Reading it that way errs towards a running node, which is the
-    // safe answer before a purge.
+    // network`, and a value can contain spaces. Where that leaves a doubt, this
+    // errs towards a running node, which is the safe answer before a purge.
     let mut may_be_a_value = false;
+    // `freenet -v` prints the version, but `freenet -v network` runs a node: a
+    // subcommand has its own options.
+    let mut prints_version = false;
     for (i, arg) in args.iter().enumerate() {
-        if !may_be_a_value && is_subcommand(arg) {
-            return Some(match *arg {
-                "network" | "local" => Some(ProcessKind::Node),
-                "service" if args.get(i + 1) == Some(&"run-wrapper") => Some(ProcessKind::Wrapper),
-                _ => None,
-            });
+        if is_subcommand(arg) {
+            let rest = &args[i + 1..];
+            if *arg == "service" && rest.first() == Some(&"run-wrapper") {
+                return Some(Some(ProcessKind::Wrapper));
+            }
+            prints_version = false;
+            if !may_be_a_value {
+                let node = if runs_a_node(arg) {
+                    !rest.iter().any(|arg| VERSION_OPTIONS.contains(arg))
+                } else {
+                    i > 0 && rest.iter().any(|arg| runs_a_node(arg))
+                };
+                return Some(node.then_some(ProcessKind::Node));
+            }
         }
-        may_be_a_value = arg.starts_with('-') && !arg.contains('=') && !arg.starts_with("-psn_");
+        let version = VERSION_OPTIONS.contains(arg);
+        prints_version |= version;
+        may_be_a_value =
+            arg.starts_with('-') && !version && !arg.contains('=') && !arg.starts_with("-psn_");
+    }
+    if prints_version {
+        return Some(None);
     }
     // Options and no subcommand run a node, unless macOS added them to an app
     // launch.
@@ -209,7 +227,7 @@ fn classify_process(info: &PsProcessInfo) -> Option<ProcessKind> {
     }
     let exe = info.comm.trim();
     let command = info.command.trim();
-    if exe.ends_with("bash") {
+    if exe.rsplit('/').next() == Some("bash") {
         return names_the_updater(command).then_some(ProcessKind::BundleUpdater);
     }
     if !is_freenet_comm(exe) {
@@ -241,7 +259,7 @@ pub(super) fn running_processes<O: MacServiceOps>(
     self_uid: u32,
     self_pid: u32,
 ) -> Result<Vec<Running>> {
-    Ok(scan(ops, self_uid, self_pid)?.running)
+    Ok(scan(ops, self_uid, self_pid, &[self_uid])?.running)
 }
 
 struct Scan {
@@ -251,17 +269,19 @@ struct Scan {
     updater_exited: bool,
 }
 
-fn scan<O: MacServiceOps>(ops: &O, self_uid: u32, self_pid: u32) -> Result<Scan> {
+/// Look for the Freenet processes of `users`.
+fn scan<O: MacServiceOps>(ops: &O, self_uid: u32, self_pid: u32, users: &[u32]) -> Result<Scan> {
     refuse_root(self_uid)?;
     let rows = ops
         .list_processes()
+        .filter(|rows| !rows.is_empty())
         .context("Could not list processes with `ps`, so cannot tell whether Freenet is running")?;
     let mut scan = Scan {
         running: Vec::new(),
         updater_exited: false,
     };
     for row in rows {
-        if row.uid != self_uid
+        if !users.contains(&row.uid)
             || row.pid == self_pid
             || row.pid <= 1
             || !may_be_freenet(&row.command)
@@ -373,7 +393,8 @@ pub(super) fn stop_everything<O: MacServiceOps>(
     self_pid: u32,
 ) -> Result<bool> {
     let running = || running_processes(ops, self_uid, self_pid);
-    let first = scan(ops, self_uid, self_pid)?;
+    let look = || scan(ops, self_uid, self_pid, &[self_uid]);
+    let first = look()?;
     let mut found = first.running.iter().any(|p| !p.is_separate_instance());
     // An updater reopens the app once Freenet has exited, perhaps while the
     // agents below are still unloading.
@@ -396,7 +417,7 @@ pub(super) fn stop_everything<O: MacServiceOps>(
     for _ in 0..STOP_ROUNDS {
         // One listing for both, so an updater cannot reopen the app and exit
         // between a look for apps and a look for updaters.
-        let now = scan(ops, self_uid, self_pid)?;
+        let now = look()?;
         let wrappers = of_kind(&now.running, ProcessKind::Wrapper);
         let updaters = of_kind(&now.running, ProcessKind::BundleUpdater);
         if !updaters.is_empty() || now.updater_exited {
@@ -442,7 +463,7 @@ pub(super) fn stop_everything<O: MacServiceOps>(
         ORPHAN_REAP_POLL_INTERVAL,
     );
 
-    let last = scan(ops, self_uid, self_pid)?;
+    let last = look()?;
     anyhow::ensure!(!last.updater_exited, UPDATE_JUST_FINISHED);
     let left: Vec<Running> = last
         .running
@@ -534,7 +555,10 @@ pub(super) fn ensure_data_unused<O: MacServiceOps>(
 ) -> Result<()> {
     // Even a node with its own `--data-dir`: its config, logs and cache can
     // still be in the directories a purge deletes.
-    let now = scan(ops, self_uid, self_pid).context("Freenet's data was not removed")?;
+    // And one started with `sudo`, which keeps $HOME on a Mac, uses this user's
+    // directories.
+    let now =
+        scan(ops, self_uid, self_pid, &[self_uid, 0]).context("Freenet's data was not removed")?;
     anyhow::ensure!(
         !now.updater_exited,
         "Freenet's data was not removed. {UPDATE_JUST_FINISHED}"

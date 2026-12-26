@@ -539,6 +539,21 @@ nothing_running || fail "Freenet came back after service stop"
 if cli service status; then fail "status says the stopped app is running"; fi
 echo "ok - service stop ends an app opened from Finder"
 
+# 6a2. The same while the real updater waits to replace the app and reopen it.
+start_from_finder
+staged="$HOME/Applications/.Freenet.app.staging.$$"
+ditto "$OUT/Freenet.app" "$staged"
+/bin/bash "$REPO/crates/core/scripts/macos-bundle-updater.sh" "$APP" "$staged" "$OUT/updater-stop.log" &
+updater=$!
+wait_for 30 grep -q 'Updater started' "$OUT/updater-stop.log" || fail "the updater did not start"
+cli service stop || fail "service stop failed during an update"
+nothing_running || fail "service stop left the app that the update reopened"
+grep -q 'Launching new bundle' "$OUT/updater-stop.log" || fail "service stop did not let the update finish"
+wait "$updater" || true # its open can fail with -600, as above
+sleep 5
+nothing_running || fail "the update reopened the app after service stop"
+echo "ok - service stop ends the app that an update reopens"
+
 # 6b. Started by launchd at login.
 [[ -f "$PLIST" ]] || fail "there is no Launch-at-Login agent to test"
 load_agent

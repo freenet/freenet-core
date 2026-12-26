@@ -59,6 +59,10 @@ impl UninstallCommand {
         // the binary in ~/.local/bin and they later ran `cargo install freenet`
         // which also dropped one in ~/.cargo/bin). Visiting only the directory
         // of the running executable leaves stale copies behind.
+        // On a Mac, find the app first: this command may have been run through a
+        // link into it that is about to go.
+        #[cfg(target_os = "macos")]
+        let app = super::service::installed_app();
         let env = RuntimeEnv::from_process();
         let install_dirs = get_install_dirs(None, &env);
         let mut removed_any = false;
@@ -87,8 +91,6 @@ impl UninstallCommand {
         // can end with something left to do.
         #[cfg(target_os = "macos")]
         let left_to_do = {
-            // First, as this command may have been run through one of the links.
-            let app = super::service::installed_app();
             let (links_removed, link_command) = super::service::remove_installed_cli_symlinks();
             removed_any |= links_removed;
             remaining_mac_steps(link_command, app.as_deref())
@@ -169,14 +171,16 @@ fn remove_binaries(install_dir: &Path) -> Result<Vec<PathBuf>> {
 
     for name in binary_names() {
         let path = install_dir.join(name);
-        if path.exists() {
-            // The links Freenet.app made are root's, and have their own step.
-            #[cfg(target_os = "macos")]
-            if install_dir == Path::new("/usr/local/bin") && super::service::is_app_cli_link(&path)
-            {
-                continue;
-            }
-
+        // A link into Freenet.app, which may be in the Trash already.
+        #[cfg(target_os = "macos")]
+        let app_link = super::service::is_app_cli_link(&path);
+        #[cfg(not(target_os = "macos"))]
+        let app_link = false;
+        // The links the app made are root's, and have their own step.
+        if app_link && install_dir == Path::new("/usr/local/bin") {
+            continue;
+        }
+        if path.exists() || app_link {
             // On Windows, a running executable cannot delete itself. Skip with a hint.
             #[cfg(target_os = "windows")]
             if is_current_exe(&path) {

@@ -198,8 +198,9 @@ mac_comm() {
 # $1 is empty if unknown.
 mac_kind() {
     MK_COMM=$1 MK_COMMAND=$2 MK_PASSING=$MAC_PASSING LC_ALL=C awk '
+    function is_version(word) { return word ~ /^(--version|-v|-V)$/ }
     # What exe does with these arguments; "" if Freenet has no such arguments.
-    function kind(exe, args,    in_app, n, arg, i, value) {
+    function kind(exe, args,    in_app, n, arg, i, j, value, version, prints, runs) {
         in_app = exe ~ /^\/.*\.app\/Contents\/MacOS\/freenet-bin$/
         n = split(args, arg)
         # LaunchServices starts the app with no arguments; anywhere else a bare
@@ -207,18 +208,31 @@ mac_kind() {
         if (n == 0) return in_app ? "app" : "node"
         if (arg[1] !~ /^-/ && !(arg[1] in subcommand)) return ""
         for (i = 1; i <= n; i++)
-            if (arg[i] ~ /^(--help|-h|--version|-v|-V)$/) return "passing"
-        # A word right after an option can be its value (--id update network).
-        # Reading it that way errs towards a running node.
+            if (arg[i] ~ /^(--help|-h)$/) return "passing"
+        # A word right after an option can be its value (--id update network),
+        # and a value can contain spaces. Where that leaves a doubt, this errs
+        # towards a running node. `freenet -v` prints the version, but `freenet
+        # -v network` runs a node: a subcommand has its own options.
         value = 0
+        prints = 0
         for (i = 1; i <= n; i++) {
-            if (!value && (arg[i] in subcommand)) {
-                if (arg[i] == "network" || arg[i] == "local") return "node"
+            if (arg[i] in subcommand) {
                 if (arg[i] == "service" && arg[i + 1] == "run-wrapper") return "app"
-                return "passing"
+                prints = 0
+                if (!value) {
+                    runs = arg[i] ~ /^(network|local)$/
+                    for (j = i + 1; j <= n; j++) {
+                        if (runs && is_version(arg[j])) return "passing"
+                        if (!runs && i > 1 && arg[j] ~ /^(network|local)$/) return "node"
+                    }
+                    return runs ? "node" : "passing"
+                }
             }
-            value = (arg[i] ~ /^-/ && index(arg[i], "=") == 0 && arg[i] !~ /^-psn_/)
+            version = is_version(arg[i])
+            if (version) prints = 1
+            value = (arg[i] ~ /^-/ && !version && index(arg[i], "=") == 0 && arg[i] !~ /^-psn_/)
         }
+        if (prints) return "passing"
         # Options and no subcommand run a node, unless macOS added them to an
         # app launch.
         return (in_app && arg[1] ~ /^(-psn_|-Apple|-NS)/) ? "app" : "node"
@@ -262,14 +276,17 @@ mac_kind() {
 # those of mac_kind, "updater" for the script that replaces Freenet.app during
 # an update and reopens it, and "reopening" for one that exited while we looked.
 #
+# With the argument "purge" also those of root: sudo keeps $HOME on a Mac, so a
+# node started with it uses this user's directories.
+#
 # One listing for all of them, so an updater cannot reopen the app and exit
 # between a look for apps and a look for updaters.
 mac_processes() {
     mp_list=$(ps -A -ww -o uid= -o pid= -o stat= -o command= 2>/dev/null) || mp_list=""
     [ -n "$mp_list" ] || error "Could not list processes, so cannot tell whether Freenet is running."
     # A process whose state starts with Z has exited.
-    printf '%s\n' "$mp_list" | LC_ALL=C awk -v uid="$(id -u)" '
-        $1 == uid && $3 !~ /^Z/ {
+    printf '%s\n' "$mp_list" | LC_ALL=C awk -v uid="$(id -u)" -v purge="${1:-}" '
+        ($1 == uid || (purge != "" && $1 == 0)) && $3 !~ /^Z/ {
             pid = $2
             sub(/^[ \t]*[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+/, "")
             if (/(^|\/)freenet(-bin)?([ \t]|$)/ || /\/macos-bundle-updater\.sh /) print pid, $0
@@ -284,7 +301,7 @@ mac_processes() {
             2:*"/macos-bundle-updater.sh "*) echo "updater $mp_pid"; continue ;;
         esac
         case "$mp_status:${mp_comm##*/}" in
-            0:bash)
+            0:bash | "0:(bash)" | "0:bash <defunct>") # the last two: it just exited
                 case "$mp_command" in
                     *"/macos-bundle-updater.sh "*) echo "updater $mp_pid" ;;
                 esac
@@ -496,16 +513,20 @@ is_app_cli_link() {
 # Remove Freenet.app's links from the directory $1. Adds the ones that need an
 # administrator to links_left, quoted for a shell.
 links_left=""
+shell_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
 remove_cli_links() {
     for rl_pair in freenet:freenet-bin fdev:fdev; do
         rl_link="$1/${rl_pair%%:*}"
         is_app_cli_link "$rl_link" "${rl_pair#*:}" || continue
-        case "$links_left" in *" '${rl_link}'"*) continue ;; esac
+        rl_quoted=$(shell_quote "$rl_link")
+        case "$links_left" in *" $rl_quoted"*) continue ;; esac
         if rm -f "$rl_link" 2>/dev/null; then
             info "Removed ${rl_link}"
             removed_binaries="1"
         else
-            links_left="${links_left} '${rl_link}'"
+            links_left="${links_left} ${rl_quoted}"
         fi
     done
 }
@@ -764,7 +785,7 @@ for dir in $install_dirs; do
     [ -d "$dir" ] || continue
     if [ "$OS" = "macos" ]; then remove_cli_links "$dir"; fi
     for bin in freenet fdev freenet-service-wrapper.sh; do
-        case "$links_left" in *" '${dir}/${bin}'"*) continue ;; esac
+        case "$links_left" in *" $(shell_quote "${dir}/${bin}")"*) continue ;; esac
         remove_binary "${dir}/${bin}"
     done
 done
@@ -802,7 +823,7 @@ if should_purge; then
     if [ "$OS" = "macos" ]; then
         # Even one with its own --data-dir: its config, logs and cache can still
         # be in the directories removed below.
-        data_now=$(mac_processes) || exit 1
+        data_now=$(mac_processes purge) || exit 1
         # shellcheck disable=SC2046  # one argument per pid
         data_users=$(mac_join $(mac_pids "app node own updater reopening" "$data_now"))
         [ -z "$data_users" ] || error "Freenet may be using the data (pid ${data_users}), so it was not removed.

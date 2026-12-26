@@ -932,7 +932,19 @@ pub(super) fn ensure_data_unused() -> Result<()> {
 pub fn stop_and_remove_service(system: bool) -> Result<bool> {
     check_no_system_flag(system)?;
     let home_dir = dirs::home_dir().context("Failed to get home directory")?;
+    refuse_root()?;
     with_mac_ops(|ops, uid, pid| {
+        for label in mac_service::AGENT_LABELS {
+            let plist = home_dir.join(format!("Library/LaunchAgents/{label}.plist"));
+            if plist.exists() && !mac_service::MacServiceOps::agent_loaded(ops, label) {
+                // Perhaps loaded outside the GUI session. If not, this does
+                // nothing, and what still runs is reported below.
+                let _ = std::process::Command::new("launchctl")
+                    .arg("unload")
+                    .arg(&plist)
+                    .output();
+            }
+        }
         mac_service::stop_and_remove(ops, uid, pid, || remove_service_files_at(&home_dir))
     })
 }

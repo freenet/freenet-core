@@ -52,6 +52,19 @@ node||freenet --id update network
 node||freenet --id update
 node||freenet --id=x --log-level debug network
 none||freenet --id=x update
+# So can a word in a value with spaces.
+node||freenet --data-dir /Users/a/Freenet service network
+node||freenet --config-dir=/Users/a/my update network
+# A version flag counts only for the subcommand it follows.
+node||freenet -v network
+node||/usr/local/bin/freenet --version local
+node||freenet -v --is-gateway network
+node||/Applications/Freenet.app/Contents/MacOS/freenet-bin -v network
+none||freenet -v
+none||freenet network -v
+none||freenet --is-gateway --version
+none||freenet -v update
+none||freenet -h network
 # More than one space, or a tab, before the arguments.
 node||/Applications/Freenet.app/Contents/MacOS/freenet-bin   network
 node||/Users/a/bin/freenet	network
@@ -61,3 +74,4 @@ none|vi|vi /opt/freenet
 none|/usr/bin/vim|/usr/bin/vim /Applications/Freenet.app/Contents/MacOS/freenet-bin
 none||tail -f /tmp/freenet.log
 none||/usr/local/bin/fdev network
+app||freenet --is-gateway service run-wrapper

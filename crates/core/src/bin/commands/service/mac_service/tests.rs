@@ -56,8 +56,8 @@ struct FakeMac {
     failing_polls: Cell<usize>,
     /// Inspecting processes fails from the first SIGTERM on.
     polls_fail_after_sigterm: bool,
-    /// A process of another user.
-    foreign: Option<u32>,
+    /// A process of another user, and that user.
+    foreign: Option<(u32, u32)>,
 }
 
 impl FakeMac {
@@ -153,15 +153,20 @@ impl OrphanReapOps for FakeMac {
                 .borrow()
                 .iter()
                 .map(|p| PsRow {
-                    uid: if self.foreign == Some(p.pid) {
-                        502
-                    } else {
-                        UID
+                    uid: match self.foreign {
+                        Some((pid, uid)) if pid == p.pid => uid,
+                        Some(_) | None => UID,
                     },
                     pid: p.pid,
                     ppid: p.ppid,
                     command: p.command.clone(),
                 })
+                .chain([PsRow {
+                    uid: 0,
+                    pid: 1,
+                    ppid: 0,
+                    command: "/sbin/launchd".into(),
+                }])
                 .collect()
         });
         if self.updater_exits_once_listed && self.updater.is_some_and(|u| self.pids() == [u]) {
@@ -406,12 +411,26 @@ fn stop_fails_when_launchd_keeps_the_agent() {
 #[test]
 fn stop_leaves_another_users_node_alone() {
     let mac = FakeMac {
-        foreign: Some(70),
+        foreign: Some((70, 502)),
         ..FakeMac::default()
     };
     mac.add(70, 1, "/usr/local/bin/freenet network");
     assert!(!mac.stop().unwrap());
     assert_eq!(mac.pids(), [70]);
+    assert!(ensure_data_unused(&mac, UID, SELF).is_ok());
+}
+
+/// `sudo` keeps $HOME on a Mac, so such a node uses this user's data.
+#[test]
+fn purge_is_refused_while_a_node_runs_as_root() {
+    let mac = FakeMac {
+        foreign: Some((70, 0)),
+        ..FakeMac::default()
+    };
+    mac.add(70, 60, "/usr/local/bin/freenet network");
+    let error = ensure_data_unused(&mac, UID, SELF).unwrap_err().to_string();
+    assert!(error.contains("pid 70"), "{error}");
+    assert!(!mac.stop().unwrap(), "not this user's to stop");
 }
 
 #[test]
@@ -505,10 +524,14 @@ fn stop_ends_the_reopened_app_when_the_updater_exits_unseen() {
 fn an_updater_that_does_not_finish_is_a_failure() {
     let mac = FakeMac::default();
     mac.add(80, 1, UPDATER);
-    let error = mac.stop().unwrap_err().to_string();
-    assert!(error.contains("still being installed"), "{error}");
-    assert!(ensure_data_unused(&mac, UID, SELF).is_err());
-    assert!(mac.signals.borrow().is_empty());
+    // The same if it cannot be inspected.
+    for failing_polls in [0, usize::MAX] {
+        mac.failing_polls.set(failing_polls);
+        let error = mac.stop().unwrap_err().to_string();
+        assert!(error.contains("still being installed"), "{error}");
+        assert!(ensure_data_unused(&mac, UID, SELF).is_err());
+        assert!(mac.signals.borrow().is_empty());
+    }
 }
 
 /// Nothing is running at that moment, but the app is about to.
@@ -827,6 +850,72 @@ fn a_zombie_is_not_running() {
     assert_eq!(classify_process(&info), None);
 }
 
+/// Whatever clap would run as a node or the app must be recognised as one, or a
+/// purge could delete the data under it.
+#[test]
+fn every_command_line_that_runs_a_node_is_recognised() {
+    use crate::{Cli, Command, commands::service::ServiceCommand};
+    use clap::Parser;
+    let words = [
+        "network",
+        "local",
+        "update",
+        "service",
+        "run-wrapper",
+        "status",
+        "help",
+        "-v",
+        "--version",
+        "-h",
+        "--help",
+        "--id",
+        "--id=x",
+        "--is-gateway",
+        "--disable-auto-update",
+        "--ws-api-port",
+        "7600",
+        "--",
+    ];
+    let mut lines: Vec<Vec<&str>> = vec![vec![]];
+    let mut longest = lines.clone();
+    for _ in 0..3 {
+        longest = longest
+            .iter()
+            .flat_map(|line| words.iter().map(|word| [&line[..], &[*word]].concat()))
+            .collect();
+        lines.extend(longest.iter().cloned());
+    }
+    lines.extend([
+        vec!["-v", "--id", "update", "network"],
+        vec!["-v", "--is-gateway", "--id", "x", "local"],
+        vec!["--id", "local", "--ws-api-port", "7600", "network"],
+    ]);
+    let (mut nodes, mut apps) = (0, 0);
+    for line in lines {
+        let Ok(cli) = Cli::try_parse_from([&["freenet"], &line[..]].concat()) else {
+            continue; // prints an error, or help, and exits
+        };
+        let expected = match &cli.command {
+            None if !cli.config.version => Some(ProcessKind::Node),
+            Some(Command::Network { config } | Command::Local { config }) if !config.version => {
+                Some(ProcessKind::Node)
+            }
+            Some(Command::Service(ServiceCommand::RunWrapper)) => Some(ProcessKind::Wrapper),
+            _ => None,
+        };
+        let found = classify_command(&format!("freenet {}", line.join(" ")));
+        match expected {
+            Some(ProcessKind::Node) => nodes += 1,
+            Some(_) => apps += 1,
+            // Taking an option's neighbour for its value can only add a node.
+            None if line.first().is_some_and(|arg| !arg.starts_with('-')) => {}
+            None => continue,
+        }
+        assert_eq!(found, expected, "freenet {}", line.join(" "));
+    }
+    assert!(nodes > 50 && apps > 0, "{nodes} nodes, {apps} apps");
+}
+
 /// A subcommand missing here could be taken for part of a path, and the path
 /// after it for the executable.
 #[test]
@@ -883,6 +972,15 @@ fn agents_are_queried_and_booted_out_by_label() {
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Another test's fork can briefly hold the file open for writing.
+    for _ in 0..100 {
+        match std::process::Command::new(&script).output() {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            Ok(_) | Err(_) => break,
+        }
+    }
     let never = || false;
     let ops = UnixMacServiceOps {
         processes: UnixOrphanReapOps::new(tmp.path(), &never),
