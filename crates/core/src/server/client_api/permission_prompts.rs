@@ -19,7 +19,8 @@
 //! and #5272.
 //!
 //! The `/permission/pending` JSON polling endpoint is retained as the
-//! always-on fallback while the socket is down or its handshake is hanging,
+//! fallback while the socket is down or its handshake is hanging (backed off
+//! while visible and paused while hidden),
 //! for bootstrap reconciliation on connect/reconnect/resync, for environments
 //! with no `WebSocket`, and for tests. The
 //! standalone `/permission/{nonce}` HTML page is retained as a fallback
@@ -3132,6 +3133,11 @@ mod tests {
             "dkey-bootstrap",
             webapp_caller("cid-bootstrap"),
         );
+        // Backdate created_at by 20s so the replay path proves it copies
+        // `entry.value().created_at` instead of stamping `Instant::now()`.
+        pending.get_mut(&nonce).unwrap().created_at = tokio::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(20))
+            .expect("system monotonic uptime > 20s");
 
         let mut body = open_sse_with_origin(Some("http://localhost:7509")).await;
 
@@ -3139,20 +3145,34 @@ mod tests {
         // running in parallel may have left additional pending entries in
         // the shared global registry; any of them being replayed first is
         // fine.
-        let mut found = false;
+        let mut found_frame = None;
         for _ in 0..16 {
             let Some(frame) = next_event_frame(&mut body, 500).await else {
                 break;
             };
             if frame.contains("event: prompt_added") && frame.contains(&nonce) {
-                found = true;
+                found_frame = Some(frame);
                 break;
             }
         }
         // Cleanup runs even if the assertion below fails so a panicking test
         // does not pollute the shared global registry for siblings.
         let _cleanup = cleanup_on_drop(pending.clone(), nonce.clone());
-        assert!(found, "bootstrap replay did not include {nonce}");
+        let frame =
+            found_frame.unwrap_or_else(|| panic!("bootstrap replay did not include {nonce}"));
+        let data_line = frame
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .expect("SSE prompt_added frame must contain a data line");
+        let payload: serde_json::Value =
+            serde_json::from_str(data_line).expect("SSE data line must be valid JSON");
+        let rem = payload["remaining_secs"]
+            .as_u64()
+            .expect("replayed SSE prompt must include remaining_secs");
+        assert!(
+            (35..=41).contains(&rem),
+            "replayed SSE prompt must preserve aged created_at (expected ~40s remaining, got {rem})"
+        );
     }
 
     /// Bootstrap replay must arrive BEFORE any live broadcast event, so a
@@ -4918,6 +4938,11 @@ mod tests {
             "dkey-ws-replay",
             webapp_caller("cid-ws-replay"),
         );
+        // Backdate created_at by 20s so the WS replay path proves it copies
+        // `entry.value().created_at` instead of stamping `Instant::now()`.
+        pending.get_mut(&nonce).unwrap().created_at = tokio::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(20))
+            .expect("system monotonic uptime > 20s");
         let addr = spawn_ws_server(ws_test_app(pending, Some(loopback_peer()))).await;
         let mut sock = try_ws_connect(addr, Some(&same_origin(addr)))
             .await
@@ -4931,6 +4956,13 @@ mod tests {
         .await
         .expect("already-pending prompt must be replayed to a fresh subscriber");
         assert_eq!(replayed["data"]["message"], "pre-existing");
+        let rem = replayed["data"]["remaining_secs"]
+            .as_u64()
+            .expect("replayed WS prompt must include remaining_secs");
+        assert!(
+            (35..=41).contains(&rem),
+            "replayed WS prompt must preserve aged created_at (expected ~40s remaining, got {rem})"
+        );
     }
 
     /// `ws_envelope` must wrap its payload without altering it: the bridge

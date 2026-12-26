@@ -2959,10 +2959,11 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     'SFMono-Regular,Menlo,Consolas,monospace;word-break:break-all;user-select:all;}' +
     '#__freenet_perm_overlay .fn-timer{margin-top:14px;font-size:12px;' +
     'color:var(--muted);text-align:center;}';
-  // Default and ceiling auto-deny duration in seconds, mirroring the
-  // standalone /permission/{nonce} fallback page. The server enforces the real
-  // timeout and sends `remaining_secs` on each prompt payload so cards
-  // discovered late start from the remaining window instead of a full 60s.
+  // Default and ceiling auto-deny duration in seconds (the standalone
+  // /permission/{nonce} fallback page still counts down from a fixed 60s).
+  // The server enforces the real timeout and sends `remaining_secs` on each
+  // prompt payload so overlay cards discovered late start from the remaining
+  // window instead of a full 60s.
   var OVERLAY_AUTO_DENY_SECONDS = 60;
   function ensureOverlayRoot() {
     if (overlayRoot) return overlayRoot;
@@ -3063,31 +3064,38 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   }
 
   function attachCardCountdown(card, nonce, p) {
-    // Countdown mirroring the standalone permission page. The real timeout
-    // lives server-side; this starts from `p.remaining_secs` when supplied.
-    // On the WebSocket path `prompt_removed` dismisses the card immediately on
-    // expiry; on backed-off fallback polling, schedule a single reconcile 1s
+    // Countdown anchored to a monotonic deadline (`permNow() + remaining*1000`)
+    // rather than decrementing per tick, so browser timer throttling in a
+    // hidden tab or across host sleep does not leave an existing card
+    // overstating the time left. The real timeout lives server-side; on the
+    // WebSocket path `prompt_removed` dismisses the card immediately on expiry,
+    // while on backed-off fallback polling we schedule a single reconcile 1s
     // after reaching 0 so a dead card does not linger until the next poll
     // (up to 36s away).
     var timer = document.createElement('div');
     timer.className = 'fn-timer';
-    var remaining = overlayInitialRemaining(p);
+    var initial = overlayInitialRemaining(p);
+    var deadline = permNow() + initial * 1000;
     function scheduleExpiryReconcile() {
       if (!fallbackPollActive || isFallbackPollPaused()) return;
       card._fnExpireReconcileId = setTimeout(function () {
         card._fnExpireReconcileId = null;
-        if (overlayCards[nonce] === card && !isFallbackPollPaused()) {
+        if (
+          overlayCards[nonce] === card &&
+          fallbackPollActive &&
+          !isFallbackPollPaused()
+        ) {
           reconcileFromPending();
         }
       }, 1000);
     }
-    if (remaining <= 0) {
+    if (initial <= 0) {
       timer.textContent = 'Auto-denied';
       scheduleExpiryReconcile();
     } else {
-      timer.textContent = 'Auto-deny in ' + remaining + 's';
+      timer.textContent = 'Auto-deny in ' + initial + 's';
       card._fnTimerId = setInterval(function () {
-        remaining -= 1;
+        var remaining = Math.max(0, Math.ceil((deadline - permNow()) / 1000));
         if (remaining <= 0) {
           clearInterval(card._fnTimerId);
           card._fnTimerId = null;
@@ -3373,6 +3381,8 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       } catch (e) {}
     }
   }
+  // perm-hide-card:BEGIN
+  // Extracted verbatim by shell_bridge_permission_ws.test.mjs. Keep the markers.
   function hideCard(nonce) {
     // Note the removal BEFORE the early return. Every removal path funnels
     // here — the socket's `prompt_removed`, the 404 from `/respond` meaning
@@ -3398,6 +3408,7 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       overlayRoot.style.display = 'none';
     }
   }
+  // perm-hide-card:END
   // perm-respond:BEGIN
   // Extracted verbatim by shell_bridge_permission_ws.test.mjs. Keep the markers.
   function respondToPrompt(nonce, index, card) {
@@ -3458,6 +3469,13 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   // perm-reconcile:BEGIN
   // Extracted verbatim by shell_bridge_permission_ws.test.mjs, which runs it
   // against injected `fetch` / `permNow` / card helpers. Keep the markers.
+  // Issued-at timestamp of the newest /permission/pending snapshot already
+  // applied. If an older in-flight fetch (for example, started just before a
+  // tab hid) lands after a newer reconcile (on visibilitychange) has already
+  // applied, discard the stale snapshot so it cannot resurrect a prompt that
+  // expired while hidden without ever being rendered on this tab.
+  var lastAppliedReconcileIssuedAt = -1;
+
   function reconcileFromPending() {
     var issuedAt = permNow();
     var pending;
@@ -3480,6 +3498,8 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       })
       .then(function (prompts) {
         if (!Array.isArray(prompts)) return;
+        if (issuedAt < lastAppliedReconcileIssuedAt) return;
+        lastAppliedReconcileIssuedAt = issuedAt;
         var seen = Object.create(null);
         // The ADD pass needs the mirror of the hide pass's causal check. A
         // stale snapshot can otherwise RESURRECT a prompt that was answered
@@ -3541,8 +3561,8 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   // Unlike EventSource, a WebSocket does NOT auto-reconnect, so we reconnect
   // ourselves with exponential backoff plus jitter. While disconnected we run
   // a /permission/pending fallback poll with exponential backoff (3s to 30s
-  // nominal, at most 36s with +/-20% jitter)
-  // plus jitter while visible, and pause while the tab is hidden (reconciling
+  // nominal, at most 36s with +/-20% jitter) while visible, and pause while
+  // the tab is hidden (reconciling
   // immediately on visibilitychange), so a tab whose socket fails (node
   // restart, cap rejection, transient error) still receives prompt updates
   // without hammering the server. The poll stops as soon as the socket
@@ -3557,8 +3577,8 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   // against stubbed `WebSocket`/timers/`fetch`, so the reconnect behaviour is
   // tested rather than merely name-pinned. Everything this region needs from
   // outside (showCard/hideCard/createCard/overlayCards/reconcileFromPending/
-  // startFallbackPoll/stopFallbackPoll/location) is referenced but not
-  // defined here, and the test supplies those.
+  // document/location/permUserToken) is referenced but not defined here, and
+  // the test supplies those.
   // The idempotency guard in startFallbackPoll is load-bearing: openPermSocket
   // starts the poll before the handshake resolves AND onclose starts it again,
   // so every retry cycle calls this twice. scheduleNextFallbackPoll's handle
@@ -3702,7 +3722,8 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   // extra tab for as long as it is open, and there can be thousands, so a
   // hosted shell that keeps failing slows to one try in five minutes. While
   // visible it still polls with backoff up to 30s nominal (at most 36s with
-  // jitter), so prompts still arrive before the 60s timeout. The browser does not
+  // jitter), so while polls succeed, prompts still arrive before the 60s
+  // timeout. The browser does not
   // say why a socket failed, so an outage of several minutes slows it too, and
   // the tab then polls for up to six minutes after the node is back. A shell on the
   // user's own node keeps 30s: that node opens a browser window for a prompt
@@ -3794,8 +3815,8 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   }
 
   function openPermSocket() {
-    // Poll FIRST, and let `onopen` stop it. The poll is the always-on safety
-    // net and the socket is the accelerator, which is what this design claims
+    // Poll FIRST, and let `onopen` stop it. The poll is the fallback safety
+    // net while visible and the socket is the accelerator, which is what this design claims
     // to be. Starting it only from `onclose` left one gap: if the upgrade
     // HANGS rather than fails — a reverse proxy swallowing `Upgrade:`, the
     // common WebSocket-through-proxy failure — no close event fires, so a tab
@@ -3827,8 +3848,8 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     //                   wasted cycle, then back to normal.
     //
     // Permanent degradation loses to a transient blip, so the timer stays. The
-    // completing half, if a `visibilitychange`/`online` trigger is ever added,
-    // is a handshake watchdog rather than clearing this.
+    // completing half, if a socket-opening `visibilitychange` or `online`
+    // trigger is ever added, is a handshake watchdog rather than clearing this.
     if (permSocket !== null) {
       var stale = permSocket;
       permSocket = null;
@@ -3878,8 +3899,9 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     // halve the effective backoff.
     //
     // Everything here is inside the identity guard. Only the CURRENT socket's
-    // close may drive recovery: if a future trigger (a `visibilitychange` or
-    // `online` handler, the natural next addition) ever opens a second socket,
+    // close may drive recovery: if a future trigger that opens a socket (such
+    // as an `online` handler or a socket-opening `visibilitychange` handler)
+    // ever opens a second socket,
     // a stale socket's close would otherwise schedule a reconnect that
     // orphans the live one, leaking a server-side slot until its send timeout.
     sock.onclose = function () {

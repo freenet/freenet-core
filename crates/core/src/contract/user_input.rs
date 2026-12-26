@@ -12,8 +12,11 @@ use crate::wasm_runtime::UserId;
 pub(crate) const USER_INPUT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Whole seconds remaining until [`USER_INPUT_TIMEOUT`] elapses from
-/// `created_at`, rounded up so a live prompt never reports `0` before it
-/// actually times out and a fresh prompt starts at `60`.
+/// `created_at`, rounded up so any prompt with positive time left reports at
+/// least `1` and a fresh prompt starts at `60`. Uses `tokio::time::Instant`
+/// directly (per `.claude/rules/code-style.md` for interactive delegate
+/// permission timeouts) and shares the `created_at + USER_INPUT_TIMEOUT`
+/// deadline with `show_and_wait`.
 pub(crate) fn remaining_secs_from(created_at: tokio::time::Instant) -> u64 {
     let remaining = USER_INPUT_TIMEOUT.saturating_sub(created_at.elapsed());
     if remaining.is_zero() {
@@ -640,6 +643,9 @@ impl DashboardPrompter {
             if !self.admission_pause.is_zero() {
                 std::thread::sleep(self.admission_pause);
             }
+            // Interactive delegate permission timeout: uses `tokio::time::Instant`
+            // directly rather than `TimeSource` (allowed by `.claude/rules/code-style.md`
+            // and deterministic under `tokio::time::pause()`).
             let created_at = tokio::time::Instant::now();
             self.pending.insert(
                 nonce.clone(),
@@ -704,8 +710,9 @@ impl DashboardPrompter {
             "Permission prompt created, waiting for user response via dashboard"
         );
 
-        // Wait for user response with timeout
-        let result = tokio::time::timeout(USER_INPUT_TIMEOUT, rx).await;
+        // Wait for user response anchored to the same `created_at` deadline
+        // reported via `remaining_secs` so countdown and server expiry stay aligned.
+        let result = tokio::time::timeout_at(created_at + USER_INPUT_TIMEOUT, rx).await;
 
         // Clean up if still pending. The HTTP `respond` handler removes the
         // entry on a real user click; this remove is a no-op in that case
@@ -1131,7 +1138,7 @@ mod tests {
             futures::poll!(prompting.as_mut()).is_pending(),
             "a hosted prompt with an owner must be shown and wait for an answer"
         );
-        let nonce = {
+        let (nonce, entry_created_at) = {
             let entry = pending
                 .iter()
                 .next()
@@ -1141,10 +1148,11 @@ mod tests {
                 Some(user(1)),
                 "the pending entry must record the run's user"
             );
-            entry.key().clone()
+            (entry.key().clone(), entry.value().created_at)
         };
 
         let mut added_owner = None;
+        let mut added_created_at = None;
         let mut removed_owner = None;
         let mut lagged = 0u64;
         drop(prompting);
@@ -1152,6 +1160,7 @@ mod tests {
             match events.try_recv() {
                 Ok(PromptEvent::Added(snap)) if snap.nonce == nonce => {
                     added_owner = Some(snap.owner);
+                    added_created_at = Some(snap.created_at);
                 }
                 Ok(PromptEvent::Removed { nonce: n, owner }) if n == nonce => {
                     removed_owner = Some(owner);
@@ -1172,6 +1181,11 @@ mod tests {
             added_owner,
             Some(Some(user(1))),
             "the Added event must carry the owner"
+        );
+        assert_eq!(
+            added_created_at,
+            Some(entry_created_at),
+            "the Added snapshot must preserve the pending entry's created_at instant"
         );
         assert_eq!(
             removed_owner,
