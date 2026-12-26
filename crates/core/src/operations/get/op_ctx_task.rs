@@ -3376,7 +3376,9 @@ async fn cache_contract_locally(
     // Comparing bytes against the incoming state avoids re-invoking
     // `update_state()` in contracts that reject identical updates
     // (regression guard for issue #2018 / PR #2018).
-    let gen_before_read = op_manager.ring.state_generation(&key);
+    // A token, not the bare write count, which restarts when an evicted contract
+    // is stored again.
+    let token_before_read = op_manager.ring.state_hash_token(&key);
     let local_state = op_manager
         .notify_contract_handler(ContractHandlerEvent::GetQuery {
             instance_id: *key.id(),
@@ -3468,7 +3470,7 @@ async fn cache_contract_locally(
                         Ok(ContractHandlerEvent::GetResponse {
                             response: Ok(StoreResponse { state: held, .. }),
                             ..
-                        }) if op_manager.ring.state_generation(&key) == gen_before_read => {
+                        }) if op_manager.ring.state_hash_token(&key) == token_before_read => {
                             held.clone()
                         }
                         _ => None,
@@ -26240,6 +26242,7 @@ mod code_hash_first_get_tests {
             else {
                 panic!("{label}: the client must get the fetched contract, got {outcome:?}");
             };
+            assert_eq!(key, sent.key());
             assert_eq!(key.code_hash(), sent.key().code_hash());
             assert_eq!(state.as_ref(), [5u8; 32]);
             assert_eq!(contract.is_some(), return_code, "{label}");
@@ -26264,6 +26267,9 @@ mod code_hash_first_get_tests {
         Lost,
         /// Another write lands during the fetch's store, then as `Lost`.
         OvertakenAndLost,
+        /// During the fetch's store the contract is evicted and stored again,
+        /// then as `Lost`.
+        ReplacedAndLost,
         /// The store keeps the contract but refuses the read.
         Unreadable,
     }
@@ -26287,6 +26293,7 @@ mod code_hash_first_get_tests {
         slow_stores(label, std::time::Duration::from_secs(1));
         let key = contract.key();
         *store.lock() = Some(held);
+        op_manager.ring.commit_state_write(&key, 32);
         let (outcome, ()) = tokio::join!(
             cache_contract_locally(
                 &op_manager,
@@ -26301,7 +26308,10 @@ mod code_hash_first_get_tests {
             ),
             async {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                if then == Then::OvertakenAndLost {
+                if then == Then::ReplacedAndLost {
+                    op_manager.ring.forget_state_generation(&key);
+                }
+                if then == Then::OvertakenAndLost || then == Then::ReplacedAndLost {
                     op_manager.ring.commit_state_write(&key, 32);
                 }
             }
@@ -26315,10 +26325,15 @@ mod code_hash_first_get_tests {
         }
         match build_host_response(&op_manager, key.id(), true, None, outcome.client_copy).await {
             Ok(HostResponse::ContractResponse(ContractResponse::GetResponse {
+                key,
                 contract: Some(contract),
                 state,
                 ..
-            })) => Ok((contract, state)),
+            })) => {
+                assert_eq!(key, contract.key());
+                assert_eq!(key.code_hash(), contract.key().code_hash());
+                Ok((contract, state))
+            }
             Ok(other) => panic!("neither the copy nor an error: {other:?}"),
             Err(err) => Err(format!("{err:?}")),
         }
@@ -26381,6 +26396,29 @@ mod code_hash_first_get_tests {
         assert_same_contract(&answer.expect("the contract is genuine"), &genuine);
     }
 
+    /// The code carries its own hash as well, from which a container's key is
+    /// derived.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn client_get_is_never_answered_with_code_that_carries_another_hash() {
+        let (genuine, key, _code) = clean_contract(110);
+        let mut bytes = bincode::serialize(&genuine).unwrap();
+        let hash: &[u8] = key.code_hash().as_ref();
+        // The code comes before the key, so this is the hash inside the code.
+        let at = bytes
+            .windows(hash.len())
+            .position(|w| w == hash)
+            .expect("the hash is in the encoding");
+        bytes[at] ^= 1;
+        let forged: ContractContainer = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(forged.key().code_hash(), key.code_hash(), "scenario");
+        assert_eq!(forged.data(), genuine.data(), "scenario");
+        let inner = forged.clone().unwrap_v1();
+        assert_ne!(inner.data.hash(), key.code_hash(), "scenario");
+
+        let answer = answer_from_unchecked("get-forged-inner-hash", key, forged).await;
+        assert!(answer.is_err(), "got {answer:?}");
+    }
+
     /// When the reply is older than the state this node had, the client gets the
     /// newer one, and nothing if that one was written over in the meantime.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -26398,15 +26436,14 @@ mod code_hash_first_get_tests {
         )
         .await;
         assert_eq!(answer.expect("answered").1, newer);
-        let answer = answer_after(
-            Then::OvertakenAndLost,
-            "get-overtaken",
-            held,
-            older,
-            contract,
-        )
-        .await;
-        assert!(answer.is_err(), "got {answer:?}");
+        for (then, label) in [
+            (Then::OvertakenAndLost, "get-overtaken"),
+            (Then::ReplacedAndLost, "get-replaced"),
+        ] {
+            let answer =
+                answer_after(then, label, held.clone(), older.clone(), contract.clone()).await;
+            assert!(answer.is_err(), "{label}: got {answer:?}");
+        }
     }
 
     /// A read that fails while the store may still have the contract, perhaps
