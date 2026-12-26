@@ -4472,6 +4472,20 @@ impl Ring {
         self.hosting_manager.record_subscribe_unadmitted(cause);
     }
 
+    /// Keep a contract from being evicted as unsubscribed until the hold is
+    /// dropped; see `HostingManager::hold_for_subscriber`.
+    pub(crate) fn hold_for_subscriber(
+        &self,
+        contract: &ContractInstanceId,
+    ) -> Option<hosting::SubscriberHold> {
+        self.hosting_manager.hold_for_subscriber(contract)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subscriber_hold_count(&self) -> usize {
+        self.hosting_manager.subscriber_hold_count()
+    }
+
     /// Monotonic counts of such SUBSCRIBEs by cause.
     pub(crate) fn subscribe_unadmitted_totals(&self) -> [u64; 3] {
         self.hosting_manager.subscribe_unadmitted_totals()

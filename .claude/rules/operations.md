@@ -523,9 +523,11 @@ A `Subscribed` reply must mean the requester is registered, and registration
 requires the contract to be hosted, so admission and registration cannot
 follow the reply. Everything else (the interest broadcast and the hosting
 announcement, via `PendingFormation::complete`) still runs after the reply.
-The forwarded and recovery SUBSCRIBE paths fetch, admit and register before
-their reply for the same reason. Do not add other contract-handling work to
-the pre-reply part of this arm.
+The recovery path (`host_recovered_contract`) fetches, admits and registers
+before its reply for the same reason. The forwarded path does not: it relays
+the downstream's `Subscribed` first and registers after, so a failure there
+heals only on the requester's next renewal. Do not add other contract-handling
+work to the pre-reply part of this arm.
 
 The originator (`drive_client_get_inner`, `drive_client_put_inner`,
 etc.) and sub-op drivers must STILL cache before completing to the

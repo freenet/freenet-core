@@ -661,6 +661,7 @@ async fn drive_client_get_inner(
             // samples attributed to `driver.current_target`.
             let mut payload_size: usize = 0;
             let mut transfer_duration: std::time::Duration = std::time::Duration::ZERO;
+            let mut fetched = streaming_assembly.fetched.clone();
 
             let reply_key = match &terminal {
                 Terminal::InlineFound {
@@ -694,6 +695,7 @@ async fn drive_client_get_inner(
                     )
                     .await;
                     driver.note_stored_state(key, state_stored.accepted_remote);
+                    fetched = state_stored.client_copy;
                     *key
                 }
                 Terminal::Streaming {
@@ -745,6 +747,7 @@ async fn drive_client_get_inner(
                 &instance_id,
                 return_contract_code,
                 streaming_assembly.error.as_deref(),
+                fetched,
             )
             .await;
 
@@ -782,8 +785,8 @@ async fn drive_client_get_inner(
             // `RouteOutcome::Success`. The success flag tracks the
             // actual client-visible outcome (`host_result.is_ok()`), not
             // the wire-level reply — if the store re-query returned
-            // nothing the client sees `OperationError` and telemetry
-            // must agree.
+            // nothing and there was no fetched copy to answer from, the
+            // client sees `OperationError` and telemetry must agree.
             let contract_location = Location::from(&reply_key);
             let timed_outcome = if matches!(terminal, Terminal::LocalCompletion) {
                 None
@@ -2317,17 +2320,21 @@ struct AssemblyOutcome {
     total_fragments: Option<u32>,
     /// Classified cause of a streaming assembly failure; `None` on success.
     abort_cause: Option<StreamAbortCause>,
+    /// The assembled contract, for a client GET only.
+    fetched: Option<FetchedCopy>,
 }
 
 /// Fragment progress from a streaming GET assembly attempt (#4345 telemetry),
 /// threaded into the terminal event on the SUCCESS path.
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Default, Clone, Debug)]
 struct StreamProgress {
     fragments_received: Option<u32>,
     total_fragments: Option<u32>,
     /// This node stored the assembled state (`cache_contract_locally`'s
     /// result).
     state_stored: bool,
+    /// The assembled contract, for a client GET only.
+    fetched: Option<FetchedCopy>,
 }
 
 /// Structured streaming-assembly failure (#4345 telemetry). `message` is the
@@ -2586,6 +2593,7 @@ async fn resolve_originator_code_hash(
                 assembly.fragments_received = progress.fragments_received;
                 assembly.total_fragments = progress.total_fragments;
                 assembly.abort_cause = None;
+                assembly.fetched = cached.client_copy;
                 Ok(RetryLoopOutcome::Done(Terminal::Streaming {
                     key,
                     stream_id,
@@ -2919,6 +2927,7 @@ async fn drive_get_with_assembly_retry(
                 assembly.fragments_received = progress.fragments_received;
                 assembly.total_fragments = progress.total_fragments;
                 assembly.abort_cause = None;
+                assembly.fetched = progress.fetched;
                 break RetryLoopOutcome::Done(Terminal::Streaming {
                     key,
                     stream_id,
@@ -3094,9 +3103,9 @@ pub mod assembly_fault_injection {
 /// Query the local contract store for `(state, contract)` and package
 /// a client-facing `HostResponse::ContractResponse::GetResponse`.
 ///
-/// If the local store doesn't have the state (which should not happen
-/// on the happy path — `process_message` stores before the terminal
-/// reply fires), synthesize an operation error matching the shape
+/// If the store no longer has the contract, answer from `fetched`, the copy
+/// this GET stored a moment ago. Without a copy, or when the lookup fails for
+/// another reason, synthesize an operation error matching the shape
 /// `to_host_result` produces on NotFound.
 ///
 /// `assembly_error` carries the last stream-assembly failure cause when
@@ -3109,6 +3118,7 @@ async fn build_host_response(
     instance_id: &ContractInstanceId,
     return_contract_code: bool,
     assembly_error: Option<&str>,
+    fetched: Option<FetchedCopy>,
 ) -> HostResult {
     let lookup = op_manager
         .notify_contract_handler(ContractHandlerEvent::GetQuery {
@@ -3135,6 +3145,27 @@ async fn build_host_response(
                     key: resolved_key,
                     contract: client_contract,
                     state,
+                },
+            ))
+        }
+        // The store accepted the contract and no longer has it: a node at its
+        // limit of unsubscribed contracts can evict one within a second of
+        // fetching it. Any other failure is still an error, since the store may
+        // hold newer state than the copy.
+        Ok(ContractHandlerEvent::GetResponse {
+            response: Ok(StoreResponse { state: None, .. }),
+            ..
+        }) if let Some(copy) = fetched.and_then(FetchedCopy::verified) => {
+            tracing::debug!(
+                contract = %instance_id,
+                "get: fetched contract already gone from the local store; \
+                 answering the client from the fetched copy"
+            );
+            Ok(HostResponse::ContractResponse(
+                ContractResponse::GetResponse {
+                    key: copy.key,
+                    contract: return_contract_code.then_some(copy.contract),
+                    state: copy.state,
                 },
             ))
         }
@@ -3166,7 +3197,7 @@ fn synthetic_key(instance_id: &ContractInstanceId) -> ContractKey {
 /// merged into one boolean: whether this node accepted STATE FROM THE REPLY
 /// (the only thing that says anything about a remote peer), and whether this
 /// node has a copy it can serve (which may be an older local copy).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 struct CacheOutcome {
     /// The reply's state matched the stored copy or the executor accepted it.
     /// Only this may feed a routing existence proof.
@@ -3175,6 +3206,65 @@ struct CacheOutcome {
     /// accepted, or an already hosted copy answered the read. Gates what needs
     /// state on this node, such as registering a downstream subscriber.
     local_copy: bool,
+    /// For a client GET only: the contract as the store accepted it.
+    client_copy: Option<FetchedCopy>,
+}
+
+/// The contract a client GET just fetched, kept so the client can be answered
+/// even if the contract is evicted before it is read back from the store.
+#[derive(Clone, Debug, PartialEq)]
+struct FetchedCopy {
+    key: ContractKey,
+    /// The state the store held after accepting the reply, which is not the
+    /// reply's own state if the two were merged.
+    state: WrappedState,
+    /// As the reply carried it. Nothing has checked it yet: the store skips code
+    /// it already has. See [`Self::verified`].
+    contract: ContractContainer,
+}
+
+impl FetchedCopy {
+    /// The copy, if its code and parameters are the ones its key is derived
+    /// from. The key and hashes inside a container are fields its sender filled
+    /// in, so they are recomputed, and the container is rebuilt without them.
+    /// (Comparing keys would not do: key equality ignores the code hash.)
+    fn verified(self) -> Option<Self> {
+        let Self {
+            key,
+            state,
+            contract,
+        } = self;
+        let sent = contract.unwrap_v1();
+        let genuine = CodeHash::from_code(sent.data.data()) == *key.code_hash()
+            && sent.data.hash() == key.code_hash()
+            && crate::operations::put::verify_key_matches_params(&key, &sent.params);
+        genuine.then(|| Self {
+            key,
+            state,
+            contract: ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+                sent.data,
+                sent.params,
+            ))),
+        })
+    }
+}
+
+/// The state the store holds after it accepted a PUT of `sent` and answered
+/// `answered`, or `None` if that cannot be told. An answer of "unchanged" may
+/// echo `sent` although the store kept a newer state, or before the contract has
+/// checked it at all, so then only what was `held` is certain: the state read
+/// before the PUT, or `None` if there was none or it was written over since.
+fn state_after_put(
+    sent: &WrappedState,
+    answered: WrappedState,
+    state_changed: bool,
+    held: Option<WrappedState>,
+) -> Option<WrappedState> {
+    if state_changed || answered.as_ref() != sent.as_ref() {
+        Some(answered)
+    } else {
+        held
+    }
 }
 
 /// Count a GET reply that names a different contract than the one requested.
@@ -3286,6 +3376,9 @@ async fn cache_contract_locally(
     // Comparing bytes against the incoming state avoids re-invoking
     // `update_state()` in contracts that reject identical updates
     // (regression guard for issue #2018 / PR #2018).
+    // A token, not the bare write count, which restarts when an evicted contract
+    // is stored again.
+    let token_before_read = op_manager.ring.state_hash_token(&key);
     let local_state = op_manager
         .notify_contract_handler(ContractHandlerEvent::GetQuery {
             instance_id: *key.id(),
@@ -3345,6 +3438,12 @@ async fn cache_contract_locally(
     // matches or we lack the contract code (issue #2306), skip the
     // PutQuery; step (3) decides what hosting side effects still run.
     let pre_write_gen = op_manager.ring.state_generation(&key);
+    let client_contract = if is_client_requester {
+        contract.clone()
+    } else {
+        None
+    };
+    let mut client_state = state_matches.then(|| state.clone());
     let (put_persisted, put_state_changed) = if state_matches {
         tracing::debug!(
             %key,
@@ -3355,7 +3454,7 @@ async fn cache_contract_locally(
         match op_manager
             .notify_contract_handler(ContractHandlerEvent::PutQuery {
                 key,
-                state,
+                state: state.clone(),
                 related_contracts: RelatedContracts::default(),
                 contract: Some(contract_code),
                 origin: crate::contract::PutOrigin::GetCacheWrite,
@@ -3363,9 +3462,23 @@ async fn cache_contract_locally(
             .await
         {
             Ok(ContractHandlerEvent::PutResponse {
-                new_value: Ok(_),
+                new_value: Ok(answered),
                 state_changed,
-            }) => (true, state_changed),
+            }) => {
+                if is_client_requester {
+                    let held = match &local_state {
+                        Ok(ContractHandlerEvent::GetResponse {
+                            response: Ok(StoreResponse { state: held, .. }),
+                            ..
+                        }) if op_manager.ring.state_hash_token(&key) == token_before_read => {
+                            held.clone()
+                        }
+                        _ => None,
+                    };
+                    client_state = state_after_put(&state, answered, state_changed, held);
+                }
+                (true, state_changed)
+            }
             Ok(ContractHandlerEvent::PutResponse {
                 new_value: Err(err),
                 ..
@@ -3447,6 +3560,13 @@ async fn cache_contract_locally(
         (None, Some(stored_key)) if state_matches => (stored_key, reply_state_size),
         _ => (key, reply_state_size),
     };
+    let client_copy = client_state
+        .zip(client_contract)
+        .map(|(state, contract)| FetchedCopy {
+            key,
+            state,
+            contract,
+        });
     let admit = crate::operations::admit_hosted_contract(
         op_manager,
         key,
@@ -3474,6 +3594,7 @@ async fn cache_contract_locally(
         return CacheOutcome {
             accepted_remote: accepted,
             local_copy: false,
+            client_copy,
         };
     }
 
@@ -3484,6 +3605,7 @@ async fn cache_contract_locally(
     CacheOutcome {
         accepted_remote: accepted,
         local_copy: accepted || held.is_some(),
+        client_copy,
     }
 }
 
@@ -3770,6 +3892,7 @@ async fn assemble_and_cache_stream(
         fragments_received,
         total_fragments,
         state_stored: state_stored.accepted_remote,
+        fetched: state_stored.client_copy,
     })
 }
 
@@ -6029,6 +6152,7 @@ async fn assemble_code_hash_stream_payload_with_deadline(
             fragments_received,
             total_fragments,
             state_stored: false,
+            fetched: None,
         },
     ))
 }
@@ -22905,6 +23029,9 @@ mod code_hash_first_get_tests {
             store.lock().is_some(),
             "StreamingCodeHash happy path must store state in local store"
         );
+        let copy = assembly.fetched.take().expect("kept for the client");
+        assert_eq!((copy.key, copy.state), (key, state.clone()));
+        assert_eq!(copy.contract.key(), key);
 
         // 3. Failure with retry budget remaining -> Retry, sets `failed_header`, mints fresh tx.
         let prev_tx = attempt_tx;
@@ -25999,6 +26126,434 @@ mod code_hash_first_get_tests {
                 .post_eviction_cost_entries,
             0
         );
+    }
+
+    /// Drive one client GET whose reply carries the contract, inline or
+    /// `streamed`, on a node that loses each stored contract before it can be
+    /// read back. With `reject`, the node refuses the state instead.
+    async fn client_get_of_a_lost_contract(
+        label: &str,
+        return_code: bool,
+        reject: bool,
+        streamed: bool,
+    ) -> (DriverOutcome, ContractContainer) {
+        use crate::operations::route_attempt::driver_test_support::{
+            Answer, Step, lose_stores, reject_stores, serve_attempts,
+        };
+        let (op_manager, rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store(label, 1).await;
+        if reject {
+            reject_stores(label);
+        } else {
+            lose_stores(label);
+        }
+        let (contract, key, _code) = clean_contract(101);
+        let hop = peers[0].clone();
+        let sent = contract.clone();
+        let stream_id = StreamId::next();
+        let payload = bincode::serialize(&GetStreamingPayload {
+            key,
+            value: StoreResponse {
+                state: Some(WrappedState::new(vec![5u8; 32])),
+                contract: Some(contract.clone()),
+            },
+        })
+        .unwrap();
+        let total_size = payload.len() as u64;
+        if streamed {
+            let handle = crate::transport::peer_connection::streaming::StreamHandle::new(
+                stream_id, total_size,
+            );
+            handle
+                .push_fragment(1, bytes::Bytes::from(payload))
+                .unwrap();
+            op_manager.orphan_stream_registry().register_test_orphan(
+                peers[0].socket_addr().unwrap(),
+                stream_id,
+                handle,
+            );
+        }
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |_, msg, _| {
+                let id = *crate::message::MessageStats::id(msg);
+                let reply = if streamed {
+                    GetMsg::ResponseStreaming {
+                        id,
+                        instance_id: *key.id(),
+                        stream_id,
+                        key,
+                        total_size,
+                        includes_contract: true,
+                    }
+                } else {
+                    GetMsg::Response {
+                        id,
+                        instance_id: *key.id(),
+                        result: GetMsgResult::Found {
+                            key,
+                            value: StoreResponse {
+                                state: Some(WrappedState::new(vec![5u8; 32])),
+                                contract: Some(sent.clone()),
+                            },
+                        },
+                        hop_count: 1,
+                    }
+                };
+                Step {
+                    hop: Some(hop.clone()),
+                    answer: Answer::Reply(NetMessage::from(reply)),
+                }
+            },
+        );
+        let outcome = drive_client_get_inner(
+            &op_manager,
+            Transaction::new::<GetMsg>(),
+            *key.id(),
+            return_code,
+            false,
+            false,
+        )
+        .await
+        .expect("driver returns an outcome");
+        (outcome, contract)
+    }
+
+    /// A contract evicted between its fetch and the read-back still reaches the
+    /// client, with its code only when the client asked for it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn client_get_is_answered_from_the_fetched_copy_when_the_store_lost_it() {
+        for (label, return_code, streamed) in [
+            ("get-lost-code", true, false),
+            ("get-lost-no-code", false, false),
+            ("get-lost-stream", true, true),
+        ] {
+            let (outcome, sent) =
+                client_get_of_a_lost_contract(label, return_code, false, streamed).await;
+            let DriverOutcome::Publish(Ok(HostResponse::ContractResponse(
+                ContractResponse::GetResponse {
+                    key,
+                    contract,
+                    state,
+                },
+            ))) = outcome
+            else {
+                panic!("{label}: the client must get the fetched contract, got {outcome:?}");
+            };
+            assert_eq!(key, sent.key());
+            assert_eq!(key.code_hash(), sent.key().code_hash());
+            assert_eq!(state.as_ref(), [5u8; 32]);
+            assert_eq!(contract.is_some(), return_code, "{label}");
+            if let Some(contract) = contract {
+                assert_same_contract(&contract, &sent);
+            }
+        }
+    }
+
+    /// `==` on keys and containers compares only the instance id.
+    fn assert_same_contract(got: &ContractContainer, want: &ContractContainer) {
+        assert_eq!(got.key(), want.key());
+        assert_eq!(got.key().code_hash(), want.key().code_hash());
+        assert_eq!(got.data(), want.data());
+        assert_eq!(got.params(), want.params());
+    }
+
+    /// What happens around a client's fetch, before the client is answered.
+    #[derive(PartialEq)]
+    enum Then {
+        /// The store loses the contract.
+        Lost,
+        /// Another write lands during the fetch's store, then as `Lost`.
+        OvertakenAndLost,
+        /// During the fetch's store the contract is evicted and stored again,
+        /// then as `Lost`.
+        ReplacedAndLost,
+        /// The store keeps the contract but refuses the read.
+        Unreadable,
+    }
+
+    /// Fetch `contract` with `state` for a client on a node that already stores
+    /// `held`, let `then` happen, and answer the client.
+    async fn answer_after(
+        then: Then,
+        label: &str,
+        held: (ContractKey, WrappedState),
+        state: WrappedState,
+        contract: ContractContainer,
+    ) -> Result<(ContractContainer, WrappedState), String> {
+        use crate::operations::route_attempt::driver_test_support::{
+            overload_default_lane, set_put_state_changed, slow_stores,
+        };
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store(label, 1).await;
+        // The store calls a state it already has, or has superseded, unchanged.
+        set_put_state_changed(label, false);
+        slow_stores(label, std::time::Duration::from_secs(1));
+        let key = contract.key();
+        *store.lock() = Some(held);
+        op_manager.ring.commit_state_write(&key, 32);
+        let (outcome, ()) = tokio::join!(
+            cache_contract_locally(
+                &op_manager,
+                key.id(),
+                key,
+                state,
+                Some(contract),
+                true,
+                crate::ring::HostingCause::ClientGet,
+                false,
+                crate::ring::DemandOrigin::ClientGet,
+            ),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                if then == Then::ReplacedAndLost {
+                    op_manager.ring.forget_state_generation(&key);
+                }
+                if then == Then::OvertakenAndLost || then == Then::ReplacedAndLost {
+                    op_manager.ring.commit_state_write(&key, 32);
+                }
+            }
+        );
+        assert!(outcome.accepted_remote);
+        if then == Then::Unreadable {
+            assert!(outcome.client_copy.is_some(), "scenario: there is a copy");
+            overload_default_lane(label);
+        } else {
+            *store.lock() = None;
+        }
+        match build_host_response(&op_manager, key.id(), true, None, outcome.client_copy).await {
+            Ok(HostResponse::ContractResponse(ContractResponse::GetResponse {
+                key,
+                contract: Some(contract),
+                state,
+                ..
+            })) => {
+                assert_eq!(key, contract.key());
+                assert_eq!(key.code_hash(), contract.key().code_hash());
+                Ok((contract, state))
+            }
+            Ok(other) => panic!("neither the copy nor an error: {other:?}"),
+            Err(err) => Err(format!("{err:?}")),
+        }
+    }
+
+    /// Answer a client from a reply whose container was altered to `sent`, with
+    /// a state this node already has, so that the store never looks at it.
+    async fn answer_from_unchecked(
+        label: &str,
+        key: ContractKey,
+        sent: ContractContainer,
+    ) -> Result<ContractContainer, String> {
+        let state = WrappedState::new(vec![6u8; 32]);
+        answer_after(Then::Lost, label, (key, state.clone()), state, sent)
+            .await
+            .map(|(contract, _)| contract)
+    }
+
+    /// A peer can send other code under a contract's key. The client must not
+    /// get it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn client_get_is_never_answered_with_code_that_is_not_the_contracts() {
+        let (genuine, key, code) = clean_contract(104);
+        let mut bytes = bincode::serialize(&genuine).unwrap();
+        let at = bytes
+            .windows(code.data().len())
+            .position(|w| w == code.data())
+            .expect("the code is in the encoding");
+        bytes[at + code.data().len() - 1] ^= 1;
+        let forged: ContractContainer = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(forged.key().code_hash(), key.code_hash(), "scenario");
+        assert_ne!(forged.data(), code.data(), "scenario");
+
+        let answer = answer_from_unchecked("get-forged-code", key, forged).await;
+        assert!(answer.is_err(), "got {answer:?}");
+        let answer = answer_from_unchecked("get-genuine", key, genuine.clone()).await;
+        assert_same_contract(&answer.expect("control"), &genuine);
+    }
+
+    /// Nor other parameters.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn client_get_is_never_answered_with_parameters_that_are_not_the_contracts() {
+        let (genuine, key, _code) = clean_contract(106);
+        let mut forged = genuine.unwrap_v1();
+        forged.params = Parameters::from(vec![107]);
+        let forged = ContractContainer::Wasm(ContractWasmAPIVersion::V1(forged));
+        let answer = answer_from_unchecked("get-forged-params", key, forged).await;
+        assert!(answer.is_err(), "got {answer:?}");
+    }
+
+    /// Genuine code can come under a key with a made-up code hash, which key
+    /// equality ignores. The client gets the contract with its real key.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn client_get_is_never_answered_with_a_made_up_code_hash() {
+        let (genuine, key, _code) = clean_contract(108);
+        let mut forged = genuine.clone().unwrap_v1();
+        forged.key = ContractKey::from_id_and_code(*key.id(), CodeHash::new([7; 32]));
+        let forged = ContractContainer::Wasm(ContractWasmAPIVersion::V1(forged));
+        let answer = answer_from_unchecked("get-forged-hash", key, forged).await;
+        assert_same_contract(&answer.expect("the contract is genuine"), &genuine);
+    }
+
+    /// The code carries its own hash as well, from which a container's key is
+    /// derived.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn client_get_is_never_answered_with_code_that_carries_another_hash() {
+        let (genuine, key, _code) = clean_contract(110);
+        let mut bytes = bincode::serialize(&genuine).unwrap();
+        let hash: &[u8] = key.code_hash().as_ref();
+        // The code comes before the key, so this is the hash inside the code.
+        let at = bytes
+            .windows(hash.len())
+            .position(|w| w == hash)
+            .expect("the hash is in the encoding");
+        bytes[at] ^= 1;
+        let forged: ContractContainer = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(forged.key().code_hash(), key.code_hash(), "scenario");
+        assert_eq!(forged.data(), genuine.data(), "scenario");
+        let inner = forged.clone().unwrap_v1();
+        assert_ne!(inner.data.hash(), key.code_hash(), "scenario");
+
+        let answer = answer_from_unchecked("get-forged-inner-hash", key, forged).await;
+        assert!(answer.is_err(), "got {answer:?}");
+    }
+
+    /// When the reply is older than the state this node had, the client gets the
+    /// newer one, and nothing if that one was written over in the meantime.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn client_get_is_not_answered_with_state_older_than_this_node_had() {
+        let (contract, key, _code) = clean_contract(105);
+        let newer = WrappedState::new(vec![2u8; 32]);
+        let older = WrappedState::new(vec![1u8; 32]);
+        let held = (key, newer.clone());
+        let answer = answer_after(
+            Then::Lost,
+            "get-older",
+            held.clone(),
+            older.clone(),
+            contract.clone(),
+        )
+        .await;
+        assert_eq!(answer.expect("answered").1, newer);
+        for (then, label) in [
+            (Then::OvertakenAndLost, "get-overtaken"),
+            (Then::ReplacedAndLost, "get-replaced"),
+        ] {
+            let answer =
+                answer_after(then, label, held.clone(), older.clone(), contract.clone()).await;
+            assert!(answer.is_err(), "{label}: got {answer:?}");
+        }
+    }
+
+    /// A read that fails while the store may still have the contract, perhaps
+    /// with newer state, is an error: the copy is only for a contract that is
+    /// gone.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn client_get_is_not_answered_from_the_copy_when_the_read_fails() {
+        let (contract, key, _code) = clean_contract(109);
+        let state = WrappedState::new(vec![3u8; 32]);
+        let answer = answer_after(
+            Then::Unreadable,
+            "get-unreadable",
+            (key, state.clone()),
+            state,
+            contract,
+        )
+        .await;
+        assert!(answer.is_err(), "got {answer:?}");
+    }
+
+    #[test]
+    fn state_after_put_is_what_the_store_kept() {
+        let state = |n: u8| WrappedState::new(vec![n]);
+        let (sent, held, merged) = (state(1), state(2), state(3));
+        for (answered, changed, before, kept) in [
+            // Stored as sent, or merged with what was held.
+            (&sent, true, None, Some(&sent)),
+            (&merged, true, Some(&held), Some(&merged)),
+            // Refused in favour of a state the store names.
+            (&merged, false, Some(&held), Some(&merged)),
+            // "Unchanged" that only echoes what was sent.
+            (&sent, false, Some(&held), Some(&held)),
+            (&sent, false, None, None),
+        ] {
+            assert_eq!(
+                state_after_put(&sent, answered.clone(), changed, before.cloned()).as_ref(),
+                kept
+            );
+        }
+    }
+
+    /// State this node refused is never handed to the client.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn client_get_is_not_answered_with_state_this_node_refused() {
+        let (outcome, _) = client_get_of_a_lost_contract("get-refused", true, true, false).await;
+        assert!(
+            matches!(outcome, DriverOutcome::Publish(Err(_))),
+            "got {outcome:?}"
+        );
+    }
+
+    /// A streamed contract is kept for the client that asked for it, and not for
+    /// a sub-operation's fetch.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_streamed_contract_is_kept_only_for_a_client_get() {
+        use crate::ring::{DemandOrigin, HostingCause};
+        use crate::transport::peer_connection::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
+        let (op_manager, _rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("get-stream-copy", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        for (seed, cause, origin, kept) in [
+            (102, HostingCause::ClientGet, DemandOrigin::ClientGet, true),
+            (
+                103,
+                HostingCause::SubOpGet,
+                DemandOrigin::RepairSubOp,
+                false,
+            ),
+        ] {
+            let (contract, key, _code) = clean_contract(seed);
+            let state = WrappedState::new(vec![seed; FRAGMENT_PAYLOAD_SIZE * 2]);
+            let bytes = bincode::serialize(&GetStreamingPayload {
+                key,
+                value: StoreResponse {
+                    state: Some(state.clone()),
+                    contract: Some(contract.clone()),
+                },
+            })
+            .unwrap();
+            let sid = StreamId::next();
+            let handle = crate::transport::peer_connection::streaming::StreamHandle::new(
+                sid,
+                bytes.len() as u64,
+            );
+            op_manager.orphan_stream_registry().register_test_orphan(
+                peer_addr,
+                sid,
+                handle.clone(),
+            );
+            for (n, chunk) in bytes.chunks(FRAGMENT_PAYLOAD_SIZE).enumerate() {
+                handle
+                    .push_fragment(n as u32 + 1, bytes::Bytes::copy_from_slice(chunk))
+                    .unwrap();
+            }
+            let progress = assemble_and_cache_stream(
+                &op_manager,
+                peer_addr,
+                sid,
+                key,
+                key.id(),
+                true,
+                cause,
+                origin,
+            )
+            .await
+            .expect("assembled");
+            assert!(progress.state_stored);
+            let copy = progress.fetched.map(|c| (c.key, c.state, c.contract));
+            assert_eq!(copy, kept.then_some((key, state, contract)));
+        }
     }
 
     /// Regression test: when `assemble_and_cache_stream` fails assembly

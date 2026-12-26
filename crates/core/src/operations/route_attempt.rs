@@ -779,6 +779,17 @@ pub(crate) mod driver_test_support {
         store_rejections().insert(id.to_string());
     }
 
+    fn store_losses() -> &'static dashmap::DashSet<String> {
+        static LOSSES: std::sync::OnceLock<dashmap::DashSet<String>> = std::sync::OnceLock::new();
+        LOSSES.get_or_init(dashmap::DashSet::new)
+    }
+
+    /// Make the stub contract handler of the test node built with `id` accept
+    /// every store and keep none, as if each contract were evicted at once.
+    pub(crate) fn lose_stores(id: &str) {
+        store_losses().insert(id.to_string());
+    }
+
     fn rejects_stores(id: &str) -> bool {
         store_rejections().contains(id)
     }
@@ -972,6 +983,11 @@ pub(crate) mod driver_test_support {
     /// client lane is full.
     pub(crate) fn overload_client_lane(id: &str) {
         lane_overloads().insert((id.to_string(), crate::contract::Priority::ClientLocal));
+    }
+
+    /// As [`overload_relay_lane`], for queries sent without naming a priority.
+    pub(crate) fn overload_default_lane(id: &str) {
+        lane_overloads().insert((id.to_string(), crate::contract::Priority::DEFAULT));
     }
 
     fn summary_answerers() -> &'static dashmap::DashSet<String> {
@@ -1278,7 +1294,9 @@ pub(crate) mod driver_test_support {
                                 "store refused by the test"
                             )))
                         } else {
-                            *handler_store.lock() = Some((key, state.clone()));
+                            if !store_losses().contains(&node_id) {
+                                *handler_store.lock() = Some((key, state.clone()));
+                            }
                             Ok(state)
                         };
                         let state_changed = if refused {

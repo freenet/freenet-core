@@ -1210,6 +1210,12 @@ pub(super) async fn finalize_host_subscribe(
         .as_ref()
         .map(|pkl| crate::ring::interest::PeerKey::from(pkl.pub_key.clone()));
 
+    // The contract has no subscriber until `register_host` records one. Hold it
+    // until then, or a node at its limit of unsubscribed contracts can evict it
+    // in between. On the forwarded path the requester already has `Subscribed`,
+    // so it would not learn of the loss until its next renewal.
+    let hold = op_manager.ring.hold_for_subscriber(key.id());
+
     // Fetch BEFORE register (D-ORDER). `directed_holder` routes the fetch through
     // the responding peer when known, else greedy toward the key.
     let have_body = match fetch_contract_if_missing(
@@ -1248,7 +1254,7 @@ pub(super) async fn finalize_host_subscribe(
         return HostFormation::FetchFailed;
     }
 
-    match register_host(
+    let registered = register_host(
         op_manager,
         key,
         requester_addr,
@@ -1258,8 +1264,9 @@ pub(super) async fn finalize_host_subscribe(
         tx,
         warn_suffix,
     )
-    .await
-    {
+    .await;
+    drop(hold);
+    match registered {
         Ok(pending) => pending.complete(op_manager, key).await,
         Err(cause) => return HostFormation::Unadmitted(cause),
     }
@@ -2052,6 +2059,73 @@ mod pr6636_subscribe_admission_tests {
         assert_eq!(op_manager.ring.in_use_unhosted_count(), 0);
     }
 
+    /// A contract that a relayed SUBSCRIBE is still working on is not evicted
+    /// before its subscriber is recorded, even when the node is at its limit of
+    /// unsubscribed contracts and admits others meanwhile. Afterwards nothing
+    /// holds it but the subscriber.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn forwarded_subscribe_keeps_the_contract_until_the_subscriber_is_recorded() {
+        use crate::operations::route_attempt::driver_test_support::slow_gets;
+        let node_id = "sub-hold-forwarded";
+        let (op_manager, _rx, peers, _guards, store) =
+            op_manager_with_peers_and_store(node_id, 1).await;
+        op_manager.ring.configure_tier0_count_cap_for_test(1, false);
+        let contract = crate::operations::test_utils::make_test_contract(b"sub-hold");
+        let key = contract.key();
+        *store.lock() = Some((key, WrappedState::new(vec![1u8; 64])));
+        crate::operations::route_attempt::driver_test_support::set_stored_contract(
+            node_id,
+            Some(contract),
+        );
+        // The body fetch's store: hosted, no subscriber yet.
+        op_manager.ring.host_contract(
+            key,
+            64,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::SubOpGet,
+        );
+        // Before it records the subscriber, the body fetch looks the contract up
+        // in the store.
+        slow_gets(node_id, Duration::from_secs(1));
+        let requester = peers[0].socket_addr().expect("peer addr");
+        let node = op_manager.clone();
+        let finalize = tokio::spawn(async move {
+            let tx = Transaction::new::<SubscribeMsg>();
+            let formed = finalize_host_subscribe(
+                &node,
+                key,
+                requester,
+                Some(requester),
+                None,
+                false,
+                &tx,
+                "",
+            )
+            .await;
+            assert_eq!(formed, HostFormation::Registered);
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            !op_manager.ring.has_downstream_subscribers(&key),
+            "scenario: the subscriber is not recorded yet"
+        );
+        for seed in 1..=3 {
+            op_manager.ring.host_contract(
+                crate::operations::test_utils::make_contract_key(seed),
+                8,
+                crate::ring::AccessType::Get,
+                crate::ring::HostingCause::ClientGet,
+            );
+        }
+        assert!(
+            op_manager.ring.is_hosting_contract(&key),
+            "evicted before its subscriber was recorded"
+        );
+        finalize.await.expect("finalize");
+        assert!(op_manager.ring.has_downstream_subscribers(&key));
+        assert_eq!(op_manager.ring.subscriber_hold_count(), 0);
+    }
+
     /// State on disk but the CODE missing: the node cannot host the contract,
     /// so it registers NO downstream subscriber.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -2073,6 +2147,7 @@ mod pr6636_subscribe_admission_tests {
             "a contract that was not admitted must not gain a downstream subscriber"
         );
         assert_eq!(op_manager.ring.in_use_unhosted_count(), 0);
+        assert_eq!(op_manager.ring.subscriber_hold_count(), 0);
     }
 
     /// The relay-lane refusal case: the admission query is refused, so the
