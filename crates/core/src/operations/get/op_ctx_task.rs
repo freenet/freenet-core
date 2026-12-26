@@ -785,8 +785,8 @@ async fn drive_client_get_inner(
             // `RouteOutcome::Success`. The success flag tracks the
             // actual client-visible outcome (`host_result.is_ok()`), not
             // the wire-level reply — if the store re-query returned
-            // nothing the client sees `OperationError` and telemetry
-            // must agree.
+            // nothing and there was no fetched copy to answer from, the
+            // client sees `OperationError` and telemetry must agree.
             let contract_location = Location::from(&reply_key);
             let timed_outcome = if matches!(terminal, Terminal::LocalCompletion) {
                 None
@@ -3103,9 +3103,9 @@ pub mod assembly_fault_injection {
 /// Query the local contract store for `(state, contract)` and package
 /// a client-facing `HostResponse::ContractResponse::GetResponse`.
 ///
-/// If the local store doesn't have the state (which should not happen
-/// on the happy path — `process_message` stores before the terminal
-/// reply fires), synthesize an operation error matching the shape
+/// If the store no longer has the contract, answer from `fetched`, the copy
+/// this GET stored a moment ago. Without a copy, or when the lookup fails for
+/// another reason, synthesize an operation error matching the shape
 /// `to_host_result` produces on NotFound.
 ///
 /// `assembly_error` carries the last stream-assembly failure cause when
@@ -3224,24 +3224,36 @@ struct FetchedCopy {
 }
 
 impl FetchedCopy {
-    /// `self`, if its code and parameters are the ones its key is derived from.
-    /// The key and hashes inside a container are fields its sender filled in, so
-    /// they are recomputed here.
+    /// The copy, if its code and parameters are the ones its key is derived
+    /// from. The key and hashes inside a container are fields its sender filled
+    /// in, so they are recomputed, and the container is rebuilt without them.
+    /// (Comparing keys would not do: key equality ignores the code hash.)
     fn verified(self) -> Option<Self> {
-        let contract = self.contract.clone().unwrap_v1();
-        let code_hash = CodeHash::from_code(contract.code().data());
-        let genuine = code_hash == *self.key.code_hash()
-            && code_hash == *contract.code().hash()
-            && *contract.key() == self.key
-            && crate::operations::put::verify_key_matches_params(&self.key, contract.params());
-        genuine.then_some(self)
+        let Self {
+            key,
+            state,
+            contract,
+        } = self;
+        let sent = contract.unwrap_v1();
+        let genuine = CodeHash::from_code(sent.data.data()) == *key.code_hash()
+            && sent.data.hash() == key.code_hash()
+            && crate::operations::put::verify_key_matches_params(&key, &sent.params);
+        genuine.then(|| Self {
+            key,
+            state,
+            contract: ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+                sent.data,
+                sent.params,
+            ))),
+        })
     }
 }
 
 /// The state the store holds after it accepted a PUT of `sent` and answered
 /// `answered`, or `None` if that cannot be told. An answer of "unchanged" may
 /// echo `sent` although the store kept a newer state, or before the contract has
-/// checked it at all, so then only what was `held` before the PUT is certain.
+/// checked it at all, so then only what was `held` is certain: the state read
+/// before the PUT, or `None` if there was none or it was written over since.
 fn state_after_put(
     sent: &WrappedState,
     answered: WrappedState,
@@ -3364,6 +3376,7 @@ async fn cache_contract_locally(
     // Comparing bytes against the incoming state avoids re-invoking
     // `update_state()` in contracts that reject identical updates
     // (regression guard for issue #2018 / PR #2018).
+    let gen_before_read = op_manager.ring.state_generation(&key);
     let local_state = op_manager
         .notify_contract_handler(ContractHandlerEvent::GetQuery {
             instance_id: *key.id(),
@@ -3423,7 +3436,11 @@ async fn cache_contract_locally(
     // matches or we lack the contract code (issue #2306), skip the
     // PutQuery; step (3) decides what hosting side effects still run.
     let pre_write_gen = op_manager.ring.state_generation(&key);
-    let client_contract = contract.clone().filter(|_| is_client_requester);
+    let client_contract = if is_client_requester {
+        contract.clone()
+    } else {
+        None
+    };
     let mut client_state = state_matches.then(|| state.clone());
     let (put_persisted, put_state_changed) = if state_matches {
         tracing::debug!(
@@ -3451,7 +3468,9 @@ async fn cache_contract_locally(
                         Ok(ContractHandlerEvent::GetResponse {
                             response: Ok(StoreResponse { state: held, .. }),
                             ..
-                        }) => held.clone(),
+                        }) if op_manager.ring.state_generation(&key) == gen_before_read => {
+                            held.clone()
+                        }
                         _ => None,
                     };
                     client_state = state_after_put(&state, answered, state_changed, held);
@@ -26221,46 +26240,105 @@ mod code_hash_first_get_tests {
             else {
                 panic!("{label}: the client must get the fetched contract, got {outcome:?}");
             };
-            assert_eq!(key, sent.key());
+            assert_eq!(key.code_hash(), sent.key().code_hash());
             assert_eq!(state.as_ref(), [5u8; 32]);
-            assert_eq!(contract, return_code.then_some(sent));
+            assert_eq!(contract.is_some(), return_code, "{label}");
+            if let Some(contract) = contract {
+                assert_same_contract(&contract, &sent);
+            }
         }
     }
 
+    /// `==` on keys and containers compares only the instance id.
+    fn assert_same_contract(got: &ContractContainer, want: &ContractContainer) {
+        assert_eq!(got.key(), want.key());
+        assert_eq!(got.key().code_hash(), want.key().code_hash());
+        assert_eq!(got.data(), want.data());
+        assert_eq!(got.params(), want.params());
+    }
+
+    /// What happens around a client's fetch, before the client is answered.
+    #[derive(PartialEq)]
+    enum Then {
+        /// The store loses the contract.
+        Lost,
+        /// Another write lands during the fetch's store, then as `Lost`.
+        OvertakenAndLost,
+        /// The store keeps the contract but refuses the read.
+        Unreadable,
+    }
+
     /// Fetch `contract` with `state` for a client on a node that already stores
-    /// `held`, then answer the client after the store lost the contract.
-    async fn answer_after_loss(
+    /// `held`, let `then` happen, and answer the client.
+    async fn answer_after(
+        then: Then,
         label: &str,
-        held: &WrappedState,
+        held: (ContractKey, WrappedState),
         state: WrappedState,
         contract: ContractContainer,
-    ) -> HostResult {
+    ) -> Result<(ContractContainer, WrappedState), String> {
+        use crate::operations::route_attempt::driver_test_support::{
+            overload_default_lane, set_put_state_changed, slow_stores,
+        };
         let (op_manager, _rx, _peers, _guards, store) =
             op_manager_with_peers_and_store(label, 1).await;
         // The store calls a state it already has, or has superseded, unchanged.
-        crate::operations::route_attempt::driver_test_support::set_put_state_changed(label, false);
+        set_put_state_changed(label, false);
+        slow_stores(label, std::time::Duration::from_secs(1));
         let key = contract.key();
-        *store.lock() = Some((key, held.clone()));
-        let outcome = cache_contract_locally(
-            &op_manager,
-            key.id(),
-            key,
-            state,
-            Some(contract),
-            true,
-            crate::ring::HostingCause::ClientGet,
-            false,
-            crate::ring::DemandOrigin::ClientGet,
-        )
-        .await;
+        *store.lock() = Some(held);
+        let (outcome, ()) = tokio::join!(
+            cache_contract_locally(
+                &op_manager,
+                key.id(),
+                key,
+                state,
+                Some(contract),
+                true,
+                crate::ring::HostingCause::ClientGet,
+                false,
+                crate::ring::DemandOrigin::ClientGet,
+            ),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                if then == Then::OvertakenAndLost {
+                    op_manager.ring.commit_state_write(&key, 32);
+                }
+            }
+        );
         assert!(outcome.accepted_remote);
-        *store.lock() = None;
-        build_host_response(&op_manager, key.id(), true, None, outcome.client_copy).await
+        if then == Then::Unreadable {
+            assert!(outcome.client_copy.is_some(), "scenario: there is a copy");
+            overload_default_lane(label);
+        } else {
+            *store.lock() = None;
+        }
+        match build_host_response(&op_manager, key.id(), true, None, outcome.client_copy).await {
+            Ok(HostResponse::ContractResponse(ContractResponse::GetResponse {
+                contract: Some(contract),
+                state,
+                ..
+            })) => Ok((contract, state)),
+            Ok(other) => panic!("neither the copy nor an error: {other:?}"),
+            Err(err) => Err(format!("{err:?}")),
+        }
     }
 
-    /// A peer can send other code under a contract's key. When the state is one
-    /// this node already has, the store never looks at that code, so the client
-    /// must not get it.
+    /// Answer a client from a reply whose container was altered to `sent`, with
+    /// a state this node already has, so that the store never looks at it.
+    async fn answer_from_unchecked(
+        label: &str,
+        key: ContractKey,
+        sent: ContractContainer,
+    ) -> Result<ContractContainer, String> {
+        let state = WrappedState::new(vec![6u8; 32]);
+        answer_after(Then::Lost, label, (key, state.clone()), state, sent)
+            .await
+            .map(|(contract, _)| contract)
+    }
+
+    /// A peer can send other code under a contract's key. The client must not
+    /// get it.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn client_get_is_never_answered_with_code_that_is_not_the_contracts() {
         let (genuine, key, code) = clean_contract(104);
@@ -26271,30 +26349,82 @@ mod code_hash_first_get_tests {
             .expect("the code is in the encoding");
         bytes[at + code.data().len() - 1] ^= 1;
         let forged: ContractContainer = bincode::deserialize(&bytes).unwrap();
-        assert_eq!(forged.key(), key, "scenario: it still claims the key");
-        assert_ne!(forged.data(), code.data());
+        assert_eq!(forged.key().code_hash(), key.code_hash(), "scenario");
+        assert_ne!(forged.data(), code.data(), "scenario");
 
-        let state = WrappedState::new(vec![6u8; 32]);
-        let answer = answer_after_loss("get-forged", &state, state.clone(), forged).await;
+        let answer = answer_from_unchecked("get-forged-code", key, forged).await;
         assert!(answer.is_err(), "got {answer:?}");
-        let answer = answer_after_loss("get-genuine", &state, state.clone(), genuine).await;
-        assert!(answer.is_ok(), "control, got {answer:?}");
+        let answer = answer_from_unchecked("get-genuine", key, genuine.clone()).await;
+        assert_same_contract(&answer.expect("control"), &genuine);
+    }
+
+    /// Nor other parameters.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn client_get_is_never_answered_with_parameters_that_are_not_the_contracts() {
+        let (genuine, key, _code) = clean_contract(106);
+        let mut forged = genuine.unwrap_v1();
+        forged.params = Parameters::from(vec![107]);
+        let forged = ContractContainer::Wasm(ContractWasmAPIVersion::V1(forged));
+        let answer = answer_from_unchecked("get-forged-params", key, forged).await;
+        assert!(answer.is_err(), "got {answer:?}");
+    }
+
+    /// Genuine code can come under a key with a made-up code hash, which key
+    /// equality ignores. The client gets the contract with its real key.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn client_get_is_never_answered_with_a_made_up_code_hash() {
+        let (genuine, key, _code) = clean_contract(108);
+        let mut forged = genuine.clone().unwrap_v1();
+        forged.key = ContractKey::from_id_and_code(*key.id(), CodeHash::new([7; 32]));
+        let forged = ContractContainer::Wasm(ContractWasmAPIVersion::V1(forged));
+        let answer = answer_from_unchecked("get-forged-hash", key, forged).await;
+        assert_same_contract(&answer.expect("the contract is genuine"), &genuine);
     }
 
     /// When the reply is older than the state this node had, the client gets the
-    /// newer one.
+    /// newer one, and nothing if that one was written over in the meantime.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn client_get_is_not_answered_with_state_older_than_this_node_had() {
-        let (contract, _key, _code) = clean_contract(105);
+        let (contract, key, _code) = clean_contract(105);
         let newer = WrappedState::new(vec![2u8; 32]);
         let older = WrappedState::new(vec![1u8; 32]);
-        let answer = answer_after_loss("get-older", &newer, older, contract).await;
-        let Ok(HostResponse::ContractResponse(ContractResponse::GetResponse { state, .. })) =
-            answer
-        else {
-            panic!("got {answer:?}");
-        };
-        assert_eq!(state, newer);
+        let held = (key, newer.clone());
+        let answer = answer_after(
+            Then::Lost,
+            "get-older",
+            held.clone(),
+            older.clone(),
+            contract.clone(),
+        )
+        .await;
+        assert_eq!(answer.expect("answered").1, newer);
+        let answer = answer_after(
+            Then::OvertakenAndLost,
+            "get-overtaken",
+            held,
+            older,
+            contract,
+        )
+        .await;
+        assert!(answer.is_err(), "got {answer:?}");
+    }
+
+    /// A read that fails while the store may still have the contract, perhaps
+    /// with newer state, is an error: the copy is only for a contract that is
+    /// gone.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn client_get_is_not_answered_from_the_copy_when_the_read_fails() {
+        let (contract, key, _code) = clean_contract(109);
+        let state = WrappedState::new(vec![3u8; 32]);
+        let answer = answer_after(
+            Then::Unreadable,
+            "get-unreadable",
+            (key, state.clone()),
+            state,
+            contract,
+        )
+        .await;
+        assert!(answer.is_err(), "got {answer:?}");
     }
 
     #[test]

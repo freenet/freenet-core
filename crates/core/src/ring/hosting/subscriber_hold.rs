@@ -27,7 +27,8 @@ use tokio::time::Instant;
 /// existed; the refusal is counted and logged. This bounds how far a flood of
 /// SUBSCRIBEs can push a node over its limit of unsubscribed contracts. The
 /// busiest gateway admitted at most 299 contracts in any 10 s over 57 hours
-/// (December 2026).
+/// (December 2026). There is no share per peer, so a few busy peers can use up
+/// the slots; the others then get no hold, which is no worse than before.
 pub(crate) const MAX_SUBSCRIBER_HOLDS: usize = 512;
 
 /// Longest a hold protects its contract, counted from the first SUBSCRIBE that
@@ -93,8 +94,10 @@ impl SubscriberHolds {
     }
 
     /// Count a refused hold. Remote peers set the rate, so log the 1st, 2nd,
-    /// 4th, 8th, ... only. A refusal that costs the subscriber its registration
-    /// also shows in `subscribe_unadmitted_evicted_total`.
+    /// 4th, 8th, ... only. A refusal costs the subscriber its registration only
+    /// if the contract is then evicted. That counts as `evicted` or `cannot_host`
+    /// in the `subscribe_unadmitted_*` totals, or in none of them if the contract
+    /// was gone before the body fetch saw it.
     fn note_refused(&self) {
         let refused = self.refused.fetch_add(1, Ordering::Relaxed) + 1;
         if refused.is_power_of_two() {

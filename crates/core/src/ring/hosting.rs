@@ -9920,6 +9920,11 @@ mod tests {
         assert_eq!(swept.expired.len(), 2);
         assert!(manager.is_hosting_contract(&held));
 
+        let evictable = manager
+            .hosting_cache
+            .read()
+            .evictable_state_by_code(|key| manager.local_and_downstream_counts(key));
+        assert_eq!(evictable[held.code_hash()], None);
         let shed = manager.hosting_cache.write().evict_for_code(
             |key| manager.local_and_downstream_counts(key),
             None,

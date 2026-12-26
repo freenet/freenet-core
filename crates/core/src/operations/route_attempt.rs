@@ -985,6 +985,11 @@ pub(crate) mod driver_test_support {
         lane_overloads().insert((id.to_string(), crate::contract::Priority::ClientLocal));
     }
 
+    /// As [`overload_relay_lane`], for queries sent without naming a priority.
+    pub(crate) fn overload_default_lane(id: &str) {
+        lane_overloads().insert((id.to_string(), crate::contract::Priority::DEFAULT));
+    }
+
     fn summary_answerers() -> &'static dashmap::DashSet<String> {
         static ANSWERERS: std::sync::OnceLock<dashmap::DashSet<String>> =
             std::sync::OnceLock::new();
