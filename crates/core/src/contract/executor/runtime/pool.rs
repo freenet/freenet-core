@@ -1713,6 +1713,9 @@ impl ContractExecutor for RuntimePool {
                         .ok()?;
                     let same_channel = channels[idx].sender.same_channel(&notification_ch);
                     if !same_channel {
+                        // Preserve original `user` ownership so channel refresh cannot
+                        // move an existing subscription to another user or evade the
+                        // per-user cap.
                         channels[idx].sender = notification_ch.clone();
                     }
                     Some(same_channel)

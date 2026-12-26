@@ -251,6 +251,7 @@ async fn test_per_client_subscription_limit_enforced() {
 /// disconnecting (#6685). The unsubscribed contract's stream is closed, and a
 /// repeated unsubscribe is a no-op that does not free a second slot.
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(subscriber_logs)]
 async fn test_unsubscribe_frees_a_per_client_slot() {
     let mut executor = create_executor().await;
     let client_id = ClientId::next();
@@ -1410,6 +1411,7 @@ async fn partial_failure_prunes_only_the_dead_subscriber_shared() {
 /// The mock runtime returns the full state as its "delta", so the payload bytes
 /// are identical either way; the discriminator is the `UpdateData` VARIANT.
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(subscriber_logs)]
 async fn full_channel_drop_forces_full_state_resync_local() {
     let mut executor = create_executor().await;
     let contract = test_contract(b"full_channel_resync_4681");
@@ -1497,6 +1499,7 @@ async fn full_channel_drop_forces_full_state_resync_local() {
 /// The fix was applied identically to two independently-buggable arms, so a
 /// regression in the shared one would otherwise reach production uncaught.
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(subscriber_logs)]
 async fn full_channel_drop_forces_full_state_resync_shared() {
     let mut executor = create_executor().await;
     let shared_notifications = std::sync::Arc::new(dashmap::DashMap::new());
@@ -1729,18 +1732,15 @@ fn register_contract_notifier_takes_one_guard_for_search_and_write() {
 /// Source-scrape pin for the subscriber-limit-error real-`ContractKey` fix in
 /// `RuntimePool::register_contract_notifier`.
 ///
-/// Why a source pin and not a behavioral test: as documented on
-/// `register_contract_notifier_takes_one_guard_for_search_and_write` above,
-/// nothing in this suite constructs a real `RuntimePool`, so both
-/// subscriber-limit rejection call sites here are unreachable behaviorally
-/// from this file. The BEHAVIORAL coverage for the same fix lives in
-/// `test_subscriber_limit_error_carries_real_contract_key` and
-/// `test_per_client_limit_error_carries_real_contract_key` above, which
-/// exercise the twin `bridged_register_contract_notifier` path in
-/// `executor_impl.rs` (reached via a plain `Executor`, not `RuntimePool`).
+/// Behavioral coverage for a real `RuntimePool` also lives in
+/// `runtime_pool_enforces_hosted_and_per_user_subscriber_caps` in `pool.rs`,
+/// alongside `test_subscriber_limit_error_carries_real_contract_key` and
+/// `test_per_client_limit_error_carries_real_contract_key` above for the
+/// standalone `bridged_register_contract_notifier` path.
 ///
-/// The invariant: BOTH `subscriber_limit_error(...)` call sites in this file
-/// resolve the real key via `self.lookup_key(&instance_id)` first, rather
+/// The invariant: all three `subscriber_limit_error(...)` call sites in
+/// `pool.rs` (per-contract, per-user, and per-client) resolve the real key via
+/// `self.lookup_key(&instance_id)` first, rather
 /// than passing the bare `instance_id` straight through — which is exactly
 /// what the pre-fix code did, fabricating a zeroed-`CodeHash` key the client
 /// could never match against the contract it subscribed to.
@@ -3135,4 +3135,322 @@ async fn test_full_state_fanout_shares_single_arc_allocation_local_and_shared() 
             .expect("upsert shared");
         assert_all_same_arc(&mut receivers, "shared");
     }
+}
+
+/// Multi-subscriber channel-full handling on BOTH the standalone (local) and
+/// shared-storage (DashMap) arms:
+/// - 3 full-channel subscribers + 1 closed subscriber + 1 healthy subscriber
+///   emit a single combined WARN with `dropped_count=3`,
+/// - a second immediate update while those channels remain full is rate-limited
+///   by `CHANNEL_FULL_LOG` (0 additional WARNs),
+/// - only the closed subscriber is pruned,
+/// - the healthy subscriber receives its update, and
+/// - after draining, all 3 full-channel subscribers receive full-state resyncs
+///   on the next update (their cached summaries were cleared).
+#[cfg(feature = "trace")]
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(subscriber_logs)]
+async fn test_multi_subscriber_channel_full_summary_and_rate_limit_local_and_shared() {
+    use crate::client_events::HostNotification;
+    use crate::contract::executor::{CHANNEL_FULL_LOG, SubscriberEntry};
+    use freenet_stdlib::client_api::HostResponse;
+    use freenet_stdlib::prelude::StateSummary;
+    use std::sync::Arc;
+
+    async fn run_arm(shared: bool, seed: &[u8]) {
+        CHANNEL_FULL_LOG.reset();
+        let mut executor = create_executor().await;
+        let shared_notifications = Arc::new(dashmap::DashMap::new());
+        let shared_summaries = Arc::new(dashmap::DashMap::new());
+        let shared_client_counts = Arc::new(dashmap::DashMap::new());
+        if shared {
+            executor.set_shared_notifications(
+                shared_notifications.clone(),
+                shared_summaries.clone(),
+                shared_client_counts.clone(),
+            );
+        }
+
+        let contract = test_contract(seed);
+        let key = contract.key();
+        let instance_id = *key.id();
+
+        let full_clients = [ClientId::next(), ClientId::next(), ClientId::next()];
+        let closed_client = ClientId::next();
+        let healthy_client = ClientId::next();
+
+        let mut full_rxs = Vec::new();
+        let mut subs = Vec::new();
+
+        // Register 3 full-channel subscribers with capacity 1 and a cached summary,
+        // pre-filling each channel so `try_send` returns `Full`.
+        for &cid in &full_clients {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            tx.try_send(HostNotification::unique(Ok(
+                HostResponse::ContractResponse(ContractResponse::UpdateNotification {
+                    key,
+                    update: UpdateData::State(WrappedState::new(vec![0xAA]).into()),
+                }),
+            )))
+            .expect("pre-fill full channel");
+            if shared {
+                subs.push(SubscriberEntry::new(cid, tx, None));
+                shared_summaries
+                    .entry(instance_id)
+                    .or_default()
+                    .insert(cid, Some(StateSummary::from(vec![1u8, 2, 3])));
+            } else {
+                executor
+                    .register_contract_notifier(
+                        instance_id,
+                        cid,
+                        tx,
+                        Some(StateSummary::from(vec![1u8, 2, 3])),
+                        None,
+                    )
+                    .expect("register full client");
+            }
+            full_rxs.push(rx);
+        }
+
+        // 1 closed subscriber (drop rx immediately).
+        {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            drop(rx);
+            if shared {
+                subs.push(SubscriberEntry::new(closed_client, tx, None));
+            } else {
+                executor
+                    .register_contract_notifier(instance_id, closed_client, tx, None, None)
+                    .expect("register closed client");
+            }
+        }
+
+        // 1 healthy subscriber.
+        let (healthy_tx, mut healthy_rx) =
+            tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        if shared {
+            subs.push(SubscriberEntry::new(healthy_client, healthy_tx, None));
+            subs.sort_by_key(|e| e.client_id);
+            shared_notifications.insert(instance_id, subs);
+        } else {
+            executor
+                .register_contract_notifier(instance_id, healthy_client, healthy_tx, None, None)
+                .expect("register healthy client");
+        }
+
+        let arm = if shared { "shared" } else { "local" };
+
+        // First update: 3 channels full -> 1 WARN with dropped_count=3;
+        // closed subscriber pruned; healthy subscriber receives update.
+        let (messages, guard) = install_log_capture();
+        executor
+            .upsert_contract_state(
+                key,
+                either::Either::Left(WrappedState::new(vec![0x11; 16])),
+                RelatedContracts::default(),
+                Some(contract.clone()),
+            )
+            .await
+            .expect("first upsert");
+        // Second immediate update while still full -> rate-limited to 0 extra WARNs.
+        executor
+            .upsert_contract_state(
+                key,
+                either::Either::Left(WrappedState::new(vec![0x22; 16])),
+                RelatedContracts::default(),
+                None,
+            )
+            .await
+            .expect("second upsert");
+        drop(guard);
+
+        let warns: Vec<String> = messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with("WARN") && l.contains("Subscriber notification channel full"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            warns.len(),
+            1,
+            "{arm}: expected 1 rate-limited channel-full WARN across 2 updates, got: {warns:?}"
+        );
+        assert!(
+            warns[0].contains("dropped_count=3"),
+            "{arm}: WARN must report dropped_count=3, got: {}",
+            warns[0]
+        );
+
+        // Healthy client received both updates.
+        assert!(
+            healthy_rx.try_recv().is_ok(),
+            "{arm}: healthy missed update 1"
+        );
+        assert!(
+            healthy_rx.try_recv().is_ok(),
+            "{arm}: healthy missed update 2"
+        );
+
+        // Closed client was pruned, while full and healthy clients remain.
+        let remaining_ids: Vec<ClientId> = if shared {
+            shared_notifications
+                .get(&instance_id)
+                .unwrap()
+                .iter()
+                .map(|e| e.client_id)
+                .collect()
+        } else {
+            executor
+                .update_notifications
+                .get(&instance_id)
+                .unwrap()
+                .iter()
+                .map(|e| e.client_id)
+                .collect()
+        };
+        assert!(
+            !remaining_ids.contains(&closed_client),
+            "{arm}: closed subscriber must be pruned"
+        );
+        assert!(
+            remaining_ids.contains(&healthy_client),
+            "{arm}: healthy subscriber must remain"
+        );
+        for &cid in &full_clients {
+            assert!(
+                remaining_ids.contains(&cid),
+                "{arm}: full-channel subscriber must remain registered"
+            );
+        }
+
+        // Summaries for all 3 full-channel subscribers were invalidated to None.
+        for &cid in &full_clients {
+            let sum = if shared {
+                shared_summaries
+                    .get(&instance_id)
+                    .and_then(|m| m.get(&cid).cloned())
+            } else {
+                executor
+                    .subscriber_summaries
+                    .get(&instance_id)
+                    .and_then(|m| m.get(&cid).cloned())
+            };
+            assert_eq!(
+                sum,
+                Some(None),
+                "{arm}: full-channel subscriber summary must be cleared to None for full resync"
+            );
+        }
+
+        // Drain the pre-filled message from all 3 full channels and push a 3rd update:
+        // every previously-full subscriber must now receive full state.
+        for rx in &mut full_rxs {
+            assert!(rx.try_recv().is_ok());
+        }
+        executor
+            .upsert_contract_state(
+                key,
+                either::Either::Left(WrappedState::new(vec![0x33; 16])),
+                RelatedContracts::default(),
+                None,
+            )
+            .await
+            .expect("third upsert");
+        for (idx, rx) in full_rxs.iter_mut().enumerate() {
+            let msg = rx
+                .try_recv()
+                .unwrap_or_else(|e| panic!("{arm}: full client {idx} missed resync update: {e}"));
+            assert!(
+                matches!(
+                    msg.as_result(),
+                    Ok(HostResponse::ContractResponse(
+                        ContractResponse::UpdateNotification {
+                            update: UpdateData::State(s),
+                            ..
+                        }
+                    )) if s.as_ref() == [0x33; 16]
+                ),
+                "{arm}: full client {idx} must receive full-state resync, got {:?}",
+                msg.as_result()
+            );
+        }
+    }
+
+    run_arm(false, b"multi_full_local").await;
+    run_arm(true, b"multi_full_shared").await;
+}
+
+/// Full-scale fan-out at `MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT` (4096):
+/// registers 4096 hosted subscribers across 16 distinct users, delivers a contract
+/// update, and verifies every subscriber receives the notification and shares the
+/// exact same `Arc<SharedNotification>` allocation.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(subscriber_logs)]
+async fn test_hosted_4096_subscribers_receive_shared_arc_update() {
+    use crate::client_events::HostNotification;
+    use freenet_stdlib::client_api::HostResponse;
+    use std::sync::Arc;
+
+    let mut executor = create_executor().await;
+    let contract = test_contract(b"hosted_4096_fanout_delivery");
+    let key = contract.key();
+    let instance_id = *key.id();
+
+    let mut receivers = Vec::with_capacity(MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT);
+    for i in 0..MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT {
+        let user = test_user_id(&format!(
+            "fanout-4096-user-{}",
+            i / MAX_SUBSCRIBERS_PER_CONTRACT
+        ));
+        let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        executor
+            .register_contract_notifier(instance_id, ClientId::next(), tx, None, Some(user))
+            .unwrap_or_else(|e| panic!("registration {i} must succeed: {e}"));
+        receivers.push(rx);
+    }
+
+    let payload = vec![0x7Eu8; 48];
+    executor
+        .upsert_contract_state(
+            key,
+            either::Either::Left(WrappedState::new(payload.clone())),
+            RelatedContracts::default(),
+            Some(contract),
+        )
+        .await
+        .expect("upsert at 4096 subscribers");
+
+    let mut first_arc = None;
+    for (idx, rx) in receivers.iter_mut().enumerate() {
+        let msg = rx
+            .try_recv()
+            .unwrap_or_else(|e| panic!("subscriber {idx}/4096 missed update: {e}"));
+        match msg {
+            HostNotification::Shared(arc) => {
+                if let Some(ref first) = first_arc {
+                    assert!(
+                        Arc::ptr_eq(first, &arc),
+                        "subscriber {idx} did not share the single Arc<SharedNotification>"
+                    );
+                } else {
+                    assert!(matches!(
+                        arc.result(),
+                        Ok(HostResponse::ContractResponse(
+                            ContractResponse::UpdateNotification {
+                                update: UpdateData::State(s),
+                                ..
+                            }
+                        )) if s.as_ref() == payload.as_slice()
+                    ));
+                    first_arc = Some(arc);
+                }
+            }
+            HostNotification::Unique(_) => {
+                panic!("subscriber {idx} received Unique instead of Shared at 4096 fan-out")
+            }
+        }
+    }
+    assert!(first_arc.is_some());
 }

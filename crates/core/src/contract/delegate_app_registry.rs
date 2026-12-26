@@ -123,7 +123,8 @@ pub(crate) const MAX_APPS_PER_DELEGATE: usize = 128;
 /// visitor registers with River's), so the ordinary cap is a cap on visitors
 /// there. try.freenet.org reached it on 2026-12-25, with its own cap set at
 /// 200 active users; this leaves room for about twenty times that. (A contract
-/// has its own limit on subscribed clients, `MAX_SUBSCRIBERS_PER_CONTRACT`.)
+/// has its own limit on subscribed clients, `MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT`
+/// on hosted nodes and `MAX_SUBSCRIBERS_PER_CONTRACT` otherwise.)
 ///
 /// The cost it bounds: a registration is a small struct that keeps one
 /// notification channel and its listener entry alive, and output goes to one

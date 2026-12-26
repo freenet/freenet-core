@@ -2704,9 +2704,10 @@ where
                 .await?;
             }
 
-            // Slice chunks zero-copy from `serialized: Bytes` and serialize
-            // each chunk individually to avoid copying the full buffer per
-            // subscriber or materializing all encoded frames at once.
+            // Slice chunk payloads zero-copy from `serialized: Bytes` and encode
+            // each `StreamChunk` envelope per connection (since `stream_id` is
+            // connection-local) without cloning the full inner buffer or
+            // materializing all encoded frames at once.
             let total = serialized.len().div_ceil(CHUNK_SIZE).max(1) as u32;
             for i in 0..total as usize {
                 let start = i * CHUNK_SIZE;
@@ -10680,6 +10681,303 @@ mod tests {
             other @ (HostCallbackResult::NewId { .. }
             | HostCallbackResult::SubscriptionChannel { .. }) => {
                 panic!("expected HostCallbackResult::Result, got {other:?}")
+            }
+        }
+    }
+
+    /// Production `send_response_message` chunk framing must produce the exact
+    /// same wire frames as stdlib's `chunk_response` (via `prepare_response_messages`)
+    /// at all boundary sizes, for both Native and Flatbuffers encodings, with and
+    /// without a `StreamHeader`, and for chunked Native payloads above
+    /// `CHUNK_THRESHOLD` reassemble byte-for-byte via `ReassemblyBuffer`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn send_response_message_chunked_frames_match_stdlib_chunk_response() {
+        use freenet_stdlib::client_api::StreamContent;
+        use freenet_stdlib::client_api::streaming::{
+            CHUNK_SIZE, CHUNK_THRESHOLD, ReassemblyBuffer,
+        };
+
+        let evicted = tokio_util::sync::CancellationToken::new();
+        let grant_revoked = tokio_util::sync::CancellationToken::new();
+
+        let make_payload = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| ((i as u8) ^ ((i >> 8) as u8) ^ ((i >> 16) as u8)).wrapping_add(0x3D))
+                .collect()
+        };
+
+        let sizes = [
+            CHUNK_THRESHOLD,
+            CHUNK_THRESHOLD + 1,
+            3 * CHUNK_SIZE,
+            3 * CHUNK_SIZE + 1,
+        ];
+
+        for encoding in [EncodingProtocol::Native, EncodingProtocol::Flatbuffers] {
+            for &size in &sizes {
+                let payload = make_payload(size);
+                for with_header in [false, true] {
+                    let stream_content = with_header.then(|| StreamContent::GetResponse {
+                        key: ContractKey::from_id_and_code(
+                            ContractInstanceId::new([0x11; 32]),
+                            CodeHash::new([0x22; 32]),
+                        ),
+                        includes_contract: false,
+                    });
+
+                    let mut prod_conn = test_conn_state(encoding);
+                    let mut ref_conn = test_conn_state(encoding);
+                    let mut sink = StallAfterSink {
+                        accept_limit: usize::MAX,
+                        sent: Vec::new(),
+                    };
+
+                    send_response_message(
+                        &mut sink,
+                        bytes::Bytes::from(payload.clone()),
+                        &mut prod_conn,
+                        stream_content.clone(),
+                        &evicted,
+                        &grant_revoked,
+                    )
+                    .await
+                    .expect("send_response_message must succeed");
+
+                    let expected =
+                        prepare_response_messages(payload.clone(), &mut ref_conn, stream_content)
+                            .expect("prepare_response_messages must succeed");
+
+                    let actual: Vec<Vec<u8>> = sink
+                        .sent
+                        .into_iter()
+                        .map(|m| match m {
+                            Message::Binary(b) => b.to_vec(),
+                            other @ (Message::Text(_)
+                            | Message::Ping(_)
+                            | Message::Pong(_)
+                            | Message::Close(_)) => {
+                                panic!("expected Binary frame, got {other:?}")
+                            }
+                        })
+                        .collect();
+
+                    assert_eq!(
+                        prod_conn.next_stream_id, ref_conn.next_stream_id,
+                        "stream_id mismatch for {encoding:?}, size={size}, header={with_header}"
+                    );
+                    assert_eq!(
+                        actual.len(),
+                        expected.len(),
+                        "frame count mismatch for {encoding:?}, size={size}, header={with_header}"
+                    );
+                    for (idx, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+                        assert_eq!(
+                            a, e,
+                            "wire frame {idx} mismatch vs chunk_response for {encoding:?}, size={size}, header={with_header}"
+                        );
+                    }
+
+                    // For Native chunked responses, also verify full ReassemblyBuffer round-trip.
+                    if encoding == EncodingProtocol::Native && size > CHUNK_THRESHOLD {
+                        let expected_chunks = size.div_ceil(CHUNK_SIZE);
+                        let chunk_frames = if with_header {
+                            let hdr: crate::client_events::HostResult =
+                                bincode::deserialize(&actual[0]).expect("decode StreamHeader");
+                            assert!(matches!(
+                                hdr,
+                                Ok(HostResponse::StreamHeader {
+                                    stream_id: 0,
+                                    total_bytes,
+                                    ..
+                                }) if total_bytes == size as u64
+                            ));
+                            &actual[1..]
+                        } else {
+                            &actual[..]
+                        };
+                        assert_eq!(chunk_frames.len(), expected_chunks);
+
+                        let mut buf = ReassemblyBuffer::new();
+                        let mut complete = None;
+                        for (i, frame) in chunk_frames.iter().enumerate() {
+                            let resp: crate::client_events::HostResult =
+                                bincode::deserialize(frame).expect("decode StreamChunk");
+                            match resp {
+                                Ok(HostResponse::StreamChunk {
+                                    stream_id,
+                                    index,
+                                    total,
+                                    data,
+                                }) => {
+                                    assert_eq!(stream_id, 0);
+                                    assert_eq!(index, i as u32);
+                                    assert_eq!(total, expected_chunks as u32);
+                                    if let Some(full) = buf
+                                        .receive_chunk(stream_id, index, total, data)
+                                        .expect("reassemble chunk")
+                                    {
+                                        complete = Some(full);
+                                    }
+                                }
+                                other => panic!("expected StreamChunk, got {other:?}"),
+                            }
+                        }
+                        assert_eq!(
+                            complete.expect("all chunks must reassemble"),
+                            payload,
+                            "reassembled payload mismatch for size={size}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Delivering one `Arc<SharedNotification>` (both `Ok(UpdateNotification)` and
+    /// `Err(ClientError)`) across multiple live WebSocket connections in both
+    /// `EncodingProtocol::Flatbuffers` and `EncodingProtocol::Native` must emit
+    /// wire frames byte-for-byte identical across connections and identical to
+    /// `HostNotification::unique`.
+    #[tokio::test]
+    async fn shared_notification_delivers_identical_wire_frames_across_connections_fbs_and_native()
+    {
+        use crate::client_events::SharedNotification;
+        use freenet_stdlib::client_api::ContractResponse;
+        use freenet_stdlib::prelude::{UpdateData, WrappedState};
+
+        async fn recv_binary_frame(h: &mut WsHarness) -> Vec<u8> {
+            tokio::time::timeout(WS_STEP, async {
+                loop {
+                    #[allow(clippy::wildcard_enum_match_arm)]
+                    match h.client.next().await.expect("open").expect("frame") {
+                        tokio_tungstenite::tungstenite::Message::Binary(b) => return b.to_vec(),
+                        _ => continue,
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for binary frame")
+        }
+
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0x33; 32]),
+            CodeHash::new([0x44; 32]),
+        );
+        let state_bytes = vec![0x5Au8; 128];
+        let ok_result: crate::client_events::HostResult = Ok(HostResponse::ContractResponse(
+            ContractResponse::UpdateNotification {
+                key,
+                update: UpdateData::State(WrappedState::new(state_bytes.clone()).into()),
+            },
+        ));
+        let err_result: crate::client_events::HostResult = Err(ErrorKind::OperationError {
+            cause: "shared notification error".into(),
+        }
+        .into());
+
+        for encoding in [EncodingProtocol::Flatbuffers, EncodingProtocol::Native] {
+            let mut h1 = start_ws_harness_with(encoding, TokenCheck::Valid).await;
+            let mut h2 = start_ws_harness_with(encoding, TokenCheck::Valid).await;
+            let sub1 = h1.subscribe("shared-ok-err");
+            let sub2 = h2.subscribe("shared-ok-err");
+
+            // 1. Shared Ok delivered to both connections + Unique baseline on h1.
+            let shared_ok = SharedNotification::new(ok_result.clone());
+            sub1.send(HostNotification::Shared(Arc::clone(&shared_ok)))
+                .await
+                .unwrap();
+            sub2.send(HostNotification::Shared(Arc::clone(&shared_ok)))
+                .await
+                .unwrap();
+
+            let f1 = recv_binary_frame(&mut h1).await;
+            let f2 = recv_binary_frame(&mut h2).await;
+            assert_eq!(
+                f1, f2,
+                "{encoding:?}: both connections must receive identical Shared Ok wire frames"
+            );
+
+            sub1.send(HostNotification::unique(ok_result.clone()))
+                .await
+                .unwrap();
+            let unique_ok_frame = recv_binary_frame(&mut h1).await;
+            assert_eq!(
+                f1, unique_ok_frame,
+                "{encoding:?}: Shared Ok wire frame must match Unique Ok byte-for-byte"
+            );
+
+            match encoding {
+                EncodingProtocol::Flatbuffers => {
+                    let expected_fbs = ok_result.clone().unwrap().into_fbs_bytes().unwrap();
+                    assert_eq!(
+                        f1, expected_fbs,
+                        "Flatbuffers Shared Ok frame must match HostResponse::into_fbs_bytes"
+                    );
+                }
+                EncodingProtocol::Native => {
+                    let decoded: crate::client_events::HostResult =
+                        bincode::deserialize(&f1).expect("decode Native Shared Ok");
+                    match decoded {
+                        Ok(HostResponse::ContractResponse(
+                            ContractResponse::UpdateNotification {
+                                key: got_key,
+                                update: UpdateData::State(got_state),
+                            },
+                        )) => {
+                            assert_eq!(got_key, key);
+                            assert_eq!(got_state.as_ref(), state_bytes.as_slice());
+                        }
+                        other => panic!("unexpected decoded Native Shared Ok: {other:?}"),
+                    }
+                }
+            }
+
+            // 2. Shared Err delivered to both connections + Unique Err baseline on h1.
+            let shared_err = SharedNotification::new(err_result.clone());
+            sub1.send(HostNotification::Shared(Arc::clone(&shared_err)))
+                .await
+                .unwrap();
+            sub2.send(HostNotification::Shared(Arc::clone(&shared_err)))
+                .await
+                .unwrap();
+
+            let e1 = recv_binary_frame(&mut h1).await;
+            let e2 = recv_binary_frame(&mut h2).await;
+            assert_eq!(
+                e1, e2,
+                "{encoding:?}: both connections must receive identical Shared Err wire frames"
+            );
+
+            sub1.send(HostNotification::unique(err_result.clone()))
+                .await
+                .unwrap();
+            let unique_err_frame = recv_binary_frame(&mut h1).await;
+            assert_eq!(
+                e1, unique_err_frame,
+                "{encoding:?}: Shared Err wire frame must match Unique Err byte-for-byte"
+            );
+
+            match encoding {
+                EncodingProtocol::Flatbuffers => {
+                    let (resp_type, msg) = decode_fbs_host_error(&e1);
+                    assert_eq!(
+                        resp_type, 5,
+                        "Flatbuffers Shared Err must carry HostResponseType::Error (5)"
+                    );
+                    assert!(
+                        msg.contains("shared notification error"),
+                        "unexpected Flatbuffers Shared Err message: {msg}"
+                    );
+                }
+                EncodingProtocol::Native => {
+                    let decoded: crate::client_events::HostResult =
+                        bincode::deserialize(&e1).expect("decode Native Shared Err");
+                    let err = decoded.expect_err("Native Shared Err must decode as Err");
+                    assert!(
+                        err.to_string().contains("shared notification error"),
+                        "unexpected Native Shared Err message: {err}"
+                    );
+                }
             }
         }
     }

@@ -1605,6 +1605,9 @@ where
                 // The pool twin works through `Arc<DashMap>`, where that
                 // guarantee does not hold. Do NOT copy this shape there.
                 if let Some(channels) = self.update_notifications.get_mut(&instance_id) {
+                    // Preserve original `user` ownership so channel refresh cannot
+                    // move an existing subscription to another user or evade the
+                    // per-user cap.
                     channels[idx].sender = notification_ch;
                 }
             }
@@ -3812,14 +3815,17 @@ where
                 }
             }
 
-            if channel_full_count > 0 {
+            if channel_full_count > 0
+                && let Some(suppressed) = super::CHANNEL_FULL_LOG.permit()
+            {
                 tracing::warn!(
                     contract = %key,
                     dropped_count = channel_full_count,
                     first_client = ?first_channel_full_client,
-                    "Subscriber notification channel full — notifications dropped; \
+                    suppressed_warnings = suppressed,
+                    "Subscriber notification channel full: notifications dropped; \
                      invalidating cached summaries so the next update resyncs affected \
-                     clients with full state"
+                     clients with full state (logged at most once a minute)"
                 );
             }
 
@@ -4014,14 +4020,17 @@ where
                 }
             }
 
-            if channel_full_count > 0 {
+            if channel_full_count > 0
+                && let Some(suppressed) = super::CHANNEL_FULL_LOG.permit()
+            {
                 tracing::warn!(
                     contract = %key,
                     dropped_count = channel_full_count,
                     first_client = ?first_channel_full_client,
-                    "Subscriber notification channel full — notifications dropped; \
+                    suppressed_warnings = suppressed,
+                    "Subscriber notification channel full: notifications dropped; \
                      invalidating cached summaries so the next update resyncs affected \
-                     clients with full state"
+                     clients with full state (logged at most once a minute)"
                 );
             }
 

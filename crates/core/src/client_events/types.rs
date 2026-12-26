@@ -18,10 +18,17 @@ pub type HostResult = Result<HostResponse, ClientError>;
 
 /// A notification payload shared across multiple subscribers via `Arc`.
 ///
-/// Wire encodings (Flatbuffers and Native bincode) are computed lazily at most
-/// once per fan-out and cached as reference-counted [`Bytes`], so fan-outs to
-/// up to `MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT` (4096) subscribers do not clone
-/// contract state or re-serialize the same payload per recipient.
+/// The inner wire encodings (Flatbuffers and Native bincode) are computed lazily
+/// at most once per fan-out and cached as reference-counted [`Bytes`], so
+/// fan-outs to up to `MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT` (4096) subscribers do
+/// not clone contract state or re-serialize the inner payload per recipient.
+/// Payloads larger than `CHUNK_THRESHOLD` (512 KiB) still encode `StreamChunk`
+/// envelopes per connection because `stream_id` is connection-local.
+///
+/// Because both cached encodings live inside the `Arc` until every recipient
+/// drops it, a single stalled client on a mixed-encoding node can retain the
+/// original `HostResult` plus both cached wire buffers per distinct queued
+/// update, while aggregate memory across many subscribers stays O(1) per update.
 #[derive(Debug)]
 pub struct SharedNotification {
     result: HostResult,
@@ -30,6 +37,7 @@ pub struct SharedNotification {
 }
 
 impl SharedNotification {
+    /// Wrap a [`HostResult`] in a shared notification with empty wire caches.
     pub fn new(result: HostResult) -> Arc<Self> {
         Arc::new(Self {
             result,
@@ -38,12 +46,17 @@ impl SharedNotification {
         })
     }
 
+    /// Borrow the underlying [`HostResult`].
     pub fn result(&self) -> &HostResult {
         &self.result
     }
 
     /// Return the Flatbuffers wire encoding for this notification, computing
     /// and caching it on first access.
+    ///
+    /// Only the first caller's `encode_err` closure runs when `self.result` is
+    /// `Err`; all callers must pass the same deterministic error encoder
+    /// (`encode_client_error_fbs`).
     pub fn fbs_bytes(
         &self,
         encode_err: impl FnOnce(&ClientError) -> Vec<u8>,
@@ -83,18 +96,22 @@ pub enum HostNotification {
 }
 
 impl HostNotification {
+    /// Wrap a per-recipient notification without shared wire caching.
     pub fn unique(result: HostResult) -> Self {
         Self::Unique(Box::new(result))
     }
 
+    /// Wrap a notification in a fresh [`Arc<SharedNotification>`].
     pub fn shared(result: HostResult) -> Self {
         Self::Shared(SharedNotification::new(result))
     }
 
+    /// Construct a notification from an existing [`Arc<SharedNotification>`].
     pub fn from_shared(shared: Arc<SharedNotification>) -> Self {
         Self::Shared(shared)
     }
 
+    /// Borrow the underlying [`HostResult`].
     pub fn as_result(&self) -> &HostResult {
         match self {
             Self::Unique(res) => res,
@@ -102,6 +119,8 @@ impl HostNotification {
         }
     }
 
+    /// Consume this notification and return the owned [`HostResult`], cloning
+    /// only if other [`Arc`] handles still reference a shared payload.
     pub fn into_result(self) -> HostResult {
         match self {
             Self::Unique(res) => *res,
