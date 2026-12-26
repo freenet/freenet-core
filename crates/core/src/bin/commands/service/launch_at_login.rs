@@ -33,13 +33,13 @@ use super::{
 
 /// Identifier that also serves as the plist filename and launchd label.
 #[allow(dead_code)]
-const LAUNCH_AT_LOGIN_LABEL: &str = "org.freenet.Freenet";
+pub(super) const LAUNCH_AT_LOGIN_LABEL: &str = "org.freenet.Freenet";
 
 /// Legacy plist label written by the old `install.sh` / `freenet service
 /// install` path. We log a warning when we detect it so users know to
 /// clean up the duplicate before it races for port 7509.
 #[allow(dead_code)]
-const LEGACY_SERVICE_LAUNCHD_LABEL: &str = "org.freenet.node";
+pub(super) const LEGACY_SERVICE_LAUNCHD_LABEL: &str = "org.freenet.node";
 
 /// Absolute path of the user LaunchAgent plist, if `$HOME` is resolvable.
 #[allow(dead_code)]

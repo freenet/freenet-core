@@ -4252,6 +4252,7 @@ fn write_updater_script() -> Result<PathBuf> {
     const SCRIPT: &str = include_str!("../../../scripts/macos-bundle-updater.sh");
     let dir = updater_runtime_dir()?;
     std::fs::create_dir_all(&dir)?;
+    // `service/mac_service.rs` and `scripts/uninstall.sh` look for this name.
     let path = dir.join("macos-bundle-updater.sh");
     std::fs::write(&path, SCRIPT)?;
     use std::os::unix::fs::PermissionsExt;

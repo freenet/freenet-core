@@ -1427,7 +1427,7 @@ jobs:
         run: bash scripts/check-no-testing-feature.sh --run target/debug/freenet
 
       - name: Test service commands
-        run: cargo nextest run -p freenet --bin freenet --profile ci -E 'test(commands::service) | test(commands::url_handler) | test(commands::open_link)'
+        run: cargo nextest run -p freenet --bin freenet --profile ci -E 'test(commands::service) | test(commands::uninstall) | test(commands::url_handler) | test(commands::open_link)'
 
       # QUIC is on by default on macOS (`prefer`, #5940), and its crash-loop
       # breaker reads kern.boottime there: run the real-binary shutdown tests on
@@ -1446,7 +1446,8 @@ jobs:
       # menu-bar wrapper handled them, including the instance launchd starts at
       # login. It also checks that the menu bar icon is really on screen, which
       # needs macOS 26 or later to mean anything (#6093), and that Launch at
-      # Login registers and repairs old agents. The app starts a real node, so
+      # Login registers and repairs old agents, and that the service and
+      # uninstall commands really stop the app. The app starts a real node, so
       # the binary must be built with FREENET_GIT_IS_DIRTY=1 (auto-update off;
       # set job-wide above, so this `cargo build` is a no-op).
       # Last step on purpose, since it changes target/debug/freenet.

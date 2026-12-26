@@ -525,6 +525,304 @@ for call in 'if is_our_runit_service "$runit_dir"; then' 'warn_runit_service "$r
     fi
 done
 rm -rf "$hint_tmp"
+
+# ── macOS: Freenet.app and its links ──
+#
+# `ps` and `launchctl` are stand-ins. The processes that `ps` lists are the rows
+# of $mac/table, and what is signalled are harmless scripts: this suite must
+# never signal a real Freenet on the machine running it.
+mac=$(mktemp -d)
+mkdir -p "$mac/stubs"
+cat > "$mac/stubs/uname" <<'STUB'
+#!/bin/sh
+echo Darwin
+STUB
+# Rows: uid|pid|parent|executable|command. A pid "N.x" is a child of N: it is
+# listed as Nx and lives as long as N does.
+real_ps=$(command -v ps)
+cat > "$mac/stubs/ps" <<STUB
+#!/bin/sh
+[ ! -e "$mac/ps-broken" ] || exit 1
+echo "0 1 0 S /sbin/launchd"
+while IFS='|' read -r uid pid parent exe command; do
+    case "\$("$real_ps" -o stat= -p "\${pid%.*}")" in ""|Z*) continue ;; esac
+    pid=\$(echo "\$pid" | tr -d .)
+    case "\$*" in
+        *comm=*) echo "  \$uid   \$pid \$parent Ss   \$exe" ;;
+        *) echo "  \$pid \$command" ;;
+    esac
+done < "$mac/table"
+STUB
+# Agent org.freenet.node is loaded while the pid in $mac/agent runs, in the
+# domain in $mac/domain, or always if $mac/agent-stuck exists. Like the real one,
+# bootout returns before the job has stopped.
+cat > "$mac/stubs/launchctl" <<STUB
+#!/bin/sh
+pid=\$(cat "$mac/agent" 2>/dev/null)
+target="\$(cat "$mac/domain" 2>/dev/null)/$(id -u)/org.freenet.node"
+case "\$*" in
+    "print \$target")
+        [ ! -e "$mac/agent-stuck" ] || exit 0
+        case "\$("$real_ps" -o stat= -p "\${pid:-0}" 2>/dev/null)" in ""|Z*) exit 113 ;; esac ;;
+    "bootout \$target") [ -e "$mac/agent-stuck" ] || kill -TERM "\$pid"; exit 36 ;;
+    *) exit 113 ;;
+esac
+STUB
+# The script's waits, at a tenth of the time unless a case needs them whole.
+cat > "$mac/stubs/sleep" <<STUB
+#!/bin/sh
+exec "$(command -v sleep)" "\${MAC_SECOND:-0.1}"
+STUB
+chmod +x "$mac"/stubs/*
+
+new_mac_home() {
+    home=$(mktemp -d "$mac/home.XXXXXX")
+    app_bin="$home/Applications/Freenet.app/Contents/MacOS/freenet-bin"
+    mkdir -p "$(dirname "$app_bin")" "$home/Library/LaunchAgents" "$home/.local/bin" \
+        "$home/Library/Application Support/The-Freenet-Project-Inc.Freenet"
+    touch "$home/.local/bin/freenet" "$home/Library/LaunchAgents/org.freenet.node.plist" \
+        "$home/Library/LaunchAgents/org.freenet.Freenet.plist"
+    : > "$mac/table"
+    rm -f "$mac/agent"
+    echo gui > "$mac/domain"
+}
+# Start a process that exits when told to; its pid is in $pid.
+start_process() {
+    sleep 600 &
+    pid=$!
+}
+# Start one that takes $1 seconds to exit: longer than the script's last look
+# allows, but not longer than the app or an agent may take.
+start_slow_process() {
+    rm -f "$home/up"
+    sh -c "trap 'sleep $1; exit 0' TERM; : > \"\$0\"; while :; do sleep 0.1; done" "$home/up" &
+    pid=$!
+    while [ ! -e "$home/up" ]; do sleep 0.1; done
+}
+# list_process <parent> <executable> <command> [<uid>]: $pid is such a process.
+list_process() { echo "${4:-$(id -u)}|$pid|$1|$2|$3" >> "$mac/table"; }
+alive() { case "$(ps -o stat= -p "$1")" in ""|Z*) return 1 ;; esac; }
+end_process() {
+    kill -KILL "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+}
+mac_uninstall() {
+    HOME="$home" PATH="$mac/stubs:$PATH" sh "$UNINSTALL" "$@" </dev/null >"$home/out.log" 2>&1
+}
+mac_expect() { # <text in the output>
+    grep -qF "$1" "$home/out.log" || fail "$case_name" "no '$1' in: $(cat "$home/out.log")"
+}
+mac_removed() {
+    mac_uninstall --purge || fail "$case_name" "exit $?: $(cat "$home/out.log")"
+    assert_absent "$case_name" "$home/.local/bin/freenet"
+    assert_absent "$case_name" "$home/Library/LaunchAgents/org.freenet.node.plist"
+    assert_absent "$case_name" "$home/Library/LaunchAgents/org.freenet.Freenet.plist"
+    assert_absent "$case_name" "$home/Library/Application Support/The-Freenet-Project-Inc.Freenet"
+}
+mac_refused() { # <text in the output>
+    mac_uninstall --purge && fail "$case_name" "reported success"
+    mac_expect "$1"
+    assert_present "$case_name" "$home/.local/bin/freenet"
+    assert_present "$case_name" "$home/Library/LaunchAgents/org.freenet.node.plist"
+    assert_present "$case_name" "$home/Library/LaunchAgents/org.freenet.Freenet.plist"
+    assert_present "$case_name" "$home/Library/Application Support/The-Freenet-Project-Inc.Freenet"
+}
+
+if [ "$(id -u)" -eq 0 ]; then
+    echo "SKIP  macOS cases: uninstall.sh refuses root on a Mac"
+else
+    for args in "" " service run-wrapper"; do
+        case_name="macOS: the app is stopped with its node, then everything goes (freenet-bin$args)"
+        before=$fails
+        new_mac_home
+        start_slow_process 3
+        list_process 1 "$app_bin" "$app_bin$args"
+        echo "$(id -u)|$pid.1|$pid|$app_bin|$app_bin network" >> "$mac/table"
+        mac_removed
+        alive "$pid" && fail "$case_name" "still running"
+        mac_expect "move $home/Applications/Freenet.app to the Trash"
+        end_process
+        [ "$fails" -eq "$before" ] && pass "$case_name"
+    done
+
+    # None is the app as macOS starts it.
+    for row in "60||network" "1||network" "60||" "1|| --data-dir /srv/x" "60|/opt/freenet|network" \
+        "60|freenet|" "1|/opt/freenet|network --ws-api-port 7600"; do
+        case_name="macOS: another Freenet process is left alone, and nothing is removed ($row)"
+        before=$fails
+        new_mac_home
+        exe=${row#*|}
+        args=${exe#*|}
+        exe=${exe%%|*}
+        exe=${exe:-$app_bin}
+        start_process
+        list_process "${row%%|*}" "$exe" "$exe${args:+ $args}"
+        mac_refused "kill $pid"
+        alive "$pid" || fail "$case_name" "killed it"
+        end_process
+        [ "$fails" -eq "$before" ] && pass "$case_name"
+    done
+
+    case_name="macOS: a command that exits within a few seconds is waited for"
+    before=$fails
+    new_mac_home
+    sleep 2 &
+    pid=$!
+    list_process 60 freenet "freenet open x"
+    MAC_SECOND=1 mac_removed
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    case_name="macOS: programs that only name Freenet's files, and other users' nodes, do not count"
+    before=$fails
+    new_mac_home
+    start_process
+    list_process 60 vim "vim $app_bin"
+    list_process 60 /bin/bash "/bin/bash -c freenet network"
+    list_process 60 tail "tail -f /x/macos-bundle-updater.sh x"
+    list_process 1 "$app_bin" "$app_bin" 4242
+    mac_removed
+    alive "$pid" || fail "$case_name" "killed it"
+    end_process
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    case_name="macOS: a node of root's blocks only the purge"
+    before=$fails
+    new_mac_home
+    start_process
+    list_process 60 /opt/freenet "/opt/freenet network" 0
+    mac_uninstall --keep-data || fail "$case_name" "exit $?: $(cat "$home/out.log")"
+    mac_uninstall --purge && fail "$case_name" "purged data in use"
+    mac_expect "The data was not removed."
+    assert_present "$case_name" "$home/Library/Application Support/The-Freenet-Project-Inc.Freenet"
+    end_process
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    case_name="macOS: nothing is stopped or removed during an update"
+    before=$fails
+    new_mac_home
+    start_process
+    list_process 1 "$app_bin" "$app_bin"
+    app_pid=$pid
+    start_process
+    list_process 1 /bin/bash "/bin/bash /x/macos-bundle-updater.sh $home/Applications/Freenet.app"
+    mac_refused "Try again in a minute"
+    alive "$pid" || fail "$case_name" "killed the updater"
+    alive "$app_pid" || fail "$case_name" "stopped the app"
+    end_process
+    pid=$app_pid
+    end_process
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    for domain in gui user; do
+        case_name="macOS: waits for the install.sh agent's node to finish stopping ($domain domain)"
+        before=$fails
+        new_mac_home
+        echo "$domain" > "$mac/domain"
+        start_slow_process 2
+        echo "$pid" > "$mac/agent"
+        echo "$(id -u)|$pid.1|$pid|$home/.local/bin/freenet|$home/.local/bin/freenet network" > "$mac/table"
+        mac_removed
+        alive "$pid" && fail "$case_name" "still running"
+        end_process
+        [ "$fails" -eq "$before" ] && pass "$case_name"
+    done
+
+    case_name="macOS: nothing is removed if launchd keeps an agent loaded"
+    before=$fails
+    new_mac_home
+    touch "$mac/agent-stuck"
+    mac_refused "launchd did not unload"
+    rm "$mac/agent-stuck"
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    case_name="macOS: nothing is removed if processes cannot be listed"
+    before=$fails
+    new_mac_home
+    touch "$mac/ps-broken"
+    mac_refused "Could not list processes"
+    rm "$mac/ps-broken"
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    case_name="macOS: an app link it may not delete in FREENET_INSTALL_DIR is reported"
+    before=$fails
+    new_mac_home
+    mkdir "$home/ian's"
+    ln -s "$app_bin" "$home/ian's/freenet"
+    chmod 555 "$home/ian's"
+    FREENET_INSTALL_DIR="$home/ian's" mac_removed
+    chmod 755 "$home/ian's"
+    mac_expect "sudo rm '$home/ian'\\''s/freenet'"
+    grep -qi 'denied' "$home/out.log" && fail "$case_name" "tried to delete it anyway"
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+fi
+
+# Root on a Mac, whatever FREENET_ALLOW_ROOT says: sudo keeps $HOME there, but
+# root does not see the user's node. Where this suite can be root harmlessly.
+case_name="macOS: root is refused, even with FREENET_ALLOW_ROOT"
+if [ "$(id -u)" -eq 0 ]; then
+    as_root=""
+elif unshare -Ur true 2>/dev/null; then
+    as_root="unshare -Ur"
+elif [ -n "${CI:-}" ] && sudo -n true 2>/dev/null; then
+    as_root="sudo -n"
+else
+    as_root="none"
+fi
+if [ "$as_root" = "none" ]; then
+    echo "SKIP  $case_name: cannot become root here"
+else
+    before=$fails
+    new_mac_home
+    # shellcheck disable=SC2086  # a command and its arguments
+    $as_root env HOME="$home" PATH="$mac/stubs:$PATH" FREENET_ALLOW_ROOT=1 \
+        sh "$UNINSTALL" --purge </dev/null >"$home/out.log" 2>&1 && fail "$case_name" "reported success"
+    grep -q 'without sudo' "$home/out.log" || fail "$case_name" "got: $(cat "$home/out.log")"
+    assert_present "$case_name" "$home/Library/Application Support/The-Freenet-Project-Inc.Freenet"
+    assert_present "$case_name" "$home/Library/LaunchAgents/org.freenet.Freenet.plist"
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+fi
+
+# Links: only Freenet.app's own go, dangling or not.
+mkdir -p "$mac/bin"
+links_run() {
+    # shellcheck disable=SC2016
+    FREENET_UNINSTALL_SH_LIB=1 sh -c '. "$1"; remove_cli_links "$2"; echo "left:$links_left"' _ "$UNINSTALL" "$mac/bin" 2>&1
+}
+for link_case in \
+    "freenet|/Applications/Freenet.app/Contents/MacOS/freenet-bin|gone" \
+    "fdev|/Users/a/Freenet 2.app/Contents/MacOS/fdev|gone" \
+    "freenet|/opt/homebrew/bin/freenet-real|kept" \
+    "fdev|/Freenet.app/Other.app/Contents/MacOS/fdev|kept"; do
+    name=${link_case%%|*}
+    rest=${link_case#*|}
+    ln -sfn "${rest%|*}" "$mac/bin/$name"
+    links_run >/dev/null
+    if [ -L "$mac/bin/$name" ]; then got=kept; else got=gone; fi
+    if [ "$got" = "${rest##*|}" ]; then
+        pass "remove_cli_links: $link_case"
+    else
+        fail "remove_cli_links: $link_case" "$got"
+    fi
+    rm -f "$mac/bin/$name"
+done
+if [ "$(id -u)" -ne 0 ]; then
+    ln -s /Applications/Freenet.app/Contents/MacOS/freenet-bin "$mac/bin/freenet"
+    chmod 555 "$mac/bin"
+    got=$(links_run)
+    chmod 755 "$mac/bin"
+    if [ "$got" = "left: '$mac/bin/freenet'" ]; then
+        pass "remove_cli_links: reports a link it may not delete"
+    else
+        fail "remove_cli_links: reports a link it may not delete" "got: $got"
+    fi
+fi
+if grep -q '^    remove_cli_links /usr/local/bin$' "$UNINSTALL"; then
+    pass "main flow: remove_cli_links /usr/local/bin"
+else
+    fail "main flow: remove_cli_links /usr/local/bin" "not found in $UNINSTALL"
+fi
+rm -rf "$mac"
+
 # Note: the `FREENET_ALLOW_ROOT=1` escape hatch for the id==0 guard cannot
 # be tested without actually running as root (since we use /usr/bin/id by
 # absolute path, a PATH shim no longer spoofs the check). Its correctness
