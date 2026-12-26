@@ -141,6 +141,48 @@ test("@hosted an answer carries the user token (an unknown prompt is 404, not 40
   expect(bare, "a hosted node must refuse an answer without a token").toBe(403);
 });
 
+test("@hosted a shell refused its permission socket slows its retries and keeps polling", async ({
+  page,
+}) => {
+  // A hosted node at its subscriber limit refuses every extra tab for as long
+  // as the tab is open. The page's clock is driven by hand, so this covers 25
+  // minutes of retries in a few seconds, or under a minute in Firefox on a
+  // busy machine.
+  test.setTimeout(180_000);
+  await page.clock.install();
+  let attempts = 0;
+  await page.routeWebSocket(/\/permission\/events\/ws/, (ws) => {
+    attempts++;
+    ws.close();
+  });
+  let polls = 0;
+  await page.route("**/permission/pending", (route) => {
+    polls++;
+    return route.fulfill({ json: [] });
+  });
+  await page.goto(shellUrl!);
+  await expect.poll(() => attempts).toBeGreaterThan(0);
+
+  const minutes = async (n: number) => {
+    for (let i = 0; i < n * 6; i++) {
+      await page.clock.runFor(10_000);
+      // Real time for the refused socket's close event to reach the page.
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+  await minutes(10);
+  expect(attempts, "the first retries keep the short schedule").toBeGreaterThanOrEqual(8);
+
+  const attemptsBefore = attempts;
+  const pollsBefore = polls;
+  await minutes(15);
+  const late = attempts - attemptsBefore;
+  // One in five minutes, give or take 20%. At the old 30 s ceiling: about 30.
+  expect(late, "a shell that is still refused must keep trying").toBeGreaterThanOrEqual(1);
+  expect(late, "but only about once in five minutes").toBeLessThanOrEqual(5);
+  expect(polls - pollsBefore, "prompts still arrive by the 3 s poll").toBeGreaterThan(200);
+});
+
 test("@hosted the app iframe never receives the user token", async ({ page }) => {
   const traffic = recordPermissionTraffic(page);
   const frameRequests: { url: string; headers: Record<string, string> }[] = [];

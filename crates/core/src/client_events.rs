@@ -2420,7 +2420,10 @@ async fn process_open_request(
                                 request.origin_contract,
                                 sender.clone(),
                             ) {
-                                tracing::warn!(
+                                // The registry has already warned, at a limited
+                                // rate; a refused client comes back here on
+                                // every request.
+                                tracing::debug!(
                                     %client_id,
                                     delegate = %delegate_key,
                                     "App not registered for delegate notifications (registry at capacity)"

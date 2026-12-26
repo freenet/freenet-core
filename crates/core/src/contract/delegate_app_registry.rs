@@ -81,13 +81,16 @@
 //! request, and both caps refuse newcomers. Behind a colocated reverse proxy
 //! every client is `Local` (see `ConnectionScope::from_source_ip`), so
 //! [`LOCAL_RESERVED_SLOTS`] does not help there, and the 129th concurrent
-//! connection to one delegate is refused until one of the 128 disconnects. The
-//! refusal is silent to the app: its direct replies still arrive, but it gets
-//! no pushes. Registration also happens before the executor checks that the
-//! delegate exists, so a request to a key that is not installed holds a
-//! per-client slot for the connection's life too. Under the TTL a newcomer got
-//! a slot only once an idle incumbent had been silently cut off, which is the
-//! bug this replaced.
+//! connection to one delegate is refused until one of the 128 disconnects. A
+//! hosted node, where that proxy is the normal deployment, gets a higher cap
+//! shared by its users ([`MAX_HOSTED_APPS_PER_DELEGATE`]). The refusal is
+//! silent to the app: its direct replies still arrive, but it gets no pushes.
+//! (On a hosted node it loses nothing today: the node starts no delegate run
+//! of its own there, so there are no pushes to miss.) Registration also
+//! happens before the executor checks that the delegate exists, so a request
+//! to a key that is not installed holds a per-client slot for the connection's
+//! life too. Under the TTL a newcomer got a slot only once an idle incumbent
+//! had been silently cut off, which is the bug this replaced.
 //!
 //! This is a deliberate exception to the rule in `.claude/rules/code-style.md`
 //! and `bug-prevention-patterns.md` that a cap over entries that do not age out
@@ -103,11 +106,29 @@ use freenet_stdlib::prelude::{ContractInstanceId, DelegateKey};
 use tokio::sync::mpsc;
 
 use crate::client_events::{ClientId, HostResult};
+use crate::util::log_limiter::LogLimiter;
 use crate::wasm_runtime::UserId;
 
 /// Maximum number of distinct client connections that may register with a
 /// single delegate. Caps notification fan-out cost per delegate.
+///
+/// On a hosted node this is what ONE user may hold; the delegate as a whole is
+/// bounded by [`MAX_HOSTED_APPS_PER_DELEGATE`].
 pub(crate) const MAX_APPS_PER_DELEGATE: usize = 128;
+
+/// Maximum number of client connections, over all users, that may register
+/// with a single delegate on a hosted node.
+///
+/// Every visitor of a hosted node uses the same few delegates (each River
+/// visitor registers with River's), so the ordinary cap is a cap on visitors
+/// there. try.freenet.org reached it on 2026-12-25, with its own cap set at
+/// 200 active users; this leaves room for about twenty times that.
+///
+/// The cost it bounds: a registration is a small struct that keeps one
+/// notification channel and its listener entry alive, and output goes to one
+/// user's registrations only ([`Recipients::User`]), so a run costs one pass
+/// over the list and at most [`MAX_APPS_PER_DELEGATE`] sends.
+pub(crate) const MAX_HOSTED_APPS_PER_DELEGATE: usize = 4096;
 
 /// Slots within [`MAX_APPS_PER_DELEGATE`] that only LOCAL registrations may
 /// occupy.
@@ -163,6 +184,15 @@ impl AppIdentity {
         matches!(self, Self::Local)
     }
 }
+
+/// Limit the refusal lines in [`register_app_for_user`]. A refused client is
+/// refused again on every request it sends: 128 full slots wrote about 100
+/// lines a minute on try.freenet.org. One limiter per reason, so a common
+/// refusal does not hide a rare one.
+static AT_CAP_LOG: LogLimiter = LogLimiter::new();
+static AT_USER_CAP_LOG: LogLimiter = LogLimiter::new();
+static AT_OFF_HOST_CAP_LOG: LogLimiter = LogLimiter::new();
+static AT_CLIENT_CAP_LOG: LogLimiter = LogLimiter::new();
 
 /// One app's registration with a delegate: where to push messages and who
 /// registered it.
@@ -234,7 +264,8 @@ impl AppRegistration {
 ///
 /// A `Vec` (not a map keyed by `ClientId`) because the expected cardinality is
 /// small (one app, occasionally a few) and we iterate the whole list on every
-/// notification fan-out anyway. Bounded by [`MAX_APPS_PER_DELEGATE`].
+/// notification fan-out anyway. Bounded by [`MAX_APPS_PER_DELEGATE`], or by
+/// [`MAX_HOSTED_APPS_PER_DELEGATE`] on a hosted node.
 static DELEGATE_APPS: LazyLock<DashMap<DelegateKey, Vec<AppRegistration>>> =
     LazyLock::new(crate::util::compact_dashmap);
 
@@ -246,8 +277,9 @@ static CLIENT_REGISTRATION_COUNTS: LazyLock<DashMap<ClientId, usize>> =
 /// Register `client_id`'s notification channel with `delegate_key`, or replace
 /// its channel if already registered.
 ///
-/// Returns `false` (and does not register) when the per-key, off-host or
-/// per-client cap would be exceeded, so the caller can log the rejection. Re-registering an
+/// Returns `false` (and does not register) when the per-key, per-user, off-host
+/// or per-client cap would be exceeded, having logged it (at most once a minute
+/// per reason). Re-registering an
 /// existing `(delegate, client)` pair always succeeds and replaces the sender:
 /// each request carries a fresh channel, and the one it replaces is dropped.
 #[cfg(test)]
@@ -295,7 +327,7 @@ pub(crate) fn register_app_for_user(
     // keeps refusing newcomers until the next notification-path sweep, which
     // runs only when some delegate on the node is notified and so may never
     // come on a quiet node. Only this delegate's list is pruned. O(n) over a
-    // list bounded by `MAX_APPS_PER_DELEGATE`, on a path that already scans it.
+    // list bounded by the per-key cap, on a path that already scans it.
     let mut closed: Vec<ClientId> = Vec::new();
     apps.retain(|a| {
         let keep = !a.sender.is_closed();
@@ -308,14 +340,41 @@ pub(crate) fn register_app_for_user(
         decrement_client_count(dead);
     }
 
-    // New registration for this delegate: enforce per-key cap.
-    if apps.len() >= MAX_APPS_PER_DELEGATE {
-        tracing::warn!(
-            delegate = %delegate_key,
-            %client_id,
-            cap = MAX_APPS_PER_DELEGATE,
-            "Rejecting app registration: delegate at max apps"
-        );
+    // New registration for this delegate: enforce per-key cap. Only a hosted
+    // node's connections carry a user, so only they get the hosted cap.
+    let cap = if user.is_some() {
+        MAX_HOSTED_APPS_PER_DELEGATE
+    } else {
+        MAX_APPS_PER_DELEGATE
+    };
+    if apps.len() >= cap {
+        if let Some(suppressed) = AT_CAP_LOG.permit() {
+            tracing::warn!(
+                delegate = %delegate_key,
+                %client_id,
+                cap,
+                suppressed,
+                "Rejecting app registration: delegate at max apps. The app gets \
+                 replies but no pushes. Logged at most once a minute"
+            );
+        }
+        return false;
+    }
+
+    // The hosted cap is shared by every user, so hold each one to what an
+    // ordinary node allows. User tokens are free to mint, so this stops one
+    // user's many tabs, not a determined client; the per-key cap bounds that.
+    if user.is_some() && apps.iter().filter(|a| a.user == user).count() >= MAX_APPS_PER_DELEGATE {
+        if let Some(suppressed) = AT_USER_CAP_LOG.permit() {
+            tracing::warn!(
+                delegate = %delegate_key,
+                %client_id,
+                cap = MAX_APPS_PER_DELEGATE,
+                suppressed,
+                "Rejecting app registration: hosted user at max apps for this \
+                 delegate. Logged at most once a minute"
+            );
+        }
         return false;
     }
 
@@ -323,18 +382,22 @@ pub(crate) fn register_app_for_user(
     // registrations are capped BELOW the total, so holding connections open can
     // never crowd the local app out of the registry. Counted over `Remote`
     // entries only, so a delegate legitimately used by many local clients is
-    // unaffected. O(n) over a list bounded by `MAX_APPS_PER_DELEGATE`, on a path
+    // unaffected. O(n) over a list bounded by the per-key cap, on a path
     // that already scans it for the refresh check above.
     if !identity.may_receive() {
         let remote_occupancy = apps.iter().filter(|a| !a.identity.may_receive()).count();
         if remote_occupancy >= MAX_APPS_PER_DELEGATE - LOCAL_RESERVED_SLOTS {
-            tracing::warn!(
-                delegate = %delegate_key,
-                %client_id,
-                cap = MAX_APPS_PER_DELEGATE - LOCAL_RESERVED_SLOTS,
-                "Rejecting non-local app registration: at the off-host cap, which \
-                 exists so a local app can always register (GHSA-824h-7x5x-wfmf)"
-            );
+            if let Some(suppressed) = AT_OFF_HOST_CAP_LOG.permit() {
+                tracing::warn!(
+                    delegate = %delegate_key,
+                    %client_id,
+                    cap = MAX_APPS_PER_DELEGATE - LOCAL_RESERVED_SLOTS,
+                    suppressed,
+                    "Rejecting non-local app registration: at the off-host cap, which \
+                     exists so a local app can always register (GHSA-824h-7x5x-wfmf). \
+                     Logged at most once a minute"
+                );
+            }
             return false;
         }
     }
@@ -342,12 +405,16 @@ pub(crate) fn register_app_for_user(
     // Enforce per-client cap.
     let mut count = CLIENT_REGISTRATION_COUNTS.entry(client_id).or_insert(0);
     if *count >= MAX_DELEGATES_PER_CLIENT {
-        tracing::warn!(
-            delegate = %delegate_key,
-            %client_id,
-            cap = MAX_DELEGATES_PER_CLIENT,
-            "Rejecting app registration: client at max delegate registrations"
-        );
+        if let Some(suppressed) = AT_CLIENT_CAP_LOG.permit() {
+            tracing::warn!(
+                delegate = %delegate_key,
+                %client_id,
+                cap = MAX_DELEGATES_PER_CLIENT,
+                suppressed,
+                "Rejecting app registration: client at max delegate registrations. \
+                 Logged at most once a minute"
+            );
+        }
         // Do not leave behind an empty entry for a delegate this client was
         // refused on (one `or_default` just created, or one the prune above
         // emptied): nothing else removes it until the next notification-path
@@ -453,8 +520,8 @@ pub(crate) fn route_to_apps_for(
             // ships (`release_max_level_info`) and the fan-out runs per
             // contract-state change, so a per-message log would let an attacker
             // turn every room update into one line per parked connection. The
-            // flag lives on the registration, so `MAX_APPS_PER_DELEGATE` bounds
-            // the total.
+            // flag lives on the registration, so the off-host cap bounds the
+            // total.
             if app.latch_withhold_report() {
                 tracing::info!(
                     delegate = %delegate_key,
@@ -907,6 +974,163 @@ mod tests {
             ),
             "registration past per-delegate cap must be rejected"
         );
+    }
+
+    /// Register `user`'s client `n` with `dk` over a fresh channel, the way a
+    /// hosted connection does, returning the receiver when it is accepted.
+    fn register_hosted(
+        ns: &Namespace,
+        dk: &DelegateKey,
+        n: usize,
+        user: &UserSecretContext,
+    ) -> Option<mpsc::Receiver<HostResult>> {
+        let (tx, rx) = mpsc::channel::<HostResult>(1);
+        register_app_for_user(
+            dk,
+            ns.client(n),
+            AppIdentity::Local,
+            Some(*user.user_id()),
+            None,
+            tx,
+        )
+        .then_some(rx)
+    }
+
+    /// A hosted node serves many users of one delegate at once: visitors past
+    /// the ordinary node's cap register too, and output for one of them still
+    /// reaches only that one.
+    ///
+    /// FALSIFY by applying `MAX_APPS_PER_DELEGATE` to hosted registrations:
+    /// user 128 is refused. FALSIFY the second half by making
+    /// `Recipients::includes` ignore the user: every channel receives.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn hosted_users_past_the_ordinary_cap_register_and_output_stays_per_user() {
+        const USERS: usize = MAX_APPS_PER_DELEGATE * 3;
+        let ns = Namespace::new();
+        let dk = ns.key(0);
+        let users: Vec<_> = (0..USERS)
+            .map(|n| UserSecretContext::from_token(format!("registry-many-{n}").as_bytes()))
+            .collect();
+        let mut receivers: Vec<_> = users
+            .iter()
+            .enumerate()
+            .map(|(n, user)| {
+                register_hosted(&ns, &dk, n, user)
+                    .unwrap_or_else(|| panic!("hosted user {n} was refused"))
+            })
+            .collect();
+
+        let last = USERS - 1;
+        let delivered = route_to_apps_for(
+            &dk,
+            Recipients::User {
+                user: users[last].user_id(),
+                served: &[],
+            },
+            host_msg(),
+        );
+        assert_eq!(delivered, 1, "one user's output goes to one user");
+        for (n, rx) in receivers.iter_mut().enumerate() {
+            assert_eq!(rx.try_recv().is_ok(), n == last, "user {n}");
+        }
+        for n in 0..USERS {
+            remove_client(ns.client(n));
+        }
+    }
+
+    /// The higher hosted cap is shared by users, so one user is held to what an
+    /// ordinary node allows and cannot take the slots of the rest.
+    ///
+    /// FALSIFY by dropping the per-user check: the refused registration below
+    /// is accepted.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn one_hosted_user_is_held_to_the_ordinary_cap() {
+        let ns = Namespace::new();
+        let dk = ns.key(0);
+        let greedy = UserSecretContext::from_token(b"registry-greedy");
+        let other = UserSecretContext::from_token(b"registry-not-greedy");
+        let mut held: Vec<_> = (0..MAX_APPS_PER_DELEGATE)
+            .map(|n| register_hosted(&ns, &dk, n, &greedy).expect("below the per-user cap"))
+            .collect();
+        assert!(
+            register_hosted(&ns, &dk, MAX_APPS_PER_DELEGATE, &greedy).is_none(),
+            "one user must not register past the ordinary cap"
+        );
+        held.push(
+            register_hosted(&ns, &dk, MAX_APPS_PER_DELEGATE + 1, &other)
+                .expect("another user still registers"),
+        );
+        // Reconnecting frees the slot, so the refusal is not permanent.
+        remove_client(ns.client(0));
+        held.push(
+            register_hosted(&ns, &dk, MAX_APPS_PER_DELEGATE, &greedy)
+                .expect("a freed slot is usable again"),
+        );
+        for n in 0..=MAX_APPS_PER_DELEGATE + 1 {
+            remove_client(ns.client(n));
+        }
+    }
+
+    /// The hosted cap is a cap: the list, and so the cost of a pass over it,
+    /// stays bounded however many users connect.
+    ///
+    /// FALSIFY by dropping the per-key check for hosted registrations: the
+    /// last one is accepted.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn the_hosted_cap_refuses_users_past_it() {
+        let ns = Namespace::new();
+        let dk = ns.key(0);
+        let user = |n: usize| UserSecretContext::from_token(format!("registry-cap-{n}").as_bytes());
+        let held: Vec<_> = (0..MAX_HOSTED_APPS_PER_DELEGATE)
+            .map(|n| register_hosted(&ns, &dk, n, &user(n)).expect("below the hosted cap"))
+            .collect();
+        let last = MAX_HOSTED_APPS_PER_DELEGATE;
+        assert!(register_hosted(&ns, &dk, last, &user(last)).is_none());
+        assert_eq!(registration_count(&dk), MAX_HOSTED_APPS_PER_DELEGATE);
+        drop(held);
+        remove_delegate(&dk);
+    }
+
+    /// A refused client is refused again on every request it sends, so a full
+    /// delegate must not write a line each time.
+    ///
+    /// FALSIFY by logging every refusal: 50 lines.
+    #[cfg(feature = "trace")]
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn repeated_refusals_do_not_repeat_the_log_line() {
+        let ns = Namespace::new();
+        let dk = ns.key(0);
+        let mut held = Vec::new();
+        for n in 0..MAX_APPS_PER_DELEGATE {
+            let (tx, rx) = mpsc::channel::<HostResult>(1);
+            held.push(rx);
+            assert!(register_app(&dk, ns.client(n), AppIdentity::Local, tx));
+        }
+        let (logs, _guard) = crate::util::test_log_capture::install();
+        AT_CAP_LOG.reset();
+        for _ in 0..50 {
+            let (tx, _rx) = mpsc::channel::<HostResult>(1);
+            assert!(!register_app(
+                &dk,
+                ns.client(MAX_APPS_PER_DELEGATE),
+                AppIdentity::Local,
+                tx
+            ));
+        }
+        let lines = logs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("Rejecting app registration"))
+            .count();
+        assert_eq!(lines, 1, "50 refusals write one line");
+        for n in 0..MAX_APPS_PER_DELEGATE {
+            remove_client(ns.client(n));
+        }
     }
 
     /// A dead registration does not hold a slot against a newcomer, even with

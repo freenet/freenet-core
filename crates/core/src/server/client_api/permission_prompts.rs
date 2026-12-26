@@ -125,6 +125,7 @@ use crate::contract::user_input::{
 };
 use crate::server::client_api::hosted_export::ExportOpManagerHandle;
 use crate::server::{AllowedHosts, AllowedSourceCidrs, HostedMode};
+use crate::util::log_limiter::LogLimiter;
 use crate::wasm_runtime::UserId;
 use freenet_stdlib::prelude::{Capability, ContractInstanceId};
 use zeroize::Zeroizing;
@@ -413,7 +414,8 @@ pub(super) fn peer_is_loopback(connect_info: Option<&ConnectInfo<SocketAddr>>) -
 /// `/permission/pending` poll rather than losing prompts, and 64 concurrent
 /// pump tasks plus broadcast receivers is a reasonable ceiling for a local
 /// node. Raise it only with a reason to believe the degraded path is being
-/// hit in practice.
+/// hit in practice. On a hosted node it was, so sockets there have their own
+/// ceiling ([`MAX_HOSTED_PERMISSION_SUBSCRIBERS`]).
 ///
 /// The cap is deliberately shared rather than per-transport: it bounds the
 /// number of live broadcast receivers and pump tasks, and that cost is the
@@ -422,6 +424,26 @@ pub(super) fn peer_is_loopback(connect_info: Option<&ConnectInfo<SocketAddr>>) -
 /// while freshly-loaded tabs use the WebSocket), and two independent caps
 /// would silently allow twice the intended ceiling.
 const MAX_PERMISSION_SUBSCRIBERS: usize = 64;
+
+/// Cap on simultaneous permission-event sockets on a hosted node, over all its
+/// users.
+///
+/// There the tabs are many people's, not one person's: with the ordinary cap
+/// try.freenet.org was full from 13:00 to the evening of 2026-12-25 (US
+/// Central), and every tab past it polled every
+/// 3 s and retried the socket every 30 s, which costs the node far more than an
+/// idle socket does.
+///
+/// What it bounds, per socket: one pump task, one broadcast receiver and the
+/// connection's buffers (the read buffer is cut to 1 KiB). Per prompt event:
+/// one wake-up of each pump, which drops it before serializing anything unless
+/// the prompt is that user's ([`PromptViewer::may_see`]); the node holds at
+/// most 32 prompts at a time, two events each.
+const MAX_HOSTED_PERMISSION_SUBSCRIBERS: usize = 4096;
+
+/// Limits the line a refused subscriber writes: a refused tab tries again for
+/// as long as it is open (17,000 lines an hour on try.freenet.org).
+static SUBSCRIBER_CAP_LOG: LogLimiter = LogLimiter::new();
 
 /// Ceiling for the LEGACY SSE transport specifically, below
 /// [`MAX_PERMISSION_SUBSCRIBERS`], so SSE can never consume the last slots and
@@ -452,6 +474,9 @@ const MAX_SSE_SUBSCRIBERS: usize = 16;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SubscriberTransport {
     WebSocket,
+    /// A hosted user's WebSocket. The legacy SSE route is not served on a
+    /// hosted node, so there is no hosted variant of it.
+    HostedWebSocket,
     LegacySse,
 }
 
@@ -459,13 +484,14 @@ impl SubscriberTransport {
     fn ceiling(self) -> usize {
         match self {
             SubscriberTransport::WebSocket => MAX_PERMISSION_SUBSCRIBERS,
+            SubscriberTransport::HostedWebSocket => MAX_HOSTED_PERMISSION_SUBSCRIBERS,
             SubscriberTransport::LegacySse => MAX_SSE_SUBSCRIBERS,
         }
     }
 }
 
 /// Live permission-event subscriber count (WebSocket + SSE). Used to enforce
-/// `MAX_PERMISSION_SUBSCRIBERS`.
+/// [`SubscriberTransport::ceiling`].
 static PERMISSION_SUBSCRIBERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Decrements `PERMISSION_SUBSCRIBERS` on drop. The count must always be
@@ -1534,14 +1560,18 @@ async fn permission_events(
     let guard = match try_claim_subscriber_slot(SubscriberTransport::LegacySse) {
         Some(guard) => guard,
         None => {
-            tracing::warn!(
-                // The ceiling this path ENFORCES, which is the SSE sub-cap, not
-                // the shared total. Logging the total on a refusal that happened
-                // lower makes an operator conclude the counter is broken.
-                limit = SubscriberTransport::LegacySse.ceiling(),
-                total = MAX_PERMISSION_SUBSCRIBERS,
-                "permission subscriber cap reached, refusing new /permission/events subscriber"
-            );
+            if let Some(suppressed) = SUBSCRIBER_CAP_LOG.permit() {
+                tracing::warn!(
+                    // The ceiling this path ENFORCES, which is the SSE sub-cap, not
+                    // the shared total. Logging the total on a refusal that happened
+                    // lower makes an operator conclude the counter is broken.
+                    limit = SubscriberTransport::LegacySse.ceiling(),
+                    total = MAX_PERMISSION_SUBSCRIBERS,
+                    suppressed,
+                    "permission subscriber cap reached, refusing new /permission/events \
+                     subscriber. Logged at most once a minute"
+                );
+            }
             let stream = stream::once(async {
                 Ok::<_, Infallible>(Event::default().comment("connection-cap-reached"))
             });
@@ -1619,7 +1649,7 @@ const PERMISSION_WS_PING_INTERVAL: Duration = Duration::from_secs(25);
 ///
 /// A client that stops reading (suspended tab, wedged renderer) would
 /// otherwise stall its pump task inside `send`, holding a subscriber slot
-/// against `MAX_PERMISSION_SUBSCRIBERS` indefinitely. This is the same hazard
+/// against the subscriber cap indefinitely. This is the same hazard
 /// `.claude/rules/channel-safety.md` describes for bounded channels, applied
 /// to the socket sink: bound the wait, then drop the connection so the slot is
 /// released. The client re-establishes and re-bootstraps from
@@ -1695,13 +1725,21 @@ async fn permission_events_ws(
     }
 
     // Subscriber cap, shared with the SSE transport.
-    let guard = match try_claim_subscriber_slot(SubscriberTransport::WebSocket) {
+    let transport = match viewer {
+        PromptViewer::Node => SubscriberTransport::WebSocket,
+        PromptViewer::User(_) => SubscriberTransport::HostedWebSocket,
+    };
+    let guard = match try_claim_subscriber_slot(transport) {
         Some(guard) => guard,
         None => {
-            tracing::warn!(
-                limit = MAX_PERMISSION_SUBSCRIBERS,
-                "permission subscriber cap reached, refusing new /permission/events/ws subscriber"
-            );
+            if let Some(suppressed) = SUBSCRIBER_CAP_LOG.permit() {
+                tracing::warn!(
+                    limit = transport.ceiling(),
+                    suppressed,
+                    "permission subscriber cap reached, refusing new /permission/events/ws \
+                     subscriber. Logged at most once a minute"
+                );
+            }
             return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
@@ -5433,6 +5471,131 @@ mod tests {
             Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => Err(resp.status().as_u16()),
             Err(other) => panic!("unexpected handshake failure: {other}"),
         }
+    }
+
+    /// Wait for sockets of earlier tests to give their slots back; see
+    /// `permission_ws_honours_shared_subscriber_cap`.
+    async fn settle_subscriber_count() -> usize {
+        let settle = tokio::time::Instant::now() + Duration::from_secs(5);
+        while PERMISSION_SUBSCRIBERS.load(Ordering::Relaxed) != 0
+            && tokio::time::Instant::now() < settle
+        {
+            tokio::task::yield_now().await;
+        }
+        PERMISSION_SUBSCRIBERS.load(Ordering::Relaxed)
+    }
+
+    async fn hosted_socket(addr: SocketAddr, token: &str) -> Result<TestWsStream, u16> {
+        try_ws_connect_path(
+            addr,
+            &format!("?userToken={token}"),
+            Some(&format!("https://{addr}")),
+            &[("x-forwarded-proto", "https")],
+        )
+        .await
+    }
+
+    /// A hosted node holds a live socket for more visitors than an ordinary
+    /// node's tab limit, and a prompt still goes to its own user's socket only.
+    ///
+    /// FALSIFY by giving hosted sockets the ordinary ceiling: visitor 64 gets
+    /// 503. FALSIFY the second half by dropping the `may_see` check in the
+    /// pump: every socket receives the prompt.
+    #[tokio::test]
+    #[serial_test::serial(permission_subscriber_counter)]
+    async fn a_hosted_node_holds_sockets_for_many_visitors_and_keeps_prompts_private() {
+        const VISITORS: usize = 150;
+        let addr = spawn_ws_server(hosted_ws_app(empty_pending(), true)).await;
+        settle_subscriber_count().await;
+        let mut sockets = Vec::new();
+        for n in 0..VISITORS {
+            let sock = hosted_socket(addr, &format!("many-visitors-{n}")).await;
+            sockets.push(sock.unwrap_or_else(|status| panic!("visitor {n} got {status}")));
+        }
+
+        let owner = VISITORS - 1;
+        let owner_id = *crate::wasm_runtime::UserSecretContext::from_token(
+            format!("many-visitors-{owner}").as_bytes(),
+        )
+        .user_id();
+        emit_prompt_event(PromptEvent::Removed {
+            nonce: "many-visitors-nonce".to_string(),
+            owner: Some(owner_id),
+        });
+        let got = tokio::time::timeout(Duration::from_secs(10), sockets[owner].next())
+            .await
+            .expect("the owner's socket receives the event")
+            .expect("open")
+            .expect("a frame");
+        assert!(got.to_text().unwrap().contains("many-visitors-nonce"));
+        // The owner's frame has arrived, so the others' pumps have had the same
+        // event; give any wrong frame time to arrive.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for (n, sock) in sockets.iter_mut().enumerate().take(owner) {
+            assert!(
+                futures::FutureExt::now_or_never(sock.next()).is_none(),
+                "visitor {n} was sent another user's event"
+            );
+        }
+    }
+
+    /// A refused tab tries again for as long as it is open, so a full channel
+    /// must not write a line per attempt.
+    ///
+    /// FALSIFY by logging every refusal: 20 lines.
+    #[cfg(feature = "trace")]
+    #[tokio::test]
+    #[serial_test::serial(permission_subscriber_counter)]
+    async fn repeated_permission_refusals_do_not_repeat_the_log_line() {
+        let addr = spawn_ws_server(ws_test_app(empty_pending(), Some(loopback_peer()))).await;
+        let baseline = settle_subscriber_count().await;
+        let _held: Vec<_> = (baseline..MAX_PERMISSION_SUBSCRIBERS)
+            .map(|_| try_claim_subscriber_slot(SubscriberTransport::WebSocket).expect("below cap"))
+            .collect();
+        let (logs, _guard) = crate::util::test_log_capture::install();
+        SUBSCRIBER_CAP_LOG.reset();
+        for _ in 0..20 {
+            let refused = try_ws_connect(addr, Some(&same_origin(addr))).await;
+            assert_eq!(refused.err(), Some(503));
+        }
+        let lines = logs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("permission subscriber cap reached"))
+            .count();
+        assert_eq!(lines, 1, "20 refusals write one line");
+    }
+
+    /// The hosted ceiling is a ceiling, and a node that is not hosted keeps its
+    /// own: a token on such a node does not buy the higher one.
+    ///
+    /// FALSIFY by returning `HostedWebSocket` for every viewer: the second half
+    /// is admitted.
+    #[tokio::test]
+    #[serial_test::serial(permission_subscriber_counter)]
+    async fn hosted_sockets_are_capped_and_ordinary_nodes_keep_their_cap() {
+        let hosted = spawn_ws_server(hosted_ws_app(empty_pending(), true)).await;
+        let ordinary = spawn_ws_server(hosted_ws_app(empty_pending(), false)).await;
+        let baseline = settle_subscriber_count().await;
+        let mut held: Vec<_> = (baseline..MAX_PERMISSION_SUBSCRIBERS)
+            .map(|_| try_claim_subscriber_slot(SubscriberTransport::WebSocket).expect("below cap"))
+            .collect();
+        assert_eq!(
+            hosted_socket(ordinary, "cap-user").await.err(),
+            Some(503),
+            "a node that is not hosted keeps the ordinary cap"
+        );
+        while let Some(slot) = try_claim_subscriber_slot(SubscriberTransport::HostedWebSocket) {
+            held.push(slot);
+        }
+        assert_eq!(
+            PERMISSION_SUBSCRIBERS.load(Ordering::Relaxed),
+            MAX_HOSTED_PERMISSION_SUBSCRIBERS
+        );
+        assert_eq!(hosted_socket(hosted, "cap-user").await.err(), Some(503));
+        held.pop();
+        assert!(hosted_socket(hosted, "cap-user").await.is_ok());
     }
 
     /// A hosted user cannot answer another user's prompt: the answer gets the

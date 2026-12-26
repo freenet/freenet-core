@@ -263,7 +263,10 @@ returns after the registry sweep if one arrives. Routing a run's output to
 its own user (route_to_apps_for + Recipients::User, nobody when it has no
 user, and only to registrations whose attested app the run serves, see
 served_apps) is a backstop on a hosted node, not a live path: no hosted run delivers
-to apps today. The executor refuses an ApplicationMessages run
+to apps today. So a hosted client refused a registration (over
+MAX_HOSTED_APPS_PER_DELEGATE, or MAX_APPS_PER_DELEGATE for one user) misses
+nothing today; that changes if hosted nodes ever start delegate runs. The
+executor refuses an ApplicationMessages run
 with no user on a hosted node (is_hosted_run_without_user, logged at warn
 once per process, then debug: no client can send one, so it means a node path
 forgot the user). NEVER give
