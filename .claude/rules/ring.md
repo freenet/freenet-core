@@ -616,6 +616,16 @@ shared handle_peer_interests_hashes helper):
     check is on hosting, not code. Never add a downstream subscriber through
     ring.add_downstream_subscriber (test-only); pins in subscribe/tests.rs and
     the GET and subscribe drivers forbid it.
+  → hold-until-registered: a relayed SUBSCRIBE takes ring.hold_for_subscriber
+    before it fetches and drops it once the registration has run. Until then
+    eviction ranks the contract as downstream-subscribed (eviction_counts), so a
+    node at its Tier-0 limit does not evict it in the gap, when the requester
+    has already been told Subscribed. At most 512 contracts are held, each for
+    at most 5 s after the latest SUBSCRIBE for it; past the cap there is no
+    hold and the contract can be evicted. A hold is not demand: it never makes
+    a contract contract_in_use. Eviction, admission and Tier-0 counts must all
+    use eviction_counts, not local_and_downstream_counts, or they disagree on
+    which contracts are unsubscribed.
   → in_use_unhosted_contracts (router snapshot and OTLP) gauges contracts with a
     downstream subscriber that are not in the hosting cache, and
     subscribe_unadmitted_{lane_overload,cannot_host,evicted}_total count

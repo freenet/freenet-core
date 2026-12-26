@@ -661,6 +661,7 @@ async fn drive_client_get_inner(
             // samples attributed to `driver.current_target`.
             let mut payload_size: usize = 0;
             let mut transfer_duration: std::time::Duration = std::time::Duration::ZERO;
+            let mut fetched = streaming_assembly.fetched.clone();
 
             let reply_key = match &terminal {
                 Terminal::InlineFound {
@@ -694,6 +695,8 @@ async fn drive_client_get_inner(
                     )
                     .await;
                     driver.note_stored_state(key, state_stored.accepted_remote);
+                    fetched =
+                        FetchedCopy::accepted(state_stored, *key, state.clone(), contract.clone());
                     *key
                 }
                 Terminal::Streaming {
@@ -745,6 +748,7 @@ async fn drive_client_get_inner(
                 &instance_id,
                 return_contract_code,
                 streaming_assembly.error.as_deref(),
+                fetched,
             )
             .await;
 
@@ -2317,17 +2321,21 @@ struct AssemblyOutcome {
     total_fragments: Option<u32>,
     /// Classified cause of a streaming assembly failure; `None` on success.
     abort_cause: Option<StreamAbortCause>,
+    /// The assembled contract, for a client GET only.
+    fetched: Option<FetchedCopy>,
 }
 
 /// Fragment progress from a streaming GET assembly attempt (#4345 telemetry),
 /// threaded into the terminal event on the SUCCESS path.
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Default, Clone, Debug)]
 struct StreamProgress {
     fragments_received: Option<u32>,
     total_fragments: Option<u32>,
     /// This node stored the assembled state (`cache_contract_locally`'s
     /// result).
     state_stored: bool,
+    /// The assembled contract, for a client GET only.
+    fetched: Option<FetchedCopy>,
 }
 
 /// Structured streaming-assembly failure (#4345 telemetry). `message` is the
@@ -2567,6 +2575,7 @@ async fn resolve_originator_code_hash(
                 )
                 .await?;
                 let is_client_requester = matches!(cause, crate::ring::HostingCause::ClientGet);
+                let copy = is_client_requester.then(|| (payload.state.clone(), contract.clone()));
                 let cached = cache_contract_locally(
                     op_manager,
                     &driver.instance_id,
@@ -2586,6 +2595,9 @@ async fn resolve_originator_code_hash(
                 assembly.fragments_received = progress.fragments_received;
                 assembly.total_fragments = progress.total_fragments;
                 assembly.abort_cause = None;
+                assembly.fetched = copy.and_then(|(state, contract)| {
+                    FetchedCopy::accepted(cached, key, state, Some(contract))
+                });
                 Ok(RetryLoopOutcome::Done(Terminal::Streaming {
                     key,
                     stream_id,
@@ -2919,6 +2931,7 @@ async fn drive_get_with_assembly_retry(
                 assembly.fragments_received = progress.fragments_received;
                 assembly.total_fragments = progress.total_fragments;
                 assembly.abort_cause = None;
+                assembly.fetched = progress.fetched;
                 break RetryLoopOutcome::Done(Terminal::Streaming {
                     key,
                     stream_id,
@@ -3109,6 +3122,7 @@ async fn build_host_response(
     instance_id: &ContractInstanceId,
     return_contract_code: bool,
     assembly_error: Option<&str>,
+    fetched: Option<FetchedCopy>,
 ) -> HostResult {
     let lookup = op_manager
         .notify_contract_handler(ContractHandlerEvent::GetQuery {
@@ -3135,6 +3149,24 @@ async fn build_host_response(
                     key: resolved_key,
                     contract: client_contract,
                     state,
+                },
+            ))
+        }
+        // The store took the reply's state but cannot give it back, usually
+        // because the contract was already evicted: a node at its limit of
+        // unsubscribed contracts can evict one within a second of fetching it.
+        // The state was good enough to store, so the client gets it.
+        _ if let Some(copy) = fetched => {
+            tracing::debug!(
+                contract = %instance_id,
+                "get: fetched contract already gone from the local store; \
+                 answering the client from the fetched copy"
+            );
+            Ok(HostResponse::ContractResponse(
+                ContractResponse::GetResponse {
+                    key: copy.key,
+                    contract: return_contract_code.then_some(copy.contract),
+                    state: copy.state,
                 },
             ))
         }
@@ -3175,6 +3207,34 @@ struct CacheOutcome {
     /// accepted, or an already hosted copy answered the read. Gates what needs
     /// state on this node, such as registering a downstream subscriber.
     local_copy: bool,
+}
+
+/// The contract a client GET just fetched, kept so the client can be answered
+/// even if the contract is evicted before it is read back from the store.
+#[derive(Clone, Debug)]
+struct FetchedCopy {
+    key: ContractKey,
+    state: WrappedState,
+    contract: ContractContainer,
+}
+
+impl FetchedCopy {
+    /// `None` unless this node accepted the reply's state, so a client is never
+    /// answered with state the contract refused, and unless the reply carried
+    /// the code, without which the key it names is unverified.
+    fn accepted(
+        outcome: CacheOutcome,
+        key: ContractKey,
+        state: WrappedState,
+        contract: Option<ContractContainer>,
+    ) -> Option<Self> {
+        let contract = contract.filter(|_| outcome.accepted_remote)?;
+        Some(Self {
+            key,
+            state,
+            contract,
+        })
+    }
 }
 
 /// Count a GET reply that names a different contract than the one requested.
@@ -3754,6 +3814,7 @@ async fn assemble_and_cache_stream(
     // and kept from cost eviction for no one (#5846). Its inline path already
     // passes `false`.
     let is_client_requester = matches!(cause, crate::ring::HostingCause::ClientGet);
+    let copy = is_client_requester.then(|| (state.clone(), contract.clone()));
     let state_stored = cache_contract_locally(
         op_manager,
         requested,
@@ -3770,6 +3831,9 @@ async fn assemble_and_cache_stream(
         fragments_received,
         total_fragments,
         state_stored: state_stored.accepted_remote,
+        fetched: copy.and_then(|(state, contract)| {
+            FetchedCopy::accepted(state_stored, payload.key, state, contract)
+        }),
     })
 }
 
@@ -6029,6 +6093,7 @@ async fn assemble_code_hash_stream_payload_with_deadline(
             fragments_received,
             total_fragments,
             state_stored: false,
+            fetched: None,
         },
     ))
 }
@@ -25999,6 +26064,153 @@ mod code_hash_first_get_tests {
                 .post_eviction_cost_entries,
             0
         );
+    }
+
+    /// Drive one client GET whose reply carries the contract inline, on a node
+    /// that loses each stored contract before it can be read back. With
+    /// `reject`, the node refuses the state instead.
+    async fn client_get_of_a_lost_contract(
+        label: &str,
+        return_code: bool,
+        reject: bool,
+    ) -> (DriverOutcome, ContractContainer) {
+        use crate::operations::route_attempt::driver_test_support::{
+            Answer, Step, lose_stores, reject_stores, serve_attempts,
+        };
+        let (op_manager, rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store(label, 1).await;
+        if reject {
+            reject_stores(label);
+        } else {
+            lose_stores(label);
+        }
+        let (contract, key, _code) = clean_contract(101);
+        let hop = peers[0].clone();
+        let sent = contract.clone();
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |_, msg, _| Step {
+                hop: Some(hop.clone()),
+                answer: Answer::Reply(NetMessage::from(GetMsg::Response {
+                    id: *crate::message::MessageStats::id(msg),
+                    instance_id: *key.id(),
+                    result: GetMsgResult::Found {
+                        key,
+                        value: StoreResponse {
+                            state: Some(WrappedState::new(vec![5u8; 32])),
+                            contract: Some(sent.clone()),
+                        },
+                    },
+                    hop_count: 1,
+                })),
+            },
+        );
+        let outcome = drive_client_get_inner(
+            &op_manager,
+            Transaction::new::<GetMsg>(),
+            *key.id(),
+            return_code,
+            false,
+            false,
+        )
+        .await
+        .expect("driver returns an outcome");
+        (outcome, contract)
+    }
+
+    /// A contract evicted between its fetch and the read-back still reaches the
+    /// client, with its code only when the client asked for it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn client_get_is_answered_from_the_fetched_copy_when_the_store_lost_it() {
+        for (label, return_code) in [("get-lost-code", true), ("get-lost-no-code", false)] {
+            let (outcome, sent) = client_get_of_a_lost_contract(label, return_code, false).await;
+            let DriverOutcome::Publish(Ok(HostResponse::ContractResponse(
+                ContractResponse::GetResponse {
+                    key,
+                    contract,
+                    state,
+                },
+            ))) = outcome
+            else {
+                panic!("the client must get the fetched contract, got {outcome:?}");
+            };
+            assert_eq!(key, sent.key());
+            assert_eq!(state.as_ref(), [5u8; 32]);
+            assert_eq!(contract, return_code.then_some(sent));
+        }
+    }
+
+    /// State this node refused is never handed to the client.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn client_get_is_not_answered_with_state_this_node_refused() {
+        let (outcome, _) = client_get_of_a_lost_contract("get-refused", true, true).await;
+        assert!(
+            matches!(outcome, DriverOutcome::Publish(Err(_))),
+            "got {outcome:?}"
+        );
+    }
+
+    /// A streamed contract is kept for the client that asked for it, and not for
+    /// a sub-operation's fetch.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_streamed_contract_is_kept_only_for_a_client_get() {
+        use crate::ring::{DemandOrigin, HostingCause};
+        use crate::transport::peer_connection::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
+        let (op_manager, _rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("get-stream-copy", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        for (seed, cause, origin, kept) in [
+            (102, HostingCause::ClientGet, DemandOrigin::ClientGet, true),
+            (
+                103,
+                HostingCause::SubOpGet,
+                DemandOrigin::RepairSubOp,
+                false,
+            ),
+        ] {
+            let (contract, key, _code) = clean_contract(seed);
+            let state = WrappedState::new(vec![seed; FRAGMENT_PAYLOAD_SIZE * 2]);
+            let bytes = bincode::serialize(&GetStreamingPayload {
+                key,
+                value: StoreResponse {
+                    state: Some(state.clone()),
+                    contract: Some(contract.clone()),
+                },
+            })
+            .unwrap();
+            let sid = StreamId::next();
+            let handle = crate::transport::peer_connection::streaming::StreamHandle::new(
+                sid,
+                bytes.len() as u64,
+            );
+            op_manager.orphan_stream_registry().register_test_orphan(
+                peer_addr,
+                sid,
+                handle.clone(),
+            );
+            for (n, chunk) in bytes.chunks(FRAGMENT_PAYLOAD_SIZE).enumerate() {
+                handle
+                    .push_fragment(n as u32 + 1, bytes::Bytes::copy_from_slice(chunk))
+                    .unwrap();
+            }
+            let progress = assemble_and_cache_stream(
+                &op_manager,
+                peer_addr,
+                sid,
+                key,
+                key.id(),
+                true,
+                cause,
+                origin,
+            )
+            .await
+            .expect("assembled");
+            assert!(progress.state_stored);
+            let copy = progress.fetched.map(|c| (c.key, c.state, c.contract));
+            assert_eq!(copy, kept.then_some((key, state, contract)));
+        }
     }
 
     /// Regression test: when `assemble_and_cache_stream` fails assembly

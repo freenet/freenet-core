@@ -37,6 +37,7 @@ pub(crate) mod observation;
 // `pub(crate)` so `ring.rs` can re-export the reconcile controller to the node
 // layer for the shadow-mode wiring (keystone step-2, #4642).
 pub(crate) mod reconcile;
+mod subscriber_hold;
 
 use crate::util::backoff::{ExponentialBackoff, TrackedBackoff};
 use crate::util::time_source::{DynTimeSource, InstantTimeSrc, TimeSource};
@@ -77,6 +78,7 @@ pub use decision::{RESOURCE_AXIS_COUNT, ResourceAxis, SUBSCRIPTION_TIER_COUNT, S
 pub(crate) use observation::{
     ForwardedGetObservation, ForwardedGetOutcome, HostingObservationSnapshot, HostingObservations,
 };
+pub(crate) use subscriber_hold::SubscriberHold;
 // Re-exported (not just used internally) so the wasmtime disk-cache sizing
 // tests (#5328 review) can verify headroom against the SAME aggregate
 // hosting-disk budget function this module uses, rather than duplicating its
@@ -1060,6 +1062,10 @@ pub(crate) struct HostingManager {
     /// inject a controllable clock (see `with_time_source`).
     hosting_cache: RwLock<HostingCache<DynTimeSource>>,
 
+    /// Contracts whose relayed SUBSCRIBE has not recorded its subscriber yet;
+    /// eviction ranks them as subscribed. See [`subscriber_hold`].
+    subscriber_holds: std::sync::Arc<subscriber_hold::SubscriberHolds>,
+
     /// Local-client GET hit-rate counters (#4642 A3 instrumentation). Driven by
     /// the actual serve-vs-forward DECISION in the client GET handler
     /// (`client_events`), not by cache membership: `local_get_serves` counts
@@ -1343,6 +1349,7 @@ impl HostingManager {
             client_subscriptions: crate::util::compact_dashmap(),
             disconnected_clients: Default::default(),
             hosting_cache: RwLock::new(HostingCache::new(budget_bytes, time_source.clone())),
+            subscriber_holds: Default::default(),
             local_get_serves: AtomicU64::new(0),
             local_get_forwards: AtomicU64::new(0),
             subscribe_unadmitted: [const { AtomicU64::new(0) }; 3],
@@ -2010,7 +2017,7 @@ impl HostingManager {
         };
         let cache = self.hosting_cache.read();
         let stats = cache.stats();
-        let tier0_contract_count = cache.count_tier0(|key| self.local_and_downstream_counts(key));
+        let tier0_contract_count = cache.count_tier0(|key| self.eviction_counts(key));
         let mut diag = cache.unified_diagnostics();
         diag.alt_retrievability_samples = alt_samples;
         diag.alt_retrievability_skill = alt_skill;
@@ -2395,7 +2402,7 @@ impl HostingManager {
         let hosted = self
             .hosting_cache
             .read()
-            .evictable_state_by_code(|key| self.local_and_downstream_counts(key));
+            .evictable_state_by_code(|key| self.eviction_counts(key));
         let guard = self.disk_tracker.read();
         let Some(tracker) = guard.as_ref() else {
             return;
@@ -3653,6 +3660,40 @@ impl HostingManager {
         (local, downstream)
     }
 
+    /// [`Self::local_and_downstream_counts`] as eviction ranks them: a contract
+    /// with no subscriber but a live [`SubscriberHold`] counts as having one
+    /// downstream subscriber. Every eviction, admission and Tier-0 count uses
+    /// this one, so they agree on which contracts are unsubscribed.
+    fn eviction_counts(&self, contract: &ContractKey) -> (usize, usize) {
+        match self.local_and_downstream_counts(contract) {
+            (0, 0)
+                if self
+                    .subscriber_holds
+                    .is_held(contract.id(), || self.time_source.now()) =>
+            {
+                (0, 1)
+            }
+            counts => counts,
+        }
+    }
+
+    /// Keep `contract` from being evicted as unsubscribed until the returned
+    /// hold is dropped (at most [`subscriber_hold::SUBSCRIBER_HOLD_MAX`]), while
+    /// a relayed SUBSCRIBE fetches it and records its subscriber. `None` when
+    /// too many contracts are held already.
+    pub(crate) fn hold_for_subscriber(
+        &self,
+        contract: &ContractInstanceId,
+    ) -> Option<SubscriberHold> {
+        self.subscriber_holds
+            .acquire(*contract, self.time_source.now())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subscriber_hold_count(&self) -> usize {
+        self.subscriber_holds.len()
+    }
+
     /// Complete a subscriber-primary eviction that shed a still-in-use contract
     /// (#4642, invariant 3): drop every subscription record that keeps
     /// `contract_in_use(key)` true, so the disk-reclamation funnel
@@ -4289,7 +4330,7 @@ impl HostingManager {
             return false;
         }
         cache.would_admit_offer(key, size_bytes, own_location, &|k: &ContractKey| {
-            self.local_and_downstream_counts(k)
+            self.eviction_counts(k)
         })
     }
 
@@ -4425,7 +4466,7 @@ impl HostingManager {
                 origin,
                 policy,
                 own_location,
-                |k: &ContractKey| self.local_and_downstream_counts(k),
+                |k: &ContractKey| self.eviction_counts(k),
             );
             if result.admitted {
                 // Hold the hosting_cache write guard across `active_subscriptions.remove_if`
@@ -4899,7 +4940,7 @@ impl HostingManager {
     /// Under normal (`AtCapacity`) pressure victims are chosen subscriber-primary
     /// (#4642, invariant 3): ascending `(local_subscription_count,
     /// downstream_subscriber_count, recency_seq, key)`, using the same split
-    /// `local_and_downstream_counts` closure `record_contract_access` passes, so
+    /// `eviction_counts` closure `record_contract_access` passes, so
     /// all eviction paths agree. A subscribed contract is ordered LAST and shed
     /// only as a last resort (when nothing with fewer subscribers is eligible and
     /// the peer is still over budget) — it is NOT hard-pinned, the change from the
@@ -4935,7 +4976,7 @@ impl HostingManager {
     pub(crate) fn tier0_contract_count(&self) -> u64 {
         self.hosting_cache
             .read()
-            .count_tier0(|key| self.local_and_downstream_counts(key))
+            .count_tier0(|key| self.eviction_counts(key))
     }
 
     /// Test/sim helper: override the target Tier-0 count bound. When
@@ -4946,7 +4987,7 @@ impl HostingManager {
         self.tier0_count_cap.store(cap, Ordering::Relaxed);
         let mut cache = self.hosting_cache.write();
         if hold_existing {
-            let current_tier0 = cache.count_tier0(|key| self.local_and_downstream_counts(key));
+            let current_tier0 = cache.count_tier0(|key| self.eviction_counts(key));
             cache.set_tier0_count_cap(current_tier0.max(cap));
             *self.startup_grace_until.lock() = Some(self.time_source.now() + STARTUP_SHRINK_GRACE);
         } else {
@@ -4969,7 +5010,7 @@ impl HostingManager {
         if (cache.len() as u64) <= installed {
             return;
         }
-        let current_tier0 = cache.count_tier0(|key| self.local_and_downstream_counts(key));
+        let current_tier0 = cache.count_tier0(|key| self.eviction_counts(key));
         let capped = current_tier0.min(MAX_RUNTIME_TIER0_HOLD_CAP);
         if capped > installed {
             cache.set_tier0_count_cap(capped);
@@ -5020,7 +5061,7 @@ impl HostingManager {
             }
             return;
         }
-        let current_tier0 = cache.count_tier0(|key| self.local_and_downstream_counts(key));
+        let current_tier0 = cache.count_tier0(|key| self.eviction_counts(key));
         // Clamp `current_tier0` by `installed` in both branches so a sweep can
         // only step `installed` downward (or up to `target` if `target` was
         // raised), never back up above `MAX_RUNTIME_TIER0_HOLD_CAP` or above
@@ -5075,7 +5116,7 @@ impl HostingManager {
             self.pace_tier0_count_cap(&mut cache_guard);
             cache_guard.set_alt_retrievability(alt_snapshot);
             let mut evicted = cache_guard.sweep_unified(
-                |key| self.local_and_downstream_counts(key),
+                |key| self.eviction_counts(key),
                 cost_snapshot,
                 own_location,
             );
@@ -5083,7 +5124,7 @@ impl HostingManager {
             // contracts users subscribe to still look unsubscribed.
             if self.code_shed_due.swap(false, Ordering::Relaxed) && !self.in_startup_grace() {
                 let shed = cache_guard.evict_for_code(
-                    |key| self.local_and_downstream_counts(key),
+                    |key| self.eviction_counts(key),
                     own_location,
                     SHRINK_PACE_DIVISOR,
                 );
@@ -9784,6 +9825,107 @@ mod tests {
         let contract = make_contract_key(seed);
         manager.record_contract_access(contract, 100, AccessType::Get, HostingCause::Other);
         (manager, clock, contract)
+    }
+
+    /// Host `key` as a relayed SUBSCRIBE's body fetch does.
+    fn admit_fetched(manager: &HostingManager, key: ContractKey) -> Vec<ContractKey> {
+        manager
+            .record_contract_access_with_policy(
+                key,
+                100,
+                AccessType::Get,
+                HostingCause::SubOpGet,
+                super::DemandOrigin::RepairSubOp,
+                super::AdmissionPolicy::Unconditional,
+                None,
+            )
+            .evicted
+            .into_iter()
+            .map(|(evicted, _)| evicted)
+            .collect()
+    }
+
+    /// A node at its limit of unsubscribed contracts relays a burst of
+    /// SUBSCRIBEs. Each contract is fetched well before its subscriber is
+    /// recorded, and none may be evicted in between by the others' fetches.
+    /// The control run without holds shows that the scenario evicts some.
+    #[test]
+    fn held_contracts_outlive_a_subscribe_burst_until_their_subscribers_are_recorded() {
+        for hold in [false, true] {
+            let clock = crate::util::time_source::SharedMockTimeSource::new();
+            let manager = HostingManager::with_time_source(
+                DEFAULT_HOSTING_BUDGET_BYTES,
+                std::sync::Arc::new(clock.clone()),
+            );
+            manager.configure_tier0_count_cap_for_test(20, false);
+            for seed in 0..20 {
+                // Read once more, so each is worth more than an unread fetch.
+                let old = make_contract_key(seed);
+                manager.record_contract_access(old, 100, AccessType::Get, HostingCause::ClientGet);
+                manager.touch_hosting(&old);
+            }
+
+            let burst: Vec<ContractKey> = (100..150).map(make_contract_key).collect();
+            let mut holds = Vec::new();
+            for key in &burst {
+                if hold {
+                    holds.push(manager.hold_for_subscriber(key.id()).expect("room"));
+                }
+                admit_fetched(&manager, *key);
+                clock.advance_time(Duration::from_millis(20));
+            }
+            let recorded = burst
+                .iter()
+                .filter(|key| {
+                    manager
+                        .add_downstream_subscriber_if_hosted(key, make_peer_key(1))
+                        .is_some()
+                })
+                .count();
+            drop(holds);
+
+            if hold {
+                assert_eq!(recorded, burst.len(), "every subscriber is recorded");
+                assert_eq!(
+                    manager.tier0_contract_count(),
+                    20,
+                    "and nothing older was evicted for them"
+                );
+            } else {
+                assert!(recorded < burst.len(), "control: the burst evicts its own");
+            }
+        }
+    }
+
+    /// A hold only delays eviction. Once it is dropped, or has reached its time
+    /// limit, a contract that gained no subscriber is evicted like any other,
+    /// and while it lasts the contract is not in use.
+    #[test]
+    fn a_contract_is_evictable_again_after_its_hold_ends() {
+        for expire in [false, true] {
+            let clock = crate::util::time_source::SharedMockTimeSource::new();
+            let manager = HostingManager::with_time_source(
+                DEFAULT_HOSTING_BUDGET_BYTES,
+                std::sync::Arc::new(clock.clone()),
+            );
+            manager.configure_tier0_count_cap_for_test(1, false);
+            let held = make_contract_key(1);
+            let hold = manager.hold_for_subscriber(held.id()).expect("room");
+            admit_fetched(&manager, held);
+            assert!(!manager.contract_in_use(&held), "a hold registers nothing");
+            assert_eq!(manager.local_and_downstream_counts(&held), (0, 0));
+            assert!(admit_fetched(&manager, make_contract_key(2)).is_empty());
+
+            let _still_held = if expire {
+                clock.advance_time(super::subscriber_hold::SUBSCRIBER_HOLD_MAX);
+                Some(hold)
+            } else {
+                drop(hold);
+                None
+            };
+            admit_fetched(&manager, make_contract_key(3));
+            assert!(!manager.is_hosting_contract(&held), "expire={expire}");
+        }
     }
 
     /// The hosted-only insert registers nothing for a contract that is not in
