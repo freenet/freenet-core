@@ -1198,11 +1198,8 @@ pub(super) fn service_doctor(system: bool) -> Result<()> {
     //    agent as not-running, in which case stop is a no-op we don't want to
     //    abort on).
     println!("  - Stopping the managed service...");
-    if let Err(e) = super::stop_service(system) {
-        if app_only {
-            // Starting would find the app still running and call that a restart.
-            return Err(e);
-        }
+    let stopped = super::stop_service(system);
+    if let Err(e) = &stopped {
         println!("    (stop reported: {e} — continuing; the service may already be down)");
     }
 
@@ -1228,6 +1225,12 @@ pub(super) fn service_doctor(system: bool) -> Result<()> {
     {
         println!("  - Reaping stale 'freenet network' processes...");
         super::wrapper::kill_stale_freenet_processes(&doctor_log_dir(), None);
+    }
+
+    // Starting would find an app that is still running and call that a restart.
+    // An orphan can be what stopped the first try.
+    if app_only && stopped.is_err() {
+        super::stop_service(system)?;
     }
 
     // 4. Start fresh so the new wrapper text loads on a clean port.

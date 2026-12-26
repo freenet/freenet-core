@@ -6342,7 +6342,7 @@ echo "RC=$?"
     /// with the plist absent and asserts the artifacts are removed anyway.
     #[cfg(target_os = "macos")]
     #[test]
-    fn stop_and_remove_service_cleans_wrapper_when_plist_absent() {
+    fn remove_service_files_cleans_wrapper_when_plist_absent() {
         use std::fs;
 
         let tmp = tempfile::TempDir::new().expect("create temp dir");

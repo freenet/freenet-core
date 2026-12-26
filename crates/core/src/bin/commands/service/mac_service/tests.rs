@@ -18,7 +18,8 @@ struct Process {
     stat: &'static str,
     exe: String,
     command: String,
-    ignores_sigterm: bool,
+    /// How long it takes to exit on SIGTERM; `None` if it never does.
+    stops_in: Option<Duration>,
     exits_in: Option<Duration>,
 }
 
@@ -32,8 +33,6 @@ struct FakeMac {
     /// How long launchd takes to stop an agent's job and unload it.
     unload_delay: Duration,
     unloading: RefCell<Vec<(String, Duration)>>,
-    /// The job of a launchd agent that is not Freenet's.
-    other_agents_job: Option<u32>,
     /// What the two process listings return instead, if set.
     executables: Option<Option<Vec<PsRow>>>,
     commands: Option<Option<Vec<PsRow>>>,
@@ -55,7 +54,7 @@ impl FakeMac {
             stat: "S",
             exe: command.split(' ').next().unwrap().to_string(),
             command: command.to_string(),
-            ignores_sigterm: false,
+            stops_in: Some(Duration::ZERO),
             exits_in: None,
         });
     }
@@ -139,43 +138,36 @@ impl FakeMac {
     }
 }
 
-impl OrphanReapOps for FakeMac {
+impl MacServiceOps for FakeMac {
     fn list_processes(&self) -> Option<Vec<PsRow>> {
         self.commands
             .clone()
             .unwrap_or_else(|| Some(self.list(|p| p.command.clone())))
     }
-    fn inspect_pid(&self, pid: u32) -> Option<PsProcessInfo> {
-        let processes = self.processes.borrow();
-        processes
-            .iter()
-            .find(|p| p.pid == pid && self.other_agents_job != Some(pid))
-            .map(|p| PsProcessInfo {
-                uid: p.uid,
-                ppid: p.ppid,
-                stat: p.stat.into(),
-                comm: p.exe.clone(),
-                command: p.command.clone(),
-                lstart: Some("start".into()),
-            })
+    fn list_executables(&self) -> Option<Vec<PsRow>> {
+        self.executables
+            .clone()
+            .unwrap_or_else(|| Some(self.list(|p| format!("{}   {}", p.stat, p.exe))))
     }
-    fn send_sigterm(&self, pid: u32) -> bool {
+    fn send_sigterm(&self, pid: u32) {
         self.signals.borrow_mut().push(format!("TERM {pid}"));
         if self.update_on_sigterm {
             self.add(80, 1, UPDATER);
         }
         let processes = self.processes.borrow().clone();
-        if processes.iter().any(|p| p.pid == pid && !p.ignores_sigterm) {
+        let Some(process) = processes.iter().find(|p| p.pid == pid) else {
+            return;
+        };
+        if process.stops_in == Some(Duration::ZERO) {
             self.exit_with_children(pid);
+            return;
         }
-        true
+        for p in self.processes.borrow_mut().iter_mut() {
+            if p.pid == pid || p.ppid == pid {
+                p.exits_in = process.stops_in;
+            }
+        }
     }
-    fn send_sigkill(&self, pid: u32) -> bool {
-        self.signals.borrow_mut().push(format!("KILL {pid}"));
-        self.exit_with_children(pid);
-        true
-    }
-    fn record_deliberate_stop(&self, _pid: u32) {}
     fn sleep_step(&self, duration: Duration) {
         self.processes.borrow_mut().retain_mut(|p| {
             p.exits_in = p.exits_in.map(|left| left.saturating_sub(duration));
@@ -188,17 +180,6 @@ impl OrphanReapOps for FakeMac {
         for (label, _) in unloading.extract_if(.., |(_, left)| left.is_zero()) {
             self.unload(&label);
         }
-    }
-    fn should_abort(&self) -> bool {
-        false
-    }
-}
-
-impl MacServiceOps for FakeMac {
-    fn list_executables(&self) -> Option<Vec<PsRow>> {
-        self.executables
-            .clone()
-            .unwrap_or_else(|| Some(self.list(|p| format!("{}   {}", p.stat, p.exe))))
     }
     fn agent_loaded(&self, label: &str) -> bool {
         self.agents.borrow().iter().any(|(l, _)| *l == label)
@@ -279,11 +260,20 @@ fn stop_with_nothing_running_says_so() {
 }
 
 #[test]
-fn stop_ends_a_node_whose_terminal_is_gone() {
+fn stop_reports_an_agent_that_was_loaded_but_idle() {
     let mac = FakeMac::default();
-    mac.add(70, 1, "/usr/local/bin/freenet network");
+    mac.agents.borrow_mut().push((LAUNCH_AT_LOGIN_LABEL, None));
     assert!(mac.stop().unwrap());
-    assert_eq!(*mac.signals.borrow(), ["TERM 70"]);
+    assert!(mac.agents.borrow().is_empty());
+}
+
+/// The app gives its node 12 seconds.
+#[test]
+fn stop_waits_for_the_app_to_stop_its_node() {
+    let mac = FakeMac::with_app();
+    mac.change(100, |p| p.stops_in = Some(Duration::from_secs(14)));
+    assert!(mac.stop().unwrap());
+    assert_eq!(mac.pids(), Vec::<u32>::new());
 }
 
 /// None is the app as macOS starts it, so none is ours to stop, but "stopped"
@@ -295,7 +285,9 @@ fn stop_fails_and_names_what_it_did_not_start() {
         (60, "freenet".to_string()),
         (60, APP.to_string()),
         (60, format!("{APP} network")),
-        // Its terminal is gone.
+        // Its terminal is gone, or another launchd agent runs it.
+        (1, "/opt/freenet network".to_string()),
+        (1, format!("{APP} network")),
         (1, "/opt/freenet --id x".to_string()),
         (1, format!("{APP} --id x")),
     ] {
@@ -325,7 +317,7 @@ fn stop_gives_other_commands_a_few_seconds_to_exit() {
 #[test]
 fn stop_fails_when_the_app_ignores_it() {
     let mac = FakeMac::with_app();
-    mac.change(100, |p| p.ignores_sigterm = true);
+    mac.change(100, |p| p.stops_in = None);
     let error = mac.stop_error();
     assert!(error.contains("`kill -9 100 101`"), "{error}");
     assert_eq!(*mac.signals.borrow(), ["TERM 100"]);
@@ -392,20 +384,6 @@ fn stop_waits_for_launchd_to_finish_unloading_an_agent() {
     assert!(mac.stop().unwrap());
     assert_eq!(mac.pids(), Vec::<u32>::new());
     assert!(mac.signals.borrow().is_empty(), "launchd stops its own job");
-}
-
-/// Its parent is launchd, as an orphan's is, but launchd would only start it
-/// again.
-#[test]
-fn stop_spares_a_node_that_another_launchd_agent_runs() {
-    let mac = FakeMac {
-        other_agents_job: Some(70),
-        ..FakeMac::with_app()
-    };
-    mac.add(70, 1, "/opt/freenet network");
-    assert!(mac.stop_error().contains("pid 70"));
-    assert_eq!(*mac.signals.borrow(), ["TERM 100"]);
-    assert_eq!(mac.pids(), [70]);
 }
 
 /// The updater waits for Freenet to exit and then reopens the app, which would

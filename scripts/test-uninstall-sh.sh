@@ -591,6 +591,14 @@ start_process() {
     sleep 600 &
     pid=$!
 }
+# Start one that takes $1 seconds to exit: longer than the script's last look
+# allows, but not longer than the app or an agent may take.
+start_slow_process() {
+    rm -f "$home/up"
+    sh -c "trap 'sleep $1; exit 0' TERM; : > \"\$0\"; while :; do sleep 0.1; done" "$home/up" &
+    pid=$!
+    while [ ! -e "$home/up" ]; do sleep 0.1; done
+}
 # list_process <parent> <executable> <command> [<uid>]: $pid is such a process.
 list_process() { echo "${4:-$(id -u)}|$pid|$1|$2|$3" >> "$mac/table"; }
 alive() { case "$(ps -o stat= -p "$1")" in ""|Z*) return 1 ;; esac; }
@@ -627,7 +635,7 @@ else
         case_name="macOS: the app is stopped with its node, then everything goes (freenet-bin$args)"
         before=$fails
         new_mac_home
-        start_process
+        start_slow_process 3
         list_process 1 "$app_bin" "$app_bin$args"
         echo "$(id -u)|$pid.1|$pid|$app_bin|$app_bin network" >> "$mac/table"
         mac_removed
@@ -710,12 +718,10 @@ else
         before=$fails
         new_mac_home
         echo "$domain" > "$mac/domain"
-        sh -c 'trap "sleep 2; exit 0" TERM; : > "$0"; while :; do sleep 0.1; done' "$home/up" &
-        pid=$!
-        while [ ! -e "$home/up" ]; do sleep 0.1; done
+        start_slow_process 2
         echo "$pid" > "$mac/agent"
         echo "$(id -u)|$pid.1|$pid|$home/.local/bin/freenet|$home/.local/bin/freenet network" > "$mac/table"
-        MAC_SECOND=1 mac_removed
+        mac_removed
         alive "$pid" && fail "$case_name" "still running"
         end_process
         [ "$fails" -eq "$before" ] && pass "$case_name"

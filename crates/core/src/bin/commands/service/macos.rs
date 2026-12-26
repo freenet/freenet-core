@@ -919,6 +919,17 @@ fn stop_everything() -> Result<bool> {
     with_mac_ops(|ops, uid, pid| mac_service::stop_everything(ops, uid, pid))
 }
 
+/// If this fails, what it did stop stays stopped, so say so.
+#[cfg(target_os = "macos")]
+fn stop_for_restart() -> Result<()> {
+    stop_everything().map(|_| ()).map_err(|e| {
+        anyhow::anyhow!(
+            "{e}\nFreenet was not restarted. If it is stopped now, start it with \
+             `freenet service start`."
+        )
+    })
+}
+
 /// Refuse to continue with a purge while a node may be using the data.
 #[cfg(target_os = "macos")]
 pub(super) fn ensure_data_unused() -> Result<()> {
@@ -991,7 +1002,10 @@ pub(super) fn service_status(system: bool) -> Result<()> {
         .args(["list", "org.freenet.node"])
         .output()
         .context("Failed to check service status")?;
-    let legacy_loaded = output.status.success();
+    let legacy_loaded = output.status.success()
+        || with_mac_ops(|ops, _, _| {
+            mac_service::MacServiceOps::agent_loaded(ops, mac_service::AGENT_LABELS[0])
+        });
     let processes = with_mac_ops(|ops, uid, pid| mac_service::running_processes(ops, uid, pid))?;
     let report = mac_service::status_report(legacy_loaded, &processes);
 
@@ -1271,7 +1285,7 @@ pub(super) fn restart_service(system: bool) -> Result<()> {
     let processes = with_mac_ops(|ops, uid, pid| mac_service::running_processes(ops, uid, pid))?;
     let target =
         mac_service::restart_target(&processes, legacy_plist_path()?.exists(), installed_app())?;
-    stop_everything()?;
+    stop_for_restart()?;
     start(target)?;
     print_started();
     Ok(())
@@ -1291,7 +1305,7 @@ pub(super) fn restart_service_quiet(system: bool) -> Result<()> {
         "neither Freenet.app nor the Freenet service is running"
     );
     let target = mac_service::restart_target(&processes, legacy_installed, installed_app())?;
-    stop_everything()?;
+    stop_for_restart()?;
     start(target)
 }
 

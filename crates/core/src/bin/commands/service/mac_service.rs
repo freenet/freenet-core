@@ -16,10 +16,8 @@ use super::launch_at_login::{
     LAUNCH_AT_LOGIN_LABEL, LEGACY_SERVICE_LAUNCHD_LABEL, macos_app_bundle_path,
 };
 use super::purge::{
-    ORPHAN_REAP_POLL_INTERVAL, ORPHAN_REAP_SIGKILL_WAIT, ORPHAN_REAP_SIGTERM_GRACE, OrphanReapOps,
-    PidPollStatus, PsProcessInfo, PsRow, UnixOrphanReapOps, has_custom_instance_flag,
+    ORPHAN_REAP_POLL_INTERVAL, OrphanReapOps, PsRow, UnixOrphanReapOps, has_custom_instance_flag,
     is_freenet_comm, is_freenet_network_command, is_zombie_stat, parse_ps_table,
-    reap_orphan_freenet_processes_with_ops,
 };
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -45,12 +43,16 @@ const APP_START_WAIT: Duration = Duration::from_secs(20);
 
 const UPDATING: &str = "An update of Freenet.app is being installed. Try again in a minute.";
 
-/// What the commands need from the operating system, on top of the process
-/// operations the orphan reaper already uses.
-pub(super) trait MacServiceOps: OrphanReapOps {
-    /// Like `list_processes`, but with the state and the executable, separated
-    /// by whitespace, in place of the command line.
+/// What the commands need from the operating system. `None` from a listing means
+/// that it failed.
+pub(super) trait MacServiceOps {
+    /// Every process, with its command line.
+    fn list_processes(&self) -> Option<Vec<PsRow>>;
+    /// Every process, with its state and executable, separated by whitespace, in
+    /// place of the command line.
     fn list_executables(&self) -> Option<Vec<PsRow>>;
+    fn send_sigterm(&self, pid: u32);
+    fn sleep_step(&self, duration: Duration);
     /// Whether launchd has this agent loaded for the user, in any session.
     fn agent_loaded(&self, label: &str) -> bool;
     /// Ask launchd to stop and unload the agent. The caller checks the result.
@@ -72,6 +74,15 @@ pub(super) struct Running {
 }
 
 impl Running {
+    /// The command line, or else the executable.
+    fn description(&self) -> &str {
+        if self.command.is_empty() {
+            &self.exe
+        } else {
+            &self.command
+        }
+    }
+
     fn is_updater(&self) -> bool {
         !is_freenet_comm(&self.exe)
     }
@@ -83,8 +94,8 @@ impl Running {
     }
 
     /// The menu bar app, which starts and restarts its node, exactly as macOS
-    /// starts it. Only this is ever stopped, so anything else in the bundle must
-    /// not match: it may be a node someone started by hand.
+    /// starts it. Only this is ever signalled, so anything else in the bundle
+    /// must not match: it may be a node someone started by hand.
     fn is_app(&self) -> bool {
         self.ppid == 1
             && self.bundle().is_some()
@@ -205,12 +216,13 @@ fn ensure_none_left<O: MacServiceOps>(
     anyhow::bail!("{}", still_running_message(&left))
 }
 
-/// Stop both agents, any Freenet.app and its node, and orphaned nodes, then
-/// check that nothing is left. Returns whether anything had been running.
+/// Stop both agents and any Freenet.app, which stops its node, then check that
+/// nothing is left. Returns whether anything had been running.
 ///
-/// A node running in someone's terminal is not ours to kill, but it makes this
-/// fail: reporting "stopped" while a node serves is the bug this module exists
-/// for. One whose terminal is gone is an orphan, and is stopped.
+/// Any other node makes this fail: reporting "stopped" while it serves is the
+/// bug this module exists for. It is not killed, even if its parent is gone: it
+/// may be left over from a crash (`freenet service doctor` ends those), or a
+/// separate instance configured by environment variables, which we cannot see.
 pub(super) fn stop_everything<O: MacServiceOps>(
     ops: &O,
     self_uid: u32,
@@ -246,21 +258,12 @@ pub(super) fn stop_everything<O: MacServiceOps>(
         Ok(!running()?.iter().any(Running::is_app))
     })?;
 
-    // Nodes that an app or a terminal left behind.
-    reap_orphan_freenet_processes_with_ops(
-        ops,
-        self_uid,
-        self_pid,
-        ORPHAN_REAP_SIGTERM_GRACE,
-        ORPHAN_REAP_SIGKILL_WAIT,
-        ORPHAN_REAP_POLL_INTERVAL,
-    );
-
     ensure_none_left(ops, running)?;
     if let Some(label) = any_agent() {
         anyhow::bail!(
             "launchd did not unload the Freenet agent.\n\
-             Try `launchctl bootout gui/$(id -u)/{label}` to see why."
+             Try `launchctl bootout gui/$(id -u)/{label}`, or the same with `user` for `gui`, \
+             to see why."
         );
     }
     Ok(found)
@@ -284,12 +287,11 @@ pub(super) fn stop_and_remove<O: MacServiceOps>(
 fn still_running_message(left: &[Running]) -> String {
     let mut message = "Freenet is still running:".to_string();
     for process in left {
-        let command = if process.command.is_empty() {
-            &process.exe
-        } else {
-            &process.command
-        };
-        message.push_str(&format!("\n  pid {}: {command}", process.pid));
+        message.push_str(&format!(
+            "\n  pid {}: {}",
+            process.pid,
+            process.description()
+        ));
     }
     let pids: Vec<String> = left.iter().map(|p| p.pid.to_string()).collect();
     let pids = pids.join(" ");
@@ -370,7 +372,8 @@ pub(super) fn status_report(legacy_loaded: bool, processes: &[Running]) -> Statu
         {
             report.lines.push(format!(
                 "A Freenet process is running outside the service (pid {}): {}",
-                other.pid, other.command
+                other.pid,
+                other.description()
             ));
         }
     }
@@ -489,40 +492,19 @@ impl UnixMacServiceOps<'_> {
     }
 }
 
-impl OrphanReapOps for UnixMacServiceOps<'_> {
+impl MacServiceOps for UnixMacServiceOps<'_> {
     fn list_processes(&self) -> Option<Vec<PsRow>> {
         self.processes.list_processes()
     }
-    fn inspect_pid(&self, pid: u32) -> Option<PsProcessInfo> {
-        self.processes.inspect_pid(pid)
+
+    fn send_sigterm(&self, pid: u32) {
+        self.processes.send_sigterm(pid);
     }
-    fn poll_pid(&self, pid: u32) -> PidPollStatus {
-        self.processes.poll_pid(pid)
-    }
-    fn send_sigterm(&self, pid: u32) -> bool {
-        self.processes.send_sigterm(pid)
-    }
-    fn send_sigkill(&self, pid: u32) -> bool {
-        self.processes.send_sigkill(pid)
-    }
-    fn record_deliberate_stop(&self, pid: u32) {
-        self.processes.record_deliberate_stop(pid)
-    }
+
     fn sleep_step(&self, duration: Duration) {
         self.processes.sleep_step(duration)
     }
-    fn should_abort(&self) -> bool {
-        self.processes.should_abort()
-    }
-    fn begin_reap_phase(&self) {
-        self.processes.begin_reap_phase()
-    }
-    fn launchd_query_failed(&self) -> bool {
-        self.processes.launchd_query_failed()
-    }
-}
 
-impl MacServiceOps for UnixMacServiceOps<'_> {
     fn list_executables(&self) -> Option<Vec<PsRow>> {
         let output = std::process::Command::new("ps")
             .args([
