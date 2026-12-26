@@ -28,9 +28,9 @@
 //!    own peer). Passes the live import's gate (`hosted_import`: loopback,
 //!    trusted origin, no per-contract token), then requires the node's own exact
 //!    origin and a JSON content type, as `bandwidth_limit` and `telemetry` do,
-//!    so only the node's own confirmation page can drive it. Fetches the bundle
-//!    over HTTPS from an ALLOWLISTED source (`web.freenet.org` or
-//!    `try.freenet.org`, https, default port) — a strict SSRF guard — then
+//!    so in a browser only a page on the node's own origin can drive it.
+//!    Fetches the bundle over HTTPS from an ALLOWLISTED source
+//!    (`web.freenet.org` or `try.freenet.org`, https, default port) — a strict SSRF guard — then
 //!    imports it into `Local` with `overwrite=false`
 //!    (NON-DESTRUCTIVE: a secret already present locally is kept and reported
 //!    in `skipped`, never clobbered; a delegate's own list of what it holds is
@@ -614,7 +614,7 @@ async fn pull_import_handler(req: axum::extract::Request) -> Response {
 
     // The live-import gate: loopback + trusted origin + no per-contract token (a
     // sandboxed contract iframe presents Origin: null and is rejected). The two
-    // checks after it narrow this to the node's own page.
+    // checks after it narrow this to the node's own origin.
     if let Err((status, reason)) = import_gate_or_reject(
         headers,
         source_ip,
@@ -861,19 +861,27 @@ mod tests {
         origin: Option<&str>,
         content_type: Option<&str>,
     ) -> (StatusCode, String) {
-        use tower::ServiceExt;
-
-        let path = format!("/{}/hosted/pull-import", version.prefix());
-        let mut request = axum::http::Request::post(path)
-            .header("host", host)
-            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+        let mut request = axum::http::Request::builder().header("host", host);
         if let Some(origin) = origin {
             request = request.header("origin", origin);
         }
         if let Some(content_type) = content_type {
             request = request.header(CONTENT_TYPE, content_type);
         }
+        send_pull_import(version, request).await
+    }
+
+    /// [`post_pull_import`] for a request whose headers are already set.
+    async fn send_pull_import(
+        version: ApiVersion,
+        request: axum::http::request::Builder,
+    ) -> (StatusCode, String) {
+        use tower::ServiceExt;
+
         let request = request
+            .method("POST")
+            .uri(format!("/{}/hosted/pull-import", version.prefix()))
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
             .body(axum::body::Body::from(
                 r#"{"source":"https://web.freenet.org","pt":"abc123"}"#,
             ))
@@ -908,6 +916,31 @@ mod tests {
                     StatusCode::FORBIDDEN,
                     "{version:?} host {host} origin {origin:?}: {body}"
                 );
+            }
+        }
+    }
+
+    /// Behind a TLS proxy that passes `Host` through, the page's own request is
+    /// accepted, and an origin with the wrong scheme or port is not.
+    #[tokio::test]
+    async fn pull_import_behind_a_proxy_requires_the_public_origin() {
+        for version in [ApiVersion::V1, ApiVersion::V2] {
+            for (origin, expected) in [
+                ("https://node.example.com", StatusCode::SERVICE_UNAVAILABLE),
+                ("http://node.example.com", StatusCode::FORBIDDEN),
+                ("https://node.example.com:8443", StatusCode::FORBIDDEN),
+                ("http://localhost:3000", StatusCode::FORBIDDEN),
+            ] {
+                let request = axum::http::Request::builder()
+                    .header("host", "node.example.com")
+                    .header("x-forwarded-proto", "https")
+                    .header("origin", origin)
+                    .header(CONTENT_TYPE, "application/json")
+                    .extension(AllowedHosts::from(std::collections::HashSet::from([
+                        "node.example.com".to_string(),
+                    ])));
+                let (status, body) = send_pull_import(version, request).await;
+                assert_eq!(status, expected, "{version:?} origin {origin}: {body}");
             }
         }
     }

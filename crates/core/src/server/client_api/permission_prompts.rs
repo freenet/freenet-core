@@ -1336,10 +1336,11 @@ fn origin_matches_allowed_host(
 /// This is STRICTER than [`is_caller_trusted`]. It was written for the
 /// permission-event WebSocket, which the rest of this comment describes; the
 /// node's own state-changing JSON endpoints (`bandwidth_limit`, `telemetry` and
-/// the pull-import in `hosted_migrate`) and `app_grants` require it too.
-/// `is_origin_trusted` accepts any localhost
-/// origin on ANY port, and on the SSE path that leniency was harmless because
-/// the trusted branch deliberately sets no `Access-Control-Allow-Origin` (see
+/// the pull-import in `hosted_migrate`) and the approve and revoke actions in
+/// `app_grants` require it too.
+///
+/// `is_origin_trusted` accepts any localhost origin on ANY port, and on the SSE
+/// path that leniency was harmless because the trusted branch deliberately sets no `Access-Control-Allow-Origin` (see
 /// the rationale on [`pending_prompts`]): a page on `http://localhost:3000`
 /// passed the server gate but the BROWSER withheld the body. CORS was doing
 /// the real enforcement.

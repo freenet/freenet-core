@@ -30,10 +30,10 @@
 //! HTTP API. The receiving node is a NORMAL single-user node (hosted mode OFF)
 //! importing into [`crate::wasm_runtime::secrets_store::SecretScope::Local`], so
 //! it does NOT reuse the hosted-export token gate (which needs hosted ON + a
-//! per-user token). Instead it must be reachable ONLY from the node's own
-//! dashboard/shell origin over loopback — NEVER from a per-contract `AuthToken`
-//! origin or a sandboxed contract iframe. The gate ([`import_gate_or_reject`])
-//! enforces, in order:
+//! per-user token). Instead it must be reachable ONLY over loopback, from a
+//! trusted origin and with the bundle key header — NEVER from a per-contract
+//! `AuthToken` origin or a sandboxed contract iframe. The gate
+//! ([`import_gate_or_reject`]) enforces, in order:
 //!
 //! 1. **Loopback source IP**, read from the kernel-set `ConnectInfo<SocketAddr>`
 //!    (not spoofable off-host). A MISSING `ConnectInfo` (only in unit tests that
