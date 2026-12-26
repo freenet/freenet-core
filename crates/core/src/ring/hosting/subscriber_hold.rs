@@ -13,8 +13,8 @@
 //! `contract_in_use`, renew it, or send it updates.
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use freenet_stdlib::prelude::ContractInstanceId;
@@ -23,14 +23,16 @@ use tokio::time::Instant;
 
 /// Most contracts held at once. Past it a SUBSCRIBE gets no hold and its
 /// contract can be evicted before the subscriber is recorded, as before holds
-/// existed. This bounds how far a flood of SUBSCRIBEs can push a node over its
-/// limit of unsubscribed contracts. The busiest gateway admitted at most 299
-/// contracts in any 10 s over 57 hours (December 2026).
+/// existed; the refusal is counted and logged. This bounds how far a flood of
+/// SUBSCRIBEs can push a node over its limit of unsubscribed contracts. The
+/// busiest gateway admitted at most 299 contracts in any 10 s over 57 hours
+/// (December 2026).
 pub(crate) const MAX_SUBSCRIBER_HOLDS: usize = 512;
 
-/// Longest a hold protects its contract, counted from the latest SUBSCRIBE that
-/// took one. The body fetch it covers waits at most 2 s
-/// (`CONTRACT_WAIT_TIMEOUT_MS`); the rest is for the contract handler.
+/// Longest a hold protects its contract, counted from the first SUBSCRIBE that
+/// took one. Later SUBSCRIBEs that overlap it do not extend it, so a stream of
+/// them cannot keep a contract from eviction. The body fetch it covers waits at
+/// most 2 s (`CONTRACT_WAIT_TIMEOUT_MS`); the rest is for the contract handler.
 pub(crate) const SUBSCRIBER_HOLD_MAX: Duration = Duration::from_secs(5);
 
 struct Held {
@@ -43,6 +45,8 @@ struct Held {
 #[derive(Default)]
 pub(super) struct SubscriberHolds {
     held: RwLock<HashMap<ContractInstanceId, Held>>,
+    /// SUBSCRIBEs that got no hold because the cap was reached.
+    refused: AtomicU64,
 }
 
 impl SubscriberHolds {
@@ -53,23 +57,37 @@ impl SubscriberHolds {
         now: Instant,
     ) -> Option<SubscriberHold> {
         let mut held = self.held.write();
-        let full = held.len() >= MAX_SUBSCRIBER_HOLDS;
-        let until = now + SUBSCRIBER_HOLD_MAX;
-        match held.entry(id) {
-            Entry::Occupied(mut entry) => {
-                let entry = entry.get_mut();
-                entry.holders += 1;
-                entry.until = until;
-            }
-            Entry::Vacant(_) if full => return None,
-            Entry::Vacant(entry) => {
-                entry.insert(Held { holders: 1, until });
-            }
+        if held.len() >= MAX_SUBSCRIBER_HOLDS && !held.contains_key(&id) {
+            drop(held);
+            self.note_refused();
+            return None;
         }
+        held.entry(id)
+            .or_insert(Held {
+                holders: 0,
+                until: now + SUBSCRIBER_HOLD_MAX,
+            })
+            .holders += 1;
+        drop(held);
         Some(SubscriberHold {
             holds: self.clone(),
             id,
         })
+    }
+
+    /// Count a refused hold. Remote peers set the rate, so log the 1st, 2nd,
+    /// 4th, 8th, ... only. A refusal that costs the subscriber its registration
+    /// also shows in `subscribe_unadmitted_evicted_total`.
+    fn note_refused(&self) {
+        let refused = self.refused.fetch_add(1, Ordering::Relaxed) + 1;
+        if refused.is_power_of_two() {
+            tracing::info!(
+                refused,
+                cap = MAX_SUBSCRIBER_HOLDS,
+                "too many SUBSCRIBEs in progress to hold their contracts; \
+                 some may be evicted before the subscriber is recorded"
+            );
+        }
     }
 
     /// Whether an unexpired hold covers `id`. `now` is read only for a contract
@@ -143,6 +161,18 @@ mod tests {
         assert!(!holds.is_held(&id(1), || now + SUBSCRIBER_HOLD_MAX));
     }
 
+    /// Overlapping SUBSCRIBEs for one contract must not keep it held forever.
+    #[test]
+    fn overlapping_holders_do_not_extend_a_hold() {
+        let holds = Arc::new(SubscriberHolds::default());
+        let now = Instant::now();
+        let _first = holds.acquire(id(1), now).expect("room");
+        let later = now + SUBSCRIBER_HOLD_MAX - Duration::from_secs(1);
+        let _second = holds.acquire(id(1), later).expect("room");
+        assert!(holds.is_held(&id(1), || later));
+        assert!(!holds.is_held(&id(1), || now + SUBSCRIBER_HOLD_MAX));
+    }
+
     #[test]
     fn holds_are_capped_and_a_released_one_makes_room() {
         let holds = Arc::new(SubscriberHolds::default());
@@ -152,6 +182,7 @@ mod tests {
             .collect();
         assert!(holds.acquire(id(MAX_SUBSCRIBER_HOLDS), now).is_none());
         assert!(!holds.is_held(&id(MAX_SUBSCRIBER_HOLDS), || now));
+        assert_eq!(holds.refused.load(Ordering::Relaxed), 1);
         assert!(
             holds.acquire(id(0), now).is_some(),
             "another SUBSCRIBE for a held contract needs no room"

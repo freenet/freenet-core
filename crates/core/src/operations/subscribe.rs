@@ -1210,9 +1210,10 @@ pub(super) async fn finalize_host_subscribe(
         .as_ref()
         .map(|pkl| crate::ring::interest::PeerKey::from(pkl.pub_key.clone()));
 
-    // The requester has been told `Subscribed`, but the contract has no
-    // subscriber until `register_host` records one. Hold it until then, or a
-    // node at its limit of unsubscribed contracts can evict it in between.
+    // The contract has no subscriber until `register_host` records one. Hold it
+    // until then, or a node at its limit of unsubscribed contracts can evict it
+    // in between. On the forwarded path the requester already has `Subscribed`,
+    // so it would not learn of the loss until its next renewal.
     let hold = op_manager.ring.hold_for_subscriber(key.id());
 
     // Fetch BEFORE register (D-ORDER). `directed_holder` routes the fetch through
