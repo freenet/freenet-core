@@ -20,6 +20,8 @@
 #   5. a new install asks for an administrator password to put freenet on PATH,
 #      and an app reopened by the bundle updater never does, but still starts
 #      its node (#5321).
+#   6. `freenet service status`, `stop`, `disable`, `uninstall` and
+#      `freenet uninstall` act on the running app, and so does Quit in its menu.
 #
 # The icon checks only prove anything on macOS 26 or later, so it fails on
 # anything older.
@@ -502,5 +504,153 @@ for onboarded in true false; do
     stop_app
 done
 echo "ok - an app reopened by the updater starts its node and never asks for a password"
+
+# 6. The service commands act on the app. They used to know only the agent the
+# old install.sh registers: they found nothing, reported success, and left the
+# app and its node running.
+sudo ln -sf "$APP/Contents/MacOS/freenet-bin" /usr/local/bin/freenet
+CLI_OUT="$OUT/cli.log"
+cli() { # through the link in /usr/local/bin, as in a user's Terminal
+    DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" /usr/local/bin/freenet "$@" 2>&1 | tee "$CLI_OUT"
+}
+said() {
+    grep -qF -- "$1" "$CLI_OUT"
+}
+nothing_running() {
+    ! pgrep -f "$RUN_WRAPPER" && ! pgrep -f "$NODE"
+}
+start_from_finder() {
+    click_link "$APP"
+    wait_for 120 node_answers || fail "the app did not start its node"
+}
+
+# 6a. Opened from Finder: not a launchd job of ours.
+start_from_finder
+cli service status || fail "status says the running app is not running"
+said 'Freenet.app is running' || fail "status does not mention the app"
+cli service stop || fail "service stop failed"
+nothing_running || fail "service stop reported success and left Freenet running"
+sleep 3
+nothing_running || fail "Freenet came back after service stop"
+if cli service status; then fail "status says the stopped app is running"; fi
+echo "ok - service stop ends an app opened from Finder"
+
+# 6b. Started by launchd at login.
+[[ -f "$PLIST" ]] || fail "there is no Launch-at-Login agent to test"
+load_agent
+wait_for 120 node_answers || fail "launchd's app did not start its node"
+cli service stop || fail "service stop failed for launchd's app"
+nothing_running || fail "service stop left launchd's app running"
+if launchctl print "$AGENT" >/dev/null 2>&1; then fail "service stop left the agent loaded"; fi
+echo "ok - service stop ends an app started at login"
+
+# 6c. Disable takes the running node off the network now, and enable undoes it.
+start_from_finder
+cli service disable || fail "service disable failed"
+said 'the node is now idle' || fail "service disable did not restart the app"
+if node_answers; then fail "the node still answers after service disable"; fi
+wait_for 120 pgrep -f "$NODE" || fail "the app did not come back with an idle node"
+sleep 5
+if node_answers; then fail "the disabled node serves"; fi
+cli service enable || fail "service enable failed"
+wait_for 120 node_answers || fail "the node did not come back after service enable"
+echo "ok - service disable and enable act on the running app"
+
+# 6d. Quit in the menu bar menu leaves nothing behind. This needs the runner to
+# allow osascript to control other apps, so not reaching the menu is only noted.
+cat > "$OUT/quit.applescript" <<'APPLESCRIPT'
+on run argv
+    tell application "System Events"
+        set freenet to first process whose unix id is ((item 1 of argv) as integer)
+        repeat with bar in menu bars of freenet
+            repeat with barItem in menu bar items of bar
+                click barItem
+                delay 1
+                if exists menu item "Quit" of menu 1 of barItem then
+                    click menu item "Quit" of menu 1 of barItem
+                    return "clicked"
+                end if
+            end repeat
+        end repeat
+    end tell
+    error "no Quit item"
+end run
+APPLESCRIPT
+wrapper_pid="$(pgrep -f "$RUN_WRAPPER" | sed -n 1p)"
+osascript "$OUT/quit.applescript" "$wrapper_pid" > "$OUT/quit.log" 2>&1 &
+quit_script=$!
+if wait_for 60 nothing_running; then
+    echo "ok - Quit in the menu bar menu leaves no Freenet process"
+elif grep -q clicked "$OUT/quit.log"; then
+    fail "Quit in the menu bar menu left Freenet running"
+else
+    echo "note - could not click Quit on this runner, so it was not checked: $(cat "$OUT/quit.log")" >&2
+fi
+kill "$quit_script" 2>/dev/null || true
+stop_app
+
+cp "$PLIST" "$OUT/agent.plist" # 6e and 6f remove it
+
+# 6e. A node someone started by hand is not killed, but nothing claims success
+# and its data stays.
+DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" FREENET_TELEMETRY_ENABLED=false \
+    "$BIN" network > "$OUT/by-hand.log" 2>&1 &
+by_hand=$!
+wait_for 120 node_answers || fail "the node started by hand did not start"
+if cli service uninstall --purge; then fail "uninstall --purge succeeded with a node running"; fi
+said "kill $by_hand" || fail "uninstall did not name the running node"
+kill -0 "$by_hand" || fail "uninstall killed a node it did not start"
+[[ -d "$LOG_DIR" ]] || fail "uninstall --purge deleted directories of a running node"
+kill "$by_hand"
+wait "$by_hand" || true
+# With its own port `stop` leaves it alone, so only the check just before
+# deleting protects the directories it shares. It gets a copy of the config, as
+# a node saves the port it is given and the app would then use it too.
+cp -R "$OUT/config" "$OUT/own-port-config"
+DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/own-port-config" FREENET_TELEMETRY_ENABLED=false \
+    "$BIN" network --ws-api-port 7611 > "$OUT/own-port.log" 2>&1 &
+by_hand=$!
+wait_for 120 curl -fsS --max-time 5 -o /dev/null http://127.0.0.1:7611/ \
+    || fail "the node with its own port did not start"
+if cli service uninstall --purge; then fail "uninstall --purge deleted data under a separate node"; fi
+said 'data was not removed' || fail "uninstall did not say that the data was kept"
+kill -0 "$by_hand" || fail "uninstall killed a separate node"
+[[ -d "$LOG_DIR" ]] || fail "uninstall --purge deleted directories of a separate node"
+kill "$by_hand"
+wait "$by_hand" || true
+echo "ok - uninstall --purge refuses while a node started by hand runs"
+
+# 6f. Uninstalling a running app.
+cp "$OUT/agent.plist" "$PLIST"
+start_from_finder
+cli service uninstall --keep-data || fail "service uninstall failed"
+nothing_running || fail "service uninstall reported success and left Freenet running"
+[[ ! -e "$PLIST" ]] || fail "service uninstall left the Launch-at-Login agent"
+start_from_finder
+cli uninstall --keep-data || fail "freenet uninstall failed"
+nothing_running || fail "freenet uninstall left Freenet running"
+said "sudo rm '/usr/local/bin/freenet'" || fail "freenet uninstall did not say how to remove root's link"
+said "Move $APP to the Trash" || fail "freenet uninstall did not mention the app"
+echo "ok - uninstall ends the app and lists what is left to do"
+
+# 6g. The standalone script, with this system's ps, pgrep and launchctl.
+cp "$OUT/agent.plist" "$PLIST"
+start_from_finder
+sh "$REPO/scripts/uninstall.sh" --keep-data 2>&1 | tee "$CLI_OUT" || fail "uninstall.sh failed"
+nothing_running || fail "uninstall.sh left Freenet running"
+[[ ! -e "$PLIST" ]] || fail "uninstall.sh left the Launch-at-Login agent"
+said "sudo rm '/usr/local/bin/freenet'" || fail "uninstall.sh did not say how to remove root's link"
+sudo rm '/usr/local/bin/freenet'
+echo "ok - uninstall.sh ends the app"
+
+# 6h. The script and the old install.sh agent, whose node is still shutting down
+# when bootout returns.
+DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" "$BIN" service install || fail "service install failed"
+DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" "$BIN" service start || fail "service start failed"
+wait_for 120 node_answers || fail "the install.sh agent did not start its node"
+sh "$REPO/scripts/uninstall.sh" --keep-data || fail "uninstall.sh failed on the install.sh agent"
+if node_answers; then fail "uninstall.sh left the install.sh agent's node running"; fi
+[[ ! -e "$HOME/Library/LaunchAgents/org.freenet.node.plist" ]] || fail "uninstall.sh left the old agent"
+echo "ok - uninstall.sh ends the install.sh agent"
 
 echo "All macOS app checks passed."

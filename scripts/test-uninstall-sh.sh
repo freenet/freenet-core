@@ -525,6 +525,328 @@ for call in 'if is_our_runit_service "$runit_dir"; then' 'warn_runit_service "$r
     fi
 done
 rm -rf "$hint_tmp"
+
+# ── macOS: Freenet.app and its links ──
+#
+# A stand-in Freenet.app: scripts named freenet-bin, so `ps` and `pgrep` see the
+# real names. `pgrep` is filtered to processes under this case's directory: this
+# suite must never signal a real Freenet on the machine running it.
+mac=$(mktemp -d)
+mkdir -p "$mac/stubs" "$mac/fast" "$mac/elsewhere"
+cat > "$mac/stubs/uname" <<'STUB'
+#!/bin/sh
+echo Darwin
+STUB
+# For cases that wait out a time limit, with mac_fast="$mac/fast:".
+mac_fast=""
+cat > "$mac/fast/sleep" <<STUB
+#!/bin/sh
+exec "$(command -v sleep)" 0.05
+STUB
+chmod +x "$mac/fast/sleep"
+# One loaded agent if $mac/agent.pid exists: org.freenet.node, running that pid.
+# It never unloads if $mac/agent-stuck exists. $mac/owned is another job's pid.
+# Like the real one, bootout returns before the job has stopped.
+cat > "$mac/stubs/launchctl" <<STUB
+#!/bin/sh
+pid=\$(cat "$mac/agent.pid" 2>/dev/null)
+case "\$*" in
+    list)
+        [ ! -e "$mac/list-broken" ] || exit 0
+        printf 'PID\tStatus\tLabel\n'
+        [ ! -e "$mac/owned" ] || printf '%s\t0\tcom.example.node\n' "\$(cat "$mac/owned")" ;;
+    print*/org.freenet.node)
+        [ ! -e "$mac/agent-stuck" ] || exit 0
+        [ -n "\$pid" ] && kill -0 "\$pid" 2>/dev/null ;;
+    bootout*/org.freenet.node) kill -TERM "\$pid"; exit 36 ;;
+    *) exit 113 ;;
+esac
+STUB
+real_pgrep=$(command -v pgrep)
+real_ps=$(command -v ps)
+# Pretends that the node in $mac/orphan was left behind by its parent.
+cat > "$mac/stubs/ps" <<STUB
+#!/bin/sh
+if [ "\$*" = "-o ppid= -p \$(cat "$mac/orphan" 2>/dev/null)" ]; then echo 1; exit; fi
+exec "$real_ps" "\$@"
+STUB
+cat > "$mac/stubs/pgrep" <<STUB
+#!/bin/sh
+[ ! -e "$mac/pgrep-broken" ] || exit 3
+found=1
+for pid in \$("$real_pgrep" "\$@"); do
+    case "\$(ps -ww -o command= -p "\$pid" 2>/dev/null)" in
+        *uninstall.sh*|*stubs/pgrep*) ;;
+        *"$mac"/*) echo "\$pid"; found=0 ;;
+    esac
+done
+exit \$found
+STUB
+chmod +x "$mac"/stubs/*
+
+new_mac_home() {
+    home=$(mktemp -d "$mac/home.XXXXXX")
+    app_bin="$home/Applications/Freenet.app/Contents/MacOS/freenet-bin"
+    mkdir -p "$(dirname "$app_bin")" "$home/Library/LaunchAgents" \
+        "$home/Library/Application Support/The-Freenet-Project-Inc.Freenet"
+    cat > "$app_bin" <<'STUB'
+#!/bin/sh
+# As the app: with no arguments, run a node and stop it on SIGTERM.
+if [ "${1:-}" = "network" ]; then
+    trap 'exit 0' TERM
+else
+    "$0" network &
+    node=$!
+    trap 'kill "$node"; wait "$node"; exit 0' TERM
+fi
+while :; do sleep 0.2; done
+STUB
+    chmod +x "$app_bin"
+    cp "$app_bin" "$mac/elsewhere/freenet"
+    echo x > "$home/Library/LaunchAgents/org.freenet.Freenet.plist"
+}
+mac_uninstall() {
+    HOME="$home" PATH="$mac_fast$mac/stubs:$PATH" FREENET_ALLOW_ROOT=1 \
+        sh "$UNINSTALL" "$@" </dev/null >"$home/out.log" 2>&1
+}
+mac_running() { PATH="$mac/stubs:$PATH" pgrep -f "$1" >/dev/null; }
+mac_data() { [ -d "$home/Library/Application Support/The-Freenet-Project-Inc.Freenet" ]; }
+
+if [ -z "$real_pgrep" ]; then
+    fail "macOS cases" "pgrep is not installed"
+else
+    case_name="macOS: an app opened from Finder is stopped with its node, then purged"
+    before=$fails
+    new_mac_home
+    "$app_bin" >/dev/null 2>&1 &
+    sleep 1
+    mac_running "$app_bin network" || fail "$case_name" "the stand-in node did not start"
+    mac_uninstall --purge || fail "$case_name" "exit $?: $(cat "$home/out.log")"
+    mac_running "$app_bin" && fail "$case_name" "still running"
+    mac_data && fail "$case_name" "data was kept"
+    assert_absent "$case_name" "$home/Library/LaunchAgents/org.freenet.Freenet.plist"
+    grep -q "move $home/Applications/Freenet.app to the Trash" "$home/out.log" \
+        || fail "$case_name" "does not say the app is still there"
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    case_name="macOS: a node started by hand is left alone, and nothing is purged"
+    before=$fails
+    new_mac_home
+    "$mac/elsewhere/freenet" network >/dev/null 2>&1 &
+    hand_pid=$!
+    sleep 1
+    mac_uninstall --purge && fail "$case_name" "reported success"
+    grep -q "kill $hand_pid" "$home/out.log" || fail "$case_name" "got: $(cat "$home/out.log")"
+    kill -0 "$hand_pid" 2>/dev/null || fail "$case_name" "killed the node"
+    mac_data || fail "$case_name" "purged data in use"
+    kill "$hand_pid"
+    wait "$hand_pid" 2>/dev/null
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    case_name="macOS: an instance with its own port blocks only the purge"
+    before=$fails
+    new_mac_home
+    "$mac/elsewhere/freenet" network --ws-api-port 7600 >/dev/null 2>&1 &
+    hand_pid=$!
+    sleep 1
+    mac_uninstall --keep-data || fail "$case_name" "exit $?: $(cat "$home/out.log")"
+    mac_uninstall --purge && fail "$case_name" "purged data in use"
+    mac_data || fail "$case_name" "data is gone"
+    kill -0 "$hand_pid" 2>/dev/null || fail "$case_name" "killed the node"
+    kill "$hand_pid"
+    wait "$hand_pid" 2>/dev/null
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    case_name="macOS: waits for the install.sh agent's node to finish stopping"
+    before=$fails
+    new_mac_home
+    mkdir -p "$home/.local/bin"
+    cat > "$home/.local/bin/freenet" <<'STUB'
+#!/bin/sh
+trap 'sleep 3; exit 0' TERM
+while :; do sleep 0.2; done
+STUB
+    cat > "$home/.local/bin/freenet-service-wrapper.sh" <<'STUB'
+#!/bin/sh
+"$(dirname "$0")/freenet" network &
+node=$!
+trap 'kill "$node"; wait "$node"; exit 0' TERM
+while :; do sleep 0.2; done
+STUB
+    chmod +x "$home/.local/bin/"*
+    "$home/.local/bin/freenet-service-wrapper.sh" >/dev/null 2>&1 &
+    echo $! > "$mac/agent.pid"
+    sleep 1
+    mac_uninstall --keep-data || fail "$case_name" "exit $?: $(cat "$home/out.log")"
+    mac_running "$home/.local/bin/freenet" && fail "$case_name" "still running"
+    assert_absent "$case_name" "$home/.local/bin/freenet"
+    rm -f "$mac/agent.pid"
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    case_name="macOS: an agent that launchd keeps loaded is a failure"
+    before=$fails
+    new_mac_home
+    touch "$mac/agent-stuck"
+    mac_fast="$mac/fast:"
+    mac_uninstall --purge && fail "$case_name" "reported success"
+    mac_fast=""
+    rm -f "$mac/agent-stuck"
+    grep -q 'launchd did not unload' "$home/out.log" || fail "$case_name" "got: $(cat "$home/out.log")"
+    mac_data || fail "$case_name" "purged the data"
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    case_name="macOS: an app that ignores SIGTERM is killed, and then its node stopped"
+    before=$fails
+    new_mac_home
+    cat > "$app_bin" <<STUB
+#!/bin/sh
+if [ "\${1:-}" = "network" ]; then
+    trap 'exit 0' TERM
+else
+    "\$0" network &
+    echo \$! > "$mac/orphan"
+    trap : TERM
+fi
+while :; do sleep 0.2; done
+STUB
+    "$app_bin" >/dev/null 2>&1 &
+    sleep 1
+    mac_running "$app_bin network" || fail "$case_name" "the stand-in node did not start"
+    mac_fast="$mac/fast:"
+    mac_uninstall --keep-data || fail "$case_name" "exit $?: $(cat "$home/out.log")"
+    mac_fast=""
+    mac_running "$app_bin" && fail "$case_name" "still running"
+    rm -f "$mac/orphan"
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    case_name="macOS: the app that an update reopens is stopped too"
+    before=$fails
+    new_mac_home
+    cat > "$mac/elsewhere/macos-bundle-updater.sh" <<'STUB'
+#!/bin/bash
+sleep 2
+"$1" >/dev/null 2>&1 &
+STUB
+    bash "$mac/elsewhere/macos-bundle-updater.sh" "$app_bin" &
+    sleep 0.5
+    mac_uninstall --purge || fail "$case_name" "exit $?: $(cat "$home/out.log")"
+    # Had it not waited, the app would open only now.
+    sleep 3
+    mac_running "$app_bin" && fail "$case_name" "still running"
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    case_name="macOS: an orphaned node is stopped, but not if launchd runs it or may run it"
+    before=$fails
+    new_mac_home
+    "$mac/elsewhere/freenet" network >/dev/null 2>&1 &
+    orphan_pid=$!
+    echo "$orphan_pid" > "$mac/orphan"
+    sleep 1
+    touch "$mac/list-broken"
+    mac_uninstall --keep-data && fail "$case_name" "reported success without launchd's list"
+    kill -0 "$orphan_pid" 2>/dev/null || fail "$case_name" "killed a node that may be launchd's"
+    rm -f "$mac/list-broken"
+    echo "$orphan_pid" > "$mac/owned"
+    mac_uninstall --keep-data && fail "$case_name" "reported success with another agent's node running"
+    kill -0 "$orphan_pid" 2>/dev/null || fail "$case_name" "killed another agent's node"
+    rm -f "$mac/owned"
+    mac_uninstall --keep-data || fail "$case_name" "exit $?: $(cat "$home/out.log")"
+    kill -0 "$orphan_pid" 2>/dev/null && fail "$case_name" "still running"
+    rm -f "$mac/orphan"
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    case_name="macOS: not being able to list processes is a failure"
+    before=$fails
+    new_mac_home
+    touch "$mac/pgrep-broken"
+    mac_uninstall --purge && fail "$case_name" "reported success"
+    rm -f "$mac/pgrep-broken"
+    mac_data || fail "$case_name" "purged data that may be in use"
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    # Whatever a failed case left running.
+    for pid in $(PATH="$mac/stubs:$PATH" pgrep -f "$mac/"); do
+        kill -KILL "$pid" 2>/dev/null
+    done
+fi
+
+# The same answers as command_lines_are_classified in mac_service/tests.rs.
+in_app="/Applications/Freenet.app/Contents/MacOS/freenet-bin"
+spaced="/Users/a/freenet apps/Freenet.app/Contents/MacOS/freenet-bin"
+while IFS='|' read -r want command; do
+    # shellcheck disable=SC2016
+    got=$(FREENET_UNINSTALL_SH_LIB=1 sh -c '. "$1"; mac_kind "$2"' _ "$UNINSTALL" "$command" 2>&1)
+    if [ "$got" = "$want" ]; then
+        pass "mac_kind: $command"
+    else
+        fail "mac_kind: $command" "got '$got', want '$want'"
+    fi
+done <<CASES
+app|$in_app
+app|$in_app -psn_0_12345
+app|$in_app -AppleLanguages ("en-US", fr)
+app|$in_app service run-wrapper
+node|$in_app network
+|$in_app update --quiet
+app|$spaced
+node|$spaced network
+app|freenet service run-wrapper
+node|freenet
+node|/usr/local/bin/freenet local
+node|freenet --ws-api-port 7600
+node|freenet --log-level debug network
+node|/usr/local/bin/freenet --log-level debug
+node|/Users/a/freenet apps/bin/freenet network
+node|/Users/a/freenet apps/freenet
+|/Users/a/freenet apps/bin/freenet service stop
+|vi /opt/freenet
+|freenet --version
+|freenet --config-dir /x/freenet service status
+|freenet service stop
+|freenet uninstall
+CASES
+
+# Links: only Freenet.app's own go, dangling or not.
+mkdir -p "$mac/bin"
+links_run() {
+    # shellcheck disable=SC2016
+    FREENET_UNINSTALL_SH_LIB=1 sh -c '. "$1"; remove_cli_links "$2"; echo "left:$links_left"' _ "$UNINSTALL" "$mac/bin" 2>&1
+}
+for link_case in \
+    "freenet|/Applications/Freenet.app/Contents/MacOS/freenet-bin|gone" \
+    "fdev|/Users/a/Freenet 2.app/Contents/MacOS/fdev|gone" \
+    "freenet|/opt/homebrew/bin/freenet-real|kept" \
+    "fdev|/Freenet.app/Other.app/Contents/MacOS/fdev|kept"; do
+    name=${link_case%%|*}
+    rest=${link_case#*|}
+    ln -sfn "${rest%|*}" "$mac/bin/$name"
+    links_run >/dev/null
+    if [ -L "$mac/bin/$name" ]; then got=kept; else got=gone; fi
+    if [ "$got" = "${rest##*|}" ]; then
+        pass "remove_cli_links: $link_case"
+    else
+        fail "remove_cli_links: $link_case" "$got"
+    fi
+    rm -f "$mac/bin/$name"
+done
+if [ "$(id -u)" -ne 0 ]; then
+    ln -s /Applications/Freenet.app/Contents/MacOS/freenet-bin "$mac/bin/freenet"
+    chmod 555 "$mac/bin"
+    got=$(links_run)
+    chmod 755 "$mac/bin"
+    if [ "$got" = "left: '$mac/bin/freenet'" ]; then
+        pass "remove_cli_links: reports a link it may not delete"
+    else
+        fail "remove_cli_links: reports a link it may not delete" "got: $got"
+    fi
+fi
+if grep -q '^    remove_cli_links /usr/local/bin$' "$UNINSTALL"; then
+    pass "main flow: remove_cli_links /usr/local/bin"
+else
+    fail "main flow: remove_cli_links /usr/local/bin" "not found in $UNINSTALL"
+fi
+rm -rf "$mac"
+
 # Note: the `FREENET_ALLOW_ROOT=1` escape hatch for the id==0 guard cannot
 # be tested without actually running as root (since we use /usr/bin/id by
 # absolute path, a PATH shim no longer spoofs the check). Its correctness

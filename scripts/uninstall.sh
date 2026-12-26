@@ -3,10 +3,12 @@
 # Usage: curl -fsSL https://freenet.org/uninstall.sh | sh
 #
 # Removes Freenet from the current user's install:
-#  - Stops and removes the user systemd service / launchd agent.
+#  - Stops and removes the user systemd service / launchd agent, and on macOS
+#    stops Freenet.app.
 #  - Deletes the freenet and fdev binaries from every known install
 #    location (install.sh default ~/.local/bin, cargo install default
-#    ~/.cargo/bin, and FREENET_INSTALL_DIR if set).
+#    ~/.cargo/bin, and FREENET_INSTALL_DIR if set), and on macOS the links
+#    Freenet.app put in /usr/local/bin.
 #  - Optionally purges data, config, cache, and logs.
 #
 # This script works even when the installed `freenet` binary is missing,
@@ -157,6 +159,286 @@ warn_openrc_service() {
          ${as_root} rc-service freenet stop; ${as_root} rc-update del freenet default; ${as_root} rm -f ${OPENRC_INIT} ${OPENRC_SUPERVISOR}"
 }
 
+# --- macOS helpers ---------------------------------------------------------
+#
+# Freenet.app opened from Finder is not a launchd job of ours, so unloading the
+# agents does not stop it. These follow
+# crates/core/src/bin/commands/service/mac_service.rs.
+
+MAC_AGENTS="org.freenet.node org.freenet.Freenet"
+
+# Print the arguments on one line.
+mac_join() {
+    printf '%s\n' "$*"
+}
+
+# Print this user's pids whose command line matches the ERE $1.
+mac_pgrep() {
+    mg_status=0
+    mg_found=$(pgrep -f -u "$(id -u)" "$1" 2>/dev/null) || mg_status=$?
+    # 1 means no match; anything else means we do not know.
+    [ "$mg_status" -le 1 ] || error "Could not list processes, so cannot tell whether Freenet is running."
+    [ -z "$mg_found" ] || printf '%s\n' "$mg_found"
+}
+
+# Print the name of the executable that pid $1 runs.
+mac_executable() {
+    me_comm=$(ps -ww -o comm= -p "$1" 2>/dev/null) || return 0
+    printf '%s\n' "${me_comm##*/}"
+}
+
+# Print what a freenet command line is: "app" for Freenet.app's menu bar
+# process, "node" for a node, nothing for a passing command.
+mac_kind() {
+    case "$1" in
+        *.app/Contents/MacOS/freenet-bin|*".app/Contents/MacOS/freenet-bin "*)
+            mac_args_kind 1 "${1#*.app/Contents/MacOS/freenet-bin}"
+            return 0
+            ;;
+    esac
+    # `ps` does not quote, and a directory can be named "freenet apps", so try
+    # every place where the path of the executable may end.
+    printf '%s\n' "$1" | awk '{
+        rest = $0
+        exe = ""
+        while (match(rest, (exe == "" ? "(^|/)" : "/") "freenet(-bin)?( |$)")) {
+            exe = exe substr(rest, 1, RSTART + RLENGTH - 1)
+            rest = substr(rest, RSTART + RLENGTH)
+            path = exe
+            sub(/ $/, "", path)
+            if (path ~ /^(\/|\.\/|\.\.\/)/ || path !~ / /) print rest
+        }
+    }' | while IFS= read -r mk_args; do
+        mk_found=$(mac_args_kind 0 "$mk_args")
+        if [ -n "$mk_found" ]; then
+            printf '%s\n' "$mk_found"
+            break
+        fi
+    done
+}
+
+# mac_kind for the arguments $2; $1 is 1 if the executable is Freenet.app's. The
+# parentheses keep `set -f` in here.
+mac_args_kind() (
+    set -f
+    args=${2# }
+    case "$args" in
+        "")
+            # LaunchServices starts the app with no arguments; anywhere else a
+            # bare `freenet` runs a node.
+            if [ "$1" = "1" ]; then echo app; else echo node; fi
+            exit 0
+            ;;
+        "service run-wrapper"*) echo app; exit 0 ;;
+        network|"network "*|local|"local "*) echo node; exit 0 ;;
+        -*) ;;
+        *) exit 0 ;;
+    esac
+    # Options first. With no subcommand they run a node.
+    for token in $args; do
+        case "$token" in
+            network|local) echo node; exit 0 ;;
+            service|update|uninstall|open|secrets|verify-release|build-info) exit 0 ;;
+            set-telemetry-preference|help|--help|-h|--version|-V) exit 0 ;;
+        esac
+    done
+    case "$1:$args" in
+        1:-psn_*|1:-Apple*|1:-NS*) echo app ;; # added by macOS
+        *) echo node ;;
+    esac
+)
+
+# Print the pids of this user's Freenet processes of kind $1. An editor or
+# `tail` naming the binary is not one.
+mac_pids() {
+    mp_found=$(mac_pgrep '(^|/)freenet(-bin)?($|[[:space:]])') || exit 1
+    for mp_pid in $mp_found; do
+        case "$(mac_executable "$mp_pid")" in
+            freenet|freenet-bin) ;;
+            *) continue ;;
+        esac
+        mp_command=$(ps -ww -o command= -p "$mp_pid" 2>/dev/null) || continue
+        if [ "$(mac_kind "$mp_command")" = "$1" ]; then printf '%s\n' "$mp_pid"; fi
+    done
+}
+
+# Nodes that are not a separate instance with its own port or directories.
+mac_default_nodes() {
+    mn_pids=$(mac_pids node) || exit 1
+    for mn_pid in $mn_pids; do
+        mn_command=$(ps -ww -o command= -p "$mn_pid" 2>/dev/null) || continue
+        printf '%s\n' "$mn_command" | grep -Eq -- ' --(ws-api-port|config-dir|data-dir)([= ]|$)' ||
+            printf '%s\n' "$mn_pid"
+    done
+}
+
+# The script that replaces Freenet.app during an update and reopens it.
+mac_updaters() {
+    mu_pids=$(mac_pgrep '/macos-bundle-updater\.sh ') || exit 1
+    for mu_pid in $mu_pids; do
+        if [ "$(mac_executable "$mu_pid")" = "bash" ]; then printf '%s\n' "$mu_pid"; fi
+    done
+}
+
+# When pid $1 started, as one word; empty if it is gone.
+mac_started() {
+    LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' '_'
+}
+
+# SIGTERM the pids after $1, wait up to $1 seconds, then SIGKILL those that are
+# still the same process.
+mac_terminate() {
+    mt_wait=$1
+    shift
+    mt_targets=""
+    for mt_pid in "$@"; do
+        mt_started=$(mac_started "$mt_pid")
+        [ -n "$mt_started" ] || continue
+        kill -TERM "$mt_pid" 2>/dev/null || true
+        mt_targets="${mt_targets} ${mt_pid}=${mt_started}"
+    done
+    while :; do
+        mt_alive=""
+        for mt_target in $mt_targets; do
+            if [ "$(mac_started "${mt_target%%=*}")" = "${mt_target#*=}" ]; then
+                mt_alive="${mt_alive} ${mt_target%%=*}"
+            fi
+        done
+        [ -n "$mt_alive" ] || return 0
+        [ "$mt_wait" -gt 0 ] || break
+        sleep 1
+        mt_wait=$((mt_wait - 1))
+    done
+    # shellcheck disable=SC2086  # one argument per pid
+    kill -KILL $mt_alive 2>/dev/null || true
+    sleep 1
+}
+
+# True if launchd has the agent labelled $1 loaded.
+mac_agent_loaded() {
+    launchctl print "gui/$(id -u)/$1" >/dev/null 2>&1
+}
+
+# Unload both agents, by label in case the plist is already gone, and remove
+# their plists. Sets removed_service if there was one.
+remove_mac_agents() {
+    for ra_label in $MAC_AGENTS; do
+        ra_plist="${HOME}/Library/LaunchAgents/${ra_label}.plist"
+        if mac_agent_loaded "$ra_label"; then
+            info "Stopping the launchd agent ${ra_label}..."
+            launchctl bootout "gui/$(id -u)/${ra_label}" >/dev/null 2>&1 || true
+            removed_service="launchd"
+        elif [ -f "$ra_plist" ]; then
+            # Perhaps loaded outside the GUI session, or by an older macOS.
+            launchctl unload "$ra_plist" >/dev/null 2>&1 || true
+        fi
+        if [ -f "$ra_plist" ]; then
+            rm -f "$ra_plist"
+            info "Removed ${ra_plist}"
+            removed_service="launchd"
+        fi
+    done
+    # bootout can return while the node is still shutting down.
+    ra_wait=30
+    while [ "$ra_wait" -gt 0 ]; do
+        ra_left=""
+        for ra_label in $MAC_AGENTS; do
+            if mac_agent_loaded "$ra_label"; then ra_left=1; fi
+        done
+        [ -n "$ra_left" ] || return 0
+        sleep 1
+        ra_wait=$((ra_wait - 1))
+    done
+}
+
+# Stop Freenet.app and orphaned nodes. Sets removed_service if it stopped any,
+# and fails if a node is still running afterwards.
+stop_mac_processes() {
+    for sm_round in 1 2 3; do
+        sm_apps=$(mac_pids app) || exit 1
+        if [ -n "$sm_apps" ]; then
+            info "Stopping Freenet.app..."
+            # shellcheck disable=SC2086  # one argument per pid
+            mac_terminate 25 $sm_apps
+            removed_service="Freenet.app"
+        fi
+        sm_updaters=$(mac_updaters) || exit 1
+        [ -n "$sm_updaters" ] || break
+        # An update replaces the app and reopens it. Killing it could leave no
+        # app; let it finish and stop what it opened.
+        info "Waiting for an update to finish (round ${sm_round})..."
+        sm_left=60
+        while [ "$sm_left" -gt 0 ] && [ -n "$(mac_updaters)" ]; do
+            sleep 1
+            sm_left=$((sm_left - 1))
+        done
+        sleep 2
+    done
+
+    # Nodes left behind by something that no longer runs. One that launchd
+    # itself runs is another agent's, so without launchd's list stop none.
+    sm_nodes=$(mac_default_nodes) || exit 1
+    sm_jobs=$(launchctl list 2>/dev/null) || sm_jobs=""
+    case "$sm_jobs" in
+        PID*) ;;
+        *) sm_nodes="" ;;
+    esac
+    for sm_pid in $sm_nodes; do
+        [ "$(ps -o ppid= -p "$sm_pid" 2>/dev/null | tr -d ' ')" = "1" ] || continue
+        if printf '%s\n' "$sm_jobs" | awk '{ print $1 }' | grep -qx "$sm_pid"; then continue; fi
+        info "Stopping the Freenet node with pid ${sm_pid}..."
+        mac_terminate 45 "$sm_pid"
+        removed_service="${removed_service:-node}"
+    done
+
+    sm_nodes=$(mac_default_nodes) || exit 1
+    sm_apps=$(mac_pids app) || exit 1
+    # shellcheck disable=SC2086  # one argument per pid
+    sm_all=$(mac_join $sm_apps $sm_nodes)
+    [ -z "$sm_all" ] || error "Freenet is still running (pid ${sm_all}).
+Stop it with \`kill ${sm_all}\`, then run this again. Its programs and data were not removed."
+    # Either of these could start Freenet again.
+    sm_updaters=$(mac_updaters) || exit 1
+    [ -z "$sm_updaters" ] || error "An update of Freenet.app is still being installed. Wait a minute, then run this again."
+    for sm_label in $MAC_AGENTS; do
+        if mac_agent_loaded "$sm_label"; then
+            error "launchd did not unload the Freenet agent.
+Run \`launchctl bootout gui/$(id -u)/${sm_label}\` to see why, then run this again."
+        fi
+    done
+}
+
+# True if $1 is a link Freenet.app made to its own $2. The app may be gone.
+is_app_cli_link() {
+    [ -L "$1" ] || return 1
+    il_target=$(readlink "$1") || return 1
+    case "$il_target" in
+        */Contents/MacOS/"$2") ;;
+        *) return 1 ;;
+    esac
+    il_bundle=${il_target%/Contents/MacOS/*}
+    case "${il_bundle##*/}" in
+        Freenet*.app) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Remove Freenet.app's links from the directory $1. Sets links_left to the ones
+# that need an administrator, quoted for a shell.
+remove_cli_links() {
+    links_left=""
+    for rl_pair in freenet:freenet-bin fdev:fdev; do
+        rl_link="$1/${rl_pair%%:*}"
+        is_app_cli_link "$rl_link" "${rl_pair#*:}" || continue
+        if rm -f "$rl_link" 2>/dev/null; then
+            info "Removed ${rl_link}"
+            removed_binaries="1"
+        else
+            links_left="${links_left} '${rl_link}'"
+        fi
+    done
+}
+
 # scripts/test-uninstall-sh.sh sources this file with
 # FREENET_UNINSTALL_SH_LIB=1 to unit-test the helpers above; stop here
 # without touching anything.
@@ -219,7 +501,8 @@ user systemd service / launchd agent, deletes the freenet and fdev
 binaries from every known install location (install.sh default
 ~/.local/bin, cargo install default ~/.cargo/bin, and
 FREENET_INSTALL_DIR if set), and optionally purges data, config,
-cache, and logs.
+cache, and logs. On macOS it also stops Freenet.app and removes the
+links the app put in /usr/local/bin.
 
 Options:
   --purge         Also delete data, config, cache, and logs
@@ -307,24 +590,10 @@ if [ "$OS" = "linux" ]; then
         warn_openrc_service
     fi
 elif [ "$OS" = "macos" ]; then
-    # Legacy install.sh / `freenet service install` plist (pre-DMG):
-    LEGACY_PLIST="${HOME}/Library/LaunchAgents/org.freenet.node.plist"
-    # DMG-installed Freenet.app's Launch-at-Login plist:
-    DMG_PLIST="${HOME}/Library/LaunchAgents/org.freenet.Freenet.plist"
-    UID_VALUE="$(id -u 2>/dev/null || echo 501)"
-    for PLIST in "$LEGACY_PLIST" "$DMG_PLIST"; do
-        if [ -f "$PLIST" ]; then
-            info "Unloading launchd agent at $PLIST"
-            # Try modern bootout first (macOS 11+), fall back to legacy
-            # unload for older systems. Either may fail non-fatally if
-            # the agent was never actually loaded in this session.
-            launchctl bootout "gui/${UID_VALUE}" "$PLIST" >/dev/null 2>&1 || \
-                launchctl unload "$PLIST" >/dev/null 2>&1 || true
-            rm -f "$PLIST"
-            info "Removed ${PLIST}"
-            removed_service="launchd"
-        fi
-    done
+    # org.freenet.node is install.sh's and `freenet service install`'s agent,
+    # org.freenet.Freenet is Freenet.app's Launch at Login.
+    remove_mac_agents
+    stop_mac_processes
 fi
 
 # --- Step 1b: remove the freenet:// link handler (Linux) -------------------
@@ -421,6 +690,11 @@ for dir in $install_dirs; do
     done
 done
 
+links_left=""
+if [ "$OS" = "macos" ]; then
+    remove_cli_links /usr/local/bin
+fi
+
 # --- Step 3: decide whether to purge data ---------------------------------
 
 should_purge() {
@@ -445,7 +719,19 @@ should_purge() {
     esac
 }
 
+removed_data="0"
 if should_purge; then
+    if [ "$OS" = "macos" ]; then
+        # Even one with its own --data-dir: its config, logs and cache can still
+        # be in the directories removed below.
+        data_nodes=$(mac_pids node) || exit 1
+        data_apps=$(mac_pids app) || exit 1
+        data_updaters=$(mac_updaters) || exit 1
+        # shellcheck disable=SC2086  # one argument per pid
+        data_users=$(mac_join $data_nodes $data_apps $data_updaters)
+        [ -z "$data_users" ] || error "Freenet may be using the data (pid ${data_users}), so it was not removed.
+Stop it, then run this again."
+    fi
     info "Removing data, config, cache, and logs..."
     if [ "$OS" = "linux" ]; then
         # The `directories` crate lowercases the application name on Linux
@@ -468,13 +754,31 @@ if should_purge; then
             "${HOME}/Library/Logs/freenet"
     fi
     success "Data removed."
+    removed_data="1"
 else
     info "Keeping data directories. You can remove them later manually."
 fi
 
 # --- Summary --------------------------------------------------------------
 
-if [ -z "$removed_service" ] && [ "$removed_binaries" = "0" ] && [ "$removed_handler" = "0" ]; then
+left_to_do="0"
+if [ -n "$links_left" ]; then
+    left_to_do="1"
+    warn "Freenet.app's command-line links need your password to remove. Run:
+         sudo rm${links_left}"
+fi
+if [ "$OS" = "macos" ]; then
+    for app in /Applications/Freenet.app "${HOME}/Applications/Freenet.app"; do
+        if [ -d "$app" ]; then
+            left_to_do="1"
+            info "To finish, move ${app} to the Trash."
+        fi
+    done
+fi
+
+if [ "$left_to_do" = "1" ]; then
+    info "Almost done: follow the steps above to finish removing Freenet."
+elif [ -z "$removed_service" ] && [ "$removed_binaries$removed_handler$removed_data" = "000" ]; then
     info "Nothing to uninstall - Freenet does not appear to be installed for this user."
 else
     success "Freenet uninstalled."

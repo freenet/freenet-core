@@ -20,6 +20,7 @@
 //! - `linux` – Linux/systemd service management
 //! - `runit` – Linux/runit service management (Void Linux and others)
 //! - `openrc` – Linux/OpenRC service management (Alpine, Gentoo and others)
+//! - `mac_service` – macOS: find and stop every running Freenet, app or agent
 //! - `macos` – macOS/launchd service management
 //! - `windows` – Windows registry/task service management
 
@@ -28,6 +29,8 @@ mod disable_marker;
 mod launch_at_login;
 mod linux;
 mod log_utils;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod mac_service;
 mod macos;
 #[cfg(target_os = "linux")]
 mod openrc;
@@ -199,6 +202,21 @@ impl ServiceCommand {
         named_config_dir: Option<PathBuf>,
         build_config_dirs: impl FnOnce() -> Result<Arc<ConfigPaths>>,
     ) -> Result<()> {
+        // Before anything below touches the user's config directory as root.
+        #[cfg(target_os = "macos")]
+        if matches!(
+            self,
+            ServiceCommand::Uninstall { .. }
+                | ServiceCommand::Status { .. }
+                | ServiceCommand::Start { .. }
+                | ServiceCommand::Stop { .. }
+                | ServiceCommand::Restart { .. }
+                | ServiceCommand::Disable { .. }
+                | ServiceCommand::Enable { .. }
+                | ServiceCommand::Doctor { .. }
+        ) {
+            macos::refuse_root()?;
+        }
         let system_marker = self.system_marker_site(named_config_dir.as_deref());
         // Not for the system service: root's own directories have no part in
         // it, and building them would create them.
@@ -708,7 +726,11 @@ pub(crate) use linux::{
 use linux::{host_unit_memory_max, unit_memory_max};
 
 #[cfg(target_os = "macos")]
+pub(crate) use cli_symlinks::{is_app_cli_link, remove_installed_cli_symlinks};
+#[cfg(target_os = "macos")]
 pub use macos::generate_wrapper_script;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::installed_app;
 #[cfg(target_os = "macos")]
 pub use macos::stop_and_remove_service;
 
@@ -716,10 +738,10 @@ pub use macos::stop_and_remove_service;
 #[cfg(target_os = "macos")]
 pub(crate) use launch_at_login::{
     ToggleLaunchAtLoginOutcome, disable_launch_at_login, enable_launch_at_login,
-    is_launch_at_login_enabled, macos_app_bundle_path, toggle_launch_at_login_outcome,
+    is_launch_at_login_enabled, toggle_launch_at_login_outcome,
 };
-// For freenet.rs, which has to run on every platform.
-pub(crate) use launch_at_login::is_macos_app_launch;
+// For freenet.rs and uninstall.rs, which have to run on every platform.
+pub(crate) use launch_at_login::{is_macos_app_launch, macos_app_bundle_path};
 
 // Re-exports for update.rs (macOS plist generation).
 #[cfg(target_os = "macos")]
@@ -6310,7 +6332,7 @@ echo "RC=$?"
     }
 
     /// Regression test for the #4290 bug *site* (not just the leaf helper):
-    /// `stop_and_remove_service` must clean up the wrapper artifacts even when
+    /// `remove_service_files_at` must clean up the wrapper artifacts even when
     /// the launchd plist is already gone. The original bug was a missing call
     /// at the uninstall edge; a follow-up review found the cleanup was placed
     /// AFTER an early `return Ok(false)` taken when the plist is absent, so a
@@ -6340,7 +6362,7 @@ echo "RC=$?"
         let plist_path = home.join("Library/LaunchAgents/org.freenet.node.plist");
         assert!(!plist_path.exists(), "plist must be absent for this case");
 
-        let found = stop_and_remove_service_at(home).expect("uninstall should succeed");
+        let found = remove_service_files_at(home).expect("uninstall should succeed");
 
         assert!(
             !found,
