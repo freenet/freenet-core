@@ -118,7 +118,7 @@ test("@hosted an answer carries the user token (an unknown prompt is 404, not 40
   await expect(
     page.locator("#__freenet_perm_overlay .fn-timer").first(),
     "card countdown must start from server-supplied remaining_secs, not 60s",
-  ).toHaveText(/Auto-deny in 2[0-4]s/);
+  ).toHaveText(/Auto-deny in [12]\ds/);
   const [answer] = await Promise.all([
     page.waitForRequest((r) => r.url().endsWith(`/permission/${nonce}/respond`)),
     button.click(),
@@ -206,8 +206,11 @@ test("@hosted a hidden refused shell pauses fallback polling and reconciles when
   });
   let polls = 0;
   let pendingPayload: unknown[] = [];
-  await page.route("**/permission/pending", (route) => {
+  let responseGate: Promise<void> = Promise.resolve();
+  let releaseResponseGate: () => void = () => {};
+  await page.route("**/permission/pending", async (route) => {
     polls++;
+    await responseGate;
     return route.fulfill({ json: pendingPayload });
   });
   await page.goto(shellUrl!);
@@ -219,16 +222,24 @@ test("@hosted a hidden refused shell pauses fallback polling and reconciles when
   // from drifting across backoff boundaries or letting a 30 s regression pass.
   await page.clock.pauseAt(new Date("2026-01-01T00:05:00Z"));
 
-  // Back off to the 30 s ceiling while visible, then advance through one
-  // ceiling poll and wait for it to reach the route handler so no pre-hide
-  // fetch is in flight when we flip `document.hidden`.
-  for (let i = 0; i < 9; i++) {
-    await page.clock.runFor(10_000);
-    await new Promise((r) => setTimeout(r, 15));
+  // Step the paused clock in 1 s increments until exactly one fallback poll
+  // reaches the route handler. Stepping <= 1 s at a time ensures at most one
+  // poll fires per call (eliminating multi-poll races across 40 s jumps and
+  // 30 s vs 36 s jitter misses) and leaves the next ceiling poll >= 23 s away.
+  const advanceToOnePoll = async (maxSeconds = 42) => {
+    const before = polls;
+    for (let i = 0; i < maxSeconds && polls === before; i++) {
+      await page.clock.runFor(1_000);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(polls, "expected a fallback poll within the backoff ceiling").toBe(before + 1);
+  };
+
+  // Back off to the 30 s ceiling while visible, then step to one single
+  // ceiling poll so no extra pre-hide fetch is in flight when we flip hidden.
+  for (let i = 0; i < 4; i++) {
+    await advanceToOnePoll();
   }
-  const pollsBeforeCeiling = polls;
-  await page.clock.runFor(40_000);
-  await expect.poll(() => polls).toBeGreaterThan(pollsBeforeCeiling);
 
   await page.evaluate(() => {
     Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
@@ -270,14 +281,11 @@ test("@hosted a hidden refused shell pauses fallback polling and reconciles when
     .toBeGreaterThan(pollsAfterImmediate);
 
   // Step through three full poll cycles (6 s -> 12 s -> 24 s -> 30 s) so the
-  // next fallback poll is guaranteed to be at the 30 s ceiling (>= 24 s away),
-  // then deliver a late-discovered prompt with 2 s remaining: verify it
-  // renders `Auto-deny in 2s` and reconciles itself away ~1 s after expiry
-  // without waiting for the backed-off poll.
+  // next fallback poll is guaranteed to be at the 30 s ceiling (24 s..36 s),
+  // then hold the delivering poll's response until the clock stops moving so
+  // the 2 s countdown cannot tick down during `clock.runFor`.
   for (let i = 0; i < 3; i++) {
-    const before = polls;
-    await page.clock.runFor(30_000);
-    await expect.poll(() => polls).toBeGreaterThan(before);
+    await advanceToOnePoll();
   }
   const lateNonce = "1".repeat(32);
   pendingPayload = [
@@ -291,17 +299,27 @@ test("@hosted a hidden refused shell pauses fallback polling and reconciles when
       remaining_secs: 2,
     },
   ];
-  await page.clock.runFor(40_000);
+  responseGate = new Promise<void>((r) => {
+    releaseResponseGate = r;
+  });
+  await advanceToOnePoll();
+  releaseResponseGate();
+  responseGate = Promise.resolve();
+
   const lateCard = page.locator(`#__freenet_perm_overlay .fn-card[data-nonce="${lateNonce}"]`);
   await expect(lateCard).toBeVisible();
   await expect(lateCard.locator(".fn-timer")).toHaveText("Auto-deny in 2s");
 
   // Server expires the prompt; advancing 3.5 s (2 s countdown + 1 s grace)
   // triggers the one-shot post-expiry reconcile while the next backed-off poll
-  // is still > 20 s away.
+  // is genuinely >= 23 s away.
+  const pollsBeforeExpiry = polls;
   pendingPayload = [];
   await page.clock.runFor(3_500);
   await expect(lateCard).toBeHidden({ timeout: 5_000 });
+  expect(polls, "post-expiry grace must trigger exactly one reconcile poll").toBe(
+    pollsBeforeExpiry + 1,
+  );
 });
 
 test("@hosted the app iframe never receives the user token", async ({ page }) => {

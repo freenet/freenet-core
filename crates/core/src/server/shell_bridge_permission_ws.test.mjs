@@ -1102,7 +1102,7 @@ function check(name, cond) {
   const reconcileSrc = extractFrom(
     'perm-reconcile:BEGIN',
     'perm-reconcile:END',
-    'var lastAppliedReconcileIssuedAt',
+    'var reconcileSeq',
   );
   const removalMemorySrc = extractFrom(
     'perm-removal-memory:BEGIN',
@@ -1546,19 +1546,96 @@ function check(name, cond) {
     const drain = async () => {
       for (let i = 0; i < 6; i++) await Promise.resolve();
     };
-    // F1 issued at t=1000 sees prompt X; F2 issued at t=1050 (e.g. on
-    // visibilitychange) lands first with []. When stale F1 lands afterward,
-    // X must NOT be resurrected.
+    // F1 and F2 issued at the SAME permNow() tick (coarse browser timer tie):
+    // F2 lands first with []. When stale F1 lands afterward, X must NOT be
+    // resurrected even though both carry identical issuedAt timestamps.
     reconcile();
-    clock.t = 1050;
     reconcile();
     releases[1]([]);
     await drain();
-    releases[0]([{ nonce: 'ghost-hidden' }]);
+    releases[0]([{ nonce: 'ghost-same-tick' }]);
+    await drain();
+    check(
+      'same-tick stale out-of-order /permission/pending response does not resurrect prompt',
+      !overlayCards['ghost-same-tick'],
+    );
+
+    // Separate clock tick: F3 issued at t=1000, F4 at t=1050 lands first with [].
+    reconcile();
+    clock.t = 1050;
+    reconcile();
+    releases[3]([]);
+    await drain();
+    releases[2]([{ nonce: 'ghost-hidden' }]);
     await drain();
     check(
       'stale out-of-order /permission/pending response does not resurrect expired prompt',
       !overlayCards['ghost-hidden'],
+    );
+
+    // Failed newer fetch (non-array body) must NOT advance the sequence floor
+    // and suppress an older valid snapshot.
+    const nextIdx = releases.length;
+    reconcile();
+    clock.t = 1100;
+    reconcile();
+    releases[nextIdx + 1]({ error: 'busy' });
+    await drain();
+    releases[nextIdx]([{ nonce: 'valid-after-non-array' }]);
+    await drain();
+    check(
+      'newer non-array response does not suppress older valid snapshot',
+      Boolean(overlayCards['valid-after-non-array']),
+    );
+  }
+
+  // 7p. Newer rejected fetch must not advance the sequence floor and suppress
+  //     an older valid snapshot.
+  {
+    const clock = { t: 2000 };
+    const permNow = () => clock.t;
+    const overlayCards = {};
+    const ctl = { clock };
+    const handlers = [];
+    const fetchStub = () =>
+      new Promise((res, rej) => {
+        handlers.push({
+          resolve: (payload) => res({ json: () => Promise.resolve(payload) }),
+          reject: (err) => rej(err),
+        });
+      });
+    const showCard = (nonce, card) => {
+      card._fnShownAt = permNow();
+      overlayCards[nonce] = card;
+    };
+    const createCard = (p) => ({ nonce: p.nonce });
+    const hideCard = (nonce) => {
+      delete overlayCards[nonce];
+    };
+    const reconcile = makeReconcile(
+      permNow,
+      fetchStub,
+      overlayCards,
+      showCard,
+      createCard,
+      hideCard,
+      ctl,
+      permAuthHeaders,
+      null,
+    );
+    const drain = async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+    };
+    reconcile();
+    clock.t = 2050;
+    reconcile();
+    handlers[1].reject(new Error('network blip'));
+    await drain();
+    handlers[0].resolve([{ nonce: 'valid-after-reject' }]);
+    await drain();
+    check(
+      'newer rejected fetch does not suppress older valid snapshot',
+      Boolean(overlayCards['valid-after-reject']),
     );
   }
 
@@ -1618,7 +1695,7 @@ function check(name, cond) {
   const reconcileSrc = extractFrom(
     'perm-reconcile:BEGIN',
     'perm-reconcile:END',
-    'var lastAppliedReconcileIssuedAt',
+    'var reconcileSeq',
   );
   const removalMemorySrc = extractFrom(
     'perm-removal-memory:BEGIN',
@@ -1732,9 +1809,15 @@ function check(name, cond) {
     'perm-hide-card:END',
     'function hideCard(',
   );
+  const createCardStart = src.indexOf('function createCard(');
+  const createCardEnd = src.indexOf('function showCard(', createCardStart);
+  const createCardBody =
+    createCardStart >= 0 && createCardEnd > createCardStart
+      ? src.slice(createCardStart, createCardEnd)
+      : '';
   check(
     'createCard delegates countdown wiring to attachCardCountdown',
-    src.includes('attachCardCountdown(card, p.nonce, p);'),
+    createCardBody.includes('attachCardCountdown(card, p.nonce, p);'),
   );
 
   function buildCountdownEnv(opts = {}) {

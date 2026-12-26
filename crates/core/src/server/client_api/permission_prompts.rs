@@ -3133,11 +3133,21 @@ mod tests {
             "dkey-bootstrap",
             webapp_caller("cid-bootstrap"),
         );
-        // Backdate created_at by 20s so the replay path proves it copies
+        // Backdate created_at by 20s (or wait 1.1s on fresh VMs with <20s
+        // monotonic uptime) so the replay path proves it copies
         // `entry.value().created_at` instead of stamping `Instant::now()`.
-        pending.get_mut(&nonce).unwrap().created_at = tokio::time::Instant::now()
-            .checked_sub(std::time::Duration::from_secs(20))
-            .expect("system monotonic uptime > 20s");
+        let now = tokio::time::Instant::now();
+        let created_at = match now.checked_sub(std::time::Duration::from_secs(20)) {
+            Some(t) => {
+                pending.get_mut(&nonce).unwrap().created_at = t;
+                t
+            }
+            None => {
+                tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+                pending.get(&nonce).unwrap().created_at
+            }
+        };
+        let upper_bound = crate::contract::user_input::remaining_secs_from(created_at);
 
         let mut body = open_sse_with_origin(Some("http://localhost:7509")).await;
 
@@ -3155,6 +3165,7 @@ mod tests {
                 break;
             }
         }
+        let lower_bound = crate::contract::user_input::remaining_secs_from(created_at);
         // Cleanup runs even if the assertion below fails so a panicking test
         // does not pollute the shared global registry for siblings.
         let _cleanup = cleanup_on_drop(pending.clone(), nonce.clone());
@@ -3170,8 +3181,8 @@ mod tests {
             .as_u64()
             .expect("replayed SSE prompt must include remaining_secs");
         assert!(
-            (35..=41).contains(&rem),
-            "replayed SSE prompt must preserve aged created_at (expected ~40s remaining, got {rem})"
+            upper_bound < 60 && (lower_bound..=upper_bound).contains(&rem),
+            "replayed SSE prompt must preserve aged created_at (expected {lower_bound}..={upper_bound}, got {rem})"
         );
     }
 
@@ -4938,11 +4949,21 @@ mod tests {
             "dkey-ws-replay",
             webapp_caller("cid-ws-replay"),
         );
-        // Backdate created_at by 20s so the WS replay path proves it copies
+        // Backdate created_at by 20s (or wait 1.1s on fresh VMs with <20s
+        // monotonic uptime) so the WS replay path proves it copies
         // `entry.value().created_at` instead of stamping `Instant::now()`.
-        pending.get_mut(&nonce).unwrap().created_at = tokio::time::Instant::now()
-            .checked_sub(std::time::Duration::from_secs(20))
-            .expect("system monotonic uptime > 20s");
+        let now = tokio::time::Instant::now();
+        let created_at = match now.checked_sub(std::time::Duration::from_secs(20)) {
+            Some(t) => {
+                pending.get_mut(&nonce).unwrap().created_at = t;
+                t
+            }
+            None => {
+                tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+                pending.get(&nonce).unwrap().created_at
+            }
+        };
+        let upper_bound = crate::contract::user_input::remaining_secs_from(created_at);
         let addr = spawn_ws_server(ws_test_app(pending, Some(loopback_peer()))).await;
         let mut sock = try_ws_connect(addr, Some(&same_origin(addr)))
             .await
@@ -4955,13 +4976,14 @@ mod tests {
         )
         .await
         .expect("already-pending prompt must be replayed to a fresh subscriber");
+        let lower_bound = crate::contract::user_input::remaining_secs_from(created_at);
         assert_eq!(replayed["data"]["message"], "pre-existing");
         let rem = replayed["data"]["remaining_secs"]
             .as_u64()
             .expect("replayed WS prompt must include remaining_secs");
         assert!(
-            (35..=41).contains(&rem),
-            "replayed WS prompt must preserve aged created_at (expected ~40s remaining, got {rem})"
+            upper_bound < 60 && (lower_bound..=upper_bound).contains(&rem),
+            "replayed WS prompt must preserve aged created_at (expected {lower_bound}..={upper_bound}, got {rem})"
         );
     }
 

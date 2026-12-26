@@ -2887,7 +2887,10 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   // a pushed channel eliminates both the polling-floor latency and the
   // visibility race. It was Server-Sent Events until #5213, when per-tab SSE
   // turned out to exhaust the browser's per-origin HTTP connection budget --
-  // see the full explanation at `openPermSocket` below.
+  // see the full explanation at `openPermSocket` below. When the socket is
+  // unavailable, fallback polling backs off and pauses while `document.hidden`
+  // is true, reconciling immediately on `visibilitychange` (pushed socket
+  // events are never gated on visibility).
   // perm-overlay-flow:BEGIN — the delegate permission-prompt overlay and its
   // event channel. #3836 requires that NOTHING in this whole region
   // constructs a browser Notification: delegate permission prompts must render
@@ -3065,8 +3068,8 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
 
   function attachCardCountdown(card, nonce, p) {
     // Countdown anchored to a monotonic deadline (`permNow() + remaining*1000`)
-    // rather than decrementing per tick, so browser timer throttling in a
-    // hidden tab or across host sleep does not leave an existing card
+    // rather than decrementing per tick, so browser timer throttling (such as
+    // in a hidden tab) does not leave an existing card
     // overstating the time left. The real timeout lives server-side; on the
     // WebSocket path `prompt_removed` dismisses the card immediately on expiry,
     // while on backed-off fallback polling we schedule a single reconcile 1s
@@ -3469,15 +3472,21 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   // perm-reconcile:BEGIN
   // Extracted verbatim by shell_bridge_permission_ws.test.mjs, which runs it
   // against injected `fetch` / `permNow` / card helpers. Keep the markers.
-  // Issued-at timestamp of the newest /permission/pending snapshot already
-  // applied. If an older in-flight fetch (for example, started just before a
-  // tab hid) lands after a newer reconcile (on visibilitychange) has already
-  // applied, discard the stale snapshot so it cannot resurrect a prompt that
-  // expired while hidden without ever being rendered on this tab.
-  var lastAppliedReconcileIssuedAt = -1;
+  // Monotonic sequence numbers for /permission/pending reconciles. Ordering
+  // snapshots by an integer counter (rather than permNow() timestamps) avoids
+  // same-tick ties under coarse browser timers and backward Date.now() steps.
+  // If an older in-flight fetch (for example, started just before a tab hid)
+  // lands after a newer reconcile (on visibilitychange) has already applied,
+  // discard the stale snapshot so it cannot resurrect a prompt that expired
+  // while hidden without ever being rendered on this tab. Only valid array
+  // responses advance `lastAppliedReconcileSeq`, so a failed newer fetch cannot
+  // suppress an older valid snapshot.
+  var reconcileSeq = 0;
+  var lastAppliedReconcileSeq = 0;
 
   function reconcileFromPending() {
     var issuedAt = permNow();
+    var seq = ++reconcileSeq;
     var pending;
     try {
       pending = fetch('/permission/pending', {
@@ -3498,8 +3507,8 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       })
       .then(function (prompts) {
         if (!Array.isArray(prompts)) return;
-        if (issuedAt < lastAppliedReconcileIssuedAt) return;
-        lastAppliedReconcileIssuedAt = issuedAt;
+        if (seq < lastAppliedReconcileSeq) return;
+        lastAppliedReconcileSeq = seq;
         var seen = Object.create(null);
         // The ADD pass needs the mirror of the hide pass's causal check. A
         // stale snapshot can otherwise RESURRECT a prompt that was answered
