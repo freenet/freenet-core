@@ -3559,6 +3559,28 @@ impl HostingManager {
             .unwrap_or_default()
     }
 
+    /// Lease-valid downstream subscriber peer keys across any hosted/subscribed
+    /// contract matching `instance_id` (see [`Self::downstream_subscriber_peers`]).
+    pub(crate) fn downstream_subscriber_peers_by_id(
+        &self,
+        instance_id: &ContractInstanceId,
+    ) -> Vec<PeerKey> {
+        let now = self.time_source.now();
+        let mut peers = Vec::new();
+        for entry in self.downstream_subscribers.iter() {
+            if entry.key().id() == instance_id {
+                for (peer, last_renewed) in entry.value().iter() {
+                    if now.duration_since(*last_renewed) < SUBSCRIPTION_LEASE_DURATION
+                        && !peers.contains(peer)
+                    {
+                        peers.push(peer.clone());
+                    }
+                }
+            }
+        }
+        peers
+    }
+
     /// Whether something still depends on this node hosting `contract` — a
     /// live local client subscription or a downstream peer subscriber. Used
     /// to gate hosting-cache eviction reclamation: a contract that is in

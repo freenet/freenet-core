@@ -496,6 +496,58 @@ pub fn make_test_contract_with_params(code_bytes: &[u8], params: Vec<u8>) -> Con
     )))
 }
 
+/// Find a synthetic socket address `[first_octet, a, b, 1]:port` whose
+/// `Location::from_address` distance to `contract` satisfies `pred`.
+pub(crate) fn pick_addr_with_dist(
+    contract: crate::ring::Location,
+    first_octet: u8,
+    port: u16,
+    pred: impl Fn(f64) -> bool,
+) -> SocketAddr {
+    (1..=250u8)
+        .flat_map(|a| (1..=250u8).map(move |b| SocketAddr::from(([first_octet, a, b, 1], port))))
+        .find(|addr| {
+            pred(
+                crate::ring::Location::from_address(addr)
+                    .distance(contract)
+                    .as_f64(),
+            )
+        })
+        .expect("address satisfying distance predicate")
+}
+
+/// Warm `ring.router` past its 50-event gate so `farther` is ranked ahead of
+/// every peer in `losers` for `op_type` when keyward descent is absent.
+pub(crate) fn warm_router_to_prefer_farther_peer(
+    ring: &crate::ring::Ring,
+    contract: crate::ring::Location,
+    farther: &crate::ring::PeerKeyLocation,
+    losers: &[&crate::ring::PeerKeyLocation],
+    op_type: crate::node::network_status::OpType,
+) {
+    let mut router = ring.router.write();
+    for _ in 0..60 {
+        router.add_event(crate::router::RouteEvent {
+            peer: farther.clone(),
+            contract_location: contract,
+            outcome: crate::router::RouteOutcome::Success {
+                time_to_response_start: std::time::Duration::from_millis(2),
+                payload_size: 1024,
+                payload_transfer_time: std::time::Duration::ZERO,
+            },
+            op_type: Some(op_type),
+        });
+        for loser in losers {
+            router.add_event(crate::router::RouteEvent {
+                peer: (*loser).clone(),
+                contract_location: contract,
+                outcome: crate::router::RouteOutcome::Failure,
+                op_type: Some(op_type),
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

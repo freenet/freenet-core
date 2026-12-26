@@ -119,8 +119,10 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
   → SUBSCRIBE renewals: the originator labels neither its timeouts (its
     clamped renewal budget, not the peer) nor NotFounds (structural: the
     renewer hosts the contract and sits in the visited bloom). A RELAY
-    forwarding a renewal still labels a timeout: it waited the full
-    OPERATION_TTL for its hop.
+    forwarding a renewal still labels a timeout when it waited the full
+    OPERATION_TTL for its hop, whereas a relay capping its wait to
+    DEFERRED_LOCAL_HIT_FORWARD_TIMEOUT (5 s) while deferring an unlinked local
+    SUBSCRIBE hit (#6841) does not label a timeout failure.
   → Router labels are router-only (`Ring::record_route_failure`): a NotFound
     or an end-to-end timeout is not a reason to evict a connection.
   → Originator peer_health, topology and `NetEventLog::route_event` inputs are
@@ -515,7 +517,10 @@ pin tests should be added if a relay driver in another op grows a
 post-forward contract-handling step.
 
 Exception: the SUBSCRIBE local hit (`drive_relay_subscribe`, a relay that
-already holds the contract's state and code). It runs
+already holds the contract's state and code). Unless deferred because the
+copy is unlinked and both the requester and a routable peer are strictly
+closer to the key (in which case it forwards keyward first and falls back to
+`try_host_local_subscribe_hit` only if the forward does not subscribe), it runs
 `finalize_host_subscribe_local` BEFORE the `Subscribed` reply: one
 contract-handler query on the relay lane, the hosting-cache admission, and,
 for a new subscriber, the handler read in `flush_pending_broadcast_on_interest`.
@@ -523,9 +528,9 @@ A `Subscribed` reply must mean the requester is registered, and registration
 requires the contract to be hosted, so admission and registration cannot
 follow the reply. Everything else (the interest broadcast and the hosting
 announcement, via `PendingFormation::complete`) still runs after the reply.
-The forwarded and recovery SUBSCRIBE paths fetch, admit and register before
-their reply for the same reason. Do not add other contract-handling work to
-the pre-reply part of this arm.
+The forwarded, deferred-fallback, and recovery SUBSCRIBE paths fetch, admit
+and register before their reply for the same reason. Do not add other
+contract-handling work to the pre-reply part of this arm.
 
 The originator (`drive_client_get_inner`, `drive_client_put_inner`,
 etc.) and sub-op drivers must STILL cache before completing to the

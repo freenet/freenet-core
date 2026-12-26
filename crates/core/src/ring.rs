@@ -1501,6 +1501,35 @@ impl Ring {
         most_keyward_among(my_distance, candidates)
     }
 
+    /// Like [`Self::most_keyward_hosting_neighbor`], but filters out transient
+    /// connections, peers without a socket address, and an optional excluded
+    /// address so routing callers never pick a transient or incoming peer.
+    pub(crate) fn most_keyward_routable_hosting_neighbor(
+        &self,
+        instance_id: &ContractInstanceId,
+        hosting_neighbors: &[TransportPublicKey],
+        skip_addr: Option<std::net::SocketAddr>,
+    ) -> Option<PeerKeyLocation> {
+        let contract_location = Location::from(instance_id);
+        let my_location = self.connection_manager.own_location().location()?;
+        let my_distance = my_location.distance(contract_location);
+
+        let candidates = hosting_neighbors
+            .iter()
+            .filter_map(|pk| self.connection_manager.get_peer_by_pub_key(pk))
+            .filter(|pkl| {
+                let Some(addr) = pkl.socket_addr() else {
+                    return false;
+                };
+                skip_addr != Some(addr) && !self.connection_manager.is_transient(addr)
+            })
+            .filter_map(|pkl| {
+                let dist = pkl.location()?.distance(contract_location);
+                Some((pkl, dist))
+            });
+        most_keyward_among(my_distance, candidates)
+    }
+
     /// Record the first local monotonic sighting of `tx` so telemetry
     /// `elapsed_ms` reflects local elapsed duration rather than cross-peer ULID
     /// wall-clock subtraction (#6514).
@@ -4819,20 +4848,27 @@ impl Ring {
         contract_key: &ContractKey,
         skip_list: impl Contains<std::net::SocketAddr>,
     ) -> Option<PeerKeyLocation> {
-        self.descended_closest_potentially_hosting(log_as, contract_key, skip_list, None)
+        let is_put = matches!(
+            log_as,
+            crate::router::dataset::DecisionLog::Joinable(crate::node::network_status::OpType::Put)
+        );
+        self.descended_closest_potentially_hosting(log_as, contract_key, skip_list, None, is_put)
             .map(|selection| selection.peer)
     }
 
-    /// [`Self::closest_potentially_hosting`] for a PUT relay hop, with the PUT
-    /// stop rule applied inside the selection.
+    /// [`Self::closest_potentially_hosting`] with optional keyward descent
+    /// narrowing (used by PUT and UPDATE; #6841).
     ///
-    /// `descended_own` is this node's location when the PUT chain descended to
-    /// it (see `put_descended_own_loc`), `None` otherwise. When it is set and
-    /// the router's cost-ranked pick over all candidates is not strictly closer
-    /// to the key than this node, the router ranks only the ready,
-    /// non-transient, non-skipped connected peers that are strictly closer, and
-    /// the selection returns its pick (`overridden`). With no such peer the
-    /// unrestricted pick is returned unchanged, and the caller stops the PUT.
+    /// `descended_own` is this node's location when keyward descent applies
+    /// (PUT after descending via `put_descended_own_loc`, or UPDATE), `None`
+    /// otherwise. When it is set and the router's cost-ranked pick over all
+    /// candidates is not strictly closer to the key than this node, the router
+    /// ranks only the ready, non-transient, non-skipped connected peers that
+    /// are strictly closer, and the selection returns its pick (`overridden`).
+    /// With no such peer the unrestricted pick is returned unchanged.
+    ///
+    /// `is_put` gates the test-only `put_cost_pick_hook` so UPDATE selections
+    /// passing `descended_own = Some(own)` never activate PUT test hooks.
     ///
     /// The selection the router records (the routing dataset's decision and the
     /// peer-selection counts) is the one returned, so the outcome of the
@@ -4844,10 +4880,11 @@ impl Ring {
         contract_key: &ContractKey,
         skip_list: impl Contains<std::net::SocketAddr>,
         descended_own: Option<Location>,
+        is_put: bool,
     ) -> Option<HopSelection> {
         let routes = matches!(log_as, crate::router::dataset::DecisionLog::Joinable(_));
-        // Test-only hook scope: PUT selections.
-        let is_put = descended_own.is_some()
+        // Test-only hook scope: PUT selections only.
+        let is_put = is_put
             || matches!(
                 log_as,
                 crate::router::dataset::DecisionLog::Joinable(
@@ -4929,23 +4966,14 @@ impl Ring {
         }
     }
 
-    /// Get k best peers for hosting a contract, ranked by routing predictions.
-    /// Accepts either &ContractKey or &ContractInstanceId (both implement From<&T> for Location).
-    pub fn k_closest_potentially_hosting<K>(
+    /// Collect deduplicated, non-transient connected candidates (with
+    /// not-yet-ready fallback) sorted deterministically for
+    /// [`Self::descended_k_closest_potentially_hosting`].
+    fn gather_k_closest_candidates(
         &self,
-        log_as: crate::router::dataset::DecisionLog,
-        contract_id: &K,
-        skip_list: impl Contains<std::net::SocketAddr> + Clone,
-        k: usize,
-    ) -> Vec<PeerKeyLocation>
-    where
-        for<'a> Location: From<&'a K>,
-    {
-        // Router read-lock is only needed for the final `select_*` call;
-        // building the candidate list does not need it. Acquire it late to
-        // keep the critical section short (clippy: `significant_drop_tightening`).
-        let target_location = Location::from(contract_id);
-
+        target_location: Location,
+        skip_list: &impl Contains<std::net::SocketAddr>,
+    ) -> (Vec<PeerKeyLocation>, usize, usize) {
         let mut seen = HashSet::new();
         let mut candidates: Vec<PeerKeyLocation> = Vec::new();
         let mut not_ready_fallback: Vec<PeerKeyLocation> = Vec::new();
@@ -5044,6 +5072,103 @@ impl Ring {
 
         // Sort candidates for deterministic input to select_k_best_peers
         candidates.sort();
+        (candidates, skipped_not_ready, skipped_transient)
+    }
+
+    /// Returns `true` when at least one routable candidate not in `skip_list`
+    /// has a socket address and is strictly closer to `contract_id` than `own`
+    /// (#6841).
+    ///
+    /// Requiring `socket_addr().is_some()` keeps this predicate aligned with
+    /// `drive_relay_subscribe`, which cannot forward to an addressless next hop.
+    pub(crate) fn has_strictly_closer_routable_peer<K>(
+        &self,
+        contract_id: &K,
+        skip_list: impl Contains<std::net::SocketAddr>,
+        own: Location,
+    ) -> bool
+    where
+        for<'a> Location: From<&'a K>,
+    {
+        let target_location = Location::from(contract_id);
+        let (candidates, _, _) = self.gather_k_closest_candidates(target_location, &skip_list);
+        candidates.iter().any(|p| {
+            p.socket_addr().is_some() && is_strictly_closer(p.location(), own, target_location)
+        })
+    }
+
+    /// Select a strictly-closer peer for forwarding a relayed UPDATE after a
+    /// local merge on an unlinked host (#6841).
+    pub(crate) fn strictly_closer_update_target(
+        &self,
+        key: &ContractKey,
+        skip_list: &[std::net::SocketAddr],
+        own: Location,
+    ) -> Option<PeerKeyLocation> {
+        let target_location = Location::from(key);
+        let sel = self.descended_closest_potentially_hosting(
+            crate::router::dataset::DecisionLog::Unlogged,
+            key,
+            skip_list,
+            Some(own),
+            false,
+        )?;
+        is_strictly_closer(sel.peer.location(), own, target_location).then_some(sel.peer)
+    }
+
+    /// Get k best peers for hosting a contract, ranked by routing predictions.
+    /// Accepts either &ContractKey or &ContractInstanceId (both implement From<&T> for Location).
+    /// Passes `descended_own = None` so GET and other non-descended callers keep
+    /// pure router-ranked behavior.
+    pub fn k_closest_potentially_hosting<K>(
+        &self,
+        log_as: crate::router::dataset::DecisionLog,
+        contract_id: &K,
+        skip_list: impl Contains<std::net::SocketAddr> + Clone,
+        k: usize,
+    ) -> Vec<PeerKeyLocation>
+    where
+        for<'a> Location: From<&'a K>,
+    {
+        self.descended_k_closest_potentially_hosting(log_as, contract_id, skip_list, k, None)
+    }
+
+    /// [`Self::k_closest_potentially_hosting`] with optional keyward descent
+    /// narrowing: when `descended_own` is `Some(own)` and at least one
+    /// non-skipped routable candidate is strictly closer to the key than
+    /// `own`, rank only those strictly-closer candidates so router latency
+    /// preference cannot route away from the key (#6841).
+    pub(crate) fn descended_k_closest_potentially_hosting<K>(
+        &self,
+        log_as: crate::router::dataset::DecisionLog,
+        contract_id: &K,
+        skip_list: impl Contains<std::net::SocketAddr> + Clone,
+        k: usize,
+        descended_own: Option<Location>,
+    ) -> Vec<PeerKeyLocation>
+    where
+        for<'a> Location: From<&'a K>,
+    {
+        // Router read-lock is only needed for the final `select_*` call;
+        // building the candidate list does not need it. Acquire it late to
+        // keep the critical section short (clippy: `significant_drop_tightening`).
+        let target_location = Location::from(contract_id);
+        let (mut candidates, skipped_not_ready, skipped_transient) =
+            self.gather_k_closest_candidates(target_location, &skip_list);
+
+        if let Some(own) = descended_own {
+            // Require a socket address so narrowing aligns with
+            // `has_strictly_closer_routable_peer` and never leaves only
+            // addressless candidates when addressed closer peers exist.
+            let narrowed: Vec<PeerKeyLocation> =
+                strictly_closer_candidates(&candidates, own, target_location)
+                    .into_iter()
+                    .filter(|p| p.socket_addr().is_some())
+                    .collect();
+            if !narrowed.is_empty() {
+                candidates = narrowed;
+            }
+        }
 
         // Note: We intentionally do NOT fall back to known_locations here.
         // known_locations may contain peers we're not currently connected to,
@@ -5366,6 +5491,16 @@ impl Ring {
     /// strictly-farther filter.
     pub(crate) fn downstream_subscriber_peers(&self, contract: &ContractKey) -> Vec<PeerKey> {
         self.hosting_manager.downstream_subscriber_peers(contract)
+    }
+
+    /// Lease-valid downstream subscriber peer keys matching `instance_id`
+    /// (see [`hosting::HostingManager::downstream_subscriber_peers_by_id`]).
+    pub(crate) fn downstream_subscriber_peers_by_id(
+        &self,
+        instance_id: &ContractInstanceId,
+    ) -> Vec<PeerKey> {
+        self.hosting_manager
+            .downstream_subscriber_peers_by_id(instance_id)
     }
 
     /// Get all contracts with active subscriptions.
@@ -8246,8 +8381,8 @@ fn hop_probe<'a>(
     router.select_k_best_peers_unrecorded(candidates.iter(), target, 1)
 }
 
-/// A PUT hop's next-hop selection: the peer, and whether the PUT stop rule
-/// replaced the router's unrestricted pick with a strictly-closer peer.
+/// A hop's next-hop selection (PUT or UPDATE): the peer, and whether keyward
+/// descent replaced the router's unrestricted pick with a strictly-closer peer.
 #[derive(Debug, Clone)]
 pub(crate) struct HopSelection {
     pub peer: PeerKeyLocation,
@@ -9075,10 +9210,11 @@ mod k_closest_source_tests {
     #[test]
     fn k_closest_potentially_hosting_filters_transient_peers() {
         let src = production_source();
-        let body = extract_fn_body(src, "pub fn k_closest_potentially_hosting<K>(");
+        let body = extract_fn_body(src, "fn gather_k_closest_candidates(");
         assert!(
             body.contains("is_transient(addr)"),
-            "k_closest_potentially_hosting must call is_transient(addr) on each \
+            "gather_k_closest_candidates (backing descended_k_closest_potentially_hosting) \
+             must call is_transient(addr) on each \
              candidate connection. If the filter was deliberately removed, also \
              update .claude/rules/ring.md (which documents the filter rule) and \
              this test. Issue #4222 / #3570."
@@ -9097,10 +9233,11 @@ mod k_closest_source_tests {
     #[test]
     fn k_closest_potentially_hosting_preserves_not_ready_fallback() {
         let src = production_source();
-        let body = extract_fn_body(src, "pub fn k_closest_potentially_hosting<K>(");
+        let body = extract_fn_body(src, "fn gather_k_closest_candidates(");
         assert!(
             body.contains("not_ready_fallback"),
-            "k_closest_potentially_hosting must keep the not-yet-ready peer \
+            "gather_k_closest_candidates (backing descended_k_closest_potentially_hosting) \
+             must keep the not-yet-ready peer \
              fallback so cold-start nodes don't fail every GET with EmptyRing."
         );
     }
@@ -12781,6 +12918,197 @@ mod most_keyward_tests {
 }
 
 #[cfg(test)]
+mod descended_k_closest_behavior_tests {
+
+    use freenet_stdlib::prelude::{CodeHash, ContractInstanceId, ContractKey};
+
+    use crate::node::network_status::OpType;
+    use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
+    use crate::ring::Location;
+    use crate::router::dataset::DecisionLog;
+    use crate::transport::TransportKeypair;
+
+    use crate::operations::test_utils::pick_addr_with_dist;
+
+    #[tokio::test]
+    async fn descended_k_closest_excludes_farther_fast_peers_when_closer_exists() {
+        let (op_manager, _rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("descended-k-closest-6841", 0).await;
+        let ring = &op_manager.ring;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0x44; 32]),
+            CodeHash::new([0x11; 32]),
+        );
+        let contract = Location::from(&key);
+        let own = ring.connection_manager.own_location().location().unwrap();
+        let own_dist = own.distance(contract).as_f64();
+
+        // Pick one strictly-closer peer and one strictly-farther peer.
+        let closer_addr = pick_addr_with_dist(contract, 10, 31001, |d| d < own_dist * 0.5);
+        let farther_addr = pick_addr_with_dist(contract, 11, 31002, |d| d > own_dist * 1.2);
+        let closer_kp = TransportKeypair::new();
+        let farther_kp = TransportKeypair::new();
+        assert!(ring.connection_manager.add_connection(
+            Location::from_address(&closer_addr),
+            closer_addr,
+            closer_kp.public().clone(),
+            false,
+        ));
+        assert!(ring.connection_manager.add_connection(
+            Location::from_address(&farther_addr),
+            farther_addr,
+            farther_kp.public().clone(),
+            false,
+        ));
+        let closer = ring
+            .connection_manager
+            .get_peer_by_addr(closer_addr)
+            .expect("closer peer registered");
+        let farther = ring
+            .connection_manager
+            .get_peer_by_addr(farther_addr)
+            .expect("farther peer registered");
+
+        // Warm the router past the 50-event gate so the farther peer looks much
+        // faster than the closer peer: without descent, k_closest ranks farther first.
+        crate::operations::test_utils::warm_router_to_prefer_farther_peer(
+            ring,
+            contract,
+            &farther,
+            &[&closer],
+            OpType::Get,
+        );
+
+        let undescended =
+            ring.k_closest_potentially_hosting(DecisionLog::Unlogged, key.id(), [].as_slice(), 2);
+        assert_eq!(
+            undescended.first().map(|p| p.socket_addr()),
+            Some(Some(farther_addr)),
+            "precondition: router prefers the faster farther peer without descent"
+        );
+
+        let descended = ring.descended_k_closest_potentially_hosting(
+            DecisionLog::Unlogged,
+            key.id(),
+            [].as_slice(),
+            2,
+            Some(own),
+        );
+        assert_eq!(
+            descended,
+            vec![closer.clone()],
+            "descent must exclude strictly-farther peers when a strictly-closer peer exists"
+        );
+        assert!(
+            ring.has_strictly_closer_routable_peer(key.id(), [].as_slice(), own),
+            "must detect the strictly-closer peer"
+        );
+        assert!(
+            !ring.has_strictly_closer_routable_peer(key.id(), [closer_addr].as_slice(), own),
+            "skipping the only closer peer leaves no strictly-closer peer"
+        );
+
+        // When no peer is strictly closer than `own`, descended_k_closest falls
+        // back to the remaining candidates instead of returning empty.
+        let at_key = Location::from_address(&closer_addr);
+        let fallback = ring.descended_k_closest_potentially_hosting(
+            DecisionLog::Unlogged,
+            key.id(),
+            [closer_addr].as_slice(),
+            2,
+            Some(at_key),
+        );
+        assert_eq!(fallback, vec![farther]);
+    }
+
+    #[tokio::test]
+    async fn most_keyward_routable_hosting_neighbor_filters_transient_and_skipped() {
+        let (op_manager, _rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("most-keyward-routable-6841", 0).await;
+        let ring = &op_manager.ring;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0x45; 32]),
+            CodeHash::new([0x12; 32]),
+        );
+        let contract = Location::from(&key);
+        let own = ring.connection_manager.own_location().location().unwrap();
+        let own_dist = own.distance(contract).as_f64();
+
+        let closest_transient_addr =
+            pick_addr_with_dist(contract, 10, 31101, |d| d < own_dist * 0.25);
+        let mid_closer_addr = pick_addr_with_dist(contract, 11, 31102, |d| {
+            d >= own_dist * 0.25 && d < own_dist * 0.75
+        });
+        let farther_addr = pick_addr_with_dist(contract, 12, 31103, |d| d > own_dist * 1.2);
+
+        let kp_transient = TransportKeypair::new();
+        let kp_mid = TransportKeypair::new();
+        let kp_farther = TransportKeypair::new();
+        assert!(ring.connection_manager.add_connection(
+            Location::from_address(&closest_transient_addr),
+            closest_transient_addr,
+            kp_transient.public().clone(),
+            false,
+        ));
+        assert!(ring.connection_manager.try_register_transient(
+            closest_transient_addr,
+            Some(Location::from_address(&closest_transient_addr)),
+        ));
+        assert!(ring.connection_manager.add_connection(
+            Location::from_address(&mid_closer_addr),
+            mid_closer_addr,
+            kp_mid.public().clone(),
+            false,
+        ));
+        assert!(ring.connection_manager.add_connection(
+            Location::from_address(&farther_addr),
+            farther_addr,
+            kp_farther.public().clone(),
+            false,
+        ));
+
+        let neighbors = [
+            kp_transient.public().clone(),
+            kp_farther.public().clone(),
+            kp_mid.public().clone(),
+        ];
+        let picked = ring
+            .most_keyward_routable_hosting_neighbor(key.id(), &neighbors, None)
+            .expect("mid_closer should be selected");
+        assert_eq!(picked.socket_addr(), Some(mid_closer_addr));
+        assert!(
+            ring.most_keyward_routable_hosting_neighbor(
+                key.id(),
+                &neighbors,
+                Some(mid_closer_addr),
+            )
+            .is_none(),
+            "skipping the only non-transient strictly-closer neighbor yields None"
+        );
+        assert!(
+            !ring.has_strictly_closer_routable_peer(key.id(), [mid_closer_addr].as_slice(), own),
+            "transient closer peer alone does not satisfy has_strictly_closer_routable_peer"
+        );
+
+        ring.host_contract(
+            key,
+            16,
+            crate::ring::AccessType::Subscribe,
+            crate::ring::HostingCause::Other,
+        );
+        let ds_pk = crate::ring::interest::PeerKey(kp_mid.public().clone());
+        assert!(!matches!(
+            ring.add_downstream_subscriber(&key, ds_pk.clone()),
+            crate::ring::hosting::AddSubscriberOutcome::Rejected
+        ));
+        assert_eq!(
+            ring.downstream_subscriber_peers_by_id(key.id()),
+            vec![ds_pk]
+        );
+    }
+}
+
+#[cfg(test)]
 mod sleep_or_shutdown_tests {
     use super::sleep_or_shutdown;
     use std::time::Duration;
@@ -14660,8 +14988,14 @@ pub(crate) mod candidate_log_wiring_tests {
         let ranks_before = rank_total();
         let overridden = {
             let _log = dataset::force_candidate_log(recorder.clone(), 1.0);
-            ring.descended_closest_potentially_hosting(put_log, &key, none.as_slice(), Some(own))
-                .expect("a selection")
+            ring.descended_closest_potentially_hosting(
+                put_log,
+                &key,
+                none.as_slice(),
+                Some(own),
+                true,
+            )
+            .expect("a selection")
         };
         assert!(overridden.overridden, "the cost pick was not closer");
         assert_eq!(
@@ -14687,7 +15021,7 @@ pub(crate) mod candidate_log_wiring_tests {
 
         // Not descended: the cost pick is used as it is.
         let plain = ring
-            .descended_closest_potentially_hosting(put_log, &key, none.as_slice(), None)
+            .descended_closest_potentially_hosting(put_log, &key, none.as_slice(), None, true)
             .expect("a selection");
         assert!(!plain.overridden);
         assert_eq!(plain.peer, s4);
@@ -14701,6 +15035,7 @@ pub(crate) mod candidate_log_wiring_tests {
                 &key,
                 none.as_slice(),
                 Some(nearest_own),
+                true,
             )
             .expect("a selection");
         assert!(!stop.overridden);
@@ -14709,7 +15044,7 @@ pub(crate) mod candidate_log_wiring_tests {
         // A skipped peer is not a candidate for the override.
         let skip: Vec<SocketAddr> = [s0.socket_addr().unwrap(), s1.socket_addr().unwrap()].to_vec();
         let skipped = ring
-            .descended_closest_potentially_hosting(put_log, &key, skip.as_slice(), Some(own))
+            .descended_closest_potentially_hosting(put_log, &key, skip.as_slice(), Some(own), true)
             .expect("a selection");
         assert!(
             !skipped.overridden,

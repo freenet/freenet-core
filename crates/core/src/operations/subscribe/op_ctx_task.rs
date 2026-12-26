@@ -173,6 +173,7 @@ pub(crate) async fn run_client_subscribe(
         /* is_renewal */ false,
         InterestOwner::Clients,
         /* first_hop */ None,
+        &[],
     )
     .await;
     deliver_outcome(&op_manager, client_tx, instance_id, outcome);
@@ -355,13 +356,39 @@ pub(crate) async fn run_renewal_subscribe(
         crate::ring::topology_registry::record_renewal_wire_attempt(addr);
     }
 
+    let downstream = op_manager
+        .ring
+        .downstream_subscriber_peers_by_id(&instance_id);
+    let excluded_peers: Vec<std::net::SocketAddr> = downstream
+        .iter()
+        .filter_map(|pk| {
+            op_manager
+                .ring
+                .connection_manager
+                .get_peer_by_pub_key(&pk.0)
+                .and_then(|pkl| pkl.socket_addr())
+        })
+        .collect();
+    let hosting_neighbors: Vec<_> = op_manager
+        .neighbor_hosting
+        .neighbors_with_contract_id(&instance_id)
+        .into_iter()
+        .filter(|pk| !downstream.iter().any(|d| d.0 == *pk))
+        .collect();
+    let first_hop = op_manager.ring.most_keyward_routable_hosting_neighbor(
+        &instance_id,
+        &hosting_neighbors,
+        None,
+    );
+
     let result = drive_client_subscribe_inner(
         &op_manager,
         instance_id,
         renewal_tx,
         /* is_renewal */ true,
         InterestOwner::Clients,
-        /* first_hop */ None,
+        first_hop,
+        &excluded_peers,
     )
     .await;
     classify_renewal_result(result)
@@ -457,6 +484,7 @@ pub(crate) async fn run_executor_subscribe(
         instance_id,
         /* is_renewal */ false,
         /* first_hop */ None,
+        &[],
         // A pre-check: the network case re-selects in the inner driver, which
         // is the decision that routes.
         crate::router::dataset::DecisionLog::Unlogged,
@@ -510,6 +538,7 @@ pub(crate) async fn run_executor_subscribe(
         /* is_renewal */ false,
         InterestOwner::Delegate,
         /* first_hop */ None,
+        &[],
     )
     .await;
     classify_executor_subscribe_result(result)
@@ -602,6 +631,7 @@ async fn drive_client_subscribe(
     is_renewal: bool,
     interest: InterestOwner,
     first_hop: Option<PeerKeyLocation>,
+    excluded_peers: &[std::net::SocketAddr],
 ) -> DriverOutcome {
     match drive_client_subscribe_inner(
         &op_manager,
@@ -610,6 +640,7 @@ async fn drive_client_subscribe(
         is_renewal,
         interest,
         first_hop,
+        excluded_peers,
     )
     .await
     {
@@ -627,6 +658,7 @@ async fn drive_client_subscribe_inner(
     // takes the clients' (idempotent) but not a delegate's.
     interest: InterestOwner,
     first_hop: Option<PeerKeyLocation>,
+    excluded_peers: &[std::net::SocketAddr],
 ) -> Result<DriverOutcome, OpError> {
     // Anchor monotonic local start time on `client_tx` at driver entry (#6514)
     // and hold it for the whole run, so `SubscribeTimeout`, the one event this
@@ -678,6 +710,7 @@ async fn drive_client_subscribe_inner(
         instance_id,
         is_renewal,
         first_hop,
+        excluded_peers,
         crate::router::dataset::DecisionLog::Joinable(
             crate::node::network_status::OpType::Subscribe,
         ),
@@ -739,7 +772,7 @@ async fn drive_client_subscribe_inner(
     // first attempt (mirroring legacy behaviour). Subsequent attempts
     // re-emit inside the loop using the per-attempt tx so retries are
     // visible in the event log (review finding L4).
-    let mut tried_peers: HashSet<std::net::SocketAddr> = HashSet::new();
+    let mut tried_peers: HashSet<std::net::SocketAddr> = excluded_peers.iter().copied().collect();
     tried_peers.insert(target_addr);
     let mut retries: usize = 0;
     let mut attempts_at_hop: usize = 1;
@@ -816,7 +849,27 @@ async fn drive_client_subscribe_inner(
                     }
                     .into())));
                 }
-                remaining.min(crate::ring::Ring::RENEWAL_PER_ATTEMPT_TIMEOUT)
+                let has_other_routable_peer = is_first_attempt
+                    && directed_holder.is_some()
+                    && op_manager
+                        .ring
+                        .connection_manager
+                        .get_connections_by_location()
+                        .values()
+                        .flatten()
+                        .any(|c| {
+                            c.location.socket_addr().is_some_and(|addr| {
+                                addr != current_target_addr && !excluded_peers.contains(&addr)
+                            })
+                        });
+                let cap = if has_other_routable_peer {
+                    // Cap preferred co-host attempt at half the renewal budget so
+                    // descended ring alternatives still get a turn if it stalls.
+                    crate::ring::Ring::RENEWAL_TASK_BUDGET / 2
+                } else {
+                    crate::ring::Ring::RENEWAL_PER_ATTEMPT_TIMEOUT
+                };
+                remaining.min(cap)
             }
             None => OPERATION_TTL,
         };
@@ -1399,13 +1452,15 @@ async fn advance_to_next_peer(
         retries,
         attempts_at_hop,
         |instance_id, visited| {
-            op_manager.ring.k_closest_potentially_hosting(
+            let own_loc = op_manager.ring.connection_manager.own_location().location();
+            op_manager.ring.descended_k_closest_potentially_hosting(
                 crate::router::dataset::DecisionLog::Joinable(
                     crate::node::network_status::OpType::Subscribe,
                 ),
                 instance_id,
                 visited,
                 MAX_BREADTH,
+                own_loc,
             )
         },
     )
@@ -1982,6 +2037,7 @@ async fn drive_relay_subscribe(
     let htl = htl.min(op_manager.ring.max_hops_to_live);
     // Counts at most one unadmitted cause for this request when it ends.
     let mut unadmitted = super::UnadmittedRecorder::new(op_manager);
+    let mut deferred_local_key: Option<freenet_stdlib::prelude::ContractKey> = None;
 
     tracing::info!(
         tx = %incoming_tx,
@@ -2004,86 +2060,133 @@ async fn drive_relay_subscribe(
     .await?
     {
         super::LocalContractWait::Found(key) => {
-            tracing::info!(
-                tx = %incoming_tx,
-                contract = %key,
-                is_renewal,
-                phase = "relay_subscribe_local_hit",
-                "SUBSCRIBE relay: local copy found, becoming host"
-            );
-            // Local-hit storer arm: the node holds the state and the code, so
-            // host formation is local. Admit and register FIRST and answer
-            // `Subscribed` only if that succeeded, so the requester is never
-            // told it is subscribed by a node that registered nothing; the
-            // network-bound formation and announce run AFTER the reply (the
-            // forward-before-handler-work rule; the work before the reply is
-            // one contract-handler query, the local cache write, and the
-            // handler read when the subscriber is new). A node that cannot
-            // admit the contract treats the request as a local miss and routes
-            // it onward below, except on lane overload, which answers
-            // `NotFound` without forwarding like the overload arm below. The
-            // relay driver path does not know the requester's
-            // `TransportPublicKey`; the addr-based fallback in
-            // `register_downstream_subscriber_if_hosted` is adequate for relay
-            // hops.
-            let hop_count = op_manager.ring.max_hops_to_live.saturating_sub(htl);
-            let local = super::finalize_host_subscribe_local(
-                op_manager,
-                key,
-                upstream_addr,
-                Some(upstream_addr),
-                originator_loopback,
-                &incoming_tx,
-                " (driver relay local hit)",
-            )
-            .await;
-            match local {
-                Ok(pending) => {
-                    let send_result = relay_subscribe_send_response(
-                        op_manager,
-                        incoming_tx,
-                        instance_id,
-                        SubscribeMsgResult::Subscribed { key },
-                        upstream_addr,
-                        hop_count,
-                    )
-                    .await;
-                    super::announce_local_host(op_manager, &key, pending).await;
-                    // The requester is now our downstream, which is demand.
-                    // Our copy may be a transit PUT store with no link toward
-                    // the key (design §5d(b)): link it now, by re-rooting or by
-                    // subscribing to a closer co-host, instead of waiting ~6 min
-                    // for this lease's renewal, during which every update the
-                    // requester sends stays on it and us (#6841). A no-op for
-                    // the root or a host that already has an upstream; rate
-                    // limited per requester and node-wide. A loopback is our
-                    // own client, handled by the client subscribe path.
-                    if !originator_loopback && send_result.is_ok() {
-                        op_manager.spawn_local_hit_reroot(key, upstream_addr);
+            // An unlinked copy (e.g. a Tier-0 GET cache) held by a relay
+            // that is farther from the key than its requester must not trap
+            // the requester's subscribe when a strictly closer routable peer
+            // exists: forward keyward first and fall back to hosting this
+            // local copy only if the keyward search returns NotFound (#6841).
+            let defer_unlinked_local_hit = !originator_loopback
+                && htl > 0
+                && !super::has_connected_upstream_interest(op_manager, &key)
+                && !op_manager.ring.is_subscription_root(&key)
+                && op_manager
+                    .ring
+                    .connection_manager
+                    .own_location()
+                    .location()
+                    .is_some_and(|own_loc| {
+                        let key_loc = crate::ring::Location::from(&key);
+                        let requester_closer = op_manager
+                            .ring
+                            .connection_manager
+                            .get_peer_by_addr(upstream_addr)
+                            .is_some_and(|pkl| {
+                                crate::ring::is_strictly_closer(pkl.location(), own_loc, key_loc)
+                            });
+                        if !requester_closer {
+                            return false;
+                        }
+                        let mut skip = visited.clone().with_transaction(&incoming_tx);
+                        if let Some(own_addr) = op_manager.ring.connection_manager.get_own_addr() {
+                            skip.mark_visited(own_addr);
+                        }
+                        skip.mark_visited(upstream_addr);
+                        op_manager
+                            .ring
+                            .has_strictly_closer_routable_peer(&key, skip, own_loc)
+                    });
+            if defer_unlinked_local_hit {
+                tracing::debug!(
+                    tx = %incoming_tx,
+                    contract = %key,
+                    %upstream_addr,
+                    is_renewal,
+                    phase = "relay_subscribe_local_hit_deferred",
+                    "SUBSCRIBE relay: local copy unlinked and requester is closer; routing keyward first"
+                );
+                deferred_local_key = Some(key);
+            } else {
+                tracing::info!(
+                    tx = %incoming_tx,
+                    contract = %key,
+                    is_renewal,
+                    phase = "relay_subscribe_local_hit",
+                    "SUBSCRIBE relay: local copy found, becoming host"
+                );
+                // Local-hit storer arm: the node holds the state and the code, so
+                // host formation is local. Admit and register FIRST and answer
+                // `Subscribed` only if that succeeded, so the requester is never
+                // told it is subscribed by a node that registered nothing; the
+                // network-bound formation and announce run AFTER the reply (the
+                // forward-before-handler-work rule; the work before the reply is
+                // one contract-handler query, the local cache write, and the
+                // handler read when the subscriber is new). A node that cannot
+                // admit the contract treats the request as a local miss and routes
+                // it onward below, except on lane overload, which answers
+                // `NotFound` without forwarding like the overload arm below. The
+                // relay driver path does not know the requester's
+                // `TransportPublicKey`; the addr-based fallback in
+                // `register_downstream_subscriber_if_hosted` is adequate for relay
+                // hops.
+                let hop_count = op_manager.ring.max_hops_to_live.saturating_sub(htl);
+                let local = super::finalize_host_subscribe_local(
+                    op_manager,
+                    key,
+                    upstream_addr,
+                    Some(upstream_addr),
+                    originator_loopback,
+                    &incoming_tx,
+                    " (driver relay local hit)",
+                )
+                .await;
+                match local {
+                    Ok(pending) => {
+                        let send_result = relay_subscribe_send_response(
+                            op_manager,
+                            incoming_tx,
+                            instance_id,
+                            SubscribeMsgResult::Subscribed { key },
+                            upstream_addr,
+                            hop_count,
+                        )
+                        .await;
+                        super::announce_local_host(op_manager, &key, pending).await;
+                        // The requester is now our downstream, which is demand.
+                        // Our copy may be a transit PUT store with no link toward
+                        // the key (design §5d(b)): link it now, by re-rooting or by
+                        // subscribing to a closer co-host, instead of waiting ~6 min
+                        // for this lease's renewal, during which every update the
+                        // requester sends stays on it and us (#6841). A no-op for
+                        // the root or a host that already has an upstream; rate
+                        // limited per requester and node-wide. A loopback is our
+                        // own client, handled by the client subscribe path.
+                        if !originator_loopback && send_result.is_ok() {
+                            op_manager.spawn_local_hit_reroot(key, upstream_addr);
+                        }
+                        return send_result;
                     }
-                    return send_result;
-                }
-                Err(cause @ super::UnadmittedCause::LaneOverload) if !originator_loopback => {
-                    unadmitted.note(cause);
-                    return relay_subscribe_send_response(
-                        op_manager,
-                        incoming_tx,
-                        instance_id,
-                        SubscribeMsgResult::NotFound,
-                        upstream_addr,
-                        hop_count,
-                    )
-                    .await;
-                }
-                Err(cause) => {
-                    unadmitted.note(cause);
-                    tracing::debug!(
-                        tx = %incoming_tx,
-                        contract = %key,
-                        ?cause,
-                        phase = "relay_subscribe_local_hit_not_hosted",
-                        "SUBSCRIBE relay: local copy not admitted, routing onward"
-                    );
+                    Err(cause @ super::UnadmittedCause::LaneOverload) if !originator_loopback => {
+                        unadmitted.note(cause);
+                        return relay_subscribe_send_response(
+                            op_manager,
+                            incoming_tx,
+                            instance_id,
+                            SubscribeMsgResult::NotFound,
+                            upstream_addr,
+                            hop_count,
+                        )
+                        .await;
+                    }
+                    Err(cause) => {
+                        unadmitted.note(cause);
+                        tracing::debug!(
+                            tx = %incoming_tx,
+                            contract = %key,
+                            ?cause,
+                            phase = "relay_subscribe_local_hit_not_hosted",
+                            "SUBSCRIBE relay: local copy not admitted, routing onward"
+                        );
+                    }
                 }
             }
         }
@@ -2150,16 +2253,34 @@ async fn drive_relay_subscribe(
     new_visited.mark_visited(own_addr);
     new_visited.mark_visited(upstream_addr);
 
-    let mut candidates = op_manager.ring.k_closest_potentially_hosting(
+    let own_loc = op_manager.ring.connection_manager.own_location().location();
+    let mut candidates = op_manager.ring.descended_k_closest_potentially_hosting(
         crate::router::dataset::DecisionLog::Joinable(
             crate::node::network_status::OpType::Subscribe,
         ),
         &instance_id,
         &new_visited,
         MAX_BREADTH,
+        own_loc,
     );
 
     if candidates.is_empty() {
+        let hop_count = op_manager.ring.max_hops_to_live.saturating_sub(htl);
+        if let Some(key) = deferred_local_key
+            && let Some(res) = try_host_local_subscribe_hit(
+                op_manager,
+                incoming_tx,
+                instance_id,
+                key,
+                upstream_addr,
+                originator_loopback,
+                hop_count,
+                &mut unadmitted,
+            )
+            .await
+        {
+            return res;
+        }
         // True no-candidate terminus: every connection is already in the
         // visited set (otherwise `k_closest` would have returned it), so a
         // consult here would be a no-op — any advertised host is a visited
@@ -2221,6 +2342,21 @@ async fn drive_relay_subscribe(
         );
         // Forward-failure at THIS relay; same depth as no-candidates.
         let hop_count = op_manager.ring.max_hops_to_live.saturating_sub(htl);
+        if let Some(key) = deferred_local_key
+            && let Some(res) = try_host_local_subscribe_hit(
+                op_manager,
+                incoming_tx,
+                instance_id,
+                key,
+                upstream_addr,
+                originator_loopback,
+                hop_count,
+                &mut unadmitted,
+            )
+            .await
+        {
+            return res;
+        }
         return relay_subscribe_send_response(
             op_manager,
             incoming_tx,
@@ -2244,6 +2380,16 @@ async fn drive_relay_subscribe(
     );
 
     // ── Step 3: Forward the single greedy routing hop, await Response ─────
+    // When deferring an unlinked local copy (#6841), cap the keyward wait well
+    // below the 20 s renewal budget and 60 s client TTL so a timed-out forward
+    // can still fall back and return Subscribed before the requester gives up.
+    const DEFERRED_LOCAL_HIT_FORWARD_TIMEOUT: std::time::Duration =
+        std::time::Duration::from_secs(5);
+    let forward_timeout = if deferred_local_key.is_some() {
+        DEFERRED_LOCAL_HIT_FORWARD_TIMEOUT
+    } else {
+        OPERATION_TTL
+    };
     let outcome = relay_subscribe_forward_once(
         op_manager,
         incoming_tx,
@@ -2254,6 +2400,7 @@ async fn drive_relay_subscribe(
         next_hop,
         next_addr,
         originator_loopback,
+        forward_timeout,
         &mut recorder,
     )
     .await;
@@ -2334,6 +2481,7 @@ async fn drive_relay_subscribe(
                         consult_hop,
                         consult_addr,
                         originator_loopback,
+                        forward_timeout,
                         &mut recorder,
                     )
                     .await;
@@ -2394,6 +2542,33 @@ async fn drive_relay_subscribe(
         }
     };
 
+    let mut consult_outcome = consult_outcome;
+    // If we deferred an unlinked local copy to check keyward peers first and
+    // the search did not subscribe (NotFound or Failed), fall back to hosting
+    // our local copy (#6841).
+    if let Some(key) = deferred_local_key
+        && !matches!(result, SubscribeMsgResult::Subscribed { .. })
+    {
+        if let Some(consult_resolved) = consult_outcome.take() {
+            crate::operations::record_terminal_consult_outcome(consult_resolved);
+        }
+        let hop_count = op_manager.ring.max_hops_to_live.saturating_sub(htl);
+        if let Some(res) = try_host_local_subscribe_hit(
+            op_manager,
+            incoming_tx,
+            instance_id,
+            key,
+            upstream_addr,
+            originator_loopback,
+            hop_count,
+            &mut unadmitted,
+        )
+        .await
+        {
+            return res;
+        }
+    }
+
     // The search beyond us came back empty. If a remote requester holds the
     // contract, become its host instead of answering NotFound (§5d(b), #5846).
     if empty_search
@@ -2403,7 +2578,7 @@ async fn drive_relay_subscribe(
                 .await
     {
         // The consult (if one ran) still did not find a host.
-        if let Some(consult_resolved) = consult_outcome {
+        if let Some(consult_resolved) = consult_outcome.take() {
             crate::operations::record_terminal_consult_outcome(consult_resolved);
         }
         let hop_count = op_manager.ring.max_hops_to_live.saturating_sub(htl);
@@ -2551,6 +2726,7 @@ async fn relay_subscribe_forward_once(
     next_hop: PeerKeyLocation,
     next_addr: std::net::SocketAddr,
     originator_loopback: bool,
+    forward_timeout: std::time::Duration,
     recorder: &mut crate::operations::route_attempt::RouteAttemptRecorder,
 ) -> SubscribeForwardOutcome {
     let new_htl = htl.saturating_sub(1);
@@ -2589,7 +2765,7 @@ async fn relay_subscribe_forward_once(
 
     let mut ctx = op_manager.op_ctx(incoming_tx);
     let round_trip =
-        tokio::time::timeout(OPERATION_TTL, ctx.send_to_and_await(next_addr, forward)).await;
+        tokio::time::timeout(forward_timeout, ctx.send_to_and_await(next_addr, forward)).await;
 
     // Release the pending_op_results slot installed by send_to_and_await.
     // Mirrors PUT/GET relay: the upstream fire-and-forget reply would
@@ -2627,23 +2803,23 @@ async fn relay_subscribe_forward_once(
             };
         }
         Err(_elapsed) => {
+            let full_ttl_wait = forward_timeout >= OPERATION_TTL;
             tracing::warn!(
                 tx = %incoming_tx,
                 %instance_id,
                 target = %next_addr,
-                timeout_secs = OPERATION_TTL.as_secs(),
+                timeout_secs = forward_timeout.as_secs(),
                 "SUBSCRIBE relay: downstream timed out"
             );
-            // Labelled even when the request is a renewal. The renewer's own
-            // attempt deadline is clamped to its renewal budget, which is why
-            // the ORIGINATOR does not label renewal timeouts; but this relay
-            // waited the full `OPERATION_TTL` for its downstream hop, so the
-            // expiry is that hop's (or its chain's) doing, exactly as for a
-            // non-renewal request.
+            // Labelled only when this relay waited the full `OPERATION_TTL`.
+            // When deferring an unlinked local hit (`DEFERRED_LOCAL_HIT_FORWARD_TIMEOUT`),
+            // the shorter 5 s wait lets the local copy answer before the caller's
+            // budget expires and must not blame the downstream peer as a route failure.
+            // When `forward_timeout >= OPERATION_TTL`, label even for renewals.
             recorder.record_attempt(
                 Some(&next_hop),
                 crate::operations::route_attempt::AttemptFailure::Timeout,
-                true,
+                full_ttl_wait,
             );
             // Timed out with no reply — do NOT consult on the reused tx (Codex P2).
             return SubscribeForwardOutcome::Failed {
@@ -3033,6 +3209,74 @@ async fn host_recovered_contract(
     .await;
     op_manager.spawn_stranded_recovery_reroot(key);
     send_result
+}
+
+/// Fallback host path for a deferred unlinked local copy when keyward
+/// search finds no host (#6841).
+#[allow(clippy::too_many_arguments)]
+async fn try_host_local_subscribe_hit(
+    op_manager: &Arc<OpManager>,
+    incoming_tx: Transaction,
+    instance_id: ContractInstanceId,
+    key: freenet_stdlib::prelude::ContractKey,
+    upstream_addr: std::net::SocketAddr,
+    originator_loopback: bool,
+    hop_count: usize,
+    unadmitted: &mut super::UnadmittedRecorder<'_>,
+) -> Option<Result<(), OpError>> {
+    let local = super::finalize_host_subscribe_local(
+        op_manager,
+        key,
+        upstream_addr,
+        Some(upstream_addr),
+        originator_loopback,
+        &incoming_tx,
+        " (driver relay deferred local hit)",
+    )
+    .await;
+    match local {
+        Ok(pending) => {
+            let send_result = relay_subscribe_send_response(
+                op_manager,
+                incoming_tx,
+                instance_id,
+                SubscribeMsgResult::Subscribed { key },
+                upstream_addr,
+                hop_count,
+            )
+            .await;
+            super::announce_local_host(op_manager, &key, pending).await;
+            if !originator_loopback && send_result.is_ok() {
+                op_manager.spawn_local_hit_reroot(key, upstream_addr);
+            }
+            Some(send_result)
+        }
+        Err(cause @ super::UnadmittedCause::LaneOverload) if !originator_loopback => {
+            unadmitted.note(cause);
+            Some(
+                relay_subscribe_send_response(
+                    op_manager,
+                    incoming_tx,
+                    instance_id,
+                    SubscribeMsgResult::NotFound,
+                    upstream_addr,
+                    hop_count,
+                )
+                .await,
+            )
+        }
+        Err(cause) => {
+            unadmitted.note(cause);
+            tracing::debug!(
+                tx = %incoming_tx,
+                contract = %key,
+                ?cause,
+                phase = "relay_subscribe_local_hit_not_hosted",
+                "SUBSCRIBE relay: deferred local copy not admitted"
+            );
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5065,6 +5309,7 @@ mod route_attempt_driver_tests {
             is_renewal,
             InterestOwner::Clients,
             Some(first_hop),
+            &[],
         )
     }
 
@@ -5827,6 +6072,7 @@ mod bootstrap_subscription_tests {
             is_renewal,
             InterestOwner::Clients,
             None,
+            &[],
         )
         .await
         .expect("driver returns an outcome");
@@ -7059,7 +7305,7 @@ mod relay_subscribe_admission_tests {
         std::net::SocketAddr,
         Vec<(NetMessage, Option<std::net::SocketAddr>)>,
     ) {
-        let (op_manager, mut rx, peers, _guards, store) = if blocked_announce {
+        let (op_manager, mut rx, _peers, _guards, store) = if blocked_announce {
             crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store_on(
                 label,
                 3,
@@ -7078,7 +7324,27 @@ mod relay_subscribe_admission_tests {
                 Some(container),
             );
         }
-        let requester = peers[0].socket_addr().expect("peer addr");
+        let key_loc = crate::ring::Location::from(&key);
+        let own_dist = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .expect("own location")
+            .distance(key_loc);
+        // Keep the requester farther from the key than `own` to pin the
+        // non-deferred local-hit admission arm.
+        let requester = (30100u16..31000)
+            .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+            .find(|addr| crate::ring::Location::from_address(addr).distance(key_loc) > own_dist)
+            .expect("an address farther from the key");
+        let req_kp = crate::transport::TransportKeypair::new();
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::from_address(&requester),
+            requester,
+            req_kp.public().clone(),
+            false,
+        ));
         if blocked_announce {
             // Fill the one-slot node-event channel with another contract's
             // announcement so this contract's announcement has to wait.
@@ -9665,6 +9931,7 @@ mod not_found_backoff_driver_tests {
             false,
             InterestOwner::Clients,
             None,
+            &[],
         )
         .await
         .expect("driver returns an outcome")
@@ -10109,6 +10376,7 @@ mod not_found_backoff_driver_tests {
                     false,
                     InterestOwner::Clients,
                     None,
+                    &[],
                 ),
             )
             .await;
@@ -10446,6 +10714,7 @@ mod not_found_backoff_driver_tests {
                 true,
                 InterestOwner::Clients,
                 None,
+                &[],
             )
         };
         let (n, _) = requests_of(&requests, renew()).await;
@@ -10459,5 +10728,1746 @@ mod not_found_backoff_driver_tests {
         let _ = client_subscribe(&op_manager, instance_id).await;
         let (n, _) = requests_of(&requests, renew()).await;
         assert!(n >= 1, "a renewal is never suppressed");
+    }
+
+    use crate::operations::test_utils::pick_addr_with_dist as pick_addr_with_dist_sub;
+
+    /// Regression test (#6841 Part 2): `run_renewal_subscribe` must pass the
+    /// most-keyward routable co-host (`neighbor_hosting`) as `first_hop`
+    /// instead of `None` so router latency preference for another peer cannot
+    /// steer renewals away from the keyward co-host.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn run_renewal_subscribe_targets_most_keyward_hosting_neighbor() {
+        use crate::message::NeighborHostingMessage;
+        use crate::operations::subscribe::SubscribeMsgResult;
+        use freenet_stdlib::prelude::{CodeHash, ContractKey};
+
+        let (op_manager, mut rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("renewal-keyward-first-hop-6841", 0).await;
+        let instance_id = ContractInstanceId::new([0x5a; 32]);
+        let contract = crate::ring::Location::from(&instance_id);
+        let own_dist = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .unwrap()
+            .distance(contract)
+            .as_f64();
+
+        // Both peers are strictly closer than `own`, so `descended_k_closest`
+        // keeps both. Warm the router to prefer `fast_closer` (0.6 * own_dist),
+        // while `cohost_closer` (0.2 * own_dist) is advertised in neighbor_hosting.
+        let cohost_addr = pick_addr_with_dist_sub(contract, 10, 32001, |d| d < own_dist * 0.25);
+        let fast_addr = pick_addr_with_dist_sub(contract, 11, 32002, |d| {
+            d >= own_dist * 0.5 && d < own_dist * 0.8
+        });
+        let cohost_kp = crate::transport::TransportKeypair::new();
+        let fast_kp = crate::transport::TransportKeypair::new();
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::from_address(&cohost_addr),
+            cohost_addr,
+            cohost_kp.public().clone(),
+            false,
+        ));
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::from_address(&fast_addr),
+            fast_addr,
+            fast_kp.public().clone(),
+            false,
+        ));
+        let cohost_pkl = op_manager
+            .ring
+            .connection_manager
+            .get_peer_by_addr(cohost_addr)
+            .unwrap();
+        let fast_pkl = op_manager
+            .ring
+            .connection_manager
+            .get_peer_by_addr(fast_addr)
+            .unwrap();
+        {
+            let mut router = op_manager.ring.router.write();
+            for _ in 0..60 {
+                router.add_event(crate::router::RouteEvent {
+                    peer: fast_pkl.clone(),
+                    contract_location: contract,
+                    outcome: crate::router::RouteOutcome::Success {
+                        time_to_response_start: Duration::from_millis(2),
+                        payload_size: 1024,
+                        payload_transfer_time: Duration::ZERO,
+                    },
+                    op_type: Some(crate::node::network_status::OpType::Subscribe),
+                });
+                router.add_event(crate::router::RouteEvent {
+                    peer: cohost_pkl.clone(),
+                    contract_location: contract,
+                    outcome: crate::router::RouteOutcome::Failure,
+                    op_type: Some(crate::node::network_status::OpType::Subscribe),
+                });
+            }
+        }
+        let key = ContractKey::from_id_and_code(instance_id, CodeHash::new([0x11; 32]));
+        op_manager.neighbor_hosting.handle_message(
+            cohost_kp.public(),
+            NeighborHostingMessage::HostingAnnounce {
+                added: vec![instance_id],
+                removed: Vec::new(),
+                is_response: false,
+            },
+        );
+
+        let targets = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let targets_log = targets.clone();
+        tokio::spawn(async move {
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if let NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request {
+                    id, ..
+                })) = msg
+                {
+                    targets_log.lock().push(target);
+                    if reply_tx
+                        .send(crate::node::WaiterReply::Reply(NetMessage::from(
+                            SubscribeMsg::Response {
+                                id,
+                                instance_id,
+                                result: SubscribeMsgResult::Subscribed { key },
+                                hop_count: 1,
+                            },
+                        )))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let outcome = run_renewal_subscribe(
+            op_manager.clone(),
+            instance_id,
+            Transaction::new::<SubscribeMsg>(),
+        )
+        .await;
+        assert!(matches!(outcome, RenewalOutcome::Success), "{outcome:?}");
+        assert_eq!(
+            targets.lock().as_slice(),
+            &[Some(cohost_addr)],
+            "renewal must target the most-keyward hosting neighbor first"
+        );
+    }
+
+    /// Regression test (#6841 Part 3): a relay holding an unlinked local copy
+    /// (e.g. a Tier-0 GET cache, not subscribed and not root) must NOT trap
+    /// a strictly-closer requester's subscribe when a strictly-closer routable
+    /// peer exists: it forwards keyward first, and falls back to hosting the
+    /// local copy only when the keyward search returns NotFound.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_subscribe_defers_unlinked_local_hit_when_requester_and_peer_closer() {
+        use crate::operations::subscribe::SubscribeMsgResult;
+        use freenet_stdlib::prelude::WrappedState;
+
+        for fallback_not_found in [false, true] {
+            let id = if fallback_not_found {
+                "relay-sub-defer-unlinked-fallback-6841"
+            } else {
+                "relay-sub-defer-unlinked-forward-6841"
+            };
+            let (op_manager, mut rx, _peers, _guards, store) =
+                op_manager_with_peers_and_store(id, 0).await;
+            let container = crate::operations::test_utils::make_test_contract(id.as_bytes());
+            let key = container.key();
+            crate::operations::route_attempt::driver_test_support::set_stored_contract(
+                id,
+                Some(container),
+            );
+            let instance_id = *key.id();
+            let contract = crate::ring::Location::from(&key);
+            let own_dist = op_manager
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .unwrap()
+                .distance(contract)
+                .as_f64();
+
+            let requester_addr =
+                pick_addr_with_dist_sub(contract, 10, 32101, |d| d < own_dist * 0.7);
+            let closer_peer_addr =
+                pick_addr_with_dist_sub(contract, 11, 32102, |d| d < own_dist * 0.4);
+            let req_kp = crate::transport::TransportKeypair::new();
+            let closer_kp = crate::transport::TransportKeypair::new();
+            assert!(op_manager.ring.connection_manager.add_connection(
+                crate::ring::Location::from_address(&requester_addr),
+                requester_addr,
+                req_kp.public().clone(),
+                false,
+            ));
+            assert!(op_manager.ring.connection_manager.add_connection(
+                crate::ring::Location::from_address(&closer_peer_addr),
+                closer_peer_addr,
+                closer_kp.public().clone(),
+                false,
+            ));
+
+            *store.lock() = Some((key, WrappedState::new(vec![7; 32])));
+            op_manager.ring.host_contract(
+                key,
+                32,
+                crate::ring::AccessType::Get,
+                crate::ring::HostingCause::Other,
+            );
+            assert!(!op_manager.ring.is_subscribed(&key));
+            assert!(!op_manager.ring.is_subscription_root(&key));
+
+            let forwarded_requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let responses = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let fwd_log = forwarded_requests.clone();
+            let resp_log = responses.clone();
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Some((reply_tx, msg, target)) = rx.recv().await {
+                    match msg {
+                        NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request {
+                            id,
+                            ..
+                        })) => {
+                            fwd_log.lock().push(target);
+                            let result = if fallback_not_found {
+                                SubscribeMsgResult::NotFound
+                            } else {
+                                SubscribeMsgResult::Subscribed { key }
+                            };
+                            if reply_tx
+                                .send(crate::node::WaiterReply::Reply(NetMessage::from(
+                                    SubscribeMsg::Response {
+                                        id,
+                                        instance_id,
+                                        result,
+                                        hop_count: 1,
+                                    },
+                                )))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+                            result,
+                            ..
+                        })) => {
+                            resp_log.lock().push((
+                                target,
+                                matches!(result, SubscribeMsgResult::Subscribed { .. }),
+                            ));
+                            held.push(reply_tx);
+                        }
+                        _ => held.push(reply_tx),
+                    }
+                }
+            });
+
+            let tx = Transaction::new::<SubscribeMsg>();
+            start_relay_subscribe(
+                op_manager.clone(),
+                tx,
+                instance_id,
+                5,
+                VisitedPeers::new(&tx),
+                false,
+                requester_addr,
+                false,
+            )
+            .await
+            .expect("relay subscribe starts");
+
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            assert_eq!(
+                forwarded_requests.lock().as_slice(),
+                &[Some(closer_peer_addr)],
+                "unlinked farther relay must forward keyward instead of trapping closer requester (fallback={fallback_not_found})"
+            );
+            assert_eq!(
+                responses.lock().as_slice(),
+                &[(Some(requester_addr), true)],
+                "requester must receive Subscribed whether from upstream or local fallback (fallback={fallback_not_found})"
+            );
+            assert!(
+                op_manager.ring.has_downstream_subscribers(&key),
+                "deferred fallback/forward must register requester as downstream (fallback={fallback_not_found})"
+            );
+        }
+    }
+
+    /// Regression test (#6841): `run_renewal_subscribe` must exclude downstream
+    /// subscribers from the keyward co-host `first_hop` selection so a host
+    /// never renews through its own downstream subscriber (R -> D -> R cycle).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn run_renewal_subscribe_skips_downstream_subscriber_peer() {
+        use crate::message::NeighborHostingMessage;
+        use crate::operations::subscribe::SubscribeMsgResult;
+        use freenet_stdlib::prelude::{CodeHash, ContractKey};
+
+        let (op_manager, mut rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("renewal-skip-downstream-6841", 0).await;
+        let instance_id = ContractInstanceId::new([0x5b; 32]);
+        let key = ContractKey::from_id_and_code(instance_id, CodeHash::new([0x15; 32]));
+        let contract = crate::ring::Location::from(&key);
+        let own_dist = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .unwrap()
+            .distance(contract)
+            .as_f64();
+
+        let downstream_addr = pick_addr_with_dist_sub(contract, 12, 32011, |d| d < own_dist * 0.2);
+        let upstream_addr = pick_addr_with_dist_sub(contract, 13, 32012, |d| {
+            d >= own_dist * 0.4 && d < own_dist * 0.7
+        });
+        let ds_kp = crate::transport::TransportKeypair::new();
+        let up_kp = crate::transport::TransportKeypair::new();
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::from_address(&downstream_addr),
+            downstream_addr,
+            ds_kp.public().clone(),
+            false,
+        ));
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::from_address(&upstream_addr),
+            upstream_addr,
+            up_kp.public().clone(),
+            false,
+        ));
+
+        op_manager.ring.host_contract(
+            key,
+            32,
+            crate::ring::AccessType::Subscribe,
+            crate::ring::HostingCause::Other,
+        );
+        assert!(!matches!(
+            op_manager.ring.add_downstream_subscriber(
+                &key,
+                crate::ring::interest::PeerKey(ds_kp.public().clone())
+            ),
+            crate::ring::AddSubscriberOutcome::Rejected
+        ));
+        // Both peers announce hosting the contract; downstream_addr is closer
+        // but must be skipped as our own downstream subscriber.
+        for kp in [&ds_kp, &up_kp] {
+            op_manager.neighbor_hosting.handle_message(
+                kp.public(),
+                NeighborHostingMessage::HostingAnnounce {
+                    added: vec![instance_id],
+                    removed: Vec::new(),
+                    is_response: false,
+                },
+            );
+        }
+
+        let targets = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let targets_log = targets.clone();
+        tokio::spawn(async move {
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if let NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request {
+                    id, ..
+                })) = msg
+                {
+                    targets_log.lock().push(target);
+                    if reply_tx
+                        .send(crate::node::WaiterReply::Reply(NetMessage::from(
+                            SubscribeMsg::Response {
+                                id,
+                                instance_id,
+                                result: SubscribeMsgResult::Subscribed { key },
+                                hop_count: 1,
+                            },
+                        )))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let outcome = run_renewal_subscribe(
+            op_manager.clone(),
+            instance_id,
+            Transaction::new::<SubscribeMsg>(),
+        )
+        .await;
+        assert!(matches!(outcome, RenewalOutcome::Success), "{outcome:?}");
+        assert_eq!(
+            targets.lock().as_slice(),
+            &[Some(upstream_addr)],
+            "renewal must skip downstream subscriber even when it is closest co-host"
+        );
+    }
+
+    /// Negative-path coverage for `defer_unlinked_local_hit` (#6841): when any
+    /// of the deferral preconditions fails (loopback, subscribed, subscription
+    /// root, requester farther than self, or no strictly-closer routable peer),
+    /// `drive_relay_subscribe` serves the local hit immediately without
+    /// forwarding keyward.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_subscribe_does_not_defer_local_hit_on_negative_conditions() {
+        use crate::operations::subscribe::SubscribeMsgResult;
+        use freenet_stdlib::prelude::WrappedState;
+
+        #[derive(Clone, Copy)]
+        enum Case {
+            Loopback,
+            HtlZero,
+            Subscribed,
+            SubscriptionRoot,
+            RequesterFarther,
+            NoCloserPeer,
+            OnlyTransientCloserPeer,
+        }
+
+        for case in [
+            Case::Loopback,
+            Case::HtlZero,
+            Case::Subscribed,
+            Case::SubscriptionRoot,
+            Case::RequesterFarther,
+            Case::NoCloserPeer,
+            Case::OnlyTransientCloserPeer,
+        ] {
+            let label = match case {
+                Case::Loopback => "relay-sub-nodefer-loopback",
+                Case::HtlZero => "relay-sub-nodefer-htl-zero",
+                Case::Subscribed => "relay-sub-nodefer-subscribed",
+                Case::SubscriptionRoot => "relay-sub-nodefer-root",
+                Case::RequesterFarther => "relay-sub-nodefer-req-far",
+                Case::NoCloserPeer => "relay-sub-nodefer-no-closer",
+                Case::OnlyTransientCloserPeer => "relay-sub-nodefer-transient",
+            };
+            let (op_manager, mut rx, _peers, _guards, store) =
+                op_manager_with_peers_and_store(label, 0).await;
+            let container = crate::operations::test_utils::make_test_contract(b"neg-defer-6841");
+            let key = container.key();
+            crate::operations::route_attempt::driver_test_support::set_stored_contract(
+                label,
+                Some(container),
+            );
+            let instance_id = *key.id();
+            let contract = crate::ring::Location::from(&key);
+            let own_dist = op_manager
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .unwrap()
+                .distance(contract)
+                .as_f64();
+
+            let requester_addr = match case {
+                Case::RequesterFarther => {
+                    pick_addr_with_dist_sub(contract, 10, 32201, |d| d > own_dist)
+                }
+                Case::Loopback
+                | Case::HtlZero
+                | Case::Subscribed
+                | Case::SubscriptionRoot
+                | Case::NoCloserPeer
+                | Case::OnlyTransientCloserPeer => {
+                    pick_addr_with_dist_sub(contract, 10, 32201, |d| d < own_dist * 0.7)
+                }
+            };
+            let req_kp = crate::transport::TransportKeypair::new();
+            assert!(op_manager.ring.connection_manager.add_connection(
+                crate::ring::Location::from_address(&requester_addr),
+                requester_addr,
+                req_kp.public().clone(),
+                false,
+            ));
+
+            match case {
+                Case::SubscriptionRoot | Case::NoCloserPeer => {
+                    // Add only a farther peer (so node is subscription root / has no closer peer).
+                    let farther_addr =
+                        pick_addr_with_dist_sub(contract, 11, 32202, |d| d > own_dist);
+                    let f_kp = crate::transport::TransportKeypair::new();
+                    assert!(op_manager.ring.connection_manager.add_connection(
+                        crate::ring::Location::from_address(&farther_addr),
+                        farther_addr,
+                        f_kp.public().clone(),
+                        false,
+                    ));
+                }
+                Case::OnlyTransientCloserPeer => {
+                    let closer_addr =
+                        pick_addr_with_dist_sub(contract, 11, 32202, |d| d < own_dist * 0.3);
+                    let c_kp = crate::transport::TransportKeypair::new();
+                    assert!(op_manager.ring.connection_manager.add_connection(
+                        crate::ring::Location::from_address(&closer_addr),
+                        closer_addr,
+                        c_kp.public().clone(),
+                        false,
+                    ));
+                    assert!(op_manager.ring.connection_manager.try_register_transient(
+                        closer_addr,
+                        Some(crate::ring::Location::from_address(&closer_addr)),
+                    ));
+                }
+                Case::Loopback | Case::HtlZero | Case::Subscribed | Case::RequesterFarther => {
+                    let closer_addr =
+                        pick_addr_with_dist_sub(contract, 11, 32202, |d| d < own_dist * 0.3);
+                    let c_kp = crate::transport::TransportKeypair::new();
+                    assert!(op_manager.ring.connection_manager.add_connection(
+                        crate::ring::Location::from_address(&closer_addr),
+                        closer_addr,
+                        c_kp.public().clone(),
+                        false,
+                    ));
+                }
+            }
+
+            *store.lock() = Some((key, WrappedState::new(vec![7; 32])));
+            op_manager.ring.host_contract(
+                key,
+                32,
+                crate::ring::AccessType::Get,
+                crate::ring::HostingCause::Other,
+            );
+            if matches!(case, Case::Subscribed) {
+                let _ = op_manager.ring.subscribe(key);
+                let closer_kp = op_manager
+                    .ring
+                    .connection_manager
+                    .get_connections_by_location()
+                    .values()
+                    .flatten()
+                    .find(|c| c.location.socket_addr() != Some(requester_addr))
+                    .expect("closer peer connected")
+                    .location
+                    .pub_key
+                    .clone();
+                op_manager.interest_manager.register_peer_interest(
+                    &key,
+                    crate::ring::interest::PeerKey(closer_kp),
+                    None,
+                    true,
+                );
+            }
+
+            let forwarded_requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let responses = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let fwd_log = forwarded_requests.clone();
+            let resp_log = responses.clone();
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Some((reply_tx, msg, target)) = rx.recv().await {
+                    match msg {
+                        NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request {
+                            ..
+                        })) => {
+                            fwd_log.lock().push(target);
+                            held.push(reply_tx);
+                        }
+                        NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+                            result,
+                            ..
+                        })) => {
+                            resp_log.lock().push((
+                                target,
+                                matches!(result, SubscribeMsgResult::Subscribed { .. }),
+                            ));
+                            held.push(reply_tx);
+                        }
+                        _ => held.push(reply_tx),
+                    }
+                }
+            });
+
+            let tx = Transaction::new::<SubscribeMsg>();
+            let loopback = matches!(case, Case::Loopback);
+            let htl = if matches!(case, Case::HtlZero) { 0 } else { 5 };
+            start_relay_subscribe(
+                op_manager.clone(),
+                tx,
+                instance_id,
+                htl,
+                VisitedPeers::new(&tx),
+                false,
+                requester_addr,
+                loopback,
+            )
+            .await
+            .expect("relay subscribe starts");
+
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            assert!(
+                forwarded_requests.lock().is_empty(),
+                "negative case {label} must not forward before serving local hit: {:?}",
+                *forwarded_requests.lock()
+            );
+            assert_eq!(
+                responses.lock().as_slice(),
+                &[(Some(requester_addr), true)],
+                "negative case {label} must serve Subscribed from local hit"
+            );
+        }
+    }
+
+    /// Regression test (#6841): when a deferred unlinked local-hit forward
+    /// fails (`SubscribeForwardOutcome::Failed`, e.g. dropped/errored send) it
+    /// must still fall back to hosting the local copy (or reply `NotFound` if
+    /// fallback hits `LaneOverload`).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_subscribe_deferred_local_hit_falls_back_on_forward_failed_and_overload() {
+        use crate::operations::subscribe::SubscribeMsgResult;
+        use freenet_stdlib::prelude::WrappedState;
+
+        for overloaded in [false, true] {
+            let id = if overloaded {
+                "relay-sub-defer-failed-overload-6841"
+            } else {
+                "relay-sub-defer-failed-fallback-6841"
+            };
+            let (op_manager, mut rx, _peers, _guards, store) =
+                op_manager_with_peers_and_store(id, 0).await;
+            let container = crate::operations::test_utils::make_test_contract(id.as_bytes());
+            let key = container.key();
+            crate::operations::route_attempt::driver_test_support::set_stored_contract(
+                id,
+                Some(container),
+            );
+            let instance_id = *key.id();
+            let contract = crate::ring::Location::from(&key);
+            let own_dist = op_manager
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .unwrap()
+                .distance(contract)
+                .as_f64();
+
+            let requester_addr =
+                pick_addr_with_dist_sub(contract, 14, 32301, |d| d < own_dist * 0.7);
+            let closer_peer_addr =
+                pick_addr_with_dist_sub(contract, 15, 32302, |d| d < own_dist * 0.4);
+            let req_kp = crate::transport::TransportKeypair::new();
+            let closer_kp = crate::transport::TransportKeypair::new();
+            assert!(op_manager.ring.connection_manager.add_connection(
+                crate::ring::Location::from_address(&requester_addr),
+                requester_addr,
+                req_kp.public().clone(),
+                false,
+            ));
+            assert!(op_manager.ring.connection_manager.add_connection(
+                crate::ring::Location::from_address(&closer_peer_addr),
+                closer_peer_addr,
+                closer_kp.public().clone(),
+                false,
+            ));
+
+            *store.lock() = Some((key, WrappedState::new(vec![7; 32])));
+            if !overloaded {
+                op_manager.ring.host_contract(
+                    key,
+                    32,
+                    crate::ring::AccessType::Get,
+                    crate::ring::HostingCause::Other,
+                );
+            }
+            let forwarded_requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let responses = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let fwd_log = forwarded_requests.clone();
+            let resp_log = responses.clone();
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Some((reply_tx, msg, target)) = rx.recv().await {
+                    match msg {
+                        NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request {
+                            ..
+                        })) => {
+                            fwd_log.lock().push(target);
+                            if overloaded {
+                                // Trigger lane overload once the deferred forward is in flight,
+                                // so fallback `try_host_local_subscribe_hit` hits `LaneOverload`.
+                                crate::operations::route_attempt::driver_test_support::overload_relay_lane(id);
+                            }
+                            // Drop `reply_tx` without replying so `send_to_and_await`
+                            // fails -> `SubscribeForwardOutcome::Failed`.
+                            drop(reply_tx);
+                        }
+                        NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+                            result,
+                            ..
+                        })) => {
+                            resp_log.lock().push((
+                                target,
+                                matches!(result, SubscribeMsgResult::Subscribed { .. }),
+                            ));
+                            held.push(reply_tx);
+                        }
+                        _ => held.push(reply_tx),
+                    }
+                }
+            });
+
+            let tx = Transaction::new::<SubscribeMsg>();
+            start_relay_subscribe(
+                op_manager.clone(),
+                tx,
+                instance_id,
+                5,
+                VisitedPeers::new(&tx),
+                false,
+                requester_addr,
+                false,
+            )
+            .await
+            .expect("relay subscribe starts");
+
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            assert_eq!(
+                forwarded_requests.lock().as_slice(),
+                &[Some(closer_peer_addr)]
+            );
+            assert_eq!(
+                responses.lock().as_slice(),
+                &[(Some(requester_addr), !overloaded)],
+                "failed deferred forward must fall back to local hit (overloaded={overloaded})"
+            );
+            assert_eq!(
+                op_manager.ring.has_downstream_subscribers(&key),
+                !overloaded,
+                "deferred fallback registration must match admission outcome (overloaded={overloaded})"
+            );
+        }
+    }
+
+    /// Regression test (#6841): `drive_relay_subscribe` (normal relay forward,
+    /// without a local copy) must prefer a strictly-closer peer over a farther
+    /// peer that the router has learned to prefer.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_subscribe_prefers_descended_closer_over_warmer_farther() {
+        use crate::operations::subscribe::SubscribeMsgResult;
+        use freenet_stdlib::prelude::{CodeHash, ContractKey};
+
+        let (op_manager, mut rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-sub-descent-6841", 0).await;
+        let instance_id = ContractInstanceId::new([0x71; 32]);
+        let key = ContractKey::from_id_and_code(instance_id, CodeHash::new([0x21; 32]));
+        let contract = crate::ring::Location::from(&instance_id);
+        let own_dist = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .unwrap()
+            .distance(contract)
+            .as_f64();
+
+        let requester_addr = pick_addr_with_dist_sub(contract, 10, 32401, |d| d > own_dist * 1.1);
+        let closer_addr = pick_addr_with_dist_sub(contract, 11, 32402, |d| d < own_dist * 0.4);
+        let farther_addr = pick_addr_with_dist_sub(contract, 12, 32403, |d| d > own_dist * 1.3);
+        for addr in [requester_addr, closer_addr, farther_addr] {
+            let kp = crate::transport::TransportKeypair::new();
+            assert!(op_manager.ring.connection_manager.add_connection(
+                crate::ring::Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            ));
+        }
+
+        let closer_pkl = op_manager
+            .ring
+            .connection_manager
+            .get_peer_by_addr(closer_addr)
+            .unwrap();
+        let farther_pkl = op_manager
+            .ring
+            .connection_manager
+            .get_peer_by_addr(farther_addr)
+            .unwrap();
+        crate::operations::test_utils::warm_router_to_prefer_farther_peer(
+            &op_manager.ring,
+            contract,
+            &farther_pkl,
+            &[&closer_pkl],
+            crate::node::network_status::OpType::Subscribe,
+        );
+        let undescended = op_manager.ring.k_closest_potentially_hosting(
+            crate::router::dataset::DecisionLog::Unlogged,
+            &instance_id,
+            [requester_addr].as_slice(),
+            3,
+        );
+        assert_eq!(
+            undescended.first().and_then(|p| p.socket_addr()),
+            Some(farther_addr),
+            "precondition: without descent, router puts warmed farther peer first"
+        );
+
+        let forwarded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let fwd_log = forwarded.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if let NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request {
+                    id, ..
+                })) = msg
+                {
+                    fwd_log.lock().push(target);
+                    if reply_tx
+                        .send(crate::node::WaiterReply::Reply(NetMessage::from(
+                            SubscribeMsg::Response {
+                                id,
+                                instance_id,
+                                result: SubscribeMsgResult::Subscribed { key },
+                                hop_count: 1,
+                            },
+                        )))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                } else {
+                    held.push(reply_tx);
+                }
+            }
+        });
+
+        let tx = Transaction::new::<SubscribeMsg>();
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            5,
+            VisitedPeers::new(&tx),
+            false,
+            requester_addr,
+            false,
+        )
+        .await
+        .expect("relay subscribe starts");
+
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            forwarded.lock().as_slice(),
+            &[Some(closer_addr)],
+            "relay subscribe must forward to strictly-closer peer over warmed farther peer"
+        );
+    }
+
+    /// Regression test (#6841): both client initial selection (`prepare_initial_request`)
+    /// and retry selection (`advance_to_next_peer`) must use keyward descent so
+    /// a router-preferred farther peer is never picked while any strictly-closer
+    /// unvisited peer exists.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_client_subscribe_and_retry_prefer_descended_closer_over_warmer_farther() {
+        use crate::operations::subscribe::SubscribeMsgResult;
+        use freenet_stdlib::prelude::{CodeHash, ContractKey};
+
+        let (op_manager, mut rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("client-sub-descent-retry-6841", 0).await;
+        let instance_id = ContractInstanceId::new([0x72; 32]);
+        let key = ContractKey::from_id_and_code(instance_id, CodeHash::new([0x22; 32]));
+        let contract = crate::ring::Location::from(&instance_id);
+        let own_dist = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .unwrap()
+            .distance(contract)
+            .as_f64();
+
+        // MAX_BREADTH is 3, so connect 3 closer peers up front and connect a 4th
+        // closer peer right before the 3rd fails so `advance_to_next_peer` must
+        // call `fresh_candidates` (`descended_k_closest_potentially_hosting`).
+        let closer_1 = pick_addr_with_dist_sub(contract, 10, 32501, |d| d < own_dist * 0.25);
+        let closer_2 = pick_addr_with_dist_sub(contract, 11, 32502, |d| {
+            d >= own_dist * 0.25 && d < own_dist * 0.45
+        });
+        let closer_3 = pick_addr_with_dist_sub(contract, 12, 32503, |d| {
+            d >= own_dist * 0.45 && d < own_dist * 0.65
+        });
+        let closer_4 = pick_addr_with_dist_sub(contract, 13, 32504, |d| {
+            d >= own_dist * 0.65 && d < own_dist * 0.85
+        });
+        let farther_addr = pick_addr_with_dist_sub(contract, 14, 32505, |d| d > own_dist * 1.2);
+
+        for addr in [closer_1, closer_2, closer_3, farther_addr] {
+            let kp = crate::transport::TransportKeypair::new();
+            assert!(op_manager.ring.connection_manager.add_connection(
+                crate::ring::Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            ));
+        }
+        let p1 = op_manager
+            .ring
+            .connection_manager
+            .get_peer_by_addr(closer_1)
+            .unwrap();
+        let p2 = op_manager
+            .ring
+            .connection_manager
+            .get_peer_by_addr(closer_2)
+            .unwrap();
+        let p3 = op_manager
+            .ring
+            .connection_manager
+            .get_peer_by_addr(closer_3)
+            .unwrap();
+        let p_far = op_manager
+            .ring
+            .connection_manager
+            .get_peer_by_addr(farther_addr)
+            .unwrap();
+        crate::operations::test_utils::warm_router_to_prefer_farther_peer(
+            &op_manager.ring,
+            contract,
+            &p_far,
+            &[&p1, &p2, &p3],
+            crate::node::network_status::OpType::Subscribe,
+        );
+        let undescended = op_manager.ring.k_closest_potentially_hosting(
+            crate::router::dataset::DecisionLog::Unlogged,
+            &instance_id,
+            [].as_slice(),
+            3,
+        );
+        assert_eq!(
+            undescended.first().and_then(|p| p.socket_addr()),
+            Some(farther_addr),
+            "precondition: without descent, router puts warmed farther peer first"
+        );
+
+        let targets = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let targets_log = targets.clone();
+        let op_mgr_spawn = op_manager.clone();
+        tokio::spawn(async move {
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if let NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request {
+                    id, ..
+                })) = msg
+                {
+                    targets_log.lock().push(target);
+                    if target == Some(closer_3) {
+                        // Connect closer_4 before returning NotFound so the retry
+                        // round sees both {closer_4, farther_addr} after closer_1..3
+                        // are in `visited`.
+                        let kp4 = crate::transport::TransportKeypair::new();
+                        assert!(op_mgr_spawn.ring.connection_manager.add_connection(
+                            crate::ring::Location::from_address(&closer_4),
+                            closer_4,
+                            kp4.public().clone(),
+                            false,
+                        ));
+                        let p4 = op_mgr_spawn
+                            .ring
+                            .connection_manager
+                            .get_peer_by_addr(closer_4)
+                            .unwrap();
+                        crate::operations::test_utils::warm_router_to_prefer_farther_peer(
+                            &op_mgr_spawn.ring,
+                            contract,
+                            &p_far,
+                            &[&p4],
+                            crate::node::network_status::OpType::Subscribe,
+                        );
+                    }
+                    let result = if target == Some(closer_4) {
+                        SubscribeMsgResult::Subscribed { key }
+                    } else {
+                        SubscribeMsgResult::NotFound
+                    };
+                    if reply_tx
+                        .send(crate::node::WaiterReply::Reply(NetMessage::from(
+                            SubscribeMsg::Response {
+                                id,
+                                instance_id,
+                                result,
+                                hop_count: 1,
+                            },
+                        )))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let outcome = drive_client_subscribe_inner(
+            &op_manager,
+            instance_id,
+            Transaction::new::<SubscribeMsg>(),
+            false,
+            crate::operations::subscribe::InterestOwner::Clients,
+            None,
+            &[],
+        )
+        .await
+        .expect("client subscribe succeeds");
+        assert!(
+            matches!(outcome, DriverOutcome::Publish(Ok(_))),
+            "{outcome:?}"
+        );
+        let recorded = targets.lock().clone();
+        assert_eq!(
+            recorded.len(),
+            4,
+            "expected 3 initial-breadth attempts + 1 retry: {recorded:?}"
+        );
+        assert_eq!(
+            recorded[3],
+            Some(closer_4),
+            "retry must pick descended closer_4 over warmed farther peer: {recorded:?}"
+        );
+        assert!(
+            !recorded.contains(&Some(farther_addr)),
+            "farther peer must never be chosen while closer peers remain: {recorded:?}"
+        );
+    }
+
+    /// Regression test (#6841): when a deferred keyward forward stalls silently,
+    /// its 5 s timeout expires well inside the 20 s renewal budget and falls
+    /// back to hosting the local copy and registering the requester.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_subscribe_deferred_local_hit_timeout_falls_back_within_renewal_budget() {
+        use crate::operations::subscribe::SubscribeMsgResult;
+        use freenet_stdlib::prelude::WrappedState;
+
+        let id = "relay-sub-defer-timeout-fallback-6841";
+        let (op_manager, mut rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store(id, 0).await;
+        let container = crate::operations::test_utils::make_test_contract(id.as_bytes());
+        let key = container.key();
+        crate::operations::route_attempt::driver_test_support::set_stored_contract(
+            id,
+            Some(container),
+        );
+        let instance_id = *key.id();
+        let contract = crate::ring::Location::from(&key);
+        let own_dist = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .unwrap()
+            .distance(contract)
+            .as_f64();
+
+        let requester_addr = pick_addr_with_dist_sub(contract, 16, 32601, |d| d < own_dist * 0.7);
+        let closer_peer_addr = pick_addr_with_dist_sub(contract, 17, 32602, |d| d < own_dist * 0.4);
+        for addr in [requester_addr, closer_peer_addr] {
+            let kp = crate::transport::TransportKeypair::new();
+            assert!(op_manager.ring.connection_manager.add_connection(
+                crate::ring::Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            ));
+        }
+        *store.lock() = Some((key, WrappedState::new(vec![7; 32])));
+        op_manager.ring.host_contract(
+            key,
+            32,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+
+        let forwarded_requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let responses = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let fwd_log = forwarded_requests.clone();
+        let resp_log = responses.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                match msg {
+                    NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request { .. })) => {
+                        fwd_log.lock().push(target);
+                        // Hold `reply_tx` silently to force the deferred forward timeout.
+                        held.push(reply_tx);
+                    }
+                    NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+                        result,
+                        ..
+                    })) => {
+                        resp_log.lock().push((
+                            target,
+                            matches!(result, SubscribeMsgResult::Subscribed { .. }),
+                        ));
+                        held.push(reply_tx);
+                    }
+                    _ => held.push(reply_tx),
+                }
+            }
+        });
+
+        let tx = Transaction::new::<SubscribeMsg>();
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            5,
+            VisitedPeers::new(&tx),
+            true,
+            requester_addr,
+            false,
+        )
+        .await
+        .expect("relay subscribe starts");
+
+        // Advance paused virtual time by 6s (> 5s deferred forward timeout,
+        // well under the 20s renewal budget).
+        tokio::time::sleep(Duration::from_secs(6)).await;
+
+        assert_eq!(
+            forwarded_requests.lock().as_slice(),
+            &[Some(closer_peer_addr)]
+        );
+        assert_eq!(
+            responses.lock().as_slice(),
+            &[(Some(requester_addr), true)],
+            "timed-out deferred forward must fall back and answer Subscribed within 6s"
+        );
+        assert!(
+            op_manager.ring.has_downstream_subscribers(&key),
+            "requester must be registered as downstream after timeout fallback"
+        );
+        let failures =
+            crate::operations::route_attempt::driver_test_support::failed_addrs(&op_manager);
+        assert!(
+            failures.is_empty(),
+            "5s deferred local-hit timeout must not record a peer route failure: {:?}",
+            failures
+        );
+    }
+
+    /// Regression test (#6841): when `run_renewal_subscribe`'s directed co-host
+    /// `first_hop` stalls, its attempt is capped below the renewal budget and
+    /// falls back to descended ring alternatives rather than a warmed farther peer.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn run_renewal_subscribe_falls_back_to_descended_ring_when_cohost_stalls() {
+        use crate::message::NeighborHostingMessage;
+        use crate::operations::subscribe::SubscribeMsgResult;
+        use freenet_stdlib::prelude::{CodeHash, ContractKey};
+
+        let (op_manager, mut rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("renewal-fallback-descended-6841", 0).await;
+        let instance_id = ContractInstanceId::new([0x73; 32]);
+        let key = ContractKey::from_id_and_code(instance_id, CodeHash::new([0x23; 32]));
+        let contract = crate::ring::Location::from(&instance_id);
+        let own_dist = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .unwrap()
+            .distance(contract)
+            .as_f64();
+
+        let cohost_addr = pick_addr_with_dist_sub(contract, 18, 32701, |d| d < own_dist * 0.25);
+        let ring_closer = pick_addr_with_dist_sub(contract, 19, 32702, |d| {
+            d >= own_dist * 0.4 && d < own_dist * 0.7
+        });
+        let farther_addr = pick_addr_with_dist_sub(contract, 20, 32703, |d| d > own_dist * 1.2);
+        let cohost_kp = crate::transport::TransportKeypair::new();
+        for (addr, kp) in [
+            (cohost_addr, &cohost_kp),
+            (ring_closer, &crate::transport::TransportKeypair::new()),
+            (farther_addr, &crate::transport::TransportKeypair::new()),
+        ] {
+            assert!(op_manager.ring.connection_manager.add_connection(
+                crate::ring::Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            ));
+        }
+
+        let ring_closer_pkl = op_manager
+            .ring
+            .connection_manager
+            .get_peer_by_addr(ring_closer)
+            .unwrap();
+        let farther_pkl = op_manager
+            .ring
+            .connection_manager
+            .get_peer_by_addr(farther_addr)
+            .unwrap();
+        crate::operations::test_utils::warm_router_to_prefer_farther_peer(
+            &op_manager.ring,
+            contract,
+            &farther_pkl,
+            &[&ring_closer_pkl],
+            crate::node::network_status::OpType::Subscribe,
+        );
+        op_manager.neighbor_hosting.handle_message(
+            cohost_kp.public(),
+            NeighborHostingMessage::HostingAnnounce {
+                added: vec![instance_id],
+                removed: Vec::new(),
+                is_response: false,
+            },
+        );
+
+        let targets = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let targets_log = targets.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if let NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request {
+                    id, ..
+                })) = msg
+                {
+                    targets_log.lock().push(target);
+                    if target == Some(cohost_addr) {
+                        // Stall the preferred co-host so the half-budget timeout fires.
+                        held.push(reply_tx);
+                    } else if reply_tx
+                        .send(crate::node::WaiterReply::Reply(NetMessage::from(
+                            SubscribeMsg::Response {
+                                id,
+                                instance_id,
+                                result: SubscribeMsgResult::Subscribed { key },
+                                hop_count: 1,
+                            },
+                        )))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                } else {
+                    held.push(reply_tx);
+                }
+            }
+        });
+
+        let outcome = run_renewal_subscribe(
+            op_manager.clone(),
+            instance_id,
+            Transaction::new::<SubscribeMsg>(),
+        )
+        .await;
+        assert!(matches!(outcome, RenewalOutcome::Success), "{outcome:?}");
+        assert_eq!(
+            targets.lock().as_slice(),
+            &[Some(cohost_addr), Some(ring_closer)],
+            "stalled co-host renewal must fall back to descended closer ring peer within budget"
+        );
+    }
+
+    /// Regression test (#6841): `run_renewal_subscribe` must exclude connected
+    /// downstream subscribers not only from `first_hop` co-host selection,
+    /// but also from descended ring fallback and retries when `first_hop`
+    /// returns `NotFound`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn run_renewal_subscribe_ring_fallback_skips_downstream_subscriber_peer() {
+        use crate::message::NeighborHostingMessage;
+        use crate::operations::subscribe::SubscribeMsgResult;
+        use freenet_stdlib::prelude::{CodeHash, ContractKey};
+
+        let (op_manager, mut rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("renewal-ring-skip-downstream-6841", 0).await;
+        let instance_id = ContractInstanceId::new([0x5e; 32]);
+        let key = ContractKey::from_id_and_code(instance_id, CodeHash::new([0x18; 32]));
+        let contract = crate::ring::Location::from(&key);
+        let own_dist = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .unwrap()
+            .distance(contract)
+            .as_f64();
+
+        // `downstream_addr` is closest in the ring (non-cohost) so ring
+        // selection would pick it first unless downstream exclusion reaches
+        // `prepare_initial_request` and `advance_to_next_peer`.
+        let downstream_addr = pick_addr_with_dist_sub(contract, 30, 32701, |d| d < own_dist * 0.2);
+        let cohost_addr = pick_addr_with_dist_sub(contract, 31, 32702, |d| {
+            d >= own_dist * 0.3 && d < own_dist * 0.5
+        });
+        let fallback_addr = pick_addr_with_dist_sub(contract, 32, 32703, |d| {
+            d >= own_dist * 0.6 && d < own_dist * 0.8
+        });
+        let ds_kp = crate::transport::TransportKeypair::new();
+        let cohost_kp = crate::transport::TransportKeypair::new();
+        let fb_kp = crate::transport::TransportKeypair::new();
+        for (addr, kp) in [
+            (downstream_addr, &ds_kp),
+            (cohost_addr, &cohost_kp),
+            (fallback_addr, &fb_kp),
+        ] {
+            assert!(op_manager.ring.connection_manager.add_connection(
+                crate::ring::Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            ));
+        }
+
+        op_manager.ring.host_contract(
+            key,
+            32,
+            crate::ring::AccessType::Subscribe,
+            crate::ring::HostingCause::Other,
+        );
+        assert!(!matches!(
+            op_manager.ring.add_downstream_subscriber(
+                &key,
+                crate::ring::interest::PeerKey(ds_kp.public().clone())
+            ),
+            crate::ring::AddSubscriberOutcome::Rejected
+        ));
+        op_manager.neighbor_hosting.handle_message(
+            cohost_kp.public(),
+            NeighborHostingMessage::HostingAnnounce {
+                added: vec![instance_id],
+                removed: Vec::new(),
+                is_response: false,
+            },
+        );
+
+        let targets = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let targets_log = targets.clone();
+        tokio::spawn(async move {
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if let NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request {
+                    id, ..
+                })) = msg
+                {
+                    targets_log.lock().push(target);
+                    let result = if target == Some(cohost_addr) {
+                        SubscribeMsgResult::NotFound
+                    } else {
+                        SubscribeMsgResult::Subscribed { key }
+                    };
+                    if reply_tx
+                        .send(crate::node::WaiterReply::Reply(NetMessage::from(
+                            SubscribeMsg::Response {
+                                id,
+                                instance_id,
+                                result,
+                                hop_count: 1,
+                            },
+                        )))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let outcome = run_renewal_subscribe(
+            op_manager.clone(),
+            instance_id,
+            Transaction::new::<SubscribeMsg>(),
+        )
+        .await;
+        assert!(matches!(outcome, RenewalOutcome::Success), "{outcome:?}");
+        assert_eq!(
+            targets.lock().as_slice(),
+            &[Some(cohost_addr), Some(fallback_addr)],
+            "renewal ring fallback must skip downstream subscriber and pick fallback_addr"
+        );
+    }
+
+    /// Regression test (#6841): when a renewal's only other connected peer is
+    /// an excluded downstream subscriber, the directed co-host gets the full
+    /// 15 s `RENEWAL_PER_ATTEMPT_TIMEOUT` instead of being cut off at 10 s.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn run_renewal_subscribe_single_peer_uses_full_15s_attempt_budget() {
+        use crate::message::NeighborHostingMessage;
+        use crate::operations::subscribe::SubscribeMsgResult;
+        use freenet_stdlib::prelude::{CodeHash, ContractKey};
+
+        let (op_manager, mut rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("renewal-single-peer-15s-6841", 0).await;
+        let instance_id = ContractInstanceId::new([0x5f; 32]);
+        let key = ContractKey::from_id_and_code(instance_id, CodeHash::new([0x19; 32]));
+        let contract = crate::ring::Location::from(&key);
+        let own_dist = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .unwrap()
+            .distance(contract)
+            .as_f64();
+
+        let downstream_addr = pick_addr_with_dist_sub(contract, 33, 32801, |d| d < own_dist * 0.3);
+        let cohost_addr = pick_addr_with_dist_sub(contract, 34, 32802, |d| d < own_dist * 0.5);
+        let ds_kp = crate::transport::TransportKeypair::new();
+        let cohost_kp = crate::transport::TransportKeypair::new();
+        for (addr, kp) in [(downstream_addr, &ds_kp), (cohost_addr, &cohost_kp)] {
+            assert!(op_manager.ring.connection_manager.add_connection(
+                crate::ring::Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            ));
+        }
+
+        op_manager.ring.host_contract(
+            key,
+            32,
+            crate::ring::AccessType::Subscribe,
+            crate::ring::HostingCause::Other,
+        );
+        assert!(!matches!(
+            op_manager.ring.add_downstream_subscriber(
+                &key,
+                crate::ring::interest::PeerKey(ds_kp.public().clone())
+            ),
+            crate::ring::AddSubscriberOutcome::Rejected
+        ));
+        op_manager.neighbor_hosting.handle_message(
+            cohost_kp.public(),
+            NeighborHostingMessage::HostingAnnounce {
+                added: vec![instance_id],
+                removed: Vec::new(),
+                is_response: false,
+            },
+        );
+
+        let targets = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let targets_log = targets.clone();
+        tokio::spawn(async move {
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if let NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request {
+                    id, ..
+                })) = msg
+                {
+                    targets_log.lock().push(target);
+                    // Reply after 11s (> 10s half-budget cap, < 15s single-peer cap).
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(11)).await;
+                        let _send_res = reply_tx
+                            .send(crate::node::WaiterReply::Reply(NetMessage::from(
+                                SubscribeMsg::Response {
+                                    id,
+                                    instance_id,
+                                    result: SubscribeMsgResult::Subscribed { key },
+                                    hop_count: 1,
+                                },
+                            )))
+                            .await;
+                    });
+                }
+            }
+        });
+
+        let outcome = run_renewal_subscribe(
+            op_manager.clone(),
+            instance_id,
+            Transaction::new::<SubscribeMsg>(),
+        )
+        .await;
+        assert!(
+            matches!(outcome, RenewalOutcome::Success),
+            "single routable co-host must get full 15s attempt cap even when an excluded downstream peer is connected: {outcome:?}"
+        );
+        assert_eq!(targets.lock().as_slice(), &[Some(cohost_addr)]);
+    }
+
+    /// Regression test (#6841): `register_host` on an unlinked local hit calls
+    /// `ring.subscribe(key)` (so renewals can later link it) without setting
+    /// any `is_upstream` peer in `interest_manager`. A subsequent relay
+    /// `Subscribe::Request` after a strictly-closer peer connects must still
+    /// see `!has_connected_upstream_interest` and defer keyward rather than
+    /// short-circuiting on `ring.is_subscribed(&key)`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_subscribe_unlinked_local_hit_with_prior_downstream_still_defers() {
+        use crate::operations::subscribe::SubscribeMsgResult;
+        use freenet_stdlib::prelude::WrappedState;
+
+        let id = "relay-sub-unlinked-prior-downstream-6841";
+        let (op_manager, mut rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store(id, 0).await;
+        let container = crate::operations::test_utils::make_test_contract(id.as_bytes());
+        let key = container.key();
+        crate::operations::route_attempt::driver_test_support::set_stored_contract(
+            id,
+            Some(container),
+        );
+        let instance_id = *key.id();
+        let contract = crate::ring::Location::from(&key);
+        let own_dist = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .unwrap()
+            .distance(contract)
+            .as_f64();
+
+        let req1_addr = pick_addr_with_dist_sub(contract, 35, 32901, |d| {
+            d > own_dist * 0.6 && d < own_dist * 0.8
+        });
+        let req1_kp = crate::transport::TransportKeypair::new();
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::from_address(&req1_addr),
+            req1_addr,
+            req1_kp.public().clone(),
+            false,
+        ));
+
+        *store.lock() = Some((key, WrappedState::new(vec![9; 32])));
+        op_manager.ring.host_contract(
+            key,
+            32,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+
+        let forwarded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let fwd_log = forwarded.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                match msg {
+                    NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request {
+                        id, ..
+                    })) => {
+                        fwd_log.lock().push(target);
+                        if reply_tx
+                            .send(crate::node::WaiterReply::Reply(NetMessage::from(
+                                SubscribeMsg::Response {
+                                    id,
+                                    instance_id,
+                                    result: SubscribeMsgResult::Subscribed { key },
+                                    hop_count: 1,
+                                },
+                            )))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    _ => held.push(reply_tx),
+                }
+            }
+        });
+
+        // First relay subscribe arrives when no closer peer exists -> hosted as
+        // an unlinked local hit via `register_host(..., upstream_peer: None)`,
+        // which calls `ring.subscribe(key)` without any `is_upstream` peer.
+        start_relay_subscribe(
+            op_manager.clone(),
+            Transaction::new::<SubscribeMsg>(),
+            instance_id,
+            5,
+            VisitedPeers::new(&Transaction::new::<SubscribeMsg>()),
+            false,
+            req1_addr,
+            false,
+        )
+        .await
+        .expect("first relay subscribe starts");
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            op_manager.ring.is_subscribed(&key),
+            "register_host sets ring.is_subscribed on unlinked local hit"
+        );
+        assert!(
+            !crate::operations::subscribe::has_connected_upstream_interest(&op_manager, &key),
+            "unlinked local hit must have no connected upstream interest"
+        );
+        assert!(forwarded.lock().is_empty());
+
+        // Now a second closer requester and a strictly closer peer connect.
+        let req2_addr = pick_addr_with_dist_sub(contract, 36, 32902, |d| {
+            d > own_dist * 0.4 && d < own_dist * 0.55
+        });
+        let closer_addr = pick_addr_with_dist_sub(contract, 37, 32903, |d| d < own_dist * 0.2);
+        for addr in [req2_addr, closer_addr] {
+            let kp = crate::transport::TransportKeypair::new();
+            assert!(op_manager.ring.connection_manager.add_connection(
+                crate::ring::Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            ));
+        }
+
+        start_relay_subscribe(
+            op_manager.clone(),
+            Transaction::new::<SubscribeMsg>(),
+            instance_id,
+            5,
+            VisitedPeers::new(&Transaction::new::<SubscribeMsg>()),
+            false,
+            req2_addr,
+            false,
+        )
+        .await
+        .expect("second relay subscribe starts");
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            forwarded.lock().as_slice(),
+            &[Some(closer_addr)],
+            "second subscribe must still defer and forward to closer_addr despite ring.is_subscribed"
+        );
+    }
+
+    /// Regression test (#6841): a peer that is both `is_upstream = true` in
+    /// `interest_manager` and a lease-valid downstream subscriber in
+    /// `downstream_subscribers` is a mutual A<->B cycle, not an independent
+    /// upstream link, so `has_connected_upstream_interest` must ignore it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn has_connected_upstream_interest_excludes_mutual_downstream_subscriber() {
+        use freenet_stdlib::prelude::{CodeHash, ContractKey};
+
+        let (op_manager, _rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("sub-mutual-downstream-6841", 0).await;
+        let instance_id = ContractInstanceId::new([0x6a; 32]);
+        let key = ContractKey::from_id_and_code(instance_id, CodeHash::new([0x21; 32]));
+        let contract = crate::ring::Location::from(&key);
+        let own_dist = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .unwrap()
+            .distance(contract)
+            .as_f64();
+
+        let mutual_addr = pick_addr_with_dist_sub(contract, 38, 32911, |d| d < own_dist * 0.4);
+        let real_up_addr = pick_addr_with_dist_sub(contract, 39, 32912, |d| d < own_dist * 0.3);
+        let mutual_kp = crate::transport::TransportKeypair::new();
+        let real_up_kp = crate::transport::TransportKeypair::new();
+        for (addr, kp) in [(mutual_addr, &mutual_kp), (real_up_addr, &real_up_kp)] {
+            assert!(op_manager.ring.connection_manager.add_connection(
+                crate::ring::Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            ));
+        }
+
+        op_manager.ring.host_contract(
+            key,
+            32,
+            crate::ring::AccessType::Subscribe,
+            crate::ring::HostingCause::Other,
+        );
+        let mutual_pk = crate::ring::interest::PeerKey(mutual_kp.public().clone());
+        assert!(!matches!(
+            op_manager
+                .ring
+                .add_downstream_subscriber(&key, mutual_pk.clone()),
+            crate::ring::AddSubscriberOutcome::Rejected
+        ));
+        op_manager
+            .interest_manager
+            .register_peer_interest(&key, mutual_pk, None, true);
+        assert!(
+            !crate::operations::subscribe::has_connected_upstream_interest(&op_manager, &key),
+            "mutual downstream subscriber must not satisfy upstream interest check"
+        );
+
+        op_manager.interest_manager.register_peer_interest(
+            &key,
+            crate::ring::interest::PeerKey(real_up_kp.public().clone()),
+            None,
+            true,
+        );
+        assert!(
+            crate::operations::subscribe::has_connected_upstream_interest(&op_manager, &key),
+            "non-downstream connected upstream peer must satisfy upstream interest check"
+        );
+    }
+
+    /// Regression test (#6841): when a non-root node hosts a contract locally
+    /// and every connected peer is an excluded downstream subscriber,
+    /// `run_renewal_subscribe` must return `Failed` rather than `Success` via
+    /// the isolated-node `LocallyComplete` fallback.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn run_renewal_subscribe_all_downstream_peers_reports_failed_not_success() {
+        use freenet_stdlib::prelude::WrappedState;
+
+        let id = "renewal-all-downstream-6841";
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store(id, 0).await;
+        let container = crate::operations::test_utils::make_test_contract(id.as_bytes());
+        let key = container.key();
+        crate::operations::route_attempt::driver_test_support::set_stored_contract(
+            id,
+            Some(container),
+        );
+        let instance_id = *key.id();
+        let contract = crate::ring::Location::from(&key);
+        let own_dist = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .unwrap()
+            .distance(contract)
+            .as_f64();
+
+        // Closer downstream subscriber makes this node non-root while leaving
+        // zero non-excluded remote peers.
+        let ds_addr = pick_addr_with_dist_sub(contract, 40, 32913, |d| d < own_dist * 0.3);
+        let ds_kp = crate::transport::TransportKeypair::new();
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::from_address(&ds_addr),
+            ds_addr,
+            ds_kp.public().clone(),
+            false,
+        ));
+        *store.lock() = Some((key, WrappedState::new(vec![1; 16])));
+        op_manager.ring.host_contract(
+            key,
+            16,
+            crate::ring::AccessType::Subscribe,
+            crate::ring::HostingCause::Other,
+        );
+        assert!(!matches!(
+            op_manager.ring.add_downstream_subscriber(
+                &key,
+                crate::ring::interest::PeerKey(ds_kp.public().clone()),
+            ),
+            crate::ring::AddSubscriberOutcome::Rejected
+        ));
+
+        let outcome =
+            run_renewal_subscribe(op_manager, instance_id, Transaction::new::<SubscribeMsg>())
+                .await;
+        assert!(
+            matches!(outcome, RenewalOutcome::Failed { .. }),
+            "all-downstream renewal must report Failed instead of LocallyComplete Success: {outcome:?}"
+        );
     }
 }

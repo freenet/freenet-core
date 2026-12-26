@@ -417,6 +417,38 @@ pub(super) enum InitialRequest {
     },
 }
 
+/// Returns `true` when this node has an active upstream interest (`is_upstream`)
+/// for `key` on a currently connected peer that is not also a lease-valid
+/// downstream subscriber on this node.
+///
+/// Used instead of `ring.is_subscribed(key)` when deciding whether a hosted
+/// copy is linked to the subscription tree: `register_host` calls
+/// `ring.subscribe(key)` unconditionally even on unlinked local hits (so
+/// renewals can later re-link them), whereas `interest_manager` records
+/// `is_upstream = true` only when an upstream responder or originator peer
+/// actually holds the subscription edge. Excluding mutual downstream
+/// subscribers prevents an A<->B cycle from treating each other as linked
+/// (#6841).
+pub(crate) fn has_connected_upstream_interest(
+    op_manager: &OpManager,
+    key: &freenet_stdlib::prelude::ContractKey,
+) -> bool {
+    let downstream = op_manager.ring.downstream_subscriber_peers_by_id(key.id());
+    op_manager
+        .interest_manager
+        .get_interested_peers(key)
+        .into_iter()
+        .any(|(peer_key, interest)| {
+            interest.is_upstream
+                && !downstream.contains(&peer_key)
+                && op_manager
+                    .ring
+                    .connection_manager
+                    .get_peer_by_pub_key(&peer_key.0)
+                    .is_some()
+        })
+}
+
 /// Compute the initial "where do we send this subscribe, or do we complete
 /// locally?" decision for a subscribe request.
 ///
@@ -431,18 +463,24 @@ pub(super) enum InitialRequest {
 ///
 /// 1. If the peer has no ring location (hasn't joined), check local contract
 ///    availability and either complete locally or return `PeerNotJoined`.
-/// 2. Query `k_closest_potentially_hosting` with `own_addr` already visited.
-///    If it returns candidates, take the first as the target.
-/// 3. If `k_closest` returned empty, fall back to any connected peer that
-///    hasn't been visited (sorted by location for determinism).
+/// 2. Query `descended_k_closest_potentially_hosting` with `own_addr` (and any
+///    `excluded_peers`) already visited. If it returns candidates, take the
+///    first as the target.
+/// 3. If `descended_k_closest` returned empty, fall back to any connected peer
+///    that hasn't been visited (sorted by location for determinism), or a
+///    bootstrap gateway when empty-ring.
 /// 4. If no fallback is available either, check local contract availability
 ///    one more time (standalone node / sole holder case) and either complete
-///    locally or return `NoHostingPeers`.
+///    locally or return `NoHostingPeers` (renewals with non-empty
+///    `excluded_peers` skip local completion so all-downstream renewals fail
+///    rather than falsely reporting `Success`).
 ///
 /// When `first_hop` is `Some(holder)`, the ring-selection block (branches 2–4)
 /// is bypassed entirely and `holder` is used as the target directly (a directed
-/// subscribe, e.g. driven by a received `SubscribeHint`). The peer-not-joined
-/// check still applies. There are no alternatives in this mode.
+/// subscribe, e.g. driven by a received `SubscribeHint` or a co-host renewal).
+/// The peer-not-joined check still applies. There are no pre-populated
+/// alternatives in this mode (the retry loop falls back to ring selection via
+/// `advance_to_next_peer` if `holder` fails).
 ///
 /// `log_as` says whether this selection is the one that routes, for the routing
 /// dataset: a pre-check whose network result is discarded passes `Unlogged`,
@@ -453,13 +491,16 @@ pub(super) async fn prepare_initial_request(
     instance_id: ContractInstanceId,
     is_renewal: bool,
     first_hop: Option<PeerKeyLocation>,
+    excluded_peers: &[std::net::SocketAddr],
     log_as: crate::router::dataset::DecisionLog,
 ) -> Result<InitialRequest, OpError> {
     let own_addr = match op_manager.ring.connection_manager.peer_addr() {
         Ok(addr) => addr,
         Err(_) => {
             // Peer hasn't joined the network yet - check if contract is available locally
-            if let Some(key) = super::has_contract(op_manager, instance_id).await? {
+            if !(is_renewal && !excluded_peers.is_empty())
+                && let Some(key) = super::has_contract(op_manager, instance_id).await?
+            {
                 tracing::info!(
                     tx = %id,
                     contract = %key,
@@ -490,13 +531,16 @@ pub(super) async fn prepare_initial_request(
     // Find a peer to forward the request to (needed even if we have contract locally)
     let mut visited = super::VisitedPeers::new(&id);
     visited.mark_visited(own_addr);
+    for &addr in excluded_peers {
+        visited.mark_visited(addr);
+    }
 
     // Set when the target is the bootstrap gateway of an empty ring (below).
     let mut via_bootstrap_gateway = false;
 
-    // Directed subscribe: a caller (e.g. a received SubscribeHint) named the
-    // first hop explicitly. Bypass ring selection and target `holder` directly,
-    // with no alternatives.
+    // Directed subscribe: a caller named the first hop explicitly.
+    // Bypass ring selection and target `holder` directly with no pre-populated
+    // alternatives (the retry loop falls back to ring selection if it fails).
     let (target, candidates): (PeerKeyLocation, Vec<PeerKeyLocation>) = if let Some(holder) =
         first_hop
     {
@@ -504,6 +548,7 @@ pub(super) async fn prepare_initial_request(
             tx = %id,
             contract = %instance_id,
             target = ?holder.socket_addr(),
+            is_renewal,
             phase = "directed_first_hop",
             "Using caller-supplied first hop for subscription (bypassing ring selection)"
         );
@@ -517,11 +562,13 @@ pub(super) async fn prepare_initial_request(
         }
         (holder, Vec::new())
     } else {
-        let mut candidates = op_manager.ring.k_closest_potentially_hosting(
+        let own_loc = op_manager.ring.connection_manager.own_location().location();
+        let mut candidates = op_manager.ring.descended_k_closest_potentially_hosting(
             log_as,
             &instance_id,
             &visited,
             MAX_BREADTH,
+            own_loc,
         );
 
         // First try the best candidates from k_closest_potentially_hosting.
@@ -600,7 +647,9 @@ pub(super) async fn prepare_initial_request(
                         }
                         via_bootstrap_gateway = true;
                         gateway
-                    } else if let Some(key) = super::has_contract(op_manager, instance_id).await? {
+                    } else if !(is_renewal && !excluded_peers.is_empty())
+                        && let Some(key) = super::has_contract(op_manager, instance_id).await?
+                    {
                         // No gateway either - fall back to local completion only if isolated.
                         // This handles a standalone node or when we're the only node with the contract.
                         tracing::info!(

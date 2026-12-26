@@ -3644,6 +3644,7 @@ fn probe_put_will_finalize_locally(
             key,
             skip,
             hop_ctx.descended_own,
+            true,
         )
     };
     let probe_next_hop = if htl > 0 {
@@ -3833,6 +3834,7 @@ where
             &key,
             skip,
             hop_ctx.descended_own,
+            true,
         )
     };
     let next_hop = if htl > 0 {
@@ -6844,6 +6846,7 @@ where
             &contract_key,
             &new_skip_list,
             hop_ctx.descended_own,
+            true,
         )
     } else {
         None
@@ -8069,6 +8072,7 @@ async fn drive_relay_probe(
             &key,
             &new_skip_list,
             hop_ctx.descended_own,
+            true,
         )
     } else {
         None
@@ -8444,6 +8448,7 @@ async fn drive_relay_probe_reconcile(
         &key,
         &new_skip_list,
         hop_ctx.descended_own,
+        true,
     );
     let next_addr = match next_hop {
         Some(peer) => {
