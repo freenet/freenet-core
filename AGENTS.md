@@ -175,18 +175,24 @@ None of these is a reason to rank it lower:
   ✗ "It only prints a warning." If the node then runs without a service
     or stops auto-updating, that is a failure.
   ✗ "Few people run that." A maintained distribution with its default
-    init system and security policy is stock: Alpine and Void count, and
-    so does Fedora with SELinux enforcing.
+    init system and security policy is stock: Alpine, Void and Devuan
+    count, and so does Fedora with SELinux enforcing.
   ✗ "It was filed as a question." Rank what happens to the node, not how
     the report is worded.
 
-Not covered: end-of-life OS versions, our own gateways, and CI.
+Not covered: end-of-life OS versions, failures that only affect CI or the
+gateways the project runs, and a service or auto-update that the user
+chose to turn off.
+
+P-high sets the rank only. A new feature still needs an approved issue.
 ```
 
-WHY: a node that stops auto-updating gives its owner no sign of it, and
-eventually falls below the network's minimum compatible version and cannot
-connect. #5125 (no service without systemd) was labeled a question and ranked low
-because the installer only warned. It sat for four months.
+WHY: without a service, a node exits when it detects a new release and nothing
+restarts it. A node that keeps running an old version eventually falls below
+the network's minimum compatible version and cannot connect. The warnings are
+easy to miss. #5125 (no service without systemd) was labeled a question because
+of its wording, and ranked low because the installer fell back to a warning and
+few people were thought to be affected. It sat for four months.
 
 ### WHEN you discover outdated or missing documentation
 
