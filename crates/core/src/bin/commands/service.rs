@@ -202,6 +202,21 @@ impl ServiceCommand {
         named_config_dir: Option<PathBuf>,
         build_config_dirs: impl FnOnce() -> Result<Arc<ConfigPaths>>,
     ) -> Result<()> {
+        // Before anything below touches the user's config directory as root.
+        #[cfg(target_os = "macos")]
+        if matches!(
+            self,
+            ServiceCommand::Uninstall { .. }
+                | ServiceCommand::Status { .. }
+                | ServiceCommand::Start { .. }
+                | ServiceCommand::Stop { .. }
+                | ServiceCommand::Restart { .. }
+                | ServiceCommand::Disable { .. }
+                | ServiceCommand::Enable { .. }
+                | ServiceCommand::Doctor { .. }
+        ) {
+            macos::refuse_root()?;
+        }
         let system_marker = self.system_marker_site(named_config_dir.as_deref());
         // Not for the system service: root's own directories have no part in
         // it, and building them would create them.
@@ -710,7 +725,6 @@ pub(crate) use linux::{
 #[cfg(all(test, target_os = "linux"))]
 use linux::{host_unit_memory_max, unit_memory_max};
 
-pub(crate) use cli_symlinks::is_app_cli_link;
 #[cfg(target_os = "macos")]
 pub(crate) use cli_symlinks::remove_installed_cli_symlinks;
 #[cfg(target_os = "macos")]
@@ -6318,7 +6332,7 @@ echo "RC=$?"
     }
 
     /// Regression test for the #4290 bug *site* (not just the leaf helper):
-    /// `stop_and_remove_service` must clean up the wrapper artifacts even when
+    /// `remove_service_files_at` must clean up the wrapper artifacts even when
     /// the launchd plist is already gone. The original bug was a missing call
     /// at the uninstall edge; a follow-up review found the cleanup was placed
     /// AFTER an early `return Ok(false)` taken when the plist is absent, so a

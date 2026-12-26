@@ -1230,7 +1230,11 @@ pub(super) fn service_doctor(system: bool) -> Result<()> {
     println!("  - Starting the service...");
     super::start_service(system)?;
 
-    println!("freenet service doctor: done. The service has been re-templated and restarted.");
+    if app_only {
+        println!("freenet service doctor: done. Freenet.app has been restarted.");
+    } else {
+        println!("freenet service doctor: done. The service has been re-templated and restarted.");
+    }
     println!(
         "If the dashboard still shows an old version, hard-refresh the page to clear cached assets."
     );

@@ -142,10 +142,22 @@ impl RuntimeEnv {
             home: dirs::home_dir(),
             current_exe_parent: std::env::current_exe()
                 .ok()
-                .and_then(|e| e.parent().map(|p| p.to_path_buf())),
+                .and_then(|exe| install_dir_of(&exe)),
             local_app_data: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
         }
     }
+}
+
+/// The directory `exe` was installed into, or `None` if it belongs to
+/// Freenet.app, directly or through its link in `/usr/local/bin` (macOS does not
+/// resolve that link in `current_exe`). The app is the user's to move to the
+/// Trash, its links have their own step, and nothing else there is ours.
+fn install_dir_of(exe: &Path) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    if super::service::macos_app_bundle_path(&real).is_some() {
+        return None;
+    }
+    exe.parent().map(Path::to_path_buf)
 }
 
 /// Remove Freenet binaries from the given install dir. Returns the list of
@@ -155,11 +167,6 @@ fn remove_binaries(install_dir: &Path) -> Result<Vec<PathBuf>> {
 
     for name in binary_names() {
         let path = install_dir.join(name);
-        // Freenet.app's links in /usr/local/bin are root's: deleting one here
-        // would fail and end the uninstall. They have their own step.
-        if super::service::is_app_cli_link(&path) {
-            continue;
-        }
         if path.exists() {
             // On Windows, a running executable cannot delete itself. Skip with a hint.
             #[cfg(target_os = "windows")]
@@ -225,13 +232,7 @@ fn get_install_dirs(override_dir: Option<&Path>, env: &RuntimeEnv) -> Vec<PathBu
 
     let mut dirs: Vec<PathBuf> = Vec::new();
 
-    // Not from inside Freenet.app: deleting only its `fdev` would leave a broken
-    // app. The user moves the whole app to the Trash.
-    if let Some(parent) = env
-        .current_exe_parent
-        .as_ref()
-        .filter(|dir| super::service::macos_app_bundle_path(dir).is_none())
-    {
+    if let Some(parent) = env.current_exe_parent.as_ref() {
         dirs.push(parent.clone());
     }
 
@@ -487,28 +488,23 @@ mod tests {
         assert!(tmp.path().exists());
     }
 
-    /// `/usr/local/bin/freenet` is root's link into Freenet.app. Trying to
-    /// delete it as the user failed and ended the uninstall half way.
+    /// Run through `/usr/local/bin/freenet`, the uninstall tried to delete root's
+    /// link and failed half way, or deleted someone else's `fdev` beside it.
     #[cfg(unix)]
     #[test]
-    fn remove_binaries_leaves_the_apps_links_to_their_own_step() {
-        use std::os::unix::fs::symlink;
+    fn the_app_and_its_command_line_link_name_no_install_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let macos = tmp.path().join("Freenet.app/Contents/MacOS");
         std::fs::create_dir_all(&macos).unwrap();
-        for (name, link) in [("freenet-bin", "freenet"), ("fdev", "fdev")] {
-            std::fs::write(macos.join(name), b"fake").unwrap();
-            symlink(macos.join(name), tmp.path().join(link)).unwrap();
-        }
-        assert!(remove_binaries(tmp.path()).unwrap().is_empty());
-        assert!(tmp.path().join("freenet").exists());
-    }
+        std::fs::write(macos.join("freenet-bin"), b"fake").unwrap();
+        let link = tmp.path().join("freenet");
+        std::os::unix::fs::symlink(macos.join("freenet-bin"), &link).unwrap();
+        assert_eq!(install_dir_of(&macos.join("freenet-bin")), None);
+        assert_eq!(install_dir_of(&link), None);
 
-    #[test]
-    fn install_dirs_never_include_the_inside_of_the_app() {
-        let inside = Path::new("/Applications/Freenet.app/Contents/MacOS");
-        let env = env_with(Some(Path::new("/Users/a")), Some(inside));
-        assert!(!get_install_dirs(None, &env).contains(&inside.to_path_buf()));
+        let plain = tmp.path().join("plain");
+        std::fs::write(&plain, b"fake").unwrap();
+        assert_eq!(install_dir_of(&plain), Some(tmp.path().to_path_buf()));
     }
 
     #[test]

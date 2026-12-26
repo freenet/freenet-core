@@ -910,6 +910,11 @@ fn with_mac_ops<T>(run: impl FnOnce(&UnixMacServiceOps<'_>, u32, u32) -> T) -> T
 }
 
 #[cfg(target_os = "macos")]
+pub(super) fn refuse_root() -> Result<()> {
+    with_mac_ops(|_, uid, _| mac_service::refuse_root(uid))
+}
+
+#[cfg(target_os = "macos")]
 fn stop_everything() -> Result<bool> {
     with_mac_ops(|ops, uid, pid| mac_service::stop_everything(ops, uid, pid))
 }
@@ -926,7 +931,7 @@ pub(super) fn ensure_data_unused() -> Result<()> {
 #[cfg(target_os = "macos")]
 pub fn stop_and_remove_service(_system: bool) -> Result<bool> {
     let home_dir = dirs::home_dir().context("Failed to get home directory")?;
-    with_mac_ops(|_, uid, _| mac_service::refuse_root(uid))?;
+    refuse_root()?;
     let stopped = stop_everything();
     // Even if something is still running: the agents must not come back at the
     // next login after an uninstall.
@@ -1268,7 +1273,7 @@ pub(super) fn restart_service(system: bool) -> Result<()> {
     let processes = with_mac_ops(|ops, uid, pid| mac_service::running_processes(ops, uid, pid))?;
     let target =
         mac_service::restart_target(&processes, legacy_plist_path()?.exists(), installed_app())?;
-    stop_everything()?;
+    with_mac_ops(|ops, uid, pid| mac_service::stop_for_restart(ops, uid, pid))?;
     start(target)?;
     print_started();
     Ok(())
@@ -1288,7 +1293,7 @@ pub(super) fn restart_service_quiet(system: bool) -> Result<()> {
         "neither Freenet.app nor the Freenet service is running"
     );
     let target = mac_service::restart_target(&processes, legacy_installed, installed_app())?;
-    stop_everything()?;
+    with_mac_ops(|ops, uid, pid| mac_service::stop_for_restart(ops, uid, pid))?;
     start(target)
 }
 

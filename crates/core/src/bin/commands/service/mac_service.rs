@@ -81,16 +81,6 @@ impl Running {
     fn is_separate_instance(&self) -> bool {
         self.kind == ProcessKind::Node && has_custom_instance_flag(&self.command)
     }
-
-    /// Whether deleting the default data directory would pull it from under
-    /// this process. Only `--data-dir` moves the data; a node with just its own
-    /// port still uses the default directory.
-    fn may_use_default_data(&self) -> bool {
-        !self
-            .command
-            .split_ascii_whitespace()
-            .any(|token| token == "--data-dir" || token.starts_with("--data-dir="))
-    }
 }
 
 /// Every way to split `command` into a Freenet executable and its arguments.
@@ -204,7 +194,7 @@ pub(super) fn running_processes<O: MacServiceOps>(
         .filter(|row| row.uid == self_uid && row.pid != self_pid && row.pid > 1)
         .filter_map(|row| {
             let kind = classify_command(&row.command)?;
-            let lstart = match ops.poll_pid(row.pid) {
+            let lstart = match poll_settled(ops, row.pid) {
                 PidPollStatus::Alive(info) if matches_process(&info, kind) => info.lstart,
                 PidPollStatus::Alive(_) | PidPollStatus::Gone => return None,
                 // It exists but could not be inspected: count it as running.
@@ -221,10 +211,23 @@ pub(super) fn running_processes<O: MacServiceOps>(
         .collect())
 }
 
+/// `poll_pid`, repeated briefly while `ps` fails on a process that exists.
+fn poll_settled<O: MacServiceOps>(ops: &O, pid: u32) -> PidPollStatus {
+    for _ in 0..3 {
+        let status = ops.poll_pid(pid);
+        if status != PidPollStatus::TransientError {
+            return status;
+        }
+        ops.sleep_step(ORPHAN_REAP_POLL_INTERVAL);
+    }
+    ops.poll_pid(pid)
+}
+
 fn still_running<O: MacServiceOps>(ops: &O, process: &Running) -> bool {
     match ops.poll_pid(process.pid) {
         PidPollStatus::Alive(info) => {
-            info.lstart == process.lstart && matches_process(&info, process.kind)
+            (process.lstart.is_none() || info.lstart == process.lstart)
+                && matches_process(&info, process.kind)
         }
         PidPollStatus::Gone => false,
         PidPollStatus::TransientError => true,
@@ -246,25 +249,25 @@ fn wait_until<O: MacServiceOps>(ops: &O, limit: Duration, mut done: impl FnMut()
 }
 
 /// SIGTERM, wait, then SIGKILL whatever is provably still the same process.
+/// One that could not be inspected is not signalled, since it may not be
+/// Freenet at all; the final check in [`stop_everything`] still reports it.
 fn terminate<O: MacServiceOps>(ops: &O, processes: &[Running], grace: Duration) {
-    for process in processes {
+    let processes: Vec<&Running> = processes.iter().filter(|p| p.lstart.is_some()).collect();
+    for process in &processes {
         ops.send_sigterm(process.pid);
     }
-    let alive = |ops: &O| -> Vec<Running> {
+    let alive = |ops: &O| -> Vec<u32> {
         processes
             .iter()
             .filter(|p| still_running(ops, p))
-            .cloned()
+            .map(|p| p.pid)
             .collect()
     };
     if wait_until(ops, grace, || alive(ops).is_empty()) {
         return;
     }
-    for process in alive(ops) {
-        // Without a start time a reused pid could not be told apart.
-        if process.lstart.is_some() {
-            ops.send_sigkill(process.pid);
-        }
+    for pid in alive(ops) {
+        ops.send_sigkill(pid);
     }
     wait_until(ops, ORPHAN_REAP_SIGKILL_WAIT, || alive(ops).is_empty());
 }
@@ -350,6 +353,22 @@ pub(super) fn stop_everything<O: MacServiceOps>(
     Ok(found)
 }
 
+/// [`stop_everything`] before a restart. If it fails, what it did stop stays
+/// stopped, so say so.
+pub(super) fn stop_for_restart<O: MacServiceOps>(
+    ops: &O,
+    self_uid: u32,
+    self_pid: u32,
+) -> Result<()> {
+    match stop_everything(ops, self_uid, self_pid) {
+        Ok(_) => Ok(()),
+        Err(e) => anyhow::bail!(
+            "{e}\nThe Freenet service was not started again. When nothing else is running, start \
+             it with `freenet service start`."
+        ),
+    }
+}
+
 fn still_running_message(left: &[Running]) -> String {
     let mut message = "Freenet is still running:".to_string();
     for process in left {
@@ -377,11 +396,10 @@ pub(super) fn ensure_data_unused<O: MacServiceOps>(
     self_uid: u32,
     self_pid: u32,
 ) -> Result<()> {
-    let users: Vec<Running> = running_processes(ops, self_uid, self_pid)
-        .context("Freenet's data was not removed")?
-        .into_iter()
-        .filter(Running::may_use_default_data)
-        .collect();
+    // Even a node with its own `--data-dir`: its config, logs and cache can
+    // still be in the directories a purge deletes.
+    let users =
+        running_processes(ops, self_uid, self_pid).context("Freenet's data was not removed")?;
     if users.is_empty() {
         return Ok(());
     }

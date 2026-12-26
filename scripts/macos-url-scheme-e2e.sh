@@ -603,6 +603,19 @@ kill -0 "$by_hand" || fail "uninstall killed a node it did not start"
 [[ -d "$LOG_DIR" ]] || fail "uninstall --purge deleted directories of a running node"
 kill "$by_hand"
 wait "$by_hand" || true
+# With its own port `stop` leaves it alone, so only the check just before
+# deleting protects the directories it shares.
+DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" FREENET_TELEMETRY_ENABLED=false \
+    "$BIN" network --ws-api-port 7611 > "$OUT/own-port.log" 2>&1 &
+by_hand=$!
+wait_for 120 curl -fsS --max-time 5 -o /dev/null http://127.0.0.1:7611/ \
+    || fail "the node with its own port did not start"
+if cli service uninstall --purge; then fail "uninstall --purge deleted data under a separate node"; fi
+said 'data was not removed' || fail "uninstall did not say that the data was kept"
+kill -0 "$by_hand" || fail "uninstall killed a separate node"
+[[ -d "$LOG_DIR" ]] || fail "uninstall --purge deleted directories of a separate node"
+kill "$by_hand"
+wait "$by_hand" || true
 echo "ok - uninstall --purge refuses while a node started by hand runs"
 
 # 6f. Uninstalling a running app.
@@ -627,5 +640,15 @@ nothing_running || fail "uninstall.sh left Freenet running"
 said "sudo rm '/usr/local/bin/freenet'" || fail "uninstall.sh did not say how to remove root's link"
 sudo rm '/usr/local/bin/freenet'
 echo "ok - uninstall.sh ends the app"
+
+# 6h. The script and the old install.sh agent, whose node is still shutting down
+# when bootout returns.
+"$BIN" service install || fail "service install failed"
+"$BIN" service start || fail "service start failed"
+wait_for 120 node_answers || fail "the install.sh agent did not start its node"
+sh "$REPO/scripts/uninstall.sh" --keep-data || fail "uninstall.sh failed on the install.sh agent"
+if node_answers; then fail "uninstall.sh left the install.sh agent's node running"; fi
+[[ ! -e "$HOME/Library/LaunchAgents/org.freenet.node.plist" ]] || fail "uninstall.sh left the old agent"
+echo "ok - uninstall.sh ends the install.sh agent"
 
 echo "All macOS app checks passed."

@@ -37,6 +37,11 @@ struct FakeMac {
     signals: RefCell<Vec<String>>,
     open_errors: RefCell<Vec<&'static str>>,
     opened: Cell<usize>,
+    open_does_nothing: bool,
+    /// How many more times inspecting a process fails.
+    failing_polls: Cell<usize>,
+    /// A process of another user.
+    foreign: Option<u32>,
 }
 
 impl FakeMac {
@@ -93,7 +98,11 @@ impl OrphanReapOps for FakeMac {
                 .borrow()
                 .iter()
                 .map(|p| PsRow {
-                    uid: UID,
+                    uid: if self.foreign == Some(p.pid) {
+                        502
+                    } else {
+                        UID
+                    },
                     pid: p.pid,
                     ppid: p.ppid,
                     command: p.command.clone(),
@@ -114,6 +123,16 @@ impl OrphanReapOps for FakeMac {
                 command: p.command.clone(),
                 lstart: Some(format!("start of {pid}")),
             })
+    }
+    fn poll_pid(&self, pid: u32) -> PidPollStatus {
+        if let Some(left) = self.failing_polls.get().checked_sub(1) {
+            self.failing_polls.set(left);
+            return PidPollStatus::TransientError;
+        }
+        match self.inspect_pid(pid) {
+            Some(info) => PidPollStatus::Alive(info),
+            None => PidPollStatus::Gone,
+        }
     }
     fn send_sigterm(&self, pid: u32) -> bool {
         self.signals.borrow_mut().push(format!("TERM {pid}"));
@@ -175,6 +194,9 @@ impl MacServiceOps for FakeMac {
         self.opened.set(self.opened.get() + 1);
         if let Some(error) = self.open_errors.borrow_mut().pop() {
             return Err(error.to_string());
+        }
+        if self.open_does_nothing {
+            return Ok(());
         }
         self.add(
             300,
@@ -307,6 +329,45 @@ fn stop_fails_when_launchd_keeps_the_agent() {
     assert!(error.contains(LAUNCH_AT_LOGIN_LABEL), "{error}");
 }
 
+#[test]
+fn stop_leaves_another_users_node_alone() {
+    let mac = FakeMac {
+        foreign: Some(70),
+        ..FakeMac::default()
+    };
+    mac.add(70, 1, "/usr/local/bin/freenet network");
+    assert!(!mac.stop().unwrap());
+    assert_eq!(mac.pids(), [70]);
+}
+
+#[test]
+fn stop_survives_a_passing_failure_to_inspect_the_app() {
+    let mac = FakeMac::with_app();
+    mac.failing_polls.set(2);
+    assert!(mac.stop().unwrap());
+    assert_eq!(mac.pids(), Vec::<u32>::new());
+}
+
+/// `vim .../freenet-bin` looks like the app until its executable is checked. If
+/// that never works, do not signal it, and do not claim success either.
+#[test]
+fn stop_never_signals_a_process_it_could_not_inspect() {
+    let mac = FakeMac::default();
+    mac.add(70, 60, &format!("/usr/bin/vim {APP}"));
+    mac.failing_polls.set(usize::MAX);
+    assert!(mac.stop().is_err());
+    assert!(mac.signals.borrow().is_empty());
+}
+
+#[test]
+fn a_restart_blocked_by_another_node_says_freenet_was_not_started_again() {
+    let mac = FakeMac::with_app();
+    mac.add(70, 60, "/usr/local/bin/freenet network");
+    let error = stop_for_restart(&mac, UID, SELF).unwrap_err().to_string();
+    assert!(error.contains("`kill 70`"), "{error}");
+    assert!(error.contains("was not started again"), "{error}");
+}
+
 /// The updater waits for Freenet to exit and then reopens the app, so a stop
 /// that looked only once would be undone seconds after it reported success.
 #[test]
@@ -349,14 +410,17 @@ fn purge_is_refused_while_anything_may_use_the_data() {
     let error = ensure_data_unused(&app, UID, SELF).unwrap_err().to_string();
     assert!(error.contains("was not removed"), "{error}");
 
-    // Its own port, but the default data directory.
-    let own_port = FakeMac::default();
-    own_port.add(70, 60, "/opt/freenet network --ws-api-port 7600");
-    assert!(ensure_data_unused(&own_port, UID, SELF).is_err());
-
-    let own_data = FakeMac::default();
-    own_data.add(70, 60, "/opt/freenet network --data-dir /srv/other");
-    assert!(ensure_data_unused(&own_data, UID, SELF).is_ok());
+    // `stop` leaves these alone, but one uses the default data directory and
+    // the other the default config directory, which on a Mac is the same one.
+    for option in ["--ws-api-port 7600", "--data-dir /srv/other"] {
+        let separate = FakeMac::default();
+        separate.add(70, 60, &format!("/opt/freenet network {option}"));
+        assert!(!separate.stop().unwrap());
+        assert!(
+            ensure_data_unused(&separate, UID, SELF).is_err(),
+            "{option}"
+        );
+    }
 
     let unknown = FakeMac {
         ps_fails: true,
@@ -459,6 +523,12 @@ fn opening_the_app_retries_only_the_transient_launchservices_error() {
     mac.open_errors.borrow_mut().push("no such file");
     assert!(open_app_and_wait(&mac, app, UID, SELF).is_err());
     assert_eq!(mac.opened.get(), 1);
+
+    let mac = FakeMac {
+        open_does_nothing: true,
+        ..FakeMac::default()
+    };
+    assert!(open_app_and_wait(&mac, app, UID, SELF).is_err());
 }
 
 #[test]
