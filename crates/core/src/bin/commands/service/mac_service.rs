@@ -16,8 +16,7 @@ use super::launch_at_login::{
 use super::purge::{
     ORPHAN_REAP_POLL_INTERVAL, ORPHAN_REAP_SIGKILL_WAIT, ORPHAN_REAP_SIGTERM_GRACE, OrphanReapOps,
     PidPollStatus, PsProcessInfo, PsRow, UnixOrphanReapOps, has_custom_instance_flag,
-    is_freenet_comm, is_freenet_network_command, is_zombie_stat,
-    reap_orphan_freenet_processes_with_ops,
+    is_freenet_comm, is_zombie_stat, reap_orphan_freenet_processes_with_ops,
 };
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -83,88 +82,136 @@ impl Running {
     }
 }
 
-/// Every way to split `command` into a Freenet executable and its arguments.
-/// `ps` does not quote, and an app path can contain spaces, so there can be more
-/// than one candidate.
+/// The subcommands that run neither a node nor the app, so the command exits by
+/// itself. `scripts/uninstall.sh` has the same list, and a test compares both
+/// with the real command line.
+const PASSING_SUBCOMMANDS: [&str; 9] = [
+    "service",
+    "update",
+    "uninstall",
+    "open",
+    "secrets",
+    "verify-release",
+    "build-info",
+    "set-telemetry-preference",
+    "help",
+];
+
+/// Options that print something and exit.
+const PRINTING_OPTIONS: [&str; 5] = ["--help", "-h", "--version", "-v", "-V"];
+
+/// Every way to split `command` into a Freenet executable and its arguments,
+/// shortest executable first. `ps` does not quote, and an app path can contain
+/// spaces, so there can be more than one candidate.
 fn executable_splits(command: &str) -> impl Iterator<Item = (&str, &str)> {
-    ["freenet-bin", "freenet"]
-        .into_iter()
-        .flat_map(move |name| {
-            command.match_indices(name).filter_map(move |(start, _)| {
-                let (exe, rest) = command.split_at(start + name.len());
-                let starts_a_name = start == 0 || command.as_bytes()[start - 1] == b'/';
-                let ends_a_name =
-                    rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_whitespace());
-                let is_path = ["/", "./", "../"].iter().any(|p| exe.starts_with(p));
-                let one_word = !exe.contains(|c: char| c.is_ascii_whitespace());
-                (starts_a_name && ends_a_name && (is_path || one_word)).then_some((exe, rest))
-            })
+    command
+        .match_indices("freenet")
+        .filter_map(|(start, name)| {
+            let mut end = start + name.len();
+            if command[end..].starts_with("-bin") {
+                end += "-bin".len();
+            }
+            let (exe, rest) = command.split_at(end);
+            let starts_a_name = start == 0 || command[..start].ends_with('/');
+            let ends_a_name =
+                rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_whitespace());
+            let is_path = ["/", "./", "../"].iter().any(|p| exe.starts_with(p));
+            let one_word = !exe.contains(|c: char| c.is_ascii_whitespace());
+            (starts_a_name && ends_a_name && (is_path || one_word)).then_some((exe, rest))
         })
 }
 
-/// What a command line is, going by its text alone. The caller also checks the
-/// executable name, since `vim /opt/freenet` looks like a bare `freenet` here.
-pub(super) fn classify_command(command: &str) -> Option<ProcessKind> {
-    let command = command.trim();
-    if is_freenet_network_command(command) {
-        return Some(ProcessKind::Node);
+/// What `exe` does when given `args`: run as a [`ProcessKind`], or exit by
+/// itself (`Some(None)`). `None` if Freenet has no such arguments.
+fn classify_args(exe: &str, args: &str) -> Option<Option<ProcessKind>> {
+    let in_bundle = exe.starts_with('/') && exe.ends_with(".app/Contents/MacOS/freenet-bin");
+    let args: Vec<&str> = args.split_ascii_whitespace().collect();
+    let is_subcommand =
+        |arg: &str| matches!(arg, "network" | "local") || PASSING_SUBCOMMANDS.contains(&arg);
+    let Some(&first) = args.first() else {
+        // LaunchServices starts the app with no arguments; anywhere else a bare
+        // `freenet` runs a node.
+        return Some(Some(if in_bundle {
+            ProcessKind::Wrapper
+        } else {
+            ProcessKind::Node
+        }));
+    };
+    if !first.starts_with('-') && !is_subcommand(first) {
+        return None;
     }
-    if command.contains("/macos-bundle-updater.sh ") {
-        return Some(ProcessKind::BundleUpdater);
+    if args.iter().any(|arg| PRINTING_OPTIONS.contains(arg)) {
+        return Some(None);
     }
-    executable_splits(command).find_map(|(exe, rest)| {
-        let in_bundle = exe.starts_with('/') && exe.ends_with(".app/Contents/MacOS/freenet-bin");
-        let mut args = rest.split_ascii_whitespace();
-        match args.next() {
-            // LaunchServices starts the app with no arguments; anywhere else a
-            // bare `freenet` runs a node.
-            None if in_bundle => Some(ProcessKind::Wrapper),
-            None => Some(ProcessKind::Node),
-            Some("service") => (args.next() == Some("run-wrapper")).then_some(ProcessKind::Wrapper),
-            Some("local") => Some(ProcessKind::Node),
-            // Arguments macOS adds to an app launch.
-            Some(arg)
-                if in_bundle
-                    && ["-psn_", "-Apple", "-NS"]
-                        .iter()
-                        .any(|p| arg.starts_with(p)) =>
-            {
-                Some(ProcessKind::Wrapper)
-            }
-            // Options with no subcommand run a node. With another subcommand,
-            // or just asking for help, this is a passing CLI command.
-            Some(arg) if arg.starts_with('-') => {
-                let passing = std::iter::once(arg).chain(args).any(|token| {
-                    matches!(
-                        token,
-                        "service"
-                            | "update"
-                            | "uninstall"
-                            | "open"
-                            | "secrets"
-                            | "verify-release"
-                            | "build-info"
-                            | "set-telemetry-preference"
-                            | "help"
-                            | "--help"
-                            | "-h"
-                            | "--version"
-                            | "-V"
-                    )
-                });
-                (!passing).then_some(ProcessKind::Node)
-            }
-            Some(_) => None,
+    // A word right after an option can be its value, as in `--id update
+    // network`. Reading it that way errs towards a running node, which is the
+    // safe answer before a purge.
+    let mut may_be_a_value = false;
+    for (i, arg) in args.iter().enumerate() {
+        if !may_be_a_value && is_subcommand(arg) {
+            return Some(match *arg {
+                "network" | "local" => Some(ProcessKind::Node),
+                "service" if args.get(i + 1) == Some(&"run-wrapper") => Some(ProcessKind::Wrapper),
+                _ => None,
+            });
         }
-    })
+        may_be_a_value = arg.starts_with('-') && !arg.contains('=') && !arg.starts_with("-psn_");
+    }
+    // Options and no subcommand run a node, unless macOS added them to an app
+    // launch.
+    let app_launch = in_bundle
+        && ["-psn_", "-Apple", "-NS"]
+            .iter()
+            .any(|p| first.starts_with(p));
+    Some(Some(if app_launch {
+        ProcessKind::Wrapper
+    } else {
+        ProcessKind::Node
+    }))
 }
 
-fn matches_process(info: &PsProcessInfo, kind: ProcessKind) -> bool {
-    let executable_ok = match kind {
-        ProcessKind::BundleUpdater => info.comm.trim().ends_with("bash"),
-        ProcessKind::Wrapper | ProcessKind::Node => is_freenet_comm(&info.comm),
-    };
-    executable_ok && !is_zombie_stat(&info.stat) && classify_command(&info.command) == Some(kind)
+fn names_the_updater(command: &str) -> bool {
+    command.contains("/macos-bundle-updater.sh ")
+}
+
+/// Whether a process with this command line is worth a closer look.
+fn may_be_freenet(command: &str) -> bool {
+    names_the_updater(command) || executable_splits(command).next().is_some()
+}
+
+/// What a command line is, going by its text alone: `vim /opt/freenet` looks
+/// like a bare `freenet` here. The first split with arguments Freenet has
+/// decides. A later one is a path among those arguments.
+fn classify_command(command: &str) -> Option<ProcessKind> {
+    let command = command.trim();
+    if names_the_updater(command) {
+        return Some(ProcessKind::BundleUpdater);
+    }
+    executable_splits(command)
+        .find_map(|(exe, args)| classify_args(exe, args))
+        .flatten()
+}
+
+/// What a process is. macOS reports the executable's whole path in `comm`, which
+/// settles where the arguments begin; Linux only its name.
+fn classify_process(info: &PsProcessInfo) -> Option<ProcessKind> {
+    if is_zombie_stat(&info.stat) {
+        return None;
+    }
+    let exe = info.comm.trim();
+    let command = info.command.trim();
+    if exe.ends_with("bash") {
+        return names_the_updater(command).then_some(ProcessKind::BundleUpdater);
+    }
+    if !is_freenet_comm(exe) {
+        return None;
+    }
+    match command.strip_prefix(exe) {
+        Some(args) if args.is_empty() || args.starts_with(|c: char| c.is_ascii_whitespace()) => {
+            classify_args(exe, args).flatten()
+        }
+        Some(_) | None => classify_command(command),
+    }
 }
 
 /// Under `sudo` we would look for root's processes and agents, find none, and
@@ -185,30 +232,53 @@ pub(super) fn running_processes<O: MacServiceOps>(
     self_uid: u32,
     self_pid: u32,
 ) -> Result<Vec<Running>> {
+    Ok(scan(ops, self_uid, self_pid)?.running)
+}
+
+struct Scan {
+    running: Vec<Running>,
+    /// A bundle updater was listed but had exited before it could be inspected.
+    /// The app it reopened is then too new to be in `running`.
+    updater_exited: bool,
+}
+
+fn scan<O: MacServiceOps>(ops: &O, self_uid: u32, self_pid: u32) -> Result<Scan> {
     refuse_root(self_uid)?;
     let rows = ops
         .list_processes()
         .context("Could not list processes with `ps`, so cannot tell whether Freenet is running")?;
-    Ok(rows
-        .into_iter()
-        .filter(|row| row.uid == self_uid && row.pid != self_pid && row.pid > 1)
-        .filter_map(|row| {
-            let kind = classify_command(&row.command)?;
-            let lstart = match poll_settled(ops, row.pid) {
-                PidPollStatus::Alive(info) if matches_process(&info, kind) => info.lstart,
-                PidPollStatus::Alive(_) | PidPollStatus::Gone => return None,
-                // It exists but could not be inspected: count it as running.
-                PidPollStatus::TransientError => None,
-            };
-            Some(Running {
+    let mut scan = Scan {
+        running: Vec::new(),
+        updater_exited: false,
+    };
+    for row in rows {
+        if row.uid != self_uid
+            || row.pid == self_pid
+            || row.pid <= 1
+            || !may_be_freenet(&row.command)
+        {
+            continue;
+        }
+        let (kind, lstart) = match poll_settled(ops, row.pid) {
+            PidPollStatus::Alive(info) => (classify_process(&info), info.lstart),
+            PidPollStatus::Gone => {
+                scan.updater_exited |= names_the_updater(&row.command);
+                continue;
+            }
+            // It exists but could not be inspected: count it as running.
+            PidPollStatus::TransientError => (classify_command(&row.command), None),
+        };
+        if let Some(kind) = kind {
+            scan.running.push(Running {
                 pid: row.pid,
                 ppid: row.ppid,
                 kind,
                 command: row.command,
                 lstart,
-            })
-        })
-        .collect())
+            });
+        }
+    }
+    Ok(scan)
 }
 
 /// `poll_pid`, repeated briefly while `ps` fails on a process that exists.
@@ -227,7 +297,7 @@ fn still_running<O: MacServiceOps>(ops: &O, process: &Running) -> bool {
     match ops.poll_pid(process.pid) {
         PidPollStatus::Alive(info) => {
             (process.lstart.is_none() || info.lstart == process.lstart)
-                && matches_process(&info, process.kind)
+                && classify_process(&info) == Some(process.kind)
         }
         PidPollStatus::Gone => false,
         PidPollStatus::TransientError => true,
@@ -264,7 +334,7 @@ fn terminate<O: MacServiceOps>(ops: &O, processes: &[Running], grace: Duration) 
         // Not `still_running`, which says yes when it cannot tell.
         if let PidPollStatus::Alive(info) = poll_settled(ops, process.pid)
             && info.lstart == process.lstart
-            && matches_process(&info, process.kind)
+            && classify_process(&info) == Some(process.kind)
         {
             ops.send_sigkill(process.pid);
         }
@@ -283,15 +353,21 @@ fn of_kind(processes: &[Running], kind: ProcessKind) -> Vec<Running> {
 /// Stop both agents, any Freenet.app and its node, and orphaned nodes, then
 /// check that nothing is left. Returns whether anything had been running.
 ///
-/// A node someone started by hand is not ours to kill, but it makes this fail:
-/// reporting "stopped" while a node serves is the bug this module exists for.
+/// A node running in someone's terminal is not ours to kill, but it makes this
+/// fail: reporting "stopped" while a node serves is the bug this module exists
+/// for. One whose terminal is gone is an orphan, and is stopped.
 pub(super) fn stop_everything<O: MacServiceOps>(
     ops: &O,
     self_uid: u32,
     self_pid: u32,
 ) -> Result<bool> {
     let running = || running_processes(ops, self_uid, self_pid);
-    let mut found = running()?.iter().any(|p| !p.is_separate_instance());
+    let first = scan(ops, self_uid, self_pid)?;
+    let mut found = first.running.iter().any(|p| !p.is_separate_instance());
+    // An updater reopens the app once Freenet has exited, perhaps while the
+    // agents below are still unloading.
+    let mut reopening =
+        first.updater_exited || !of_kind(&first.running, ProcessKind::BundleUpdater).is_empty();
 
     // The agents first, so launchd does not restart what is stopped below.
     let loaded: Vec<&str> = AGENT_LABELS
@@ -307,20 +383,31 @@ pub(super) fn stop_everything<O: MacServiceOps>(
     });
 
     for _ in 0..STOP_ROUNDS {
-        let now = running()?;
-        let wrappers = of_kind(&now, ProcessKind::Wrapper);
-        let updaters = of_kind(&now, ProcessKind::BundleUpdater);
-        if wrappers.is_empty() && updaters.is_empty() {
+        // One listing for both, so an updater cannot reopen the app and exit
+        // between a look for apps and a look for updaters.
+        let now = scan(ops, self_uid, self_pid)?;
+        let wrappers = of_kind(&now.running, ProcessKind::Wrapper);
+        let updaters = of_kind(&now.running, ProcessKind::BundleUpdater);
+        if !updaters.is_empty() || now.updater_exited {
+            reopening = true;
+        } else if !wrappers.is_empty() {
+            // The updater is done, so what it reopened is among these.
+            reopening = false;
+        } else if !reopening {
             break;
         }
         terminate(ops, &wrappers, WRAPPER_STOP_WAIT);
-        if !updaters.is_empty() {
-            // Killing it could leave no app installed. It waits for Freenet to
-            // exit, swaps the app and reopens it, and the next round stops that.
-            wait_until(ops, UPDATER_WAIT, || {
-                !updaters.iter().any(|p| still_running(ops, p))
+        // Killing an updater could leave no app installed. It waits for Freenet
+        // to exit, swaps the app and reopens it, and the next round stops that.
+        let updated = wait_until(ops, UPDATER_WAIT, || {
+            !updaters.iter().any(|p| still_running(ops, p))
+        });
+        if reopening && updated {
+            // `open` returns before the app is in the process table.
+            wait_until(ops, APP_START_WAIT, || {
+                running().is_ok_and(|p| app_is_running(&p))
             });
-            ops.sleep_step(Duration::from_secs(2));
+            reopening = false;
         }
     }
 
@@ -366,6 +453,31 @@ pub(super) fn stop_for_restart<O: MacServiceOps>(
             "{e}\nThe Freenet service was not started again. When nothing else is running, start \
              it with `freenet service start`."
         ),
+    }
+}
+
+/// [`stop_everything`], then `remove_files`, which deletes the agents' plists.
+///
+/// If something is still running they go anyway, so that Freenet does not come
+/// back at the next login. But not while launchd has an agent loaded: without its
+/// plist, the agent would be harder to find and unload.
+pub(super) fn stop_and_remove<O: MacServiceOps>(
+    ops: &O,
+    self_uid: u32,
+    self_pid: u32,
+    remove_files: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    refuse_root(self_uid)?;
+    let stopped = stop_everything(ops, self_uid, self_pid);
+    match stopped {
+        Ok(stopped) => Ok(remove_files()? || stopped),
+        Err(e) if AGENT_LABELS.iter().any(|label| ops.agent_loaded(label)) => {
+            anyhow::bail!("{e}\nThe Freenet service was not uninstalled.")
+        }
+        Err(e) => {
+            remove_files()?;
+            anyhow::bail!("{e}\nFreenet will no longer start when you log in.")
+        }
     }
 }
 

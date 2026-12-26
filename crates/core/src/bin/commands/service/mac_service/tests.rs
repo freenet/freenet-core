@@ -14,6 +14,8 @@ enum OnTerm {
     /// Stops its children and exits, as the wrapper and the node do.
     Exit,
     Ignore,
+    /// Exits, and its pid goes to a process that looks the same.
+    PidReused,
 }
 
 #[derive(Clone)]
@@ -23,6 +25,7 @@ struct Process {
     comm: String,
     command: String,
     on_term: OnTerm,
+    lstart: String,
 }
 
 #[derive(Default)]
@@ -34,6 +37,17 @@ struct FakeMac {
     ps_fails: bool,
     /// Exits, and reopens the app, once no Freenet process is left.
     updater: Option<u32>,
+    /// The updater does that right after being listed, before it is inspected.
+    updater_exits_once_listed: bool,
+    /// How long `open` takes to put the app in the process table, and how much
+    /// of that is left once the updater has run it.
+    open_delay: Duration,
+    opening: Cell<Option<Duration>>,
+    /// How long launchd takes to stop an agent's job and unload it.
+    unload_delay: Duration,
+    unloading: RefCell<Vec<(&'static str, Duration)>>,
+    /// The job of a launchd agent that is not Freenet's.
+    other_agents_job: Option<u32>,
     signals: RefCell<Vec<String>>,
     open_errors: RefCell<Vec<&'static str>>,
     opened: Cell<usize>,
@@ -55,6 +69,7 @@ impl FakeMac {
             comm: comm.to_string(),
             command: command.to_string(),
             on_term: OnTerm::Exit,
+            lstart: format!("start of {pid}"),
         });
     }
 
@@ -66,11 +81,34 @@ impl FakeMac {
         mac
     }
 
-    fn ignore_sigterm(&self, pid: u32) {
+    fn on_sigterm(&self, pid: u32, on_term: OnTerm) {
         for p in self.processes.borrow_mut().iter_mut() {
             if p.pid == pid {
-                p.on_term = OnTerm::Ignore;
+                p.on_term = on_term;
             }
+        }
+    }
+
+    fn ignore_sigterm(&self, pid: u32) {
+        self.on_sigterm(pid, OnTerm::Ignore);
+    }
+
+    /// The updater exits, having told macOS to open the app.
+    fn finish_update(&self) {
+        self.exit_with_children(self.updater.unwrap());
+        self.opening.set(Some(self.open_delay));
+    }
+
+    fn unload(&self, label: &str) {
+        let job = self
+            .agents
+            .borrow()
+            .iter()
+            .find(|(l, _)| *l == label)
+            .and_then(|(_, job)| *job);
+        self.agents.borrow_mut().retain(|(l, _)| *l != label);
+        if let Some(pid) = job {
+            self.exit_with_children(pid);
         }
     }
 
@@ -84,6 +122,21 @@ impl FakeMac {
         self.processes.borrow().iter().map(|p| p.pid).collect()
     }
 
+    fn look_at(&self, pid: u32) -> Option<PsProcessInfo> {
+        self.processes
+            .borrow()
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| PsProcessInfo {
+                uid: UID,
+                ppid: p.ppid,
+                stat: "S".into(),
+                comm: p.comm.clone(),
+                command: p.command.clone(),
+                lstart: Some(p.lstart.clone()),
+            })
+    }
+
     fn stop(&self) -> Result<bool> {
         stop_everything(self, UID, SELF)
     }
@@ -95,7 +148,7 @@ impl FakeMac {
 
 impl OrphanReapOps for FakeMac {
     fn list_processes(&self) -> Option<Vec<PsRow>> {
-        (!self.ps_fails).then(|| {
+        let rows = (!self.ps_fails).then(|| {
             self.processes
                 .borrow()
                 .iter()
@@ -110,28 +163,24 @@ impl OrphanReapOps for FakeMac {
                     command: p.command.clone(),
                 })
                 .collect()
-        })
+        });
+        if self.updater_exits_once_listed && self.updater.is_some_and(|u| self.pids() == [u]) {
+            self.finish_update();
+        }
+        rows
     }
     fn inspect_pid(&self, pid: u32) -> Option<PsProcessInfo> {
-        self.processes
-            .borrow()
-            .iter()
-            .find(|p| p.pid == pid)
-            .map(|p| PsProcessInfo {
-                uid: UID,
-                ppid: p.ppid,
-                stat: "S".into(),
-                comm: p.comm.clone(),
-                command: p.command.clone(),
-                lstart: Some(format!("start of {pid}")),
-            })
+        if self.other_agents_job == Some(pid) {
+            return None;
+        }
+        self.look_at(pid)
     }
     fn poll_pid(&self, pid: u32) -> PidPollStatus {
         if let Some(left) = self.failing_polls.get().checked_sub(1) {
             self.failing_polls.set(left);
             return PidPollStatus::TransientError;
         }
-        match self.inspect_pid(pid) {
+        match self.look_at(pid) {
             Some(info) => PidPollStatus::Alive(info),
             None => PidPollStatus::Gone,
         }
@@ -147,8 +196,16 @@ impl OrphanReapOps for FakeMac {
             .iter()
             .find(|p| p.pid == pid)
             .map(|p| p.on_term);
-        if on_term == Some(OnTerm::Exit) {
-            self.exit_with_children(pid);
+        match on_term {
+            Some(OnTerm::Exit) => self.exit_with_children(pid),
+            Some(OnTerm::PidReused) => {
+                for p in self.processes.borrow_mut().iter_mut() {
+                    if p.pid == pid {
+                        p.lstart = "later".into();
+                    }
+                }
+            }
+            Some(OnTerm::Ignore) | None => {}
         }
         true
     }
@@ -162,13 +219,28 @@ impl OrphanReapOps for FakeMac {
         true
     }
     fn record_deliberate_stop(&self, _pid: u32) {}
-    fn sleep_step(&self, _duration: Duration) {
-        let Some(updater) = self.updater else { return };
-        let pids = self.pids();
-        if pids == [updater] {
-            self.exit_with_children(updater);
-            self.add(200, 1, APP);
-            self.add(201, 200, &format!("{APP} network"));
+    fn sleep_step(&self, duration: Duration) {
+        for (_, left) in self.unloading.borrow_mut().iter_mut() {
+            *left = left.saturating_sub(duration);
+        }
+        let unloaded: Vec<_> = self
+            .unloading
+            .borrow_mut()
+            .extract_if(.., |(_, left)| left.is_zero())
+            .collect();
+        for (label, _) in unloaded {
+            self.unload(label);
+        }
+
+        if let Some(left) = self.opening.get() {
+            let left = left.saturating_sub(duration);
+            self.opening.set((!left.is_zero()).then_some(left));
+            if left.is_zero() {
+                self.add(200, 1, APP);
+                self.add(201, 200, &format!("{APP} network"));
+            }
+        } else if self.updater.is_some_and(|updater| self.pids() == [updater]) {
+            self.finish_update();
         }
     }
     fn should_abort(&self) -> bool {
@@ -184,15 +256,12 @@ impl MacServiceOps for FakeMac {
         if self.stuck_agent {
             return;
         }
-        let job = self
-            .agents
-            .borrow()
-            .iter()
-            .find(|(l, _)| *l == label)
-            .and_then(|(_, job)| *job);
-        self.agents.borrow_mut().retain(|(l, _)| *l != label);
-        if let Some(pid) = job {
-            self.exit_with_children(pid);
+        if self.unload_delay.is_zero() {
+            self.unload(label);
+            return;
+        }
+        for known in AGENT_LABELS.into_iter().filter(|known| *known == label) {
+            self.unloading.borrow_mut().push((known, self.unload_delay));
         }
     }
     fn open_app(&self, bundle: &Path) -> Result<(), String> {
@@ -389,25 +458,132 @@ fn a_restart_blocked_by_another_node_says_freenet_was_not_started_again() {
     assert!(error.contains("was not started again"), "{error}");
 }
 
+const UPDATER: &str = "/bin/bash /Users/a/Library/Caches/Freenet/updater/macos-bundle-updater.sh /Applications/Freenet.app /x /y";
+
 /// The updater waits for Freenet to exit and then reopens the app, so a stop
 /// that looked only once would be undone seconds after it reported success.
 #[test]
 fn stop_also_ends_the_app_an_update_reopens() {
+    // `open` returns before the app runs, and a new copy is checked first.
+    for open_delay in [Duration::ZERO, Duration::from_secs(10)] {
+        let mac = FakeMac {
+            updater: Some(80),
+            open_delay,
+            ..FakeMac::with_app()
+        };
+        mac.add(80, 1, UPDATER);
+        assert!(mac.stop().unwrap());
+        assert_eq!(mac.pids(), Vec::<u32>::new());
+        assert!(mac.opening.get().is_none(), "stopped before the app opened");
+        assert!(mac.signals.borrow().contains(&"TERM 200".to_string()));
+        assert!(
+            !mac.signals.borrow().iter().any(|s| s.ends_with(" 80")),
+            "killing the updater mid-swap could leave no app installed"
+        );
+    }
+}
+
+/// The updater can be gone by the time it is looked at more closely, with the
+/// app it reopened not running yet.
+#[test]
+fn stop_ends_the_reopened_app_when_the_updater_exits_unseen() {
     let mac = FakeMac {
         updater: Some(80),
-        ..FakeMac::with_app()
+        updater_exits_once_listed: true,
+        open_delay: Duration::from_secs(10),
+        ..FakeMac::default()
+    };
+    mac.add(80, 1, UPDATER);
+    mac.stop().unwrap();
+    assert_eq!(*mac.signals.borrow(), ["TERM 200"]);
+    assert_eq!(mac.pids(), Vec::<u32>::new());
+}
+
+/// Unloading the agent ends the app it runs, so the updater can finish while
+/// `stop` is still waiting for launchd.
+#[test]
+fn stop_ends_the_app_reopened_while_an_agent_unloads() {
+    let mac = FakeMac {
+        updater: Some(80),
+        open_delay: Duration::from_secs(10),
+        unload_delay: Duration::from_secs(5),
+        ..FakeMac::default()
+    };
+    mac.add(80, 1, UPDATER);
+    mac.agents.borrow_mut().push((LAUNCH_AT_LOGIN_LABEL, None));
+    assert!(mac.stop().unwrap());
+    assert_eq!(*mac.signals.borrow(), ["TERM 200"]);
+    assert_eq!(mac.pids(), Vec::<u32>::new());
+}
+
+/// `bootout` can return while the agent's node is still shutting down.
+#[test]
+fn stop_waits_for_launchd_to_finish_unloading_an_agent() {
+    let mac = FakeMac {
+        unload_delay: Duration::from_secs(20),
+        ..FakeMac::default()
     };
     mac.add(
-        80,
+        50,
         1,
-        "/bin/bash /Users/a/Library/Caches/Freenet/updater/macos-bundle-updater.sh /Applications/Freenet.app /x /y",
+        "/bin/bash /Users/a/.local/bin/freenet-service-wrapper.sh",
     );
+    mac.add(51, 50, "/Users/a/.local/bin/freenet network");
+    mac.agents
+        .borrow_mut()
+        .push((LEGACY_SERVICE_LAUNCHD_LABEL, Some(50)));
     assert!(mac.stop().unwrap());
     assert_eq!(mac.pids(), Vec::<u32>::new());
-    assert!(
-        !mac.signals.borrow().iter().any(|s| s.ends_with(" 80")),
-        "killing the updater mid-swap could leave no app installed"
-    );
+    assert!(mac.signals.borrow().is_empty(), "launchd stops its own job");
+}
+
+/// The app exits on SIGTERM and something else gets its pid while `stop` waits
+/// for another one, which does have to be killed.
+#[test]
+fn stop_never_kills_a_process_that_got_a_reused_pid() {
+    let mac = FakeMac::default();
+    mac.add(100, 1, APP);
+    mac.add(110, 1, APP);
+    mac.on_sigterm(100, OnTerm::PidReused);
+    mac.ignore_sigterm(110);
+    terminate(&mac, &mac.running(), Duration::from_secs(1));
+    assert_eq!(*mac.signals.borrow(), ["TERM 100", "TERM 110", "KILL 110"]);
+}
+
+/// Once the pid belongs to something else, the process it was sent to is gone.
+#[test]
+fn a_reused_pid_counts_as_stopped() {
+    let mac = FakeMac::with_app();
+    let app = mac.running().remove(0);
+    assert!(still_running(&mac, &app));
+    mac.on_sigterm(100, OnTerm::PidReused);
+    mac.send_sigterm(100);
+    assert!(!still_running(&mac, &app));
+}
+
+/// Its parent is launchd, as an orphan's is, but launchd would only start it
+/// again.
+#[test]
+fn stop_spares_a_node_that_another_launchd_agent_runs() {
+    let mac = FakeMac {
+        other_agents_job: Some(70),
+        ..FakeMac::with_app()
+    };
+    mac.add(70, 1, "/opt/freenet network");
+    let error = mac.stop().unwrap_err().to_string();
+    assert!(error.contains("pid 70"), "{error}");
+    assert_eq!(*mac.signals.borrow(), ["TERM 100"]);
+    assert_eq!(mac.pids(), [70]);
+}
+
+#[test]
+fn stop_leaves_passing_commands_alone() {
+    let mac = FakeMac::default();
+    mac.add(70, 60, &format!("/usr/local/bin/freenet open {APP}"));
+    mac.add(71, 60, "/usr/local/bin/freenet verify-release /x/freenet");
+    assert!(!mac.stop().unwrap());
+    assert!(ensure_data_unused(&mac, UID, SELF).is_ok());
+    assert!(mac.signals.borrow().is_empty());
 }
 
 /// `sudo freenet uninstall --purge` must not mistake "root runs no Freenet"
@@ -571,40 +747,81 @@ fn the_installed_app_is_found_through_the_command_line_link() {
 
 // ── Recognising processes ──
 
+fn repo_script(name: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts")
+        .join(name);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// `scripts/test-uninstall-sh.sh` runs the same cases through `uninstall.sh`.
 #[test]
-fn command_lines_are_classified() {
-    use ProcessKind::{BundleUpdater, Node, Wrapper};
-    let spaced = "/Users/a/My freenet apps/Freenet.app/Contents/MacOS/freenet-bin";
-    for (command, expected) in [
-        (APP.to_string(), Some(Wrapper)),
-        (format!("{APP} -psn_0_12345"), Some(Wrapper)),
-        (
-            format!("{APP} -AppleLanguages (\"en-US\", fr)"),
-            Some(Wrapper),
-        ),
-        (format!("{APP} service run-wrapper"), Some(Wrapper)),
-        (format!("{APP} network"), Some(Node)),
-        (format!("{APP} update --quiet"), None),
-        (spaced.to_string(), Some(Wrapper)),
-        (format!("{spaced} service run-wrapper"), Some(Wrapper)),
-        (format!("{spaced} network"), Some(Node)),
-        ("freenet service run-wrapper".into(), Some(Wrapper)),
-        ("freenet".into(), Some(Node)),
-        ("/usr/local/bin/freenet local".into(), Some(Node)),
-        ("freenet --ws-api-port 7600".into(), Some(Node)),
-        ("freenet --version".into(), None),
-        ("freenet --config-dir /x service status".into(), None),
-        ("freenet service stop".into(), None),
-        ("freenet uninstall".into(), None),
-        ("/usr/local/bin/fdev network".into(), None),
-        ("tail -f /tmp/freenet.log".into(), None),
-        (
-            "/bin/bash /c/updater/macos-bundle-updater.sh /a /b".into(),
-            Some(BundleUpdater),
-        ),
-    ] {
-        assert_eq!(classify_command(&command), expected, "{command}");
+fn processes_are_recognised() {
+    let cases = repo_script("mac-process-cases.txt");
+    let mut checked = 0;
+    for case in cases.lines().filter(|l| !l.starts_with('#')) {
+        let mut fields = case.splitn(3, '|');
+        let mut field = || fields.next().unwrap_or_else(|| panic!("{case}"));
+        let (kind, comm, command) = (field(), field(), field());
+        let mac = FakeMac::default();
+        mac.add(70, 60, command);
+        mac.processes.borrow_mut()[0].comm = comm.to_string();
+        if comm.is_empty() {
+            mac.failing_polls.set(usize::MAX);
+        }
+        let expected = match kind {
+            "app" => Some(ProcessKind::Wrapper),
+            "node" => Some(ProcessKind::Node),
+            "none" => None,
+            other => panic!("unknown kind {other}"),
+        };
+        let found = mac.running().first().map(|p| p.kind);
+        assert_eq!(found, expected, "{case}");
+        checked += 1;
     }
+    assert!(checked > 40, "only {checked} cases");
+}
+
+#[test]
+fn the_updater_is_recognised_by_its_shell() {
+    let mac = FakeMac::default();
+    mac.add(80, 1, UPDATER);
+    mac.add(81, 60, "vim /c/updater/macos-bundle-updater.sh x");
+    let running = mac.running();
+    assert_eq!(of_kind(&running, ProcessKind::BundleUpdater).len(), 1);
+    assert_eq!(running.len(), 1);
+}
+
+/// A zombie has exited; only its parent has not noticed.
+#[test]
+fn a_zombie_is_not_running() {
+    let mut info = FakeMac::with_app().look_at(100).unwrap();
+    assert_eq!(classify_process(&info), Some(ProcessKind::Wrapper));
+    info.stat = "Z+".into();
+    assert_eq!(classify_process(&info), None);
+}
+
+/// A subcommand missing here could be taken for part of a path, and the path
+/// after it for the executable.
+#[test]
+fn the_passing_subcommands_are_the_real_ones() {
+    let mut parser = <crate::Cli as clap::CommandFactory>::command();
+    parser.build();
+    let mut real: Vec<&str> = parser
+        .get_subcommands()
+        .flat_map(|c| std::iter::once(c.get_name()).chain(c.get_all_aliases()))
+        .filter(|name| !["network", "local"].contains(name))
+        .collect();
+    real.sort_unstable();
+    let mut ours = PASSING_SUBCOMMANDS;
+    ours.sort_unstable();
+    assert_eq!(real, ours);
+
+    let in_script = format!("MAC_PASSING=\"{}\"", PASSING_SUBCOMMANDS.join(" "));
+    assert!(
+        repo_script("uninstall.sh").lines().any(|l| l == in_script),
+        "scripts/uninstall.sh lacks {in_script}"
+    );
 }
 
 #[test]
@@ -677,4 +894,39 @@ fn uninstall_removes_both_agents_files() {
         .collect();
     assert_eq!(left, ["com.example.other.plist"]);
     assert!(!remove_service_files_at(tmp.path()).unwrap());
+}
+
+/// Deleting the plist of an agent that is still loaded would make it harder to
+/// find and unload. Otherwise it goes even when something keeps running.
+#[test]
+fn uninstall_keeps_the_agents_files_while_one_is_loaded() {
+    let removed = Cell::new(false);
+    let uninstall = |mac: &FakeMac, uid: u32| {
+        removed.set(false);
+        stop_and_remove(mac, uid, SELF, || {
+            removed.set(true);
+            Ok(true)
+        })
+    };
+
+    let mac = FakeMac {
+        ps_fails: true,
+        ..FakeMac::default()
+    };
+    mac.agents.borrow_mut().push((LAUNCH_AT_LOGIN_LABEL, None));
+    let error = uninstall(&mac, UID).unwrap_err().to_string();
+    assert!(error.contains("was not uninstalled"), "{error}");
+    assert!(!removed.get(), "never got as far as unloading the agent");
+
+    let mac = FakeMac::with_app();
+    mac.add(70, 60, "/usr/local/bin/freenet network");
+    let error = uninstall(&mac, UID).unwrap_err().to_string();
+    assert!(error.contains("`kill 70`"), "{error}");
+    assert!(error.contains("no longer start when you log in"), "{error}");
+    assert!(removed.get());
+
+    assert!(uninstall(&FakeMac::with_app(), 0).is_err());
+    assert!(!removed.get(), "root has no Freenet of its own to remove");
+
+    assert!(uninstall(&FakeMac::default(), UID).unwrap());
 }

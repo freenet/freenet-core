@@ -556,6 +556,15 @@ cli service enable || fail "service enable failed"
 wait_for 120 node_answers || fail "the node did not come back after service enable"
 echo "ok - service disable and enable act on the running app"
 
+# Doctor restarts the app. Installing the install.sh agent, as it does without
+# the app, would add a second Freenet at every login.
+cli service doctor || fail "service doctor failed"
+said 'Freenet.app has been restarted' || fail "service doctor did not restart the app"
+wait_for 120 node_answers || fail "the node did not come back after service doctor"
+[[ ! -e "$HOME/Library/LaunchAgents/org.freenet.node.plist" ]] \
+    || fail "service doctor added a second Freenet"
+echo "ok - service doctor restarts the app"
+
 # 6d. Quit in the menu bar menu leaves nothing behind. This needs the runner to
 # allow osascript to control other apps, so not reaching the menu is only noted.
 cat > "$OUT/quit.applescript" <<'APPLESCRIPT'
@@ -614,6 +623,11 @@ wait_for 120 curl -fsS --max-time 5 -o /dev/null http://127.0.0.1:7611/ \
     || fail "the node with its own port did not start"
 if cli service uninstall --purge; then fail "uninstall --purge deleted data under a separate node"; fi
 said 'data was not removed' || fail "uninstall did not say that the data was kept"
+# Under sudo the script would look for root's processes, with the user's HOME.
+if sudo HOME="$HOME" FREENET_ALLOW_ROOT=1 sh "$REPO/scripts/uninstall.sh" --purge 2>&1 | tee "$CLI_OUT"; then
+    fail "uninstall.sh --purge ran as root under a separate node"
+fi
+said 'without sudo' || fail "uninstall.sh did not refuse root"
 kill -0 "$by_hand" || fail "uninstall killed a separate node"
 [[ -d "$LOG_DIR" ]] || fail "uninstall --purge deleted directories of a separate node"
 kill "$by_hand"
@@ -633,7 +647,15 @@ said "sudo rm '/usr/local/bin/freenet'" || fail "freenet uninstall did not say h
 said "Move $APP to the Trash" || fail "freenet uninstall did not mention the app"
 echo "ok - uninstall ends the app and lists what is left to do"
 
-# 6g. The standalone script, with this system's ps, pgrep and launchctl.
+# 6g. The standalone script, with this system's sh, ps, awk and launchctl.
+while IFS='|' read -r want comm command; do
+    [[ "$want" != "#"* ]] || continue
+    # shellcheck disable=SC2016
+    got="$(FREENET_UNINSTALL_SH_LIB=1 sh -c '. "$1"; mac_kind "$2" "$3"' _ \
+        "$REPO/scripts/uninstall.sh" "$comm" "$command")"
+    [[ "$got" != own ]] || got=node
+    [[ "${got:-none}" == "$want" ]] || fail "uninstall.sh takes '$command' for '$got', not '$want'"
+done < "$REPO/scripts/mac-process-cases.txt"
 cp "$OUT/agent.plist" "$PLIST"
 start_from_finder
 sh "$REPO/scripts/uninstall.sh" --keep-data 2>&1 | tee "$CLI_OUT" || fail "uninstall.sh failed"
@@ -648,9 +670,16 @@ echo "ok - uninstall.sh ends the app"
 DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" "$BIN" service install || fail "service install failed"
 DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" "$BIN" service start || fail "service start failed"
 wait_for 120 node_answers || fail "the install.sh agent did not start its node"
+cli_bin() { DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" "$BIN" "$@"; }
+cli_bin service restart || fail "service restart failed on the install.sh agent"
+wait_for 120 node_answers || fail "the install.sh agent did not restart its node"
+cli_bin service stop || fail "service stop failed on the install.sh agent"
+if node_answers; then fail "service stop left the install.sh agent's node running"; fi
+cli_bin service start || fail "service start failed after a stop"
+wait_for 120 node_answers || fail "the install.sh agent did not start its node again"
 sh "$REPO/scripts/uninstall.sh" --keep-data || fail "uninstall.sh failed on the install.sh agent"
 if node_answers; then fail "uninstall.sh left the install.sh agent's node running"; fi
 [[ ! -e "$HOME/Library/LaunchAgents/org.freenet.node.plist" ]] || fail "uninstall.sh left the old agent"
-echo "ok - uninstall.sh ends the install.sh agent"
+echo "ok - service restart and stop, and uninstall.sh, act on the install.sh agent"
 
 echo "All macOS app checks passed."

@@ -929,14 +929,12 @@ pub(super) fn ensure_data_unused() -> Result<()> {
 /// node is still running afterwards.
 /// Returns true if a service was found and removed.
 #[cfg(target_os = "macos")]
-pub fn stop_and_remove_service(_system: bool) -> Result<bool> {
+pub fn stop_and_remove_service(system: bool) -> Result<bool> {
+    check_no_system_flag(system)?;
     let home_dir = dirs::home_dir().context("Failed to get home directory")?;
-    refuse_root()?;
-    let stopped = stop_everything();
-    // Even if something is still running: the agents must not come back at the
-    // next login after an uninstall.
-    let removed = remove_service_files_at(&home_dir)?;
-    Ok(stopped? || removed)
+    with_mac_ops(|ops, uid, pid| {
+        mac_service::stop_and_remove(ops, uid, pid, || remove_service_files_at(&home_dir))
+    })
 }
 
 /// Remove both launchd agents' plists and the `install.sh` wrapper script.
