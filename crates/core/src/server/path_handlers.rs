@@ -9172,7 +9172,7 @@ mod tests {
         );
         // The WebSocket has no auto-reconnect (EventSource did), so the shell
         // owns reconnection. Without it a single node restart would leave
-        // every open tab permanently on the 3s polling fallback.
+        // every open tab permanently on the backed-off polling fallback.
         assert!(
             html.contains("schedulePermReconnect"),
             "shell JS must reconnect the permission WebSocket itself (#5213)"
@@ -9263,21 +9263,18 @@ mod tests {
                 && !html.contains("window.open(\"/permission/"),
             "shell must no longer open /permission/{{nonce}} as a popup (#3836)"
         );
-        // The visibility-gated polling loop was replaced by a pushed channel
-        // (SSE originally, a WebSocket since #5213). A push arrives
-        // regardless of tab visibility, so the visibility-skip code
-        // path that caused the originating tab to silently miss prompts
-        // when in the background MUST NOT be reintroduced. Pin this
-        // contract by asserting `visibilityState` no longer appears in the
-        // overlay path. If a future change needs visibility gating for some
-        // *other* reason, that change must move this assertion or replace
-        // the visibility-related JS with a deliberate no-op rather than
-        // bringing back the polling-skip loop.
+        // The primary prompt channel is a pushed WebSocket (since #5213).
+        // Pushed events must still arrive regardless of tab visibility; the
+        // behavioral invariant (prompt_added, prompt_removed, and resync while
+        // document.hidden === true) is pinned directly in
+        // shell_bridge_permission_ws.test.mjs. Degraded fallback polling
+        // pauses on `document.hidden` and reconciles immediately on
+        // `visibilitychange`, so keep `visibilityState` out of the shell asset
+        // as a secondary guard against reintroducing the old visibility-skip path.
         assert!(
             !html.contains("visibilityState"),
-            "overlay must not gate on document.visibilityState; \
-             visibility-skip caused background tabs to miss prompts (the permission \
-             channel replaces polling)"
+            "shell asset must not reintroduce the legacy document.visibilityState skip path; \
+             pushed WebSocket prompt delivery must remain independent of tab visibility"
         );
 
         // Regression test for issue #3857: the overlay must read the new

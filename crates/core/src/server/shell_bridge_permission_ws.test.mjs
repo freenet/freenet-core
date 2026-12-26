@@ -83,7 +83,7 @@ function check(name, cond) {
 
 // 2. Scheme derivation. A TLS-served shell must upgrade to wss, or the
 //    browser's mixed-content rule blocks the socket and every tab silently
-//    falls back to 3s polling.
+//    falls back to polling.
 {
   check(
     'http shell -> ws',
@@ -215,8 +215,6 @@ function check(name, cond) {
 {
   function buildMachine(opts = {}) {
     const calls = {
-      polls: 0,
-      stops: 0,
       reconciles: 0,
       sockets: [],
       shown: [],
@@ -230,7 +228,7 @@ function check(name, cond) {
     let now = 0;
 
     function setTimeoutStub(fn, ms) {
-      const t = { fn, at: now + ms, cancelled: false };
+      const t = { fn, ms, at: now + ms, cancelled: false };
       timers.push(t);
       return t;
     }
@@ -238,14 +236,40 @@ function check(name, cond) {
       if (t) t.cancelled = true;
     }
     function advance(ms) {
-      now += ms;
-      // Copy: a fired timer may schedule another.
-      for (const t of timers.slice()) {
-        if (!t.cancelled && t.at <= now) {
-          t.cancelled = true;
-          t.fn();
+      const target = now + ms;
+      // Fire timers in chronological order so chained setTimeouts advance
+      // from their actual fire times rather than from `target`.
+      while (true) {
+        let next = null;
+        for (const t of timers) {
+          if (!t.cancelled && t.at <= target) {
+            if (next === null || t.at < next.at) next = t;
+          }
         }
+        if (next === null) break;
+        now = next.at;
+        next.cancelled = true;
+        next.fn();
       }
+      now = target;
+    }
+
+    const visibilityListeners = [];
+    const docStub = {
+      hidden: opts.hidden === true,
+      addEventListener(type, fn) {
+        if (type === 'visibilitychange') visibilityListeners.push(fn);
+      },
+      removeEventListener(type, fn) {
+        if (type === 'visibilitychange') {
+          const idx = visibilityListeners.indexOf(fn);
+          if (idx >= 0) visibilityListeners.splice(idx, 1);
+        }
+      },
+    };
+    function setHidden(hidden) {
+      docStub.hidden = hidden;
+      for (const fn of visibilityListeners.slice()) fn();
     }
 
     class FakeWebSocket {
@@ -274,20 +298,17 @@ function check(name, cond) {
       }
     }
 
-    // Real interval bookkeeping, not a stub counter. `startFallbackPoll`'s
-    // idempotency guard is load-bearing now that openPermSocket AND onclose
-    // both call it; only counting LIVE intervals can express the leak that
-    // dropping the guard would cause.
+    // Real interval bookkeeping to verify the chained-setTimeout fallback
+    // poll never reintroduces any setInterval handle.
     let nextIntervalId = 1;
     const liveIntervals = new Map();
     function setIntervalStub(fn, ms) {
       const id = nextIntervalId++;
       liveIntervals.set(id, { fn, ms });
-      calls.polls++;
       return id;
     }
     function clearIntervalStub(id) {
-      if (liveIntervals.delete(id)) calls.stops++;
+      liveIntervals.delete(id);
     }
 
     const src = extractFrom(
@@ -304,6 +325,7 @@ function check(name, cond) {
       'Math',
       'location',
       'console',
+      'document',
       'calls',
       'overlayCards',
       'permUserToken',
@@ -315,11 +337,16 @@ function check(name, cond) {
       ${src}
       return {
         openPermSocket: openPermSocket,
+        startFallbackPoll: startFallbackPoll,
+        stopFallbackPoll: stopFallbackPoll,
         state: function () {
           return {
             delay: permReconnectDelay,
             socket: permSocket,
             pollHandle: fallbackPollHandle,
+            pollActive: fallbackPollActive,
+            pollDelay: fallbackPollDelay,
+            reconnectHandle: permReconnectHandle,
           };
         },
       };
@@ -328,7 +355,7 @@ function check(name, cond) {
     // Deterministic jitter at the midpoint, so scheduled delays are nominal.
     // Built explicitly rather than spread from `Math`, whose methods are
     // non-enumerable and would silently not be copied.
-    const mathStub = { min: Math.min, max: Math.max, random: () => 0.5 };
+    const mathStub = { min: Math.min, max: Math.max, random: opts.rand || (() => 0.5) };
     const overlayCards = {};
     const machine = factory(
       FakeWebSocket,
@@ -339,20 +366,24 @@ function check(name, cond) {
       mathStub,
       opts.location || { protocol: 'http:', host: '127.0.0.1:7509' },
       { warn: (...a) => calls.warnings.push(a.join(' ')) },
+      docStub,
       calls,
       overlayCards,
       opts.permUserToken === undefined ? null : opts.permUserToken,
     );
-    return { machine, calls, advance, timers, overlayCards, liveIntervals };
+    return { machine, calls, advance, timers, overlayCards, liveIntervals, setHidden, docStub };
   }
 
   // 6a. Opening starts the fallback poll immediately, so a HANGING handshake
   //     (a proxy swallowing Upgrade:) still shows prompts. This is the gap
   //     that existed when the poll started only from `onclose`.
   {
-    const { machine, calls } = buildMachine();
+    const { machine, calls, liveIntervals } = buildMachine();
     machine.openPermSocket();
-    check('opening starts the fallback poll before the socket resolves', calls.polls === 1);
+    check(
+      'opening starts the fallback poll before the socket resolves',
+      machine.state().pollHandle !== null && liveIntervals.size === 0,
+    );
     check('a socket was constructed', calls.sockets.length === 1);
     check(
       'the socket URL is the ws endpoint',
@@ -376,11 +407,11 @@ function check(name, cond) {
 
   // 6b. A successful open stops the poll and reconciles.
   {
-    const { machine, calls } = buildMachine();
+    const { machine, calls, advance } = buildMachine();
     machine.openPermSocket();
     const reconcilesBeforeOpen = calls.reconciles;
     calls.sockets[0].open();
-    check('open stops the fallback poll', calls.stops === 1);
+    check('open stops the fallback poll', machine.state().pollHandle === null);
     // A DELTA, not `>= 1`: startFallbackPoll already contributed one reconcile
     // before the handshake resolved, so `>= 1` cannot tell whether onopen
     // reconciled at all. Deleting the onopen reconcile passed under `>= 1` —
@@ -389,6 +420,9 @@ function check(name, cond) {
       'open reconciles so nothing is missed across the gap',
       calls.reconciles === reconcilesBeforeOpen + 1,
     );
+    const reconcilesAfterOpen = calls.reconciles;
+    advance(60000);
+    check('no fallback poll ticks fire while the socket is open', calls.reconciles === reconcilesAfterOpen);
   }
 
   // 6c. Close restarts the poll and schedules exactly one reconnect.
@@ -396,8 +430,12 @@ function check(name, cond) {
     const { machine, calls, advance } = buildMachine();
     machine.openPermSocket();
     calls.sockets[0].open();
+    const reconcilesBeforeClose = calls.reconciles;
     calls.sockets[0].close();
-    check('close restarts the fallback poll', calls.polls === 2);
+    check(
+      'close restarts the fallback poll',
+      machine.state().pollHandle !== null && calls.reconciles === reconcilesBeforeClose + 1,
+    );
     advance(5000);
     check('close schedules exactly one reconnect', calls.sockets.length === 2);
   }
@@ -500,7 +538,7 @@ function check(name, cond) {
     const { machine, calls, advance, timers } = buildMachine();
     machine.openPermSocket();
     calls.sockets[0].close();
-    const armed = timers.filter((t) => !t.cancelled);
+    const armed = timers.filter((t) => !t.cancelled && t !== machine.state().pollHandle);
     check(
       'the first reconnect is armed at ~1s, not the doubled delay',
       armed.length === 1 && armed[0].at === 1000,
@@ -512,7 +550,7 @@ function check(name, cond) {
   // 6u. A pending reconnect must SURVIVE a new open. Two reviewers disagreed
   //     about clearing it; the tiebreak is that a hung upgrade (no open, no
   //     close — the common WebSocket-through-proxy failure) leaves nothing else
-  //     to retry, so clearing it strands the tab on the 3s poll permanently,
+  //     to retry, so clearing it strands the tab on fallback polling permanently,
   //     whereas leaving it costs at most one wasted cycle that self-heals.
   //     Pin the behaviour so the clear cannot come back unnoticed.
   {
@@ -564,26 +602,59 @@ function check(name, cond) {
     );
   }
 
-  // 6h. The fallback poll must never accumulate intervals. openPermSocket
-  //     starts it AND onclose starts it again, so every retry cycle calls
-  //     startFallbackPoll twice; without its idempotency guard each cycle
-  //     leaks a live interval hammering /permission/pending forever. Counting
-  //     LIVE intervals is the point — a stub counter cannot express a leak.
+  // 6h. The fallback poll must neither accumulate timers nor duplicate
+  //     immediate reconciles. openPermSocket starts polling AND onclose starts
+  //     it again, so every refused retry calls startFallbackPoll twice: the
+  //     active guard stops the second call from issuing a duplicate reconcile,
+  //     and stopFallbackPoll's clearTimeout stops an open/close flap from
+  //     leaving an orphaned timer chain running alongside the new one.
   {
-    const { machine, calls, advance, liveIntervals } = buildMachine();
+    const { machine, calls, advance, timers, liveIntervals } = buildMachine();
     machine.openPermSocket();
+    calls.sockets[0].close();
+    check(
+      'openPermSocket followed by immediate close reconciles once, not twice',
+      calls.reconciles === 1,
+    );
+    advance(60000);
     for (let i = 0; i < 4; i++) {
       const s2 = calls.sockets[calls.sockets.length - 1];
       s2.close();
       advance(60000);
     }
+    const livePollTimers = timers.filter(
+      (t) => !t.cancelled && t !== machine.state().reconnectHandle,
+    );
     check(
-      'repeated reconnect cycles never accumulate poll intervals',
-      liveIntervals.size <= 1,
+      'repeated reconnect cycles never accumulate poll timers',
+      liveIntervals.size === 0 && livePollTimers.length <= 1,
     );
     const live = calls.sockets[calls.sockets.length - 1];
     live.open();
-    check('a successful open leaves no poll interval running', liveIntervals.size === 0);
+    const reconcilesAfterOpen = calls.reconciles;
+    advance(60000);
+    check(
+      'a successful open leaves no poll timer running',
+      machine.state().pollHandle === null && calls.reconciles === reconcilesAfterOpen,
+    );
+
+    // Open/close flapping before the previous poll timer fires must cancel the
+    // old timer in stopFallbackPoll rather than leaking parallel chains.
+    const flap = buildMachine();
+    for (let i = 0; i < 5; i++) {
+      flap.machine.openPermSocket();
+      const s = flap.calls.sockets[flap.calls.sockets.length - 1];
+      s.open();
+      s.close();
+      flap.advance(500);
+    }
+    const flapPollTimers = flap.timers.filter(
+      (t) => !t.cancelled && t !== flap.machine.state().reconnectHandle,
+    );
+    check(
+      'open/close flapping never leaks orphaned fallback poll timers',
+      flapPollTimers.length === 1,
+    );
   }
 
   // 6i. The socket-identity guard, on its own. 6f cannot test this: the
@@ -619,9 +690,9 @@ function check(name, cond) {
   {
     const { machine, calls, advance } = buildMachine();
     calls.constructorThrows = true;
-    machine.openPermSocket(); // attempt 1, schedules
+    machine.openPermSocket(); // attempt 1, schedules at 1s
     machine.openPermSocket(); // attempt 2, must be deduped
-    advance(60000); // fires whatever was pending -> attempt 3
+    advance(1500); // fires the 1s timer only -> attempt 3 (4 if dedup broken)
     check(
       'two failed opens schedule ONE reconnect, not two',
       calls.constructAttempts === 3,
@@ -629,7 +700,7 @@ function check(name, cond) {
   }
 
   // 6k. The degraded-tab warning must actually fire. It is the only signal a
-  //     user or developer gets that a tab is stuck on the 3s poll.
+  //     user or developer gets that a tab is stuck on fallback polling.
   {
     const { machine, calls, advance } = buildMachine();
     machine.openPermSocket();
@@ -644,13 +715,12 @@ function check(name, cond) {
   //     magnitude the code's own comments rely on, and each could be changed to
   //     an absurd value with every other test still green.
   {
-    const { machine, calls, liveIntervals } = buildMachine();
+    const { machine, calls } = buildMachine();
     machine.openPermSocket();
-    const iv = [...liveIntervals.values()][0];
-    // 3s, because auto-deny is 60s: any interval near or past that makes the
-    // fallback useless while every other stated invariant still holds.
-    check('the fallback poll interval is 3s', iv && iv.ms === 3000);
-    // The immediate bootstrap. 6a asserts an interval EXISTS; that is not the
+    const poll = machine.state().pollHandle;
+    // Initial fallback poll starts at 3s (before backing off up to 30s).
+    check('the initial fallback poll delay is 3s', poll && poll.ms === 3000);
+    // The immediate bootstrap. 6a asserts a timer EXISTS; that is not the
     // same as having fetched anything, and deleting the immediate reconcile
     // passed. This is the documented "no separate bootstrap call" path.
     check('opening reconciles immediately, not only on the next tick', calls.reconciles === 1);
@@ -673,10 +743,10 @@ function check(name, cond) {
   //      minutes: past the node's subscriber limit every tab retries for as
   //      long as it stays open. It must keep the 30s ceiling for the first ten
   //      tries (about three minutes), so a node restart is not mistaken for a
-  //      refusal, and it must go back to 1s once a socket holds. The poll keeps
-  //      its 3s throughout, so prompts are never later than that.
+  //      refusal, and it must go back to 1s once a socket holds. Meanwhile the
+  //      fallback poll backs off to 30s while visible.
   {
-    const { machine, calls, advance, liveIntervals } = buildMachine({
+    const { machine, calls, advance } = buildMachine({
       location: { protocol: 'https:', host: 'node.example' },
       permUserToken: 'tok-ws',
     });
@@ -694,8 +764,8 @@ function check(name, cond) {
       'a hosted shell that is still refused retries every 5 minutes',
       machine.state().delay === 300000,
     );
-    const iv = [...liveIntervals.values()][0];
-    check('it still polls every 3s meanwhile', iv && iv.ms === 3000);
+    const poll = machine.state().pollHandle;
+    check('meanwhile its fallback poll has backed off to 30s', poll && poll.ms === 30000);
     calls.sockets[calls.sockets.length - 1].open();
     advance(15000);
     check('a socket that holds resets a hosted shell to 1s', machine.state().delay === 1000);
@@ -792,6 +862,224 @@ function check(name, cond) {
     advance(5000);
     check('a duplicate close does not double-schedule', calls.sockets.length === 2);
   }
+
+  // 6v. Fallback poll exponential backoff (3s -> 6s -> 12s -> 24s -> 30s) and
+  //     +/-20% jitter. A tab stuck off the WebSocket (cap refusal or outage)
+  //     must not hammer /permission/pending every 3s forever, while staying
+  //     under the 60s prompt auto-deny timeout when visible.
+  {
+    const { machine, calls, advance } = buildMachine();
+    machine.openPermSocket(); // hung handshake: poll active, no reconnect timer
+    check('backoff starts with immediate reconcile', calls.reconciles === 1);
+    check('first poll scheduled at 3s', machine.state().pollHandle?.ms === 3000);
+
+    advance(2999);
+    check('no poll fires before 3s', calls.reconciles === 1);
+    advance(1);
+    check('second poll fires at 3s', calls.reconciles === 2);
+    check('next poll scheduled at 6s', machine.state().pollHandle?.ms === 6000);
+
+    advance(6000);
+    check('third poll fires after 6s', calls.reconciles === 3);
+    check('next poll scheduled at 12s', machine.state().pollHandle?.ms === 12000);
+
+    advance(12000);
+    check('fourth poll fires after 12s', calls.reconciles === 4);
+    check('next poll scheduled at 24s', machine.state().pollHandle?.ms === 24000);
+
+    advance(24000);
+    check('fifth poll fires after 24s', calls.reconciles === 5);
+    check('next poll clamped at 30s (not 48s)', machine.state().pollHandle?.ms === 30000);
+
+    advance(30000);
+    check('sixth poll fires after 30s', calls.reconciles === 6);
+    check('ceiling stays at 30s', machine.state().pollHandle?.ms === 30000);
+
+    // Jitter bounds (+/-20%): low end (rand=0 -> 80%) and high end (rand=1 -> 120%).
+    const low = buildMachine({ rand: () => 0 });
+    low.machine.openPermSocket();
+    check('jitter rand=0 schedules initial poll at 2400ms', low.machine.state().pollHandle?.ms === 2400);
+    low.advance(60000);
+    check('jitter rand=0 schedules ceiling poll at 24000ms', low.machine.state().pollHandle?.ms === 24000);
+
+    const high = buildMachine({ rand: () => 1 });
+    high.machine.openPermSocket();
+    check(
+      'jitter rand=1 schedules initial poll at 3600ms',
+      Math.abs((high.machine.state().pollHandle?.ms ?? 0) - 3600) < 1e-6,
+    );
+    high.advance(120000);
+    check(
+      'jitter rand=1 schedules ceiling poll at 36000ms',
+      Math.abs((high.machine.state().pollHandle?.ms ?? 0) - 36000) < 1e-6,
+    );
+  }
+
+  // 6w. Flapping socket (accept-then-immediately-drop) must NOT reset the
+  //     fallback poll backoff; only a socket that stays open past
+  //     PERM_STABLE_AFTER resets it.
+  {
+    const { machine, calls, advance } = buildMachine();
+    machine.openPermSocket();
+    for (let i = 0; i < 4; i++) {
+      const s = calls.sockets[calls.sockets.length - 1];
+      s.open();
+      s.close(); // dies immediately, before PERM_STABLE_AFTER
+      advance(60000);
+    }
+    check(
+      'accept-then-drop compounds fallback poll backoff to 30s',
+      machine.state().pollDelay === 30000 && machine.state().pollHandle?.ms === 30000,
+    );
+
+    // A short-lived socket (2s < PERM_STABLE_AFTER) must NOT reset it either.
+    const shortLived = calls.sockets[calls.sockets.length - 1];
+    shortLived.open();
+    advance(2000);
+    shortLived.close();
+    check(
+      'a 2s-lived socket does not reset fallback poll backoff',
+      machine.state().pollHandle?.ms === 30000,
+    );
+
+    // A socket that holds past PERM_STABLE_AFTER resets fallback poll backoff to 3s.
+    advance(60000);
+    const stable = calls.sockets[calls.sockets.length - 1];
+    stable.open();
+    advance(15000);
+    check('a stable socket resets fallbackPollDelay to 3s', machine.state().pollDelay === 3000);
+    stable.close();
+    check(
+      'closing a previously stable socket starts fallback polling back at 3s',
+      machine.state().pollHandle?.ms === 3000,
+    );
+  }
+
+  // 6x. Pausing fallback polling when document.hidden is true, and reconciling
+  //     immediately + resuming at 3s on visibilitychange -> visible.
+  {
+    const { machine, calls, advance, setHidden } = buildMachine();
+    machine.openPermSocket();
+    calls.sockets[0].close();
+    advance(80000); // backed off to 30s
+    check('precondition: poll backed off to 30s while visible', machine.state().pollHandle?.ms === 30000);
+
+    setHidden(true);
+    check('hiding the tab clears the fallback poll timer', machine.state().pollHandle === null);
+    const reconcilesWhileHiddenStart = calls.reconciles;
+    const socketsWhileHiddenStart = calls.sockets.length;
+    // Even across 10 minutes and multiple failed WS retries, hidden tab must not poll,
+    // while continuing to retry the permission WebSocket so it recovers automatically.
+    for (let i = 0; i < 5; i++) {
+      advance(120000);
+      const s = calls.sockets[calls.sockets.length - 1];
+      if (!s.closed) s.close();
+    }
+    check(
+      'hidden tab issues zero fallback polls across 10 minutes and WS retries',
+      calls.reconciles === reconcilesWhileHiddenStart,
+    );
+    check(
+      'hidden tab keeps retrying the permission WebSocket while polling is paused',
+      calls.sockets.length > socketsWhileHiddenStart,
+    );
+
+    setHidden(false);
+    check(
+      'becoming visible reconciles immediately without waiting for a timer',
+      calls.reconciles === reconcilesWhileHiddenStart + 1,
+    );
+    check(
+      'becoming visible resets fallback poll delay back to 3s',
+      machine.state().pollHandle?.ms === 3000,
+    );
+    advance(3000);
+    check(
+      'first resumed tick fires at 3s and backs off to 6s',
+      calls.reconciles === reconcilesWhileHiddenStart + 2 && machine.state().pollHandle?.ms === 6000,
+    );
+  }
+
+  // 6y. Hidden tab edge cases: starting hidden, WS opening while hidden,
+  //     spurious visibilitychange while already visible, and no-WebSocket mode.
+  {
+    // Starting hidden + WS opens cleanly while hidden -> pushed events
+    // (prompt_added, prompt_removed, resync) MUST still be delivered while
+    // document.hidden is true (pins the #3836 background-tab invariant), and
+    // becoming visible must not start fallback polling or issue an extra reconcile.
+    const a = buildMachine({ hidden: true });
+    a.machine.openPermSocket();
+    check('starting hidden issues no immediate fallback reconcile', a.calls.reconciles === 0);
+    check('starting hidden arms no fallback poll timer', a.machine.state().pollHandle === null);
+    a.calls.sockets[0].open();
+    check('WS open while hidden still reconciles once', a.calls.reconciles === 1);
+    a.calls.sockets[0].message({
+      event: 'prompt_added',
+      data: { nonce: 'hidden-p1', message: 'Allow while hidden?', labels: ['Allow', 'Deny'], remaining_secs: 55 },
+    });
+    check(
+      'pushed prompt_added renders even while document.hidden is true',
+      a.calls.shown.includes('hidden-p1') && Boolean(a.overlayCards['hidden-p1']),
+    );
+    a.calls.sockets[0].message({
+      event: 'prompt_removed',
+      data: { nonce: 'hidden-p1' },
+    });
+    check(
+      'pushed prompt_removed hides card even while document.hidden is true',
+      a.calls.hidden.includes('hidden-p1') && !a.overlayCards['hidden-p1'],
+    );
+    a.calls.sockets[0].message({ event: 'resync', data: {} });
+    check(
+      'pushed resync still reconciles while document.hidden is true',
+      a.calls.reconciles === 2,
+    );
+    a.setHidden(false);
+    check(
+      'becoming visible with a live WS does not start fallback polling or reconcile again',
+      a.calls.reconciles === 2 && a.machine.state().pollHandle === null,
+    );
+
+    // Starting hidden + WS refused -> stays silent while hidden, reconciles on visible.
+    const b = buildMachine({ hidden: true });
+    b.machine.openPermSocket();
+    b.calls.sockets[0].close();
+    b.advance(300000);
+    check('tab opened in background with refused WS issues zero polls', b.calls.reconciles === 0);
+    b.setHidden(false);
+    check(
+      'focusing that background tab reconciles immediately and arms 3s timer',
+      b.calls.reconciles === 1 && b.machine.state().pollHandle?.ms === 3000,
+    );
+
+    // Spurious visibilitychange while ALREADY visible must not reset backoff or
+    // fire an extra reconcile or leak a second timer.
+    const c = buildMachine();
+    c.machine.openPermSocket();
+    c.advance(80000); // backed off to 30s
+    const beforeSpurious = c.calls.reconciles;
+    const handleBefore = c.machine.state().pollHandle;
+    c.setHidden(false);
+    check(
+      'spurious visibilitychange while already visible is a no-op',
+      c.calls.reconciles === beforeSpurious &&
+        c.machine.state().pollHandle === handleBefore &&
+        c.machine.state().pollHandle?.ms === 30000,
+    );
+
+    // No-WebSocket fallback (startFallbackPoll directly): backs off and pauses when hidden.
+    const d = buildMachine();
+    d.machine.startFallbackPoll();
+    check('no-WS mode reconciles immediately and schedules 3s', d.calls.reconciles === 1 && d.machine.state().pollHandle?.ms === 3000);
+    d.advance(80000);
+    check('no-WS mode backs off to 30s', d.machine.state().pollHandle?.ms === 30000);
+    d.setHidden(true);
+    const dBeforeHidden = d.calls.reconciles;
+    d.advance(120000);
+    check('no-WS mode pauses while hidden', d.calls.reconciles === dBeforeHidden && d.machine.state().pollHandle === null);
+    d.setHidden(false);
+    check('no-WS mode resumes on visible', d.calls.reconciles === dBeforeHidden + 1 && d.machine.state().pollHandle?.ms === 3000);
+  }
 }
 
 // 7. `reconcileFromPending` must never destroy a prompt it could not have
@@ -802,7 +1090,7 @@ function check(name, cond) {
 //
 //      1. socket closes, the fallback poll issues fetch F1 (slow, node is
 //         restarting)
-//      2. socket reconnects; stopFallbackPoll clears the interval but cannot
+//      2. socket reconnects; stopFallbackPoll clears the poll timer but cannot
 //         cancel F1
 //      3. prompt X arrives over the fresh socket -> showCard(X)
 //      4. F1 lands carrying the PRE-restart list, which has no X
@@ -814,7 +1102,7 @@ function check(name, cond) {
   const reconcileSrc = extractFrom(
     'perm-reconcile:BEGIN',
     'perm-reconcile:END',
-    'function reconcileFromPending(',
+    'var reconcileSeq',
   );
   const removalMemorySrc = extractFrom(
     'perm-removal-memory:BEGIN',
@@ -1032,7 +1320,7 @@ function check(name, cond) {
   //     shared timestamp meant one removal blocked every add, and on the
   //     `resync` path that loss is PERMANENT: resync exists because the server
   //     dropped prompt_added frames (never resent), the socket is healthy so
-  //     the 3s poll is stopped, and reconcile is the only add mechanism left.
+  //     fallback polling is stopped, and reconcile is the only add mechanism left.
   //     An unrelated removal landing inside that fetch window would bury the
   //     dropped prompt until the server auto-denied it.
   //
@@ -1069,7 +1357,7 @@ function check(name, cond) {
   //     on screen AND present in the snapshot must be left alone. 7c covers
   //     absent->hide and 7d covers present->show; without this, deleting the
   //     `seen[p.nonce] = true` marking passes, and every reconcile would hide
-  //     every visible card — every 3s on every degraded tab, and on every
+  //     every visible card on every degraded poll and on every
   //     resync.
   {
     const env = build([{ nonce: 'KEEP' }]);
@@ -1221,6 +1509,136 @@ function check(name, cond) {
     );
   }
 
+  // 7o. Out-of-order stale snapshot must not resurrect a prompt that expired
+  //     while hidden (never rendered on this tab, so hideCard never ran).
+  {
+    const clock = { t: 1000 };
+    const permNow = () => clock.t;
+    const overlayCards = {};
+    const hidden = [];
+    const ctl = {};
+    ctl.clock = clock;
+    const releases = [];
+    const fetchStub = () =>
+      new Promise((res) => {
+        releases.push((payload) => res({ json: () => Promise.resolve(payload) }));
+      });
+    const showCard = (nonce, card) => {
+      card._fnShownAt = permNow();
+      overlayCards[nonce] = card;
+    };
+    const createCard = (p) => ({ nonce: p.nonce });
+    const hideCard = (nonce) => {
+      delete overlayCards[nonce];
+      hidden.push(nonce);
+    };
+    const reconcile = makeReconcile(
+      permNow,
+      fetchStub,
+      overlayCards,
+      showCard,
+      createCard,
+      hideCard,
+      ctl,
+      permAuthHeaders,
+      null,
+    );
+    const drain = async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+    };
+    // F1 and F2 issued at the SAME permNow() tick (coarse browser timer tie):
+    // F2 lands first with []. When stale F1 lands afterward, X must NOT be
+    // resurrected even though both carry identical issuedAt timestamps.
+    reconcile();
+    reconcile();
+    releases[1]([]);
+    await drain();
+    releases[0]([{ nonce: 'ghost-same-tick' }]);
+    await drain();
+    check(
+      'same-tick stale out-of-order /permission/pending response does not resurrect prompt',
+      !overlayCards['ghost-same-tick'],
+    );
+
+    // Separate clock tick: F3 issued at t=1000, F4 at t=1050 lands first with [].
+    reconcile();
+    clock.t = 1050;
+    reconcile();
+    releases[3]([]);
+    await drain();
+    releases[2]([{ nonce: 'ghost-hidden' }]);
+    await drain();
+    check(
+      'stale out-of-order /permission/pending response does not resurrect expired prompt',
+      !overlayCards['ghost-hidden'],
+    );
+
+    // Failed newer fetch (non-array body) must NOT advance the sequence floor
+    // and suppress an older valid snapshot.
+    const nextIdx = releases.length;
+    reconcile();
+    clock.t = 1100;
+    reconcile();
+    releases[nextIdx + 1]({ error: 'busy' });
+    await drain();
+    releases[nextIdx]([{ nonce: 'valid-after-non-array' }]);
+    await drain();
+    check(
+      'newer non-array response does not suppress older valid snapshot',
+      Boolean(overlayCards['valid-after-non-array']),
+    );
+  }
+
+  // 7p. Newer rejected fetch must not advance the sequence floor and suppress
+  //     an older valid snapshot.
+  {
+    const clock = { t: 2000 };
+    const permNow = () => clock.t;
+    const overlayCards = {};
+    const ctl = { clock };
+    const handlers = [];
+    const fetchStub = () =>
+      new Promise((res, rej) => {
+        handlers.push({
+          resolve: (payload) => res({ json: () => Promise.resolve(payload) }),
+          reject: (err) => rej(err),
+        });
+      });
+    const showCard = (nonce, card) => {
+      card._fnShownAt = permNow();
+      overlayCards[nonce] = card;
+    };
+    const createCard = (p) => ({ nonce: p.nonce });
+    const hideCard = (nonce) => {
+      delete overlayCards[nonce];
+    };
+    const reconcile = makeReconcile(
+      permNow,
+      fetchStub,
+      overlayCards,
+      showCard,
+      createCard,
+      hideCard,
+      ctl,
+      permAuthHeaders,
+      null,
+    );
+    const drain = async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+    };
+    reconcile();
+    clock.t = 2050;
+    reconcile();
+    handlers[1].reject(new Error('network blip'));
+    await drain();
+    handlers[0].resolve([{ nonce: 'valid-after-reject' }]);
+    await drain();
+    check(
+      'newer rejected fetch does not suppress older valid snapshot',
+      Boolean(overlayCards['valid-after-reject']),
+    );
+  }
+
   // 7e. The stamp itself. 7a-7c stub showCard, so they would all still pass if
   //     the real showCard stopped recording `_fnShownAt` — every card would
   //     then compare `undefined >= issuedAt` (false) and be hidden, which is
@@ -1277,7 +1695,7 @@ function check(name, cond) {
   const reconcileSrc = extractFrom(
     'perm-reconcile:BEGIN',
     'perm-reconcile:END',
-    'function reconcileFromPending(',
+    'var reconcileSeq',
   );
   const removalMemorySrc = extractFrom(
     'perm-removal-memory:BEGIN',
@@ -1373,6 +1791,329 @@ function check(name, cond) {
     assignments.length === 1 &&
       assignments[0] === 'var permUserToken = permTokenFor(userToken, location);',
   );
+}
+
+// 10. Card countdown starts from server-supplied `remaining_secs` so cards
+//     discovered late via backed-off polling or after a hidden tab returns do
+//     not overstate the time remaining, and schedules a one-shot reconcile 1s
+//     after reaching 0 when on fallback polling so expired cards do not linger
+//     for up to 36s.
+{
+  const countdownSrc = extractFrom(
+    'perm-countdown:BEGIN',
+    'perm-countdown:END',
+    'function overlayInitialRemaining(',
+  );
+  const hideCardSrc = extractFrom(
+    'perm-hide-card:BEGIN',
+    'perm-hide-card:END',
+    'function hideCard(',
+  );
+  const createCardStart = src.indexOf('function createCard(');
+  const createCardEnd = src.indexOf('function showCard(', createCardStart);
+  const createCardBody =
+    createCardStart >= 0 && createCardEnd > createCardStart
+      ? src.slice(createCardStart, createCardEnd)
+      : '';
+  check(
+    'createCard delegates countdown wiring to attachCardCountdown',
+    createCardBody.includes('attachCardCountdown(card, p.nonce, p);'),
+  );
+
+  function buildCountdownEnv(opts = {}) {
+    let now = 0;
+    let nextId = 1;
+    const intervals = new Map();
+    const timeouts = new Map();
+    const overlayCards = {};
+    let hidden = opts.hidden ?? false;
+    let reconciles = 0;
+    const notedRemovals = [];
+    const overlayRoot = { style: { display: 'flex' } };
+
+    const factory = new Function(
+      'OVERLAY_AUTO_DENY_SECONDS',
+      'document',
+      'permNow',
+      'setInterval',
+      'clearInterval',
+      'setTimeout',
+      'clearTimeout',
+      'overlayCards',
+      'overlayRoot',
+      'noteRemovalObserved',
+      'reconcileFromPending',
+      'initialFallbackActive',
+      'isFallbackPollPaused',
+      `
+      var fallbackPollActive = initialFallbackActive;
+      ${countdownSrc}
+      ${hideCardSrc}
+      return {
+        overlayInitialRemaining: overlayInitialRemaining,
+        attachCardCountdown: attachCardCountdown,
+        hideCard: hideCard,
+        setFallbackActive: function (v) { fallbackPollActive = v; },
+      };
+      `,
+    );
+
+    const api = factory(
+      60,
+      {
+        createElement: () => ({ className: '', textContent: '' }),
+      },
+      () => now,
+      (fn, ms) => {
+        const id = nextId++;
+        intervals.set(id, { fn, ms, nextAt: now + ms });
+        return id;
+      },
+      (id) => {
+        intervals.delete(id);
+      },
+      (fn, ms) => {
+        const id = nextId++;
+        timeouts.set(id, { fn, at: now + ms });
+        return id;
+      },
+      (id) => {
+        timeouts.delete(id);
+      },
+      overlayCards,
+      overlayRoot,
+      (nonce) => {
+        notedRemovals.push(nonce);
+      },
+      () => {
+        reconciles++;
+      },
+      opts.fallbackPollActive ?? true,
+      () => hidden,
+    );
+
+    function advance(ms) {
+      const target = now + ms;
+      while (true) {
+        let earliest = null;
+        let kind = null;
+        let key = null;
+        for (const [id, t] of intervals.entries()) {
+          if (t.nextAt <= target && (earliest === null || t.nextAt < earliest)) {
+            earliest = t.nextAt;
+            kind = 'interval';
+            key = id;
+          }
+        }
+        for (const [id, t] of timeouts.entries()) {
+          if (t.at <= target && (earliest === null || t.at < earliest)) {
+            earliest = t.at;
+            kind = 'timeout';
+            key = id;
+          }
+        }
+        if (earliest === null) break;
+        now = earliest;
+        if (kind === 'interval') {
+          const entry = intervals.get(key);
+          if (entry) {
+            entry.nextAt = now + entry.ms;
+            entry.fn();
+          }
+        } else {
+          const entry = timeouts.get(key);
+          if (entry) {
+            timeouts.delete(key);
+            entry.fn();
+          }
+        }
+      }
+      now = target;
+    }
+
+    // Simulate a browser throttling setInterval while a tab is hidden or the
+    // host sleeps: wall clock jumps forward, then a single interval tick runs.
+    function jumpClockAndTick(ms) {
+      now += ms;
+      for (const entry of Array.from(intervals.values())) {
+        entry.nextAt = now + entry.ms;
+        entry.fn();
+      }
+    }
+
+    function makeCard() {
+      return { children: [], appendChild(el) { this.children.push(el); } };
+    }
+
+    return {
+      api,
+      advance,
+      jumpClockAndTick,
+      makeCard,
+      overlayCards,
+      overlayRoot,
+      intervals,
+      timeouts,
+      notedRemovals,
+      setHidden: (v) => { hidden = v; },
+      setFallbackActive: (v) => { api.setFallbackActive(v); },
+      reconciles: () => reconciles,
+    };
+  }
+
+  const { api } = buildCountdownEnv();
+  check('missing remaining_secs falls back to 60', api.overlayInitialRemaining({}) === 60);
+  check('valid remaining_secs is used directly', api.overlayInitialRemaining({ remaining_secs: 24 }) === 24);
+  check('zero remaining_secs returns 0', api.overlayInitialRemaining({ remaining_secs: 0 }) === 0);
+  check('negative remaining_secs clamps to 0', api.overlayInitialRemaining({ remaining_secs: -5 }) === 0);
+  check('remaining_secs above 60 clamps to 60', api.overlayInitialRemaining({ remaining_secs: 99 }) === 60);
+  check('fractional remaining_secs floors cleanly', api.overlayInitialRemaining({ remaining_secs: 24.7 }) === 24);
+  check('non-finite remaining_secs falls back to 60', api.overlayInitialRemaining({ remaining_secs: NaN }) === 60 && api.overlayInitialRemaining({ remaining_secs: Infinity }) === 60);
+  check('string remaining_secs falls back to 60', api.overlayInitialRemaining({ remaining_secs: '20' }) === 60);
+
+  // Late polled card (24s remaining) counts down from 24s, reaches Auto-denied
+  // at 24s, clears its interval, and triggers one reconcile 1s later.
+  {
+    const env = buildCountdownEnv({ fallbackPollActive: true, hidden: false });
+    const card = env.makeCard();
+    env.overlayCards['late-1'] = card;
+    const timerEl = env.api.attachCardCountdown(card, 'late-1', { remaining_secs: 24 });
+    check('late card starts displaying 24s, not 60s', timerEl.textContent === 'Auto-deny in 24s');
+    env.advance(1000);
+    check('late card ticks to 23s after 1s', timerEl.textContent === 'Auto-deny in 23s');
+    env.advance(23000);
+    check(
+      'late card reaches Auto-denied at 24s and clears its interval',
+      timerEl.textContent === 'Auto-denied' && env.intervals.size === 0 && env.reconciles() === 0,
+    );
+    env.advance(1000);
+    check(
+      'expired polled card triggers a one-shot reconcile 1s after expiry',
+      env.reconciles() === 1,
+    );
+  }
+
+  // Card arriving with 0s remaining shows Auto-denied immediately with no interval.
+  {
+    const env = buildCountdownEnv({ fallbackPollActive: true, hidden: false });
+    const card = env.makeCard();
+    env.overlayCards['zero-1'] = card;
+    const timerEl = env.api.attachCardCountdown(card, 'zero-1', { remaining_secs: 0 });
+    check(
+      '0s remaining shows Auto-denied immediately without arming an interval',
+      timerEl.textContent === 'Auto-denied' && env.intervals.size === 0,
+    );
+    env.advance(1000);
+    check('0s card still reconciles after 1s on fallback polling', env.reconciles() === 1);
+  }
+
+  // Card hidden before the 1s expiry reconcile fires must not reconcile.
+  {
+    const env = buildCountdownEnv({ fallbackPollActive: true, hidden: false });
+    const card = env.makeCard();
+    env.overlayCards['dismissed-1'] = card;
+    env.api.attachCardCountdown(card, 'dismissed-1', { remaining_secs: 1 });
+    env.advance(1000);
+    delete env.overlayCards['dismissed-1'];
+    env.advance(1000);
+    check('dismissed card does not trigger post-expiry reconcile', env.reconciles() === 0);
+  }
+
+  // Card expiring on a healthy WebSocket (fallbackPollActive=false) or while
+  // hidden does not trigger a fallback reconcile.
+  {
+    const wsEnv = buildCountdownEnv({ fallbackPollActive: false, hidden: false });
+    const c1 = wsEnv.makeCard();
+    wsEnv.overlayCards['ws-1'] = c1;
+    wsEnv.api.attachCardCountdown(c1, 'ws-1', { remaining_secs: 1 });
+    wsEnv.advance(3000);
+    check('healthy WebSocket card expiry triggers no fallback reconcile', wsEnv.reconciles() === 0);
+
+    const hiddenEnv = buildCountdownEnv({ fallbackPollActive: true, hidden: true });
+    const c2 = hiddenEnv.makeCard();
+    hiddenEnv.overlayCards['hid-1'] = c2;
+    hiddenEnv.api.attachCardCountdown(c2, 'hid-1', { remaining_secs: 1 });
+    hiddenEnv.advance(3000);
+    check('hidden tab card expiry triggers no fallback reconcile', hiddenEnv.reconciles() === 0);
+  }
+
+  // Monotonic deadline: throttled interval ticks in a hidden tab or after host
+  // sleep snap straight to the real remaining seconds instead of drifting.
+  {
+    const env = buildCountdownEnv({ fallbackPollActive: true, hidden: false });
+    const card = env.makeCard();
+    env.overlayCards['drift-1'] = card;
+    const timerEl = env.api.attachCardCountdown(card, 'drift-1', { remaining_secs: 24 });
+    env.jumpClockAndTick(15000);
+    check(
+      'throttled interval tick snaps to real deadline remaining instead of 23s',
+      timerEl.textContent === 'Auto-deny in 9s',
+    );
+    env.jumpClockAndTick(10000);
+    check(
+      'jumping past deadline marks Auto-denied immediately and clears interval',
+      timerEl.textContent === 'Auto-denied' && env.intervals.size === 0,
+    );
+  }
+
+  // Mid-window transitions during the 1s post-expiry grace period: hiding the
+  // tab or reconnecting the WebSocket before the timeout fires must suppress
+  // the redundant fallback reconcile.
+  {
+    const hideMid = buildCountdownEnv({ fallbackPollActive: true, hidden: false });
+    const c1 = hideMid.makeCard();
+    hideMid.overlayCards['mid-hide'] = c1;
+    hideMid.api.attachCardCountdown(c1, 'mid-hide', { remaining_secs: 1 });
+    hideMid.advance(1000); // reaches 0 while visible -> 1s reconcile armed
+    check('expiry while visible arms the 1s reconcile timeout', hideMid.timeouts.size === 1);
+    hideMid.setHidden(true);
+    hideMid.advance(2000);
+    check(
+      'hiding the tab during the 1s expiry window suppresses the reconcile',
+      hideMid.reconciles() === 0,
+    );
+
+    const wsMid = buildCountdownEnv({ fallbackPollActive: true, hidden: false });
+    const c2 = wsMid.makeCard();
+    wsMid.overlayCards['mid-ws'] = c2;
+    wsMid.api.attachCardCountdown(c2, 'mid-ws', { remaining_secs: 1 });
+    wsMid.advance(1000); // reaches 0 on fallback -> 1s reconcile armed
+    check('expiry on fallback arms the 1s reconcile timeout', wsMid.timeouts.size === 1);
+    wsMid.setFallbackActive(false);
+    wsMid.advance(2000);
+    check(
+      'reconnecting the WebSocket during the 1s expiry window suppresses the reconcile',
+      wsMid.reconciles() === 0,
+    );
+  }
+
+  // Real hideCard cleanup: clears both active countdown interval and pending
+  // 1s post-expiry reconcile timeout.
+  {
+    const env = buildCountdownEnv({ fallbackPollActive: true, hidden: false });
+    const activeCard = env.makeCard();
+    env.overlayCards['hide-active'] = activeCard;
+    env.api.attachCardCountdown(activeCard, 'hide-active', { remaining_secs: 20 });
+    check('active card holds a countdown interval before hideCard', env.intervals.size === 1);
+    env.api.hideCard('hide-active');
+    check(
+      'hideCard clears active countdown interval and removes card',
+      env.intervals.size === 0 && !env.overlayCards['hide-active'],
+    );
+
+    const expCard = env.makeCard();
+    env.overlayCards['hide-exp'] = expCard;
+    env.api.attachCardCountdown(expCard, 'hide-exp', { remaining_secs: 1 });
+    env.advance(1000);
+    check('expired card holds a 1s reconcile timeout before hideCard', env.timeouts.size === 1);
+    env.api.hideCard('hide-exp');
+    check(
+      'hideCard clears pending expiry reconcile timeout',
+      env.timeouts.size === 0 && !env.overlayCards['hide-exp'],
+    );
+    env.advance(2000);
+    check('hideCard prevents post-expiry reconcile from firing', env.reconciles() === 0);
+  }
 }
 
 if (failures > 0) {
