@@ -87,9 +87,11 @@ impl UninstallCommand {
         // can end with something left to do.
         #[cfg(target_os = "macos")]
         let left_to_do = {
+            // First, as this command may have been run through one of the links.
+            let app = super::service::installed_app();
             let (links_removed, link_command) = super::service::remove_installed_cli_symlinks();
             removed_any |= links_removed;
-            remaining_mac_steps(link_command, super::service::installed_app().as_deref())
+            remaining_mac_steps(link_command, app.as_deref())
         };
         #[cfg(not(target_os = "macos"))]
         let left_to_do: Vec<String> = Vec::new();
@@ -168,9 +170,10 @@ fn remove_binaries(install_dir: &Path) -> Result<Vec<PathBuf>> {
     for name in binary_names() {
         let path = install_dir.join(name);
         if path.exists() {
-            // Freenet.app's links are root's, and have their own step.
+            // The links Freenet.app made are root's, and have their own step.
             #[cfg(target_os = "macos")]
-            if super::service::is_app_cli_link(&path) {
+            if install_dir == Path::new("/usr/local/bin") && super::service::is_app_cli_link(&path)
+            {
                 continue;
             }
 

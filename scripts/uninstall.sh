@@ -345,8 +345,10 @@ mac_terminate() {
         sleep 1
         mt_wait=$((mt_wait - 1))
     done
-    # shellcheck disable=SC2086  # one argument per pid
-    kill -KILL $mt_alive 2>/dev/null || true
+    for mt_pid in $mt_alive; do
+        # Start times are whole seconds, so check this as well.
+        if mac_is "$mt_kind" "$mt_pid"; then kill -KILL "$mt_pid" 2>/dev/null || true; fi
+    done
     sleep 1
 }
 
@@ -435,6 +437,9 @@ stop_mac_processes() {
             sleep 1
             sm_left=$((sm_left - 1))
         done
+        # The update may have failed, so this is not an error.
+        [ "$sm_left" -gt 0 ] ||
+            warn "Freenet.app was being updated and may still open. If it does, run this again."
         sm_reopening=""
     done
 
@@ -463,6 +468,8 @@ Stop it with \`kill ${sm_all}\`, then run this again. Its programs and data were
     # Either of these could start Freenet again.
     [ -z "$(mac_pids updater "$sm_now")" ] ||
         error "An update of Freenet.app is still being installed. Wait a minute, then run this again."
+    [ -z "$(mac_pids reopening "$sm_now")" ] ||
+        error "An update has just finished and is opening Freenet.app. Run this again."
     for sm_label in $MAC_AGENTS; do
         if mac_agent_loaded "$sm_label"; then
             error "launchd did not unload the Freenet agent.
@@ -486,13 +493,14 @@ is_app_cli_link() {
     esac
 }
 
-# Remove Freenet.app's links from the directory $1. Sets links_left to the ones
-# that need an administrator, quoted for a shell.
+# Remove Freenet.app's links from the directory $1. Adds the ones that need an
+# administrator to links_left, quoted for a shell.
+links_left=""
 remove_cli_links() {
-    links_left=""
     for rl_pair in freenet:freenet-bin fdev:fdev; do
         rl_link="$1/${rl_pair%%:*}"
         is_app_cli_link "$rl_link" "${rl_pair#*:}" || continue
+        case "$links_left" in *" '${rl_link}'"*) continue ;; esac
         if rm -f "$rl_link" 2>/dev/null; then
             info "Removed ${rl_link}"
             removed_binaries="1"
@@ -754,12 +762,13 @@ fi
 # pipe variant runs the while-body in a subshell under POSIX sh.
 for dir in $install_dirs; do
     [ -d "$dir" ] || continue
+    if [ "$OS" = "macos" ]; then remove_cli_links "$dir"; fi
     for bin in freenet fdev freenet-service-wrapper.sh; do
+        case "$links_left" in *" '${dir}/${bin}'"*) continue ;; esac
         remove_binary "${dir}/${bin}"
     done
 done
 
-links_left=""
 if [ "$OS" = "macos" ]; then
     remove_cli_links /usr/local/bin
 fi

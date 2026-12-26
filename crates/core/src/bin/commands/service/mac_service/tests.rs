@@ -499,6 +499,32 @@ fn stop_ends_the_reopened_app_when_the_updater_exits_unseen() {
     assert_eq!(mac.pids(), Vec::<u32>::new());
 }
 
+/// Stopping the updater mid-swap could leave no app, and calling this stopped
+/// would be undone when it reopens the app.
+#[test]
+fn an_updater_that_does_not_finish_is_a_failure() {
+    let mac = FakeMac::default();
+    mac.add(80, 1, UPDATER);
+    let error = mac.stop().unwrap_err().to_string();
+    assert!(error.contains("still being installed"), "{error}");
+    assert!(ensure_data_unused(&mac, UID, SELF).is_err());
+    assert!(mac.signals.borrow().is_empty());
+}
+
+/// Nothing is running at that moment, but the app is about to.
+#[test]
+fn purge_is_refused_when_an_updater_has_just_exited() {
+    let mac = FakeMac {
+        updater: Some(80),
+        updater_exits_once_listed: true,
+        ..FakeMac::default()
+    };
+    mac.add(80, 1, UPDATER);
+    let error = ensure_data_unused(&mac, UID, SELF).unwrap_err().to_string();
+    assert!(error.contains("was not removed"), "{error}");
+    assert!(error.contains("just finished"), "{error}");
+}
+
 /// Unloading the agent ends the app it runs, so the updater can finish while
 /// `stop` is still waiting for launchd.
 #[test]

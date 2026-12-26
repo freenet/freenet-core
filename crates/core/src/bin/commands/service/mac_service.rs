@@ -55,6 +55,9 @@ pub(super) trait MacServiceOps: OrphanReapOps {
     fn open_app(&self, bundle: &Path) -> Result<(), String>;
 }
 
+const UPDATE_JUST_FINISHED: &str =
+    "An update has just finished and is opening Freenet.app. Run this command again.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProcessKind {
     /// The menu bar app, which starts and restarts its node.
@@ -100,10 +103,8 @@ const PASSING_SUBCOMMANDS: [&str; 9] = [
 /// Options that print something and exit.
 const PRINTING_OPTIONS: [&str; 5] = ["--help", "-h", "--version", "-v", "-V"];
 
-/// Every way to split `command` into a Freenet executable and its arguments,
-/// shortest executable first. `ps` does not quote, and an app path can contain
-/// spaces, so there can be more than one candidate.
-fn executable_splits(command: &str) -> impl Iterator<Item = (&str, &str)> {
+/// `command` split after every word or file name that is a Freenet binary's.
+fn freenet_names(command: &str) -> impl Iterator<Item = (&str, &str)> {
     command
         .match_indices("freenet")
         .filter_map(|(start, name)| {
@@ -115,10 +116,18 @@ fn executable_splits(command: &str) -> impl Iterator<Item = (&str, &str)> {
             let starts_a_name = start == 0 || command[..start].ends_with('/');
             let ends_a_name =
                 rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_whitespace());
-            let is_path = ["/", "./", "../"].iter().any(|p| exe.starts_with(p));
-            let one_word = !exe.contains(|c: char| c.is_ascii_whitespace());
-            (starts_a_name && ends_a_name && (is_path || one_word)).then_some((exe, rest))
+            (starts_a_name && ends_a_name).then_some((exe, rest))
         })
+}
+
+/// Every way to split `command` into a Freenet executable and its arguments,
+/// shortest executable first. `ps` does not quote, and an app path can contain
+/// spaces, so there can be more than one candidate.
+fn executable_splits(command: &str) -> impl Iterator<Item = (&str, &str)> {
+    freenet_names(command).filter(|(exe, _)| {
+        let is_path = ["/", "./", "../"].iter().any(|p| exe.starts_with(p));
+        is_path || !exe.contains(|c: char| c.is_ascii_whitespace())
+    })
 }
 
 /// What `exe` does when given `args`: run as a [`ProcessKind`], or exit by
@@ -176,7 +185,7 @@ fn names_the_updater(command: &str) -> bool {
 
 /// Whether a process with this command line is worth a closer look.
 fn may_be_freenet(command: &str) -> bool {
-    names_the_updater(command) || executable_splits(command).next().is_some()
+    names_the_updater(command) || freenet_names(command).next().is_some()
 }
 
 /// What a command line is, going by its text alone: `vim /opt/freenet` looks
@@ -260,8 +269,10 @@ fn scan<O: MacServiceOps>(ops: &O, self_uid: u32, self_pid: u32) -> Result<Scan>
             continue;
         }
         let (kind, lstart) = match poll_settled(ops, row.pid) {
-            PidPollStatus::Alive(info) => (classify_process(&info), info.lstart),
-            PidPollStatus::Gone => {
+            PidPollStatus::Alive(info) if !is_zombie_stat(&info.stat) => {
+                (classify_process(&info), info.lstart)
+            }
+            PidPollStatus::Alive(_) | PidPollStatus::Gone => {
                 scan.updater_exited |= names_the_updater(&row.command);
                 continue;
             }
@@ -397,6 +408,9 @@ pub(super) fn stop_everything<O: MacServiceOps>(
             break;
         }
         terminate(ops, &wrappers, WRAPPER_STOP_WAIT);
+        if reopening {
+            println!("Waiting for an update of Freenet.app to finish...");
+        }
         // Killing an updater could leave no app installed. It waits for Freenet
         // to exit, swaps the app and reopens it, and the next round stops that.
         let updated = wait_until(ops, UPDATER_WAIT, || {
@@ -404,9 +418,16 @@ pub(super) fn stop_everything<O: MacServiceOps>(
         });
         if reopening && updated {
             // `open` returns before the app is in the process table.
-            wait_until(ops, APP_START_WAIT, || {
+            let reopened = wait_until(ops, APP_START_WAIT, || {
                 running().is_ok_and(|p| app_is_running(&p))
             });
+            if !reopened {
+                // The update may have failed, so this is not an error.
+                println!(
+                    "Freenet.app was being updated and may still open. If it does, run this \
+                     command again."
+                );
+            }
             reopening = false;
         }
     }
@@ -421,7 +442,10 @@ pub(super) fn stop_everything<O: MacServiceOps>(
         ORPHAN_REAP_POLL_INTERVAL,
     );
 
-    let left: Vec<Running> = running()?
+    let last = scan(ops, self_uid, self_pid)?;
+    anyhow::ensure!(!last.updater_exited, UPDATE_JUST_FINISHED);
+    let left: Vec<Running> = last
+        .running
         .into_iter()
         .filter(|p| !p.is_separate_instance())
         .collect();
@@ -510,8 +534,12 @@ pub(super) fn ensure_data_unused<O: MacServiceOps>(
 ) -> Result<()> {
     // Even a node with its own `--data-dir`: its config, logs and cache can
     // still be in the directories a purge deletes.
-    let users =
-        running_processes(ops, self_uid, self_pid).context("Freenet's data was not removed")?;
+    let now = scan(ops, self_uid, self_pid).context("Freenet's data was not removed")?;
+    anyhow::ensure!(
+        !now.updater_exited,
+        "Freenet's data was not removed. {UPDATE_JUST_FINISHED}"
+    );
+    let users = now.running;
     if users.is_empty() {
         return Ok(());
     }

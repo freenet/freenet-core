@@ -528,6 +528,10 @@ start_from_finder() {
 start_from_finder
 cli service status || fail "status says the running app is not running"
 said 'Freenet.app is running' || fail "status does not mention the app"
+if sudo -H /usr/local/bin/freenet service stop 2>&1 | tee "$CLI_OUT"; then
+    fail "service stop ran as root, which does not see this user's app"
+fi
+said 'without sudo' || fail "service stop did not refuse root"
 cli service stop || fail "service stop failed"
 nothing_running || fail "service stop reported success and left Freenet running"
 sleep 3
@@ -641,7 +645,10 @@ cli service uninstall --keep-data || fail "service uninstall failed"
 nothing_running || fail "service uninstall reported success and left Freenet running"
 [[ ! -e "$PLIST" ]] || fail "service uninstall left the Launch-at-Login agent"
 start_from_finder
+mkdir -p "$HOME/.local/bin"
+ln -sfn "$APP/Contents/MacOS/freenet-bin" "$HOME/.local/bin/freenet" # made by hand
 cli uninstall --keep-data || fail "freenet uninstall failed"
+[[ ! -L "$HOME/.local/bin/freenet" ]] || fail "freenet uninstall left a link into the app"
 nothing_running || fail "freenet uninstall left Freenet running"
 said "sudo rm '/usr/local/bin/freenet'" || fail "freenet uninstall did not say how to remove root's link"
 said "Move $APP to the Trash" || fail "freenet uninstall did not mention the app"
@@ -677,7 +684,8 @@ cli_bin service stop || fail "service stop failed on the install.sh agent"
 if node_answers; then fail "service stop left the install.sh agent's node running"; fi
 cli_bin service start || fail "service start failed after a stop"
 wait_for 120 node_answers || fail "the install.sh agent did not start its node again"
-sh "$REPO/scripts/uninstall.sh" --keep-data || fail "uninstall.sh failed on the install.sh agent"
+sh "$REPO/scripts/uninstall.sh" --purge || fail "uninstall.sh failed on the install.sh agent"
+[[ ! -e "$LOG_DIR" ]] || fail "uninstall.sh --purge kept the logs"
 if node_answers; then fail "uninstall.sh left the install.sh agent's node running"; fi
 [[ ! -e "$HOME/Library/LaunchAgents/org.freenet.node.plist" ]] || fail "uninstall.sh left the old agent"
 echo "ok - service restart and stop, and uninstall.sh, act on the install.sh agent"

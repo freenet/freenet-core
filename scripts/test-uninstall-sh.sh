@@ -569,7 +569,10 @@ real_ps=$(command -v ps)
 # - the node in $mac/orphan was left behind by its parent;
 # - the pid in $mac/reused has been given to a process that started later;
 # - with N in $mac/update-ends, the updater in $mac/updater exits right after the
-#   Nth listing, before the caller can look at anything it lists.
+#   Nth listing, before the caller can look at anything it lists, and the app it
+#   opened starts right after listing N + 5;
+# - with N in $mac/extra-from, the Nth listing and later ones also have the rows
+#   in $mac/extra.
 cat > "$mac/stubs/ps" <<STUB
 #!/bin/sh
 [ ! -e "$mac/ps-broken" ] || exit 1
@@ -582,18 +585,25 @@ case "\$*" in
 esac
 "$real_ps" "\$@" | grep -F "$mac/" | grep -v -e 'uninstall\.sh' -e '/stubs/'
 echo "0 1 S init"
-if [ -e "$mac/update-ends" ]; then
-    left=\$(cat "$mac/update-ends")
-    echo \$((left - 1)) > "$mac/update-ends"
-    if [ "\$left" -eq 1 ]; then
-        rm "$mac/update-ends"
-        updater=\$(cat "$mac/updater")
-        touch "$mac/update-done"
-        while :; do
-            case "\$("$real_ps" -o stat= -p "\$updater")" in ""|Z*) break ;; esac
-            sleep 0.1
-        done
-    fi
+# True once, when the count in the file \$1 runs out.
+count_down() {
+    [ -e "\$1" ] || return 1
+    left=\$(cat "\$1")
+    echo \$((left - 1)) > "\$1"
+    [ "\$left" -eq 1 ]
+}
+if count_down "$mac/extra-from"; then echo 1 > "$mac/extra-from"; cat "$mac/extra"; fi
+if count_down "$mac/app-opens"; then
+    touch "$mac/app-opened"
+    while [ ! -e "\$(cat "$mac/app").up" ]; do sleep 0.1; done
+fi
+if count_down "$mac/update-ends"; then
+    echo 5 > "$mac/app-opens"
+    touch "$mac/update-done"
+    while :; do
+        case "\$("$real_ps" -o stat= -p "\$(cat "$mac/updater")")" in ""|Z*) break ;; esac
+        sleep 0.1
+    done
 fi
 STUB
 cat > "$mac/stubs/pgrep" <<STUB
@@ -803,24 +813,101 @@ STUB
     # look for something to stop, and 4 comes while waiting for the updater.
     cat > "$mac/elsewhere/macos-bundle-updater.sh" <<STUB
 #!/bin/bash
+trap 'touch "$mac/updater-stopped"' TERM
 while [ ! -e "$mac/update-done" ]; do sleep 0.1; done
-sh -c 'sleep 2; exec "\$0"' "\$1" >/dev/null 2>&1 &
+sh -c 'while [ ! -e "\$1" ]; do sleep 0.1; done; exec "\$0"' "\$1" "$mac/app-opened" >/dev/null 2>&1 &
 STUB
+    start_updater() {
+        rm -f "$mac/update-done" "$mac/app-opened"
+        bash "$mac/elsewhere/macos-bundle-updater.sh" "$app_bin" &
+        echo $! > "$mac/updater"
+        echo "$app_bin" > "$mac/app"
+        await mac_running "^bash $mac/elsewhere/macos-bundle-updater.sh"
+    }
     for listing in 1 2 4; do
         case_name="macOS: the app that an update reopens is stopped too (updater gone after listing $listing)"
         before=$fails
         new_mac_home
-        bash "$mac/elsewhere/macos-bundle-updater.sh" "$app_bin" &
-        echo $! > "$mac/updater"
-        await mac_running "^bash $mac/elsewhere/macos-bundle-updater.sh"
+        start_updater
         echo "$listing" > "$mac/update-ends"
         mac_uninstall --purge || fail "$case_name" "exit $?: $(cat "$home/out.log")"
         # Had it not waited, the app would open only now.
+        touch "$mac/app-opened"
         await [ -e "$app_bin.up" ]
         mac_running "$app_bin" && fail "$case_name" "still running"
-        rm -f "$mac/update-ends" "$mac/update-done"
+        rm -f "$mac/update-ends" "$mac/app-opens"
         [ "$fails" -eq "$before" ] && pass "$case_name"
     done
+
+    case_name="macOS: an update that does not finish is a failure, and is not interrupted"
+    before=$fails
+    new_mac_home
+    start_updater
+    mac_fast="$mac/fast:"
+    mac_uninstall --purge && fail "$case_name" "reported success"
+    mac_fast=""
+    grep -q 'still being installed' "$home/out.log" || fail "$case_name" "got: $(cat "$home/out.log")"
+    alive "$(cat "$mac/updater")" || fail "$case_name" "killed the updater"
+    [ ! -e "$mac/updater-stopped" ] || fail "$case_name" "signalled the updater"
+    mac_data || fail "$case_name" "purged the data"
+    kill -KILL "$(cat "$mac/updater")"
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    # Listing 4 is the last look before the programs are removed, and 5 the one
+    # before the data is.
+    for look in "4 --keep-data" "5 --purge"; do
+        case_name="macOS: an updater that exits as we look is a failure (listing $look)"
+        before=$fails
+        new_mac_home
+        sh -c : &
+        gone_pid=$!
+        wait "$gone_pid"
+        echo "$(id -u) $gone_pid S /bin/bash /x/macos-bundle-updater.sh /x/Freenet.app" > "$mac/extra"
+        echo "${look% *}" > "$mac/extra-from"
+        mac_uninstall "${look#* }" && fail "$case_name" "reported success"
+        rm "$mac/extra-from"
+        mac_data || fail "$case_name" "purged the data"
+        [ "$fails" -eq "$before" ] && pass "$case_name"
+    done
+
+    case_name="macOS: other users' nodes, zombies and a viewer of the updater are not ours"
+    before=$fails
+    new_mac_home
+    # Listed only by the rows below.
+    others=$(mktemp -d)
+    cp "$app_bin" "$others/freenet"
+    "$others/freenet" network >/dev/null 2>&1 &
+    other_pid=$!
+    tail -f "$mac/elsewhere/macos-bundle-updater.sh" /dev/null >/dev/null 2>&1 &
+    tail_pid=$!
+    await [ -e "$others/freenet.up" ]
+    printf '%s\n' "$(($(id -u) + 1)) $other_pid S $others/freenet network" \
+        "$(id -u) $other_pid Z $others/freenet network" > "$mac/extra"
+    echo 1 > "$mac/extra-from"
+    mac_uninstall --purge || fail "$case_name" "exit $?: $(cat "$home/out.log")"
+    grep -q 'Waiting for an update' "$home/out.log" && fail "$case_name" "took tail for the updater"
+    # And the same row does count when it is ours and alive.
+    echo "$(id -u) $other_pid S $others/freenet network" > "$mac/extra"
+    mac_uninstall --purge && fail "$case_name" "the rows are not read"
+    alive "$other_pid" || fail "$case_name" "killed the node"
+    rm -f "$mac/extra-from"
+    kill "$other_pid" "$tail_pid"
+    wait "$other_pid" "$tail_pid" 2>/dev/null
+    rm -rf "$others"
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    case_name="macOS: an app link it may not delete in FREENET_INSTALL_DIR is reported"
+    before=$fails
+    new_mac_home
+    mkdir "$home/links"
+    ln -s "$app_bin" "$home/links/freenet"
+    chmod 555 "$home/links"
+    FREENET_INSTALL_DIR="$home/links" mac_uninstall --purge || fail "$case_name" "exit $?: $(cat "$home/out.log")"
+    chmod 755 "$home/links"
+    grep -qF "sudo rm '$home/links/freenet'" "$home/out.log" || fail "$case_name" "got: $(cat "$home/out.log")"
+    grep -qi 'denied' "$home/out.log" && fail "$case_name" "tried to delete it anyway"
+    mac_data && fail "$case_name" "data was kept"
+    [ "$fails" -eq "$before" ] && pass "$case_name"
 
     case_name="macOS: an orphaned node is stopped, but not if launchd runs it or may run it"
     before=$fails
@@ -876,9 +963,15 @@ STUB
 
     case_name="mac_started: a zombie has exited"
     before=$fails
-    sh -c 'true & echo $! > "$1"; exec sleep 600' _ "$mac/zombie" &
+    # The child must exit only once its parent is `sleep`, which does not reap it
+    # as the shell would.
+    # shellcheck disable=SC2016
+    sh -c 'sh -c '\''while [ ! -e "$0" ]; do sleep 0.1; done'\'' "$1.go" & echo $! > "$1"; exec sleep 600' _ "$mac/zombie" &
     zombie_parent=$!
-    await [ -s "$mac/zombie" ]
+    # shellcheck disable=SC2317  # called through await
+    parent_is_sleep() { [ "$(ps -o comm= -p "$zombie_parent")" = "sleep" ]; }
+    await parent_is_sleep
+    touch "$mac/zombie.go"
     # shellcheck disable=SC2317  # called through await
     is_zombie() { case "$(ps -o stat= -p "$(cat "$mac/zombie")")" in Z*) ;; *) return 1 ;; esac; }
     await is_zombie

@@ -46,6 +46,7 @@ none|/usr/local/bin/freenet|/usr/local/bin/freenet bogus /x/freenet
 # Only comm tells where a path with these words in it ends.
 node|/Users/a/freenet update/freenet|/Users/a/freenet update/freenet network
 none|/Users/a/freenet network/freenet|/Users/a/freenet network/freenet update
+node|my tools/freenet|my tools/freenet network
 # The value of an option can spell a subcommand.
 node||freenet --id update network
 node||freenet --id update
