@@ -9,6 +9,7 @@ pub(crate) mod compact_dashmap;
 pub(crate) mod decision_hasher;
 pub(crate) mod get_progress;
 pub(crate) mod id_block;
+pub(crate) mod log_limiter;
 pub(crate) use compact_dashmap::{
     COMPACT_DASHMAP_SHARDS, CompactDashSet, HOT_DASHMAP_SHARDS, PER_CONN_DASHMAP_SHARDS,
     VERY_HOT_DASHMAP_SHARDS, compact_dashmap, compact_dashmap_with_shards,

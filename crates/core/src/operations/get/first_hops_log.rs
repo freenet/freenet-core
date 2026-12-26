@@ -15,7 +15,6 @@
 //! reports that count as `suppressed_since_last`.
 
 use std::net::SocketAddr;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use freenet_stdlib::prelude::ContractInstanceId;
@@ -23,6 +22,7 @@ use tokio::time::Instant;
 
 use crate::message::Transaction;
 use crate::ring::{Location, PeerKeyLocation};
+use crate::util::log_limiter::LogLimiter;
 
 /// Most hops remembered per GET. The retry budget allows 4 first hops
 /// (`MAX_RETRIES` + 1) and the fallback re-asks add a few more; the cap only
@@ -125,66 +125,6 @@ impl FirstHopsLog {
         }
         out.push(']');
         out
-    }
-}
-
-struct LimiterState {
-    tokens: u32,
-    last_refill: Option<Instant>,
-    suppressed: u64,
-}
-
-/// Token bucket with a suppressed-line counter. Time is passed in so tests can
-/// drive it without sleeping.
-pub(super) struct LogLimiter {
-    burst: u32,
-    refill: Duration,
-    state: Mutex<LimiterState>,
-}
-
-impl LogLimiter {
-    pub(super) const fn new(burst: u32, refill: Duration) -> Self {
-        Self {
-            burst,
-            refill,
-            state: Mutex::new(LimiterState {
-                tokens: burst,
-                last_refill: None,
-                suppressed: 0,
-            }),
-        }
-    }
-
-    /// `Some(n)` admits one line, `n` being the lines refused since the last
-    /// admitted one; `None` refuses it and counts it.
-    pub(super) fn admit(&self, now: Instant) -> Option<u64> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match st.last_refill {
-            // A full bucket has no refill in progress: the timer starts when
-            // the first token is taken, not at some earlier quiet moment.
-            Some(last) if st.tokens < self.burst => {
-                let elapsed = now.saturating_duration_since(last);
-                let intervals = elapsed.as_nanos() / self.refill.as_nanos().max(1);
-                if intervals > 0 {
-                    let add = u32::try_from(intervals).unwrap_or(u32::MAX);
-                    st.tokens = st.tokens.saturating_add(add).min(self.burst);
-                    st.last_refill = Some(if st.tokens == self.burst {
-                        now
-                    } else {
-                        // Keep the remainder so slow refill is not lost to
-                        // rounding. `add` < burst here, so no overflow.
-                        last + self.refill * add
-                    });
-                }
-            }
-            _ => st.last_refill = Some(now),
-        }
-        if st.tokens == 0 {
-            st.suppressed += 1;
-            return None;
-        }
-        st.tokens -= 1;
-        Some(std::mem::take(&mut st.suppressed))
     }
 }
 

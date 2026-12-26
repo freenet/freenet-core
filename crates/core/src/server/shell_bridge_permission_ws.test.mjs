@@ -669,6 +669,40 @@ function check(name, cond) {
     check('the reconnect delay is capped at 30s', machine.state().delay === 30000);
   }
 
+  // 6m'. A hosted shell that keeps being refused slows down to one try in five
+  //      minutes: past the node's subscriber limit every tab retries for as
+  //      long as it stays open. It must keep the 30s ceiling for the first ten
+  //      tries (about three minutes), so a node restart is not mistaken for a
+  //      refusal, and it must go back to 1s once a socket holds. The poll keeps
+  //      its 3s throughout, so prompts are never later than that.
+  {
+    const { machine, calls, advance, liveIntervals } = buildMachine({
+      location: { protocol: 'https:', host: 'node.example' },
+      permUserToken: 'tok-ws',
+    });
+    const fail = () => {
+      calls.sockets[calls.sockets.length - 1].close();
+      advance(600000);
+    };
+    machine.openPermSocket();
+    for (let i = 0; i < 9; i++) fail();
+    check('a hosted shell keeps the 30s ceiling at first', machine.state().delay === 30000);
+    fail();
+    check('the tenth failure in a row raises it', machine.state().delay === 60000);
+    for (let i = 0; i < 11; i++) fail();
+    check(
+      'a hosted shell that is still refused retries every 5 minutes',
+      machine.state().delay === 300000,
+    );
+    const iv = [...liveIntervals.values()][0];
+    check('it still polls every 3s meanwhile', iv && iv.ms === 3000);
+    calls.sockets[calls.sockets.length - 1].open();
+    advance(15000);
+    check('a socket that holds resets a hosted shell to 1s', machine.state().delay === 1000);
+    for (let i = 0; i < 7; i++) fail();
+    check('and it starts again at the 30s ceiling', machine.state().delay === 30000);
+  }
+
   // 6n. PERM_STABLE_AFTER's MAGNITUDE. 6d/6e close synchronously after open
   //     with zero elapsed time, so any window > 0 passed — the constant could
   //     be 1ms and the anti-flap protection would be gone while 6d still

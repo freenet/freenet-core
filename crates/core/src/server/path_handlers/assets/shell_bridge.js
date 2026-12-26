@@ -3497,7 +3497,8 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   // and every (re)connect re-bootstraps from /permission/pending so nothing
   // is missed across the gap.
   // Reconnect state. Backoff starts at 1s and doubles to a 30s ceiling,
-  // reset to 1s once the socket has proved stable.
+  // reset to 1s once the socket has proved stable. A hosted shell that has
+  // failed many times in a row backs off further; see permReconnectCeiling.
   // perm-ws-machine:BEGIN — the stateful half of the permission-event socket:
   // connection state, reconnect scheduling, and the open/close transitions.
   // shell_bridge_permission_ws.test.mjs extracts this whole region and runs it
@@ -3534,6 +3535,11 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   var PERM_STABLE_AFTER = 10000;
   var permConsecutiveFailures = 0;
   var PERM_WARN_AFTER_FAILURES = 5;
+  // The tenth failure comes about two and a half minutes after the first, and
+  // the first wait longer than 30s starts 30s after that: longer than a node
+  // restart takes.
+  var PERM_REFUSED_AFTER_FAILURES = 10;
+  var PERM_RECONNECT_REFUSED_MAX = 300000;
 
   // perm-ws-decisions:BEGIN — pure helpers for the permission WebSocket,
   // extracted so shell_bridge_permission_ws.test.mjs can exercise them
@@ -3581,6 +3587,21 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   // growth curve can be asserted without a stubbed RNG.
   function nextPermReconnectDelay(current, max) {
     return Math.min(current * 2, max);
+  }
+
+  // The backoff ceiling. A hosted node at its subscriber limit refuses every
+  // extra tab for as long as it is open, and there can be thousands, so a
+  // hosted shell that keeps failing slows to one try in five minutes. It still
+  // polls every 3s, so a prompt is never later than that. The browser does not
+  // say why a socket failed, so an outage of several minutes slows it too, and
+  // the tab then polls for up to six minutes after the node is back. A shell on the
+  // user's own node keeps 30s: that node opens a browser window for a prompt
+  // when it sees no tab connected, so its tabs must come back soon after a
+  // restart.
+  function permReconnectCeiling(hosted, failures) {
+    return hosted && failures >= PERM_REFUSED_AFTER_FAILURES
+      ? PERM_RECONNECT_REFUSED_MAX
+      : PERM_RECONNECT_MAX;
   }
 
   // +/-20% jitter so every tab recovering from one node restart doesn't
@@ -3657,7 +3678,7 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     }, jittered);
     permReconnectDelay = nextPermReconnectDelay(
       permReconnectDelay,
-      PERM_RECONNECT_MAX,
+      permReconnectCeiling(permUserToken !== null, permConsecutiveFailures),
     );
   }
 
