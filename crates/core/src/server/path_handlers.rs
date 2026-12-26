@@ -9263,16 +9263,13 @@ mod tests {
                 && !html.contains("window.open(\"/permission/"),
             "shell must no longer open /permission/{{nonce}} as a popup (#3836)"
         );
-        // The visibility-gated polling loop was replaced by a pushed channel
-        // (SSE originally, a WebSocket since #5213). A push arrives
-        // regardless of tab visibility, so the visibility-skip code
-        // path that caused the originating tab to silently miss prompts
-        // when in the background MUST NOT be reintroduced. Pin this
-        // contract by asserting `visibilityState` no longer appears in the
-        // overlay path. If a future change needs visibility gating for some
-        // *other* reason, that change must move this assertion or replace
-        // the visibility-related JS with a deliberate no-op rather than
-        // bringing back the polling-skip loop.
+        // The primary prompt channel is a pushed WebSocket (since #5213).
+        // Pushed events still arrive regardless of tab visibility, so the
+        // overlay must never gate WebSocket prompt delivery on
+        // `visibilityState`. (Degraded fallback polling pauses on
+        // `document.hidden` and reconciles immediately on `visibilitychange`
+        // so background tabs do not amplify /permission/pending traffic while
+        // the socket is disconnected or refused.)
         assert!(
             !html.contains("visibilityState"),
             "overlay must not gate on document.visibilityState; \

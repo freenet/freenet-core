@@ -180,7 +180,65 @@ test("@hosted a shell refused its permission socket slows its retries and keeps 
   // One in five minutes, give or take 20%. At the old 30 s ceiling: about 30.
   expect(late, "a shell that is still refused must keep trying").toBeGreaterThanOrEqual(1);
   expect(late, "but only about once in five minutes").toBeLessThanOrEqual(5);
-  expect(polls - pollsBefore, "prompts still arrive by the 3 s poll").toBeGreaterThan(200);
+  // Steady-state fallback polling is backed off to 30 s +/- 20% (~30 polls in
+  // 15 minutes), well below the old ~300 polls at a fixed 3 s interval.
+  const latePolls = polls - pollsBefore;
+  expect(latePolls, "prompts still arrive while the tab is visible").toBeGreaterThanOrEqual(15);
+  expect(latePolls, "fallback polling backs off to ~30 s instead of 3 s").toBeLessThanOrEqual(50);
+});
+
+test("@hosted a hidden refused shell pauses fallback polling and reconciles when visible", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  await page.clock.install();
+  let attempts = 0;
+  await page.routeWebSocket(/\/permission\/events\/ws/, (ws) => {
+    attempts++;
+    ws.close();
+  });
+  let polls = 0;
+  await page.route("**/permission/pending", (route) => {
+    polls++;
+    return route.fulfill({ json: [] });
+  });
+  await page.goto(shellUrl!);
+  await expect.poll(() => attempts).toBeGreaterThan(0);
+  await expect.poll(() => polls).toBeGreaterThan(0);
+
+  // Back off to 30 s while visible, then hide the tab.
+  for (let i = 0; i < 9; i++) {
+    await page.clock.runFor(10_000);
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  const pollsWhenHidden = polls;
+
+  // Five minutes hidden (including refused WS retries): zero fallback polls.
+  for (let i = 0; i < 30; i++) {
+    await page.clock.runFor(10_000);
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  expect(polls, "a hidden tab must not issue fallback polls").toBe(pollsWhenHidden);
+
+  // Returning to the tab reconciles immediately and resumes from 3 s.
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect
+    .poll(() => polls, { message: "becoming visible must reconcile immediately" })
+    .toBeGreaterThan(pollsWhenHidden);
+  const pollsAfterImmediate = polls;
+
+  // First resumed poll fires within 3 s + 20% jitter (<= 3.6 s), not 30 s.
+  await page.clock.runFor(4_000);
+  await expect
+    .poll(() => polls, { message: "fallback polling must resume at ~3 s after becoming visible" })
+    .toBeGreaterThan(pollsAfterImmediate);
 });
 
 test("@hosted the app iframe never receives the user token", async ({ page }) => {

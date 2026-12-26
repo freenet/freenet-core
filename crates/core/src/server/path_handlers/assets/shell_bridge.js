@@ -3491,11 +3491,13 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   //
   // Unlike EventSource, a WebSocket does NOT auto-reconnect, so we reconnect
   // ourselves with exponential backoff plus jitter. While disconnected we run
-  // the same 3-second /permission/pending poll the SSE path used, so a tab
-  // whose socket fails (node restart, cap rejection, transient error) still
-  // receives prompt updates. The poll stops as soon as the socket re-opens,
-  // and every (re)connect re-bootstraps from /permission/pending so nothing
-  // is missed across the gap.
+  // a /permission/pending fallback poll with exponential backoff (3s to 30s)
+  // plus jitter while visible, and pause while the tab is hidden (reconciling
+  // immediately on visibilitychange), so a tab whose socket fails (node
+  // restart, cap rejection, transient error) still receives prompt updates
+  // without hammering the server. The poll stops as soon as the socket
+  // re-opens, and every (re)connect re-bootstraps from /permission/pending so
+  // nothing is missed across the gap.
   // Reconnect state. Backoff starts at 1s and doubles to a 30s ceiling,
   // reset to 1s once the socket has proved stable. A hosted shell that has
   // failed many times in a row backs off further; see permReconnectCeiling.
@@ -3510,20 +3512,75 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   // The idempotency guard here is load-bearing as of #5213: openPermSocket
   // starts the poll before the handshake resolves AND onclose starts it again,
   // so every retry cycle calls this twice. Without the guard each cycle would
-  // leak a fresh interval hammering /permission/pending forever — an unbounded
-  // silent loop of exactly the shape this file's comments warn about. Kept
-  // inside the marker region so the test drives the REAL interval bookkeeping
-  // rather than a stub that cannot express the leak.
+  // leak a fresh timer chain hammering /permission/pending forever, an
+  // unbounded silent loop of exactly the shape this file's comments warn about.
+  // Kept inside the marker region so the test drives the REAL timer
+  // bookkeeping rather than a stub that cannot express the leak.
+  //
+  // Backoff and visibility pausing: while disconnected (or refused at a hosted
+  // node's subscriber cap), polling chains setTimeout with exponential backoff
+  // plus +/-20% jitter from 3s up to 30s (well below the 60s prompt auto-deny
+  // timeout). Polling pauses while document.hidden is true so background tabs
+  // generate zero fallback traffic; when the tab becomes visible again it
+  // reconciles immediately and resumes from 3s.
   var fallbackPollHandle = null;
+  var fallbackPollActive = false;
+  var FALLBACK_POLL_INITIAL = 3000;
+  var FALLBACK_POLL_MAX = 30000;
+  var fallbackPollDelay = FALLBACK_POLL_INITIAL;
+
+  function isFallbackPollPaused() {
+    return typeof document !== 'undefined' && document.hidden === true;
+  }
+
+  function scheduleNextFallbackPoll() {
+    if (
+      !fallbackPollActive ||
+      fallbackPollHandle !== null ||
+      isFallbackPollPaused()
+    ) {
+      return;
+    }
+    var jittered = permReconnectJitter(fallbackPollDelay, Math.random());
+    fallbackPollDelay = nextPermReconnectDelay(
+      fallbackPollDelay,
+      FALLBACK_POLL_MAX,
+    );
+    fallbackPollHandle = setTimeout(function () {
+      fallbackPollHandle = null;
+      if (!fallbackPollActive || isFallbackPollPaused()) return;
+      scheduleNextFallbackPoll();
+      reconcileFromPending();
+    }, jittered);
+  }
+
   function startFallbackPoll() {
-    if (fallbackPollHandle !== null) return;
-    fallbackPollHandle = setInterval(reconcileFromPending, 3000);
+    if (fallbackPollActive) return;
+    fallbackPollActive = true;
+    if (isFallbackPollPaused()) return;
+    scheduleNextFallbackPoll();
     reconcileFromPending();
   }
+
   function stopFallbackPoll() {
+    fallbackPollActive = false;
     if (fallbackPollHandle === null) return;
-    clearInterval(fallbackPollHandle);
+    clearTimeout(fallbackPollHandle);
     fallbackPollHandle = null;
+  }
+
+  function handleFallbackVisibilityChange() {
+    if (isFallbackPollPaused()) {
+      if (fallbackPollHandle !== null) {
+        clearTimeout(fallbackPollHandle);
+        fallbackPollHandle = null;
+      }
+      return;
+    }
+    if (!fallbackPollActive || fallbackPollHandle !== null) return;
+    fallbackPollDelay = FALLBACK_POLL_INITIAL;
+    scheduleNextFallbackPoll();
+    reconcileFromPending();
   }
   var permSocket = null;
   var permReconnectDelay = 1000;
@@ -3591,8 +3648,9 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
 
   // The backoff ceiling. A hosted node at its subscriber limit refuses every
   // extra tab for as long as it is open, and there can be thousands, so a
-  // hosted shell that keeps failing slows to one try in five minutes. It still
-  // polls every 3s, so a prompt is never later than that. The browser does not
+  // hosted shell that keeps failing slows to one try in five minutes. While
+  // visible it still polls with backoff up to 30s, so prompts still arrive
+  // before the 60s timeout. The browser does not
   // say why a socket failed, so an outage of several minutes slows it too, and
   // the tab then polls for up to six minutes after the node is back. A shell on the
   // user's own node keeps 30s: that node opens a browser window for a prompt
@@ -3655,19 +3713,20 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
 
   function schedulePermReconnect() {
     if (permReconnectHandle !== null) return;
-    // Make a persistently degraded tab diagnosable. A tab stuck on the 3s poll
-    // (a proxy eating the upgrade, a node stuck at the subscriber cap, a
-    // downgraded node with no /ws route) still shows prompts, so it is
-    // otherwise indistinguishable from a healthy one. #5213 was hard to find
-    // for exactly that reason: nothing errored, so nothing surfaced. One line
-    // at a threshold, not per attempt, so it cannot become its own noise.
+    // Make a persistently degraded tab diagnosable. A tab stuck on fallback
+    // polling (a proxy eating the upgrade, a node stuck at the subscriber cap,
+    // a downgraded node with no /ws route) still shows prompts while visible,
+    // so it is otherwise indistinguishable from a healthy one. #5213 was hard
+    // to find for exactly that reason: nothing errored, so nothing surfaced.
+    // One line at a threshold, not per attempt, so it cannot become its own
+    // noise.
     permConsecutiveFailures++;
     if (permConsecutiveFailures === PERM_WARN_AFTER_FAILURES) {
       try {
         console.warn(
           'Freenet: permission-event WebSocket has failed ' +
             PERM_WARN_AFTER_FAILURES +
-            ' times; falling back to polling. Prompts still work but arrive up to 3s late.',
+            ' times; falling back to polling. Prompts still work while this tab is visible, with backoff up to 30s.',
         );
       } catch (e) {}
     }
@@ -3748,6 +3807,7 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       permStableTimer = setTimeout(function () {
         permStableTimer = null;
         permReconnectDelay = 1000;
+        fallbackPollDelay = FALLBACK_POLL_INITIAL;
         // Reset the failure counter HERE, with the backoff, not on bare open.
         // Resetting it the instant the socket opened meant the accept-then-drop
         // case — the exact scenario the stability window exists for — grew the
@@ -3781,6 +3841,12 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       schedulePermReconnect();
     };
   }
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener(
+      'visibilitychange',
+      handleFallbackVisibilityChange,
+    );
+  }
   // perm-ws-machine:END
 
   if (typeof WebSocket !== 'undefined') {
@@ -3789,8 +3855,8 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     // here and no redundant fetch per retry.
     openPermSocket();
   } else {
-    // WebSocket missing in some embedded webviews -- fall back to the
-    // legacy 3-second poll so users on those clients still see prompts.
+    // WebSocket missing in some embedded webviews; use the fallback poll so
+    // users on those clients still see prompts while the tab is visible.
     startFallbackPoll();
   }
   // perm-overlay-flow:END

@@ -230,7 +230,7 @@ function check(name, cond) {
     let now = 0;
 
     function setTimeoutStub(fn, ms) {
-      const t = { fn, at: now + ms, cancelled: false };
+      const t = { fn, ms, at: now + ms, cancelled: false };
       timers.push(t);
       return t;
     }
@@ -238,14 +238,40 @@ function check(name, cond) {
       if (t) t.cancelled = true;
     }
     function advance(ms) {
-      now += ms;
-      // Copy: a fired timer may schedule another.
-      for (const t of timers.slice()) {
-        if (!t.cancelled && t.at <= now) {
-          t.cancelled = true;
-          t.fn();
+      const target = now + ms;
+      // Fire timers in chronological order so chained setTimeouts advance
+      // from their actual fire times rather than from `target`.
+      while (true) {
+        let next = null;
+        for (const t of timers) {
+          if (!t.cancelled && t.at <= target) {
+            if (next === null || t.at < next.at) next = t;
+          }
         }
+        if (next === null) break;
+        now = next.at;
+        next.cancelled = true;
+        next.fn();
       }
+      now = target;
+    }
+
+    const visibilityListeners = [];
+    const docStub = {
+      hidden: opts.hidden === true,
+      addEventListener(type, fn) {
+        if (type === 'visibilitychange') visibilityListeners.push(fn);
+      },
+      removeEventListener(type, fn) {
+        if (type === 'visibilitychange') {
+          const idx = visibilityListeners.indexOf(fn);
+          if (idx >= 0) visibilityListeners.splice(idx, 1);
+        }
+      },
+    };
+    function setHidden(hidden) {
+      docStub.hidden = hidden;
+      for (const fn of visibilityListeners.slice()) fn();
     }
 
     class FakeWebSocket {
@@ -304,6 +330,7 @@ function check(name, cond) {
       'Math',
       'location',
       'console',
+      'document',
       'calls',
       'overlayCards',
       'permUserToken',
@@ -315,11 +342,16 @@ function check(name, cond) {
       ${src}
       return {
         openPermSocket: openPermSocket,
+        startFallbackPoll: startFallbackPoll,
+        stopFallbackPoll: stopFallbackPoll,
         state: function () {
           return {
             delay: permReconnectDelay,
             socket: permSocket,
             pollHandle: fallbackPollHandle,
+            pollActive: fallbackPollActive,
+            pollDelay: fallbackPollDelay,
+            reconnectHandle: permReconnectHandle,
           };
         },
       };
@@ -328,7 +360,7 @@ function check(name, cond) {
     // Deterministic jitter at the midpoint, so scheduled delays are nominal.
     // Built explicitly rather than spread from `Math`, whose methods are
     // non-enumerable and would silently not be copied.
-    const mathStub = { min: Math.min, max: Math.max, random: () => 0.5 };
+    const mathStub = { min: Math.min, max: Math.max, random: opts.rand || (() => 0.5) };
     const overlayCards = {};
     const machine = factory(
       FakeWebSocket,
@@ -339,20 +371,24 @@ function check(name, cond) {
       mathStub,
       opts.location || { protocol: 'http:', host: '127.0.0.1:7509' },
       { warn: (...a) => calls.warnings.push(a.join(' ')) },
+      docStub,
       calls,
       overlayCards,
       opts.permUserToken === undefined ? null : opts.permUserToken,
     );
-    return { machine, calls, advance, timers, overlayCards, liveIntervals };
+    return { machine, calls, advance, timers, overlayCards, liveIntervals, setHidden, docStub };
   }
 
   // 6a. Opening starts the fallback poll immediately, so a HANGING handshake
   //     (a proxy swallowing Upgrade:) still shows prompts. This is the gap
   //     that existed when the poll started only from `onclose`.
   {
-    const { machine, calls } = buildMachine();
+    const { machine, calls, liveIntervals } = buildMachine();
     machine.openPermSocket();
-    check('opening starts the fallback poll before the socket resolves', calls.polls === 1);
+    check(
+      'opening starts the fallback poll before the socket resolves',
+      machine.state().pollHandle !== null && liveIntervals.size === 0,
+    );
     check('a socket was constructed', calls.sockets.length === 1);
     check(
       'the socket URL is the ws endpoint',
@@ -376,11 +412,11 @@ function check(name, cond) {
 
   // 6b. A successful open stops the poll and reconciles.
   {
-    const { machine, calls } = buildMachine();
+    const { machine, calls, advance } = buildMachine();
     machine.openPermSocket();
     const reconcilesBeforeOpen = calls.reconciles;
     calls.sockets[0].open();
-    check('open stops the fallback poll', calls.stops === 1);
+    check('open stops the fallback poll', machine.state().pollHandle === null);
     // A DELTA, not `>= 1`: startFallbackPoll already contributed one reconcile
     // before the handshake resolved, so `>= 1` cannot tell whether onopen
     // reconciled at all. Deleting the onopen reconcile passed under `>= 1` —
@@ -389,6 +425,9 @@ function check(name, cond) {
       'open reconciles so nothing is missed across the gap',
       calls.reconciles === reconcilesBeforeOpen + 1,
     );
+    const reconcilesAfterOpen = calls.reconciles;
+    advance(60000);
+    check('no fallback poll ticks fire while the socket is open', calls.reconciles === reconcilesAfterOpen);
   }
 
   // 6c. Close restarts the poll and schedules exactly one reconnect.
@@ -396,8 +435,12 @@ function check(name, cond) {
     const { machine, calls, advance } = buildMachine();
     machine.openPermSocket();
     calls.sockets[0].open();
+    const reconcilesBeforeClose = calls.reconciles;
     calls.sockets[0].close();
-    check('close restarts the fallback poll', calls.polls === 2);
+    check(
+      'close restarts the fallback poll',
+      machine.state().pollHandle !== null && calls.reconciles === reconcilesBeforeClose + 1,
+    );
     advance(5000);
     check('close schedules exactly one reconnect', calls.sockets.length === 2);
   }
@@ -500,7 +543,7 @@ function check(name, cond) {
     const { machine, calls, advance, timers } = buildMachine();
     machine.openPermSocket();
     calls.sockets[0].close();
-    const armed = timers.filter((t) => !t.cancelled);
+    const armed = timers.filter((t) => !t.cancelled && t !== machine.state().pollHandle);
     check(
       'the first reconnect is armed at ~1s, not the doubled delay',
       armed.length === 1 && armed[0].at === 1000,
@@ -564,26 +607,34 @@ function check(name, cond) {
     );
   }
 
-  // 6h. The fallback poll must never accumulate intervals. openPermSocket
+  // 6h. The fallback poll must never accumulate timers. openPermSocket
   //     starts it AND onclose starts it again, so every retry cycle calls
   //     startFallbackPoll twice; without its idempotency guard each cycle
-  //     leaks a live interval hammering /permission/pending forever. Counting
-  //     LIVE intervals is the point — a stub counter cannot express a leak.
+  //     leaks a live timer chain hammering /permission/pending forever. Counting
+  //     LIVE timers is the point — a stub counter cannot express a leak.
   {
-    const { machine, calls, advance, liveIntervals } = buildMachine();
+    const { machine, calls, advance, timers, liveIntervals } = buildMachine();
     machine.openPermSocket();
     for (let i = 0; i < 4; i++) {
       const s2 = calls.sockets[calls.sockets.length - 1];
       s2.close();
       advance(60000);
     }
+    const livePollTimers = timers.filter(
+      (t) => !t.cancelled && t !== machine.state().reconnectHandle,
+    );
     check(
-      'repeated reconnect cycles never accumulate poll intervals',
-      liveIntervals.size <= 1,
+      'repeated reconnect cycles never accumulate poll timers',
+      liveIntervals.size === 0 && livePollTimers.length <= 1,
     );
     const live = calls.sockets[calls.sockets.length - 1];
     live.open();
-    check('a successful open leaves no poll interval running', liveIntervals.size === 0);
+    const reconcilesAfterOpen = calls.reconciles;
+    advance(60000);
+    check(
+      'a successful open leaves no poll timer running',
+      machine.state().pollHandle === null && calls.reconciles === reconcilesAfterOpen,
+    );
   }
 
   // 6i. The socket-identity guard, on its own. 6f cannot test this: the
@@ -619,9 +670,9 @@ function check(name, cond) {
   {
     const { machine, calls, advance } = buildMachine();
     calls.constructorThrows = true;
-    machine.openPermSocket(); // attempt 1, schedules
+    machine.openPermSocket(); // attempt 1, schedules at 1s
     machine.openPermSocket(); // attempt 2, must be deduped
-    advance(60000); // fires whatever was pending -> attempt 3
+    advance(1500); // fires the 1s timer only -> attempt 3 (4 if dedup broken)
     check(
       'two failed opens schedule ONE reconnect, not two',
       calls.constructAttempts === 3,
@@ -644,13 +695,12 @@ function check(name, cond) {
   //     magnitude the code's own comments rely on, and each could be changed to
   //     an absurd value with every other test still green.
   {
-    const { machine, calls, liveIntervals } = buildMachine();
+    const { machine, calls } = buildMachine();
     machine.openPermSocket();
-    const iv = [...liveIntervals.values()][0];
-    // 3s, because auto-deny is 60s: any interval near or past that makes the
-    // fallback useless while every other stated invariant still holds.
-    check('the fallback poll interval is 3s', iv && iv.ms === 3000);
-    // The immediate bootstrap. 6a asserts an interval EXISTS; that is not the
+    const poll = machine.state().pollHandle;
+    // Initial fallback poll starts at 3s (before backing off up to 30s).
+    check('the initial fallback poll delay is 3s', poll && poll.ms === 3000);
+    // The immediate bootstrap. 6a asserts a timer EXISTS; that is not the
     // same as having fetched anything, and deleting the immediate reconcile
     // passed. This is the documented "no separate bootstrap call" path.
     check('opening reconciles immediately, not only on the next tick', calls.reconciles === 1);
@@ -694,8 +744,8 @@ function check(name, cond) {
       'a hosted shell that is still refused retries every 5 minutes',
       machine.state().delay === 300000,
     );
-    const iv = [...liveIntervals.values()][0];
-    check('it still polls every 3s meanwhile', iv && iv.ms === 3000);
+    const poll = machine.state().pollHandle;
+    check('meanwhile its fallback poll has backed off to 30s', poll && poll.ms === 30000);
     calls.sockets[calls.sockets.length - 1].open();
     advance(15000);
     check('a socket that holds resets a hosted shell to 1s', machine.state().delay === 1000);
@@ -791,6 +841,195 @@ function check(name, cond) {
     sock.close(); // stale close on an already-cleared socket
     advance(5000);
     check('a duplicate close does not double-schedule', calls.sockets.length === 2);
+  }
+
+  // 6v. Fallback poll exponential backoff (3s -> 6s -> 12s -> 24s -> 30s) and
+  //     +/-20% jitter. A tab stuck off the WebSocket (cap refusal or outage)
+  //     must not hammer /permission/pending every 3s forever, while staying
+  //     under the 60s prompt auto-deny timeout when visible.
+  {
+    const { machine, calls, advance } = buildMachine();
+    machine.openPermSocket(); // hung handshake: poll active, no reconnect timer
+    check('backoff starts with immediate reconcile', calls.reconciles === 1);
+    check('first poll scheduled at 3s', machine.state().pollHandle?.ms === 3000);
+
+    advance(2999);
+    check('no poll fires before 3s', calls.reconciles === 1);
+    advance(1);
+    check('second poll fires at 3s', calls.reconciles === 2);
+    check('next poll scheduled at 6s', machine.state().pollHandle?.ms === 6000);
+
+    advance(6000);
+    check('third poll fires after 6s', calls.reconciles === 3);
+    check('next poll scheduled at 12s', machine.state().pollHandle?.ms === 12000);
+
+    advance(12000);
+    check('fourth poll fires after 12s', calls.reconciles === 4);
+    check('next poll scheduled at 24s', machine.state().pollHandle?.ms === 24000);
+
+    advance(24000);
+    check('fifth poll fires after 24s', calls.reconciles === 5);
+    check('next poll clamped at 30s (not 48s)', machine.state().pollHandle?.ms === 30000);
+
+    advance(30000);
+    check('sixth poll fires after 30s', calls.reconciles === 6);
+    check('ceiling stays at 30s', machine.state().pollHandle?.ms === 30000);
+
+    // Jitter bounds (+/-20%): low end (rand=0 -> 80%) and high end (rand=1 -> 120%).
+    const low = buildMachine({ rand: () => 0 });
+    low.machine.openPermSocket();
+    check('jitter rand=0 schedules initial poll at 2400ms', low.machine.state().pollHandle?.ms === 2400);
+    low.advance(60000);
+    check('jitter rand=0 schedules ceiling poll at 24000ms', low.machine.state().pollHandle?.ms === 24000);
+
+    const high = buildMachine({ rand: () => 1 });
+    high.machine.openPermSocket();
+    check(
+      'jitter rand=1 schedules initial poll at 3600ms',
+      Math.abs((high.machine.state().pollHandle?.ms ?? 0) - 3600) < 1e-6,
+    );
+    high.advance(120000);
+    check(
+      'jitter rand=1 schedules ceiling poll at 36000ms',
+      Math.abs((high.machine.state().pollHandle?.ms ?? 0) - 36000) < 1e-6,
+    );
+  }
+
+  // 6w. Flapping socket (accept-then-immediately-drop) must NOT reset the
+  //     fallback poll backoff; only a socket that stays open past
+  //     PERM_STABLE_AFTER resets it.
+  {
+    const { machine, calls, advance } = buildMachine();
+    machine.openPermSocket();
+    for (let i = 0; i < 4; i++) {
+      const s = calls.sockets[calls.sockets.length - 1];
+      s.open();
+      s.close(); // dies immediately, before PERM_STABLE_AFTER
+      advance(60000);
+    }
+    check(
+      'accept-then-drop compounds fallback poll backoff to 30s',
+      machine.state().pollDelay === 30000 && machine.state().pollHandle?.ms === 30000,
+    );
+
+    // A short-lived socket (2s < PERM_STABLE_AFTER) must NOT reset it either.
+    const shortLived = calls.sockets[calls.sockets.length - 1];
+    shortLived.open();
+    advance(2000);
+    shortLived.close();
+    check(
+      'a 2s-lived socket does not reset fallback poll backoff',
+      machine.state().pollHandle?.ms === 30000,
+    );
+
+    // A socket that holds past PERM_STABLE_AFTER resets fallback poll backoff to 3s.
+    advance(60000);
+    const stable = calls.sockets[calls.sockets.length - 1];
+    stable.open();
+    advance(15000);
+    check('a stable socket resets fallbackPollDelay to 3s', machine.state().pollDelay === 3000);
+    stable.close();
+    check(
+      'closing a previously stable socket starts fallback polling back at 3s',
+      machine.state().pollHandle?.ms === 3000,
+    );
+  }
+
+  // 6x. Pausing fallback polling when document.hidden is true, and reconciling
+  //     immediately + resuming at 3s on visibilitychange -> visible.
+  {
+    const { machine, calls, advance, setHidden } = buildMachine();
+    machine.openPermSocket();
+    calls.sockets[0].close();
+    advance(80000); // backed off to 30s
+    check('precondition: poll backed off to 30s while visible', machine.state().pollHandle?.ms === 30000);
+
+    setHidden(true);
+    check('hiding the tab clears the fallback poll timer', machine.state().pollHandle === null);
+    const reconcilesWhileHiddenStart = calls.reconciles;
+    // Even across 10 minutes and multiple failed WS retries, hidden tab must not poll.
+    for (let i = 0; i < 5; i++) {
+      advance(120000);
+      const s = calls.sockets[calls.sockets.length - 1];
+      if (!s.closed) s.close();
+    }
+    check(
+      'hidden tab issues zero fallback polls across 10 minutes and WS retries',
+      calls.reconciles === reconcilesWhileHiddenStart,
+    );
+
+    setHidden(false);
+    check(
+      'becoming visible reconciles immediately without waiting for a timer',
+      calls.reconciles === reconcilesWhileHiddenStart + 1,
+    );
+    check(
+      'becoming visible resets fallback poll delay back to 3s',
+      machine.state().pollHandle?.ms === 3000,
+    );
+    advance(3000);
+    check(
+      'first resumed tick fires at 3s and backs off to 6s',
+      calls.reconciles === reconcilesWhileHiddenStart + 2 && machine.state().pollHandle?.ms === 6000,
+    );
+  }
+
+  // 6y. Hidden tab edge cases: starting hidden, WS opening while hidden,
+  //     spurious visibilitychange while already visible, and no-WebSocket mode.
+  {
+    // Starting hidden + WS opens cleanly while hidden -> becoming visible must
+    // not start fallback polling or issue an extra reconcile.
+    const a = buildMachine({ hidden: true });
+    a.machine.openPermSocket();
+    check('starting hidden issues no immediate fallback reconcile', a.calls.reconciles === 0);
+    check('starting hidden arms no fallback poll timer', a.machine.state().pollHandle === null);
+    a.calls.sockets[0].open();
+    check('WS open while hidden still reconciles once', a.calls.reconciles === 1);
+    a.setHidden(false);
+    check(
+      'becoming visible with a live WS does not start fallback polling or reconcile again',
+      a.calls.reconciles === 1 && a.machine.state().pollHandle === null,
+    );
+
+    // Starting hidden + WS refused -> stays silent while hidden, reconciles on visible.
+    const b = buildMachine({ hidden: true });
+    b.machine.openPermSocket();
+    b.calls.sockets[0].close();
+    b.advance(300000);
+    check('tab opened in background with refused WS issues zero polls', b.calls.reconciles === 0);
+    b.setHidden(false);
+    check(
+      'focusing that background tab reconciles immediately and arms 3s timer',
+      b.calls.reconciles === 1 && b.machine.state().pollHandle?.ms === 3000,
+    );
+
+    // Spurious visibilitychange while ALREADY visible must not reset backoff or
+    // fire an extra reconcile or leak a second timer.
+    const c = buildMachine();
+    c.machine.openPermSocket();
+    c.advance(80000); // backed off to 30s
+    const beforeSpurious = c.calls.reconciles;
+    const handleBefore = c.machine.state().pollHandle;
+    c.setHidden(false);
+    check(
+      'spurious visibilitychange while already visible is a no-op',
+      c.calls.reconciles === beforeSpurious &&
+        c.machine.state().pollHandle === handleBefore &&
+        c.machine.state().pollHandle?.ms === 30000,
+    );
+
+    // No-WebSocket fallback (startFallbackPoll directly): backs off and pauses when hidden.
+    const d = buildMachine();
+    d.machine.startFallbackPoll();
+    check('no-WS mode reconciles immediately and schedules 3s', d.calls.reconciles === 1 && d.machine.state().pollHandle?.ms === 3000);
+    d.advance(80000);
+    check('no-WS mode backs off to 30s', d.machine.state().pollHandle?.ms === 30000);
+    d.setHidden(true);
+    const dBeforeHidden = d.calls.reconciles;
+    d.advance(120000);
+    check('no-WS mode pauses while hidden', d.calls.reconciles === dBeforeHidden && d.machine.state().pollHandle === null);
+    d.setHidden(false);
+    check('no-WS mode resumes on visible', d.calls.reconciles === dBeforeHidden + 1 && d.machine.state().pollHandle?.ms === 3000);
   }
 }
 
