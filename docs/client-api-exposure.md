@@ -142,9 +142,12 @@ The legacy `/permission/events` stream, the standalone
 `/permission/{nonce}` page, the capability-grant routes
 (`/permission/grants`, `/permission/grants/revoke`, `/permission/apps`) and the
 native app grant routes (`/v1/app-grants/*`, `/permission/native-grants`,
-`/permission/native-grants/revoke`) are not served on a hosted node. The 64
-permission-socket slots are node-wide and shared by all users; a tab that gets no slot falls back to polling
-`/permission/pending`. On a node that is not hosted these routes take no
+`/permission/native-grants/revoke`) are not served on a hosted node. A hosted
+node has 4096 permission-socket slots shared by all users, of which one user
+may hold 64. A tab that gets no slot polls `/permission/pending` every 3
+seconds, and after ten refusals in a row tries the socket again only about every
+five minutes. In the same way up to 4096 connections, 128 of them from one user,
+can register with one delegate for the messages it sends on its own. On a node that is not hosted these routes take no
 token and behave as before.
 
 The token travels in the URL query on the two WebSockets (the app socket and

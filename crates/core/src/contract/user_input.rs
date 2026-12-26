@@ -193,13 +193,21 @@ pub(crate) struct PromptSnapshot {
 /// driven by this stream.
 #[derive(Clone, Debug)]
 pub(crate) enum PromptEvent {
-    Added(PromptSnapshot),
+    /// Shared, because the broadcast clones the event for every subscriber, and
+    /// a hosted node can have thousands.
+    Added(Arc<PromptSnapshot>),
     /// `owner` lets an event route forward the removal only to the user the
     /// prompt belonged to.
     Removed {
         nonce: String,
         owner: Option<UserId>,
     },
+}
+
+impl PromptEvent {
+    pub(crate) fn added(snapshot: PromptSnapshot) -> Self {
+        Self::Added(Arc::new(snapshot))
+    }
 }
 
 /// Broadcast capacity. Each lifecycle is two events (Added + Removed), and
@@ -643,7 +651,7 @@ impl DashboardPrompter {
         // Fire the broadcast Added event AFTER the DashMap insert so any
         // subscriber that wakes up on the event can immediately find the entry
         // if it falls back to a registry lookup.
-        emit_prompt_event(PromptEvent::Added(PromptSnapshot {
+        emit_prompt_event(PromptEvent::added(PromptSnapshot {
             nonce: nonce.clone(),
             author,
             message,
@@ -1759,7 +1767,7 @@ mod tests {
         for _ in 0..50 {
             match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
                 Ok(Ok(PromptEvent::Added(snap))) if snap.delegate_key == "dkey-lc" => {
-                    added_nonce = Some(snap.nonce);
+                    added_nonce = Some(snap.nonce.clone());
                     break;
                 }
                 Ok(_) => continue, // unrelated event from another test, keep draining
@@ -1826,7 +1834,7 @@ mod tests {
             tokio::task::yield_now().await;
             match rx.try_recv() {
                 Ok(PromptEvent::Added(snap)) if snap.delegate_key == "dkey-timeout" => {
-                    our_nonce = Some(snap.nonce);
+                    our_nonce = Some(snap.nonce.clone());
                     break;
                 }
                 Ok(_) => continue,

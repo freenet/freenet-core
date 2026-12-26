@@ -3535,8 +3535,9 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   var PERM_STABLE_AFTER = 10000;
   var permConsecutiveFailures = 0;
   var PERM_WARN_AFTER_FAILURES = 5;
-  // Ten failures take over three minutes at the 30s ceiling, longer than a
-  // node restart.
+  // The tenth failure comes about two and a half minutes after the first, and
+  // the first wait longer than 30s starts 30s after that: longer than a node
+  // restart takes.
   var PERM_REFUSED_AFTER_FAILURES = 10;
   var PERM_RECONNECT_REFUSED_MAX = 300000;
 
@@ -3591,7 +3592,9 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   // The backoff ceiling. A hosted node at its subscriber limit refuses every
   // extra tab for as long as it is open, and there can be thousands, so a
   // hosted shell that keeps failing slows to one try in five minutes. It still
-  // polls every 3s, so a prompt is never later than that. A shell on the
+  // polls every 3s, so a prompt is never later than that. The browser does not
+  // say why a socket failed, so an outage of several minutes slows it too, and
+  // the tab then polls for up to six minutes after the node is back. A shell on the
   // user's own node keeps 30s: that node opens a browser window for a prompt
   // when it sees no tab connected, so its tabs must come back soon after a
   // restart.

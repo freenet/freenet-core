@@ -100,6 +100,7 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -110,6 +111,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use dashmap::{DashMap, Entry};
 use futures::stream::{self, Stream, StreamExt};
 use serde::Deserialize;
 use tokio_stream::wrappers::BroadcastStream;
@@ -436,14 +438,24 @@ const MAX_PERMISSION_SUBSCRIBERS: usize = 64;
 ///
 /// What it bounds, per socket: one pump task, one broadcast receiver and the
 /// connection's buffers (the read buffer is cut to 1 KiB). Per prompt event:
-/// one wake-up of each pump, which drops it before serializing anything unless
-/// the prompt is that user's ([`PromptViewer::may_see`]); the node holds at
-/// most 32 prompts at a time, two events each.
+/// one wake-up of each pump, which gets a shared pointer to the prompt and drops
+/// it before serializing anything unless the prompt is that user's
+/// ([`PromptViewer::may_see`]); the node holds at most 32 prompts at a time, two
+/// events each.
+///
+/// One user may hold [`MAX_PERMISSION_SUBSCRIBERS`] of these, as on their own
+/// node. User tokens are free to mint, so that stops one user's many tabs, not
+/// a determined client; what such a client can do is push others to the poll.
 const MAX_HOSTED_PERMISSION_SUBSCRIBERS: usize = 4096;
 
-/// Limits the line a refused subscriber writes: a refused tab tries again for
-/// as long as it is open (17,000 lines an hour on try.freenet.org).
-static SUBSCRIBER_CAP_LOG: LogLimiter = LogLimiter::new();
+/// Limit the lines a refused subscriber writes: a refused tab tries again for
+/// as long as it is open (17,000 lines an hour on try.freenet.org). One limiter
+/// per reason, so a common refusal does not hide a rare one.
+static SSE_CAP_LOG: LogLimiter = LogLimiter::once_a_minute();
+static WS_CAP_LOG: LogLimiter = LogLimiter::once_a_minute();
+static WS_USER_CAP_LOG: LogLimiter = LogLimiter::once_a_minute();
+/// Limits the line a lagging socket writes: a stall lags every socket at once.
+static WS_LAGGED_LOG: LogLimiter = LogLimiter::once_a_minute();
 
 /// Ceiling for the LEGACY SSE transport specifically, below
 /// [`MAX_PERMISSION_SUBSCRIBERS`], so SSE can never consume the last slots and
@@ -469,14 +481,14 @@ static SUBSCRIBER_CAP_LOG: LogLimiter = LogLimiter::new();
 /// mechanism disappears with the route in #5272.
 const MAX_SSE_SUBSCRIBERS: usize = 16;
 
-/// Which transport is claiming a subscriber slot. Only affects the ceiling
+/// Which transport is claiming a subscriber slot. Only affects the ceilings
 /// applied; the slot itself, and the counter, are shared.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SubscriberTransport {
     WebSocket,
     /// A hosted user's WebSocket. The legacy SSE route is not served on a
     /// hosted node, so there is no hosted variant of it.
-    HostedWebSocket,
+    HostedWebSocket(UserId),
     LegacySse,
 }
 
@@ -484,7 +496,7 @@ impl SubscriberTransport {
     fn ceiling(self) -> usize {
         match self {
             SubscriberTransport::WebSocket => MAX_PERMISSION_SUBSCRIBERS,
-            SubscriberTransport::HostedWebSocket => MAX_HOSTED_PERMISSION_SUBSCRIBERS,
+            SubscriberTransport::HostedWebSocket(_) => MAX_HOSTED_PERMISSION_SUBSCRIBERS,
             SubscriberTransport::LegacySse => MAX_SSE_SUBSCRIBERS,
         }
     }
@@ -494,19 +506,44 @@ impl SubscriberTransport {
 /// [`SubscriberTransport::ceiling`].
 static PERMISSION_SUBSCRIBERS: AtomicUsize = AtomicUsize::new(0);
 
-/// Decrements `PERMISSION_SUBSCRIBERS` on drop. The count must always be
-/// released even if the stream/socket is dropped mid-handshake or panics in a
-/// downstream layer.
-struct PermissionSubscriberGuard;
+/// Live sockets per hosted user, for the per-user limit. A user with none has
+/// no entry, so the map holds at most [`MAX_HOSTED_PERMISSION_SUBSCRIBERS`].
+static HOSTED_SOCKETS_PER_USER: LazyLock<DashMap<UserId, usize>> =
+    LazyLock::new(crate::util::compact_dashmap);
+
+/// Decrements `PERMISSION_SUBSCRIBERS`, and the hosted user's own count, on
+/// drop. The counts must always be released even if the stream/socket is
+/// dropped mid-handshake or panics in a downstream layer.
+struct PermissionSubscriberGuard {
+    /// Set once the slot is also counted against a hosted user.
+    user: Option<UserId>,
+}
 
 impl Drop for PermissionSubscriberGuard {
     fn drop(&mut self) {
         PERMISSION_SUBSCRIBERS.fetch_sub(1, Ordering::Relaxed);
+        if let Some(user) = self.user
+            && let Entry::Occupied(mut held) = HOSTED_SOCKETS_PER_USER.entry(user)
+        {
+            *held.get_mut() -= 1;
+            if *held.get() == 0 {
+                held.remove();
+            }
+        }
     }
 }
 
-/// Claims one permission-event subscriber slot, or returns `None` when the cap
-/// is already reached.
+/// Why [`try_claim_subscriber_slot`] refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SlotRefused {
+    /// The node is at [`SubscriberTransport::ceiling`].
+    NodeFull,
+    /// This hosted user is at [`MAX_PERMISSION_SUBSCRIBERS`].
+    UserFull,
+}
+
+/// Claims one permission-event subscriber slot, or says which cap is already
+/// reached.
 ///
 /// CAS-loop instead of `fetch_add` + rollback so concurrent reconnects can
 /// never overshoot the cap: an earlier `fetch_add` version of this check had a
@@ -516,12 +553,14 @@ impl Drop for PermissionSubscriberGuard {
 ///
 /// `transport` selects the ceiling: see [`MAX_SSE_SUBSCRIBERS`] for why the
 /// legacy path gets a lower one.
-fn try_claim_subscriber_slot(transport: SubscriberTransport) -> Option<PermissionSubscriberGuard> {
+fn try_claim_subscriber_slot(
+    transport: SubscriberTransport,
+) -> Result<PermissionSubscriberGuard, SlotRefused> {
     let ceiling = transport.ceiling();
     let mut current = PERMISSION_SUBSCRIBERS.load(Ordering::Relaxed);
-    loop {
+    let mut guard = loop {
         if current >= ceiling {
-            return None;
+            return Err(SlotRefused::NodeFull);
         }
         match PERMISSION_SUBSCRIBERS.compare_exchange_weak(
             current,
@@ -529,10 +568,20 @@ fn try_claim_subscriber_slot(transport: SubscriberTransport) -> Option<Permissio
             Ordering::AcqRel,
             Ordering::Relaxed,
         ) {
-            Ok(_) => return Some(PermissionSubscriberGuard),
+            Ok(_) => break PermissionSubscriberGuard { user: None },
             Err(actual) => current = actual,
         }
+    };
+    if let SubscriberTransport::HostedWebSocket(user) = transport {
+        let mut held = HOSTED_SOCKETS_PER_USER.entry(user).or_insert(0);
+        if *held >= MAX_PERMISSION_SUBSCRIBERS {
+            // Dropping `guard` gives the node-wide slot back.
+            return Err(SlotRefused::UserFull);
+        }
+        *held += 1;
+        guard.user = Some(user);
     }
+    Ok(guard)
 }
 
 /// Maximum message length returned to the shell-page overlay. Caps the
@@ -1558,9 +1607,9 @@ async fn permission_events(
     // Subscriber cap, shared with the WebSocket transport but with a lower
     // ceiling for this legacy path so it cannot starve the WebSocket one.
     let guard = match try_claim_subscriber_slot(SubscriberTransport::LegacySse) {
-        Some(guard) => guard,
-        None => {
-            if let Some(suppressed) = SUBSCRIBER_CAP_LOG.permit() {
+        Ok(guard) => guard,
+        Err(_) => {
+            if let Some(suppressed) = SSE_CAP_LOG.permit() {
                 tracing::warn!(
                     // The ceiling this path ENFORCES, which is the SSE sub-cap, not
                     // the shared total. Logging the total on a refusal that happened
@@ -1727,14 +1776,19 @@ async fn permission_events_ws(
     // Subscriber cap, shared with the SSE transport.
     let transport = match viewer {
         PromptViewer::Node => SubscriberTransport::WebSocket,
-        PromptViewer::User(_) => SubscriberTransport::HostedWebSocket,
+        PromptViewer::User(user) => SubscriberTransport::HostedWebSocket(user),
     };
     let guard = match try_claim_subscriber_slot(transport) {
-        Some(guard) => guard,
-        None => {
-            if let Some(suppressed) = SUBSCRIBER_CAP_LOG.permit() {
+        Ok(guard) => guard,
+        Err(refused) => {
+            let (limiter, limit) = match refused {
+                SlotRefused::NodeFull => (&WS_CAP_LOG, transport.ceiling()),
+                SlotRefused::UserFull => (&WS_USER_CAP_LOG, MAX_PERMISSION_SUBSCRIBERS),
+            };
+            if let Some(suppressed) = limiter.permit() {
                 tracing::warn!(
-                    limit = transport.ceiling(),
+                    reason = ?refused,
+                    limit,
                     suppressed,
                     "permission subscriber cap reached, refusing new /permission/events/ws \
                      subscriber. Logged at most once a minute"
@@ -1884,10 +1938,14 @@ async fn pump_permission_events<Si, St, E>(
                     // capacity is 128, each prompt lifecycle is two events,
                     // and at most 32 prompts can be in flight.
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!(
-                            skipped = n,
-                            "permission WebSocket subscriber lagged, requesting resync"
-                        );
+                        if let Some(suppressed) = WS_LAGGED_LOG.permit() {
+                            tracing::warn!(
+                                skipped = n,
+                                suppressed,
+                                "permission WebSocket subscriber lagged, requesting resync. \
+                                 Logged at most once a minute"
+                            );
+                        }
                         ws_envelope("resync", serde_json::json!({}))
                     }
                     // Sender dropped: no further events can arrive, so holding
@@ -2792,7 +2850,7 @@ mod tests {
             caller: webapp_caller("cid-added-001"),
             owner: None,
         };
-        wait_subscribers_then_send(initial_subs + 1, PromptEvent::Added(snapshot)).await;
+        wait_subscribers_then_send(initial_subs + 1, PromptEvent::added(snapshot)).await;
 
         let frame = frame_matching(
             &mut body,
@@ -3124,7 +3182,7 @@ mod tests {
             caller: webapp_caller("cid-order-live"),
             owner: None,
         };
-        wait_subscribers_then_send(initial_subs + 1, PromptEvent::Added(snapshot)).await;
+        wait_subscribers_then_send(initial_subs + 1, PromptEvent::added(snapshot)).await;
 
         // Walk frames; we must see pre-existing nonce before live nonce.
         let mut saw_pre = false;
@@ -4489,13 +4547,13 @@ mod tests {
         }
 
         assert!(
-            try_claim_subscriber_slot(SubscriberTransport::LegacySse).is_none(),
+            try_claim_subscriber_slot(SubscriberTransport::LegacySse).is_err(),
             "SSE must be refused at its own lower ceiling"
         );
 
         let ws = try_claim_subscriber_slot(SubscriberTransport::WebSocket);
         assert!(
-            ws.is_some(),
+            ws.is_ok(),
             "the WebSocket transport must still have reserved headroom when SSE \
              has taken everything it is allowed to"
         );
@@ -4797,7 +4855,7 @@ mod tests {
         let nonce = "wstest_added_001".to_string();
         wait_subscribers_then_send(
             initial_subs + 1,
-            PromptEvent::Added(PromptSnapshot {
+            PromptEvent::added(PromptSnapshot {
                 author: crate::contract::user_input::PromptAuthor::Delegate,
                 nonce: nonce.clone(),
                 message: "approve?".into(),
@@ -5553,7 +5611,7 @@ mod tests {
             .map(|_| try_claim_subscriber_slot(SubscriberTransport::WebSocket).expect("below cap"))
             .collect();
         let (logs, _guard) = crate::util::test_log_capture::install();
-        SUBSCRIBER_CAP_LOG.reset();
+        WS_CAP_LOG.reset();
         for _ in 0..20 {
             let refused = try_ws_connect(addr, Some(&same_origin(addr))).await;
             assert_eq!(refused.err(), Some(503));
@@ -5570,8 +5628,8 @@ mod tests {
     /// The hosted ceiling is a ceiling, and a node that is not hosted keeps its
     /// own: a token on such a node does not buy the higher one.
     ///
-    /// FALSIFY by returning `HostedWebSocket` for every viewer: the second half
-    /// is admitted.
+    /// FALSIFY by giving every viewer the hosted ceiling: the ordinary node
+    /// admits the socket.
     #[tokio::test]
     #[serial_test::serial(permission_subscriber_counter)]
     async fn hosted_sockets_are_capped_and_ordinary_nodes_keep_their_cap() {
@@ -5586,8 +5644,13 @@ mod tests {
             Some(503),
             "a node that is not hosted keeps the ordinary cap"
         );
-        while let Some(slot) = try_claim_subscriber_slot(SubscriberTransport::HostedWebSocket) {
-            held.push(slot);
+        // Many users, each below their own limit.
+        for n in held.len()..MAX_HOSTED_PERMISSION_SUBSCRIBERS - baseline {
+            let user = uid(&format!("cap-filler-{}", n / MAX_PERMISSION_SUBSCRIBERS));
+            held.push(
+                try_claim_subscriber_slot(SubscriberTransport::HostedWebSocket(user))
+                    .expect("below both caps"),
+            );
         }
         assert_eq!(
             PERMISSION_SUBSCRIBERS.load(Ordering::Relaxed),
@@ -5596,6 +5659,46 @@ mod tests {
         assert_eq!(hosted_socket(hosted, "cap-user").await.err(), Some(503));
         held.pop();
         assert!(hosted_socket(hosted, "cap-user").await.is_ok());
+    }
+
+    /// One hosted user's tabs cannot take every slot: past the ordinary limit
+    /// that user is refused while others are still admitted, and a closed tab
+    /// gives its slot back.
+    ///
+    /// FALSIFY by dropping the per-user check in `try_claim_subscriber_slot`:
+    /// the user's next socket is admitted. FALSIFY the end by not counting down
+    /// in the guard's `drop`: the user stays refused.
+    #[tokio::test]
+    #[serial_test::serial(permission_subscriber_counter)]
+    async fn one_hosted_user_is_held_to_the_ordinary_socket_cap() {
+        const TOKEN: &str = "one-user-many-tabs";
+        let addr = spawn_ws_server(hosted_ws_app(empty_pending(), true)).await;
+        settle_subscriber_count().await;
+        let mut tabs = Vec::new();
+        for n in 0..MAX_PERMISSION_SUBSCRIBERS {
+            let tab = hosted_socket(addr, TOKEN).await;
+            tabs.push(tab.unwrap_or_else(|status| panic!("tab {n} got {status}")));
+        }
+        assert_eq!(
+            hosted_socket(addr, TOKEN).await.err(),
+            Some(503),
+            "one user is held to the ordinary cap"
+        );
+        assert!(
+            hosted_socket(addr, "another-user").await.is_ok(),
+            "another user is still admitted"
+        );
+
+        drop(tabs);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while HOSTED_SOCKETS_PER_USER.contains_key(&uid(TOKEN)) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "closed tabs must give their slots back"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(hosted_socket(addr, TOKEN).await.is_ok());
     }
 
     /// A hosted user cannot answer another user's prompt: the answer gets the
@@ -5739,9 +5842,9 @@ mod tests {
         };
         let a = Some(uid(TOKEN_A));
         let b = Some(uid(TOKEN_B));
-        drop(tx.send(PromptEvent::Added(snap("b-added", b))));
-        drop(tx.send(PromptEvent::Added(snap("none-added", None))));
-        drop(tx.send(PromptEvent::Added(snap("a-added", a))));
+        drop(tx.send(PromptEvent::added(snap("b-added", b))));
+        drop(tx.send(PromptEvent::added(snap("none-added", None))));
+        drop(tx.send(PromptEvent::added(snap("a-added", a))));
         drop(tx.send(PromptEvent::Removed {
             nonce: "b-removed".into(),
             owner: b,
@@ -5863,7 +5966,7 @@ mod tests {
         // A live event for A after connecting marks the end of the replay: the
         // pump sends every replay frame before any live one, so the frames
         // before it are exactly the replay.
-        drop(prompt_events().send(PromptEvent::Added(PromptSnapshot {
+        drop(prompt_events().send(PromptEvent::added(PromptSnapshot {
             nonce: "replay-end-of-a".into(),
             author: crate::contract::user_input::PromptAuthor::Delegate,
             message: "m".into(),

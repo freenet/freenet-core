@@ -122,7 +122,8 @@ pub(crate) const MAX_APPS_PER_DELEGATE: usize = 128;
 /// Every visitor of a hosted node uses the same few delegates (each River
 /// visitor registers with River's), so the ordinary cap is a cap on visitors
 /// there. try.freenet.org reached it on 2026-12-25, with its own cap set at
-/// 200 active users; this leaves room for about twenty times that.
+/// 200 active users; this leaves room for about twenty times that. (A contract
+/// has its own limit on subscribed clients, `MAX_SUBSCRIBERS_PER_CONTRACT`.)
 ///
 /// The cost it bounds: a registration is a small struct that keeps one
 /// notification channel and its listener entry alive, and output goes to one
@@ -188,11 +189,12 @@ impl AppIdentity {
 /// Limit the refusal lines in [`register_app_for_user`]. A refused client is
 /// refused again on every request it sends: 128 full slots wrote about 100
 /// lines a minute on try.freenet.org. One limiter per reason, so a common
-/// refusal does not hide a rare one.
-static AT_CAP_LOG: LogLimiter = LogLimiter::new();
-static AT_USER_CAP_LOG: LogLimiter = LogLimiter::new();
-static AT_OFF_HOST_CAP_LOG: LogLimiter = LogLimiter::new();
-static AT_CLIENT_CAP_LOG: LogLimiter = LogLimiter::new();
+/// refusal does not hide a rare one. They are shared by all delegates, so the
+/// `suppressed` count may include refusals from others than the one named.
+static AT_CAP_LOG: LogLimiter = LogLimiter::once_a_minute();
+static AT_USER_CAP_LOG: LogLimiter = LogLimiter::once_a_minute();
+static AT_OFF_HOST_CAP_LOG: LogLimiter = LogLimiter::once_a_minute();
+static AT_CLIENT_CAP_LOG: LogLimiter = LogLimiter::once_a_minute();
 
 /// One app's registration with a delegate: where to push messages and who
 /// registered it.
@@ -1094,41 +1096,76 @@ mod tests {
         remove_delegate(&dk);
     }
 
-    /// A refused client is refused again on every request it sends, so a full
-    /// delegate must not write a line each time.
+    /// A refused client is refused again on every request it sends, so no
+    /// refusal may write a line each time, whichever limit it met.
     ///
-    /// FALSIFY by logging every refusal: 50 lines.
+    /// FALSIFY by logging every refusal of any one reason: 50 lines.
     #[cfg(feature = "trace")]
     #[tokio::test(start_paused = true)]
     #[serial_test::serial]
     async fn repeated_refusals_do_not_repeat_the_log_line() {
+        fn assert_one_line(limiter: &LogLimiter, text: &str, attempt: impl Fn() -> bool) {
+            let (logs, _guard) = crate::util::test_log_capture::install();
+            limiter.reset();
+            for _ in 0..50 {
+                assert!(!attempt(), "must be refused: {text}");
+            }
+            let lines = logs.lock().unwrap();
+            let count = lines.iter().filter(|l| l.contains(text)).count();
+            assert_eq!(count, 1, "50 refusals write one line: {text}");
+        }
+
         let ns = Namespace::new();
-        let dk = ns.key(0);
+        // Receivers stay alive in `held`, so no registration is pruned as dead.
         let mut held = Vec::new();
-        for n in 0..MAX_APPS_PER_DELEGATE {
+        let mut fill = |dk: &DelegateKey, client: usize, identity: AppIdentity| {
             let (tx, rx) = mpsc::channel::<HostResult>(1);
             held.push(rx);
-            assert!(register_app(&dk, ns.client(n), AppIdentity::Local, tx));
-        }
-        let (logs, _guard) = crate::util::test_log_capture::install();
-        AT_CAP_LOG.reset();
-        for _ in 0..50 {
+            assert!(register_app(dk, ns.client(client), identity, tx));
+        };
+        let refused = |dk: &DelegateKey, client: usize, identity: AppIdentity| {
             let (tx, _rx) = mpsc::channel::<HostResult>(1);
-            assert!(!register_app(
-                &dk,
-                ns.client(MAX_APPS_PER_DELEGATE),
-                AppIdentity::Local,
-                tx
-            ));
-        }
-        let lines = logs
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|l| l.contains("Rejecting app registration"))
-            .count();
-        assert_eq!(lines, 1, "50 refusals write one line");
+            register_app(dk, ns.client(client), identity, tx)
+        };
+        let newcomer = 1000;
+
+        let full = ns.key(0);
         for n in 0..MAX_APPS_PER_DELEGATE {
+            fill(&full, n, AppIdentity::Local);
+        }
+        assert_one_line(&AT_CAP_LOG, "delegate at max apps", || {
+            refused(&full, newcomer, AppIdentity::Local)
+        });
+
+        let off_host = ns.key(1);
+        for n in 0..MAX_APPS_PER_DELEGATE - LOCAL_RESERVED_SLOTS {
+            fill(&off_host, n, AppIdentity::Remote);
+        }
+        assert_one_line(&AT_OFF_HOST_CAP_LOG, "at the off-host cap", || {
+            refused(&off_host, newcomer, AppIdentity::Remote)
+        });
+
+        let busy_client = 2000;
+        for n in 0..MAX_DELEGATES_PER_CLIENT {
+            fill(&ns.key(10 + n), busy_client, AppIdentity::Local);
+        }
+        let one_more = ns.key(10 + MAX_DELEGATES_PER_CLIENT);
+        assert_one_line(
+            &AT_CLIENT_CAP_LOG,
+            "client at max delegate registrations",
+            || refused(&one_more, busy_client, AppIdentity::Local),
+        );
+
+        let hosted = ns.key(2);
+        let user = UserSecretContext::from_token(b"registry-log-user");
+        let _hosted_held: Vec<_> = (0..MAX_APPS_PER_DELEGATE)
+            .map(|n| register_hosted(&ns, &hosted, n, &user).expect("below the per-user cap"))
+            .collect();
+        assert_one_line(&AT_USER_CAP_LOG, "hosted user at max apps", || {
+            register_hosted(&ns, &hosted, newcomer, &user).is_some()
+        });
+
+        for n in (0..MAX_APPS_PER_DELEGATE).chain([busy_client]) {
             remove_client(ns.client(n));
         }
     }

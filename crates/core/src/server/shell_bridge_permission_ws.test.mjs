@@ -687,7 +687,9 @@ function check(name, cond) {
     machine.openPermSocket();
     for (let i = 0; i < 9; i++) fail();
     check('a hosted shell keeps the 30s ceiling at first', machine.state().delay === 30000);
-    for (let i = 0; i < 12; i++) fail();
+    fail();
+    check('the tenth failure in a row raises it', machine.state().delay === 60000);
+    for (let i = 0; i < 11; i++) fail();
     check(
       'a hosted shell that is still refused retries every 5 minutes',
       machine.state().delay === 300000,
@@ -697,6 +699,8 @@ function check(name, cond) {
     calls.sockets[calls.sockets.length - 1].open();
     advance(15000);
     check('a socket that holds resets a hosted shell to 1s', machine.state().delay === 1000);
+    for (let i = 0; i < 7; i++) fail();
+    check('and it starts again at the 30s ceiling', machine.state().delay === 30000);
   }
 
   // 6n. PERM_STABLE_AFTER's MAGNITUDE. 6d/6e close synchronously after open
