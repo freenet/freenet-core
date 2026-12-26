@@ -163,6 +163,31 @@ buggy (permanently refreshable, missing TTL enforcement).
 Exemptions in GC deserve the same scrutiny as the original bug.
 ```
 
+### WHEN triaging or ranking an issue
+
+```
+Does Freenet fail to install, update, or run as a service on a stock
+Linux, macOS or Windows setup?
+  → YES: label it A-installer and P-high. To rank it lower, say why in a
+    comment on the issue.
+
+None of these is a reason to rank it lower:
+  ✗ "It only prints a warning." If the node then runs without a service
+    or stops auto-updating, that is a failure.
+  ✗ "Few people run that." A maintained distribution with its default
+    init system and security policy is stock: Alpine and Void count, and
+    so does Fedora with SELinux enforcing.
+  ✗ "It was filed as a question." Rank what happens to the node, not how
+    the report is worded.
+
+Not covered: end-of-life OS versions, our own gateways, and CI.
+```
+
+WHY: a node that stops auto-updating gives its owner no sign of it, and
+eventually falls below the network's minimum compatible version and cannot
+connect. #5125 (no service without systemd) was labeled a question and ranked low
+because the installer only warned. It sat for four months.
+
 ### WHEN you discover outdated or missing documentation
 
 ```
