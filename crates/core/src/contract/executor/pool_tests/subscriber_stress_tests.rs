@@ -382,7 +382,7 @@ async fn test_fanout_throughput_200_subscribers() {
         let client_id = ClientId::next();
         let (tx, rx) = mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
         executor
-            .register_contract_notifier(instance_id, client_id, tx, None)
+            .register_contract_notifier(instance_id, client_id, tx, None, None)
             .expect("registration should succeed");
         receivers.push(rx);
     }
@@ -439,7 +439,7 @@ async fn test_rapid_register_update_interleave() {
             let client_id = ClientId::next();
             let (tx, rx) = mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
             executor
-                .register_contract_notifier(instance_id, client_id, tx, None)
+                .register_contract_notifier(instance_id, client_id, tx, None, None)
                 .expect("registration should succeed");
             all_receivers.push(rx);
         }
@@ -495,7 +495,7 @@ async fn test_client_churn_with_limit_enforcement() {
         let client_id = ClientId::next();
         let (tx, rx) = mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
         executor
-            .register_contract_notifier(instance_id, client_id, tx, None)
+            .register_contract_notifier(instance_id, client_id, tx, None, None)
             .expect("registration should succeed");
         active_receivers.push(rx);
     }
@@ -505,7 +505,7 @@ async fn test_client_churn_with_limit_enforcement() {
         let client_id = ClientId::next();
         let (tx, rx) = mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
         executor
-            .register_contract_notifier(instance_id, client_id, tx, None)
+            .register_contract_notifier(instance_id, client_id, tx, None, None)
             .expect("registration should succeed");
         active_receivers.push(rx);
     }
@@ -515,7 +515,7 @@ async fn test_client_churn_with_limit_enforcement() {
     let (tx, _rx) = mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
     assert!(
         executor
-            .register_contract_notifier(instance_id, extra_client, tx, None)
+            .register_contract_notifier(instance_id, extra_client, tx, None, None)
             .is_err(),
         "Should be at capacity"
     );
@@ -544,7 +544,7 @@ async fn test_client_churn_with_limit_enforcement() {
         let client_id = ClientId::next();
         let (tx, rx) = mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
         executor
-            .register_contract_notifier(instance_id, client_id, tx, None)
+            .register_contract_notifier(instance_id, client_id, tx, None, None)
             .expect("registration should succeed after cleanup");
         new_receivers.push(rx);
     }
@@ -586,7 +586,7 @@ async fn test_per_client_churn_with_limit() {
         let key = store_contract(&mut executor, seed.as_bytes()).await;
         let (tx, rx) = mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
         executor
-            .register_contract_notifier(*key.id(), client_id, tx, None)
+            .register_contract_notifier(*key.id(), client_id, tx, None, None)
             .expect("registration should succeed");
         receivers.push(rx);
         keys.push(key);
@@ -597,7 +597,7 @@ async fn test_per_client_churn_with_limit() {
     let (tx, _rx) = mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
     assert!(
         executor
-            .register_contract_notifier(*extra_key.id(), client_id, tx, None)
+            .register_contract_notifier(*extra_key.id(), client_id, tx, None, None)
             .is_err(),
         "Should be at per-client limit"
     );
@@ -629,7 +629,7 @@ async fn test_per_client_churn_with_limit() {
         let new_key = store_contract(&mut executor, seed.as_bytes()).await;
         let (tx, rx) = mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
         executor
-            .register_contract_notifier(*new_key.id(), client_id, tx, None)
+            .register_contract_notifier(*new_key.id(), client_id, tx, None, None)
             .unwrap_or_else(|e| panic!("Re-registration {i} should succeed after cleanup: {e}"));
         receivers.push(rx);
     }
@@ -669,7 +669,7 @@ async fn initial_state_install_notifies_pre_registered_subscriber() {
     let client_id = ClientId::next();
     let (tx, mut rx) = mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
     executor
-        .register_contract_notifier(instance_id, client_id, tx, None)
+        .register_contract_notifier(instance_id, client_id, tx, None, None)
         .expect("registration must succeed before any upsert");
 
     // First upsert for this contract — provides the container so the

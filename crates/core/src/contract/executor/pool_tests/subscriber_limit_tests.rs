@@ -12,8 +12,8 @@ use freenet_stdlib::prelude::*;
 use crate::client_events::ClientId;
 use crate::contract::executor::mock_wasm_runtime::MockWasmRuntime;
 use crate::contract::executor::{
-    ContractExecutor, Executor, MAX_SUBSCRIBERS_PER_CONTRACT, MAX_SUBSCRIPTIONS_PER_CLIENT,
-    SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE,
+    ContractExecutor, Executor, MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT, MAX_SUBSCRIBERS_PER_CONTRACT,
+    MAX_SUBSCRIPTIONS_PER_CLIENT, SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE, SubscriberEntry,
 };
 use crate::wasm_runtime::MockStateStorage;
 
@@ -66,7 +66,7 @@ async fn test_per_contract_subscriber_limit_enforced() {
         let client_id = ClientId::next();
         let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
         executor
-            .register_contract_notifier(instance_id, client_id, tx, None)
+            .register_contract_notifier(instance_id, client_id, tx, None, None)
             .expect("registration should succeed within limit");
         receivers.push(rx);
     }
@@ -74,7 +74,7 @@ async fn test_per_contract_subscriber_limit_enforced() {
     // The next registration should fail
     let extra_client = ClientId::next();
     let (tx, _rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
-    let result = executor.register_contract_notifier(instance_id, extra_client, tx, None);
+    let result = executor.register_contract_notifier(instance_id, extra_client, tx, None, None);
     assert!(
         result.is_err(),
         "Registration beyond MAX_SUBSCRIBERS_PER_CONTRACT must fail"
@@ -109,7 +109,7 @@ async fn test_subscriber_limit_error_carries_real_contract_key() {
         let client_id = ClientId::next();
         let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
         executor
-            .register_contract_notifier(instance_id, client_id, tx, None)
+            .register_contract_notifier(instance_id, client_id, tx, None, None)
             .expect("registration should succeed within limit");
         receivers.push(rx);
     }
@@ -117,7 +117,7 @@ async fn test_subscriber_limit_error_carries_real_contract_key() {
     let extra_client = ClientId::next();
     let (tx, _rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
     let err = executor
-        .register_contract_notifier(instance_id, extra_client, tx, None)
+        .register_contract_notifier(instance_id, extra_client, tx, None, None)
         .expect_err("registration beyond MAX_SUBSCRIBERS_PER_CONTRACT must fail");
 
     // The catch-all below exists only to fail loudly on any other
@@ -161,7 +161,7 @@ async fn test_per_client_limit_error_carries_real_contract_key() {
         let key = store_contract(&mut executor, seed.as_bytes()).await;
         let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
         executor
-            .register_contract_notifier(*key.id(), client_id, tx, None)
+            .register_contract_notifier(*key.id(), client_id, tx, None, None)
             .expect("registration should succeed within per-client limit");
         receivers.push(rx);
     }
@@ -169,7 +169,7 @@ async fn test_per_client_limit_error_carries_real_contract_key() {
     let extra_key = store_contract(&mut executor, b"client_limit_key_extra").await;
     let (tx, _rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
     let err = executor
-        .register_contract_notifier(*extra_key.id(), client_id, tx, None)
+        .register_contract_notifier(*extra_key.id(), client_id, tx, None, None)
         .expect_err("registration beyond MAX_SUBSCRIPTIONS_PER_CLIENT must fail");
 
     // The catch-all below exists only to fail loudly on any other
@@ -220,7 +220,7 @@ async fn test_per_client_subscription_limit_enforced() {
         let instance_id = *key.id();
         let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
         executor
-            .register_contract_notifier(instance_id, client_id, tx, None)
+            .register_contract_notifier(instance_id, client_id, tx, None, None)
             .expect("registration should succeed within per-client limit");
         receivers.push(rx);
     }
@@ -228,7 +228,7 @@ async fn test_per_client_subscription_limit_enforced() {
     // The next registration for the same client should fail
     let extra_key = store_contract(&mut executor, b"client_limit_extra").await;
     let (tx, _rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
-    let result = executor.register_contract_notifier(*extra_key.id(), client_id, tx, None);
+    let result = executor.register_contract_notifier(*extra_key.id(), client_id, tx, None, None);
     assert!(
         result.is_err(),
         "Registration beyond MAX_SUBSCRIPTIONS_PER_CLIENT must fail"
@@ -258,7 +258,7 @@ async fn test_unsubscribe_frees_a_per_client_slot() {
         let key = store_contract(&mut executor, seed.as_bytes()).await;
         let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
         executor
-            .register_contract_notifier(*key.id(), client_id, tx, None)
+            .register_contract_notifier(*key.id(), client_id, tx, None, None)
             .expect("registration within the limit");
         keys.push(key);
         receivers.push(rx);
@@ -268,7 +268,7 @@ async fn test_unsubscribe_frees_a_per_client_slot() {
     let (tx, _extra_rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
     assert!(
         executor
-            .register_contract_notifier(*extra.id(), client_id, tx, None)
+            .register_contract_notifier(*extra.id(), client_id, tx, None, None)
             .is_err(),
         "precondition: the client is at the limit"
     );
@@ -292,7 +292,7 @@ async fn test_unsubscribe_frees_a_per_client_slot() {
 
     let (tx, _extra_rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
     executor
-        .register_contract_notifier(*extra.id(), client_id, tx, None)
+        .register_contract_notifier(*extra.id(), client_id, tx, None, None)
         .expect("the freed slot must be usable");
 
     // Exactly one slot was freed, despite the repeated unsubscribe.
@@ -300,7 +300,7 @@ async fn test_unsubscribe_frees_a_per_client_slot() {
     let (tx, _extra2_rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
     assert!(
         executor
-            .register_contract_notifier(*extra2.id(), client_id, tx, None)
+            .register_contract_notifier(*extra2.id(), client_id, tx, None, None)
             .is_err(),
         "a repeated unsubscribe must not free a second slot"
     );
@@ -317,11 +317,11 @@ async fn test_unsubscribe_leaves_other_clients_subscribed() {
 
     let (tx, leaving_rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
     executor
-        .register_contract_notifier(*key.id(), leaving, tx, None)
+        .register_contract_notifier(*key.id(), leaving, tx, None, None)
         .unwrap();
     let (tx, staying_rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
     executor
-        .register_contract_notifier(*key.id(), staying, tx, None)
+        .register_contract_notifier(*key.id(), staying, tx, None, None)
         .unwrap();
 
     assert!(executor.remove_client_subscription(*key.id(), leaving));
@@ -348,7 +348,7 @@ async fn remove_client_drops_all_of_one_clients_subscriptions() {
     for (key, client) in [(shared, leaving), (own, leaving), (shared, staying)] {
         let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
         executor
-            .register_contract_notifier(*key.id(), client, tx, None)
+            .register_contract_notifier(*key.id(), client, tx, None, None)
             .unwrap();
         receivers.push(rx);
     }
@@ -368,7 +368,7 @@ async fn remove_client_drops_all_of_one_clients_subscriptions() {
     assert_eq!(executor.update_notifications.len(), 1);
     let channels = &executor.update_notifications[shared.id()];
     assert_eq!(channels.len(), 1);
-    assert_eq!(channels[0].0, staying);
+    assert_eq!(channels[0].client_id, staying);
     assert_eq!(
         executor.subscriber_summaries,
         std::collections::HashMap::from([(
@@ -409,7 +409,7 @@ async fn test_per_client_limit_allows_more_than_former_cap_of_50() {
         let instance_id = *key.id();
         let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
         executor
-            .register_contract_notifier(instance_id, client_id, tx, None)
+            .register_contract_notifier(instance_id, client_id, tx, None, None)
             .unwrap_or_else(|e| {
                 panic!(
                     "registration {i} (of {SUBSCRIPTIONS_BEYOND_FORMER_CAP}, beyond the \
@@ -444,7 +444,7 @@ async fn test_per_client_limit_does_not_affect_other_clients() {
         let key = store_contract(&mut executor, seed.as_bytes()).await;
         let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
         executor
-            .register_contract_notifier(*key.id(), saturated_client, tx, None)
+            .register_contract_notifier(*key.id(), saturated_client, tx, None, None)
             .expect("registration should succeed");
         receivers.push(rx);
     }
@@ -453,7 +453,7 @@ async fn test_per_client_limit_does_not_affect_other_clients() {
     let key = store_contract(&mut executor, b"other_client_contract").await;
     let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
     executor
-        .register_contract_notifier(*key.id(), other_client, tx, None)
+        .register_contract_notifier(*key.id(), other_client, tx, None, None)
         .expect("other client should not be affected by first client's limit");
     receivers.push(rx);
 }
@@ -475,7 +475,7 @@ async fn test_sorted_insert_maintains_order() {
     for &client_id in clients.iter().rev() {
         let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
         executor
-            .register_contract_notifier(instance_id, client_id, tx, None)
+            .register_contract_notifier(instance_id, client_id, tx, None, None)
             .expect("registration should succeed");
         receivers.push(rx);
     }
@@ -514,13 +514,13 @@ async fn test_reconnection_updates_channel_not_count() {
     // First registration
     let (tx1, _rx1) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
     executor
-        .register_contract_notifier(instance_id, client_id, tx1, None)
+        .register_contract_notifier(instance_id, client_id, tx1, None, None)
         .expect("first registration should succeed");
 
     // Re-registration with a new channel (simulates reconnection)
     let (tx2, _rx2) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
     executor
-        .register_contract_notifier(instance_id, client_id, tx2, None)
+        .register_contract_notifier(instance_id, client_id, tx2, None, None)
         .expect("reconnection should succeed");
 
     // Should still only have 1 subscriber, not 2
@@ -548,14 +548,14 @@ async fn test_reconnection_does_not_inflate_client_count() {
     let key = store_contract(&mut executor, b"reconnect_count_test").await;
     let (tx1, _rx1) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
     executor
-        .register_contract_notifier(*key.id(), client_id, tx1, None)
+        .register_contract_notifier(*key.id(), client_id, tx1, None, None)
         .expect("registration should succeed");
 
     // Reconnect multiple times with new channels — per-client count should stay 1
     for _ in 0..5 {
         let (tx, _rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
         executor
-            .register_contract_notifier(*key.id(), client_id, tx, None)
+            .register_contract_notifier(*key.id(), client_id, tx, None, None)
             .expect("reconnection should succeed");
     }
 
@@ -567,7 +567,7 @@ async fn test_reconnection_does_not_inflate_client_count() {
         let extra_key = store_contract(&mut executor, seed.as_bytes()).await;
         let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
         executor
-            .register_contract_notifier(*extra_key.id(), client_id, tx, None)
+            .register_contract_notifier(*extra_key.id(), client_id, tx, None, None)
             .unwrap_or_else(|e| {
                 panic!("Registration {i} should succeed (reconnections didn't inflate count): {e}")
             });
@@ -969,7 +969,7 @@ async fn closed_subscriber_channel_drops_entry_at_point_of_loss() {
     let client_id = ClientId::next();
     let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
     drop(rx);
-    shared_notifications.insert(instance_id, vec![(client_id, tx)]);
+    shared_notifications.insert(instance_id, vec![SubscriberEntry::new(client_id, tx, None)]);
     shared_summaries.insert(
         instance_id,
         std::collections::HashMap::from([(client_id, None)]),
@@ -1046,7 +1046,7 @@ async fn closed_subscriber_channel_drops_entry_at_point_of_loss_local() {
     drop(rx);
     executor
         .update_notifications
-        .insert(instance_id, vec![(client_id, tx)]);
+        .insert(instance_id, vec![SubscriberEntry::new(client_id, tx, None)]);
     executor.subscriber_summaries.insert(
         instance_id,
         std::collections::HashMap::from([(client_id, None)]),
@@ -1158,7 +1158,7 @@ async fn reconnecting_clients_leave_no_stale_subscriptions() {
         shared_notifications
             .entry(instance_id)
             .or_insert_with(Vec::new)
-            .push((client_id, tx));
+            .push(SubscriberEntry::new(client_id, tx, None));
         shared_summaries
             .entry(instance_id)
             .or_insert_with(std::collections::HashMap::new)
@@ -1241,8 +1241,11 @@ async fn partial_failure_prunes_only_the_dead_subscriber_local() {
     drop(dead_rx);
 
     // Sorted by ClientId, matching the production insert order.
-    let mut subs = vec![(dead_client, dead_tx), (live_client, live_tx)];
-    subs.sort_by_key(|(c, _)| *c);
+    let mut subs = vec![
+        SubscriberEntry::new(dead_client, dead_tx, None),
+        SubscriberEntry::new(live_client, live_tx, None),
+    ];
+    subs.sort_by_key(|e| e.client_id);
     executor.update_notifications.insert(instance_id, subs);
     executor.subscriber_summaries.insert(
         instance_id,
@@ -1270,7 +1273,7 @@ async fn partial_failure_prunes_only_the_dead_subscriber_local() {
         "only the dead subscriber may be removed from the notifier list"
     );
     assert_eq!(
-        notifiers[0].0, live_client,
+        notifiers[0].client_id, live_client,
         "the surviving subscriber must be the live one"
     );
 
@@ -1330,8 +1333,11 @@ async fn partial_failure_prunes_only_the_dead_subscriber_shared() {
     let (live_tx, mut live_rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
     drop(dead_rx);
 
-    let mut subs = vec![(dead_client, dead_tx), (live_client, live_tx)];
-    subs.sort_by_key(|(c, _)| *c);
+    let mut subs = vec![
+        SubscriberEntry::new(dead_client, dead_tx, None),
+        SubscriberEntry::new(live_client, live_tx, None),
+    ];
+    subs.sort_by_key(|e| e.client_id);
     shared_notifications.insert(instance_id, subs);
     shared_summaries.insert(
         instance_id,
@@ -1357,7 +1363,7 @@ async fn partial_failure_prunes_only_the_dead_subscriber_shared() {
         "only the dead subscriber may be removed from the notifier list"
     );
     assert_eq!(
-        notifiers[0].0, live_client,
+        notifiers[0].client_id, live_client,
         "the surviving subscriber must be the live one"
     );
     drop(notifiers);
@@ -1408,9 +1414,10 @@ async fn full_channel_drop_forces_full_state_resync_local() {
 
     let client_id = ClientId::next();
     let (tx, mut rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
-    executor
-        .update_notifications
-        .insert(instance_id, vec![(client_id, tx.clone())]);
+    executor.update_notifications.insert(
+        instance_id,
+        vec![SubscriberEntry::new(client_id, tx.clone(), None)],
+    );
     // A cached summary is what makes this client eligible for DELTAS.
     executor.subscriber_summaries.insert(
         instance_id,
@@ -1500,7 +1507,10 @@ async fn full_channel_drop_forces_full_state_resync_shared() {
 
     let client_id = ClientId::next();
     let (tx, mut rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
-    shared_notifications.insert(instance_id, vec![(client_id, tx.clone())]);
+    shared_notifications.insert(
+        instance_id,
+        vec![SubscriberEntry::new(client_id, tx.clone(), None)],
+    );
     // A cached summary is what makes this client eligible for DELTAS.
     shared_summaries.insert(
         instance_id,
@@ -1701,7 +1711,7 @@ fn register_contract_notifier_takes_one_guard_for_search_and_write() {
     // forever, receiving nothing. Unreachable behaviorally: nothing in the
     // tree constructs a `RuntimePool`, so no test can observe it.
     assert!(
-        already_registered.contains("channels[idx]=(cli_id,notification_ch.clone())"),
+        already_registered.contains("channels[idx].sender=notification_ch.clone()"),
         "the reconnect path must actually REFRESH the stored channel; without \
          the write a reconnected client keeps its dead sender and silently \
          receives nothing"
@@ -1748,12 +1758,18 @@ fn pool_subscriber_limit_error_resolves_real_key() {
         .filter(|c| !c.is_whitespace())
         .collect();
 
+    let lookup_count = region.matches("self.lookup_key(&instance_id)").count();
+    let error_call_count = region.matches("subscriber_limit_error(").count();
     assert_eq!(
-        region.matches("self.lookup_key(&instance_id)").count(),
-        2,
-        "both subscriber-limit-error call sites must resolve the real key via \
+        lookup_count, 3,
+        "all three subscriber-limit-error call sites must resolve the real key via \
          `self.lookup_key(&instance_id)` before calling `subscriber_limit_error` \
-         — one for the per-contract limit, one for the per-client limit"
+         (per-contract limit, per-user hosted limit, per-client limit)"
+    );
+    assert_eq!(
+        error_call_count, lookup_count,
+        "every subscriber_limit_error call site in the limit-enforcement block must \
+         have a matching self.lookup_key(&instance_id)"
     );
     assert_eq!(
         region
@@ -1791,7 +1807,10 @@ async fn bad_summary_delta_error_falls_back_and_notifies_remaining_subscribers_l
     // Put the failing subscriber FIRST so `?` would abort before healthy_client.
     executor.update_notifications.insert(
         instance_id,
-        vec![(bad_client, bad_tx), (healthy_client, healthy_tx)],
+        vec![
+            SubscriberEntry::new(bad_client, bad_tx, None),
+            SubscriberEntry::new(healthy_client, healthy_tx, None),
+        ],
     );
     executor.subscriber_summaries.insert(
         instance_id,
@@ -1920,7 +1939,10 @@ async fn bad_summary_delta_error_falls_back_and_notifies_remaining_subscribers_s
 
     shared_notifications.insert(
         instance_id,
-        vec![(bad_client, bad_tx), (healthy_client, healthy_tx)],
+        vec![
+            SubscriberEntry::new(bad_client, bad_tx, None),
+            SubscriberEntry::new(healthy_client, healthy_tx, None),
+        ],
     );
     shared_summaries.insert(
         instance_id,
@@ -2017,5 +2039,431 @@ async fn bad_summary_delta_error_falls_back_and_notifies_remaining_subscribers_s
             ContractResponse::UpdateNotification { update, .. },
         )) => assert!(matches!(update, UpdateData::Delta(_))),
         other => panic!("expected delta notification on second update, got {other:?}"),
+    }
+}
+
+// =========================================================================
+// Hosted-mode subscriber limits (4096 per contract, 256 per user) and
+// hosted fan-out warning threshold (1024 vs 50)
+// =========================================================================
+
+fn test_user_id(label: &str) -> crate::wasm_runtime::UserId {
+    *crate::wasm_runtime::UserSecretContext::from_token(label.as_bytes()).user_id()
+}
+
+/// Hosted subscribers across distinct users may scale past
+/// `MAX_SUBSCRIBERS_PER_CONTRACT` (256) up to `MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT`
+/// (4096), after which additional registrations are rejected with the real
+/// `ContractKey`.
+#[tokio::test(flavor = "current_thread")]
+async fn test_hosted_subscribers_scale_to_4096_across_users() {
+    use freenet_stdlib::client_api::{ContractError as StdContractError, RequestError};
+
+    let mut executor = create_executor().await;
+    let key = store_contract(&mut executor, b"hosted_sub_limit_4096").await;
+    let instance_id = *key.id();
+
+    let users_needed = MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT / MAX_SUBSCRIBERS_PER_CONTRACT;
+    assert_eq!(
+        users_needed * MAX_SUBSCRIBERS_PER_CONTRACT,
+        MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT,
+        "hosted cap must be an exact multiple of the per-user cap"
+    );
+
+    let mut receivers = Vec::with_capacity(MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT);
+    for u in 0..users_needed {
+        let user = test_user_id(&format!("hosted-scale-user-{u}"));
+        for _ in 0..MAX_SUBSCRIBERS_PER_CONTRACT {
+            let client_id = ClientId::next();
+            let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+            executor
+                .register_contract_notifier(instance_id, client_id, tx, None, Some(user))
+                .expect("hosted registration within 4096 contract cap and 256 per-user cap must succeed");
+            receivers.push(rx);
+        }
+    }
+
+    // 4097th subscriber (even from a brand-new user) must be rejected at the
+    // hosted contract cap, carrying the real ContractKey.
+    let overflow_user = test_user_id("hosted-scale-overflow-user");
+    let (tx, _rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+    let err = executor
+        .register_contract_notifier(instance_id, ClientId::next(), tx, None, Some(overflow_user))
+        .expect_err("registration beyond MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&format!(
+            "subscriber limit ({MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT})"
+        )),
+        "expected hosted contract cap message, got: {msg}"
+    );
+    #[allow(clippy::wildcard_enum_match_arm)]
+    match *err {
+        RequestError::ContractError(StdContractError::Subscribe { key: err_key, .. }) => {
+            assert_eq!(
+                err_key, key,
+                "hosted contract cap error must carry the real ContractKey"
+            );
+            assert_ne!(err_key.code_hash(), &CodeHash::new([0u8; 32]));
+        }
+        ref other => panic!("expected Subscribe error, got: {other:?}"),
+    }
+}
+
+/// A single hosted user is capped at `MAX_SUBSCRIBERS_PER_CONTRACT` (256)
+/// subscriptions on one contract so one user's tabs cannot exhaust the 4096
+/// shared cap or starve another user. Removing one frees a slot.
+#[tokio::test(flavor = "current_thread")]
+async fn test_hosted_per_user_cap_enforced_without_starving_other_users() {
+    use freenet_stdlib::client_api::{ContractError as StdContractError, RequestError};
+
+    let mut executor = create_executor().await;
+    let key = store_contract(&mut executor, b"hosted_per_user_cap").await;
+    let instance_id = *key.id();
+
+    let greedy = test_user_id("hosted-greedy-user");
+    let other = test_user_id("hosted-other-user");
+
+    let mut greedy_clients = Vec::with_capacity(MAX_SUBSCRIBERS_PER_CONTRACT);
+    let mut receivers = Vec::new();
+    for _ in 0..MAX_SUBSCRIBERS_PER_CONTRACT {
+        let client_id = ClientId::next();
+        let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        executor
+            .register_contract_notifier(instance_id, client_id, tx, None, Some(greedy))
+            .expect("within per-user cap must succeed");
+        greedy_clients.push(client_id);
+        receivers.push(rx);
+    }
+
+    // 257th for the same user fails with per-user cap and real ContractKey.
+    let (tx, _rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+    let err = executor
+        .register_contract_notifier(instance_id, ClientId::next(), tx, None, Some(greedy))
+        .expect_err("257th subscription for the same hosted user must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&format!(
+            "per-user subscriber limit ({MAX_SUBSCRIBERS_PER_CONTRACT})"
+        )),
+        "expected per-user subscriber limit message, got: {msg}"
+    );
+    #[allow(clippy::wildcard_enum_match_arm)]
+    match *err {
+        RequestError::ContractError(StdContractError::Subscribe { key: err_key, .. }) => {
+            assert_eq!(
+                err_key, key,
+                "per-user cap error must carry the real ContractKey"
+            );
+            assert_ne!(err_key.code_hash(), &CodeHash::new([0u8; 32]));
+        }
+        ref other => panic!("expected Subscribe error, got: {other:?}"),
+    }
+
+    // Another user is NOT starved by greedy hitting 256.
+    let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+    executor
+        .register_contract_notifier(instance_id, ClientId::next(), tx, None, Some(other))
+        .expect("a second hosted user must still be able to subscribe");
+    receivers.push(rx);
+
+    // Unsubscribing one of greedy's clients frees a slot for greedy.
+    assert!(executor.remove_client_subscription(instance_id, greedy_clients[0]));
+    let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+    executor
+        .register_contract_notifier(instance_id, ClientId::next(), tx, None, Some(greedy))
+        .expect("removing a subscription must free a per-user slot");
+    receivers.push(rx);
+
+    // And the next one for greedy is rejected again.
+    let (tx, _rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+    assert!(
+        executor
+            .register_contract_notifier(instance_id, ClientId::next(), tx, None, Some(greedy))
+            .is_err(),
+        "greedy must be capped again after refilling the freed slot"
+    );
+}
+
+/// Non-hosted / tokenless (`user: None`) registrations remain bounded by
+/// `MAX_SUBSCRIBERS_PER_CONTRACT` (256), even when existing subscribers on the
+/// contract are hosted users.
+#[tokio::test(flavor = "current_thread")]
+async fn test_non_hosted_cap_stays_256_even_with_hosted_subscribers() {
+    let mut executor = create_executor().await;
+    let key = store_contract(&mut executor, b"hosted_vs_local_cap").await;
+    let instance_id = *key.id();
+
+    let user_a = test_user_id("hosted-local-mix-a");
+    let user_b = test_user_id("hosted-local-mix-b");
+    let mut receivers = Vec::new();
+    for _ in 0..MAX_SUBSCRIBERS_PER_CONTRACT {
+        let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        executor
+            .register_contract_notifier(instance_id, ClientId::next(), tx, None, Some(user_a))
+            .expect("hosted registration within limit");
+        receivers.push(rx);
+    }
+
+    // Tokenless (`None`) caller sees the 256 cap and is rejected.
+    let (tx, _rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+    let err = executor
+        .register_contract_notifier(instance_id, ClientId::next(), tx, None, None)
+        .expect_err("tokenless registration must still be rejected at 256");
+    assert!(
+        err.to_string().contains(&format!(
+            "subscriber limit ({MAX_SUBSCRIBERS_PER_CONTRACT})"
+        )),
+        "expected non-hosted 256 cap message, got: {err}"
+    );
+
+    // Meanwhile a second hosted user succeeds.
+    let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+    executor
+        .register_contract_notifier(instance_id, ClientId::next(), tx, None, Some(user_b))
+        .expect("hosted registration with a second user must succeed past 256");
+    receivers.push(rx);
+}
+
+/// Re-registering an already-subscribed client at the per-user cap succeeds
+/// and preserves the entry's original `user` (so re-registration cannot
+/// transfer ownership to evade the per-user cap).
+#[tokio::test(flavor = "current_thread")]
+async fn test_hosted_reregistration_succeeds_at_cap_and_preserves_user() {
+    let mut executor = create_executor().await;
+    let key = store_contract(&mut executor, b"hosted_rereg_cap").await;
+    let instance_id = *key.id();
+
+    let user_a = test_user_id("hosted-rereg-a");
+    let user_b = test_user_id("hosted-rereg-b");
+    let mut first_client = None;
+    let mut receivers = Vec::new();
+    for _ in 0..MAX_SUBSCRIBERS_PER_CONTRACT {
+        let client_id = ClientId::next();
+        if first_client.is_none() {
+            first_client = Some(client_id);
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        executor
+            .register_contract_notifier(instance_id, client_id, tx, None, Some(user_a))
+            .expect("within per-user cap");
+        receivers.push(rx);
+    }
+
+    // Refreshing an existing client's channel succeeds even at the cap.
+    let (tx_new, rx_new) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+    executor
+        .register_contract_notifier(
+            instance_id,
+            first_client.unwrap(),
+            tx_new,
+            None,
+            Some(user_b),
+        )
+        .expect("channel refresh for existing client must succeed at cap");
+    receivers.push(rx_new);
+
+    // Ownership was preserved as `user_a`, so `user_a` is still at 256.
+    let (tx_extra, _rx_extra) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+    assert!(
+        executor
+            .register_contract_notifier(instance_id, ClientId::next(), tx_extra, None, Some(user_a))
+            .is_err(),
+        "re-registering an existing client must not transfer its user slot away from user_a"
+    );
+}
+
+/// Fan-out warning threshold stays 50 for local subscribers, rises to 1024
+/// when hosted subscribers are present, and applies to both standalone and
+/// shared-storage fan-out arms.
+#[cfg(feature = "trace")]
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn test_hosted_fanout_warning_threshold_standalone_and_shared() {
+    use crate::contract::executor::{
+        FANOUT_WARNING_THRESHOLD, HIGH_FANOUT_LOG, HOSTED_FANOUT_WARNING_THRESHOLD,
+    };
+
+    // --- 1. Standalone arm: 100 hosted subscribers must NOT warn (>50, <=1024) ---
+    {
+        let mut executor = create_executor().await;
+        let contract = test_contract(b"hosted_fanout_100_local_arm");
+        let key = contract.key();
+        let instance_id = *key.id();
+        let user = test_user_id("fanout-standalone-100");
+        let mut receivers = Vec::new();
+        for _ in 0..100 {
+            let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+            executor
+                .register_contract_notifier(instance_id, ClientId::next(), tx, None, Some(user))
+                .expect("register hosted subscriber");
+            receivers.push(rx);
+        }
+
+        HIGH_FANOUT_LOG.reset();
+        let (messages, guard) = install_log_capture();
+        executor
+            .upsert_contract_state(
+                key,
+                either::Either::Left(WrappedState::new(vec![1, 2, 3])),
+                RelatedContracts::default(),
+                Some(contract),
+            )
+            .await
+            .expect("upsert");
+        drop(guard);
+        let logs = messages.lock().unwrap();
+        assert!(
+            !logs
+                .iter()
+                .any(|l| l.starts_with("WARN") && l.contains("High subscriber count")),
+            "100 hosted subscribers (<= {HOSTED_FANOUT_WARNING_THRESHOLD}) must not trigger fan-out WARN; got: {logs:?}"
+        );
+    }
+
+    // --- 2. Standalone arm: 1025 hosted subscribers MUST warn (>1024) ---
+    {
+        let mut executor = create_executor().await;
+        let contract = test_contract(b"hosted_fanout_1025_local_arm");
+        let key = contract.key();
+        let instance_id = *key.id();
+        let mut receivers = Vec::new();
+        let count = HOSTED_FANOUT_WARNING_THRESHOLD + 1;
+        for i in 0..count {
+            let user = test_user_id(&format!(
+                "fanout-standalone-u{}",
+                i / MAX_SUBSCRIBERS_PER_CONTRACT
+            ));
+            let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+            executor
+                .register_contract_notifier(instance_id, ClientId::next(), tx, None, Some(user))
+                .expect("register hosted subscriber");
+            receivers.push(rx);
+        }
+
+        HIGH_FANOUT_LOG.reset();
+        let (messages, guard) = install_log_capture();
+        executor
+            .upsert_contract_state(
+                key,
+                either::Either::Left(WrappedState::new(vec![4, 5, 6])),
+                RelatedContracts::default(),
+                Some(contract),
+            )
+            .await
+            .expect("upsert");
+        drop(guard);
+        let logs = messages.lock().unwrap();
+        assert!(
+            logs.iter()
+                .any(|l| l.starts_with("WARN") && l.contains("High subscriber count")),
+            "{count} hosted subscribers (> {HOSTED_FANOUT_WARNING_THRESHOLD}) must emit fan-out WARN; got: {logs:?}"
+        );
+    }
+
+    // --- 3. Shared arm: 100 hosted subscribers must NOT warn, 1025 MUST warn, 51 local MUST warn ---
+    {
+        let mut executor = create_executor().await;
+        let shared_notifications = std::sync::Arc::new(dashmap::DashMap::new());
+        let shared_summaries = std::sync::Arc::new(dashmap::DashMap::new());
+        executor.set_shared_notifications(
+            shared_notifications.clone(),
+            shared_summaries.clone(),
+            std::sync::Arc::new(dashmap::DashMap::new()),
+        );
+
+        let contract = test_contract(b"hosted_fanout_shared_arm");
+        let key = contract.key();
+        let instance_id = *key.id();
+        let user = test_user_id("fanout-shared-100");
+        let mut receivers = Vec::new();
+        let mut subs = Vec::new();
+        for _ in 0..100 {
+            let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+            subs.push(SubscriberEntry::new(ClientId::next(), tx, Some(user)));
+            receivers.push(rx);
+        }
+        subs.sort_by_key(|e| e.client_id);
+        shared_notifications.insert(instance_id, subs);
+
+        HIGH_FANOUT_LOG.reset();
+        let (messages, guard) = install_log_capture();
+        executor
+            .upsert_contract_state(
+                key,
+                either::Either::Left(WrappedState::new(vec![7, 8, 9])),
+                RelatedContracts::default(),
+                Some(contract),
+            )
+            .await
+            .expect("upsert shared 100");
+        drop(guard);
+        let logs = messages.lock().unwrap();
+        assert!(
+            !logs
+                .iter()
+                .any(|l| l.starts_with("WARN") && l.contains("High subscriber count")),
+            "shared arm: 100 hosted subscribers must not warn; got: {logs:?}"
+        );
+
+        // Now push above HOSTED_FANOUT_WARNING_THRESHOLD (1025)
+        let extra = HOSTED_FANOUT_WARNING_THRESHOLD + 1 - 100;
+        {
+            let mut entry = shared_notifications.get_mut(&instance_id).unwrap();
+            for i in 0..extra {
+                let u = test_user_id(&format!("fanout-shared-extra-{}", i / 200));
+                let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+                entry.push(SubscriberEntry::new(ClientId::next(), tx, Some(u)));
+                receivers.push(rx);
+            }
+            entry.sort_by_key(|e| e.client_id);
+        }
+        HIGH_FANOUT_LOG.reset();
+        let (messages, guard) = install_log_capture();
+        executor
+            .upsert_contract_state(
+                key,
+                either::Either::Left(WrappedState::new(vec![9, 9, 9])),
+                RelatedContracts::default(),
+                None,
+            )
+            .await
+            .expect("upsert shared 1025");
+        drop(guard);
+        let logs = messages.lock().unwrap();
+        assert!(
+            logs.iter()
+                .any(|l| l.starts_with("WARN") && l.contains("High subscriber count")),
+            "shared arm: 1025 hosted subscribers must warn; got: {logs:?}"
+        );
+
+        // Local subscribers still warn above FANOUT_WARNING_THRESHOLD (51)
+        let mut local_subs = Vec::new();
+        let mut local_rxs = Vec::new();
+        for _ in 0..=FANOUT_WARNING_THRESHOLD {
+            let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+            local_subs.push(SubscriberEntry::new(ClientId::next(), tx, None));
+            local_rxs.push(rx);
+        }
+        local_subs.sort_by_key(|e| e.client_id);
+        shared_notifications.insert(instance_id, local_subs);
+        HIGH_FANOUT_LOG.reset();
+        let (messages, guard) = install_log_capture();
+        executor
+            .upsert_contract_state(
+                key,
+                either::Either::Left(WrappedState::new(vec![10, 10, 10])),
+                RelatedContracts::default(),
+                None,
+            )
+            .await
+            .expect("upsert shared 51 local");
+        drop(guard);
+        let logs = messages.lock().unwrap();
+        assert!(
+            logs.iter()
+                .any(|l| l.starts_with("WARN") && l.contains("High subscriber count")),
+            "shared arm: 51 local subscribers must still warn; got: {logs:?}"
+        );
     }
 }

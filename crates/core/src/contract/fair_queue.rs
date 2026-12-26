@@ -1858,6 +1858,7 @@ mod tests {
                     client_id: crate::client_events::ClientId::next(),
                     summary: None,
                     subscriber_listener: mpsc::channel(64).0,
+                    user: None,
                 },
             ),
             // Same per-key queue as the registration it undoes (#6685).

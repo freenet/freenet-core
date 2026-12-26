@@ -310,6 +310,7 @@ async fn local_put_notifies_subscribed_delegates() -> Result<(), Box<dyn std::er
             },
             ClientId::FIRST,
             None,
+            None,
         )
         .await
         .map_err(|e| format!("local PUT failed: {e}"))?;
@@ -426,6 +427,7 @@ async fn put(
                 blocking_subscribe: false,
             },
             ClientId::FIRST,
+            None,
             None,
         )
         .await
@@ -550,6 +552,7 @@ async fn failed_ws_notification_neither_fails_the_put_nor_stops_the_other_legs()
         ClientId::FIRST,
         ws_tx,
         Some(StateSummary::from(b"cached summary".to_vec())),
+        None,
     )
     .map_err(|e| format!("register notifier: {e}"))?;
 
@@ -723,6 +726,7 @@ async fn related_contract_install_does_not_fan_out_the_get_path_already_did()
             },
             ClientId::FIRST,
             None,
+            None,
         )
         .await
         .map_err(|e| format!("target PUT failed: {e}"))?;
@@ -758,6 +762,7 @@ async fn related_contract_install_does_not_fan_out_the_get_path_already_did()
                 data: UpdateData::Delta(StateDelta::from(b"trigger".to_vec())),
             },
             ClientId::FIRST,
+            None,
             None,
         )
         .await

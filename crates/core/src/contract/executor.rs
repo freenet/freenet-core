@@ -67,7 +67,23 @@ pub(crate) const DELEGATE_NOTIFICATION_CHANNEL_SIZE: usize = 1000;
 
 /// Maximum number of subscriber clients per contract.
 /// Prevents unbounded WASM amplification and memory growth from notification fan-out.
+///
+/// On a hosted node this is what one user may hold; the contract as a whole is
+/// bounded by [`MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT`].
 pub(crate) const MAX_SUBSCRIBERS_PER_CONTRACT: usize = 256;
+
+/// Maximum number of subscriber clients, over all users, that may subscribe to
+/// a single contract on a hosted node.
+///
+/// Every visitor of a hosted node subscribes to the same popular contracts
+/// (such as River rooms or hosted webapps), so the ordinary 256 cap caps
+/// concurrent visitors on those contracts. Matches
+/// `MAX_HOSTED_APPS_PER_DELEGATE` and the hosted permission-socket cap (4096).
+///
+/// Each hosted user is still bounded to [`MAX_SUBSCRIBERS_PER_CONTRACT`] (256)
+/// subscriptions on any single contract, and WASM delta computations per
+/// fan-out remain capped at [`MAX_DELTA_COMPUTATIONS_PER_FANOUT`] (32).
+pub(crate) const MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT: usize = 4096;
 
 /// Maximum total subscriptions a single client may hold across all contracts.
 /// Prevents a single client from spreading thin across many contracts to exhaust resources.
@@ -113,6 +129,25 @@ pub(crate) const MAX_DELTA_COMPUTATIONS_PER_FANOUT: usize = 32;
 /// This is below `MAX_SUBSCRIBERS_PER_CONTRACT` to provide early visibility into
 /// contracts with high fan-out before they hit the hard cap.
 pub(crate) const FANOUT_WARNING_THRESHOLD: usize = 50;
+
+/// Subscriber count above which a warning is logged during notification fan-out
+/// on a hosted node. Below `MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT` to provide
+/// early visibility before hitting the hosted hard cap without warning at
+/// ordinary hosted visitor counts.
+pub(crate) const HOSTED_FANOUT_WARNING_THRESHOLD: usize = 1024;
+
+/// Rate-limit subscriber cap refusal and high-fanout warning logs so retries at
+/// capacity or frequent updates on a popular contract stay visible without
+/// flooding logs. One limiter per reason so a common line does not hide a rare
+/// one.
+pub(in crate::contract::executor) static CONTRACT_CAP_LOG: crate::util::log_limiter::LogLimiter =
+    crate::util::log_limiter::LogLimiter::once_a_minute();
+pub(in crate::contract::executor) static USER_CONTRACT_CAP_LOG:
+    crate::util::log_limiter::LogLimiter = crate::util::log_limiter::LogLimiter::once_a_minute();
+pub(in crate::contract::executor) static CLIENT_CAP_LOG: crate::util::log_limiter::LogLimiter =
+    crate::util::log_limiter::LogLimiter::once_a_minute();
+pub(in crate::contract::executor) static HIGH_FANOUT_LOG: crate::util::log_limiter::LogLimiter =
+    crate::util::log_limiter::LogLimiter::once_a_minute();
 
 /// Maximum delegate creation chain depth (A creates B creates C...).
 /// Prevents recursive fork-bomb attacks via delegate spawning.
@@ -1165,6 +1200,7 @@ pub(crate) trait ContractExecutor: Send + 'static {
         cli_id: ClientId,
         notification_ch: tokio::sync::mpsc::Sender<HostResult>,
         summary: Option<StateSummary<'_>>,
+        user: Option<crate::wasm_runtime::UserId>,
     ) -> Result<(), Box<RequestError>>;
 
     /// Execute a delegate request.
@@ -1581,9 +1617,33 @@ impl StoredStateVerified {
 pub(crate) type SharedStoredStateVerified = Arc<std::sync::Mutex<StoredStateVerified>>;
 
 // Type alias for shared notification storage (used by RuntimePool).
+/// One subscribed client's notification channel and (in hosted mode) user owner.
+#[derive(Clone)]
+pub(crate) struct SubscriberEntry {
+    pub(crate) client_id: ClientId,
+    pub(crate) sender: mpsc::Sender<HostResult>,
+    /// Hosted-mode user that owns this subscription, if any.
+    /// `Some` only when a hosted connection presented a user token; `None`
+    /// outside hosted mode or for tokenless connections.
+    pub(crate) user: Option<crate::wasm_runtime::UserId>,
+}
+
+impl SubscriberEntry {
+    pub(crate) fn new(
+        client_id: ClientId,
+        sender: mpsc::Sender<HostResult>,
+        user: Option<crate::wasm_runtime::UserId>,
+    ) -> Self {
+        Self {
+            client_id,
+            sender,
+            user,
+        }
+    }
+}
+
 // Uses DashMap for fine-grained per-key locking instead of a global RwLock.
-type SharedNotifications =
-    Arc<dashmap::DashMap<ContractInstanceId, Vec<(ClientId, mpsc::Sender<HostResult>)>>>;
+type SharedNotifications = Arc<dashmap::DashMap<ContractInstanceId, Vec<SubscriberEntry>>>;
 
 // Type alias for shared subscriber summaries (used by RuntimePool).
 type SharedSummaries =
@@ -2089,7 +2149,7 @@ pub struct Executor<R = Runtime, S: StateStorage = Storage> {
     pub state_store: StateStore<S>,
     /// Notification channels for any clients subscribed to updates for a given contract.
     /// Used when executor is standalone (not in a pool).
-    update_notifications: HashMap<ContractInstanceId, Vec<(ClientId, mpsc::Sender<HostResult>)>>,
+    update_notifications: HashMap<ContractInstanceId, Vec<SubscriberEntry>>,
     /// Per-client subscription counts for O(1) limit enforcement (standalone executor).
     client_subscription_counts: HashMap<ClientId, usize>,
     /// Summaries of the state of all clients subscribed to a given contract.
@@ -2424,10 +2484,10 @@ where
     pub fn get_subscription_info(&self) -> Vec<crate::message::SubscriptionInfo> {
         let mut subscriptions = Vec::new();
         for (instance_id, client_list) in &self.update_notifications {
-            for (client_id, _channel) in client_list {
+            for entry in client_list {
                 subscriptions.push(crate::message::SubscriptionInfo {
                     instance_id: *instance_id,
-                    client_id: *client_id,
+                    client_id: entry.client_id,
                     last_update: None,
                 });
             }

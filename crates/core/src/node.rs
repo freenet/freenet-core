@@ -6977,7 +6977,12 @@ pub(crate) async fn serve_local_clients(
         let res = match *request {
             ClientRequest::ContractOp(op) => {
                 executor
-                    .contract_requests(op, id, notification_channel)
+                    .contract_requests(
+                        op,
+                        id,
+                        notification_channel,
+                        user_context.as_ref().map(|u| *u.user_id()),
+                    )
                     .await
             }
             ClientRequest::DelegateOp(op) => {

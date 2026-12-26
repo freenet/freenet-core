@@ -1711,6 +1711,9 @@ pub(crate) enum ContractHandlerEvent {
         client_id: ClientId,
         summary: Option<StateSummary<'static>>,
         subscriber_listener: mpsc::Sender<HostResult>,
+        /// Hosted-mode user that owns this subscription (`None` outside hosted
+        /// mode or for tokenless connections).
+        user: Option<crate::wasm_runtime::UserId>,
     },
     RegisterSubscriberListenerResponse {
         /// `Ok(())` when the subscriber notifier was registered, `Err` when
@@ -1940,6 +1943,7 @@ impl std::fmt::Debug for ContractHandlerEvent {
                 client_id,
                 summary,
                 subscriber_listener,
+                user,
             } => f
                 .debug_struct("RegisterSubscriberListener")
                 .field("key", key)
@@ -1949,6 +1953,7 @@ impl std::fmt::Debug for ContractHandlerEvent {
                     &OptBytesPreview(summary.as_ref().map(|s| s.as_ref())),
                 )
                 .field("subscriber_listener", subscriber_listener)
+                .field("user", user)
                 .finish(),
             Self::UnregisterSubscriberListener { key, client_id } => f
                 .debug_struct("UnregisterSubscriberListener")

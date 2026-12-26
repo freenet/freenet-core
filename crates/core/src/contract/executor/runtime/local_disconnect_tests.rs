@@ -106,7 +106,7 @@ fn assert_only_subscriber(
     let channels: HashMap<_, HashSet<_>> = executor
         .update_notifications
         .iter()
-        .map(|(id, subs)| (*id, subs.iter().map(|(client, _)| *client).collect()))
+        .map(|(id, subs)| (*id, subs.iter().map(|sub| sub.client_id).collect()))
         .collect();
     let summaries: HashMap<_, HashSet<_>> = executor
         .subscriber_summaries

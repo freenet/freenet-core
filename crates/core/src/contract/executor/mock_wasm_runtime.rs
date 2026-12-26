@@ -1511,8 +1511,9 @@ impl ContractExecutor for Executor<MockWasmRuntime, MockStateStorage> {
         cli_id: ClientId,
         notification_ch: tokio::sync::mpsc::Sender<HostResult>,
         summary: Option<StateSummary<'_>>,
+        user: Option<crate::wasm_runtime::UserId>,
     ) -> Result<(), Box<RequestError>> {
-        self.bridged_register_contract_notifier(instance_id, cli_id, notification_ch, summary)
+        self.bridged_register_contract_notifier(instance_id, cli_id, notification_ch, summary, user)
     }
 
     fn remove_client(&mut self, client_id: ClientId) {

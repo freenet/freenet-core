@@ -8310,6 +8310,7 @@ where
             client_id,
             summary,
             subscriber_listener,
+            user,
         } => {
             // #4681: surface a registration failure to the client instead of
             // returning a success response that client_events.rs would convert
@@ -8320,6 +8321,7 @@ where
                 client_id,
                 subscriber_listener,
                 summary,
+                user,
             );
             if let Err(err) = &result {
                 tracing::warn!(
@@ -11235,6 +11237,7 @@ mod tests {
                 client_id: crate::client_events::ClientId::next(),
                 summary: None,
                 subscriber_listener: tokio::sync::mpsc::channel(64).0,
+                user: None,
             },
         )
         .await;
@@ -13458,6 +13461,7 @@ mod hol_4391_tests {
                     crate::client_events::ClientId::next(),
                     tx,
                     None,
+                    None,
                 )
                 .expect("registration within limit should succeed");
         }
@@ -13470,6 +13474,7 @@ mod hol_4391_tests {
             client_id: crate::client_events::ClientId::next(),
             summary: None,
             subscriber_listener: tx,
+            user: None,
         };
         let send_fut = send_halve.send_to_handler(event);
         let recv_fut = async {

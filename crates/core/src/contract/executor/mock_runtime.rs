@@ -758,6 +758,7 @@ where
         _cli_id: ClientId,
         _notification_ch: tokio::sync::mpsc::Sender<HostResult>,
         _summary: Option<StateSummary<'_>>,
+        _user: Option<crate::wasm_runtime::UserId>,
     ) -> Result<(), Box<RequestError>> {
         Ok(())
     }

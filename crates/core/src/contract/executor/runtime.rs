@@ -238,8 +238,7 @@ use tokio::sync::Semaphore;
 // Type alias for shared notification storage.
 // Uses DashMap for fine-grained per-key locking: concurrent reads to different
 // contracts proceed in parallel, and writes only block the affected shard.
-type SharedNotifications =
-    Arc<DashMap<ContractInstanceId, Vec<(ClientId, tokio::sync::mpsc::Sender<HostResult>)>>>;
+type SharedNotifications = Arc<DashMap<ContractInstanceId, Vec<super::SubscriberEntry>>>;
 
 // Type alias for shared subscriber summaries.
 type SharedSummaries =
@@ -348,8 +347,9 @@ impl ContractExecutor for Executor<Runtime> {
         cli_id: ClientId,
         notification_ch: tokio::sync::mpsc::Sender<HostResult>,
         summary: Option<StateSummary<'_>>,
+        user: Option<crate::wasm_runtime::UserId>,
     ) -> Result<(), Box<RequestError>> {
-        self.bridged_register_contract_notifier(instance_id, cli_id, notification_ch, summary)
+        self.bridged_register_contract_notifier(instance_id, cli_id, notification_ch, summary, user)
     }
 
     fn remove_client(&mut self, client_id: ClientId) {
@@ -717,6 +717,7 @@ impl Executor<Runtime> {
                 },
                 cli_id,
                 None,
+                None,
             )
             .await
         {
@@ -734,7 +735,7 @@ impl Executor<Runtime> {
         updates: Option<mpsc::Sender<Result<HostResponse, WsClientError>>>,
     ) -> Response {
         match req {
-            ClientRequest::ContractOp(op) => self.contract_requests(op, id, updates).await,
+            ClientRequest::ContractOp(op) => self.contract_requests(op, id, updates, None).await,
             // Always single-user (`user_context = None`), so secrets stay
             // `SecretScope::Local`. This entry point is not told which
             // connection a request came from, so it treats every request as
@@ -779,6 +780,7 @@ impl Executor<Runtime> {
         req: ContractRequest<'_>,
         cli_id: ClientId,
         updates: Option<mpsc::Sender<Result<HostResponse, WsClientError>>>,
+        user: Option<crate::wasm_runtime::UserId>,
     ) -> Response {
         tracing::debug!(
             client = %cli_id,
@@ -877,7 +879,7 @@ impl Executor<Runtime> {
                 let updates = updates.ok_or_else(|| {
                     ExecutorError::other(anyhow::anyhow!("missing update channel"))
                 })?;
-                self.register_contract_notifier(instance_id, cli_id, updates, summary)?;
+                self.register_contract_notifier(instance_id, cli_id, updates, summary, user)?;
 
                 // Look up the full key for storage operations
                 let full_key = self.lookup_key(&instance_id).ok_or_else(|| {

@@ -1574,6 +1574,7 @@ where
         cli_id: ClientId,
         notification_ch: tokio::sync::mpsc::Sender<HostResult>,
         summary: Option<StateSummary<'_>>,
+        user: Option<crate::wasm_runtime::UserId>,
     ) -> Result<(), Box<RequestError>> {
         // Check if already registered (immutable borrow)
         let already_registered = self
@@ -1581,9 +1582,9 @@ where
             .get(&instance_id)
             .and_then(|channels| {
                 channels
-                    .binary_search_by_key(&&cli_id, |(p, _)| p)
+                    .binary_search_by_key(&cli_id, |entry| entry.client_id)
                     .ok()
-                    .map(|i| (i, channels[i].1.same_channel(&notification_ch)))
+                    .map(|i| (i, channels[i].sender.same_channel(&notification_ch)))
             });
 
         if let Some((idx, same_channel)) = already_registered {
@@ -1604,29 +1605,66 @@ where
                 // The pool twin works through `Arc<DashMap>`, where that
                 // guarantee does not hold. Do NOT copy this shape there.
                 if let Some(channels) = self.update_notifications.get_mut(&instance_id) {
-                    channels[idx] = (cli_id, notification_ch);
+                    channels[idx].sender = notification_ch;
                 }
             }
         } else {
-            // New subscriber: enforce per-contract limit
-            let contract_sub_count = self
+            // New subscriber: enforce per-contract limit. Hosted registrations
+            // (which carry a per-user token) share a higher ceiling so popular
+            // hosted contracts can serve concurrent visitors; non-hosted
+            // callers stay bounded by `MAX_SUBSCRIBERS_PER_CONTRACT`.
+            let contract_limit = if user.is_some() {
+                super::MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT
+            } else {
+                super::MAX_SUBSCRIBERS_PER_CONTRACT
+            };
+            let (contract_sub_count, user_sub_count) = self
                 .update_notifications
                 .get(&instance_id)
-                .map_or(0, |ch| ch.len());
-            if contract_sub_count >= super::MAX_SUBSCRIBERS_PER_CONTRACT {
-                tracing::warn!(
-                    client = %cli_id,
-                    contract = %instance_id,
-                    limit = super::MAX_SUBSCRIBERS_PER_CONTRACT,
-                    "Subscriber limit reached for contract, rejecting registration"
-                );
+                .map_or((0, 0), |ch| {
+                    let user_count =
+                        user.map_or(0, |uid| ch.iter().filter(|e| e.user == Some(uid)).count());
+                    (ch.len(), user_count)
+                });
+            if contract_sub_count >= contract_limit {
+                if let Some(suppressed) = super::CONTRACT_CAP_LOG.permit() {
+                    tracing::warn!(
+                        client = %cli_id,
+                        contract = %instance_id,
+                        limit = contract_limit,
+                        suppressed,
+                        "Subscriber limit reached for contract, rejecting registration                          (logged at most once a minute)"
+                    );
+                }
+                let key = self
+                    .bridged_lookup_key(&instance_id)
+                    .unwrap_or_else(|| synthetic_key(instance_id));
+                return Err(subscriber_limit_error(
+                    key,
+                    &format!("subscriber limit ({contract_limit}) reached for contract"),
+                ));
+            }
+
+            // The hosted contract cap is shared across all visitors, so bound
+            // each hosted user to what an ordinary node allows so one user's
+            // tabs cannot exhaust the shared cap.
+            if user.is_some() && user_sub_count >= super::MAX_SUBSCRIBERS_PER_CONTRACT {
+                if let Some(suppressed) = super::USER_CONTRACT_CAP_LOG.permit() {
+                    tracing::warn!(
+                        client = %cli_id,
+                        contract = %instance_id,
+                        limit = super::MAX_SUBSCRIBERS_PER_CONTRACT,
+                        suppressed,
+                        "Per-user subscriber limit reached for contract, rejecting registration                          (logged at most once a minute)"
+                    );
+                }
                 let key = self
                     .bridged_lookup_key(&instance_id)
                     .unwrap_or_else(|| synthetic_key(instance_id));
                 return Err(subscriber_limit_error(
                     key,
                     &format!(
-                        "subscriber limit ({}) reached for contract",
+                        "per-user subscriber limit ({}) reached for contract",
                         super::MAX_SUBSCRIBERS_PER_CONTRACT
                     ),
                 ));
@@ -1639,13 +1677,16 @@ where
                 .copied()
                 .unwrap_or(0);
             if client_sub_count >= super::MAX_SUBSCRIPTIONS_PER_CLIENT {
-                tracing::warn!(
-                    client = %cli_id,
-                    contract = %instance_id,
-                    limit = super::MAX_SUBSCRIPTIONS_PER_CLIENT,
-                    current = client_sub_count,
-                    "Per-client subscription limit reached, rejecting registration"
-                );
+                if let Some(suppressed) = super::CLIENT_CAP_LOG.permit() {
+                    tracing::warn!(
+                        client = %cli_id,
+                        contract = %instance_id,
+                        limit = super::MAX_SUBSCRIPTIONS_PER_CLIENT,
+                        current = client_sub_count,
+                        suppressed,
+                        "Per-client subscription limit reached, rejecting registration                          (logged at most once a minute)"
+                    );
+                }
                 let key = self
                     .bridged_lookup_key(&instance_id)
                     .unwrap_or_else(|| synthetic_key(instance_id));
@@ -1660,8 +1701,11 @@ where
 
             // Insert in sorted order for efficient lookup (matches pool path)
             let channels = self.update_notifications.entry(instance_id).or_default();
-            let insert_pos = channels.partition_point(|(id, _)| id < &cli_id);
-            channels.insert(insert_pos, (cli_id, notification_ch));
+            let insert_pos = channels.partition_point(|entry| entry.client_id < cli_id);
+            channels.insert(
+                insert_pos,
+                super::SubscriberEntry::new(cli_id, notification_ch, user),
+            );
             *self.client_subscription_counts.entry(cli_id).or_insert(0) += 1;
         }
 
@@ -1701,7 +1745,7 @@ where
     ) -> bool {
         let mut removed = false;
         if let Some(channels) = self.update_notifications.get_mut(&instance_id) {
-            if let Ok(i) = channels.binary_search_by_key(&&cli_id, |(id, _)| id) {
+            if let Ok(i) = channels.binary_search_by_key(&cli_id, |entry| entry.client_id) {
                 channels.remove(i);
                 removed = true;
             }
@@ -3523,10 +3567,9 @@ where
             // a pure READ. Collapsing first and re-deriving the distinction from
             // a `remove_if` would take a shard WRITE lock on every committed
             // update for every contract with no local subscriber.
-            let notifiers_snapshot: Option<Vec<(ClientId, mpsc::Sender<HostResult>)>> =
-                shared_notifications
-                    .get(&instance_id)
-                    .map(|notifiers| notifiers.value().clone());
+            let notifiers_snapshot: Option<Vec<super::SubscriberEntry>> = shared_notifications
+                .get(&instance_id)
+                .map(|notifiers| notifiers.value().clone());
 
             // #4681, re-scoped by #5040: an empty snapshot is TWO distinct
             // states, and only one of them is an anomaly.
@@ -3639,13 +3682,7 @@ where
                     .get(&instance_id)
                     .map_or_else(HashMap::new, |s| s.value().clone());
 
-            if notifiers_snapshot.len() > super::FANOUT_WARNING_THRESHOLD {
-                tracing::warn!(
-                    contract = %key,
-                    subscriber_count = notifiers_snapshot.len(),
-                    "High subscriber count for notification fan-out"
-                );
-            }
+            maybe_warn_high_fanout(&key, &notifiers_snapshot);
 
             let mut failures = Vec::with_capacity(32);
             // Clients whose cached summary must be invalidated to `None` so
@@ -3656,7 +3693,9 @@ where
             // Pre-allocate full state once for subscribers that don't get deltas
             let full_state = State::from(new_state.as_ref()).into_owned();
 
-            for (peer_key, notifier) in &notifiers_snapshot {
+            for entry in &notifiers_snapshot {
+                let peer_key = &entry.client_id;
+                let notifier = &entry.sender;
                 let peer_summary = summaries_snapshot.get(peer_key).and_then(|s| s.as_ref());
 
                 let update = match peer_summary {
@@ -3776,7 +3815,7 @@ where
 
             if !failures.is_empty() {
                 if let Some(mut notifiers) = shared_notifications.get_mut(&instance_id) {
-                    notifiers.retain(|(c, _)| !failures.contains(c));
+                    notifiers.retain(|entry| !failures.contains(&entry.client_id));
                 }
                 if let Some(mut contract_summaries) = shared_summaries.get_mut(&instance_id) {
                     for failed_client in &failures {
@@ -3839,13 +3878,7 @@ where
             // below) is routed to the `else` WARN, not silently skipped.
             let summaries = self.subscriber_summaries.get_mut(&instance_id).unwrap();
 
-            if notifiers.len() > super::FANOUT_WARNING_THRESHOLD {
-                tracing::warn!(
-                    contract = %key,
-                    subscriber_count = notifiers.len(),
-                    "High subscriber count for notification fan-out"
-                );
-            }
+            maybe_warn_high_fanout(&key, notifiers);
 
             let mut failures = Vec::with_capacity(32);
             // See the shared arm: clients whose notification a full channel
@@ -3857,7 +3890,9 @@ where
             // Pre-allocate full state once for subscribers that don't get deltas
             let full_state = State::from(new_state.as_ref()).into_owned();
 
-            for (peer_key, notifier) in notifiers.iter() {
+            for entry in notifiers.iter() {
+                let peer_key = &entry.client_id;
+                let notifier = &entry.sender;
                 let peer_summary = summaries.get_mut(peer_key).unwrap();
                 let update = match peer_summary {
                     Some(summary)
@@ -3954,7 +3989,7 @@ where
             }
 
             if !failures.is_empty() {
-                notifiers.retain(|(c, _)| !failures.contains(c));
+                notifiers.retain(|entry| !failures.contains(&entry.client_id));
                 // Prune the dead clients' summaries too, mirroring the shared
                 // arm. Without this the local path leaked one summary per lost
                 // subscriber until that client's `remove_client` ran (#5040
@@ -4658,6 +4693,31 @@ mod contract_exec_counter_pins {
                 "recorder {i} must bind to its OWN get_state_delta call — another \
                  recorder ({next_recorder}) intervenes before the next call \
                  ({next_delta}), so one arm is counting the other arm's work"
+            );
+        }
+    }
+}
+
+/// Rate-limited warning when notification fan-out exceeds the applicable
+/// threshold (`HOSTED_FANOUT_WARNING_THRESHOLD` when any hosted subscriber is
+/// present, `FANOUT_WARNING_THRESHOLD` otherwise).
+fn maybe_warn_high_fanout(key: &ContractKey, notifiers: &[super::SubscriberEntry]) {
+    if notifiers.len() <= super::FANOUT_WARNING_THRESHOLD {
+        return;
+    }
+    let threshold = if notifiers.iter().any(|e| e.user.is_some()) {
+        super::HOSTED_FANOUT_WARNING_THRESHOLD
+    } else {
+        super::FANOUT_WARNING_THRESHOLD
+    };
+    if notifiers.len() > threshold {
+        if let Some(suppressed) = super::HIGH_FANOUT_LOG.permit() {
+            tracing::warn!(
+                contract = %key,
+                subscriber_count = notifiers.len(),
+                threshold,
+                suppressed,
+                "High subscriber count for notification fan-out (logged at most once a minute)"
             );
         }
     }
