@@ -1199,6 +1199,10 @@ pub(super) fn service_doctor(system: bool) -> Result<()> {
     //    abort on).
     println!("  - Stopping the managed service...");
     if let Err(e) = super::stop_service(system) {
+        if app_only {
+            // Starting would find the app still running and call that a restart.
+            return Err(e);
+        }
         println!("    (stop reported: {e} — continuing; the service may already be down)");
     }
 

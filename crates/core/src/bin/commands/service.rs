@@ -726,7 +726,7 @@ pub(crate) use linux::{
 use linux::{host_unit_memory_max, unit_memory_max};
 
 #[cfg(target_os = "macos")]
-pub(crate) use cli_symlinks::remove_installed_cli_symlinks;
+pub(crate) use cli_symlinks::{is_app_cli_link, remove_installed_cli_symlinks};
 #[cfg(target_os = "macos")]
 pub use macos::generate_wrapper_script;
 #[cfg(target_os = "macos")]

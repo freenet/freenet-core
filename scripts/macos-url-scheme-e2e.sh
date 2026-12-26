@@ -604,8 +604,10 @@ kill -0 "$by_hand" || fail "uninstall killed a node it did not start"
 kill "$by_hand"
 wait "$by_hand" || true
 # With its own port `stop` leaves it alone, so only the check just before
-# deleting protects the directories it shares.
-DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" FREENET_TELEMETRY_ENABLED=false \
+# deleting protects the directories it shares. It gets a copy of the config, as
+# a node saves the port it is given and the app would then use it too.
+cp -R "$OUT/config" "$OUT/own-port-config"
+DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/own-port-config" FREENET_TELEMETRY_ENABLED=false \
     "$BIN" network --ws-api-port 7611 > "$OUT/own-port.log" 2>&1 &
 by_hand=$!
 wait_for 120 curl -fsS --max-time 5 -o /dev/null http://127.0.0.1:7611/ \
@@ -643,8 +645,8 @@ echo "ok - uninstall.sh ends the app"
 
 # 6h. The script and the old install.sh agent, whose node is still shutting down
 # when bootout returns.
-"$BIN" service install || fail "service install failed"
-"$BIN" service start || fail "service start failed"
+DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" "$BIN" service install || fail "service install failed"
+DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" "$BIN" service start || fail "service start failed"
 wait_for 120 node_answers || fail "the install.sh agent did not start its node"
 sh "$REPO/scripts/uninstall.sh" --keep-data || fail "uninstall.sh failed on the install.sh agent"
 if node_answers; then fail "uninstall.sh left the install.sh agent's node running"; fi

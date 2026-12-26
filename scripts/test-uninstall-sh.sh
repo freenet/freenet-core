@@ -532,12 +532,20 @@ rm -rf "$hint_tmp"
 # real names. `pgrep` is filtered to processes under this case's directory: this
 # suite must never signal a real Freenet on the machine running it.
 mac=$(mktemp -d)
-mkdir -p "$mac/stubs" "$mac/elsewhere"
+mkdir -p "$mac/stubs" "$mac/fast" "$mac/elsewhere"
 cat > "$mac/stubs/uname" <<'STUB'
 #!/bin/sh
 echo Darwin
 STUB
+# For cases that wait out a time limit, with mac_fast="$mac/fast:".
+mac_fast=""
+cat > "$mac/fast/sleep" <<STUB
+#!/bin/sh
+exec "$(command -v sleep)" 0.05
+STUB
+chmod +x "$mac/fast/sleep"
 # One loaded agent if $mac/agent.pid exists: org.freenet.node, running that pid.
+# It never unloads if $mac/agent-stuck exists. $mac/owned is another job's pid.
 # Like the real one, bootout returns before the job has stopped.
 cat > "$mac/stubs/launchctl" <<STUB
 #!/bin/sh
@@ -545,8 +553,11 @@ pid=\$(cat "$mac/agent.pid" 2>/dev/null)
 case "\$*" in
     list)
         [ ! -e "$mac/list-broken" ] || exit 0
-        printf 'PID\tStatus\tLabel\n' ;;
-    print*/org.freenet.node) [ -n "\$pid" ] && kill -0 "\$pid" 2>/dev/null ;;
+        printf 'PID\tStatus\tLabel\n'
+        [ ! -e "$mac/owned" ] || printf '%s\t0\tcom.example.node\n' "\$(cat "$mac/owned")" ;;
+    print*/org.freenet.node)
+        [ ! -e "$mac/agent-stuck" ] || exit 0
+        [ -n "\$pid" ] && kill -0 "\$pid" 2>/dev/null ;;
     bootout*/org.freenet.node) kill -TERM "\$pid"; exit 36 ;;
     *) exit 113 ;;
 esac
@@ -595,7 +606,7 @@ STUB
     echo x > "$home/Library/LaunchAgents/org.freenet.Freenet.plist"
 }
 mac_uninstall() {
-    HOME="$home" PATH="$mac/stubs:$PATH" FREENET_ALLOW_ROOT=1 \
+    HOME="$home" PATH="$mac_fast$mac/stubs:$PATH" FREENET_ALLOW_ROOT=1 \
         sh "$UNINSTALL" "$@" </dev/null >"$home/out.log" 2>&1
 }
 mac_running() { PATH="$mac/stubs:$PATH" pgrep -f "$1" >/dev/null; }
@@ -672,7 +683,59 @@ STUB
     rm -f "$mac/agent.pid"
     [ "$fails" -eq "$before" ] && pass "$case_name"
 
-    case_name="macOS: an orphaned node is stopped, but not without launchd's list"
+    case_name="macOS: an agent that launchd keeps loaded is a failure"
+    before=$fails
+    new_mac_home
+    touch "$mac/agent-stuck"
+    mac_fast="$mac/fast:"
+    mac_uninstall --purge && fail "$case_name" "reported success"
+    mac_fast=""
+    rm -f "$mac/agent-stuck"
+    grep -q 'launchd did not unload' "$home/out.log" || fail "$case_name" "got: $(cat "$home/out.log")"
+    mac_data || fail "$case_name" "purged the data"
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    case_name="macOS: an app that ignores SIGTERM is killed, and then its node stopped"
+    before=$fails
+    new_mac_home
+    cat > "$app_bin" <<STUB
+#!/bin/sh
+if [ "\${1:-}" = "network" ]; then
+    trap 'exit 0' TERM
+else
+    "\$0" network &
+    echo \$! > "$mac/orphan"
+    trap : TERM
+fi
+while :; do sleep 0.2; done
+STUB
+    "$app_bin" >/dev/null 2>&1 &
+    sleep 1
+    mac_running "$app_bin network" || fail "$case_name" "the stand-in node did not start"
+    mac_fast="$mac/fast:"
+    mac_uninstall --keep-data || fail "$case_name" "exit $?: $(cat "$home/out.log")"
+    mac_fast=""
+    mac_running "$app_bin" && fail "$case_name" "still running"
+    rm -f "$mac/orphan"
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    case_name="macOS: the app that an update reopens is stopped too"
+    before=$fails
+    new_mac_home
+    cat > "$mac/elsewhere/macos-bundle-updater.sh" <<'STUB'
+#!/bin/bash
+sleep 2
+"$1" >/dev/null 2>&1 &
+STUB
+    bash "$mac/elsewhere/macos-bundle-updater.sh" "$app_bin" &
+    sleep 0.5
+    mac_uninstall --purge || fail "$case_name" "exit $?: $(cat "$home/out.log")"
+    # Had it not waited, the app would open only now.
+    sleep 3
+    mac_running "$app_bin" && fail "$case_name" "still running"
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    case_name="macOS: an orphaned node is stopped, but not if launchd runs it or may run it"
     before=$fails
     new_mac_home
     "$mac/elsewhere/freenet" network >/dev/null 2>&1 &
@@ -683,6 +746,10 @@ STUB
     mac_uninstall --keep-data && fail "$case_name" "reported success without launchd's list"
     kill -0 "$orphan_pid" 2>/dev/null || fail "$case_name" "killed a node that may be launchd's"
     rm -f "$mac/list-broken"
+    echo "$orphan_pid" > "$mac/owned"
+    mac_uninstall --keep-data && fail "$case_name" "reported success with another agent's node running"
+    kill -0 "$orphan_pid" 2>/dev/null || fail "$case_name" "killed another agent's node"
+    rm -f "$mac/owned"
     mac_uninstall --keep-data || fail "$case_name" "exit $?: $(cat "$home/out.log")"
     kill -0 "$orphan_pid" 2>/dev/null && fail "$case_name" "still running"
     rm -f "$mac/orphan"
@@ -729,6 +796,10 @@ node|/usr/local/bin/freenet local
 node|freenet --ws-api-port 7600
 node|freenet --log-level debug network
 node|/usr/local/bin/freenet --log-level debug
+node|/Users/a/freenet apps/bin/freenet network
+node|/Users/a/freenet apps/freenet
+|/Users/a/freenet apps/bin/freenet service stop
+|vi /opt/freenet
 |freenet --version
 |freenet --config-dir /x/freenet service status
 |freenet service stop

@@ -168,6 +168,12 @@ fn remove_binaries(install_dir: &Path) -> Result<Vec<PathBuf>> {
     for name in binary_names() {
         let path = install_dir.join(name);
         if path.exists() {
+            // Freenet.app's links are root's, and have their own step.
+            #[cfg(target_os = "macos")]
+            if super::service::is_app_cli_link(&path) {
+                continue;
+            }
+
             // On Windows, a running executable cannot delete itself. Skip with a hint.
             #[cfg(target_os = "windows")]
             if is_current_exe(&path) {

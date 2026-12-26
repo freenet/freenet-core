@@ -40,6 +40,8 @@ struct FakeMac {
     open_does_nothing: bool,
     /// How many more times inspecting a process fails.
     failing_polls: Cell<usize>,
+    /// Inspecting processes fails from the first SIGTERM on.
+    polls_fail_after_sigterm: bool,
     /// A process of another user.
     foreign: Option<u32>,
 }
@@ -136,6 +138,9 @@ impl OrphanReapOps for FakeMac {
     }
     fn send_sigterm(&self, pid: u32) -> bool {
         self.signals.borrow_mut().push(format!("TERM {pid}"));
+        if self.polls_fail_after_sigterm {
+            self.failing_polls.set(usize::MAX);
+        }
         let on_term = self
             .processes
             .borrow()
@@ -357,6 +362,22 @@ fn stop_never_signals_a_process_it_could_not_inspect() {
     mac.failing_polls.set(usize::MAX);
     assert!(mac.stop().is_err());
     assert!(mac.signals.borrow().is_empty());
+}
+
+/// Its pid could belong to something else by then.
+#[test]
+fn stop_never_kills_a_process_it_can_no_longer_inspect() {
+    let mac = FakeMac {
+        polls_fail_after_sigterm: true,
+        ..FakeMac::with_app()
+    };
+    mac.ignore_sigterm(100);
+    assert!(mac.stop().is_err());
+    assert!(
+        !mac.signals.borrow().iter().any(|s| s.starts_with("KILL")),
+        "{:?}",
+        mac.signals.borrow()
+    );
 }
 
 #[test]

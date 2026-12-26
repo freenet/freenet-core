@@ -256,20 +256,20 @@ fn terminate<O: MacServiceOps>(ops: &O, processes: &[Running], grace: Duration) 
     for process in &processes {
         ops.send_sigterm(process.pid);
     }
-    let alive = |ops: &O| -> Vec<u32> {
-        processes
-            .iter()
-            .filter(|p| still_running(ops, p))
-            .map(|p| p.pid)
-            .collect()
-    };
-    if wait_until(ops, grace, || alive(ops).is_empty()) {
+    let all_gone = || !processes.iter().any(|p| still_running(ops, p));
+    if wait_until(ops, grace, all_gone) {
         return;
     }
-    for pid in alive(ops) {
-        ops.send_sigkill(pid);
+    for process in &processes {
+        // Not `still_running`, which says yes when it cannot tell.
+        if let PidPollStatus::Alive(info) = poll_settled(ops, process.pid)
+            && info.lstart == process.lstart
+            && matches_process(&info, process.kind)
+        {
+            ops.send_sigkill(process.pid);
+        }
     }
-    wait_until(ops, ORPHAN_REAP_SIGKILL_WAIT, || alive(ops).is_empty());
+    wait_until(ops, ORPHAN_REAP_SIGKILL_WAIT, all_gone);
 }
 
 fn of_kind(processes: &[Running], kind: ProcessKind) -> Vec<Running> {

@@ -263,7 +263,7 @@ pub(super) fn is_translocated_path(path: &Path) -> bool {
 /// been renamed by Finder (`Freenet 2.app`). Any other link, such as Homebrew's
 /// or one into another vendor's app, is not ours to delete.
 #[cfg(any(target_os = "macos", all(test, unix)))]
-fn is_app_cli_link(link: &Path) -> bool {
+pub(crate) fn is_app_cli_link(link: &Path) -> bool {
     let Ok(target) = std::fs::read_link(link) else {
         return false; // absent, or a regular file
     };
