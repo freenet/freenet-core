@@ -124,6 +124,7 @@ use crate::client_events::websocket::{
 use crate::contract::delegate_capabilities::{AppIdentity, Grant, capability_description};
 use crate::contract::user_input::{
     CallerIdentity, PendingPrompts, PromptEvent, PromptSnapshot, emit_prompt_event, prompt_events,
+    remaining_secs_from,
 };
 use crate::server::client_api::hosted_export::ExportOpManagerHandle;
 use crate::server::{AllowedHosts, AllowedSourceCidrs, HostedMode};
@@ -412,8 +413,8 @@ pub(super) fn peer_is_loopback(connect_info: Option<&ConnectInfo<SocketAddr>>) -
 /// ~6-connections-per-origin limit meant one profile could never hold more
 /// than about six subscribers — which is the very bug #5213 fixed. WebSockets
 /// pool at ~255 per profile, so 65 tabs in one browser now reaches this cap.
-/// It is kept at 64 deliberately: past it, tabs degrade to the 3s
-/// `/permission/pending` poll rather than losing prompts, and 64 concurrent
+/// It is kept at 64 deliberately: past it, visible tabs degrade to the
+/// backed-off `/permission/pending` poll (3s to 30s, paused while hidden), and 64 concurrent
 /// pump tasks plus broadcast receivers is a reasonable ceiling for a local
 /// node. Raise it only with a reason to believe the degraded path is being
 /// hit in practice. On a hosted node it was, so sockets there have their own
@@ -468,7 +469,7 @@ static WS_LAGGED_LOG: LogLimiter = LogLimiter::once_a_minute();
 /// `PermissionSubscriberGuard` for as long as the peer keeps the socket open.
 /// With a single shared ceiling, stalled SSE streams could therefore occupy all
 /// 64 slots indefinitely and every new tab's WebSocket handshake would 503,
-/// degrading the whole browser to the 3s poll with nothing surfaced — the same
+/// degrading the whole browser to fallback polling with nothing surfaced — the same
 /// "nothing errors, so nothing is visible" shape as #5213 itself.
 ///
 /// A small ABSOLUTE cap rather than a fraction of the total. Fractions get this
@@ -737,6 +738,7 @@ async fn pending_prompts(
                 "labels": labels,
                 "delegate_key": sanitize_display(&prompt.delegate_key, OVERLAY_KEY_CHARS_MAX),
                 "caller": caller_to_json(&prompt.caller),
+                "remaining_secs": remaining_secs_from(prompt.created_at),
             })
         })
         .collect();
@@ -1416,7 +1418,7 @@ pub(super) fn origin_is_exactly_same_origin(headers: &HeaderMap) -> bool {
 /// as "therefore http": a TLS-terminating proxy that rewrites `Host` correctly
 /// but omits `X-Forwarded-Proto` is a common misconfiguration, and rejecting it
 /// would refuse the socket for a legitimate deployment and drop every tab to
-/// the 3s poll with nothing surfaced — reintroducing the silent-degradation
+/// fallback polling with nothing surfaced — reintroducing the silent-degradation
 /// class this whole change exists to remove. Where the scheme cannot be
 /// determined this falls back to the authority-only comparison, which is no
 /// weaker than the behaviour before this check existed.
@@ -1474,7 +1476,7 @@ fn origin_scheme_matches_forwarded_proto(headers: &HeaderMap, origin: &str) -> b
         // Present-but-blank (a proxy interpolating an unset variable) must be
         // treated as ABSENT. Comparing against "" matches no scheme, which
         // would refuse every handshake on that deployment and drop every tab to
-        // the 3s poll with nothing surfaced — the silent degradation this whole
+        // fallback polling with nothing surfaced — the silent degradation this whole
         // change exists to remove.
         .filter(|v| !v.is_empty())
     else {
@@ -1554,12 +1556,13 @@ fn snapshot_to_json(snapshot: &PromptSnapshot) -> serde_json::Value {
         "labels": labels,
         "delegate_key": sanitize_display(&snapshot.delegate_key, OVERLAY_KEY_CHARS_MAX),
         "caller": caller_to_json(&snapshot.caller),
+        "remaining_secs": remaining_secs_from(snapshot.created_at),
     })
 }
 
 /// Server-Sent Events stream for permission prompts.
 ///
-/// Replaces the 3-second polling loop in the shell page with a push-based
+/// Replaces the polling loop in the shell page with a push-based
 /// channel. A new prompt becomes visible to every open Freenet tab as soon
 /// as the broadcast event lands, with no polling-floor latency.
 ///
@@ -1646,6 +1649,7 @@ async fn permission_events(
                 labels: entry.value().labels.clone(),
                 delegate_key: entry.value().delegate_key.clone(),
                 caller: entry.value().caller.clone(),
+                created_at: entry.value().created_at,
                 owner: entry.value().owner,
             };
             Ok(Event::default()
@@ -1816,6 +1820,7 @@ async fn permission_events_ws(
                 labels: entry.value().labels.clone(),
                 delegate_key: entry.value().delegate_key.clone(),
                 caller: entry.value().caller.clone(),
+                created_at: entry.value().created_at,
                 owner: entry.value().owner,
             };
             ws_envelope("prompt_added", snapshot_to_json(&snapshot))
@@ -2086,6 +2091,7 @@ mod tests {
                 labels: labels.into_iter().map(String::from).collect(),
                 delegate_key: delegate_key.to_string(),
                 caller,
+                created_at: tokio::time::Instant::now(),
                 owner: None,
                 response_tx: tx,
             },
@@ -2270,6 +2276,7 @@ mod tests {
                     labels,
                     delegate_key: "d".to_string(),
                     caller: webapp_caller("c"),
+                    created_at: tokio::time::Instant::now(),
                     owner: None,
                     response_tx: tx,
                 },
@@ -2848,6 +2855,7 @@ mod tests {
             labels: vec!["Allow".into(), "Deny".into()],
             delegate_key: "dkey-added-001".into(),
             caller: webapp_caller("cid-added-001"),
+            created_at: tokio::time::Instant::now(),
             owner: None,
         };
         wait_subscribers_then_send(initial_subs + 1, PromptEvent::added(snapshot)).await;
@@ -3180,6 +3188,7 @@ mod tests {
             labels: vec!["OK".into()],
             delegate_key: "dkey-order-live".into(),
             caller: webapp_caller("cid-order-live"),
+            created_at: tokio::time::Instant::now(),
             owner: None,
         };
         wait_subscribers_then_send(initial_subs + 1, PromptEvent::added(snapshot)).await;
@@ -4433,7 +4442,7 @@ mod tests {
         // A PRESENT-BUT-BLANK header (a proxy interpolating an unset variable)
         // must also be treated as absent. Comparing against "" matches no
         // scheme, so without the filter this refuses every handshake on that
-        // deployment and drops every tab to the 3s poll.
+        // deployment and drops every tab to fallback polling.
         for blank in ["", "   "] {
             let admitted_blank = try_ws_connect_with(
                 addr,
@@ -4452,7 +4461,7 @@ mod tests {
         // And with NO X-Forwarded-Proto the scheme is unknowable, so it must
         // NOT be guessed at. A TLS proxy that rewrites Host correctly but omits
         // the header is a common misconfiguration; refusing it would drop every
-        // tab of a legitimate deployment to the 3s poll with nothing surfaced,
+        // tab of a legitimate deployment to fallback polling with nothing surfaced,
         // which is the silent-degradation class this change exists to remove.
         let unknown_scheme = try_ws_connect(addr, Some(&format!("https://{addr}"))).await;
         assert!(
@@ -4528,7 +4537,7 @@ mod tests {
     /// timeout; the SSE path has no equivalent, so a backpressured stream holds
     /// its slot for as long as the peer keeps the socket open. Sharing one
     /// ceiling would let stalled SSE streams take all 64 and silently degrade
-    /// every new tab to the 3s poll.
+    /// every new tab to fallback polling.
     #[tokio::test]
     #[serial_test::serial(permission_subscriber_counter)]
     async fn legacy_sse_cannot_starve_the_websocket_transport() {
@@ -4773,7 +4782,7 @@ mod tests {
     /// as `_guard`) — a regression dropping it early would admit unlimited
     /// sockets with every existing test still green. Nor does anything prove
     /// release on disconnect; a leak there wedges the channel at 64 for the
-    /// node's lifetime and silently degrades every tab to 3s polling, which is
+    /// node's lifetime and silently degrades every tab to fallback polling, which is
     /// the same failure class as #5213 itself.
     #[tokio::test]
     #[serial_test::serial(permission_subscriber_counter)]
@@ -4862,6 +4871,7 @@ mod tests {
                 labels: vec!["Allow".into(), "Deny".into()],
                 delegate_key: "dkey-ws-001".into(),
                 caller: webapp_caller("cid-ws-001"),
+                created_at: tokio::time::Instant::now(),
                 owner: None,
             }),
         )
@@ -4942,14 +4952,15 @@ mod tests {
             labels: vec!["OK".into()],
             delegate_key: "dk".into(),
             caller: webapp_caller("c1"),
+            created_at: tokio::time::Instant::now(),
             owner: None,
         };
+        let expected = snapshot_to_json(&snapshot);
         let added: serde_json::Value =
-            serde_json::from_str(&ws_envelope("prompt_added", snapshot_to_json(&snapshot)))
-                .unwrap();
+            serde_json::from_str(&ws_envelope("prompt_added", expected.clone())).unwrap();
         assert_eq!(added["event"], "prompt_added");
         // `data` is the SSE `data:` payload unchanged.
-        assert_eq!(added["data"], snapshot_to_json(&snapshot));
+        assert_eq!(added["data"], expected);
 
         let removed: serde_json::Value = serde_json::from_str(&ws_envelope(
             "prompt_removed",
@@ -5302,6 +5313,7 @@ mod tests {
                 labels: vec!["Allow".to_string(), "Deny".to_string()],
                 delegate_key: "dkey".to_string(),
                 caller: CallerIdentity::None,
+                created_at: tokio::time::Instant::now(),
                 owner,
                 response_tx: tx,
             },
@@ -5838,6 +5850,7 @@ mod tests {
             labels: vec!["OK".into()],
             delegate_key: "dk".into(),
             caller: CallerIdentity::None,
+            created_at: tokio::time::Instant::now(),
             owner,
         };
         let a = Some(uid(TOKEN_A));
@@ -5973,6 +5986,7 @@ mod tests {
             labels: vec!["OK".into()],
             delegate_key: "dk".into(),
             caller: CallerIdentity::None,
+            created_at: tokio::time::Instant::now(),
             owner: Some(uid(TOKEN_A)),
         })));
         let mut replayed = Vec::new();
@@ -6400,6 +6414,49 @@ mod tests {
             200,
             "a node that is not hosted serves the route without a token"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_and_snapshot_report_remaining_secs() {
+        let pending = empty_pending();
+        let created_at = tokio::time::Instant::now();
+        let _rx = insert_prompt(
+            &pending,
+            "rem-1",
+            "approve?",
+            vec!["Allow", "Deny"],
+            "dkey",
+            CallerIdentity::None,
+        );
+        let snapshot = PromptSnapshot {
+            nonce: "rem-1".into(),
+            author: crate::contract::user_input::PromptAuthor::Delegate,
+            message: "approve?".into(),
+            labels: vec!["Allow".into(), "Deny".into()],
+            delegate_key: "dkey".into(),
+            caller: CallerIdentity::None,
+            created_at,
+            owner: None,
+        };
+
+        let (_, initial) = call_pending(trusted_header(), pending.clone()).await;
+        assert_eq!(initial[0]["remaining_secs"], 60);
+        assert_eq!(snapshot_to_json(&snapshot)["remaining_secs"], 60);
+
+        tokio::time::advance(std::time::Duration::from_secs(36)).await;
+        let (_, late) = call_pending(trusted_header(), pending.clone()).await;
+        assert_eq!(late[0]["remaining_secs"], 24);
+        assert_eq!(snapshot_to_json(&snapshot)["remaining_secs"], 24);
+
+        tokio::time::advance(std::time::Duration::from_millis(23_500)).await; // 59.5s total
+        let (_, almost_done) = call_pending(trusted_header(), pending.clone()).await;
+        assert_eq!(almost_done[0]["remaining_secs"], 1);
+        assert_eq!(snapshot_to_json(&snapshot)["remaining_secs"], 1);
+
+        tokio::time::advance(std::time::Duration::from_secs(5)).await; // past 60s
+        let (_, expired) = call_pending(trusted_header(), pending).await;
+        assert_eq!(expired[0]["remaining_secs"], 0);
+        assert_eq!(snapshot_to_json(&snapshot)["remaining_secs"], 0);
     }
 }
 

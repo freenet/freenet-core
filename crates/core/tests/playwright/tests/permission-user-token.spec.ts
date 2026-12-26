@@ -215,14 +215,22 @@ test("@hosted a hidden refused shell pauses fallback polling and reconciles when
     Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
     document.dispatchEvent(new Event("visibilitychange"));
   });
+  // Allow any fetch issued right before hiding to reach the route handler
+  // before snapshotting the hidden baseline.
+  await new Promise((r) => setTimeout(r, 50));
   const pollsWhenHidden = polls;
+  const attemptsWhenHidden = attempts;
 
-  // Five minutes hidden (including refused WS retries): zero fallback polls.
+  // Five minutes hidden (including refused WS retries): zero fallback polls,
+  // while WebSocket reconnect attempts continue in the background.
   for (let i = 0; i < 30; i++) {
     await page.clock.runFor(10_000);
     await new Promise((r) => setTimeout(r, 15));
   }
   expect(polls, "a hidden tab must not issue fallback polls").toBe(pollsWhenHidden);
+  expect(attempts, "a hidden tab still retries the permission WebSocket").toBeGreaterThan(
+    attemptsWhenHidden,
+  );
 
   // Returning to the tab reconciles immediately and resumes from 3 s.
   await page.evaluate(() => {

@@ -66,8 +66,8 @@ function trackInFlight(page: Page): {
   return {
     // Only requests that have been outstanding LONGER than the threshold
     // count. A bare "anything in flight right now" sample is wrong twice over:
-    // the shell issues a /permission/pending fetch on load and every 3s until
-    // the socket opens, so on a contended runner one can legitimately be in
+    // the shell issues a /permission/pending fetch on load and polls with
+    // backoff until the socket opens, so on a contended runner one can legitimately be in
     // flight at the sample instant, and a slow-but-completing asset would be
     // reported as "#5213 is back" — pointing the next reader at the wrong
     // cause. Age is what separates HELD from merely slow.
@@ -91,7 +91,7 @@ function trackPermissionSockets(page: Page): {
   // Playwright emits `websocket` when the socket is CREATED, before the
   // handshake resolves — a 403'd upgrade fires it too. Counting creations
   // would therefore stay green even if every tab's permission socket were
-  // refused: the shell would silently fall back to the 3s poll, hold no HTTP
+  // refused: the shell would silently fall back to polling, hold no HTTP
   // request open, and the whole spec would pass while proving nothing.
   //
   // That matters here specifically. The same-origin gate is the strictest new

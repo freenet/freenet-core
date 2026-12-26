@@ -83,7 +83,7 @@ function check(name, cond) {
 
 // 2. Scheme derivation. A TLS-served shell must upgrade to wss, or the
 //    browser's mixed-content rule blocks the socket and every tab silently
-//    falls back to 3s polling.
+//    falls back to polling.
 {
   check(
     'http shell -> ws',
@@ -555,7 +555,7 @@ function check(name, cond) {
   // 6u. A pending reconnect must SURVIVE a new open. Two reviewers disagreed
   //     about clearing it; the tiebreak is that a hung upgrade (no open, no
   //     close — the common WebSocket-through-proxy failure) leaves nothing else
-  //     to retry, so clearing it strands the tab on the 3s poll permanently,
+  //     to retry, so clearing it strands the tab on fallback polling permanently,
   //     whereas leaving it costs at most one wasted cycle that self-heals.
   //     Pin the behaviour so the clear cannot come back unnoticed.
   {
@@ -607,14 +607,21 @@ function check(name, cond) {
     );
   }
 
-  // 6h. The fallback poll must never accumulate timers. openPermSocket
-  //     starts it AND onclose starts it again, so every retry cycle calls
-  //     startFallbackPoll twice; without its idempotency guard each cycle
-  //     leaks a live timer chain hammering /permission/pending forever. Counting
-  //     LIVE timers is the point — a stub counter cannot express a leak.
+  // 6h. The fallback poll must neither accumulate timers nor duplicate
+  //     immediate reconciles. openPermSocket starts polling AND onclose starts
+  //     it again, so every refused retry calls startFallbackPoll twice: the
+  //     active guard stops the second call from issuing a duplicate reconcile,
+  //     and stopFallbackPoll's clearTimeout stops an open/close flap from
+  //     leaving an orphaned timer chain running alongside the new one.
   {
     const { machine, calls, advance, timers, liveIntervals } = buildMachine();
     machine.openPermSocket();
+    calls.sockets[0].close();
+    check(
+      'openPermSocket followed by immediate close reconciles once, not twice',
+      calls.reconciles === 1,
+    );
+    advance(60000);
     for (let i = 0; i < 4; i++) {
       const s2 = calls.sockets[calls.sockets.length - 1];
       s2.close();
@@ -634,6 +641,24 @@ function check(name, cond) {
     check(
       'a successful open leaves no poll timer running',
       machine.state().pollHandle === null && calls.reconciles === reconcilesAfterOpen,
+    );
+
+    // Open/close flapping before the previous poll timer fires must cancel the
+    // old timer in stopFallbackPoll rather than leaking parallel chains.
+    const flap = buildMachine();
+    for (let i = 0; i < 5; i++) {
+      flap.machine.openPermSocket();
+      const s = flap.calls.sockets[flap.calls.sockets.length - 1];
+      s.open();
+      s.close();
+      flap.advance(500);
+    }
+    const flapPollTimers = flap.timers.filter(
+      (t) => !t.cancelled && t !== flap.machine.state().reconnectHandle,
+    );
+    check(
+      'open/close flapping never leaks orphaned fallback poll timers',
+      flapPollTimers.length === 1,
     );
   }
 
@@ -680,7 +705,7 @@ function check(name, cond) {
   }
 
   // 6k. The degraded-tab warning must actually fire. It is the only signal a
-  //     user or developer gets that a tab is stuck on the 3s poll.
+  //     user or developer gets that a tab is stuck on fallback polling.
   {
     const { machine, calls, advance } = buildMachine();
     machine.openPermSocket();
@@ -723,8 +748,8 @@ function check(name, cond) {
   //      minutes: past the node's subscriber limit every tab retries for as
   //      long as it stays open. It must keep the 30s ceiling for the first ten
   //      tries (about three minutes), so a node restart is not mistaken for a
-  //      refusal, and it must go back to 1s once a socket holds. The poll keeps
-  //      its 3s throughout, so prompts are never later than that.
+  //      refusal, and it must go back to 1s once a socket holds. Meanwhile the
+  //      fallback poll backs off to 30s while visible.
   {
     const { machine, calls, advance, liveIntervals } = buildMachine({
       location: { protocol: 'https:', host: 'node.example' },
@@ -947,7 +972,9 @@ function check(name, cond) {
     setHidden(true);
     check('hiding the tab clears the fallback poll timer', machine.state().pollHandle === null);
     const reconcilesWhileHiddenStart = calls.reconciles;
-    // Even across 10 minutes and multiple failed WS retries, hidden tab must not poll.
+    const socketsWhileHiddenStart = calls.sockets.length;
+    // Even across 10 minutes and multiple failed WS retries, hidden tab must not poll,
+    // while continuing to retry the permission WebSocket so it recovers automatically.
     for (let i = 0; i < 5; i++) {
       advance(120000);
       const s = calls.sockets[calls.sockets.length - 1];
@@ -956,6 +983,10 @@ function check(name, cond) {
     check(
       'hidden tab issues zero fallback polls across 10 minutes and WS retries',
       calls.reconciles === reconcilesWhileHiddenStart,
+    );
+    check(
+      'hidden tab keeps retrying the permission WebSocket while polling is paused',
+      calls.sockets.length > socketsWhileHiddenStart,
     );
 
     setHidden(false);
@@ -977,18 +1008,41 @@ function check(name, cond) {
   // 6y. Hidden tab edge cases: starting hidden, WS opening while hidden,
   //     spurious visibilitychange while already visible, and no-WebSocket mode.
   {
-    // Starting hidden + WS opens cleanly while hidden -> becoming visible must
-    // not start fallback polling or issue an extra reconcile.
+    // Starting hidden + WS opens cleanly while hidden -> pushed events
+    // (prompt_added, prompt_removed, resync) MUST still be delivered while
+    // document.hidden is true (pins the #3836 background-tab invariant), and
+    // becoming visible must not start fallback polling or issue an extra reconcile.
     const a = buildMachine({ hidden: true });
     a.machine.openPermSocket();
     check('starting hidden issues no immediate fallback reconcile', a.calls.reconciles === 0);
     check('starting hidden arms no fallback poll timer', a.machine.state().pollHandle === null);
     a.calls.sockets[0].open();
     check('WS open while hidden still reconciles once', a.calls.reconciles === 1);
+    a.calls.sockets[0].message({
+      event: 'prompt_added',
+      data: { nonce: 'hidden-p1', message: 'Allow while hidden?', labels: ['Allow', 'Deny'], remaining_secs: 55 },
+    });
+    check(
+      'pushed prompt_added renders even while document.hidden is true',
+      a.calls.shown.includes('hidden-p1') && Boolean(a.overlayCards['hidden-p1']),
+    );
+    a.calls.sockets[0].message({
+      event: 'prompt_removed',
+      data: { nonce: 'hidden-p1' },
+    });
+    check(
+      'pushed prompt_removed hides card even while document.hidden is true',
+      a.calls.hidden.includes('hidden-p1') && !a.overlayCards['hidden-p1'],
+    );
+    a.calls.sockets[0].message({ event: 'resync', data: {} });
+    check(
+      'pushed resync still reconciles while document.hidden is true',
+      a.calls.reconciles === 2,
+    );
     a.setHidden(false);
     check(
       'becoming visible with a live WS does not start fallback polling or reconcile again',
-      a.calls.reconciles === 1 && a.machine.state().pollHandle === null,
+      a.calls.reconciles === 2 && a.machine.state().pollHandle === null,
     );
 
     // Starting hidden + WS refused -> stays silent while hidden, reconciles on visible.
@@ -1271,7 +1325,7 @@ function check(name, cond) {
   //     shared timestamp meant one removal blocked every add, and on the
   //     `resync` path that loss is PERMANENT: resync exists because the server
   //     dropped prompt_added frames (never resent), the socket is healthy so
-  //     the 3s poll is stopped, and reconcile is the only add mechanism left.
+  //     fallback polling is stopped, and reconcile is the only add mechanism left.
   //     An unrelated removal landing inside that fetch window would bury the
   //     dropped prompt until the server auto-denied it.
   //
@@ -1308,7 +1362,7 @@ function check(name, cond) {
   //     on screen AND present in the snapshot must be left alone. 7c covers
   //     absent->hide and 7d covers present->show; without this, deleting the
   //     `seen[p.nonce] = true` marking passes, and every reconcile would hide
-  //     every visible card — every 3s on every degraded tab, and on every
+  //     every visible card on every degraded poll and on every
   //     resync.
   {
     const env = build([{ nonce: 'KEEP' }]);
@@ -1612,6 +1666,222 @@ function check(name, cond) {
     assignments.length === 1 &&
       assignments[0] === 'var permUserToken = permTokenFor(userToken, location);',
   );
+}
+
+// 10. Card countdown starts from server-supplied `remaining_secs` so cards
+//     discovered late via backed-off polling or after a hidden tab returns do
+//     not overstate the time remaining, and schedules a one-shot reconcile 1s
+//     after reaching 0 when on fallback polling so expired cards do not linger
+//     for up to 36s.
+{
+  const countdownSrc = extractFrom(
+    'perm-countdown:BEGIN',
+    'perm-countdown:END',
+    'function overlayInitialRemaining(',
+  );
+  check(
+    'createCard delegates countdown wiring to attachCardCountdown',
+    src.includes('attachCardCountdown(card, p.nonce, p);'),
+  );
+  check(
+    'hideCard clears any pending expiry reconcile timeout',
+    src.includes('clearTimeout(card._fnExpireReconcileId)'),
+  );
+
+  function buildCountdownEnv(opts = {}) {
+    let now = 0;
+    let nextId = 1;
+    const intervals = new Map();
+    const timeouts = new Map();
+    const overlayCards = {};
+    let fallbackPollActive = opts.fallbackPollActive ?? true;
+    let hidden = opts.hidden ?? false;
+    let reconciles = 0;
+
+    const factory = new Function(
+      'OVERLAY_AUTO_DENY_SECONDS',
+      'document',
+      'setInterval',
+      'clearInterval',
+      'setTimeout',
+      'clearTimeout',
+      'overlayCards',
+      'reconcileFromPending',
+      'getFallbackActive',
+      'isFallbackPollPaused',
+      `
+      var fallbackPollActive = getFallbackActive();
+      ${countdownSrc}
+      return {
+        overlayInitialRemaining: overlayInitialRemaining,
+        attachCardCountdown: function (card, nonce, p) {
+          fallbackPollActive = getFallbackActive();
+          return attachCardCountdown(card, nonce, p);
+        },
+      };
+      `,
+    );
+
+    const api = factory(
+      60,
+      {
+        createElement: () => ({ className: '', textContent: '' }),
+      },
+      (fn, ms) => {
+        const id = nextId++;
+        intervals.set(id, { fn, ms, nextAt: now + ms });
+        return id;
+      },
+      (id) => {
+        intervals.delete(id);
+      },
+      (fn, ms) => {
+        const id = nextId++;
+        timeouts.set(id, { fn, at: now + ms });
+        return id;
+      },
+      (id) => {
+        timeouts.delete(id);
+      },
+      overlayCards,
+      () => {
+        reconciles++;
+      },
+      () => fallbackPollActive,
+      () => hidden,
+    );
+
+    function advance(ms) {
+      const target = now + ms;
+      while (true) {
+        let earliest = null;
+        let kind = null;
+        let key = null;
+        for (const [id, t] of intervals.entries()) {
+          if (t.nextAt <= target && (earliest === null || t.nextAt < earliest)) {
+            earliest = t.nextAt;
+            kind = 'interval';
+            key = id;
+          }
+        }
+        for (const [id, t] of timeouts.entries()) {
+          if (t.at <= target && (earliest === null || t.at < earliest)) {
+            earliest = t.at;
+            kind = 'timeout';
+            key = id;
+          }
+        }
+        if (earliest === null) break;
+        now = earliest;
+        if (kind === 'interval') {
+          const entry = intervals.get(key);
+          if (entry) {
+            entry.nextAt = now + entry.ms;
+            entry.fn();
+          }
+        } else {
+          const entry = timeouts.get(key);
+          if (entry) {
+            timeouts.delete(key);
+            entry.fn();
+          }
+        }
+      }
+      now = target;
+    }
+
+    function makeCard() {
+      return { children: [], appendChild(el) { this.children.push(el); } };
+    }
+
+    return {
+      api,
+      advance,
+      makeCard,
+      overlayCards,
+      intervals,
+      timeouts,
+      setHidden: (v) => { hidden = v; },
+      setFallbackActive: (v) => { fallbackPollActive = v; },
+      reconciles: () => reconciles,
+    };
+  }
+
+  const { api } = buildCountdownEnv();
+  check('missing remaining_secs falls back to 60', api.overlayInitialRemaining({}) === 60);
+  check('valid remaining_secs is used directly', api.overlayInitialRemaining({ remaining_secs: 24 }) === 24);
+  check('zero remaining_secs returns 0', api.overlayInitialRemaining({ remaining_secs: 0 }) === 0);
+  check('negative remaining_secs clamps to 0', api.overlayInitialRemaining({ remaining_secs: -5 }) === 0);
+  check('remaining_secs above 60 clamps to 60', api.overlayInitialRemaining({ remaining_secs: 99 }) === 60);
+  check('fractional remaining_secs floors cleanly', api.overlayInitialRemaining({ remaining_secs: 24.7 }) === 24);
+  check('non-finite remaining_secs falls back to 60', api.overlayInitialRemaining({ remaining_secs: NaN }) === 60 && api.overlayInitialRemaining({ remaining_secs: Infinity }) === 60);
+  check('string remaining_secs falls back to 60', api.overlayInitialRemaining({ remaining_secs: '20' }) === 60);
+
+  // Late polled card (24s remaining) counts down from 24s, reaches Auto-denied
+  // at 24s, clears its interval, and triggers one reconcile 1s later.
+  {
+    const env = buildCountdownEnv({ fallbackPollActive: true, hidden: false });
+    const card = env.makeCard();
+    env.overlayCards['late-1'] = card;
+    const timerEl = env.api.attachCardCountdown(card, 'late-1', { remaining_secs: 24 });
+    check('late card starts displaying 24s, not 60s', timerEl.textContent === 'Auto-deny in 24s');
+    env.advance(1000);
+    check('late card ticks to 23s after 1s', timerEl.textContent === 'Auto-deny in 23s');
+    env.advance(23000);
+    check(
+      'late card reaches Auto-denied at 24s and clears its interval',
+      timerEl.textContent === 'Auto-denied' && env.intervals.size === 0 && env.reconciles() === 0,
+    );
+    env.advance(1000);
+    check(
+      'expired polled card triggers a one-shot reconcile 1s after expiry',
+      env.reconciles() === 1,
+    );
+  }
+
+  // Card arriving with 0s remaining shows Auto-denied immediately with no interval.
+  {
+    const env = buildCountdownEnv({ fallbackPollActive: true, hidden: false });
+    const card = env.makeCard();
+    env.overlayCards['zero-1'] = card;
+    const timerEl = env.api.attachCardCountdown(card, 'zero-1', { remaining_secs: 0 });
+    check(
+      '0s remaining shows Auto-denied immediately without arming an interval',
+      timerEl.textContent === 'Auto-denied' && env.intervals.size === 0,
+    );
+    env.advance(1000);
+    check('0s card still reconciles after 1s on fallback polling', env.reconciles() === 1);
+  }
+
+  // Card hidden before the 1s expiry reconcile fires must not reconcile.
+  {
+    const env = buildCountdownEnv({ fallbackPollActive: true, hidden: false });
+    const card = env.makeCard();
+    env.overlayCards['dismissed-1'] = card;
+    env.api.attachCardCountdown(card, 'dismissed-1', { remaining_secs: 1 });
+    env.advance(1000);
+    delete env.overlayCards['dismissed-1'];
+    env.advance(1000);
+    check('dismissed card does not trigger post-expiry reconcile', env.reconciles() === 0);
+  }
+
+  // Card expiring on a healthy WebSocket (fallbackPollActive=false) or while
+  // hidden does not trigger a fallback reconcile.
+  {
+    const wsEnv = buildCountdownEnv({ fallbackPollActive: false, hidden: false });
+    const c1 = wsEnv.makeCard();
+    wsEnv.overlayCards['ws-1'] = c1;
+    wsEnv.api.attachCardCountdown(c1, 'ws-1', { remaining_secs: 1 });
+    wsEnv.advance(3000);
+    check('healthy WebSocket card expiry triggers no fallback reconcile', wsEnv.reconciles() === 0);
+
+    const hiddenEnv = buildCountdownEnv({ fallbackPollActive: true, hidden: true });
+    const c2 = hiddenEnv.makeCard();
+    hiddenEnv.overlayCards['hid-1'] = c2;
+    hiddenEnv.api.attachCardCountdown(c2, 'hid-1', { remaining_secs: 1 });
+    hiddenEnv.advance(3000);
+    check('hidden tab card expiry triggers no fallback reconcile', hiddenEnv.reconciles() === 0);
+  }
 }
 
 if (failures > 0) {

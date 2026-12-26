@@ -9172,7 +9172,7 @@ mod tests {
         );
         // The WebSocket has no auto-reconnect (EventSource did), so the shell
         // owns reconnection. Without it a single node restart would leave
-        // every open tab permanently on the 3s polling fallback.
+        // every open tab permanently on the backed-off polling fallback.
         assert!(
             html.contains("schedulePermReconnect"),
             "shell JS must reconnect the permission WebSocket itself (#5213)"
@@ -9264,17 +9264,17 @@ mod tests {
             "shell must no longer open /permission/{{nonce}} as a popup (#3836)"
         );
         // The primary prompt channel is a pushed WebSocket (since #5213).
-        // Pushed events still arrive regardless of tab visibility, so the
-        // overlay must never gate WebSocket prompt delivery on
-        // `visibilityState`. (Degraded fallback polling pauses on
-        // `document.hidden` and reconciles immediately on `visibilitychange`
-        // so background tabs do not amplify /permission/pending traffic while
-        // the socket is disconnected or refused.)
+        // Pushed events must still arrive regardless of tab visibility; the
+        // behavioral invariant (prompt_added, prompt_removed, and resync while
+        // document.hidden === true) is pinned directly in
+        // shell_bridge_permission_ws.test.mjs. Degraded fallback polling
+        // pauses on `document.hidden` and reconciles immediately on
+        // `visibilitychange`, so keep `visibilityState` out of the shell asset
+        // as a secondary guard against reintroducing the old visibility-skip path.
         assert!(
             !html.contains("visibilityState"),
-            "overlay must not gate on document.visibilityState; \
-             visibility-skip caused background tabs to miss prompts (the permission \
-             channel replaces polling)"
+            "shell asset must not reintroduce the legacy document.visibilityState skip path; \
+             pushed WebSocket prompt delivery must remain independent of tab visibility"
         );
 
         // Regression test for issue #3857: the overlay must read the new
