@@ -20,7 +20,7 @@ use crate::wasm_runtime::default_wasmtime_cache_size_bytes_for_dir;
 pub(crate) use contract_ops::ReclaimOutcome;
 pub(in crate::contract::executor) use delegates::resolve_message_origin;
 #[cfg(test)]
-pub(in crate::contract::executor) use executor_impl::LocalVerdict;
+pub(in crate::contract::executor) use executor_impl::{LocalVerdict, fanout_warning_threshold};
 pub use pool::RuntimePool;
 #[cfg(all(test, feature = "trace"))]
 pub(in crate::contract::executor) use pool::remove_shared_client;
@@ -345,7 +345,7 @@ impl ContractExecutor for Executor<Runtime> {
         &mut self,
         instance_id: ContractInstanceId,
         cli_id: ClientId,
-        notification_ch: tokio::sync::mpsc::Sender<HostResult>,
+        notification_ch: tokio::sync::mpsc::Sender<crate::client_events::HostNotification>,
         summary: Option<StateSummary<'_>>,
         user: Option<crate::wasm_runtime::UserId>,
     ) -> Result<(), Box<RequestError>> {
@@ -732,7 +732,7 @@ impl Executor<Runtime> {
         &mut self,
         id: ClientId,
         req: ClientRequest<'_>,
-        updates: Option<mpsc::Sender<Result<HostResponse, WsClientError>>>,
+        updates: Option<mpsc::Sender<crate::client_events::HostNotification>>,
     ) -> Response {
         match req {
             ClientRequest::ContractOp(op) => self.contract_requests(op, id, updates, None).await,
@@ -779,7 +779,7 @@ impl Executor<Runtime> {
         &mut self,
         req: ContractRequest<'_>,
         cli_id: ClientId,
-        updates: Option<mpsc::Sender<Result<HostResponse, WsClientError>>>,
+        updates: Option<mpsc::Sender<crate::client_events::HostNotification>>,
         user: Option<crate::wasm_runtime::UserId>,
     ) -> Response {
         tracing::debug!(

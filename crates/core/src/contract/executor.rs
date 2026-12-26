@@ -31,10 +31,7 @@ use crate::wasm_runtime::{
     ContractRuntimeInterface, ContractStore, DelegateRuntimeInterface, DelegateStore, Runtime,
     SecretsStore, SharedStores, StateStorage, StateStore, StateStoreError, UserSecretContext,
 };
-use crate::{
-    client_events::{ClientId, HostResult},
-    operations,
-};
+use crate::{client_events::ClientId, operations};
 
 pub(super) mod init_tracker;
 pub(super) mod mock_runtime;
@@ -1198,7 +1195,7 @@ pub(crate) trait ContractExecutor: Send + 'static {
         &mut self,
         key: ContractInstanceId,
         cli_id: ClientId,
-        notification_ch: tokio::sync::mpsc::Sender<HostResult>,
+        notification_ch: tokio::sync::mpsc::Sender<crate::client_events::HostNotification>,
         summary: Option<StateSummary<'_>>,
         user: Option<crate::wasm_runtime::UserId>,
     ) -> Result<(), Box<RequestError>>;
@@ -1621,7 +1618,7 @@ pub(crate) type SharedStoredStateVerified = Arc<std::sync::Mutex<StoredStateVeri
 #[derive(Clone)]
 pub(crate) struct SubscriberEntry {
     pub(crate) client_id: ClientId,
-    pub(crate) sender: mpsc::Sender<HostResult>,
+    pub(crate) sender: mpsc::Sender<crate::client_events::HostNotification>,
     /// Hosted-mode user that owns this subscription, if any.
     /// `Some` only when a hosted connection presented a user token; `None`
     /// outside hosted mode or for tokenless connections.
@@ -1631,7 +1628,7 @@ pub(crate) struct SubscriberEntry {
 impl SubscriberEntry {
     pub(crate) fn new(
         client_id: ClientId,
-        sender: mpsc::Sender<HostResult>,
+        sender: mpsc::Sender<crate::client_events::HostNotification>,
         user: Option<crate::wasm_runtime::UserId>,
     ) -> Self {
         Self {

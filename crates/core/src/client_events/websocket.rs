@@ -445,7 +445,9 @@ use crate::{
 };
 
 use super::chunk_reassembly::{BoundedReassembly, ReassemblyBudget};
-use super::{ClientError, ClientEventsProxy, ClientId, ConnectionScope, HostResult, OpenRequest};
+use super::{
+    ClientError, ClientEventsProxy, ClientId, ConnectionScope, HostNotification, OpenRequest,
+};
 use crate::client_events::user_op_rate_limit::UserOpRateLimiter;
 use crate::contract::delegate_capabilities::is_extension_origin;
 use crate::server::client_api::OriginContractMap;
@@ -2333,37 +2335,60 @@ async fn websocket_interface(
             // `None`, the pattern does not match, and select! just disables this
             // branch for the current pass: a closed listener never ends the
             // connection.
-            Some(response) = listeners.next(), if !listeners.is_empty() => {
+            Some(notification) = listeners.next(), if !listeners.is_empty() => {
                 // `ApplicationMessages` successes arrive via the per-app
                 // notification listener rather than `process_host_response`.
                 // Decay any prior backoff streak on success so recovered
                 // delegates do not remain penalized on long-lived connections.
-                if let Ok(HostResponse::DelegateResponse { key, .. }) = &response {
+                let response_ref = notification.as_result();
+                if let Ok(HostResponse::DelegateResponse { key, .. }) = response_ref {
                     delegate_rate_limiter.record_success(key.bytes());
                 }
-                match &response {
+                match response_ref {
                     Ok(res) => tracing::debug!(response = %res, cli_id = %client_id, "sending notification"),
                     Err(err) => tracing::debug!(response = %err, cli_id = %client_id, "sending notification error"),
                 }
-                let stream_content = extract_stream_content(&response);
-                let serialized_res = match conn_state.encoding_protoc {
-                    EncodingProtocol::Flatbuffers => match response {
-                        Ok(res) => match res.into_fbs_bytes() {
+                let stream_content = extract_stream_content(response_ref);
+                let serialized_res: bytes::Bytes = match (conn_state.encoding_protoc, notification) {
+                    (EncodingProtocol::Flatbuffers, HostNotification::Shared(shared)) => {
+                        match shared.fbs_bytes(encode_client_error_fbs) {
                             Ok(b) => b,
                             Err(err) => {
                                 notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
                                 return Err(err.into());
                             }
-                        },
-                        Err(err) => encode_client_error_fbs(&err),
-                    },
-                    EncodingProtocol::Native => match bincode::serialize(&response) {
-                        Ok(b) => b,
-                        Err(err) => {
-                            notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
-                            return Err(err.into());
                         }
-                    },
+                    }
+                    (EncodingProtocol::Native, HostNotification::Shared(shared)) => {
+                        match shared.native_bytes() {
+                            Ok(b) => b,
+                            Err(err) => {
+                                notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
+                                return Err(anyhow::anyhow!(err));
+                            }
+                        }
+                    }
+                    (EncodingProtocol::Flatbuffers, HostNotification::Unique(response)) => {
+                        match *response {
+                            Ok(res) => match res.into_fbs_bytes() {
+                                Ok(b) => bytes::Bytes::from(b),
+                                Err(err) => {
+                                    notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
+                                    return Err(err.into());
+                                }
+                            },
+                            Err(err) => bytes::Bytes::from(encode_client_error_fbs(&err)),
+                        }
+                    }
+                    (EncodingProtocol::Native, HostNotification::Unique(response)) => {
+                        match bincode::serialize(&*response) {
+                            Ok(b) => bytes::Bytes::from(b),
+                            Err(err) => {
+                                notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
+                                return Err(err.into());
+                            }
+                        }
+                    }
                 };
                 if let Err(err) = send_response_message(
                     &mut server_sink,
@@ -2639,7 +2664,7 @@ fn prepare_response_messages(
 
 async fn send_response_message<S, E>(
     tx: &mut S,
-    serialized: Vec<u8>,
+    serialized: impl Into<bytes::Bytes>,
     conn_state: &mut ConnectionState,
     stream_content: Option<freenet_stdlib::client_api::StreamContent>,
     evicted: &tokio_util::sync::CancellationToken,
@@ -2649,8 +2674,9 @@ where
     S: futures::Sink<Message, Error = E> + Unpin,
     E: Into<anyhow::Error>,
 {
-    use freenet_stdlib::client_api::streaming::{CHUNK_THRESHOLD, chunk_response};
+    use freenet_stdlib::client_api::streaming::{CHUNK_SIZE, CHUNK_THRESHOLD};
 
+    let serialized: bytes::Bytes = serialized.into();
     if serialized.len() > CHUNK_THRESHOLD {
         let stream_id = conn_state.next_stream_id;
         conn_state.next_stream_id = conn_state.next_stream_id.wrapping_add(1);
@@ -2678,11 +2704,19 @@ where
                 .await?;
             }
 
-            // Serialize and send each chunk individually to avoid materializing
-            // all chunks in memory at once (which would roughly double peak memory
-            // for large payloads).
-            let chunks = chunk_response(serialized, stream_id);
-            for (i, chunk) in chunks.into_iter().enumerate() {
+            // Slice chunks zero-copy from `serialized: Bytes` and serialize
+            // each chunk individually to avoid copying the full buffer per
+            // subscriber or materializing all encoded frames at once.
+            let total = serialized.len().div_ceil(CHUNK_SIZE).max(1) as u32;
+            for i in 0..total as usize {
+                let start = i * CHUNK_SIZE;
+                let end = (start + CHUNK_SIZE).min(serialized.len());
+                let chunk = HostResponse::StreamChunk {
+                    stream_id,
+                    index: i as u32,
+                    total,
+                    data: serialized.slice(start..end),
+                };
                 let b = match conn_state.encoding_protoc {
                     EncodingProtocol::Flatbuffers => chunk.into_fbs_bytes()?,
                     EncodingProtocol::Native => bincode::serialize(&Ok::<_, ClientError>(chunk))?,
@@ -2715,7 +2749,7 @@ where
     } else {
         send_ws_frame_cancellable(
             tx,
-            Message::Binary(serialized.into()),
+            Message::Binary(serialized),
             WS_SEND_TIMEOUT,
             evicted,
             grant_revoked,
@@ -2761,7 +2795,7 @@ struct NewSubscription {
     /// Display label for the notification source (contract instance id or, for
     /// delegate app-message routing #3275, a delegate key). Logging only.
     key: String,
-    callback: mpsc::Receiver<HostResult>,
+    callback: mpsc::Receiver<HostNotification>,
 }
 
 /// The subscription notification receivers of one WebSocket connection.
@@ -2780,7 +2814,7 @@ struct SubscriptionListeners {
 }
 
 impl SubscriptionListeners {
-    fn insert(&mut self, label: String, rx: mpsc::Receiver<HostResult>) {
+    fn insert(&mut self, label: String, rx: mpsc::Receiver<HostNotification>) {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         let replaced = self.streams.insert(id, SubscriptionListener { label, rx });
@@ -2804,7 +2838,7 @@ impl SubscriptionListeners {
     ///
     /// Cancel-safe: it only polls `mpsc::Receiver::poll_recv`, so dropping the
     /// future before it completes loses no message.
-    async fn next(&mut self) -> Option<HostResult> {
+    async fn next(&mut self) -> Option<HostNotification> {
         self.streams
             .next()
             .await
@@ -2822,13 +2856,13 @@ impl SubscriptionListeners {
 /// waits for the next unrelated wake (up to the 30 s ping).
 struct SubscriptionListener {
     label: String,
-    rx: mpsc::Receiver<HostResult>,
+    rx: mpsc::Receiver<HostNotification>,
 }
 
 impl futures::Stream for SubscriptionListener {
-    type Item = HostResult;
+    type Item = HostNotification;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<HostResult>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<HostNotification>> {
         let this = self.get_mut();
         let polled = this.rx.poll_recv(cx);
         if let Poll::Ready(None) = polled {
@@ -8041,15 +8075,15 @@ mod tests {
     // ---- Event-driven subscription delivery (#5795) ------------------------
 
     /// A notification tagged so tests can tell deliveries apart.
-    fn tagged_notification(tag: &str) -> HostResult {
-        Err(ErrorKind::Unhandled {
+    fn tagged_notification(tag: &str) -> HostNotification {
+        HostNotification::unique(Err(ErrorKind::Unhandled {
             cause: tag.to_string().into(),
         }
-        .into())
+        .into()))
     }
 
-    fn notification_tag(notification: &HostResult) -> String {
-        match notification {
+    fn notification_tag(notification: &HostNotification) -> String {
+        match notification.as_result() {
             Err(err) => err.to_string(),
             Ok(resp) => panic!("expected a tagged notification, got Ok({resp})"),
         }
@@ -8376,7 +8410,7 @@ mod tests {
 
     impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> WsHarness<S> {
         /// Hand the connection a new subscription receiver, as the node does.
-        fn subscribe(&self, label: &str) -> mpsc::Sender<HostResult> {
+        fn subscribe(&self, label: &str) -> mpsc::Sender<HostNotification> {
             let (tx, rx) = mpsc::channel(4);
             self.callbacks
                 .try_send(HostCallbackResult::SubscriptionChannel {
@@ -8404,9 +8438,9 @@ mod tests {
                         .expect("ws frame")
                     {
                         tokio_tungstenite::tungstenite::Message::Binary(bytes) => {
-                            let decoded: HostResult =
+                            let decoded: crate::client_events::HostResult =
                                 bincode::deserialize(&bytes).expect("native notification frame");
-                            return notification_tag(&decoded);
+                            return notification_tag(&HostNotification::unique(decoded));
                         }
                         tokio_tungstenite::tungstenite::Message::Close(frame) => {
                             panic!("connection closed unexpectedly: {frame:?}")
@@ -10482,10 +10516,10 @@ mod tests {
         // 2. Subscription notification Err in Flatbuffers mode emits HostResponseType::Error (5).
         let mut h = start_ws_harness_with(EncodingProtocol::Flatbuffers, TokenCheck::Valid).await;
         let sub = h.subscribe("fbs-err-sub");
-        sub.send(Err(ErrorKind::OperationError {
+        sub.send(HostNotification::unique(Err(ErrorKind::OperationError {
             cause: "notification failed".into(),
         }
-        .into()))
+        .into())))
             .await
             .unwrap();
         let sub_bytes = tokio::time::timeout(WS_STEP, async {
@@ -10561,7 +10595,7 @@ mod tests {
         let tokio_tungstenite::tungstenite::Message::Binary(rej_bytes) = rejected else {
             panic!("expected binary rejection frame");
         };
-        let rej_err = bincode::deserialize::<HostResult>(&rej_bytes)
+        let rej_err = bincode::deserialize::<crate::client_events::HostResult>(&rej_bytes)
             .unwrap()
             .expect_err("backed-off request must be rejected");
         assert!(rej_err.to_string().contains("rate limited"));
@@ -10569,10 +10603,12 @@ mod tests {
 
         // Deliver a successful DelegateResponse via the subscription listener
         // (the exact path ApplicationMessages successes take in production).
-        sub.send(Ok(HostResponse::DelegateResponse {
-            key: key.clone(),
-            values: vec![],
-        }))
+        sub.send(HostNotification::unique(Ok(
+            HostResponse::DelegateResponse {
+                key: key.clone(),
+                values: vec![],
+            },
+        )))
         .await
         .unwrap();
         let ok_frame = tokio::time::timeout(WS_STEP, h.client.next())
@@ -10584,7 +10620,7 @@ mod tests {
             panic!("expected binary DelegateResponse frame");
         };
         assert!(matches!(
-            bincode::deserialize::<HostResult>(&ok_bytes).unwrap(),
+            bincode::deserialize::<crate::client_events::HostResult>(&ok_bytes).unwrap(),
             Ok(HostResponse::DelegateResponse { .. })
         ));
 

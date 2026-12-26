@@ -584,12 +584,12 @@ async fn failed_ws_notification_neither_fails_the_put_nor_stops_the_other_legs()
     // 3. Leg 2 really did trap in `get_state_delta` and recovered via full-state
     //    fallback + summary invalidation: the WS client gets `UpdateData::State`
     //    (not a Delta) and its cached summary is cleared to `None`.
-    match ws_rx.try_recv() {
+    match ws_rx.try_recv().as_ref().map(|m| m.as_result()) {
         Ok(Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
             freenet_stdlib::client_api::ContractResponse::UpdateNotification { update, .. },
         ))) => {
             assert!(
-                matches!(update, freenet_stdlib::prelude::UpdateData::State(ref s) if s.as_ref() == state.as_ref()),
+                matches!(update, freenet_stdlib::prelude::UpdateData::State(s) if s.as_ref() == state.as_ref()),
                 "delta trap must fall back to full state notification, got: {update:?}"
             );
         }

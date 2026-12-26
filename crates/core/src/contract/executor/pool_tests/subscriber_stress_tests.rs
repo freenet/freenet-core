@@ -369,6 +369,7 @@ fn test_concurrent_read_during_write() {
 /// Registers 200 subscribers for a single contract, then triggers a state update.
 /// Verifies all subscribers receive the notification (no lost messages).
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(subscriber_logs)]
 async fn test_fanout_throughput_200_subscribers() {
     let mut executor = create_executor().await;
     let key = store_contract(&mut executor, b"fanout_stress_contract").await;
@@ -402,7 +403,7 @@ async fn test_fanout_throughput_200_subscribers() {
     // Verify all receivers got a notification
     let mut received = 0;
     for rx in &mut receivers {
-        match rx.try_recv() {
+        match rx.try_recv().as_ref().map(|m| m.as_result()) {
             Ok(Ok(_)) => received += 1,
             Ok(Err(e)) => panic!("Received error notification: {e}"),
             Err(mpsc::error::TryRecvError::Empty) => {}
@@ -424,6 +425,7 @@ async fn test_fanout_throughput_200_subscribers() {
 /// Validates that subscribers registered between updates correctly receive
 /// notifications, and no state corruption occurs from interleaved operations.
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(subscriber_logs)]
 async fn test_rapid_register_update_interleave() {
     let mut executor = create_executor().await;
     let key = store_contract(&mut executor, b"interleave_stress").await;
@@ -431,7 +433,7 @@ async fn test_rapid_register_update_interleave() {
 
     let rounds = 20;
     let clients_per_round = 5;
-    let mut all_receivers: Vec<mpsc::Receiver<HostResult>> = Vec::new();
+    let mut all_receivers: Vec<mpsc::Receiver<crate::client_events::HostNotification>> = Vec::new();
 
     for round in 0..rounds {
         // Register new subscribers
@@ -482,6 +484,7 @@ async fn test_rapid_register_update_interleave() {
 /// then registers new ones. Validates the limit is consistently enforced and
 /// the subscriber count stays accurate through churn cycles.
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(subscriber_logs)]
 async fn test_client_churn_with_limit_enforcement() {
     let mut executor = create_executor().await;
     let key = store_contract(&mut executor, b"churn_limit_stress").await;
@@ -573,6 +576,7 @@ async fn test_client_churn_with_limit_enforcement() {
 /// receiver channels, triggers updates to clean up, then verifies the client
 /// can register for new contracts again.
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(subscriber_logs)]
 async fn test_per_client_churn_with_limit() {
     let mut executor = create_executor().await;
     let client_id = ClientId::next();
@@ -693,7 +697,7 @@ async fn initial_state_install_notifies_pre_registered_subscriber() {
     let received = rx
         .try_recv()
         .expect("subscriber must receive UpdateNotification on initial state install");
-    match received {
+    match received.as_result() {
         Ok(HostResponse::ContractResponse(ContractResponse::UpdateNotification {
             key: notified_key,
             update,

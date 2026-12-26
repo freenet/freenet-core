@@ -8324,13 +8324,18 @@ where
                 user,
             );
             if let Err(err) = &result {
-                tracing::warn!(
-                    contract = %key,
-                    client = %client_id,
-                    error = %err,
-                    phase = "registration_failed",
-                    "Error registering subscriber listener"
-                );
+                static REG_ERR_LOG: crate::util::log_limiter::LogLimiter =
+                    crate::util::log_limiter::LogLimiter::once_a_minute();
+                if let Some(suppressed) = REG_ERR_LOG.permit() {
+                    tracing::warn!(
+                        contract = %key,
+                        client = %client_id,
+                        error = %err,
+                        suppressed,
+                        phase = "registration_failed",
+                        "Error registering subscriber listener (logged at most once a minute)"
+                    );
+                }
             }
 
             // If the caller disconnected, just log and continue.
@@ -13442,6 +13447,7 @@ mod hol_4391_tests {
     /// success response, which `client_events.rs` converted into a fake
     /// successful subscribe.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(subscriber_logs)]
     async fn register_subscriber_listener_surfaces_registration_failure() {
         use crate::contract::executor::{ContractExecutor, MAX_SUBSCRIBERS_PER_CONTRACT};
 
@@ -13505,6 +13511,115 @@ mod hol_4391_tests {
             }
             other => panic!("expected RegisterSubscriberListenerResponse, got {other}"),
         }
+    }
+
+    /// Verify that `handle_contract_event` forwards `RegisterSubscriberListener.user`
+    /// verbatim into `executor().register_contract_notifier`: after saturating
+    /// one hosted user's 256 slots, a different hosted user succeeds through the
+    /// handler hop, while the same hosted user hits the per-user cap and a
+    /// tokenless (`user: None`) caller hits the non-hosted 256 cap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(subscriber_logs)]
+    async fn register_subscriber_listener_forwards_hosted_user_to_executor() {
+        use crate::contract::executor::{ContractExecutor, MAX_SUBSCRIBERS_PER_CONTRACT};
+        use crate::wasm_runtime::UserSecretContext;
+
+        let (mut send_halve, rcv_halve, _) = handler::contract_handler_channel();
+        let mut handler =
+            MockWasmContractHandler::new_test(rcv_halve, None, "reg_hosted_hop").await;
+        let instance_id = *make_contract(b"reg_hosted_hop").key().id();
+
+        let user_a = *UserSecretContext::from_token(b"handler-hop-user-a").user_id();
+        let user_b = *UserSecretContext::from_token(b"handler-hop-user-b").user_id();
+
+        let mut receivers = Vec::with_capacity(MAX_SUBSCRIBERS_PER_CONTRACT + 1);
+        for _ in 0..MAX_SUBSCRIBERS_PER_CONTRACT {
+            let (tx, rx) = tokio::sync::mpsc::channel(64);
+            handler
+                .executor()
+                .register_contract_notifier(
+                    instance_id,
+                    crate::client_events::ClientId::next(),
+                    tx,
+                    None,
+                    Some(user_a),
+                )
+                .expect("registration within user_a cap should succeed");
+            receivers.push(rx);
+        }
+
+        async fn dispatch_reg(
+            send_halve: &mut handler::ContractHandlerChannel<handler::SenderHalve>,
+            handler: &mut MockWasmContractHandler,
+            instance_id: freenet_stdlib::prelude::ContractInstanceId,
+            user: Option<crate::wasm_runtime::UserId>,
+        ) -> (
+            Result<(), Box<freenet_stdlib::client_api::RequestError>>,
+            tokio::sync::mpsc::Receiver<crate::client_events::HostNotification>,
+        ) {
+            let (tx, rx) = tokio::sync::mpsc::channel(64);
+            let event = ContractHandlerEvent::RegisterSubscriberListener {
+                key: instance_id,
+                client_id: crate::client_events::ClientId::next(),
+                summary: None,
+                subscriber_listener: tx,
+                user,
+            };
+            let send_fut = send_halve.send_to_handler(event);
+            let recv_fut = async {
+                let (id, received, _priority) = handler
+                    .channel()
+                    .recv_from_sender()
+                    .await
+                    .expect("handler channel should be open");
+                handle_contract_event(
+                    handler,
+                    id,
+                    received,
+                    &std::sync::Arc::new(user_input::AutoApprovePrompter),
+                    None,
+                    None,
+                )
+                .await
+                .expect("dispatch must not error");
+            };
+            let (send_res, ()) = tokio::join!(send_fut, recv_fut);
+            match send_res.expect("must receive a response") {
+                ContractHandlerEvent::RegisterSubscriberListenerResponse { result } => (result, rx),
+                other => panic!("expected RegisterSubscriberListenerResponse, got {other}"),
+            }
+        }
+
+        // 1. Different hosted user succeeds past 256 via the handler hop.
+        let (res_b, rx_b) =
+            dispatch_reg(&mut send_halve, &mut handler, instance_id, Some(user_b)).await;
+        assert!(
+            res_b.is_ok(),
+            "different hosted user must succeed past 256 through handle_contract_event, got: {res_b:?}"
+        );
+        receivers.push(rx_b);
+
+        // 2. Same hosted user (user_a) is rejected with the per-user cap error.
+        let (res_a, _rx_a) =
+            dispatch_reg(&mut send_halve, &mut handler, instance_id, Some(user_a)).await;
+        let err_a = res_a.expect_err("257th registration for user_a must fail");
+        assert!(
+            err_a.to_string().contains(&format!(
+                "per-user subscriber limit ({MAX_SUBSCRIBERS_PER_CONTRACT})"
+            )),
+            "expected per-user cap message through handler hop, got: {err_a}"
+        );
+
+        // 3. Tokenless (`user: None`) caller is rejected with the non-hosted 256 cap error.
+        let (res_none, _rx_none) =
+            dispatch_reg(&mut send_halve, &mut handler, instance_id, None).await;
+        let err_none = res_none.expect_err("tokenless registration past 256 must fail");
+        assert!(
+            err_none.to_string().contains(&format!(
+                "subscriber limit ({MAX_SUBSCRIBERS_PER_CONTRACT})"
+            )),
+            "expected non-hosted 256 cap message through handler hop, got: {err_none}"
+        );
     }
 
     /// Regression for #5263: when a delegate's execution fails, the client
@@ -18259,9 +18374,9 @@ mod hol_4391_tests {
                  responder behind a notification and the reply is dropped",
             )
             .expect("app channel open");
-        match delivered {
+        match delivered.as_result() {
             Ok(freenet_stdlib::client_api::HostResponse::DelegateResponse { key: k, values }) => {
-                assert_eq!(k, key);
+                assert_eq!(*k, key);
                 assert!(
                     values.iter().any(|v| matches!(
                         v,
@@ -18479,7 +18594,7 @@ mod hol_4391_tests {
                  there is no responder and the reply is dropped",
             )
             .expect("app channel open");
-        match delivered {
+        match delivered.as_result() {
             Ok(freenet_stdlib::client_api::HostResponse::DelegateResponse { values, .. }) => {
                 assert!(
                     values.iter().any(|v| matches!(
@@ -20096,11 +20211,11 @@ mod hol_4391_tests {
 
     /// Everything an app channel has received so far, as payloads.
     fn drain_payloads(
-        rx: &mut tokio::sync::mpsc::Receiver<crate::client_events::HostResult>,
+        rx: &mut tokio::sync::mpsc::Receiver<crate::client_events::HostNotification>,
     ) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         while let Ok(msg) = rx.try_recv() {
-            out.push(app_payload(msg));
+            out.push(app_payload(msg.into_result()));
         }
         out
     }
@@ -20131,7 +20246,7 @@ mod hol_4391_tests {
         user: Option<&UserSecretContext>,
     ) -> (
         crate::client_events::ClientId,
-        tokio::sync::mpsc::Receiver<crate::client_events::HostResult>,
+        tokio::sync::mpsc::Receiver<crate::client_events::HostNotification>,
     ) {
         let client = crate::client_events::ClientId::next();
         let (tx, rx) = tokio::sync::mpsc::channel(8);
@@ -20155,7 +20270,7 @@ mod hol_4391_tests {
         app: ContractInstanceId,
     ) -> (
         crate::client_events::ClientId,
-        tokio::sync::mpsc::Receiver<crate::client_events::HostResult>,
+        tokio::sync::mpsc::Receiver<crate::client_events::HostNotification>,
     ) {
         let client = crate::client_events::ClientId::next();
         let (tx, rx) = tokio::sync::mpsc::channel(8);

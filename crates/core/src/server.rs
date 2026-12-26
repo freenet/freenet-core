@@ -33,7 +33,7 @@ use client_api::HttpClientApi;
 use tower_http::trace::TraceLayer;
 
 use crate::{
-    client_events::{AuthToken, BoxedClient, ClientId, HostResult, websocket::WebSocketProxy},
+    client_events::{AuthToken, BoxedClient, ClientId, websocket::WebSocketProxy},
     config::{GlobalExecutor, WebsocketApiConfig},
     wasm_runtime::UserSecretContext,
 };
@@ -175,7 +175,7 @@ pub(crate) enum HostCallbackResult {
         /// a delegate key for delegate app-message routing — #3275). Used only
         /// for logging; the callback receiver is what actually delivers messages.
         key: String,
-        callback: tokio::sync::mpsc::Receiver<HostResult>,
+        callback: tokio::sync::mpsc::Receiver<crate::client_events::HostNotification>,
     },
 }
 

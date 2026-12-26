@@ -105,7 +105,7 @@ use dashmap::DashMap;
 use freenet_stdlib::prelude::{ContractInstanceId, DelegateKey};
 use tokio::sync::mpsc;
 
-use crate::client_events::{ClientId, HostResult};
+use crate::client_events::{ClientId, HostNotification, HostResult};
 use crate::util::log_limiter::LogLimiter;
 use crate::wasm_runtime::UserId;
 
@@ -228,7 +228,7 @@ struct AppRegistration {
     /// serves ([`Recipients`]); a tokenless local registration receives it as
     /// before.
     app: Option<ContractInstanceId>,
-    sender: mpsc::Sender<HostResult>,
+    sender: mpsc::Sender<HostNotification>,
 }
 
 impl AppRegistration {
@@ -289,7 +289,7 @@ pub(crate) fn register_app(
     delegate_key: &DelegateKey,
     client_id: ClientId,
     identity: AppIdentity,
-    sender: mpsc::Sender<HostResult>,
+    sender: mpsc::Sender<HostNotification>,
 ) -> bool {
     register_app_for_user(delegate_key, client_id, identity, None, None, sender)
 }
@@ -303,7 +303,7 @@ pub(crate) fn register_app_for_user(
     identity: AppIdentity,
     user: Option<UserId>,
     app: Option<ContractInstanceId>,
-    sender: mpsc::Sender<HostResult>,
+    sender: mpsc::Sender<HostNotification>,
 ) -> bool {
     // An app claim is only meaningful on a connection the node proved local.
     let app = if identity.may_receive() { app } else { None };
@@ -493,6 +493,7 @@ pub(crate) fn route_to_apps_for(
         return 0;
     };
 
+    let shared_message = HostNotification::shared(message);
     let mut delivered = 0usize;
     let mut closed_clients: Vec<ClientId> = Vec::new();
 
@@ -545,7 +546,7 @@ pub(crate) fn route_to_apps_for(
             }
             return true;
         }
-        match app.sender.try_send(message.clone()) {
+        match app.sender.try_send(shared_message.clone()) {
             Ok(()) => {
                 app.full_logged = false;
                 delivered += 1;
@@ -800,7 +801,7 @@ mod tests {
     async fn register_and_route_delivers_to_app() {
         let ns = Namespace::new();
         let dk = ns.key(0);
-        let (tx, mut rx) = mpsc::channel::<HostResult>(4);
+        let (tx, mut rx) = mpsc::channel::<HostNotification>(4);
         assert!(register_app(&dk, ns.client(0), AppIdentity::Local, tx));
 
         let delivered = route_to_apps(&dk, host_msg());
@@ -823,9 +824,9 @@ mod tests {
         let ctx_a = UserSecretContext::from_token(b"registry-remove-user-a");
         let ctx_b = UserSecretContext::from_token(b"registry-remove-user-b");
         let (user_a, user_b) = (*ctx_a.user_id(), *ctx_b.user_id());
-        let (tx_a, _rx_a) = mpsc::channel::<HostResult>(4);
-        let (tx_b, mut rx_b) = mpsc::channel::<HostResult>(4);
-        let (tx_none, mut rx_none) = mpsc::channel::<HostResult>(4);
+        let (tx_a, _rx_a) = mpsc::channel::<HostNotification>(4);
+        let (tx_b, mut rx_b) = mpsc::channel::<HostNotification>(4);
+        let (tx_none, mut rx_none) = mpsc::channel::<HostNotification>(4);
         assert!(register_app_for_user(
             &dk,
             ns.client(0),
@@ -888,9 +889,9 @@ mod tests {
         let other = ns.key(1);
         let ctx = UserSecretContext::from_token(b"registry-remove-user-c");
         let user = *ctx.user_id();
-        let (tx0, _rx0) = mpsc::channel::<HostResult>(4);
-        let (tx1, _rx1) = mpsc::channel::<HostResult>(4);
-        let (tx2, mut rx2) = mpsc::channel::<HostResult>(4);
+        let (tx0, _rx0) = mpsc::channel::<HostNotification>(4);
+        let (tx1, _rx1) = mpsc::channel::<HostNotification>(4);
+        let (tx2, mut rx2) = mpsc::channel::<HostNotification>(4);
         assert!(register_app_for_user(
             &dk,
             ns.client(0),
@@ -926,7 +927,7 @@ mod tests {
         assert_eq!(route_to_apps(&other, host_msg()), 1);
         assert!(rx2.try_recv().is_ok());
 
-        let (tx3, mut rx3) = mpsc::channel::<HostResult>(4);
+        let (tx3, mut rx3) = mpsc::channel::<HostNotification>(4);
         assert!(
             register_app_for_user(
                 &dk,
@@ -962,11 +963,11 @@ mod tests {
         // for any concurrent test's `sweep_closed`, which would free a slot.
         let mut keepalive = Vec::new();
         for i in 0..MAX_APPS_PER_DELEGATE {
-            let (tx, rx) = mpsc::channel::<HostResult>(1);
+            let (tx, rx) = mpsc::channel::<HostNotification>(1);
             keepalive.push(rx);
             assert!(register_app(&dk, ns.client(i), AppIdentity::Local, tx));
         }
-        let (tx, _rx) = mpsc::channel::<HostResult>(1);
+        let (tx, _rx) = mpsc::channel::<HostNotification>(1);
         assert!(
             !register_app(
                 &dk,
@@ -985,8 +986,8 @@ mod tests {
         dk: &DelegateKey,
         n: usize,
         user: &UserSecretContext,
-    ) -> Option<mpsc::Receiver<HostResult>> {
-        let (tx, rx) = mpsc::channel::<HostResult>(1);
+    ) -> Option<mpsc::Receiver<HostNotification>> {
+        let (tx, rx) = mpsc::channel::<HostNotification>(1);
         register_app_for_user(
             dk,
             ns.client(n),
@@ -1119,12 +1120,12 @@ mod tests {
         // Receivers stay alive in `held`, so no registration is pruned as dead.
         let mut held = Vec::new();
         let mut fill = |dk: &DelegateKey, client: usize, identity: AppIdentity| {
-            let (tx, rx) = mpsc::channel::<HostResult>(1);
+            let (tx, rx) = mpsc::channel::<HostNotification>(1);
             held.push(rx);
             assert!(register_app(dk, ns.client(client), identity, tx));
         };
         let refused = |dk: &DelegateKey, client: usize, identity: AppIdentity| {
-            let (tx, _rx) = mpsc::channel::<HostResult>(1);
+            let (tx, _rx) = mpsc::channel::<HostNotification>(1);
             register_app(dk, ns.client(client), identity, tx)
         };
         let newcomer = 1000;
@@ -1181,14 +1182,14 @@ mod tests {
         let dk = ns.key(0);
         let mut keepalive = Vec::new();
         for i in 0..MAX_APPS_PER_DELEGATE {
-            let (tx, rx) = mpsc::channel::<HostResult>(1);
+            let (tx, rx) = mpsc::channel::<HostNotification>(1);
             keepalive.push(rx);
             assert!(register_app(&dk, ns.client(i), AppIdentity::Local, tx));
         }
         // One incumbent's connection ends without a clean disconnect.
         drop(keepalive.pop());
 
-        let (tx, _rx) = mpsc::channel::<HostResult>(1);
+        let (tx, _rx) = mpsc::channel::<HostNotification>(1);
         assert!(
             register_app(
                 &dk,
@@ -1215,11 +1216,11 @@ mod tests {
         // Held for the whole test, as in `per_delegate_cap_rejects_excess_apps`.
         let mut keepalive = Vec::new();
         for i in 0..MAX_DELEGATES_PER_CLIENT {
-            let (tx, rx) = mpsc::channel::<HostResult>(1);
+            let (tx, rx) = mpsc::channel::<HostNotification>(1);
             keepalive.push(rx);
             assert!(register_app(&ns.key(i), client, AppIdentity::Local, tx));
         }
-        let (tx, _rx) = mpsc::channel::<HostResult>(1);
+        let (tx, _rx) = mpsc::channel::<HostNotification>(1);
         assert!(
             !register_app(
                 &ns.key(MAX_DELEGATES_PER_CLIENT),
@@ -1240,14 +1241,14 @@ mod tests {
         // a delegate that holds another client's live registration must leave
         // that registration alone.
         let shared = ns.key(MAX_DELEGATES_PER_CLIENT + 1);
-        let (other_tx, mut other_rx) = mpsc::channel::<HostResult>(1);
+        let (other_tx, mut other_rx) = mpsc::channel::<HostNotification>(1);
         assert!(register_app(
             &shared,
             ns.client(1),
             AppIdentity::Local,
             other_tx
         ));
-        let (tx, _rx2) = mpsc::channel::<HostResult>(1);
+        let (tx, _rx2) = mpsc::channel::<HostNotification>(1);
         assert!(!register_app(&shared, client, AppIdentity::Local, tx));
         assert_eq!(registration_count(&shared), 1);
         assert_eq!(route_to_apps(&shared, host_msg()), 1);
@@ -1260,13 +1261,13 @@ mod tests {
         let ns = Namespace::new();
         let dk = ns.key(0);
         let client = ns.client(0);
-        let (tx, _rx) = mpsc::channel::<HostResult>(1);
+        let (tx, _rx) = mpsc::channel::<HostNotification>(1);
         assert!(register_app(&dk, client, AppIdentity::Local, tx));
         remove_client(client);
         assert_eq!(route_to_apps(&dk, host_msg()), 0);
         // Count freed, so client can register up to the cap again.
         for i in 0..MAX_DELEGATES_PER_CLIENT {
-            let (tx, _rx) = mpsc::channel::<HostResult>(1);
+            let (tx, _rx) = mpsc::channel::<HostNotification>(1);
             assert!(register_app(&ns.key(i + 1), client, AppIdentity::Local, tx));
         }
     }
@@ -1277,13 +1278,13 @@ mod tests {
         let ns = Namespace::new();
         let dk = ns.key(0);
         let client = ns.client(0);
-        let (tx, rx) = mpsc::channel::<HostResult>(1);
+        let (tx, rx) = mpsc::channel::<HostNotification>(1);
         assert!(register_app(&dk, client, AppIdentity::Local, tx));
         drop(rx); // client gone
         assert_eq!(route_to_apps(&dk, host_msg()), 0);
         // Registration pruned and client count freed: can fill cap again.
         for i in 0..MAX_DELEGATES_PER_CLIENT {
-            let (t, _r) = mpsc::channel::<HostResult>(1);
+            let (t, _r) = mpsc::channel::<HostNotification>(1);
             assert!(register_app(&ns.key(i + 1), client, AppIdentity::Local, t));
         }
     }
@@ -1298,8 +1299,8 @@ mod tests {
     async fn sweep_prunes_closed_registration() {
         let ns = Namespace::new();
         let dk = ns.key(0);
-        let (dead_tx, dead_rx) = mpsc::channel::<HostResult>(1);
-        let (live_tx, mut live_rx) = mpsc::channel::<HostResult>(1);
+        let (dead_tx, dead_rx) = mpsc::channel::<HostNotification>(1);
+        let (live_tx, mut live_rx) = mpsc::channel::<HostNotification>(1);
         assert!(register_app(&dk, ns.client(0), AppIdentity::Local, dead_tx));
         assert!(register_app(&dk, ns.client(1), AppIdentity::Local, live_tx));
         drop(dead_rx);
@@ -1348,11 +1349,11 @@ mod tests {
     async fn idle_live_registration_still_receives_pushes() {
         let ns = Namespace::new();
         let dk = ns.key(0);
-        let (tx, mut rx) = mpsc::channel::<HostResult>(4);
+        let (tx, mut rx) = mpsc::channel::<HostNotification>(4);
         assert!(register_app(&dk, ns.client(0), AppIdentity::Local, tx));
         // An off-host registration lives by the same rule: it is never a
         // delivery target, but it is not reaped while connected either.
-        let (remote_tx, _remote_rx) = mpsc::channel::<HostResult>(4);
+        let (remote_tx, _remote_rx) = mpsc::channel::<HostNotification>(4);
         assert!(register_app(
             &dk,
             ns.client(1),
@@ -1382,9 +1383,9 @@ mod tests {
         let ns = Namespace::new();
         let dk = ns.key(0);
         let client = ns.client(0);
-        let (old_tx, old_rx) = mpsc::channel::<HostResult>(4);
+        let (old_tx, old_rx) = mpsc::channel::<HostNotification>(4);
         assert!(register_app(&dk, client, AppIdentity::Local, old_tx));
-        let (new_tx, mut new_rx) = mpsc::channel::<HostResult>(4);
+        let (new_tx, mut new_rx) = mpsc::channel::<HostNotification>(4);
         assert!(register_app(&dk, client, AppIdentity::Local, new_tx));
         drop(old_rx);
 
@@ -1424,9 +1425,9 @@ mod tests {
         let ns = Namespace::new();
         let dk = ns.key(0);
 
-        let (app_tx, mut app_rx) = mpsc::channel::<HostResult>(4);
-        let (cli_tx, mut cli_rx) = mpsc::channel::<HostResult>(4);
-        let (remote_tx, mut remote_rx) = mpsc::channel::<HostResult>(4);
+        let (app_tx, mut app_rx) = mpsc::channel::<HostNotification>(4);
+        let (cli_tx, mut cli_rx) = mpsc::channel::<HostNotification>(4);
+        let (remote_tx, mut remote_rx) = mpsc::channel::<HostNotification>(4);
 
         assert!(register_app(&dk, ns.client(0), AppIdentity::Local, app_tx));
         assert!(register_app(&dk, ns.client(1), AppIdentity::Local, cli_tx));
@@ -1462,7 +1463,7 @@ mod tests {
     async fn skipped_remote_registration_is_retained_not_evicted() {
         let ns = Namespace::new();
         let dk = ns.key(0);
-        let (remote_tx, _remote_rx) = mpsc::channel::<HostResult>(4);
+        let (remote_tx, _remote_rx) = mpsc::channel::<HostNotification>(4);
         assert!(register_app(
             &dk,
             ns.client(0),
@@ -1490,7 +1491,7 @@ mod tests {
     async fn dead_non_local_registration_is_pruned_not_parked() {
         let ns = Namespace::new();
         let dk = ns.key(0);
-        let (remote_tx, remote_rx) = mpsc::channel::<HostResult>(4);
+        let (remote_tx, remote_rx) = mpsc::channel::<HostNotification>(4);
         assert!(register_app(
             &dk,
             ns.client(0),
@@ -1531,19 +1532,19 @@ mod tests {
         let off_host_cap = MAX_APPS_PER_DELEGATE - LOCAL_RESERVED_SLOTS;
         let mut keepalive = Vec::new();
         for i in 0..off_host_cap {
-            let (tx, rx) = mpsc::channel::<HostResult>(1);
+            let (tx, rx) = mpsc::channel::<HostNotification>(1);
             keepalive.push(rx);
             assert!(register_app(&dk, ns.client(i), AppIdentity::Remote, tx));
         }
         // Counterfactual: at the off-host cap, a live set refuses the next one.
-        let (tx, _rx) = mpsc::channel::<HostResult>(1);
+        let (tx, _rx) = mpsc::channel::<HostNotification>(1);
         assert!(
             !register_app(&dk, ns.client(off_host_cap), AppIdentity::Remote, tx),
             "the off-host cap must hold while every incumbent is live"
         );
 
         drop(keepalive.pop());
-        let (tx, _rx2) = mpsc::channel::<HostResult>(1);
+        let (tx, _rx2) = mpsc::channel::<HostNotification>(1);
         assert!(
             register_app(&dk, ns.client(off_host_cap), AppIdentity::Remote, tx),
             "a dead off-host registration must not hold an off-host slot"
@@ -1581,7 +1582,7 @@ mod tests {
         let mut keepalive = Vec::new();
         let mut accepted = 0usize;
         for i in 0..MAX_APPS_PER_DELEGATE {
-            let (tx, rx) = mpsc::channel::<HostResult>(1);
+            let (tx, rx) = mpsc::channel::<HostNotification>(1);
             keepalive.push(rx);
             if register_app(&dk, ns.client(i), AppIdentity::Remote, tx) {
                 accepted += 1;
@@ -1594,7 +1595,7 @@ mod tests {
         );
 
         // The local app must still get in, and must actually receive output.
-        let (local_tx, mut local_rx) = mpsc::channel::<HostResult>(4);
+        let (local_tx, mut local_rx) = mpsc::channel::<HostNotification>(4);
         assert!(
             register_app(
                 &dk,
@@ -1618,7 +1619,7 @@ mod tests {
     async fn withhold_is_reported_once_per_registration() {
         let ns = Namespace::new();
         let dk = ns.key(0);
-        let (remote_tx, _remote_rx) = mpsc::channel::<HostResult>(4);
+        let (remote_tx, _remote_rx) = mpsc::channel::<HostNotification>(4);
         assert!(register_app(
             &dk,
             ns.client(0),
@@ -1656,7 +1657,7 @@ mod tests {
     async fn full_channel_is_reported_once_per_stall() {
         let ns = Namespace::new();
         let dk = ns.key(0);
-        let (tx, mut rx) = mpsc::channel::<HostResult>(1);
+        let (tx, mut rx) = mpsc::channel::<HostNotification>(1);
         assert!(register_app(&dk, ns.client(0), AppIdentity::Local, tx));
 
         assert_eq!(route_to_apps(&dk, host_msg()), 1, "fills the channel");
@@ -1698,8 +1699,8 @@ mod tests {
     async fn delivery_keys_only_on_locality_not_on_app_identity() {
         let ns = Namespace::new();
         let dk = ns.key(0);
-        let (a_tx, mut a_rx) = mpsc::channel::<HostResult>(4);
-        let (b_tx, mut b_rx) = mpsc::channel::<HostResult>(4);
+        let (a_tx, mut a_rx) = mpsc::channel::<HostNotification>(4);
+        let (b_tx, mut b_rx) = mpsc::channel::<HostNotification>(4);
         assert!(register_app(&dk, ns.client(0), AppIdentity::Local, a_tx));
         assert!(register_app(&dk, ns.client(1), AppIdentity::Local, b_tx));
 
@@ -1709,10 +1710,10 @@ mod tests {
     }
 
     /// Payload of the single `ApplicationMessage` in a routed message.
-    fn payload_of(msg: HostResult) -> Vec<u8> {
+    fn payload_of(msg: HostNotification) -> Vec<u8> {
         use freenet_stdlib::client_api::HostResponse;
         use freenet_stdlib::prelude::OutboundDelegateMsg;
-        match msg {
+        match msg.as_result() {
             Ok(HostResponse::DelegateResponse { values, .. }) => match values.as_slice() {
                 [OutboundDelegateMsg::ApplicationMessage(m)] => m.payload.clone(),
                 other => panic!("expected one ApplicationMessage, got {other:?}"),
@@ -1746,11 +1747,11 @@ mod tests {
         let dk = ns.key(0);
         let a = UserSecretContext::from_token(b"registry-route-user-a");
         let b = UserSecretContext::from_token(b"registry-route-user-b");
-        let (a1_tx, mut a1_rx) = mpsc::channel::<HostResult>(4);
-        let (a2_tx, mut a2_rx) = mpsc::channel::<HostResult>(4);
-        let (a_remote_tx, mut a_remote_rx) = mpsc::channel::<HostResult>(4);
-        let (b_tx, mut b_rx) = mpsc::channel::<HostResult>(4);
-        let (none_tx, mut none_rx) = mpsc::channel::<HostResult>(4);
+        let (a1_tx, mut a1_rx) = mpsc::channel::<HostNotification>(4);
+        let (a2_tx, mut a2_rx) = mpsc::channel::<HostNotification>(4);
+        let (a_remote_tx, mut a_remote_rx) = mpsc::channel::<HostNotification>(4);
+        let (b_tx, mut b_rx) = mpsc::channel::<HostNotification>(4);
+        let (none_tx, mut none_rx) = mpsc::channel::<HostNotification>(4);
         for (n, identity, user, tx) in [
             (0, AppIdentity::Local, Some(*a.user_id()), a1_tx),
             (1, AppIdentity::Local, Some(*a.user_id()), a2_tx),
@@ -1820,8 +1821,8 @@ mod tests {
         let dk = ns.key(0);
         let a = UserSecretContext::from_token(b"registry-prune-user-a");
         let b = UserSecretContext::from_token(b"registry-prune-user-b");
-        let (a_tx, mut a_rx) = mpsc::channel::<HostResult>(4);
-        let (b_tx, b_rx) = mpsc::channel::<HostResult>(4);
+        let (a_tx, mut a_rx) = mpsc::channel::<HostNotification>(4);
+        let (b_tx, b_rx) = mpsc::channel::<HostNotification>(4);
         assert!(register_app_for_user(
             &dk,
             ns.client(0),
@@ -1948,10 +1949,10 @@ mod tests {
         let v = UserSecretContext::from_token(b"registry-both-user-v");
         let app_a = ContractInstanceId::new([0xA2; 32]);
         let app_b = ContractInstanceId::new([0xB2; 32]);
-        let (ua_tx, mut ua_rx) = mpsc::channel::<HostResult>(4);
-        let (ub_tx, mut ub_rx) = mpsc::channel::<HostResult>(4);
-        let (ut_tx, mut ut_rx) = mpsc::channel::<HostResult>(4);
-        let (va_tx, mut va_rx) = mpsc::channel::<HostResult>(4);
+        let (ua_tx, mut ua_rx) = mpsc::channel::<HostNotification>(4);
+        let (ub_tx, mut ub_rx) = mpsc::channel::<HostNotification>(4);
+        let (ut_tx, mut ut_rx) = mpsc::channel::<HostNotification>(4);
+        let (va_tx, mut va_rx) = mpsc::channel::<HostNotification>(4);
         for (n, user, app, tx) in [
             (0, &u, Some(app_a), ua_tx),
             (1, &u, Some(app_b), ub_tx),

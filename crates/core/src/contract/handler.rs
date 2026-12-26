@@ -1710,7 +1710,7 @@ pub(crate) enum ContractHandlerEvent {
         key: ContractInstanceId,
         client_id: ClientId,
         summary: Option<StateSummary<'static>>,
-        subscriber_listener: mpsc::Sender<HostResult>,
+        subscriber_listener: mpsc::Sender<crate::client_events::HostNotification>,
         /// Hosted-mode user that owns this subscription (`None` outside hosted
         /// mode or for tokenless connections).
         user: Option<crate::wasm_runtime::UserId>,

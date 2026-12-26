@@ -55,6 +55,7 @@ async fn store_contract(
 // =========================================================================
 
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(subscriber_logs)]
 async fn test_per_contract_subscriber_limit_enforced() {
     let mut executor = create_executor().await;
     let key = store_contract(&mut executor, b"sub_limit_test").await;
@@ -96,6 +97,7 @@ async fn test_per_contract_subscriber_limit_enforced() {
 /// client matching on the returned key could never match it against the
 /// contract it actually subscribed to.
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(subscriber_logs)]
 async fn test_subscriber_limit_error_carries_real_contract_key() {
     use freenet_stdlib::client_api::{ContractError as StdContractError, RequestError};
 
@@ -149,6 +151,7 @@ async fn test_subscriber_limit_error_carries_real_contract_key() {
 /// (the second `subscriber_limit_error` call site in
 /// `bridged_register_contract_notifier`).
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(subscriber_logs)]
 async fn test_per_client_limit_error_carries_real_contract_key() {
     use freenet_stdlib::client_api::{ContractError as StdContractError, RequestError};
 
@@ -208,6 +211,7 @@ async fn test_per_client_limit_error_carries_real_contract_key() {
 // =========================================================================
 
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(subscriber_logs)]
 async fn test_per_client_subscription_limit_enforced() {
     let mut executor = create_executor().await;
     let client_id = ClientId::next();
@@ -1167,7 +1171,7 @@ async fn reconnecting_clients_leave_no_stale_subscriptions() {
 
         put(&mut executor, &contract, &mut version).await;
         assert!(
-            matches!(rx.try_recv(), Ok(Ok(_))),
+            matches!(rx.try_recv().as_ref().map(|m| m.as_result()), Ok(Ok(_))),
             "cycle {cycle}: the connected client must receive the update"
         );
 
@@ -1293,7 +1297,7 @@ async fn partial_failure_prunes_only_the_dead_subscriber_local() {
     );
 
     // And the survivor actually got its notification.
-    match live_rx.try_recv() {
+    match live_rx.try_recv().as_ref().map(|m| m.as_result()) {
         Ok(Ok(resp)) => {
             let as_str = format!("{resp:?}");
             assert!(
@@ -1381,7 +1385,7 @@ async fn partial_failure_prunes_only_the_dead_subscriber_shared() {
     );
     drop(summaries);
 
-    match live_rx.try_recv() {
+    match live_rx.try_recv().as_ref().map(|m| m.as_result()) {
         Ok(Ok(resp)) => {
             let as_str = format!("{resp:?}");
             assert!(
@@ -1429,8 +1433,10 @@ async fn full_channel_drop_forces_full_state_resync_local() {
 
     // Saturate the channel so the next try_send returns Full.
     for _ in 0..SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE {
-        tx.try_send(Ok(freenet_stdlib::client_api::HostResponse::Ok))
-            .expect("prefill the subscriber channel to capacity");
+        tx.try_send(crate::client_events::HostNotification::unique(Ok(
+            freenet_stdlib::client_api::HostResponse::Ok,
+        )))
+        .expect("prefill the subscriber channel to capacity");
     }
 
     // Update 1: dropped, because the channel is full.
@@ -1470,7 +1476,7 @@ async fn full_channel_drop_forces_full_state_resync_local() {
         .expect("store contract");
 
     let received = rx.try_recv().expect("the resync notification must arrive");
-    match received {
+    match received.as_result() {
         Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
             ContractResponse::UpdateNotification { update, .. },
         )) => {
@@ -1521,8 +1527,10 @@ async fn full_channel_drop_forces_full_state_resync_shared() {
     );
 
     for _ in 0..SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE {
-        tx.try_send(Ok(freenet_stdlib::client_api::HostResponse::Ok))
-            .expect("prefill the subscriber channel to capacity");
+        tx.try_send(crate::client_events::HostNotification::unique(Ok(
+            freenet_stdlib::client_api::HostResponse::Ok,
+        )))
+        .expect("prefill the subscriber channel to capacity");
     }
 
     // Update 1: dropped, channel full.
@@ -1561,7 +1569,7 @@ async fn full_channel_drop_forces_full_state_resync_shared() {
         .expect("store contract");
 
     let received = rx.try_recv().expect("the resync notification must arrive");
-    match received {
+    match received.as_result() {
         Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
             ContractResponse::UpdateNotification { update, .. },
         )) => {
@@ -1836,6 +1844,7 @@ async fn bad_summary_delta_error_falls_back_and_notifies_remaining_subscribers_l
     match bad_rx
         .try_recv()
         .expect("subscriber with failing summary must receive full-state fallback")
+        .as_result()
     {
         Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
             ContractResponse::UpdateNotification { update, .. },
@@ -1851,6 +1860,7 @@ async fn bad_summary_delta_error_falls_back_and_notifies_remaining_subscribers_l
     match healthy_rx
         .try_recv()
         .expect("remaining healthy subscriber must still receive its notification")
+        .as_result()
     {
         Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
             ContractResponse::UpdateNotification { update, .. },
@@ -1895,6 +1905,7 @@ async fn bad_summary_delta_error_falls_back_and_notifies_remaining_subscribers_l
     match bad_rx
         .try_recv()
         .expect("bad_client must receive second notification")
+        .as_result()
     {
         Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
             ContractResponse::UpdateNotification { update, .. },
@@ -1904,6 +1915,7 @@ async fn bad_summary_delta_error_falls_back_and_notifies_remaining_subscribers_l
     match healthy_rx
         .try_recv()
         .expect("healthy_client must receive second notification")
+        .as_result()
     {
         Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
             ContractResponse::UpdateNotification { update, .. },
@@ -1968,6 +1980,7 @@ async fn bad_summary_delta_error_falls_back_and_notifies_remaining_subscribers_s
     match bad_rx
         .try_recv()
         .expect("subscriber with failing summary must receive full-state fallback")
+        .as_result()
     {
         Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
             ContractResponse::UpdateNotification { update, .. },
@@ -1983,6 +1996,7 @@ async fn bad_summary_delta_error_falls_back_and_notifies_remaining_subscribers_s
     match healthy_rx
         .try_recv()
         .expect("remaining healthy subscriber must still receive its notification")
+        .as_result()
     {
         Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
             ContractResponse::UpdateNotification { update, .. },
@@ -2025,6 +2039,7 @@ async fn bad_summary_delta_error_falls_back_and_notifies_remaining_subscribers_s
     match bad_rx
         .try_recv()
         .expect("bad_client must receive second notification (shared)")
+        .as_result()
     {
         Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
             ContractResponse::UpdateNotification { update, .. },
@@ -2034,6 +2049,7 @@ async fn bad_summary_delta_error_falls_back_and_notifies_remaining_subscribers_s
     match healthy_rx
         .try_recv()
         .expect("healthy_client must receive second notification (shared)")
+        .as_result()
     {
         Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
             ContractResponse::UpdateNotification { update, .. },
@@ -2056,6 +2072,7 @@ fn test_user_id(label: &str) -> crate::wasm_runtime::UserId {
 /// (4096), after which additional registrations are rejected with the real
 /// `ContractKey`.
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(subscriber_logs)]
 async fn test_hosted_subscribers_scale_to_4096_across_users() {
     use freenet_stdlib::client_api::{ContractError as StdContractError, RequestError};
 
@@ -2114,6 +2131,7 @@ async fn test_hosted_subscribers_scale_to_4096_across_users() {
 /// subscriptions on one contract so one user's tabs cannot exhaust the 4096
 /// shared cap or starve another user. Removing one frees a slot.
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(subscriber_logs)]
 async fn test_hosted_per_user_cap_enforced_without_starving_other_users() {
     use freenet_stdlib::client_api::{ContractError as StdContractError, RequestError};
 
@@ -2189,6 +2207,7 @@ async fn test_hosted_per_user_cap_enforced_without_starving_other_users() {
 /// `MAX_SUBSCRIBERS_PER_CONTRACT` (256), even when existing subscribers on the
 /// contract are hosted users.
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(subscriber_logs)]
 async fn test_non_hosted_cap_stays_256_even_with_hosted_subscribers() {
     let mut executor = create_executor().await;
     let key = store_contract(&mut executor, b"hosted_vs_local_cap").await;
@@ -2229,6 +2248,7 @@ async fn test_non_hosted_cap_stays_256_even_with_hosted_subscribers() {
 /// and preserves the entry's original `user` (so re-registration cannot
 /// transfer ownership to evade the per-user cap).
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(subscriber_logs)]
 async fn test_hosted_reregistration_succeeds_at_cap_and_preserves_user() {
     let mut executor = create_executor().await;
     let key = store_contract(&mut executor, b"hosted_rereg_cap").await;
@@ -2278,7 +2298,7 @@ async fn test_hosted_reregistration_succeeds_at_cap_and_preserves_user() {
 /// shared-storage fan-out arms.
 #[cfg(feature = "trace")]
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial]
+#[serial_test::serial(subscriber_logs)]
 async fn test_hosted_fanout_warning_threshold_standalone_and_shared() {
     use crate::contract::executor::{
         FANOUT_WARNING_THRESHOLD, HIGH_FANOUT_LOG, HOSTED_FANOUT_WARNING_THRESHOLD,
@@ -2398,13 +2418,15 @@ async fn test_hosted_fanout_warning_threshold_standalone_and_shared() {
             .await
             .expect("upsert shared 100");
         drop(guard);
-        let logs = messages.lock().unwrap();
-        assert!(
-            !logs
-                .iter()
-                .any(|l| l.starts_with("WARN") && l.contains("High subscriber count")),
-            "shared arm: 100 hosted subscribers must not warn; got: {logs:?}"
-        );
+        {
+            let logs = messages.lock().unwrap();
+            assert!(
+                !logs
+                    .iter()
+                    .any(|l| l.starts_with("WARN") && l.contains("High subscriber count")),
+                "shared arm: 100 hosted subscribers must not warn; got: {logs:?}"
+            );
+        }
 
         // Now push above HOSTED_FANOUT_WARNING_THRESHOLD (1025)
         let extra = HOSTED_FANOUT_WARNING_THRESHOLD + 1 - 100;
@@ -2430,12 +2452,14 @@ async fn test_hosted_fanout_warning_threshold_standalone_and_shared() {
             .await
             .expect("upsert shared 1025");
         drop(guard);
-        let logs = messages.lock().unwrap();
-        assert!(
-            logs.iter()
-                .any(|l| l.starts_with("WARN") && l.contains("High subscriber count")),
-            "shared arm: 1025 hosted subscribers must warn; got: {logs:?}"
-        );
+        {
+            let logs = messages.lock().unwrap();
+            assert!(
+                logs.iter()
+                    .any(|l| l.starts_with("WARN") && l.contains("High subscriber count")),
+                "shared arm: 1025 hosted subscribers must warn; got: {logs:?}"
+            );
+        }
 
         // Local subscribers still warn above FANOUT_WARNING_THRESHOLD (51)
         let mut local_subs = Vec::new();
@@ -2465,5 +2489,650 @@ async fn test_hosted_fanout_warning_threshold_standalone_and_shared() {
                 .any(|l| l.starts_with("WARN") && l.contains("High subscriber count")),
             "shared arm: 51 local subscribers must still warn; got: {logs:?}"
         );
+    }
+}
+
+/// Pure unit test for `fanout_warning_threshold`: empty and all-local slices
+/// use `FANOUT_WARNING_THRESHOLD` (50); any hosted subscriber (in any position)
+/// raises it to `HOSTED_FANOUT_WARNING_THRESHOLD` (1024).
+#[test]
+fn test_fanout_warning_threshold_pure() {
+    use crate::contract::executor::runtime::fanout_warning_threshold;
+    use crate::contract::executor::{FANOUT_WARNING_THRESHOLD, HOSTED_FANOUT_WARNING_THRESHOLD};
+
+    let make_entry = |user: Option<crate::wasm_runtime::UserId>| {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        SubscriberEntry::new(ClientId::next(), tx, user)
+    };
+    let hosted_user = test_user_id("pure-threshold-user");
+
+    assert_eq!(fanout_warning_threshold(&[]), FANOUT_WARNING_THRESHOLD);
+
+    let local_only: Vec<_> = (0..51).map(|_| make_entry(None)).collect();
+    assert_eq!(
+        fanout_warning_threshold(&local_only),
+        FANOUT_WARNING_THRESHOLD
+    );
+
+    let hosted_only = vec![make_entry(Some(hosted_user))];
+    assert_eq!(
+        fanout_warning_threshold(&hosted_only),
+        HOSTED_FANOUT_WARNING_THRESHOLD
+    );
+
+    let mut local_then_hosted: Vec<_> = (0..50).map(|_| make_entry(None)).collect();
+    local_then_hosted.push(make_entry(Some(hosted_user)));
+    assert_eq!(
+        fanout_warning_threshold(&local_then_hosted),
+        HOSTED_FANOUT_WARNING_THRESHOLD
+    );
+
+    let mut hosted_then_local = vec![make_entry(Some(hosted_user))];
+    hosted_then_local.extend((0..50).map(|_| make_entry(None)));
+    assert_eq!(
+        fanout_warning_threshold(&hosted_then_local),
+        HOSTED_FANOUT_WARNING_THRESHOLD
+    );
+}
+
+/// Verify exact fan-out warning boundaries (50 vs 51 local, 1024 vs 1025 hosted),
+/// mixed local+hosted lists (no warning at 51 when a hosted subscriber is present),
+/// and reverse-order transition when the last hosted subscriber unsubscribes
+/// (51 remaining local subscribers resume warning).
+#[cfg(feature = "trace")]
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(subscriber_logs)]
+async fn test_fanout_warning_boundaries_mixed_and_hosted_removal() {
+    use crate::contract::executor::{
+        FANOUT_WARNING_THRESHOLD, HIGH_FANOUT_LOG, HOSTED_FANOUT_WARNING_THRESHOLD,
+    };
+
+    let has_fanout_warn = |logs: &[String]| {
+        logs.iter()
+            .any(|l| l.starts_with("WARN") && l.contains("High subscriber count"))
+    };
+
+    // 1. Exact local boundary: 50 does NOT warn, 51 DOES warn.
+    {
+        let mut executor = create_executor().await;
+        let contract = test_contract(b"fanout_boundary_local");
+        let key = contract.key();
+        let instance_id = *key.id();
+        let mut receivers = Vec::new();
+        for _ in 0..FANOUT_WARNING_THRESHOLD {
+            let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+            executor
+                .register_contract_notifier(instance_id, ClientId::next(), tx, None, None)
+                .expect("register local subscriber");
+            receivers.push(rx);
+        }
+
+        HIGH_FANOUT_LOG.reset();
+        let (messages, guard) = install_log_capture();
+        executor
+            .upsert_contract_state(
+                key,
+                either::Either::Left(WrappedState::new(vec![1, 1])),
+                RelatedContracts::default(),
+                Some(contract),
+            )
+            .await
+            .expect("upsert 50 local");
+        drop(guard);
+        assert!(
+            !has_fanout_warn(&messages.lock().unwrap()),
+            "exactly {FANOUT_WARNING_THRESHOLD} local subscribers must not warn"
+        );
+
+        let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        executor
+            .register_contract_notifier(instance_id, ClientId::next(), tx, None, None)
+            .expect("register 51st local subscriber");
+        receivers.push(rx);
+
+        HIGH_FANOUT_LOG.reset();
+        let (messages, guard) = install_log_capture();
+        executor
+            .upsert_contract_state(
+                key,
+                either::Either::Left(WrappedState::new(vec![1, 2])),
+                RelatedContracts::default(),
+                None,
+            )
+            .await
+            .expect("upsert 51 local");
+        drop(guard);
+        assert!(
+            has_fanout_warn(&messages.lock().unwrap()),
+            "51 local subscribers must warn"
+        );
+    }
+
+    // 2. Exact hosted boundary: 1024 does NOT warn, 1025 DOES warn.
+    {
+        let mut executor = create_executor().await;
+        let contract = test_contract(b"fanout_boundary_hosted");
+        let key = contract.key();
+        let instance_id = *key.id();
+        let mut receivers = Vec::new();
+        for i in 0..HOSTED_FANOUT_WARNING_THRESHOLD {
+            let u = test_user_id(&format!(
+                "boundary-hosted-{}",
+                i / MAX_SUBSCRIBERS_PER_CONTRACT
+            ));
+            let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+            executor
+                .register_contract_notifier(instance_id, ClientId::next(), tx, None, Some(u))
+                .expect("register hosted subscriber");
+            receivers.push(rx);
+        }
+
+        HIGH_FANOUT_LOG.reset();
+        let (messages, guard) = install_log_capture();
+        executor
+            .upsert_contract_state(
+                key,
+                either::Either::Left(WrappedState::new(vec![2, 1])),
+                RelatedContracts::default(),
+                Some(contract),
+            )
+            .await
+            .expect("upsert 1024 hosted");
+        drop(guard);
+        assert!(
+            !has_fanout_warn(&messages.lock().unwrap()),
+            "exactly {HOSTED_FANOUT_WARNING_THRESHOLD} hosted subscribers must not warn"
+        );
+
+        let extra_user = test_user_id("boundary-hosted-extra");
+        let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        executor
+            .register_contract_notifier(instance_id, ClientId::next(), tx, None, Some(extra_user))
+            .expect("register 1025th hosted subscriber");
+        receivers.push(rx);
+
+        HIGH_FANOUT_LOG.reset();
+        let (messages, guard) = install_log_capture();
+        executor
+            .upsert_contract_state(
+                key,
+                either::Either::Left(WrappedState::new(vec![2, 2])),
+                RelatedContracts::default(),
+                None,
+            )
+            .await
+            .expect("upsert 1025 hosted");
+        drop(guard);
+        assert!(
+            has_fanout_warn(&messages.lock().unwrap()),
+            "1025 hosted subscribers must warn"
+        );
+    }
+
+    // 3. Mixed local + hosted (51 local + 1 hosted) does NOT warn; after
+    //    removing the sole hosted subscriber, the 51 local subscribers DO warn.
+    {
+        let mut executor = create_executor().await;
+        let contract = test_contract(b"fanout_mixed_and_removal");
+        let key = contract.key();
+        let instance_id = *key.id();
+        let mut receivers = Vec::new();
+        for _ in 0..=FANOUT_WARNING_THRESHOLD {
+            let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+            executor
+                .register_contract_notifier(instance_id, ClientId::next(), tx, None, None)
+                .expect("register local subscriber");
+            receivers.push(rx);
+        }
+        let hosted_client = ClientId::next();
+        let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        executor
+            .register_contract_notifier(
+                instance_id,
+                hosted_client,
+                tx,
+                None,
+                Some(test_user_id("mixed-single-hosted")),
+            )
+            .expect("register hosted subscriber");
+        receivers.push(rx);
+
+        HIGH_FANOUT_LOG.reset();
+        let (messages, guard) = install_log_capture();
+        executor
+            .upsert_contract_state(
+                key,
+                either::Either::Left(WrappedState::new(vec![3, 1])),
+                RelatedContracts::default(),
+                Some(contract),
+            )
+            .await
+            .expect("upsert mixed 51 local + 1 hosted");
+        drop(guard);
+        assert!(
+            !has_fanout_warn(&messages.lock().unwrap()),
+            "51 local + 1 hosted must use hosted threshold and not warn"
+        );
+
+        assert!(executor.remove_client_subscription(instance_id, hosted_client));
+
+        HIGH_FANOUT_LOG.reset();
+        let (messages, guard) = install_log_capture();
+        executor
+            .upsert_contract_state(
+                key,
+                either::Either::Left(WrappedState::new(vec![3, 2])),
+                RelatedContracts::default(),
+                None,
+            )
+            .await
+            .expect("upsert 51 local after hosted removal");
+        drop(guard);
+        assert!(
+            has_fanout_warn(&messages.lock().unwrap()),
+            "51 remaining local subscribers must warn once the hosted subscriber leaves"
+        );
+    }
+}
+
+/// Repeated cap refusals and repeated high-fanout updates must each emit at
+/// most one WARN line per limiter window instead of flooding logs.
+#[cfg(feature = "trace")]
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(subscriber_logs)]
+async fn test_subscriber_cap_and_fanout_logs_are_rate_limited() {
+    use crate::contract::executor::{
+        CLIENT_CAP_LOG, CONTRACT_CAP_LOG, FANOUT_WARNING_THRESHOLD, HIGH_FANOUT_LOG,
+        USER_CONTRACT_CAP_LOG,
+    };
+
+    let mut executor = create_executor().await;
+    let contract = test_contract(b"rate_limit_subscriber_logs");
+    let key = contract.key();
+    let instance_id = *key.id();
+    executor
+        .upsert_contract_state(
+            key,
+            either::Either::Left(WrappedState::new(vec![1])),
+            RelatedContracts::default(),
+            Some(contract),
+        )
+        .await
+        .expect("store contract");
+
+    let user_a = test_user_id("rate-limit-user-a");
+    let mut receivers = Vec::new();
+    for _ in 0..MAX_SUBSCRIBERS_PER_CONTRACT {
+        let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        executor
+            .register_contract_notifier(instance_id, ClientId::next(), tx, None, Some(user_a))
+            .expect("fill user_a");
+        receivers.push(rx);
+    }
+
+    // 1. CONTRACT_CAP_LOG: 10 tokenless refusals emit exactly 1 WARN.
+    CONTRACT_CAP_LOG.reset();
+    let (messages, guard) = install_log_capture();
+    for _ in 0..10 {
+        let (tx, _rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        assert!(
+            executor
+                .register_contract_notifier(instance_id, ClientId::next(), tx, None, None)
+                .is_err()
+        );
+    }
+    drop(guard);
+    assert_eq!(
+        messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with("WARN") && l.contains("Subscriber limit reached for contract"))
+            .count(),
+        1,
+        "10 contract-cap refusals must emit exactly 1 WARN"
+    );
+
+    // 2. USER_CONTRACT_CAP_LOG: 10 per-user refusals emit exactly 1 WARN.
+    USER_CONTRACT_CAP_LOG.reset();
+    let (messages, guard) = install_log_capture();
+    for _ in 0..10 {
+        let (tx, _rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        assert!(
+            executor
+                .register_contract_notifier(instance_id, ClientId::next(), tx, None, Some(user_a))
+                .is_err()
+        );
+    }
+    drop(guard);
+    assert_eq!(
+        messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| {
+                l.starts_with("WARN")
+                    && l.contains("Per-user subscriber limit reached for contract")
+            })
+            .count(),
+        1,
+        "10 per-user-cap refusals must emit exactly 1 WARN"
+    );
+
+    // 3. CLIENT_CAP_LOG: 10 per-client refusals emit exactly 1 WARN.
+    let busy_client = ClientId::next();
+    for i in 0..MAX_SUBSCRIPTIONS_PER_CLIENT {
+        let c = ContractInstanceId::new({
+            let mut b = [0u8; 32];
+            b[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            b[31] = 0xEE;
+            b
+        });
+        let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        executor
+            .register_contract_notifier(c, busy_client, tx, None, None)
+            .expect("fill client cap");
+        receivers.push(rx);
+    }
+    CLIENT_CAP_LOG.reset();
+    let (messages, guard) = install_log_capture();
+    for i in 0..10u64 {
+        let c = ContractInstanceId::new({
+            let mut b = [0u8; 32];
+            b[..8].copy_from_slice(&i.to_le_bytes());
+            b[31] = 0xEF;
+            b
+        });
+        let (tx, _rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        assert!(
+            executor
+                .register_contract_notifier(c, busy_client, tx, None, None)
+                .is_err()
+        );
+    }
+    drop(guard);
+    assert_eq!(
+        messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with("WARN") && l.contains("Per-client subscription limit reached"))
+            .count(),
+        1,
+        "10 per-client-cap refusals must emit exactly 1 WARN"
+    );
+
+    // 4. HIGH_FANOUT_LOG: 5 repeated high-fanout updates emit exactly 1 WARN.
+    let mut local_exec = create_executor().await;
+    let fanout_contract = test_contract(b"rate_limit_high_fanout");
+    let fanout_key = fanout_contract.key();
+    let fanout_id = *fanout_key.id();
+    let mut local_rxs = Vec::new();
+    for _ in 0..=FANOUT_WARNING_THRESHOLD {
+        let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        local_exec
+            .register_contract_notifier(fanout_id, ClientId::next(), tx, None, None)
+            .expect("register local");
+        local_rxs.push(rx);
+    }
+    HIGH_FANOUT_LOG.reset();
+    let (messages, guard) = install_log_capture();
+    for i in 0..5u8 {
+        local_exec
+            .upsert_contract_state(
+                fanout_key,
+                either::Either::Left(WrappedState::new(vec![10, i])),
+                RelatedContracts::default(),
+                if i == 0 {
+                    Some(fanout_contract.clone())
+                } else {
+                    None
+                },
+            )
+            .await
+            .expect("upsert high fanout");
+    }
+    drop(guard);
+    assert_eq!(
+        messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with("WARN") && l.contains("High subscriber count"))
+            .count(),
+        1,
+        "5 high-fanout updates must emit exactly 1 WARN"
+    );
+}
+
+/// On both standalone and shared-storage fan-out arms, at most
+/// `MAX_DELTA_COMPUTATIONS_PER_FANOUT` (32) subscribers with cached summaries
+/// receive computed deltas; remaining subscribers fall back to a single
+/// `Arc`-shared full-state `HostNotification::Shared`.
+#[tokio::test(flavor = "current_thread")]
+async fn test_delta_computation_cap_falls_back_to_shared_full_state_local_and_shared() {
+    use crate::client_events::HostNotification;
+    use crate::contract::executor::MAX_DELTA_COMPUTATIONS_PER_FANOUT;
+    use std::sync::Arc;
+
+    let total = MAX_DELTA_COMPUTATIONS_PER_FANOUT + 5;
+    let payload = vec![0x42u8; 32];
+
+    let check_notifications = |receivers: &mut [tokio::sync::mpsc::Receiver<
+        HostNotification,
+    >],
+                               arm: &str| {
+        let mut delta_count = 0usize;
+        let mut shared_full_arcs = Vec::new();
+        for (idx, rx) in receivers.iter_mut().enumerate() {
+            let notif = rx
+                .try_recv()
+                .unwrap_or_else(|e| panic!("{arm}: subscriber {idx} missed update: {e}"));
+            match &notif {
+                HostNotification::Unique(res) => match res.as_ref() {
+                    Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
+                        ContractResponse::UpdateNotification {
+                            update: UpdateData::Delta(_),
+                            ..
+                        },
+                    )) => delta_count += 1,
+                    other => panic!("{arm}: expected Unique Delta for idx {idx}, got {other:?}"),
+                },
+                HostNotification::Shared(arc) => match arc.result() {
+                    Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
+                        ContractResponse::UpdateNotification {
+                            update: UpdateData::State(s),
+                            ..
+                        },
+                    )) => {
+                        assert_eq!(s.as_ref(), payload.as_slice());
+                        shared_full_arcs.push(Arc::clone(arc));
+                    }
+                    other => panic!("{arm}: expected Shared State for idx {idx}, got {other:?}"),
+                },
+            }
+        }
+        assert_eq!(
+            delta_count, MAX_DELTA_COMPUTATIONS_PER_FANOUT,
+            "{arm}: exactly MAX_DELTA_COMPUTATIONS_PER_FANOUT subscribers must get deltas"
+        );
+        assert_eq!(
+            shared_full_arcs.len(),
+            total - MAX_DELTA_COMPUTATIONS_PER_FANOUT,
+            "{arm}: remaining subscribers must fall back to shared full state"
+        );
+        for arc in &shared_full_arcs[1..] {
+            assert!(
+                Arc::ptr_eq(&shared_full_arcs[0], arc),
+                "{arm}: all full-state fallback subscribers must share one Arc<SharedNotification>"
+            );
+        }
+    };
+
+    // 1. Standalone (local) arm
+    {
+        let mut executor = create_executor().await;
+        let contract = test_contract(b"delta_cap_local_arm");
+        let key = contract.key();
+        let instance_id = *key.id();
+        let mut receivers = Vec::with_capacity(total);
+        for _ in 0..total {
+            let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+            executor
+                .register_contract_notifier(
+                    instance_id,
+                    ClientId::next(),
+                    tx,
+                    Some(StateSummary::from(vec![1u8, 2, 3])),
+                    None,
+                )
+                .expect("register summary subscriber (local)");
+            receivers.push(rx);
+        }
+        executor
+            .upsert_contract_state(
+                key,
+                either::Either::Left(WrappedState::new(payload.clone())),
+                RelatedContracts::default(),
+                Some(contract),
+            )
+            .await
+            .expect("upsert local delta cap");
+        check_notifications(&mut receivers, "local");
+    }
+
+    // 2. Shared-storage (DashMap) arm
+    {
+        let mut executor = create_executor().await;
+        let shared_notifications = Arc::new(dashmap::DashMap::new());
+        let shared_summaries = Arc::new(dashmap::DashMap::new());
+        executor.set_shared_notifications(
+            shared_notifications.clone(),
+            shared_summaries.clone(),
+            Arc::new(dashmap::DashMap::new()),
+        );
+
+        let contract = test_contract(b"delta_cap_shared_arm");
+        let key = contract.key();
+        let instance_id = *key.id();
+        let mut receivers = Vec::with_capacity(total);
+        let mut subs = Vec::with_capacity(total);
+        let mut summaries = std::collections::HashMap::with_capacity(total);
+        for _ in 0..total {
+            let cli = ClientId::next();
+            let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+            subs.push(SubscriberEntry::new(cli, tx, None));
+            summaries.insert(cli, Some(StateSummary::from(vec![1u8, 2, 3]).into_owned()));
+            receivers.push(rx);
+        }
+        subs.sort_by_key(|e| e.client_id);
+        shared_notifications.insert(instance_id, subs);
+        shared_summaries.insert(instance_id, summaries);
+
+        executor
+            .upsert_contract_state(
+                key,
+                either::Either::Left(WrappedState::new(payload.clone())),
+                RelatedContracts::default(),
+                Some(contract),
+            )
+            .await
+            .expect("upsert shared delta cap");
+        check_notifications(&mut receivers, "shared");
+    }
+}
+
+/// Full-state fan-out across multiple subscribers (no cached summaries) must
+/// share a single `Arc<SharedNotification>` allocation on both standalone and
+/// shared-storage arms.
+#[tokio::test(flavor = "current_thread")]
+async fn test_full_state_fanout_shares_single_arc_allocation_local_and_shared() {
+    use crate::client_events::HostNotification;
+    use std::sync::Arc;
+
+    let count = 10usize;
+    let payload = vec![0x99u8; 64];
+
+    let assert_all_same_arc =
+        |receivers: &mut [tokio::sync::mpsc::Receiver<HostNotification>], arm: &str| {
+            let mut arcs = Vec::with_capacity(receivers.len());
+            for (idx, rx) in receivers.iter_mut().enumerate() {
+                let notif = rx
+                    .try_recv()
+                    .unwrap_or_else(|e| panic!("{arm}: subscriber {idx} missed update: {e}"));
+                match notif {
+                    HostNotification::Shared(arc) => arcs.push(arc),
+                    HostNotification::Unique(_) => {
+                        panic!("{arm}: full-state fan-out subscriber {idx} should get Shared")
+                    }
+                }
+            }
+            assert_eq!(arcs.len(), count);
+            for arc in &arcs[1..] {
+                assert!(
+                    Arc::ptr_eq(&arcs[0], arc),
+                    "{arm}: every full-state subscriber must share one Arc<SharedNotification>"
+                );
+            }
+        };
+
+    // 1. Standalone (local) arm
+    {
+        let mut executor = create_executor().await;
+        let contract = test_contract(b"shared_arc_local_arm");
+        let key = contract.key();
+        let instance_id = *key.id();
+        let mut receivers = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+            executor
+                .register_contract_notifier(instance_id, ClientId::next(), tx, None, None)
+                .expect("register local");
+            receivers.push(rx);
+        }
+        executor
+            .upsert_contract_state(
+                key,
+                either::Either::Left(WrappedState::new(payload.clone())),
+                RelatedContracts::default(),
+                Some(contract),
+            )
+            .await
+            .expect("upsert local");
+        assert_all_same_arc(&mut receivers, "local");
+    }
+
+    // 2. Shared-storage (DashMap) arm
+    {
+        let mut executor = create_executor().await;
+        let shared_notifications = Arc::new(dashmap::DashMap::new());
+        let shared_summaries = Arc::new(dashmap::DashMap::new());
+        executor.set_shared_notifications(
+            shared_notifications.clone(),
+            shared_summaries,
+            Arc::new(dashmap::DashMap::new()),
+        );
+        let contract = test_contract(b"shared_arc_shared_arm");
+        let key = contract.key();
+        let instance_id = *key.id();
+        let mut receivers = Vec::with_capacity(count);
+        let mut subs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+            subs.push(SubscriberEntry::new(ClientId::next(), tx, None));
+            receivers.push(rx);
+        }
+        subs.sort_by_key(|e| e.client_id);
+        shared_notifications.insert(instance_id, subs);
+        executor
+            .upsert_contract_state(
+                key,
+                either::Either::Left(WrappedState::new(payload)),
+                RelatedContracts::default(),
+                Some(contract),
+            )
+            .await
+            .expect("upsert shared");
+        assert_all_same_arc(&mut receivers, "shared");
     }
 }

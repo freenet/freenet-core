@@ -756,7 +756,7 @@ where
         &mut self,
         _key: ContractInstanceId,
         _cli_id: ClientId,
-        _notification_ch: tokio::sync::mpsc::Sender<HostResult>,
+        _notification_ch: tokio::sync::mpsc::Sender<crate::client_events::HostNotification>,
         _summary: Option<StateSummary<'_>>,
         _user: Option<crate::wasm_runtime::UserId>,
     ) -> Result<(), Box<RequestError>> {
