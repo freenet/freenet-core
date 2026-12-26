@@ -813,6 +813,10 @@ pub enum SummariesEmitter {
     /// per-emitter arms must SUM to `interest_sync_summaries`; an untagged
     /// message would open a gap between the split and the arm it splits.
     SummaryRequest,
+    /// `node::spawn_subscribe_state_check`: one digest entry, sent to the peer
+    /// that answered our SUBSCRIBE (first subscribe and every renewal), so that
+    /// it sends us its state if ours is older (#6841). Digest form only.
+    SubscribeCheck,
     /// Residual: no emitter claimed this message. The `Default`, so it is also
     /// what a decoded inbound message carries.
     ///
