@@ -2084,7 +2084,8 @@ mod pr6636_subscribe_admission_tests {
             crate::ring::AccessType::Get,
             crate::ring::HostingCause::SubOpGet,
         );
-        // Recording a new subscriber reads the state first.
+        // Before it records the subscriber, the body fetch looks the contract up
+        // in the store.
         slow_gets(node_id, Duration::from_secs(1));
         let requester = peers[0].socket_addr().expect("peer addr");
         let node = op_manager.clone();
@@ -2146,6 +2147,7 @@ mod pr6636_subscribe_admission_tests {
             "a contract that was not admitted must not gain a downstream subscriber"
         );
         assert_eq!(op_manager.ring.in_use_unhosted_count(), 0);
+        assert_eq!(op_manager.ring.subscriber_hold_count(), 0);
     }
 
     /// The relay-lane refusal case: the admission query is refused, so the

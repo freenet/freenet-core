@@ -579,6 +579,17 @@ fn finalize_host_subscribe_fetches_before_register() {
         fetch_pos < register_host_call && register_host_call < announce_pos,
         "finalize_host_subscribe must fetch, then register_host, then announce"
     );
+    // Held from before the fetch until the subscriber is recorded.
+    let hold_pos = fin
+        .find("let hold = op_manager.ring.hold_for_subscriber(")
+        .expect("finalize_host_subscribe must hold the contract");
+    let release_pos = fin
+        .find("drop(hold);")
+        .expect("finalize_host_subscribe must release the hold");
+    assert!(
+        hold_pos < fetch_pos && register_host_call < release_pos,
+        "the hold must cover the fetch and register_host"
+    );
 
     // Admit-before-register: a node registers a downstream subscriber only for
     // a contract it hosts, so the admission result gates the registration.

@@ -23,6 +23,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use freenet_stdlib::prelude::{CodeHash, ContractInstanceId, ContractKey};
@@ -35,6 +36,7 @@ use super::decision::{
 };
 use super::estimators::{AltRetrievabilityEstimator, ReadRatePriors, ReadRateState};
 use super::observation::{EvictionObservation, EvictionObservationReason};
+use super::subscriber_hold::SubscriberHolds;
 use crate::ring::Location;
 use crate::ring::interest::PeerKey;
 use crate::tracing::event_kind::{STATE_SIZE_BUCKET_COUNT, state_size_bucket};
@@ -752,8 +754,29 @@ impl HostedContract {
     }
 }
 
+/// The tier eviction, admission and the Tier-0 count rank `key` in, given its
+/// `(local, downstream)` subscriber counts. An unsubscribed contract with a live
+/// [`SubscriberHolds`] entry ranks as downstream-subscribed. Its counts stay 0,
+/// so it is still shed before any contract that has a subscriber.
+fn eviction_tier(
+    holds: &SubscriberHolds,
+    now: Instant,
+    key: &ContractKey,
+    (local, downstream): (usize, usize),
+) -> SubscriptionTier {
+    let tier = SubscriptionTier::from_counts(local, downstream);
+    if tier == SubscriptionTier::Unsubscribed && holds.is_held(key.id(), now) {
+        SubscriptionTier::DownstreamSubscribed
+    } else {
+        tier
+    }
+}
+
 /// Unified resource-aware hosting cache.
 pub struct HostingCache<T: TimeSource> {
+    /// Contracts a relayed SUBSCRIBE is still recording a subscriber for; see
+    /// [`eviction_tier`].
+    subscriber_holds: Arc<SubscriberHolds>,
     /// Maximum on-disk contract state bytes (Axis 0: `DiskBytes`).
     budget_bytes: u64,
     /// Current tracked contract state bytes.
@@ -833,6 +856,7 @@ impl<T: TimeSource> HostingCache<T> {
             tracked_cost_totals: [0.0; 3],
             last_cost_usage: [0.0; 3],
             tier0_count_cap: DEFAULT_MAX_TIER0_HOSTED_CONTRACTS,
+            subscriber_holds: Default::default(),
             last_shadow_prices: [0.0; RESOURCE_AXIS_COUNT],
             evictions_by_axis: [0; RESOURCE_AXIS_COUNT],
             evictions_by_tier: [0; SUBSCRIPTION_TIER_COUNT],
@@ -844,6 +868,11 @@ impl<T: TimeSource> HostingCache<T> {
             hosting_begins: [0; HostingCause::COUNT],
             time_source,
         }
+    }
+
+    /// The holds [`eviction_tier`] reads, for taking new ones.
+    pub(super) fn subscriber_holds(&self) -> &Arc<SubscriberHolds> {
+        &self.subscriber_holds
     }
 
     #[inline]
@@ -959,7 +988,7 @@ impl<T: TimeSource> HostingCache<T> {
         for (key, entry) in &self.contracts {
             let (local, downstream) = subscriber_counts(key);
             sub_snapshot.insert(*key, (local, downstream));
-            let tier = SubscriptionTier::from_counts(local, downstream);
+            let tier = eviction_tier(&self.subscriber_holds, now, key, (local, downstream));
             let dt = now.saturating_duration_since(entry.read_rate_updated_at);
             let lambda = entry
                 .read_rate
@@ -1128,7 +1157,9 @@ impl<T: TimeSource> HostingCache<T> {
     }
 
     /// Remove `victims` from the cache, with the accounting every eviction
-    /// shares. `sub_snapshot` holds each victim's (local, downstream) counts.
+    /// shares. `sub_snapshot` holds each victim's (local, downstream) counts,
+    /// which decide `was_in_use` and the statistics: a contract that only had a
+    /// hold has no subscription to tear down.
     fn evict_victims(
         &mut self,
         victims: Vec<(ContractKey, ResourceAxis)>,
@@ -1258,7 +1289,9 @@ impl<T: TimeSource> HostingCache<T> {
             let copies = by_code
                 .entry(*key.code_hash())
                 .or_insert_with(|| Some(Vec::new()));
-            if SubscriptionTier::from_counts(local, downstream) != SubscriptionTier::Unsubscribed {
+            if eviction_tier(&self.subscriber_holds, now, key, (local, downstream))
+                != SubscriptionTier::Unsubscribed
+            {
                 *copies = None;
                 continue;
             }
@@ -1297,11 +1330,12 @@ impl<T: TimeSource> HostingCache<T> {
     where
         G: Fn(&ContractKey) -> (usize, usize),
     {
+        let now = self.time_source.now();
         let mut by_code = HashMap::new();
         for (key, entry) in &self.contracts {
-            let (local, downstream) = subscriber_counts(key);
+            let tier = eviction_tier(&self.subscriber_holds, now, key, subscriber_counts(key));
             let bytes = by_code.entry(*key.code_hash()).or_insert(Some(0u64));
-            *bytes = match (*bytes, SubscriptionTier::from_counts(local, downstream)) {
+            *bytes = match (*bytes, tier) {
                 (Some(sum), SubscriptionTier::Unsubscribed) => {
                     Some(sum.saturating_add(entry.size_bytes))
                 }
@@ -1489,9 +1523,9 @@ impl<T: TimeSource> HostingCache<T> {
                     .saturating_sub(existing.size_bytes);
                 existing.size_bytes = size_bytes;
             }
-            let (c_subs, d_subs) = subscriber_counts(&key);
             let is_subscribed_now =
-                SubscriptionTier::from_counts(c_subs, d_subs) != SubscriptionTier::Unsubscribed;
+                eviction_tier(&self.subscriber_holds, now, &key, subscriber_counts(&key))
+                    != SubscriptionTier::Unsubscribed;
             let dt = now.saturating_duration_since(existing.read_rate_updated_at);
             existing
                 .read_rate
@@ -1550,9 +1584,9 @@ impl<T: TimeSource> HostingCache<T> {
                 self.post_eviction_costs.lookup_decayed(key.id(), now);
             let initial_cost_rates = [prev_cpu, prev_bw, prev_msgs];
 
-            let (c_subs_new, d_subs_new) = subscriber_counts(&key);
-            let is_subscribed_new = SubscriptionTier::from_counts(c_subs_new, d_subs_new)
-                != SubscriptionTier::Unsubscribed;
+            let is_subscribed_new =
+                eviction_tier(&self.subscriber_holds, now, &key, subscriber_counts(&key))
+                    != SubscriptionTier::Unsubscribed;
             let mut read_rate = ReadRateState::new();
             read_rate.observe(Duration::ZERO, is_client_read, is_transit_read);
             let contract = HostedContract {
@@ -1675,9 +1709,9 @@ impl<T: TimeSource> HostingCache<T> {
         // over currently Tier-0 entries only.
         self.read_rate_priors =
             ReadRatePriors::fit_online_mom(self.contracts.iter_mut().filter_map(|(key, e)| {
-                let (c, d) = subscriber_counts(key);
                 let is_subscribed_now =
-                    SubscriptionTier::from_counts(c, d) != SubscriptionTier::Unsubscribed;
+                    eviction_tier(&self.subscriber_holds, now, key, subscriber_counts(key))
+                        != SubscriptionTier::Unsubscribed;
                 e.advance_tier0_rate(now, is_subscribed_now, false, false);
                 (!is_subscribed_now).then_some((
                     e.tier0_post_admission_rate.discounted_client_reads,
@@ -1776,20 +1810,23 @@ impl<T: TimeSource> HostingCache<T> {
             .contracts
             .get(key)
             .is_some_and(|e| e.tier0_was_subscribed);
-        self.touch_with_tier(key, || was_sub);
+        self.touch_with_tier(key, || (0, usize::from(was_sub)));
     }
 
-    /// Touch a contract when served to a local client, evaluating `is_subscribed`
-    /// under the hosting cache lock and advancing Tier-0 post-admission rate stats.
+    /// Touch a contract when served to a local client, reading its
+    /// `(local, downstream)` counts under the hosting cache lock and advancing
+    /// Tier-0 post-admission rate stats.
     pub(crate) fn touch_with_tier(
         &mut self,
         key: &ContractKey,
-        is_subscribed: impl FnOnce() -> bool,
+        subscriber_counts: impl FnOnce() -> (usize, usize),
     ) {
         let seq = self.next_seq();
         let now = self.time_source.now();
         if let Some(existing) = self.contracts.get_mut(key) {
-            let is_subscribed_now = is_subscribed();
+            let is_subscribed_now =
+                eviction_tier(&self.subscriber_holds, now, key, subscriber_counts())
+                    != SubscriptionTier::Unsubscribed;
             let dt = now.saturating_duration_since(existing.read_rate_updated_at);
             existing.read_rate.observe(dt, true, false);
             existing.read_rate_updated_at = now;
@@ -1916,11 +1953,12 @@ impl<T: TimeSource> HostingCache<T> {
     where
         G: Fn(&ContractKey) -> (usize, usize),
     {
+        let now = self.time_source.now();
         self.contracts
             .keys()
             .filter(|k| {
-                let (local, downstream) = subscriber_counts(k);
-                SubscriptionTier::from_counts(local, downstream) == SubscriptionTier::Unsubscribed
+                eviction_tier(&self.subscriber_holds, now, k, subscriber_counts(k))
+                    == SubscriptionTier::Unsubscribed
             })
             .count() as u64
     }
@@ -3623,7 +3661,7 @@ mod tests {
         // must decay existing Tier-0 stats without adding subscribed exposure or reads.
         let dt_2d = Duration::from_secs(2 * 24 * 3600);
         time.advance_time(dt_2d);
-        cache.touch_with_tier(&k, || true);
+        cache.touch_with_tier(&k, || (0, 1));
         expected = expected.decayed_existing(dt_2d);
 
         time.advance_time(dt_2d);
@@ -3661,11 +3699,11 @@ mod tests {
                 < 1e-9
         );
 
-        // 5. Advance 6h back in Tier-0, exercise `touch_with_tier(..., || false)` directly,
+        // 5. Advance 6h back in Tier-0, exercise `touch_with_tier(..., || (0, 0))` directly,
         // then run `sweep_unified` and verify exact timestamp and exposure/read state.
         let dt_6h = Duration::from_secs(6 * 3600);
         time.advance_time(dt_6h);
-        cache.touch_with_tier(&k, || false);
+        cache.touch_with_tier(&k, || (0, 0));
         expected.observe(dt_6h, true, false);
         let _ = cache.sweep_unified(|_| (0, 0), &ContractCostSnapshot::default(), None);
         let entry = cache.contracts.get(&k).expect("entry");

@@ -608,25 +608,31 @@ shared handle_peer_interests_hashes helper):
     then registers; the registration itself re-checks hosting under the
     hosting-cache lock that eviction takes (add_downstream_subscriber_if_hosted),
     so a contract evicted since admission gains no subscriber. A refused
-    admission registers nothing and the requester gets the fetch-failure
-    answer, so its next renewal retries. A local-hit SUBSCRIBE requires state
-    AND code (has_contract_for_relay treats state without code as Missing and
-    the request routes onward). The relay GET paths register a subscribe=true
+    admission registers nothing. A requester not answered yet gets the
+    fetch-failure answer; one behind a forwarded SUBSCRIBE already has
+    Subscribed. Either way its next renewal retries. A local-hit SUBSCRIBE
+    requires state AND code (has_contract_for_relay treats state without code
+    as Missing and the request routes onward). The relay GET paths register a subscribe=true
     requester through the same hosted-only call, after the hosting step; that
     check is on hosting, not code. Never add a downstream subscriber through
     ring.add_downstream_subscriber (test-only); pins in subscribe/tests.rs and
     the GET and subscribe drivers forbid it.
-  → hold-until-registered: a relayed SUBSCRIBE takes ring.hold_for_subscriber
-    before it fetches and drops it once the registration has run. Until then
-    eviction ranks the contract as downstream-subscribed (eviction_counts), so a
-    node at its Tier-0 limit does not evict it in the gap, when the requester
-    of a forwarded SUBSCRIBE has already been told Subscribed. At most 512
-    contracts are held, each for at most 5 s from the first of the overlapping
+  → hold-until-registered: finalize_host_subscribe (the forwarded and recovery
+    SUBSCRIBE paths) takes ring.hold_for_subscriber before it fetches and drops
+    it once the registration has run. Until then eviction ranks the contract as
+    downstream-subscribed (eviction_tier in hosting/cache.rs), so a node at its
+    Tier-0 limit does not evict it in the gap, when the requester of a forwarded
+    SUBSCRIBE has already been told Subscribed. At most 512 contracts are
+    protected at once, each for at most 5 s from the first of the overlapping
     SUBSCRIBEs for it (later ones do not extend it); past the cap there is no
-    hold and the contract can be evicted. A hold is not demand: it never makes
-    a contract contract_in_use. Eviction, admission and Tier-0 counts must all
-    use eviction_counts, not local_and_downstream_counts, or they disagree on
-    which contracts are unsubscribed.
+    hold and the contract can be evicted. A hold is not demand: it changes no
+    subscriber count and never makes a contract contract_in_use. Inside the
+    hosting cache, rank a contract with eviction_tier, never with
+    SubscriptionTier::from_counts, except to decide whether a victim had
+    subscriptions to tear down (evict_victims). Not covered: a local-hit
+    SUBSCRIBE, which registers before it replies and otherwise routes onward,
+    and a relayed GET with subscribe=true, which has the same gap (clients'
+    GETs no longer set the flag on the wire).
   → in_use_unhosted_contracts (router snapshot and OTLP) gauges contracts with a
     downstream subscriber that are not in the hosting cache, and
     subscribe_unadmitted_{lane_overload,cannot_host,evicted}_total count
