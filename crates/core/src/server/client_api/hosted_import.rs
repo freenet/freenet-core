@@ -180,8 +180,15 @@ pub(crate) fn refuse_on_hosted_node(extensions: &axum::http::Extensions) -> Opti
 ///
 /// `pub(crate)` so the magic-link migration's local `pull-import` endpoint
 /// (`hosted_migrate`) — which also WRITES secrets into the local store from a
-/// same-origin dashboard POST — reuses this EXACT gate rather than duplicating
+/// same-origin dashboard POST — starts from this gate rather than duplicating
 /// (and drifting from) the loopback + trusted-origin + no-contract-token checks.
+///
+/// The origin check here accepts any trusted origin, not only the node's own.
+/// `POST /import` also requires the [`BUNDLE_KEY_HEADER`] header. An endpoint
+/// with no such header must add
+/// [`super::permission_prompts::origin_is_exactly_same_origin`] and
+/// [`super::permission_prompts::is_json_content_type`] after this gate, as
+/// `pull-import`, `bandwidth_limit` and `telemetry` do.
 pub(crate) fn import_gate_or_reject(
     headers: &HeaderMap,
     source_ip: Option<IpAddr>,
@@ -243,8 +250,9 @@ pub(crate) fn import_gate_or_reject(
     // `freenet secrets import --live` CLI, curl in a migration script) omits it
     // entirely. "Reject when missing" would break those clients; "enforce only
     // when present" is weaker and needs a deliberate call. Left as a follow-up
-    // decision rather than a silent default. Until then the Origin gate (#2) is
-    // the CSRF boundary.
+    // decision rather than a silent default. Until then the CSRF boundary is the
+    // Origin gate (#2) plus what each endpoint requires after it (see the doc
+    // comment above).
 
     Ok(())
 }
@@ -541,8 +549,8 @@ mod tests {
 
     /// On a hosted node the live import and the migration pull-import are
     /// refused, from a request that would otherwise pass their gate (loopback
-    /// source, localhost origin). On a node that is not hosted the same
-    /// request is not refused by this rule.
+    /// source, the node's own origin, JSON). On a node that is not hosted the
+    /// same request is not refused by this rule.
     ///
     /// FALSIFY by removing the `refuse_on_hosted_node` call from either
     /// handler: that route answers with something else.
@@ -553,7 +561,9 @@ mod tests {
 
         let request = |path: &str| {
             axum::http::Request::post(path)
+                .header("host", "localhost")
                 .header("origin", "http://localhost")
+                .header("content-type", "application/json")
                 .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
                 .body(Body::empty())
                 .unwrap()

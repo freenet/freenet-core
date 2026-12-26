@@ -222,8 +222,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::hosted_export::ExportOpManagerHandle;
 use super::permission_prompts::{
-    host_is_loopback, html_escape, origin_is_exactly_same_origin, peer_is_loopback,
-    refuse_when_hosted,
+    host_is_loopback, html_escape, is_json_content_type, origin_is_exactly_same_origin,
+    peer_is_loopback, refuse_when_hosted,
 };
 use crate::client_events::AuthToken;
 use crate::contract::delegate_capabilities::{
@@ -1035,15 +1035,7 @@ fn parse_json_body<T: serde::de::DeserializeOwned>(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<T, Box<Response>> {
-    let is_json = headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(';')
-                .next()
-                .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
-        });
-    if !is_json {
+    if !is_json_content_type(headers) {
         return Err(Box::new(refuse(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "expected application/json",
