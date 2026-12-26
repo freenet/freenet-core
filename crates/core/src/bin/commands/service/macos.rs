@@ -1,8 +1,8 @@
 #[cfg(target_os = "macos")]
-use anyhow::Context;
-#[cfg(target_os = "macos")]
-use anyhow::Result;
-#[cfg(target_os = "macos")]
+use super::mac_service::{self, StartTarget, UnixMacServiceOps};
+#[cfg(any(target_os = "macos", all(test, unix)))]
+use anyhow::{Context, Result};
+#[cfg(any(target_os = "macos", all(test, unix)))]
 use std::path::{Path, PathBuf};
 
 // macOS implementation using launchd
@@ -22,7 +22,7 @@ pub(super) fn install_service(system: bool) -> Result<()> {
 /// directory. Single source of truth shared by the install path (which
 /// writes the script), the update path, and the uninstall path (which
 /// removes it). Keep this in sync with `update.rs`'s wrapper derivation.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 pub(super) fn wrapper_script_path(home_dir: &Path) -> PathBuf {
     home_dir.join(".local/bin/freenet-service-wrapper.sh")
 }
@@ -36,7 +36,7 @@ pub(super) fn wrapper_script_path(home_dir: &Path) -> PathBuf {
 ///
 /// Regression target for #4290: install wrote three files, uninstall
 /// removed zero, leaving stale wrapper artifacts in `~/.local/bin`.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 pub(super) fn remove_wrapper_files(wrapper_path: &Path) -> Result<()> {
     use std::fs;
 
@@ -895,59 +895,82 @@ fn check_no_system_flag(system: bool) -> Result<()> {
     Ok(())
 }
 
-/// Stop and remove the Freenet launchd agent. Does not purge data.
+/// The operating system, and this process's uid and pid, for [`mac_service`].
+#[cfg(target_os = "macos")]
+fn with_mac_ops<T>(run: impl FnOnce(&UnixMacServiceOps<'_>, u32, u32) -> T) -> T {
+    let log_dir = super::purge::doctor_log_dir();
+    let never_abort = || false;
+    let ops = UnixMacServiceOps {
+        processes: super::purge::UnixOrphanReapOps::new(&log_dir, &never_abort),
+        launchctl: std::ffi::OsStr::new("launchctl"),
+    };
+    // SAFETY: libc::getuid is always safe; it touches no memory.
+    let uid = unsafe { libc::getuid() };
+    run(&ops, uid, std::process::id())
+}
+
+#[cfg(target_os = "macos")]
+fn stop_everything() -> Result<bool> {
+    with_mac_ops(|ops, uid, pid| mac_service::stop_everything(ops, uid, pid))
+}
+
+/// Refuse to continue with a purge while a node may be using the data.
+#[cfg(target_os = "macos")]
+pub(super) fn ensure_data_unused() -> Result<()> {
+    with_mac_ops(|ops, uid, pid| mac_service::ensure_data_unused(ops, uid, pid))
+}
+
+/// Stop Freenet and remove both launchd agents. Does not purge data. Fails if a
+/// node is still running afterwards.
 /// Returns true if a service was found and removed.
 #[cfg(target_os = "macos")]
 pub fn stop_and_remove_service(_system: bool) -> Result<bool> {
     let home_dir = dirs::home_dir().context("Failed to get home directory")?;
-    stop_and_remove_service_at(&home_dir)
+    with_mac_ops(|_, uid, _| mac_service::refuse_root(uid))?;
+    let stopped = stop_everything();
+    // Even if something is still running: the agents must not come back at the
+    // next login after an uninstall.
+    let removed = remove_service_files_at(&home_dir)?;
+    Ok(stopped? || removed)
 }
 
-/// Core of macOS uninstall, parametrized on the home directory so the
-/// cleanup-ordering invariant is unit-testable without touching the real
-/// `$HOME` or shelling out to `launchctl` (which only runs when the plist is
-/// present).
-#[cfg(target_os = "macos")]
-pub(super) fn stop_and_remove_service_at(home_dir: &Path) -> Result<bool> {
-    use std::fs;
-
-    let plist_path = home_dir.join("Library/LaunchAgents/org.freenet.node.plist");
-
+/// Remove both launchd agents' plists and the `install.sh` wrapper script.
+/// Returns whether either plist existed. Touches only files, so it can be
+/// tested without `launchctl`.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(super) fn remove_service_files_at(home_dir: &Path) -> Result<bool> {
     // Remove the auto-update wrapper script and its sidecar/backup files
     // (#4290). install writes `*.sh` + `*.sh.hash`; `freenet update` may
-    // leave a `*.sh.bak`. Missing files are not an error (idempotent), so we
-    // run this BEFORE the plist early-return: a partial or repeated uninstall
-    // can leave the plist already gone while the wrapper artifacts remain, and
-    // those must still be cleaned up.
+    // leave a `*.sh.bak`. A partial or repeated uninstall can leave them
+    // behind with the plist already gone, so this does not depend on it.
     remove_wrapper_files(&wrapper_script_path(home_dir))?;
 
-    if !plist_path.exists() {
-        return Ok(false);
+    let mut found = false;
+    for label in super::mac_service::AGENT_LABELS {
+        let plist = home_dir.join(format!("Library/LaunchAgents/{label}.plist"));
+        found |= plist.exists();
+        super::launch_at_login::remove_launch_agent_plist_at(&plist)
+            .with_context(|| format!("Failed to remove {}", plist.display()))?;
     }
-
-    if let Some(plist_path_str) = plist_path.to_str() {
-        // Unload the service if loaded (ignore errors as it may not be loaded)
-        let unload_status = std::process::Command::new("launchctl")
-            .args(["unload", plist_path_str])
-            .status();
-        if let Err(e) = unload_status {
-            eprintln!("Warning: Failed to unload service: {}", e);
-        }
-    }
-
-    // Remove the plist file
-    fs::remove_file(&plist_path).context("Failed to remove plist file")?;
-
-    Ok(true)
+    Ok(found)
 }
 
 #[cfg(target_os = "macos")]
 pub(super) fn uninstall_service(system: bool, purge: bool, keep_data: bool) -> Result<()> {
     check_no_system_flag(system)?;
 
-    stop_and_remove_service(system)?;
-
-    println!("Freenet service uninstalled.");
+    if stop_and_remove_service(system)? {
+        println!("Freenet service uninstalled.");
+    } else {
+        println!("No Freenet service was installed or running.");
+    }
+    if let Some(app) = installed_app() {
+        println!(
+            "{} is still installed, and opening it starts Freenet again. To remove Freenet \
+             completely, run `freenet uninstall`.",
+            app.display()
+        );
+    }
 
     if super::purge::should_purge(purge, keep_data)? {
         super::purge::purge_data_dirs(None)?;
@@ -965,14 +988,17 @@ pub(super) fn service_status(system: bool) -> Result<()> {
         .args(["list", "org.freenet.node"])
         .output()
         .context("Failed to check service status")?;
+    let legacy_loaded = output.status.success();
+    let processes = with_mac_ops(|ops, uid, pid| mac_service::running_processes(ops, uid, pid))?;
+    let report = mac_service::status_report(legacy_loaded, &processes);
 
-    if output.status.success() {
-        println!("Freenet service is running.");
-        if !output.stdout.is_empty() {
-            println!("{}", String::from_utf8_lossy(&output.stdout));
-        }
-    } else {
-        println!("Freenet service is not running.");
+    for line in &report.lines {
+        println!("{line}");
+    }
+    if legacy_loaded && !output.stdout.is_empty() {
+        println!("{}", String::from_utf8_lossy(&output.stdout));
+    }
+    if !report.running {
         std::process::exit(3); // Standard exit code for "not running"
     }
 
@@ -1143,9 +1169,14 @@ fn run_launchctl(
 pub(super) fn start_service(system: bool) -> Result<()> {
     check_no_system_flag(system)?;
     start_service_quiet(system)?;
+    print_started();
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn print_started() {
     println!("Freenet service started.");
     println!("Open http://127.0.0.1:7509/ in your browser to view your Freenet dashboard.");
-    Ok(())
 }
 
 /// `start_service` without the user-facing success banner, so callers that
@@ -1155,16 +1186,59 @@ pub(super) fn start_service(system: bool) -> Result<()> {
 #[cfg(target_os = "macos")]
 pub(super) fn start_service_quiet(system: bool) -> Result<()> {
     check_no_system_flag(system)?;
+    start(mac_service::start_target(
+        legacy_plist_path()?.exists(),
+        installed_app(),
+    )?)
+}
 
-    let plist_path = dirs::home_dir()
+#[cfg(target_os = "macos")]
+fn legacy_plist_path() -> Result<PathBuf> {
+    Ok(dirs::home_dir()
         .context("Failed to get home directory")?
-        .join("Library/LaunchAgents/org.freenet.node.plist");
+        .join("Library/LaunchAgents/org.freenet.node.plist"))
+}
 
-    if !plist_path.exists() {
-        anyhow::bail!("Service not installed. Run 'freenet service install' first.");
+/// Whether this Mac runs Freenet from Freenet.app, without the agent
+/// `freenet service install` registers.
+#[cfg(target_os = "macos")]
+pub(super) fn is_app_only_install() -> Result<bool> {
+    Ok(!legacy_plist_path()?.exists() && installed_app().is_some())
+}
+
+/// The installed Freenet.app, if there is one.
+#[cfg(target_os = "macos")]
+pub(crate) fn installed_app() -> Option<PathBuf> {
+    let mut folders = vec![PathBuf::from("/Applications")];
+    folders.extend(dirs::home_dir().map(|home| home.join("Applications")));
+    mac_service::installed_app(std::env::current_exe().ok().as_deref(), &folders)
+}
+
+#[cfg(target_os = "macos")]
+fn start(target: StartTarget) -> Result<()> {
+    match target {
+        StartTarget::LegacyAgent => start_legacy_agent(),
+        StartTarget::App(bundle) => with_mac_ops(|ops, uid, pid| {
+            let processes = mac_service::running_processes(ops, uid, pid)?;
+            if mac_service::app_is_running(&processes) {
+                anyhow::ensure!(
+                    mac_service::status_report(false, &processes).running,
+                    "Freenet.app is running, but its node is not. Choose Start in its menu bar \
+                     menu, or run `freenet service restart`."
+                );
+                return Ok(());
+            }
+            mac_service::open_app_and_wait(ops, &bundle, uid, pid)
+        }),
     }
+}
 
-    // `bootstrap` (not the deprecated `load`): see stop_service for why.
+#[cfg(target_os = "macos")]
+fn start_legacy_agent() -> Result<()> {
+    let plist_path = legacy_plist_path()?;
+
+    // `bootstrap`, not the deprecated `load`: against a live agent, `load` and
+    // `unload` print an error while still exiting 0 (#4900).
     match run_launchctl("bootstrap", &plist_path, true)? {
         LaunchctlOutcome::Ok | LaunchctlOutcome::AlreadyInState => Ok(()),
         LaunchctlOutcome::Failed(reason) => {
@@ -1180,47 +1254,42 @@ pub(super) fn start_service_quiet(system: bool) -> Result<()> {
 #[cfg(target_os = "macos")]
 pub(super) fn stop_service(system: bool) -> Result<()> {
     check_no_system_flag(system)?;
-
-    let plist_path = dirs::home_dir()
-        .context("Failed to get home directory")?
-        .join("Library/LaunchAgents/org.freenet.node.plist");
-
-    // `bootout`, not the deprecated `unload`: against a live agent, `unload`
-    // fails with `Unload failed: 5: Input/output error` while still exiting 0,
-    // so the service kept running and the CLI printed "stopped" anyway. The
-    // rest of the codebase already standardized on the modern domain-target
-    // subcommands — see `launch_at_login.rs::launchctl_bootout` and the
-    // `update.rs` wrapper-restart path.
-    match run_launchctl("bootout", &plist_path, false)? {
-        LaunchctlOutcome::Ok | LaunchctlOutcome::AlreadyInState => {
-            println!("Freenet service stopped.");
-            Ok(())
-        }
-        LaunchctlOutcome::Failed(reason) => {
-            anyhow::bail!(
-                "Failed to stop service: {reason}\n\
-                 Try `launchctl bootout gui/$(id -u) {}` for richer errors.",
-                plist_path.display()
-            )
-        }
+    if stop_everything()? {
+        println!("Freenet service stopped.");
+    } else {
+        println!("Freenet was not running.");
     }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
 pub(super) fn restart_service(system: bool) -> Result<()> {
     check_no_system_flag(system)?;
-    stop_service(false)?;
-    start_service(false)
+    let processes = with_mac_ops(|ops, uid, pid| mac_service::running_processes(ops, uid, pid))?;
+    let target =
+        mac_service::restart_target(&processes, legacy_plist_path()?.exists(), installed_app())?;
+    stop_everything()?;
+    start(target)?;
+    print_started();
+    Ok(())
 }
 
 /// `restart_service` that does not claim the node came up. Used by
-/// `service disable`, where the restart exists purely so the agent re-reads
-/// the disable marker and parks in its idle state.
+/// `service disable`, where the restart exists purely so the node re-reads
+/// the disable marker and parks in its idle state. Does not open an app that
+/// was not running.
 #[cfg(target_os = "macos")]
 pub(super) fn restart_service_quiet(system: bool) -> Result<()> {
     check_no_system_flag(system)?;
-    stop_service(false)?;
-    start_service_quiet(false)
+    let processes = with_mac_ops(|ops, uid, pid| mac_service::running_processes(ops, uid, pid))?;
+    let legacy_installed = legacy_plist_path()?.exists();
+    anyhow::ensure!(
+        legacy_installed || mac_service::app_is_running(&processes),
+        "neither Freenet.app nor the Freenet service is running"
+    );
+    let target = mac_service::restart_target(&processes, legacy_installed, installed_app())?;
+    stop_everything()?;
+    start(target)
 }
 
 #[cfg(target_os = "macos")]

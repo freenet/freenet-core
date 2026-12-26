@@ -82,8 +82,26 @@ impl UninstallCommand {
             collapse_windows_bin_tree(local_app_data);
         }
 
+        // macOS: the command-line links Freenet.app made. They are owned by
+        // root, and the app itself is the user's to move to the Trash, so this
+        // can end with something left to do.
+        #[cfg(target_os = "macos")]
+        let left_to_do = {
+            let (links_removed, link_command) = super::service::remove_installed_cli_symlinks();
+            removed_any |= links_removed;
+            remaining_mac_steps(link_command, super::service::installed_app().as_deref())
+        };
+        #[cfg(not(target_os = "macos"))]
+        let left_to_do: Vec<String> = Vec::new();
+
         // Summary
-        if !service_removed && !removed_any && !do_purge {
+        if !left_to_do.is_empty() {
+            println!();
+            println!("Almost done. To finish removing Freenet:");
+            for step in left_to_do {
+                println!("  - {step}");
+            }
+        } else if !service_removed && !removed_any && !do_purge {
             println!("Freenet does not appear to be installed.");
         } else {
             println!();
@@ -92,6 +110,16 @@ impl UninstallCommand {
 
         Ok(())
     }
+}
+
+/// What the user has to do by hand after `freenet uninstall` on a Mac.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn remaining_mac_steps(link_command: Option<String>, app: Option<&Path>) -> Vec<String> {
+    let link_step = link_command.map(|command| {
+        format!("Remove the command-line links, which needs your password: {command}")
+    });
+    let app_step = app.map(|app| format!("Move {} to the Trash.", app.display()));
+    link_step.into_iter().chain(app_step).collect()
 }
 
 /// Captures the process-environment values `get_install_dirs` needs. Pulling
@@ -127,6 +155,11 @@ fn remove_binaries(install_dir: &Path) -> Result<Vec<PathBuf>> {
 
     for name in binary_names() {
         let path = install_dir.join(name);
+        // Freenet.app's links in /usr/local/bin are root's: deleting one here
+        // would fail and end the uninstall. They have their own step.
+        if super::service::is_app_cli_link(&path) {
+            continue;
+        }
         if path.exists() {
             // On Windows, a running executable cannot delete itself. Skip with a hint.
             #[cfg(target_os = "windows")]
@@ -192,7 +225,13 @@ fn get_install_dirs(override_dir: Option<&Path>, env: &RuntimeEnv) -> Vec<PathBu
 
     let mut dirs: Vec<PathBuf> = Vec::new();
 
-    if let Some(parent) = env.current_exe_parent.as_ref() {
+    // Not from inside Freenet.app: deleting only its `fdev` would leave a broken
+    // app. The user moves the whole app to the Trash.
+    if let Some(parent) = env
+        .current_exe_parent
+        .as_ref()
+        .filter(|dir| super::service::macos_app_bundle_path(dir).is_none())
+    {
         dirs.push(parent.clone());
     }
 
@@ -446,5 +485,41 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         collapse_windows_bin_tree(tmp.path());
         assert!(tmp.path().exists());
+    }
+
+    /// `/usr/local/bin/freenet` is root's link into Freenet.app. Trying to
+    /// delete it as the user failed and ended the uninstall half way.
+    #[cfg(unix)]
+    #[test]
+    fn remove_binaries_leaves_the_apps_links_to_their_own_step() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let macos = tmp.path().join("Freenet.app/Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        for (name, link) in [("freenet-bin", "freenet"), ("fdev", "fdev")] {
+            std::fs::write(macos.join(name), b"fake").unwrap();
+            symlink(macos.join(name), tmp.path().join(link)).unwrap();
+        }
+        assert!(remove_binaries(tmp.path()).unwrap().is_empty());
+        assert!(tmp.path().join("freenet").exists());
+    }
+
+    #[test]
+    fn install_dirs_never_include_the_inside_of_the_app() {
+        let inside = Path::new("/Applications/Freenet.app/Contents/MacOS");
+        let env = env_with(Some(Path::new("/Users/a")), Some(inside));
+        assert!(!get_install_dirs(None, &env).contains(&inside.to_path_buf()));
+    }
+
+    #[test]
+    fn mac_uninstall_lists_what_is_left_to_do() {
+        assert!(remaining_mac_steps(None, None).is_empty());
+        let steps = remaining_mac_steps(
+            Some("sudo rm '/usr/local/bin/freenet'".into()),
+            Some(Path::new("/Applications/Freenet.app")),
+        );
+        assert_eq!(steps.len(), 2);
+        assert!(steps[0].contains("sudo rm '/usr/local/bin/freenet'"));
+        assert_eq!(steps[1], "Move /Applications/Freenet.app to the Trash.");
     }
 }

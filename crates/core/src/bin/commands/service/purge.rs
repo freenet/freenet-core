@@ -1183,8 +1183,16 @@ pub(super) fn service_doctor(system: bool) -> Result<()> {
     //    no_linger=false: preserve the default linger behaviour when
     //    re-templating a user service so a recovered headless install keeps
     //    auto-updating across logout (linger enabling is idempotent).
-    println!("  - Re-templating service wrapper/unit to the current binary...");
-    super::install_service(system, false)?;
+    //    Not for a Mac that runs Freenet.app: installing the agent there would
+    //    add a second Freenet competing for the same port at every login.
+    #[cfg(target_os = "macos")]
+    let app_only = super::macos::is_app_only_install()?;
+    #[cfg(not(target_os = "macos"))]
+    let app_only = false;
+    if !app_only {
+        println!("  - Re-templating service wrapper/unit to the current binary...");
+        super::install_service(system, false)?;
+    }
 
     // 2. Stop the managed service (best-effort: a wedged install may show the
     //    agent as not-running, in which case stop is a no-op we don't want to
@@ -1319,6 +1327,11 @@ pub fn purge_data(home_override: Option<&Path>) -> Result<()> {
 /// removed; `None` (always, off Linux) purges the invoking user's
 /// `ProjectDirs`.
 pub(super) fn purge_data_dirs(home_override: Option<&Path>) -> Result<()> {
+    // Checked here, right before deleting, because the user may have answered
+    // the purge prompt long after the service was stopped.
+    #[cfg(target_os = "macos")]
+    super::macos::ensure_data_unused()?;
+
     // If we have a home override (system mode on Linux), purge the service
     // user's XDG dirs via the manually-constructed paths. Otherwise use
     // ProjectDirs, which resolves from the current user.

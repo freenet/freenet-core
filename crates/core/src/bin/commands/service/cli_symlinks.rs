@@ -258,6 +258,64 @@ pub(super) fn is_translocated_path(path: &Path) -> bool {
     path.to_string_lossy().contains("/AppTranslocation/")
 }
 
+/// Whether `link` is one this module made: `freenet` or `fdev`, pointing at the
+/// matching binary inside a Freenet.app. The app may be gone already, or have
+/// been renamed by Finder (`Freenet 2.app`). Any other link, such as Homebrew's
+/// or one into another vendor's app, is not ours to delete.
+pub(crate) fn is_app_cli_link(link: &Path) -> bool {
+    let Ok(target) = std::fs::read_link(link) else {
+        return false; // absent, or a regular file
+    };
+    MANAGED_TOOLS.iter().any(|tool| {
+        link.file_name().is_some_and(|name| name == tool.link_name)
+            && target
+                .file_name()
+                .is_some_and(|name| name == tool.bundle_binary_name)
+    }) && target
+        .parent()
+        .filter(|dir| dir.ends_with("Contents/MacOS"))
+        .and_then(|dir| dir.ancestors().nth(2))
+        .and_then(|bundle| bundle.file_name()?.to_str())
+        .is_some_and(|name| name.starts_with("Freenet") && name.ends_with(".app"))
+}
+
+/// Remove the links [`macos_ensure_cli_symlinks`] made. Returns those removed
+/// and those that need an administrator.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn remove_cli_symlinks(bin_dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    MANAGED_TOOLS
+        .iter()
+        .map(|tool| bin_dir.join(tool.link_name))
+        .filter(|link| is_app_cli_link(link))
+        .partition(|link| std::fs::remove_file(link).is_ok())
+}
+
+/// The Terminal command that removes `links` with administrator rights.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn manual_removal_command(links: &[PathBuf]) -> String {
+    let mut command = "sudo rm".to_string();
+    for link in links {
+        command.push(' ');
+        command.push_str(&shell_quote(&link.to_string_lossy()));
+    }
+    command
+}
+
+/// Remove `/usr/local/bin/freenet` and `fdev` if they are links into
+/// Freenet.app. Returns whether any was removed, and the command to run for any
+/// that needs an administrator password.
+#[cfg(target_os = "macos")]
+pub(crate) fn remove_installed_cli_symlinks() -> (bool, Option<String>) {
+    let (removed, denied) = remove_cli_symlinks(Path::new(CLI_BIN_DIR));
+    for link in &removed {
+        println!("Removed {}", link.display());
+    }
+    (
+        !removed.is_empty(),
+        (!denied.is_empty()).then(|| manual_removal_command(&denied)),
+    )
+}
+
 // ── macOS-only execution ────────────────────────────────────────────────────
 
 /// Desktop notification for the declined/failed elevated-install case,
@@ -896,5 +954,80 @@ mod tests {
         let outcome = setup.launch(&setup.locked_bin_dir(), NEW_INSTALL, Ok(true));
         assert_eq!(outcome.prompts, 0, "{outcome:?}");
         assert!(!setup.marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_removes_only_our_links() {
+        use std::os::unix::fs::symlink;
+        let ours = "/Applications/Freenet.app/Contents/MacOS";
+        // Every target here is dangling, as it is once the app is in the Trash.
+        for (name, target, removed) in [
+            ("freenet", format!("{ours}/freenet-bin"), true),
+            ("fdev", format!("{ours}/fdev"), true),
+            (
+                "freenet",
+                "/Users/a/Freenet 2.app/Contents/MacOS/freenet-bin".into(),
+                true,
+            ),
+            ("freenet", format!("{ours}/fdev"), false),
+            ("other", format!("{ours}/fdev"), false),
+            (
+                "fdev",
+                "/Applications/Other.app/Contents/MacOS/fdev".into(),
+                false,
+            ),
+            (
+                "fdev",
+                "/Freenet.app/Other.app/Contents/MacOS/fdev".into(),
+                false,
+            ),
+            (
+                "freenet",
+                "/opt/homebrew/Cellar/freenet/1/bin/freenet".into(),
+                false,
+            ),
+        ] {
+            let bin = tempfile::tempdir().unwrap();
+            let link = bin.path().join(name);
+            symlink(&target, &link).unwrap();
+            let (gone, denied) = remove_cli_symlinks(bin.path());
+            assert_eq!(!gone.is_empty(), removed, "{name} -> {target}");
+            assert_eq!(link.symlink_metadata().is_err(), removed, "{target}");
+            assert!(denied.is_empty());
+        }
+        // A real binary is never a link of ours.
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::write(bin.path().join("freenet"), b"binary").unwrap();
+        assert_eq!(remove_cli_symlinks(bin.path()), (vec![], vec![]));
+        assert!(bin.path().join("freenet").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_that_need_an_administrator_get_an_exact_command() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        // SAFETY: geteuid touches no memory.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root can delete from a read-only directory
+        }
+        let bin = tempfile::tempdir().unwrap();
+        let link = bin.path().join("freenet");
+        symlink(
+            "/Applications/Freenet.app/Contents/MacOS/freenet-bin",
+            &link,
+        )
+        .unwrap();
+        let set_mode = |mode| {
+            std::fs::set_permissions(bin.path(), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set_mode(0o555);
+        let (removed, denied) = remove_cli_symlinks(bin.path());
+        set_mode(0o755);
+        assert!(removed.is_empty());
+        assert_eq!(
+            manual_removal_command(&denied),
+            format!("sudo rm '{}'", link.display())
+        );
     }
 }
