@@ -675,7 +675,7 @@ while IFS='|' read -r want comm command; do
     # shellcheck disable=SC2016
     got="$(FREENET_UNINSTALL_SH_LIB=1 sh -c '. "$1"; mac_kind "$2" "$3"' _ \
         "$REPO/scripts/uninstall.sh" "$comm" "$command")"
-    [[ "$got" != own ]] || got=node
+    [[ "$got" != own && "$got" != unsure ]] || got=node
     [[ "${got:-none}" == "$want" ]] || fail "uninstall.sh takes '$command' for '$got', not '$want'"
 done < "$REPO/scripts/mac-process-cases.txt"
 cp "$OUT/agent.plist" "$PLIST"

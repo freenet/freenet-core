@@ -902,14 +902,26 @@ STUB
     echo "$(id -u) $other_pid S $others/freenet network" > "$mac/extra"
     mac_uninstall --purge && fail "$case_name" "the rows are not read"
     alive "$other_pid" || fail "$case_name" "killed the node"
+    # One that may be a node is not stopped, but nothing is purged under it.
+    echo "$(id -u) $other_pid S $others/freenet --id my update" > "$mac/extra"
+    mac_uninstall --purge && fail "$case_name" "purged data that may be in use"
+    grep -q "still running (pid $other_pid)" "$home/out.log" || fail "$case_name" "got: $(cat "$home/out.log")"
     # Root's is not ours to stop, but it may use our data.
     echo "0 $other_pid S $others/freenet network" > "$mac/extra"
     mac_uninstall --keep-data || fail "$case_name" "exit $?: $(cat "$home/out.log")"
     mac_uninstall --purge && fail "$case_name" "purged data that root's node may use"
     grep -q "using the data (pid $other_pid)" "$home/out.log" || fail "$case_name" "got: $(cat "$home/out.log")"
+    # Nor can we signal it, which does not mean that it has exited.
+    kill "$tail_pid" # which only comm tells from the updater
+    wait "$tail_pid" 2>/dev/null
+    echo "0 1 S $others/freenet network" > "$mac/extra"
+    touch "$mac/comm-broken"
+    mac_uninstall --purge && fail "$case_name" "purged data when ps failed on root's node"
+    rm "$mac/comm-broken"
+    grep -q "using the data (pid 1)" "$home/out.log" || fail "$case_name" "got: $(cat "$home/out.log")"
     rm -f "$mac/extra-from"
-    kill "$other_pid" "$tail_pid"
-    wait "$other_pid" "$tail_pid" 2>/dev/null
+    kill "$other_pid"
+    wait "$other_pid" 2>/dev/null
     rm -rf "$others"
     [ "$fails" -eq "$before" ] && pass "$case_name"
 
@@ -1037,8 +1049,8 @@ while IFS='|' read -r want comm command; do
     case "$want" in "#"*) continue ;; esac
     cases=$((cases + 1))
     got=$(mac_lib mac_kind "$comm" "$command" 2>&1)
-    # One with its own port or directories is still a node.
-    [ "$got" != "own" ] || got=node
+    # One with its own port or directories is still a node, and so is a doubt.
+    case "$got" in own|unsure) got=node ;; esac
     if [ "${got:-none}" = "$want" ]; then
         pass "mac_kind: $command"
     else

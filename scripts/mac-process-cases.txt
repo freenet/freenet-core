@@ -40,29 +40,35 @@ none||/usr/local/bin/freenet open /Applications/Freenet.app/Contents/MacOS/freen
 none|/usr/local/bin/freenet|/usr/local/bin/freenet open /Applications/Freenet.app/Contents/MacOS/freenet-bin
 none||/usr/local/bin/freenet verify-release /x/freenet
 none||/usr/local/bin/freenet service status --config-dir /Users/a/.config/freenet
-none||/usr/local/bin/freenet --config-dir /x/freenet service status
 none||freenet verify-release /x/freenet network
 none|/usr/local/bin/freenet|/usr/local/bin/freenet bogus /x/freenet
 # Only comm tells where a path with these words in it ends.
 node|/Users/a/freenet update/freenet|/Users/a/freenet update/freenet network
 none|/Users/a/freenet network/freenet|/Users/a/freenet network/freenet update
 node|my tools/freenet|my tools/freenet network
-# The value of an option can spell a subcommand.
+# `ps` does not quote, so a word after an option can be part of its value. Only
+# the words before the first option can show that this is not a node.
 node||freenet --id update network
 node||freenet --id update
 node||freenet --id=x --log-level debug network
-none||freenet --id=x update
-# So can a word in a value with spaces.
+node||freenet --id=x update
 node||freenet --data-dir /Users/a/Freenet service network
 node||freenet --config-dir=/Users/a/my update network
-# A version flag counts only for the subcommand it follows.
+node||freenet --data-dir /Users/a/my update
+node||/usr/local/bin/freenet --log-level debug --id my open files
+node||/usr/local/bin/freenet --config-dir /x/freenet service status
+node||freenet --id my service run-wrapper network
+node||freenet network --id a -v b
+node||freenet --id a -h b network
+node||/Applications/Freenet.app/Contents/MacOS/freenet-bin -psn_0_12345 --id x
+# A version flag before the subcommand does not print the version.
 node||freenet -v network
 node||/usr/local/bin/freenet --version local
 node||freenet -v --is-gateway network
 node||/Applications/Freenet.app/Contents/MacOS/freenet-bin -v network
+app||freenet -v service run-wrapper
 none||freenet -v
 none||freenet network -v
-none||freenet --is-gateway --version
 none||freenet -v update
 none||freenet -h network
 # More than one space, or a tab, before the arguments.
@@ -74,4 +80,3 @@ none|vi|vi /opt/freenet
 none|/usr/bin/vim|/usr/bin/vim /Applications/Freenet.app/Contents/MacOS/freenet-bin
 none||tail -f /tmp/freenet.log
 none||/usr/local/bin/fdev network
-app||freenet --is-gateway service run-wrapper

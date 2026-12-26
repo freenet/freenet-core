@@ -51,6 +51,9 @@ pub(super) trait MacServiceOps: OrphanReapOps {
     fn agent_loaded(&self, label: &str) -> bool;
     /// Ask launchd to stop and unload the agent. The caller checks the result.
     fn boot_out(&self, label: &str);
+    /// Unload an agent that may be loaded outside the GUI session, as the old
+    /// `launchctl load` does over SSH. Does nothing if it is not loaded.
+    fn unload_elsewhere(&self, label: &str);
     /// `open <bundle>`; the error is what `open` printed.
     fn open_app(&self, bundle: &Path) -> Result<(), String>;
 }
@@ -72,6 +75,7 @@ pub(super) enum ProcessKind {
 pub(super) struct Running {
     pub pid: u32,
     pub ppid: u32,
+    uid: u32,
     pub kind: ProcessKind,
     pub command: String,
     lstart: Option<String>,
@@ -150,46 +154,41 @@ fn classify_args(exe: &str, args: &str) -> Option<Option<ProcessKind>> {
     if !first.starts_with('-') && !is_subcommand(first) {
         return None;
     }
-    if args.iter().any(|arg| HELP_OPTIONS.contains(arg)) {
+    // `ps` does not quote, so any word after an option can be part of its
+    // value, as in `--data-dir "/x/my update"`. Only the words before that are
+    // certain, and only they can show that this is not a node: a node taken for
+    // something else would have its data purged under it.
+    //
+    // `freenet -v` prints the version, but `freenet -v network` runs a node.
+    let mut words = args
+        .iter()
+        .copied()
+        .skip_while(|arg| VERSION_OPTIONS.contains(arg));
+    let Some(first) = words.next() else {
+        return Some(None);
+    };
+    let rest: Vec<&str> = words.collect();
+    let second = rest.first();
+    if HELP_OPTIONS.contains(&first) {
         return Some(None);
     }
-    // A word right after an option can be its value, as in `--id update
-    // network`, and a value can contain spaces. Where that leaves a doubt, this
-    // errs towards a running node, which is the safe answer before a purge.
-    let mut may_be_a_value = false;
-    // `freenet -v` prints the version, but `freenet -v network` runs a node: a
-    // subcommand has its own options.
-    let mut prints_version = false;
-    for (i, arg) in args.iter().enumerate() {
-        if is_subcommand(arg) {
-            let rest = &args[i + 1..];
-            if *arg == "service" && rest.first() == Some(&"run-wrapper") {
-                return Some(Some(ProcessKind::Wrapper));
-            }
-            prints_version = false;
-            if !may_be_a_value {
-                let node = if runs_a_node(arg) {
-                    !rest.iter().any(|arg| VERSION_OPTIONS.contains(arg))
-                } else {
-                    i > 0 && rest.iter().any(|arg| runs_a_node(arg))
-                };
-                return Some(node.then_some(ProcessKind::Node));
-            }
-        }
-        let version = VERSION_OPTIONS.contains(arg);
-        prints_version |= version;
-        may_be_a_value =
-            arg.starts_with('-') && !version && !arg.contains('=') && !arg.starts_with("-psn_");
+    if PASSING_SUBCOMMANDS.contains(&first) {
+        let wrapper = first == "service" && second == Some(&"run-wrapper");
+        return Some(wrapper.then_some(ProcessKind::Wrapper));
     }
-    if prints_version {
+    if runs_a_node(first)
+        && second.is_some_and(|arg| HELP_OPTIONS.contains(arg) || VERSION_OPTIONS.contains(arg))
+    {
         return Some(None);
     }
-    // Options and no subcommand run a node, unless macOS added them to an app
-    // launch.
+    // macOS can add options of its own to an app launch.
     let app_launch = in_bundle
         && ["-psn_", "-Apple", "-NS"]
             .iter()
-            .any(|p| first.starts_with(p));
+            .any(|p| first.starts_with(p))
+        && !rest
+            .iter()
+            .any(|arg| arg.starts_with("--") || is_subcommand(arg));
     Some(Some(if app_launch {
         ProcessKind::Wrapper
     } else {
@@ -303,6 +302,7 @@ fn scan<O: MacServiceOps>(ops: &O, self_uid: u32, self_pid: u32, users: &[u32]) 
             scan.running.push(Running {
                 pid: row.pid,
                 ppid: row.ppid,
+                uid: row.uid,
                 kind,
                 command: row.command,
                 lstart,
@@ -407,8 +407,12 @@ pub(super) fn stop_everything<O: MacServiceOps>(
         .filter(|label| ops.agent_loaded(label))
         .collect();
     found |= !loaded.is_empty();
-    for label in &loaded {
-        ops.boot_out(label);
+    for label in AGENT_LABELS {
+        if loaded.contains(&label) {
+            ops.boot_out(label);
+        } else {
+            ops.unload_elsewhere(label);
+        }
     }
     wait_until(ops, AGENT_STOP_WAIT, || {
         !loaded.iter().any(|label| ops.agent_loaded(label))
@@ -539,7 +543,12 @@ fn still_running_message(left: &[Running]) -> String {
         let pids: Vec<String> = left.iter().map(|p| p.pid.to_string()).collect();
         message.push_str(&format!(
             "\nThe Freenet service did not start it, or could not stop it. Stop it with \
-             `kill {}`, then run this command again.",
+             `{}kill {}`, then run this command again.",
+            if left.iter().any(|p| p.uid == 0) {
+                "sudo "
+            } else {
+                ""
+            },
             pids.join(" ")
         ));
     }
@@ -721,6 +730,8 @@ pub(super) fn open_app_and_wait<O: MacServiceOps>(
 pub(super) struct UnixMacServiceOps<'a> {
     pub(super) processes: UnixOrphanReapOps<'a>,
     pub(super) launchctl: &'a std::ffi::OsStr,
+    /// `~/Library/LaunchAgents`, if there is a home directory.
+    pub(super) agents_dir: Option<PathBuf>,
 }
 
 impl UnixMacServiceOps<'_> {
@@ -785,6 +796,21 @@ impl MacServiceOps for UnixMacServiceOps<'_> {
             .output()
         {
             eprintln!("Warning: could not run `launchctl bootout`: {e}");
+        }
+    }
+
+    fn unload_elsewhere(&self, label: &str) {
+        let Some(dir) = &self.agents_dir else { return };
+        let plist = dir.join(format!("{label}.plist"));
+        if !plist.exists() {
+            return;
+        }
+        if let Err(e) = std::process::Command::new(self.launchctl)
+            .arg("unload")
+            .arg(&plist)
+            .output()
+        {
+            eprintln!("Warning: could not run `launchctl unload`: {e}");
         }
     }
 

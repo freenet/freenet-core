@@ -43,6 +43,13 @@ impl UninstallCommand {
             super::url_handler::unregister_for_uninstall();
         }
 
+        // Find these before anything is deleted, and before the question below
+        // gives time to move the app to the Trash: this command may have been run
+        // through a link into it.
+        #[cfg(target_os = "macos")]
+        let app = super::service::installed_app();
+        let env = RuntimeEnv::from_process();
+
         // Step 2: Determine whether to purge data
         let do_purge = super::service::should_purge(self.purge, self.keep_data)?;
         if do_purge {
@@ -59,11 +66,6 @@ impl UninstallCommand {
         // the binary in ~/.local/bin and they later ran `cargo install freenet`
         // which also dropped one in ~/.cargo/bin). Visiting only the directory
         // of the running executable leaves stale copies behind.
-        // On a Mac, find the app first: this command may have been run through a
-        // link into it that is about to go.
-        #[cfg(target_os = "macos")]
-        let app = super::service::installed_app();
-        let env = RuntimeEnv::from_process();
         let install_dirs = get_install_dirs(None, &env);
         let mut removed_any = false;
         for dir in &install_dirs {

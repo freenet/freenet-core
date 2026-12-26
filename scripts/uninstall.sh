@@ -186,7 +186,10 @@ mac_comm() {
             printf '%s\n' "$mc_comm"
             return 0
         fi
-        kill -0 "$1" 2>/dev/null || return 1
+        # It also fails on a process of root's, which does exist.
+        mc_error=$(LC_ALL=C kill -0 "$1" 2>&1) || case "$mc_error" in
+            *"o such process"*) return 1 ;;
+        esac
         [ "$mc_try" = 3 ] || sleep 1
     done
     return 2
@@ -194,51 +197,48 @@ mac_comm() {
 
 # Print what the process with the executable $1 and the command line $2 is:
 # "app" for Freenet.app's menu bar process, "node" for a node, "own" for a node
-# with its own port or directories, nothing for a command that exits by itself.
+# with its own port or directories, "unsure" for what is probably a node but could
+# be a command that exits by itself (counted as running, never stopped), nothing
+# for one that surely is.
 # $1 is empty if unknown.
 mac_kind() {
     MK_COMM=$1 MK_COMMAND=$2 MK_PASSING=$MAC_PASSING LC_ALL=C awk '
     function is_version(word) { return word ~ /^(--version|-v|-V)$/ }
+    function is_help(word) { return word ~ /^(--help|-h)$/ }
+    function runs_a_node(word) { return word ~ /^(network|local)$/ }
     # What exe does with these arguments; "" if Freenet has no such arguments.
-    function kind(exe, args,    in_app, n, arg, i, j, value, version, prints, runs) {
+    function kind(exe, args,    in_app, n, arg, i, first, runs, launch, doubt) {
         in_app = exe ~ /^\/.*\.app\/Contents\/MacOS\/freenet-bin$/
         n = split(args, arg)
         # LaunchServices starts the app with no arguments; anywhere else a bare
         # `freenet` runs a node.
         if (n == 0) return in_app ? "app" : "node"
         if (arg[1] !~ /^-/ && !(arg[1] in subcommand)) return ""
-        for (i = 1; i <= n; i++)
-            if (arg[i] ~ /^(--help|-h)$/) return "passing"
-        # A word right after an option can be its value (--id update network),
-        # and a value can contain spaces. Where that leaves a doubt, this errs
-        # towards a running node. `freenet -v` prints the version, but `freenet
-        # -v network` runs a node: a subcommand has its own options.
-        value = 0
-        prints = 0
-        for (i = 1; i <= n; i++) {
-            if (arg[i] in subcommand) {
-                if (arg[i] == "service" && arg[i + 1] == "run-wrapper") return "app"
-                prints = 0
-                if (!value) {
-                    runs = arg[i] ~ /^(network|local)$/
-                    for (j = i + 1; j <= n; j++) {
-                        if (runs && is_version(arg[j])) return "passing"
-                        if (!runs && i > 1 && arg[j] ~ /^(network|local)$/) return "node"
-                    }
-                    return runs ? "node" : "passing"
-                }
-            }
-            version = is_version(arg[i])
-            if (version) prints = 1
-            value = (arg[i] ~ /^-/ && !version && index(arg[i], "=") == 0 && arg[i] !~ /^-psn_/)
+        # `ps` does not quote, so any word after an option can be part of its
+        # value, as in --data-dir "/x/my update". Only the words before that are
+        # certain, and only they can show that this is not a node: a node taken
+        # for something else would have its data purged under it. `freenet -v`
+        # prints the version, but `freenet -v network` runs a node.
+        first = 1
+        while (first <= n && is_version(arg[first])) first++
+        if (first > n || is_help(arg[first])) return "passing"
+        runs = runs_a_node(arg[first])
+        if (!runs && (arg[first] in subcommand))
+            return arg[first] == "service" && arg[first + 1] == "run-wrapper" ? "app" : "passing"
+        if (runs && (is_help(arg[first + 1]) || is_version(arg[first + 1]))) return "passing"
+        # macOS can add options of its own to an app launch.
+        launch = in_app && arg[first] ~ /^(-psn_|-Apple|-NS)/
+        doubt = 0
+        for (i = first + 1; i <= n; i++) {
+            if (arg[i] ~ /^--/ || (arg[i] in subcommand)) launch = 0
+            if (is_help(arg[i]) || is_version(arg[i])) doubt = 1
+            if (!runs && (arg[i] in subcommand) && !runs_a_node(arg[i])) doubt = 1
         }
-        if (prints) return "passing"
-        # Options and no subcommand run a node, unless macOS added them to an
-        # app launch.
-        return (in_app && arg[1] ~ /^(-psn_|-Apple|-NS)/) ? "app" : "node"
+        if (launch) return "app"
+        return doubt ? "unsure" : "node"
     }
     function report(found) {
-        if (found == "node" && command ~ /[ \t]--(ws-api-port|config-dir|data-dir)([= \t]|$)/)
+        if ((found == "node" || found == "unsure") && command ~ /[ \t]--(ws-api-port|config-dir|data-dir)([= \t]|$)/)
             found = "own"
         if (found != "" && found != "passing") print found
         exit
@@ -479,7 +479,7 @@ stop_mac_processes() {
 
     sm_now=$(mac_processes) || exit 1
     # shellcheck disable=SC2046  # one argument per pid
-    sm_all=$(mac_join $(mac_pids "app node" "$sm_now"))
+    sm_all=$(mac_join $(mac_pids "app node unsure" "$sm_now"))
     [ -z "$sm_all" ] || error "Freenet is still running (pid ${sm_all}).
 Stop it with \`kill ${sm_all}\`, then run this again. Its programs and data were not removed."
     # Either of these could start Freenet again.
@@ -825,7 +825,7 @@ if should_purge; then
         # be in the directories removed below.
         data_now=$(mac_processes purge) || exit 1
         # shellcheck disable=SC2046  # one argument per pid
-        data_users=$(mac_join $(mac_pids "app node own updater reopening" "$data_now"))
+        data_users=$(mac_join $(mac_pids "app node unsure own updater reopening" "$data_now"))
         [ -z "$data_users" ] || error "Freenet may be using the data (pid ${data_users}), so it was not removed.
 Stop it, then run this again."
     fi

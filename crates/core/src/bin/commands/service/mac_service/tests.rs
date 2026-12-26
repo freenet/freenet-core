@@ -58,6 +58,12 @@ struct FakeMac {
     polls_fail_after_sigterm: bool,
     /// A process of another user, and that user.
     foreign: Option<(u32, u32)>,
+    lists_nothing: bool,
+    listings: Cell<usize>,
+    /// An updater is in this listing, and has exited by the time it is inspected.
+    updater_in_listing: Option<usize>,
+    /// An agent loaded outside the GUI session, and its job.
+    agent_elsewhere: Option<(&'static str, u32)>,
 }
 
 impl FakeMac {
@@ -148,6 +154,17 @@ impl FakeMac {
 
 impl OrphanReapOps for FakeMac {
     fn list_processes(&self) -> Option<Vec<PsRow>> {
+        self.listings.set(self.listings.get() + 1);
+        if self.lists_nothing {
+            return Some(Vec::new());
+        }
+        let passing_updater =
+            (self.updater_in_listing == Some(self.listings.get())).then(|| PsRow {
+                uid: UID,
+                pid: 80,
+                ppid: 1,
+                command: UPDATER.into(),
+            });
         let rows = (!self.ps_fails).then(|| {
             self.processes
                 .borrow()
@@ -167,6 +184,7 @@ impl OrphanReapOps for FakeMac {
                     ppid: 0,
                     command: "/sbin/launchd".into(),
                 }])
+                .chain(passing_updater)
                 .collect()
         });
         if self.updater_exits_once_listed && self.updater.is_some_and(|u| self.pids() == [u]) {
@@ -267,6 +285,11 @@ impl MacServiceOps for FakeMac {
         }
         for known in AGENT_LABELS.into_iter().filter(|known| *known == label) {
             self.unloading.borrow_mut().push((known, self.unload_delay));
+        }
+    }
+    fn unload_elsewhere(&self, label: &str) {
+        if let Some((_, job)) = self.agent_elsewhere.filter(|(l, _)| *l == label) {
+            self.exit_with_children(job);
         }
     }
     fn open_app(&self, bundle: &Path) -> Result<(), String> {
@@ -430,6 +453,7 @@ fn purge_is_refused_while_a_node_runs_as_root() {
     mac.add(70, 60, "/usr/local/bin/freenet network");
     let error = ensure_data_unused(&mac, UID, SELF).unwrap_err().to_string();
     assert!(error.contains("pid 70"), "{error}");
+    assert!(error.contains("sudo kill 70"), "{error}");
     assert!(!mac.stop().unwrap(), "not this user's to stop");
 }
 
@@ -532,6 +556,51 @@ fn an_updater_that_does_not_finish_is_a_failure() {
         assert!(ensure_data_unused(&mac, UID, SELF).is_err());
         assert!(mac.signals.borrow().is_empty());
     }
+}
+
+/// The same at whichever look the updater is caught exiting, the last included.
+#[test]
+fn stop_is_never_reported_while_an_updater_reopens_the_app() {
+    let quiet = FakeMac::default();
+    assert!(!quiet.stop().unwrap());
+    let last = quiet.listings.get();
+    assert!(last > 1);
+    let mac = FakeMac {
+        updater_in_listing: Some(last),
+        ..FakeMac::default()
+    };
+    let error = mac.stop().unwrap_err().to_string();
+    assert!(error.contains("just finished"), "{error}");
+    assert_eq!(mac.listings.get(), last);
+}
+
+/// `ps -A` lists at least itself, so an empty list means that it failed.
+#[test]
+fn an_empty_process_list_is_a_failure() {
+    let mac = FakeMac {
+        lists_nothing: true,
+        ..FakeMac::default()
+    };
+    assert!(mac.stop().is_err());
+    assert!(ensure_data_unused(&mac, UID, SELF).is_err());
+}
+
+/// As the old `launchctl load` does over SSH.
+#[test]
+fn stop_unloads_an_agent_loaded_outside_the_gui_session() {
+    let mac = FakeMac {
+        agent_elsewhere: Some((LEGACY_SERVICE_LAUNCHD_LABEL, 50)),
+        ..FakeMac::default()
+    };
+    mac.add(
+        50,
+        1,
+        "/bin/bash /Users/a/.local/bin/freenet-service-wrapper.sh",
+    );
+    mac.add(51, 50, "/Users/a/.local/bin/freenet network");
+    assert!(mac.stop().unwrap());
+    assert_eq!(mac.pids(), Vec::<u32>::new());
+    assert!(mac.signals.borrow().is_empty());
 }
 
 /// Nothing is running at that moment, but the app is about to.
@@ -862,8 +931,13 @@ fn every_command_line_that_runs_a_node_is_recognised() {
         "update",
         "service",
         "run-wrapper",
-        "status",
         "help",
+        // Arguments with spaces, which `ps` does not quote.
+        "my update",
+        "a service run-wrapper",
+        "x -v y",
+        "x -h",
+        "--id=my open",
         "-v",
         "--version",
         "-h",
@@ -871,7 +945,6 @@ fn every_command_line_that_runs_a_node_is_recognised() {
         "--id",
         "--id=x",
         "--is-gateway",
-        "--disable-auto-update",
         "--ws-api-port",
         "7600",
         "--",
@@ -903,15 +976,31 @@ fn every_command_line_that_runs_a_node_is_recognised() {
             Some(Command::Service(ServiceCommand::RunWrapper)) => Some(ProcessKind::Wrapper),
             _ => None,
         };
-        let found = classify_command(&format!("freenet {}", line.join(" ")));
+        let text = format!("freenet {}", line.join(" "));
+        let found = classify_command(&text);
+        // An option makes the words after it uncertain. That must not hide a
+        // node, and can only add one.
+        let certain = line
+            .iter()
+            .find(|word| !VERSION_OPTIONS.contains(word))
+            .filter(|word| !word.starts_with('-'));
         match expected {
-            Some(ProcessKind::Node) => nodes += 1,
-            Some(_) => apps += 1,
-            // Taking an option's neighbour for its value can only add a node.
-            None if line.first().is_some_and(|arg| !arg.starts_with('-')) => {}
-            None => continue,
+            Some(ProcessKind::Node) => {
+                nodes += 1;
+                assert_eq!(found, expected, "{text}");
+            }
+            Some(_) => {
+                apps += 1;
+                assert!(
+                    found == expected || certain.is_none() && found.is_some(),
+                    "{text}"
+                );
+            }
+            None if certain.is_some_and(|word| PASSING_SUBCOMMANDS.contains(word)) => {
+                assert_eq!(found, None, "{text}");
+            }
+            None => {}
         }
-        assert_eq!(found, expected, "freenet {}", line.join(" "));
     }
     assert!(nodes > 50 && apps > 0, "{nodes} nodes, {apps} apps");
 }
@@ -985,6 +1074,7 @@ fn agents_are_queried_and_booted_out_by_label() {
     let ops = UnixMacServiceOps {
         processes: UnixOrphanReapOps::new(tmp.path(), &never),
         launchctl: script.as_os_str(),
+        agents_dir: Some(tmp.path().to_path_buf()),
     };
     assert!(ops.agent_loaded(LAUNCH_AT_LOGIN_LABEL));
     assert!(!ops.agent_loaded(LEGACY_SERVICE_LAUNCHD_LABEL));
@@ -995,6 +1085,17 @@ fn agents_are_queried_and_booted_out_by_label() {
     assert_eq!(
         calls.lines().last(),
         Some(format!("bootout gui/{uid}/org.freenet.Freenet").as_str())
+    );
+
+    ops.unload_elsewhere(LEGACY_SERVICE_LAUNCHD_LABEL);
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), calls, "no plist");
+    let plist = tmp.path().join("org.freenet.node.plist");
+    std::fs::write(&plist, b"x").unwrap();
+    ops.unload_elsewhere(LEGACY_SERVICE_LAUNCHD_LABEL);
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        calls.lines().last(),
+        Some(format!("unload {}", plist.display()).as_str())
     );
 }
 
