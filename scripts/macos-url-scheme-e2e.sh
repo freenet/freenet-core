@@ -539,20 +539,24 @@ nothing_running || fail "Freenet came back after service stop"
 if cli service status; then fail "status says the stopped app is running"; fi
 echo "ok - service stop ends an app opened from Finder"
 
-# 6a2. The same while the real updater waits to replace the app and reopen it.
+# 6a2. While the real updater waits to replace the app and reopen it, stop does
+# nothing and says so. Afterwards it works again.
 start_from_finder
 staged="$HOME/Applications/.Freenet.app.staging.$$"
 ditto "$OUT/Freenet.app" "$staged"
 /bin/bash "$REPO/crates/core/scripts/macos-bundle-updater.sh" "$APP" "$staged" "$OUT/updater-stop.log" &
 updater=$!
 wait_for 30 grep -q 'Updater started' "$OUT/updater-stop.log" || fail "the updater did not start"
-cli service stop || fail "service stop failed during an update"
-nothing_running || fail "service stop left the app that the update reopened"
-grep -q 'Launching new bundle' "$OUT/updater-stop.log" || fail "service stop did not let the update finish"
+if cli service stop; then fail "service stop reported success during an update"; fi
+said 'Try again in a minute' || fail "service stop did not say that an update is being installed"
+node_answers || fail "service stop stopped the node during an update"
+pkill -f "$RUN_WRAPPER" # as the app does for a real update
 wait "$updater" || true # its open can fail with -600, as above
-sleep 5
-nothing_running || fail "the update reopened the app after service stop"
-echo "ok - service stop ends the app that an update reopens"
+grep -q 'Launching new bundle' "$OUT/updater-stop.log" || fail "the update did not finish"
+start_from_finder
+cli service stop || fail "service stop failed after an update"
+nothing_running || fail "service stop left the updated app running"
+echo "ok - service stop refuses during an update"
 
 # 6b. Started by launchd at login.
 [[ -f "$PLIST" ]] || fail "there is no Launch-at-Login agent to test"
@@ -670,14 +674,6 @@ said "Move $APP to the Trash" || fail "freenet uninstall did not mention the app
 echo "ok - uninstall ends the app and lists what is left to do"
 
 # 6g. The standalone script, with this system's sh, ps, awk and launchctl.
-while IFS='|' read -r want comm command; do
-    [[ "$want" != "#"* ]] || continue
-    # shellcheck disable=SC2016
-    got="$(FREENET_UNINSTALL_SH_LIB=1 sh -c '. "$1"; mac_kind "$2" "$3"' _ \
-        "$REPO/scripts/uninstall.sh" "$comm" "$command")"
-    [[ "$got" != own && "$got" != unsure ]] || got=node
-    [[ "${got:-none}" == "$want" ]] || fail "uninstall.sh takes '$command' for '$got', not '$want'"
-done < "$REPO/scripts/mac-process-cases.txt"
 cp "$OUT/agent.plist" "$PLIST"
 start_from_finder
 sh "$REPO/scripts/uninstall.sh" --keep-data 2>&1 | tee "$CLI_OUT" || fail "uninstall.sh failed"

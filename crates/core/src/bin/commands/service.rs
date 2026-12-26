@@ -206,7 +206,8 @@ impl ServiceCommand {
         #[cfg(target_os = "macos")]
         if matches!(
             self,
-            ServiceCommand::Uninstall { .. }
+            ServiceCommand::Install { .. }
+                | ServiceCommand::Uninstall { .. }
                 | ServiceCommand::Status { .. }
                 | ServiceCommand::Start { .. }
                 | ServiceCommand::Stop { .. }

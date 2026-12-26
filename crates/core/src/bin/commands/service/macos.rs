@@ -903,7 +903,6 @@ fn with_mac_ops<T>(run: impl FnOnce(&UnixMacServiceOps<'_>, u32, u32) -> T) -> T
     let ops = UnixMacServiceOps {
         processes: super::purge::UnixOrphanReapOps::new(&log_dir, &never_abort),
         launchctl: std::ffi::OsStr::new("launchctl"),
-        agents_dir: dirs::home_dir().map(|home| home.join("Library/LaunchAgents")),
     };
     // SAFETY: libc::getuid is always safe; it touches no memory.
     let uid = unsafe { libc::getuid() };
@@ -933,7 +932,6 @@ pub(super) fn ensure_data_unused() -> Result<()> {
 pub fn stop_and_remove_service(system: bool) -> Result<bool> {
     check_no_system_flag(system)?;
     let home_dir = dirs::home_dir().context("Failed to get home directory")?;
-    refuse_root()?;
     with_mac_ops(|ops, uid, pid| {
         mac_service::stop_and_remove(ops, uid, pid, || remove_service_files_at(&home_dir))
     })
@@ -1273,7 +1271,7 @@ pub(super) fn restart_service(system: bool) -> Result<()> {
     let processes = with_mac_ops(|ops, uid, pid| mac_service::running_processes(ops, uid, pid))?;
     let target =
         mac_service::restart_target(&processes, legacy_plist_path()?.exists(), installed_app())?;
-    with_mac_ops(|ops, uid, pid| mac_service::stop_for_restart(ops, uid, pid))?;
+    stop_everything()?;
     start(target)?;
     print_started();
     Ok(())
@@ -1293,7 +1291,7 @@ pub(super) fn restart_service_quiet(system: bool) -> Result<()> {
         "neither Freenet.app nor the Freenet service is running"
     );
     let target = mac_service::restart_target(&processes, legacy_installed, installed_app())?;
-    with_mac_ops(|ops, uid, pid| mac_service::stop_for_restart(ops, uid, pid))?;
+    stop_everything()?;
     start(target)
 }
 

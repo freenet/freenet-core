@@ -7,8 +7,10 @@
 //! success about an agent that did not exist while the node kept running.
 //!
 //! So success here is decided by looking at the process table, never by what
-//! `launchctl` returned. The logic takes a [`MacServiceOps`] and is compiled for
-//! unit tests on every Unix, so it is tested without a Mac or a real process.
+//! `launchctl` returned. A process is Freenet's if its executable is, whatever
+//! its arguments: when in doubt, a command fails and names the pid. The logic
+//! takes a [`MacServiceOps`] and is compiled for unit tests on every Unix, so it
+//! is tested without a Mac or a real process.
 
 use super::launch_at_login::{
     LAUNCH_AT_LOGIN_LABEL, LEGACY_SERVICE_LAUNCHD_LABEL, macos_app_bundle_path,
@@ -16,7 +18,8 @@ use super::launch_at_login::{
 use super::purge::{
     ORPHAN_REAP_POLL_INTERVAL, ORPHAN_REAP_SIGKILL_WAIT, ORPHAN_REAP_SIGTERM_GRACE, OrphanReapOps,
     PidPollStatus, PsProcessInfo, PsRow, UnixOrphanReapOps, has_custom_instance_flag,
-    is_freenet_comm, is_zombie_stat, reap_orphan_freenet_processes_with_ops,
+    is_freenet_comm, is_freenet_network_command, is_zombie_stat, parse_ps_table,
+    reap_orphan_freenet_processes_with_ops,
 };
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -29,214 +32,72 @@ pub(super) const AGENT_LABELS: [&str; 2] = [LEGACY_SERVICE_LAUNCHD_LABEL, LAUNCH
 /// it kills the job is 20s by default.
 const AGENT_STOP_WAIT: Duration = Duration::from_secs(30);
 
-/// How long a Freenet.app wrapper may take to stop its node and exit. It gives
-/// the node 12s (`WRAPPER_CHILD_STOP_TIMEOUT`) before killing it.
-const WRAPPER_STOP_WAIT: Duration = Duration::from_secs(25);
+/// How long Freenet.app may take to stop its node and exit. It gives the node
+/// 12s (`WRAPPER_CHILD_STOP_TIMEOUT`) before killing it.
+const APP_STOP_WAIT: Duration = Duration::from_secs(25);
 
-/// How long to wait for a bundle update to finish replacing the app.
-const UPDATER_WAIT: Duration = Duration::from_secs(60);
+/// How long another Freenet command, such as `freenet open`, may take to exit
+/// by itself before it is reported as still running.
+const COMMAND_EXIT_WAIT: Duration = Duration::from_secs(5);
 
 /// How long a freshly opened app may take to appear in the process table.
 const APP_START_WAIT: Duration = Duration::from_secs(20);
 
-/// Stopping one wrapper can reveal another: an update hands over to a new
-/// wrapper or reopens the app. Bounded, because the final check reports
-/// whatever is still there.
-const STOP_ROUNDS: usize = 3;
+const UPDATING: &str = "An update of Freenet.app is being installed. Try again in a minute.";
 
 /// What the commands need from the operating system, on top of the process
 /// operations the orphan reaper already uses.
 pub(super) trait MacServiceOps: OrphanReapOps {
-    /// Whether launchd has this agent loaded in the user's GUI session.
+    /// Like `list_processes`, but with the state and the executable, separated
+    /// by whitespace, in place of the command line.
+    fn list_executables(&self) -> Option<Vec<PsRow>>;
+    /// Whether launchd has this agent loaded for the user, in any session.
     fn agent_loaded(&self, label: &str) -> bool;
     /// Ask launchd to stop and unload the agent. The caller checks the result.
     fn boot_out(&self, label: &str);
-    /// Unload an agent that may be loaded outside the GUI session, as the old
-    /// `launchctl load` does over SSH. Does nothing if it is not loaded.
-    fn unload_elsewhere(&self, label: &str);
     /// `open <bundle>`; the error is what `open` printed.
     fn open_app(&self, bundle: &Path) -> Result<(), String>;
 }
 
-const UPDATE_JUST_FINISHED: &str =
-    "An update has just finished and is opening Freenet.app. Run this command again.";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ProcessKind {
-    /// The menu bar app, which starts and restarts its node.
-    Wrapper,
-    /// A node.
-    Node,
-    /// The script that replaces Freenet.app during an update and reopens it.
-    BundleUpdater,
-}
-
+/// A process that runs a Freenet executable, or the script that replaces
+/// Freenet.app during an update and reopens it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Running {
     pub pid: u32,
-    pub ppid: u32,
+    ppid: u32,
     uid: u32,
-    pub kind: ProcessKind,
-    pub command: String,
-    lstart: Option<String>,
+    exe: String,
+    /// Empty if `ps` did not say.
+    command: String,
 }
 
 impl Running {
+    fn is_updater(&self) -> bool {
+        !is_freenet_comm(&self.exe)
+    }
+
+    /// The Freenet.app this executable is in.
+    fn bundle(&self) -> Option<PathBuf> {
+        let bundle = self.exe.strip_suffix("/Contents/MacOS/freenet-bin")?;
+        bundle.ends_with(".app").then(|| PathBuf::from(bundle))
+    }
+
+    /// The menu bar app, which starts and restarts its node, exactly as macOS
+    /// starts it. Only this is ever stopped, so anything else in the bundle must
+    /// not match: it may be a node someone started by hand.
+    fn is_app(&self) -> bool {
+        self.ppid == 1
+            && self.bundle().is_some()
+            && self
+                .command
+                .strip_prefix(&self.exe)
+                .is_some_and(|args| matches!(args, "" | " service run-wrapper"))
+    }
+
     /// A node started with its own port or directories is a separate instance
     /// that the service commands have never touched.
     fn is_separate_instance(&self) -> bool {
-        self.kind == ProcessKind::Node && has_custom_instance_flag(&self.command)
-    }
-}
-
-/// The subcommands that run neither a node nor the app, so the command exits by
-/// itself. `scripts/uninstall.sh` has the same list, and a test compares both
-/// with the real command line.
-const PASSING_SUBCOMMANDS: [&str; 9] = [
-    "service",
-    "update",
-    "uninstall",
-    "open",
-    "secrets",
-    "verify-release",
-    "build-info",
-    "set-telemetry-preference",
-    "help",
-];
-
-/// Options that print something and exit, but see [`classify_args`].
-const HELP_OPTIONS: [&str; 2] = ["--help", "-h"];
-const VERSION_OPTIONS: [&str; 3] = ["--version", "-v", "-V"];
-
-/// `command` split after every word or file name that is a Freenet binary's.
-fn freenet_names(command: &str) -> impl Iterator<Item = (&str, &str)> {
-    command
-        .match_indices("freenet")
-        .filter_map(|(start, name)| {
-            let mut end = start + name.len();
-            if command[end..].starts_with("-bin") {
-                end += "-bin".len();
-            }
-            let (exe, rest) = command.split_at(end);
-            let starts_a_name = start == 0 || command[..start].ends_with('/');
-            let ends_a_name =
-                rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_whitespace());
-            (starts_a_name && ends_a_name).then_some((exe, rest))
-        })
-}
-
-/// Every way to split `command` into a Freenet executable and its arguments,
-/// shortest executable first. `ps` does not quote, and an app path can contain
-/// spaces, so there can be more than one candidate.
-fn executable_splits(command: &str) -> impl Iterator<Item = (&str, &str)> {
-    freenet_names(command).filter(|(exe, _)| {
-        let is_path = ["/", "./", "../"].iter().any(|p| exe.starts_with(p));
-        is_path || !exe.contains(|c: char| c.is_ascii_whitespace())
-    })
-}
-
-/// What `exe` does when given `args`: run as a [`ProcessKind`], or exit by
-/// itself (`Some(None)`). `None` if Freenet has no such arguments.
-fn classify_args(exe: &str, args: &str) -> Option<Option<ProcessKind>> {
-    let in_bundle = exe.starts_with('/') && exe.ends_with(".app/Contents/MacOS/freenet-bin");
-    let args: Vec<&str> = args.split_ascii_whitespace().collect();
-    let runs_a_node = |arg: &str| matches!(arg, "network" | "local");
-    let is_subcommand = |arg: &str| runs_a_node(arg) || PASSING_SUBCOMMANDS.contains(&arg);
-    let Some(&first) = args.first() else {
-        // LaunchServices starts the app with no arguments; anywhere else a bare
-        // `freenet` runs a node.
-        return Some(Some(if in_bundle {
-            ProcessKind::Wrapper
-        } else {
-            ProcessKind::Node
-        }));
-    };
-    if !first.starts_with('-') && !is_subcommand(first) {
-        return None;
-    }
-    // `ps` does not quote, so any word after an option can be part of its
-    // value, as in `--data-dir "/x/my update"`. Only the words before that are
-    // certain, and only they can show that this is not a node: a node taken for
-    // something else would have its data purged under it.
-    //
-    // `freenet -v` prints the version, but `freenet -v network` runs a node.
-    let mut words = args
-        .iter()
-        .copied()
-        .skip_while(|arg| VERSION_OPTIONS.contains(arg));
-    let Some(first) = words.next() else {
-        return Some(None);
-    };
-    let rest: Vec<&str> = words.collect();
-    let second = rest.first();
-    if HELP_OPTIONS.contains(&first) {
-        return Some(None);
-    }
-    if PASSING_SUBCOMMANDS.contains(&first) {
-        let wrapper = first == "service" && second == Some(&"run-wrapper");
-        return Some(wrapper.then_some(ProcessKind::Wrapper));
-    }
-    if runs_a_node(first)
-        && second.is_some_and(|arg| HELP_OPTIONS.contains(arg) || VERSION_OPTIONS.contains(arg))
-    {
-        return Some(None);
-    }
-    // macOS can add options of its own to an app launch.
-    let app_launch = in_bundle
-        && ["-psn_", "-Apple", "-NS"]
-            .iter()
-            .any(|p| first.starts_with(p))
-        && !rest
-            .iter()
-            .any(|arg| arg.starts_with("--") || is_subcommand(arg));
-    Some(Some(if app_launch {
-        ProcessKind::Wrapper
-    } else {
-        ProcessKind::Node
-    }))
-}
-
-fn names_the_updater(command: &str) -> bool {
-    command.contains("/macos-bundle-updater.sh ")
-}
-
-/// Whether a process with this command line is worth a closer look.
-fn may_be_freenet(command: &str) -> bool {
-    names_the_updater(command) || freenet_names(command).next().is_some()
-}
-
-/// What a command line is, going by its text alone: `vim /opt/freenet` looks
-/// like a bare `freenet` here. The first split with arguments Freenet has
-/// decides. A later one is a path among those arguments.
-fn classify_command(command: &str) -> Option<ProcessKind> {
-    let command = command.trim();
-    if names_the_updater(command) {
-        return Some(ProcessKind::BundleUpdater);
-    }
-    executable_splits(command)
-        .find_map(|(exe, args)| classify_args(exe, args))
-        .flatten()
-}
-
-/// What a process is. macOS reports the executable's whole path in `comm`, which
-/// settles where the arguments begin; Linux only its name.
-fn classify_process(info: &PsProcessInfo) -> Option<ProcessKind> {
-    if is_zombie_stat(&info.stat) {
-        return None;
-    }
-    let exe = info.comm.trim();
-    let command = info.command.trim();
-    if exe.rsplit('/').next() == Some("bash") {
-        return names_the_updater(command).then_some(ProcessKind::BundleUpdater);
-    }
-    if !is_freenet_comm(exe) {
-        return None;
-    }
-    match command.strip_prefix(exe) {
-        Some(args) if args.is_empty() || args.starts_with(|c: char| c.is_ascii_whitespace()) => {
-            classify_args(exe, args).flatten()
-        }
-        Some(_) | None => classify_command(command),
+        has_custom_instance_flag(&self.command)
     }
 }
 
@@ -258,127 +119,90 @@ pub(super) fn running_processes<O: MacServiceOps>(
     self_uid: u32,
     self_pid: u32,
 ) -> Result<Vec<Running>> {
-    Ok(scan(ops, self_uid, self_pid, &[self_uid])?.running)
+    look(ops, self_uid, self_pid, &[self_uid])
 }
 
-struct Scan {
-    running: Vec<Running>,
-    /// A bundle updater was listed but had exited before it could be inspected.
-    /// The app it reopened is then too new to be in `running`.
-    updater_exited: bool,
-}
-
-/// Look for the Freenet processes of `users`.
-fn scan<O: MacServiceOps>(ops: &O, self_uid: u32, self_pid: u32, users: &[u32]) -> Result<Scan> {
+/// The Freenet processes of `users`.
+fn look<O: MacServiceOps>(
+    ops: &O,
+    self_uid: u32,
+    self_pid: u32,
+    users: &[u32],
+) -> Result<Vec<Running>> {
     refuse_root(self_uid)?;
-    let rows = ops
-        .list_processes()
-        .filter(|rows| !rows.is_empty())
-        .context("Could not list processes with `ps`, so cannot tell whether Freenet is running")?;
-    let mut scan = Scan {
-        running: Vec::new(),
-        updater_exited: false,
+    // Two listings, because `ps` does not mark where a path with spaces ends and
+    // the arguments begin.
+    let listed = |rows: Option<Vec<PsRow>>| {
+        rows.filter(|rows| !rows.is_empty()).context(
+            "Could not list processes with `ps`, so cannot tell whether Freenet is running",
+        )
     };
-    for row in rows {
-        if !users.contains(&row.uid)
-            || row.pid == self_pid
-            || row.pid <= 1
-            || !may_be_freenet(&row.command)
+    let executables = listed(ops.list_executables())?;
+    let commands = listed(ops.list_processes())?;
+    let mut found = Vec::new();
+    for row in executables {
+        let Some((stat, exe)) = row.command.split_once(|c: char| c.is_ascii_whitespace()) else {
+            continue;
+        };
+        let exe = exe.trim();
+        if !users.contains(&row.uid) || row.pid == self_pid || row.pid <= 1 || is_zombie_stat(stat)
         {
             continue;
         }
-        let (kind, lstart) = match poll_settled(ops, row.pid) {
-            PidPollStatus::Alive(info) if !is_zombie_stat(&info.stat) => {
-                (classify_process(&info), info.lstart)
-            }
-            PidPollStatus::Alive(_) | PidPollStatus::Gone => {
-                scan.updater_exited |= names_the_updater(&row.command);
-                continue;
-            }
-            // It exists but could not be inspected: count it as running.
-            PidPollStatus::TransientError => (classify_command(&row.command), None),
-        };
-        if let Some(kind) = kind {
-            scan.running.push(Running {
+        // Without a command line it still counts, but is never stopped.
+        let command = commands
+            .iter()
+            .find(|command| command.pid == row.pid)
+            .map_or("", |command| command.command.trim());
+        let is_updater =
+            exe.rsplit('/').next() == Some("bash") && command.contains("/macos-bundle-updater.sh ");
+        if is_updater || is_freenet_comm(exe) {
+            found.push(Running {
                 pid: row.pid,
                 ppid: row.ppid,
                 uid: row.uid,
-                kind,
-                command: row.command,
-                lstart,
+                exe: exe.to_string(),
+                command: command.to_string(),
             });
         }
     }
-    Ok(scan)
-}
-
-/// `poll_pid`, repeated briefly while `ps` fails on a process that exists.
-fn poll_settled<O: MacServiceOps>(ops: &O, pid: u32) -> PidPollStatus {
-    for _ in 0..3 {
-        let status = ops.poll_pid(pid);
-        if status != PidPollStatus::TransientError {
-            return status;
-        }
-        ops.sleep_step(ORPHAN_REAP_POLL_INTERVAL);
-    }
-    ops.poll_pid(pid)
-}
-
-fn still_running<O: MacServiceOps>(ops: &O, process: &Running) -> bool {
-    match ops.poll_pid(process.pid) {
-        PidPollStatus::Alive(info) => {
-            (process.lstart.is_none() || info.lstart == process.lstart)
-                && classify_process(&info) == Some(process.kind)
-        }
-        PidPollStatus::Gone => false,
-        PidPollStatus::TransientError => true,
-    }
+    Ok(found)
 }
 
 /// Poll until `done` returns true, for about `limit`. Returns whether it did.
-fn wait_until<O: MacServiceOps>(ops: &O, limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+fn wait_until<O: MacServiceOps>(
+    ops: &O,
+    limit: Duration,
+    mut done: impl FnMut() -> Result<bool>,
+) -> Result<bool> {
     let steps = limit
         .as_millis()
         .div_ceil(ORPHAN_REAP_POLL_INTERVAL.as_millis());
     for _ in 0..steps {
-        if done() {
-            return true;
+        if done()? {
+            return Ok(true);
         }
         ops.sleep_step(ORPHAN_REAP_POLL_INTERVAL);
     }
     done()
 }
 
-/// SIGTERM, wait, then SIGKILL whatever is provably still the same process.
-/// One that could not be inspected is not signalled, since it may not be
-/// Freenet at all; the final check in [`stop_everything`] still reports it.
-fn terminate<O: MacServiceOps>(ops: &O, processes: &[Running], grace: Duration) {
-    let processes: Vec<&Running> = processes.iter().filter(|p| p.lstart.is_some()).collect();
-    for process in &processes {
-        ops.send_sigterm(process.pid);
+/// Give the processes that `look` returns a few seconds to exit, then fail if
+/// any is left.
+fn ensure_none_left<O: MacServiceOps>(
+    ops: &O,
+    look: impl Fn() -> Result<Vec<Running>>,
+) -> Result<()> {
+    let mut left = Vec::new();
+    wait_until(ops, COMMAND_EXIT_WAIT, || {
+        left = look()?;
+        Ok(left.is_empty())
+    })?;
+    if left.is_empty() {
+        return Ok(());
     }
-    let all_gone = || !processes.iter().any(|p| still_running(ops, p));
-    if wait_until(ops, grace, all_gone) {
-        return;
-    }
-    for process in &processes {
-        // Not `still_running`, which says yes when it cannot tell.
-        if let PidPollStatus::Alive(info) = poll_settled(ops, process.pid)
-            && info.lstart == process.lstart
-            && classify_process(&info) == Some(process.kind)
-        {
-            ops.send_sigkill(process.pid);
-        }
-    }
-    wait_until(ops, ORPHAN_REAP_SIGKILL_WAIT, all_gone);
-}
-
-fn of_kind(processes: &[Running], kind: ProcessKind) -> Vec<Running> {
-    processes
-        .iter()
-        .filter(|p| p.kind == kind)
-        .cloned()
-        .collect()
+    anyhow::ensure!(!left.iter().any(Running::is_updater), UPDATING);
+    anyhow::bail!("{}", still_running_message(&left))
 }
 
 /// Stop both agents, any Freenet.app and its node, and orphaned nodes, then
@@ -392,72 +216,37 @@ pub(super) fn stop_everything<O: MacServiceOps>(
     self_uid: u32,
     self_pid: u32,
 ) -> Result<bool> {
-    let running = || running_processes(ops, self_uid, self_pid);
-    let look = || scan(ops, self_uid, self_pid, &[self_uid]);
-    let first = look()?;
-    let mut found = first.running.iter().any(|p| !p.is_separate_instance());
-    // An updater reopens the app once Freenet has exited, perhaps while the
-    // agents below are still unloading.
-    let mut reopening =
-        first.updater_exited || !of_kind(&first.running, ProcessKind::BundleUpdater).is_empty();
+    let running = || -> Result<Vec<Running>> {
+        let mut running = running_processes(ops, self_uid, self_pid)?;
+        running.retain(|p| !p.is_separate_instance());
+        Ok(running)
+    };
+    let any_agent = || {
+        AGENT_LABELS
+            .into_iter()
+            .find(|label| ops.agent_loaded(label))
+    };
+
+    // The updater reopens the app when it is done, and stopping it halfway could
+    // leave no app installed.
+    let first = running()?;
+    anyhow::ensure!(!first.iter().any(Running::is_updater), UPDATING);
+    let found = !first.is_empty() || any_agent().is_some();
 
     // The agents first, so launchd does not restart what is stopped below.
-    let loaded: Vec<&str> = AGENT_LABELS
-        .into_iter()
-        .filter(|label| ops.agent_loaded(label))
-        .collect();
-    found |= !loaded.is_empty();
-    for label in AGENT_LABELS {
-        if loaded.contains(&label) {
-            ops.boot_out(label);
-        } else {
-            ops.unload_elsewhere(label);
-        }
+    for label in AGENT_LABELS.into_iter().filter(|l| ops.agent_loaded(l)) {
+        ops.boot_out(label);
     }
-    wait_until(ops, AGENT_STOP_WAIT, || {
-        !loaded.iter().any(|label| ops.agent_loaded(label))
-    });
+    wait_until(ops, AGENT_STOP_WAIT, || Ok(any_agent().is_none()))?;
 
-    for _ in 0..STOP_ROUNDS {
-        // One listing for both, so an updater cannot reopen the app and exit
-        // between a look for apps and a look for updaters.
-        let now = look()?;
-        let wrappers = of_kind(&now.running, ProcessKind::Wrapper);
-        let updaters = of_kind(&now.running, ProcessKind::BundleUpdater);
-        if !updaters.is_empty() || now.updater_exited {
-            reopening = true;
-        } else if !wrappers.is_empty() {
-            // The updater is done, so what it reopened is among these.
-            reopening = false;
-        } else if !reopening {
-            break;
-        }
-        terminate(ops, &wrappers, WRAPPER_STOP_WAIT);
-        if reopening {
-            println!("Waiting for an update of Freenet.app to finish...");
-        }
-        // Killing an updater could leave no app installed. It waits for Freenet
-        // to exit, swaps the app and reopens it, and the next round stops that.
-        let updated = wait_until(ops, UPDATER_WAIT, || {
-            !updaters.iter().any(|p| still_running(ops, p))
-        });
-        if reopening && updated {
-            // `open` returns before the app is in the process table.
-            let reopened = wait_until(ops, APP_START_WAIT, || {
-                running().is_ok_and(|p| app_is_running(&p))
-            });
-            if !reopened {
-                // The update may have failed, so this is not an error.
-                println!(
-                    "Freenet.app was being updated and may still open. If it does, run this \
-                     command again."
-                );
-            }
-            reopening = false;
-        }
+    for app in running()?.iter().filter(|p| p.is_app()) {
+        ops.send_sigterm(app.pid);
     }
+    wait_until(ops, APP_STOP_WAIT, || {
+        Ok(!running()?.iter().any(Running::is_app))
+    })?;
 
-    // A wrapper that had to be killed leaves its node behind.
+    // Nodes that an app or a terminal left behind.
     reap_orphan_freenet_processes_with_ops(
         ops,
         self_uid,
@@ -467,20 +256,8 @@ pub(super) fn stop_everything<O: MacServiceOps>(
         ORPHAN_REAP_POLL_INTERVAL,
     );
 
-    let last = look()?;
-    anyhow::ensure!(!last.updater_exited, UPDATE_JUST_FINISHED);
-    let left: Vec<Running> = last
-        .running
-        .into_iter()
-        .filter(|p| !p.is_separate_instance())
-        .collect();
-    if !left.is_empty() {
-        anyhow::bail!("{}", still_running_message(&left));
-    }
-    if let Some(label) = AGENT_LABELS
-        .into_iter()
-        .find(|label| ops.agent_loaded(label))
-    {
+    ensure_none_left(ops, running)?;
+    if let Some(label) = any_agent() {
         anyhow::bail!(
             "launchd did not unload the Freenet agent.\n\
              Try `launchctl bootout gui/$(id -u)/{label}` to see why."
@@ -489,69 +266,43 @@ pub(super) fn stop_everything<O: MacServiceOps>(
     Ok(found)
 }
 
-/// [`stop_everything`] before a restart. If it fails, what it did stop stays
-/// stopped, so say so.
-pub(super) fn stop_for_restart<O: MacServiceOps>(
-    ops: &O,
-    self_uid: u32,
-    self_pid: u32,
-) -> Result<()> {
-    match stop_everything(ops, self_uid, self_pid) {
-        Ok(_) => Ok(()),
-        Err(e) => anyhow::bail!(
-            "{e}\nThe Freenet service was not started again. When nothing else is running, start \
-             it with `freenet service start`."
-        ),
-    }
-}
-
 /// [`stop_everything`], then `remove_files`, which deletes the agents' plists.
-///
-/// If something is still running they go anyway, so that Freenet does not come
-/// back at the next login. But not while launchd has an agent loaded: without its
-/// plist, the agent would be harder to find and unload.
+/// They stay if anything is left: without its plist, an agent that launchd still
+/// has loaded would be harder to find and unload.
 pub(super) fn stop_and_remove<O: MacServiceOps>(
     ops: &O,
     self_uid: u32,
     self_pid: u32,
     remove_files: impl FnOnce() -> Result<bool>,
 ) -> Result<bool> {
-    refuse_root(self_uid)?;
-    let stopped = stop_everything(ops, self_uid, self_pid);
-    match stopped {
+    match stop_everything(ops, self_uid, self_pid) {
         Ok(stopped) => Ok(remove_files()? || stopped),
-        Err(e) if AGENT_LABELS.iter().any(|label| ops.agent_loaded(label)) => {
-            anyhow::bail!("{e}\nThe Freenet service was not uninstalled.")
-        }
-        Err(e) => {
-            remove_files()?;
-            anyhow::bail!("{e}\nFreenet will no longer start when you log in.")
-        }
+        Err(e) => anyhow::bail!("{e}\nThe Freenet service was not uninstalled."),
     }
 }
 
 fn still_running_message(left: &[Running]) -> String {
     let mut message = "Freenet is still running:".to_string();
     for process in left {
-        message.push_str(&format!("\n  pid {}: {}", process.pid, process.command));
+        let command = if process.command.is_empty() {
+            &process.exe
+        } else {
+            &process.command
+        };
+        message.push_str(&format!("\n  pid {}: {command}", process.pid));
     }
-    if left.iter().any(|p| p.kind == ProcessKind::BundleUpdater) {
-        message.push_str(
-            "\nAn update is still being installed. Wait a minute, then run this command again.",
-        );
+    let pids: Vec<String> = left.iter().map(|p| p.pid.to_string()).collect();
+    let pids = pids.join(" ");
+    let sudo = if left.iter().any(|p| p.uid == 0) {
+        "sudo "
     } else {
-        let pids: Vec<String> = left.iter().map(|p| p.pid.to_string()).collect();
-        message.push_str(&format!(
-            "\nThe Freenet service did not start it, or could not stop it. Stop it with \
-             `{}kill {}`, then run this command again.",
-            if left.iter().any(|p| p.uid == 0) {
-                "sudo "
-            } else {
-                ""
-            },
-            pids.join(" ")
-        ));
-    }
+        ""
+    };
+    message.push_str(&format!(
+        "\nThe Freenet service did not start it, or could not stop it. Stop it with \
+         `{sudo}kill {pids}`, or `{sudo}kill -9 {pids}` if that does not work, then run this \
+         command again."
+    ));
     message
 }
 
@@ -566,20 +317,8 @@ pub(super) fn ensure_data_unused<O: MacServiceOps>(
     // still be in the directories a purge deletes.
     // And one started with `sudo`, which keeps $HOME on a Mac, uses this user's
     // directories.
-    let now =
-        scan(ops, self_uid, self_pid, &[self_uid, 0]).context("Freenet's data was not removed")?;
-    anyhow::ensure!(
-        !now.updater_exited,
-        "Freenet's data was not removed. {UPDATE_JUST_FINISHED}"
-    );
-    let users = now.running;
-    if users.is_empty() {
-        return Ok(());
-    }
-    anyhow::bail!(
-        "Freenet's data was not removed. {}",
-        still_running_message(&users)
-    )
+    ensure_none_left(ops, || look(ops, self_uid, self_pid, &[self_uid, 0]))
+        .map_err(|e| anyhow::anyhow!("Freenet's data was not removed. {e}"))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -599,34 +338,39 @@ pub(super) fn status_report(legacy_loaded: bool, processes: &[Running]) -> Statu
     if legacy_loaded {
         report.lines.push("Freenet service is running.".into());
     }
-    let wrappers = of_kind(processes, ProcessKind::Wrapper);
-    let nodes = of_kind(processes, ProcessKind::Node);
-    for wrapper in &wrappers {
-        match nodes.iter().find(|node| node.ppid == wrapper.pid) {
+    let (apps, others): (Vec<&Running>, Vec<&Running>) = processes
+        .iter()
+        .filter(|p| !p.is_updater())
+        .partition(|p| p.is_app());
+    for app in &apps {
+        let node = others
+            .iter()
+            .find(|p| p.ppid == app.pid && is_freenet_network_command(&p.command));
+        report.lines.push(match node {
             Some(node) => {
                 report.running = true;
-                report.lines.push(format!(
+                format!(
                     "Freenet.app is running (pid {}), with its node (pid {}).",
-                    wrapper.pid, node.pid
-                ));
+                    app.pid, node.pid
+                )
             }
-            None => report.lines.push(format!(
+            None => format!(
                 "Freenet.app is running (pid {}), but its node is not.",
-                wrapper.pid
-            )),
-        }
+                app.pid
+            ),
+        });
     }
     if report.lines.is_empty() {
         report.lines.push("Freenet service is not running.".into());
     }
     if !legacy_loaded {
-        for node in nodes
+        for other in others
             .iter()
-            .filter(|node| !wrappers.iter().any(|w| w.pid == node.ppid))
+            .filter(|p| !apps.iter().any(|app| app.pid == p.ppid))
         {
             report.lines.push(format!(
-                "A Freenet node is running outside the service (pid {}): {}",
-                node.pid, node.command
+                "A Freenet process is running outside the service (pid {}): {}",
+                other.pid, other.command
             ));
         }
     }
@@ -640,13 +384,6 @@ pub(super) enum StartTarget {
     LegacyAgent,
     /// Freenet.app.
     App(PathBuf),
-}
-
-/// The bundle a wrapper runs from, or `None` for a wrapper run by hand from a
-/// binary outside any bundle.
-fn wrapper_bundle(process: &Running) -> Option<PathBuf> {
-    let end = process.command.find(".app/Contents/MacOS/freenet-bin")?;
-    Some(PathBuf::from(&process.command[..end + ".app".len()]))
 }
 
 /// What `start` should start: an installed agent, else the app.
@@ -668,8 +405,8 @@ pub(super) fn restart_target(
 ) -> Result<StartTarget> {
     match processes
         .iter()
-        .filter(|p| p.kind == ProcessKind::Wrapper)
-        .find_map(wrapper_bundle)
+        .filter(|p| p.is_app())
+        .find_map(Running::bundle)
     {
         Some(bundle) => Ok(StartTarget::App(bundle)),
         None => start_target(legacy_installed, app),
@@ -678,7 +415,7 @@ pub(super) fn restart_target(
 
 /// Whether a Freenet.app is running, as opposed to only a node or the agent.
 pub(super) fn app_is_running(processes: &[Running]) -> bool {
-    processes.iter().any(|p| p.kind == ProcessKind::Wrapper)
+    processes.iter().any(Running::is_app)
 }
 
 /// The installed Freenet.app: the bundle this command belongs to (it usually
@@ -716,8 +453,8 @@ pub(super) fn open_app_and_wait<O: MacServiceOps>(
         anyhow::bail!("Could not open {}: {error}", bundle.display());
     }
     let started = wait_until(ops, APP_START_WAIT, || {
-        running_processes(ops, self_uid, self_pid).is_ok_and(|p| app_is_running(&p))
-    });
+        Ok(app_is_running(&running_processes(ops, self_uid, self_pid)?))
+    })?;
     anyhow::ensure!(
         started,
         "{} was opened but is not running",
@@ -730,15 +467,25 @@ pub(super) fn open_app_and_wait<O: MacServiceOps>(
 pub(super) struct UnixMacServiceOps<'a> {
     pub(super) processes: UnixOrphanReapOps<'a>,
     pub(super) launchctl: &'a std::ffi::OsStr,
-    /// `~/Library/LaunchAgents`, if there is a home directory.
-    pub(super) agents_dir: Option<PathBuf>,
 }
 
 impl UnixMacServiceOps<'_> {
-    fn service_target(label: &str) -> String {
+    /// Where launchd can have the agent: the GUI session, or outside it, as
+    /// when it was loaded over SSH.
+    fn service_targets(label: &str) -> [String; 2] {
         // SAFETY: libc::getuid is always safe; it touches no memory.
         let uid = unsafe { libc::getuid() };
-        format!("gui/{uid}/{label}")
+        ["gui", "user"].map(|domain| format!("{domain}/{uid}/{label}"))
+    }
+
+    /// `launchctl print` exits 0 exactly when the service is in the domain. It
+    /// is the only reliable signal: `bootout` returns the same opaque error 5
+    /// for "was not loaded" and for a real failure (#4900).
+    fn is_loaded(&self, target: &str) -> bool {
+        std::process::Command::new(self.launchctl)
+            .args(["print", target])
+            .output()
+            .is_ok_and(|output| output.status.success())
     }
 }
 
@@ -776,41 +523,37 @@ impl OrphanReapOps for UnixMacServiceOps<'_> {
 }
 
 impl MacServiceOps for UnixMacServiceOps<'_> {
-    /// `launchctl print` exits 0 exactly when the service is in the domain. It
-    /// is the only reliable signal: `bootout` returns the same opaque error 5
-    /// for "was not loaded" and for a real failure (#4900).
-    fn agent_loaded(&self, label: &str) -> bool {
-        std::process::Command::new(self.launchctl)
-            .arg("print")
-            .arg(Self::service_target(label))
+    fn list_executables(&self) -> Option<Vec<PsRow>> {
+        let output = std::process::Command::new("ps")
+            .args([
+                "-A", "-ww", "-o", "uid=", "-o", "pid=", "-o", "ppid=", "-o", "stat=", "-o",
+                "comm=",
+            ])
             .output()
-            .is_ok_and(|output| output.status.success())
+            .ok()
+            .filter(|output| output.status.success())?;
+        Some(parse_ps_table(&String::from_utf8_lossy(&output.stdout)))
+    }
+
+    fn agent_loaded(&self, label: &str) -> bool {
+        Self::service_targets(label)
+            .iter()
+            .any(|target| self.is_loaded(target))
     }
 
     /// By label rather than plist path, so an agent whose plist was already
     /// deleted by hand is still stopped.
     fn boot_out(&self, label: &str) {
-        if let Err(e) = std::process::Command::new(self.launchctl)
-            .arg("bootout")
-            .arg(Self::service_target(label))
-            .output()
-        {
-            eprintln!("Warning: could not run `launchctl bootout`: {e}");
-        }
-    }
-
-    fn unload_elsewhere(&self, label: &str) {
-        let Some(dir) = &self.agents_dir else { return };
-        let plist = dir.join(format!("{label}.plist"));
-        if !plist.exists() {
-            return;
-        }
-        if let Err(e) = std::process::Command::new(self.launchctl)
-            .arg("unload")
-            .arg(&plist)
-            .output()
-        {
-            eprintln!("Warning: could not run `launchctl unload`: {e}");
+        for target in Self::service_targets(label) {
+            if !self.is_loaded(&target) {
+                continue;
+            }
+            if let Err(e) = std::process::Command::new(self.launchctl)
+                .args(["bootout", &target])
+                .output()
+            {
+                eprintln!("Warning: could not run `launchctl bootout`: {e}");
+            }
         }
     }
 

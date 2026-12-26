@@ -162,336 +162,138 @@ warn_openrc_service() {
 # --- macOS helpers ---------------------------------------------------------
 #
 # Freenet.app opened from Finder is not a launchd job of ours, so unloading the
-# agents does not stop it. These follow
-# crates/core/src/bin/commands/service/mac_service.rs, and
-# scripts/mac-process-cases.txt tests that both recognise the same processes.
+# agents does not stop it. A process is Freenet's if its executable is, whatever
+# its arguments. This stops only the agents and the app, and refuses to go on if
+# anything else is left.
 
+# install.sh's and `freenet service install`'s agent, and Freenet.app's Launch
+# at Login.
 MAC_AGENTS="org.freenet.node org.freenet.Freenet"
 
-# The subcommands that run neither a node nor the app, so the command exits by
-# itself. A test in mac_service.rs compares this with the real command line.
-MAC_PASSING="service update uninstall open secrets verify-release build-info set-telemetry-preference help"
-
-# Print the arguments on one line.
-mac_join() {
-    printf '%s\n' "$*"
-}
-
-# Print the executable that pid $1 runs. Returns 1 if the process is gone, and 2
-# if it exists but `ps` keeps failing.
-mac_comm() {
-    for mc_try in 1 2 3; do
-        mc_comm=$(ps -ww -o comm= -p "$1" 2>/dev/null) || mc_comm=""
-        if [ -n "$mc_comm" ]; then
-            printf '%s\n' "$mc_comm"
-            return 0
-        fi
-        # It also fails on a process of root's, which does exist.
-        mc_error=$(LC_ALL=C kill -0 "$1" 2>&1) || case "$mc_error" in
-            *"o such process"*) return 1 ;;
-        esac
-        [ "$mc_try" = 3 ] || sleep 1
-    done
-    return 2
-}
-
-# Print what the process with the executable $1 and the command line $2 is:
-# "app" for Freenet.app's menu bar process, "node" for a node, "own" for a node
-# with its own port or directories, "unsure" for what is probably a node but could
-# be a command that exits by itself (counted as running, never stopped), nothing
-# for one that surely is.
-# $1 is empty if unknown.
-mac_kind() {
-    MK_COMM=$1 MK_COMMAND=$2 MK_PASSING=$MAC_PASSING LC_ALL=C awk '
-    function is_version(word) { return word ~ /^(--version|-v|-V)$/ }
-    function is_help(word) { return word ~ /^(--help|-h)$/ }
-    function runs_a_node(word) { return word ~ /^(network|local)$/ }
-    # What exe does with these arguments; "" if Freenet has no such arguments.
-    function kind(exe, args,    in_app, n, arg, i, first, runs, launch, doubt) {
-        in_app = exe ~ /^\/.*\.app\/Contents\/MacOS\/freenet-bin$/
-        n = split(args, arg)
-        # LaunchServices starts the app with no arguments; anywhere else a bare
-        # `freenet` runs a node.
-        if (n == 0) return in_app ? "app" : "node"
-        if (arg[1] !~ /^-/ && !(arg[1] in subcommand)) return ""
-        # `ps` does not quote, so any word after an option can be part of its
-        # value, as in --data-dir "/x/my update". Only the words before that are
-        # certain, and only they can show that this is not a node: a node taken
-        # for something else would have its data purged under it. `freenet -v`
-        # prints the version, but `freenet -v network` runs a node.
-        first = 1
-        while (first <= n && is_version(arg[first])) first++
-        if (first > n || is_help(arg[first])) return "passing"
-        runs = runs_a_node(arg[first])
-        if (!runs && (arg[first] in subcommand))
-            return arg[first] == "service" && arg[first + 1] == "run-wrapper" ? "app" : "passing"
-        if (runs && (is_help(arg[first + 1]) || is_version(arg[first + 1]))) return "passing"
-        # macOS can add options of its own to an app launch.
-        launch = in_app && arg[first] ~ /^(-psn_|-Apple|-NS)/
-        doubt = 0
-        for (i = first + 1; i <= n; i++) {
-            if (arg[i] ~ /^--/ || (arg[i] in subcommand)) launch = 0
-            if (is_help(arg[i]) || is_version(arg[i])) doubt = 1
-            if (!runs && (arg[i] in subcommand) && !runs_a_node(arg[i])) doubt = 1
+# Print "<kind> <pid>" for each Freenet process of the user ids in $1: "app" for
+# Freenet.app as macOS starts it, "updater" for the script that replaces the app
+# and reopens it, "other" for the rest.
+mac_look() {
+    # Two listings, because `ps` does not mark where a path with spaces ends and
+    # the arguments begin.
+    ml_exes=$(ps -A -ww -o uid= -o pid= -o ppid= -o stat= -o comm= 2>/dev/null) || ml_exes=""
+    ml_commands=$(ps -A -ww -o pid= -o command= 2>/dev/null) || ml_commands=""
+    if [ -z "$ml_exes" ] || [ -z "$ml_commands" ]; then
+        error "Could not list processes, so cannot tell whether Freenet is running."
+    fi
+    printf '%s\n' "$ml_commands" "= executables =" "$ml_exes" | LC_ALL=C awk -v users=" $1 " '
+        $0 == "= executables =" { listed = 1; next }
+        !listed {
+            pid = $1
+            sub(/^[ \t]*[^ \t]+[ \t]+/, "")
+            sub(/[ \t]+$/, "")
+            command[pid] = $0
+            next
         }
-        if (launch) return "app"
-        return doubt ? "unsure" : "node"
-    }
-    function report(found) {
-        if ((found == "node" || found == "unsure") && command ~ /[ \t]--(ws-api-port|config-dir|data-dir)([= \t]|$)/)
-            found = "own"
-        if (found != "" && found != "passing") print found
-        exit
-    }
-    BEGIN {
-        comm = ENVIRON["MK_COMM"]
-        command = ENVIRON["MK_COMMAND"]
-        n = split(ENVIRON["MK_PASSING"] " network local", names)
-        for (i = 1; i <= n; i++) subcommand[names[i]] = 1
-
-        # macOS reports the whole path of the executable, which settles where
-        # the arguments begin.
-        rest = substr(command, length(comm) + 1)
-        if (comm != "" && index(command, comm) == 1 && rest ~ /^([ \t]|$)/)
-            report(kind(comm, rest))
-
-        # Otherwise try every place where its path can end, since `ps` does not
-        # quote and a directory can be named "freenet apps". The first one with
-        # arguments Freenet has decides; a later one is a path among those.
-        exe = ""
-        rest = command
-        while (match(rest, (exe == "" ? "(^|/)" : "/") "freenet(-bin)?([ \t]|$)")) {
-            exe = exe substr(rest, 1, RSTART + RLENGTH - 1)
-            rest = substr(rest, RSTART + RLENGTH)
-            path = exe
-            sub(/[ \t]$/, "", path)
-            if (path !~ /^(\/|\.\/|\.\.\/)/ && path ~ /[ \t]/) continue
-            found = kind(path, rest)
-            if (found != "") report(found)
-        }
-    }'
-}
-
-# Print "<kind> <pid>" for each of this user's Freenet processes. The kinds are
-# those of mac_kind, "updater" for the script that replaces Freenet.app during
-# an update and reopens it, and "reopening" for one that exited while we looked.
-#
-# With the argument "purge" also those of root: sudo keeps $HOME on a Mac, so a
-# node started with it uses this user's directories.
-#
-# One listing for all of them, so an updater cannot reopen the app and exit
-# between a look for apps and a look for updaters.
-mac_processes() {
-    mp_list=$(ps -A -ww -o uid= -o pid= -o stat= -o command= 2>/dev/null) || mp_list=""
-    [ -n "$mp_list" ] || error "Could not list processes, so cannot tell whether Freenet is running."
-    # A process whose state starts with Z has exited.
-    printf '%s\n' "$mp_list" | LC_ALL=C awk -v uid="$(id -u)" -v purge="${1:-}" '
-        ($1 == uid || (purge != "" && $1 == 0)) && $3 !~ /^Z/ {
+        index(users, " " $1 " ") && $4 !~ /^Z/ { # Z: it has exited
             pid = $2
-            sub(/^[ \t]*[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+/, "")
-            if (/(^|\/)freenet(-bin)?([ \t]|$)/ || /\/macos-bundle-updater\.sh /) print pid, $0
-        }' | while IFS=' ' read -r mp_pid mp_command; do
-        mp_status=0
-        mp_comm=$(mac_comm "$mp_pid") || mp_status=$?
-        # An editor or `tail` naming the files is not Freenet. A process that
-        # exists but cannot be inspected (2) counts as what it looks like.
-        case "$mp_status:$mp_command" in
-            1:*"/macos-bundle-updater.sh "*) echo "reopening $mp_pid"; continue ;;
-            1:*) continue ;;
-            2:*"/macos-bundle-updater.sh "*) echo "updater $mp_pid"; continue ;;
-        esac
-        case "$mp_status:${mp_comm##*/}" in
-            0:bash | "0:(bash)" | "0:bash <defunct>") # the last two: it just exited
-                case "$mp_command" in
-                    *"/macos-bundle-updater.sh "*) echo "updater $mp_pid" ;;
-                esac
-                continue
-                ;;
-            2:*|0:freenet|0:freenet-bin) ;;
-            *) continue ;;
-        esac
-        mp_kind=$(mac_kind "$mp_comm" "$mp_command")
-        [ -z "$mp_kind" ] || echo "$mp_kind $mp_pid"
-    done
+            parent = $3
+            sub(/^[ \t]*[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+/, "")
+            sub(/[ \t]+$/, "")
+            exe = $0
+            name = exe
+            sub(/.*\//, "", name)
+            if (name == "bash" && index(command[pid], "/macos-bundle-updater.sh ")) {
+                print "updater", pid
+            } else if (name == "freenet" || name == "freenet-bin") {
+                kind = "other"
+                if (parent == 1 && exe ~ /\.app\/Contents\/MacOS\/freenet-bin$/ &&
+                    (command[pid] == exe || command[pid] == (exe " service run-wrapper")))
+                    kind = "app"
+                print kind, pid
+            }
+        }'
 }
 
-# Print the pids of the kinds in $1 from the mac_processes output $2.
-mac_pids() {
-    printf '%s\n' "$2" | awk -v kinds=" $1 " 'index(kinds, " " $1 " ") { print $2 }'
-}
-
-# True if pid $2 is, as far as `ps` can tell now, a process of kind $1.
-mac_is() {
-    mi_comm=$(mac_comm "$2") || return 1
-    case "${mi_comm##*/}" in freenet|freenet-bin) ;; *) return 1 ;; esac
-    mi_command=$(ps -ww -o command= -p "$2" 2>/dev/null) || return 1
-    [ "$(mac_kind "$mi_comm" "$mi_command")" = "$1" ]
-}
-
-# When pid $1 started, as one word; empty if it has exited, even if its parent
-# has not noticed yet (state Z).
-mac_started() {
-    LC_ALL=C ps -o stat= -o lstart= -p "$1" 2>/dev/null |
-        awk '$1 !~ /^Z/ { $1 = ""; gsub(/ +/, "_"); print }'
-}
-
-# SIGTERM the pids after $2 that are still of kind $2, wait up to $1 seconds,
-# then SIGKILL those that are still the same process.
-mac_terminate() {
-    mt_wait=$1
-    mt_kind=$2
-    shift 2
-    mt_targets=""
-    for mt_pid in "$@"; do
-        mt_started=$(mac_started "$mt_pid")
-        [ -n "$mt_started" ] || continue
-        # The list can be old by now, and the pid another program's.
-        mac_is "$mt_kind" "$mt_pid" || continue
-        kill -TERM "$mt_pid" 2>/dev/null || true
-        mt_targets="${mt_targets} ${mt_pid}=${mt_started}"
-    done
+# Wait up to $1 seconds until no process of kind $2 ("any" for all) of the user
+# ids in $3 is left. Prints the pids of those that are.
+mac_wait() {
+    mw_wait=$1
     while :; do
-        mt_alive=""
-        for mt_target in $mt_targets; do
-            if [ "$(mac_started "${mt_target%%=*}")" = "${mt_target#*=}" ]; then
-                mt_alive="${mt_alive} ${mt_target%%=*}"
-            fi
-        done
-        [ -n "$mt_alive" ] || return 0
-        [ "$mt_wait" -gt 0 ] || break
+        mw_now=$(mac_look "$3") || exit 1
+        mw_pids=$(printf '%s\n' "$mw_now" | awk -v kind="$2" '
+            NF && (kind == "any" || $1 == kind) { printf "%s%s", space, $2; space = " " }')
+        if [ -z "$mw_pids" ] || [ "$mw_wait" -le 0 ]; then break; fi
         sleep 1
-        mt_wait=$((mt_wait - 1))
+        mw_wait=$((mw_wait - 1))
     done
-    for mt_pid in $mt_alive; do
-        # Start times are whole seconds, so check this as well.
-        if mac_is "$mt_kind" "$mt_pid"; then kill -KILL "$mt_pid" 2>/dev/null || true; fi
-    done
-    sleep 1
+    printf '%s' "$mw_pids"
 }
 
-# True if launchd has the agent labelled $1 loaded.
-mac_agent_loaded() {
-    launchctl print "gui/$(id -u)/$1" >/dev/null 2>&1
+# Fail if an update of the app is running: it reopens the app when it is done,
+# and stopping it halfway could leave no app installed. $1 is as in mac_look.
+mac_refuse_update() {
+    mu_pids=$(mac_wait 0 updater "$1") || exit 1
+    [ -z "$mu_pids" ] ||
+        error "An update of Freenet.app is being installed. Try again in a minute."
 }
 
-# Unload both agents, by label in case the plist is already gone, and remove
-# their plists. Sets removed_service if there was one.
-remove_mac_agents() {
-    for ra_label in $MAC_AGENTS; do
-        ra_plist="${HOME}/Library/LaunchAgents/${ra_label}.plist"
-        if mac_agent_loaded "$ra_label"; then
-            info "Stopping the launchd agent ${ra_label}..."
-            launchctl bootout "gui/$(id -u)/${ra_label}" >/dev/null 2>&1 || true
-            removed_service="launchd"
-        elif [ -f "$ra_plist" ]; then
-            # Perhaps loaded outside the GUI session, or by an older macOS.
-            launchctl unload "$ra_plist" >/dev/null 2>&1 || true
-        fi
+# Fail if a Freenet process is left after the few seconds that a command such as
+# `freenet open` needs. $1 is as in mac_look, $2 what was not done.
+mac_ensure_stopped() {
+    me_pids=$(mac_wait 5 any "$1") || exit 1
+    mac_refuse_update "$1"
+    [ -z "$me_pids" ] || error "Freenet is still running (pid ${me_pids}). $2
+Stop it with \`kill ${me_pids}\` (or \`sudo kill\` if root started it), then run this again."
+}
+
+# Print the launchd targets where agent $1 is loaded: the user's GUI session, or
+# outside it, as when it was loaded over SSH.
+mac_agent_targets() {
+    for ma_domain in gui user; do
+        ma_target="${ma_domain}/$(id -u)/$1"
+        if launchctl print "$ma_target" >/dev/null 2>&1; then echo "$ma_target"; fi
     done
+}
+
+# Unload both agents, stop Freenet.app, and remove the agents' plists. Sets
+# removed_service if there was anything. Fails, and removes nothing, if Freenet
+# is still running afterwards.
+stop_mac_freenet() {
+    sm_uid=$(id -u)
+    mac_refuse_update "$sm_uid"
     # bootout can return while the node is still shutting down.
-    ra_wait=30
-    while [ "$ra_wait" -gt 0 ]; do
-        ra_left=""
-        for ra_label in $MAC_AGENTS; do
-            if mac_agent_loaded "$ra_label"; then ra_left=1; fi
-        done
-        [ -n "$ra_left" ] || break
-        sleep 1
-        ra_wait=$((ra_wait - 1))
-    done
-    for ra_label in $MAC_AGENTS; do
-        ra_plist="${HOME}/Library/LaunchAgents/${ra_label}.plist"
-        [ -f "$ra_plist" ] || continue
-        # Without its plist, an agent that is still loaded would be harder to
-        # find and unload. stop_mac_processes reports it.
-        if mac_agent_loaded "$ra_label"; then continue; fi
-        rm -f "$ra_plist"
-        info "Removed ${ra_plist}"
-        removed_service="launchd"
-    done
-}
-
-# Stop Freenet.app and orphaned nodes. Sets removed_service if it stopped any,
-# and fails if a node is still running afterwards. $1 is what mac_processes
-# printed before the agents were unloaded: an update may have been running then.
-stop_mac_processes() {
-    sm_reopening=$(mac_pids "updater reopening" "$1")
-    for sm_round in 1 2 3; do
-        sm_now=$(mac_processes) || exit 1
-        sm_apps=$(mac_pids app "$sm_now")
-        sm_updaters=$(mac_pids updater "$sm_now")
-        if [ -n "$(mac_pids "updater reopening" "$sm_now")" ]; then
-            sm_reopening=1
-        elif [ -n "$sm_apps" ]; then
-            # The updater is done, so what it reopened is among these.
-            sm_reopening=""
-        elif [ -z "$sm_reopening" ]; then
-            break
-        fi
-        if [ -n "$sm_apps" ]; then
-            info "Stopping Freenet.app..."
-            # shellcheck disable=SC2086  # one argument per pid
-            mac_terminate 25 app $sm_apps
-            removed_service="Freenet.app"
-        fi
-        [ -n "$sm_reopening" ] || continue
-        # An update replaces the app and reopens it. Killing it could leave no
-        # app; let it finish and stop what it opened.
-        info "Waiting for an update to finish (round ${sm_round})..."
-        sm_left=60
-        while [ -n "$sm_updaters" ] && [ "$sm_left" -gt 0 ]; do
-            sleep 1
-            sm_left=$((sm_left - 1))
-            sm_now=$(mac_processes) || exit 1
-            sm_updaters=$(mac_pids updater "$sm_now")
-        done
-        [ -z "$sm_updaters" ] || continue
-        # `open` returns before the app is in the process table.
-        sm_left=20
-        while [ "$sm_left" -gt 0 ]; do
-            sm_now=$(mac_processes) || exit 1
-            [ -z "$(mac_pids app "$sm_now")" ] || break
-            sleep 1
-            sm_left=$((sm_left - 1))
-        done
-        # The update may have failed, so this is not an error.
-        [ "$sm_left" -gt 0 ] ||
-            warn "Freenet.app was being updated and may still open. If it does, run this again."
-        sm_reopening=""
-    done
-
-    # Nodes left behind by something that no longer runs. One that launchd
-    # itself runs is another agent's, so without launchd's list stop none.
-    sm_now=$(mac_processes) || exit 1
-    sm_nodes=$(mac_pids node "$sm_now")
-    sm_jobs=$(launchctl list 2>/dev/null) || sm_jobs=""
-    case "$sm_jobs" in
-        PID*) ;;
-        *) sm_nodes="" ;;
-    esac
-    for sm_pid in $sm_nodes; do
-        [ "$(ps -o ppid= -p "$sm_pid" 2>/dev/null | tr -d ' ')" = "1" ] || continue
-        if printf '%s\n' "$sm_jobs" | awk '{ print $1 }' | grep -qx "$sm_pid"; then continue; fi
-        info "Stopping the Freenet node with pid ${sm_pid}..."
-        mac_terminate 45 node "$sm_pid"
-        removed_service="${removed_service:-node}"
-    done
-
-    sm_now=$(mac_processes) || exit 1
-    # shellcheck disable=SC2046  # one argument per pid
-    sm_all=$(mac_join $(mac_pids "app node unsure" "$sm_now"))
-    [ -z "$sm_all" ] || error "Freenet is still running (pid ${sm_all}).
-Stop it with \`kill ${sm_all}\`, then run this again. Its programs and data were not removed."
-    # Either of these could start Freenet again.
-    [ -z "$(mac_pids updater "$sm_now")" ] ||
-        error "An update of Freenet.app is still being installed. Wait a minute, then run this again."
-    [ -z "$(mac_pids reopening "$sm_now")" ] ||
-        error "An update has just finished and is opening Freenet.app. Run this again."
+    sm_wait=30
     for sm_label in $MAC_AGENTS; do
-        if mac_agent_loaded "$sm_label"; then
-            error "launchd did not unload the Freenet agent.
-Run \`launchctl bootout gui/$(id -u)/${sm_label}\` to see why, then run this again."
-        fi
+        for sm_target in $(mac_agent_targets "$sm_label"); do
+            info "Stopping the launchd agent ${sm_label}..."
+            launchctl bootout "$sm_target" >/dev/null 2>&1 || true
+            removed_service="launchd"
+        done
+        while [ -n "$(mac_agent_targets "$sm_label")" ] && [ "$sm_wait" -gt 0 ]; do
+            sleep 1
+            sm_wait=$((sm_wait - 1))
+        done
+    done
+    sm_apps=$(mac_wait 0 app "$sm_uid") || exit 1
+    if [ -n "$sm_apps" ]; then
+        info "Stopping Freenet.app..."
+        # shellcheck disable=SC2086  # one argument per pid
+        kill -TERM $sm_apps 2>/dev/null || true
+        removed_service="Freenet.app"
+        # It gives its node 12 seconds.
+        mac_wait 25 app "$sm_uid" >/dev/null || exit 1
+    fi
+    mac_ensure_stopped "$sm_uid" "Nothing was removed."
+    for sm_label in $MAC_AGENTS; do
+        # Without its plist, an agent that is still loaded would be harder to
+        # find and unload.
+        for sm_target in $(mac_agent_targets "$sm_label"); do
+            error "launchd did not unload the Freenet agent. Nothing was removed.
+Run \`launchctl bootout ${sm_target}\` to see why, then run this again."
+        done
+    done
+    for sm_label in $MAC_AGENTS; do
+        sm_plist="${HOME}/Library/LaunchAgents/${sm_label}.plist"
+        [ -f "$sm_plist" ] || continue
+        rm -f "$sm_plist"
+        info "Removed ${sm_plist}"
+        removed_service="launchd"
     done
 }
 
@@ -687,11 +489,7 @@ if [ "$OS" = "linux" ]; then
         warn_openrc_service
     fi
 elif [ "$OS" = "macos" ]; then
-    # org.freenet.node is install.sh's and `freenet service install`'s agent,
-    # org.freenet.Freenet is Freenet.app's Launch at Login.
-    before=$(mac_processes) || exit 1
-    remove_mac_agents
-    stop_mac_processes "$before"
+    stop_mac_freenet
 fi
 
 # --- Step 1b: remove the freenet:// link handler (Linux) -------------------
@@ -821,13 +619,10 @@ should_purge() {
 removed_data="0"
 if should_purge; then
     if [ "$OS" = "macos" ]; then
-        # Even one with its own --data-dir: its config, logs and cache can still
-        # be in the directories removed below.
-        data_now=$(mac_processes purge) || exit 1
-        # shellcheck disable=SC2046  # one argument per pid
-        data_users=$(mac_join $(mac_pids "app node unsure own updater reopening" "$data_now"))
-        [ -z "$data_users" ] || error "Freenet may be using the data (pid ${data_users}), so it was not removed.
-Stop it, then run this again."
+        # Again, because the question above may have been answered much later.
+        # And root's: sudo keeps $HOME on a Mac, so a node started with it uses
+        # this user's directories.
+        mac_ensure_stopped "$(id -u) 0" "The data was not removed."
     fi
     info "Removing data, config, cache, and logs..."
     if [ "$OS" = "linux" ]; then
