@@ -438,7 +438,9 @@ while :; do
         --data-dir "$DATA_DIR" \
         $auto_update_args "$@" &
     node_pid=$!
-    echo "$node_pid" > "$PID_FILE" 2>/dev/null || true
+    if ! { echo "$node_pid" > "$PID_FILE"; } 2>/dev/null; then
+        log "WARNING: cannot write ${PID_FILE}; the healthcheck will report this node as down"
+    fi
     # A stop signal arriving between the `&` above and this assignment would
     # have seen an empty node_pid and signalled nothing, leaving the node to be
     # SIGKILLed with no drain. Narrow, but free to close.

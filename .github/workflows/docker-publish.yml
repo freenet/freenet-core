@@ -243,9 +243,9 @@ jobs:
           # disables auto-update for every container while every source-level
           # check still passes. The node's own argv is the only place the
           # result is unambiguous.
-          docker exec freenet-verify test -f /data/node.pid \
+          docker exec freenet-verify test -f /data/home/node.pid \
             || fail "no node pid recorded; the node is not running (see the entrypoint output above)"
-          node_pid=$(docker exec freenet-verify cat /data/node.pid)
+          node_pid=$(docker exec freenet-verify cat /data/home/node.pid)
           argv=$(docker exec freenet-verify sh -c "tr '\0' ' ' < /proc/${node_pid}/cmdline")
           echo "node argv: ${argv}"
 

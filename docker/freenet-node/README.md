@@ -253,7 +253,7 @@ The entrypoint initializes the volume as root, then drops to the unprivileged
 update step and the supervise loop.
 
 Running with `docker run --user` skips the initialization, so make the mounted
-config, data and bin directories writable by that user first.
+config, data, bin, log and home directories writable by that user first.
 
 ## How the image is built
 

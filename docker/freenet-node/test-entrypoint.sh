@@ -998,6 +998,22 @@ check "the healthcheck finds the pid the entrypoint recorded" \
 kill -TERM "$supervisor_pid" 2>/dev/null || true
 wait "$supervisor_pid" 2>/dev/null || true
 
+# Without a pid file the healthcheck fails for good while the node runs, so the
+# log has to say why.
+fresh_run
+: > "$WORK/entrypoint.log"
+timeout 30 env -u FREENET_UPDATING_FILE \
+    FREENET_CONFIG_DIR="$WORK/config" \
+    FREENET_DATA_DIR="$WORK/data" \
+    FREENET_BIN_DIR="$WORK/volume" \
+    LOG_DIR="$WORK/logs" \
+    FREENET_HOME_DIR="$WORK/home" \
+    FREENET_PID_FILE="$WORK/no-such-dir/node.pid" \
+    FREENET_IMAGE_BIN="$WORK/image/freenet" \
+    "$ENTRYPOINT" >> "$WORK/entrypoint.log" 2>&1 || true
+check "a pid file that cannot be written is reported" \
+    1 "$(grep -c 'WARNING: cannot write .*/no-such-dir/node.pid' "$WORK/entrypoint.log")"
+
 # ---------------------------------------------------------------------------
 # The healthcheck must give up on its own before Docker or Kubernetes does, and
 # the example manifest must run the healthcheck the image installs.
