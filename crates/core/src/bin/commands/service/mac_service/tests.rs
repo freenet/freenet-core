@@ -600,6 +600,56 @@ fn start_prefers_an_installed_agent_then_the_app() {
 }
 
 #[test]
+fn start_opens_the_app_or_loads_the_agent() {
+    let start_with = |mac: &FakeMac, target: StartTarget| {
+        let loaded = Cell::new(false);
+        let result = start(mac, UID, SELF, target, || {
+            loaded.set(true);
+            Ok(())
+        });
+        (result.map_err(|e| e.to_string()), loaded.get())
+    };
+    let app = || StartTarget::App(PathBuf::from("/Applications/Freenet.app"));
+
+    let stopped = FakeMac::default();
+    assert_eq!(start_with(&stopped, app()), (Ok(()), false));
+    assert_eq!(stopped.opened.get(), 1);
+
+    let running = FakeMac::with_app();
+    assert_eq!(start_with(&running, app()), (Ok(()), false));
+    assert_eq!(running.opened.get(), 0, "it already runs");
+
+    let without_node = FakeMac::default();
+    without_node.add(100, 1, APP);
+    let error = start_with(&without_node, app()).0.unwrap_err();
+    assert!(error.contains("its node is not"), "{error}");
+
+    let mac = FakeMac::default();
+    assert_eq!(start_with(&mac, StartTarget::LegacyAgent), (Ok(()), true));
+    assert_eq!(mac.opened.get(), 0);
+}
+
+/// The updater waits for Freenet to exit. Starting it now would make the updater
+/// give up and leave the old version installed.
+#[test]
+fn start_fails_at_once_during_an_update() {
+    let stopped = FakeMac::default();
+    for mac in [stopped, FakeMac::with_app()] {
+        mac.add(80, 1, UPDATER);
+        for target in [
+            StartTarget::LegacyAgent,
+            StartTarget::App(PathBuf::from("/Applications/Freenet.app")),
+        ] {
+            let error = start(&mac, UID, SELF, target, || panic!("loaded the agent"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("is being installed. Try again"), "{error}");
+        }
+        assert_eq!(mac.opened.get(), 0);
+    }
+}
+
+#[test]
 fn opening_the_app_retries_only_the_transient_launchservices_error() {
     let app = Path::new("/Applications/Freenet.app");
     let busy = "The application cannot be opened: error -600";
