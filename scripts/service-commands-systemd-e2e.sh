@@ -63,6 +63,8 @@ fail() {
     printf '::error::%s\n' "$*"
     pgrep -af freenet || true
     unit_ctl status freenet --no-pager || true
+    # What the node itself printed, for example why it did not start.
+    journalctl --no-pager -t freenet -n 60 || true
     ls -la "$UNIT" "$WANTS" "$DATA" "$CONFIG" "$LOGS" 2>&1 || true
     tail -n 40 "$LOGS"/*.log 2>/dev/null || true
     exit 1
@@ -171,6 +173,9 @@ if [ "$MODE" = system ]; then
     mkdir -p /root/.local/share/freenet
     touch /root/.local/share/freenet/e2e
 fi
+# A GitHub runner sets XDG_CONFIG_HOME=/home/runner/.config for every user, a
+# directory only its own user can read, so Freenet could not start as another.
+if [ -f /etc/environment ]; then sed -i '/^XDG_CONFIG_HOME=/d' /etc/environment; fi
 # Starts the user's systemd, as logging in would.
 loginctl enable-linger "$E2E_USER"
 wait_for 30 test -S "/run/user/$(id -u "$E2E_USER")/bus" || fail "the user's systemd did not start"
