@@ -149,10 +149,11 @@ use crate::ring::interest::PeerKey;
 /// Consecutive futile repairs on one edge before anti-entropy heals on that
 /// `(contract, peer)` edge are quarantined for an exponential cooldown.
 ///
-/// Anti-entropy runs on a ~5-minute heartbeat, so five consecutive futile
-/// repairs is at least ~25 minutes of an edge failing to converge despite this
-/// node repeatedly shipping it state (and longer on links whose summary
-/// rotation is slow). That sits far outside ordinary transients (a lost heal,
+/// Anti-entropy runs on a ~5-minute heartbeat, so on that alone five consecutive
+/// futile repairs is at least ~25 minutes of an edge failing to converge despite
+/// this node repeatedly shipping it state (and longer on links whose summary
+/// rotation is slow). A subscriber's edge is also checked at its ~6-minute
+/// renewals (#6841), which can roughly halve that. Either sits far outside ordinary transients (a lost heal,
 /// a concurrent write, a peer mid-resync) while still firing inside an hour on
 /// a genuinely non-convergent contract.
 pub(crate) const QUARANTINE_THRESHOLD: u32 = 5;

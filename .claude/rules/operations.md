@@ -963,6 +963,17 @@ The INFO summary's per-contract lines are the top 8 by update activity, so a
 contract can fall into the "...and N others" rollup behind busier ones; the
 node-wide line and the `prop_*` telemetry fields still count it.
 
+### State check after a subscribe (`node::spawn_subscribe_state_check`)
+
+`Subscribed` carries no state, so `finalize_originator_subscribe` ends every
+subscribe and renewal answered over the ring by sending the upstream one digest
+of our summary (#6841). The upstream's `SummaryDigests` arm does the rest: equal
+digests send nothing, and a subscriber found behind gets the targeted heal. Keep
+it digest-only (a full-bytes fallback would ship a summary on every ~6 min
+renewal), spawned (it must not delay the subscribe's completion), and never
+replace it with an unconditional state send. A relay that forwarded a subscribe
+sends none: it fetches the state from the responder.
+
 ## Plumtree broadcast-tree pruning (`operations/update/broadcast_tree.rs`)
 
 Co-hosts discovered through `NeighborHostingManager` start eager. When a

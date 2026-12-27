@@ -15205,6 +15205,8 @@ enum NewerSide {
     /// in the up to 15 s before the re-root it triggers runs. This is the order
     /// seen in the live 381 s case.
     KeyHostsAfterSubscribe,
+    /// Every host holds the same state and nothing updates it.
+    Neither,
 }
 
 /// What [`run_update_before_link`] observed. Versions are indexed by node
@@ -15219,6 +15221,9 @@ struct UpdateBeforeLinkRun {
     answered_by: Option<usize>,
     /// Nodes the bridge had ring connections to at the end.
     bridge_neighbours: Vec<usize>,
+    /// State checks sent after a subscribe or renewal, the heals the summary
+    /// exchange queued, and every send of the state, over all nodes.
+    heal: freenet::dev_tool::stale_peer_heal_observations::Observations,
 }
 
 const LINK_READER: usize = 4;
@@ -15251,8 +15256,30 @@ fn run_update_before_link(
     newer: NewerSide,
     old_copy_on_bridge: bool,
 ) -> UpdateBeforeLinkRun {
+    run_link_scenario(
+        name,
+        seed,
+        0x44,
+        newer,
+        old_copy_on_bridge,
+        Duration::from_secs(45),
+    )
+}
+
+/// [`run_update_before_link`] with a chosen contract and time after the last
+/// operation. The heal observations are per contract and process-wide, so a test
+/// that asserts on them needs a contract of its own.
+fn run_link_scenario(
+    name: &'static str,
+    seed: u64,
+    contract_seed: u8,
+    newer: NewerSide,
+    old_copy_on_bridge: bool,
+    run_after_ops: Duration,
+) -> UpdateBeforeLinkRun {
     use freenet::dev_tool::{
         Location, NodeLabel, ScheduledOperation, SimNetwork, SimOperation, register_crdt_contract,
+        stale_peer_heal_observations,
     };
     use freenet::simulation::{FaultConfig, Partition};
     use freenet::tracing::EventKind;
@@ -15260,9 +15287,10 @@ fn run_update_before_link(
     const UPDATER: usize = 1;
 
     setup_deterministic_state(seed);
-    let contract = SimOperation::create_test_contract(0x44);
+    let contract = SimOperation::create_test_contract(contract_seed);
     let key = contract.key();
     register_crdt_contract(*key.id());
+    stale_peer_heal_observations::clear(&key);
     let k = Location::from(&key).as_f64();
     let locations = [-0.010, -0.004, 0.004, 0.010, 0.12, 0.25, 0.38, 0.18, 0.70]
         .map(|offset: f64| (k + offset).rem_euclid(1.0));
@@ -15308,7 +15336,7 @@ fn run_update_before_link(
         Duration::from_secs(300),
     );
 
-    let state = |version: u64| SimOperation::create_crdt_state(version, 0x44);
+    let state = |version: u64| SimOperation::create_crdt_state(version, contract_seed);
     let get_and_subscribe = || SimOperation::Get {
         contract_id: *key.id(),
         return_contract_code: true,
@@ -15348,7 +15376,7 @@ fn run_update_before_link(
     let subscribe = ScheduledOperation::new(label(LINK_SUBSCRIBER), get_and_subscribe());
     let update = ScheduledOperation::new(label(UPDATER), update());
     match newer {
-        NewerSide::UnlinkedHost => operations.push(subscribe),
+        NewerSide::UnlinkedHost | NewerSide::Neither => operations.push(subscribe),
         NewerSide::KeyHosts => operations.extend([update, subscribe]),
         NewerSide::KeyHostsAfterSubscribe => operations.extend([subscribe, update]),
     }
@@ -15357,9 +15385,11 @@ fn run_update_before_link(
     let result = sim.run_controlled_simulation(
         seed,
         operations,
-        Duration::from_secs(900),
-        Duration::from_secs(45),
+        Duration::from_secs(900) + run_after_ops,
+        run_after_ops,
     );
+    let heal = stale_peer_heal_observations::get(&key);
+    stale_peer_heal_observations::clear(&key);
     assert!(
         result.turmoil_result.is_ok(),
         "simulation failed: {:?}",
@@ -15396,7 +15426,7 @@ fn run_update_before_link(
             && l.kind.subscribe_outcome() == Some(true)
     });
     let subscribed_onward_after_update = match (newer, updated_at, subscribed_at) {
-        (NewerSide::UnlinkedHost, _, linked) => linked.is_some(),
+        (NewerSide::UnlinkedHost | NewerSide::Neither, _, linked) => linked.is_some(),
         (_, Some(updated), Some(linked)) => updated < linked,
         _ => false,
     };
@@ -15433,6 +15463,7 @@ fn run_update_before_link(
         bridge_neighbours: (1..=locations.len())
             .filter(|n| result.node_is_connected_to(&label(LINK_BRIDGE), &label(*n)))
             .collect(),
+        heal,
     }
 }
 
@@ -15475,12 +15506,10 @@ fn test_update_before_link_crosses_when_the_link_makes_a_new_host() {
 /// The unlinked host subscribes straight to a peer that ALREADY hosts a newer
 /// state. That peer answers `Subscribed` from its own copy without comparing
 /// states, and its hosting-overlap sync skips a contract it neither receives
-/// updates for nor serves downstream. So the subscriber keeps the old state until
-/// a later update or the ~5 min interest heartbeat. See
+/// updates for nor serves downstream. The state check the subscriber sends after
+/// the reply is what brings the newer state; without it the subscriber keeps the
+/// old one until a later update or the ~5 min interest heartbeat (#6841). See
 /// [`run_update_before_link`] for how the seeded copy differs from a live one.
-// Ignored: known gap, #6841. The fix changes what a SUBSCRIBE does, which needs
-// a maintainer decision. Remove the attribute with the fix.
-#[ignore = "known gap: a subscribe to a host with newer state does not bring that state, #6841"]
 #[test_log::test]
 fn test_subscribe_to_a_host_with_newer_state_brings_that_state() {
     let run = run_update_before_link("link-newer-host", 0x1520_0010, NewerSide::KeyHosts, false);
@@ -15497,6 +15526,58 @@ fn test_subscribe_to_a_host_with_newer_state_brings_that_state() {
         run.versions[LINK_SUBSCRIBER],
         Some(42),
         "the subscriber must get the state its host's new upstream already holds: {run:?}"
+    );
+}
+
+/// The other half of #6841: the check a subscriber makes after a subscribe or a
+/// renewal sends no state when both sides hold the same one. The bridge starts
+/// with the same copy as the subscriber, so it answers from that copy. The second
+/// run is the first one continued past each host's ~6 min lease renewal.
+#[test_log::test]
+fn test_subscribe_and_renewal_between_equal_states_send_no_state() {
+    let run = |name, run_after_ops| {
+        run_link_scenario(
+            name,
+            0x1520_0001,
+            0x45,
+            NewerSide::Neither,
+            true,
+            run_after_ops,
+        )
+    };
+    let first = run("link-equal", Duration::from_secs(45));
+    let renewed = run("link-equal-renew", Duration::from_secs(600));
+    for run in [&first, &renewed] {
+        assert!(
+            run.subscribed_onward_after_update && run.answered_by == Some(LINK_BRIDGE),
+            "precondition: the bridge, seeded with the same state, must answer: {run:?}"
+        );
+        assert!(
+            run.versions.iter().flatten().all(|v| *v == 1),
+            "precondition: every copy is the same: {run:?}"
+        );
+        assert_eq!(
+            (run.heal.peers_found_stale, run.heal.heals_emitted),
+            (0, 0),
+            "no state may be sent between equal hosts: {run:?}"
+        );
+    }
+    assert!(
+        first.heal.subscribe_checks > 0,
+        "precondition: the subscribe must have been checked: {first:?}"
+    );
+    assert!(
+        renewed.heal.subscribe_checks > first.heal.subscribe_checks,
+        "precondition: the renewals must have been checked too: {first:?} {renewed:?}"
+    );
+    // The setup sends the state while the hosts form; renewing adds none.
+    assert!(
+        first.heal.state_sends > 0,
+        "precondition: the setup's own sends must be counted: {first:?}"
+    );
+    assert_eq!(
+        renewed.heal.state_sends, first.heal.state_sends,
+        "the renewals must not send the state: {first:?} {renewed:?}"
     );
 }
 
@@ -19991,7 +20072,8 @@ fn test_summary_first_put_reverse_delta_converges_originator() {
 // necessarily come from the connection-time `Interests` -> reply exchange, which
 // is the leg that matters, and NOT from the per-state-change notification.
 // `summaries_reply_for_peer` is the only path that can emit a digest, and only
-// those two legs call it.
+// those two legs call it. The exception is the digest-only check after a
+// subscribe (#6841), which `HashFirstRun::exchange_msgs` leaves out.
 
 /// Shared A/B machinery: run one scenario under one encoding and report the
 /// summary-exchange counters plus what converged.
@@ -20000,6 +20082,8 @@ struct HashFirstRun {
     full_msgs: u64,
     full_bytes: u64,
     byte_requests: u64,
+    /// Checks sent after a subscribe (#6841), counted in `digest_msgs` too.
+    subscribe_checks: u64,
     agree_single: u64,
     agree_multi: u64,
     mismatch_single: u64,
@@ -20008,9 +20092,12 @@ struct HashFirstRun {
 }
 
 impl HashFirstRun {
-    /// Every message the summary exchange put on the wire, both encodings.
+    /// Every message the summary exchange put on the wire, both encodings,
+    /// except the checks after a subscribe: those have no full-bytes form, so
+    /// they run in the enabled arm only and say nothing about the encoding. A
+    /// check that disagreed would still show, in `mismatches`.
     fn exchange_msgs(&self) -> u64 {
-        self.digest_msgs + self.full_msgs + self.byte_requests
+        self.digest_msgs + self.full_msgs + self.byte_requests - self.subscribe_checks
     }
     fn agreements(&self) -> u64 {
         self.agree_single + self.agree_multi
@@ -20136,8 +20223,10 @@ fn run_hash_first_ab(name: &str, seed: u64, hash_first: bool, divergent: bool) -
         "hash-first sim ({name}) failed: {:?}",
         result.turmoil_result.err()
     );
+    let observed = freenet::dev_tool::stale_peer_heal_observations::get(&contract_key);
+    let subscribe_checks = observed.subscribe_checks;
     assert_eq!(
-        freenet::dev_tool::stale_peer_heal_observations::get(&contract_key).verify_requests(),
+        observed.verify_requests(),
         0,
         "premise ({name}): the verify-soon check must send nothing for this \
          contract, or its summary exchange lands in one arm of the A/B only"
@@ -20164,6 +20253,7 @@ fn run_hash_first_ab(name: &str, seed: u64, hash_first: bool, divergent: bool) -
         full_msgs: GlobalTestMetrics::summary_full_msgs(),
         full_bytes: GlobalTestMetrics::summary_full_bytes(),
         byte_requests: GlobalTestMetrics::summary_byte_requests(),
+        subscribe_checks,
         agree_single: GlobalTestMetrics::summary_digest_agreements_single(),
         agree_multi: GlobalTestMetrics::summary_digest_agreements_multi(),
         mismatch_single: GlobalTestMetrics::summary_digest_mismatches_single(),
@@ -26973,13 +27063,14 @@ fn test_quic_native_broken_acceptor_is_rescued_and_others_stay_native() {
 /// must reach three rescues, and at least one must decide native after its
 /// second rescue, so a rule that demotes a node on its second rescue fails
 /// here. Measured in the `simulation_tests,testing` build, under this test's
-/// network name, re-swept for the local-hit re-root and co-host link
-/// changes (#6887), which change the random traffic these runs carry (seeds
-/// 0x0059_40A5_0100..=0x01BF x nodes 2..=9, 1536 runs): 73 runs made 3 or
-/// more rescues, and 6 made a native decision after the second: 010A node 2,
-/// 0114 node 7, 0124 node 3, 0145 node 5, 014D node 6 (4 rescues), and 0157
-/// node 3 (one each). Each pinned run alone shows the property, so a moved
-/// seed weakens the check rather than ending it.
+/// network name, re-swept for the state check after a subscribe (#6841), which
+/// changes the random traffic these runs carry (seeds
+/// 0x0059_40A5_0100..=0x01BF x nodes 2..=9, 1536 runs): 71 runs made 3 or
+/// more rescues, and 7 made a native decision after the second: 0103 node 4,
+/// 0107 node 3, 010D node 3, 018B node 7 (4 rescues), 0199 node 2, 01A7 node 8
+/// (4 rescues) and 01BD node 4 (one each). The sweep before that change (#6887)
+/// found 73 and 6, so only the seeds moved. Each pinned run alone shows the
+/// property, so a moved seed weakens the check rather than ending it.
 ///
 /// What this does NOT cover: a native decision after the third rescue (the
 /// sweep before #6807 found none, the mesh having settled by then; later
@@ -26991,11 +27082,11 @@ fn test_quic_native_broken_acceptor_is_rescued_and_others_stay_native() {
 #[test_log::test]
 fn test_quic_native_broken_acceptor_keeps_deciding_native() {
     const PINNED: [(u64, usize); 5] = [
-        (0x0059_40A5_014D, 6),
-        (0x0059_40A5_010A, 2),
-        (0x0059_40A5_0114, 7),
-        (0x0059_40A5_0124, 3),
-        (0x0059_40A5_0145, 5),
+        (0x0059_40A5_018B, 7),
+        (0x0059_40A5_01A7, 8),
+        (0x0059_40A5_0103, 4),
+        (0x0059_40A5_0107, 3),
+        (0x0059_40A5_010D, 3),
     ];
     let runs = broken_acceptor_runs("native-broken-acceptor-pinned", PINNED);
     let rescues: Vec<usize> = runs.iter().map(|r| r.rescues).collect();

@@ -818,7 +818,7 @@ pub(super) async fn fetch_contract_if_missing(
 /// explicit `subscribe=true` GETs now route through the ordinary subscribe
 /// driver, which reaches this helper.)
 pub(super) async fn finalize_originator_subscribe(
-    op_manager: &OpManager,
+    op_manager: &std::sync::Arc<OpManager>,
     key: ContractKey,
     upstream_addr: std::net::SocketAddr,
     is_renewal: bool,
@@ -855,6 +855,7 @@ pub(super) async fn finalize_originator_subscribe(
     // the same as on main (which never retries early); proving registration
     // would need a wire-level registration ack (#2524).
     let provisional = via_bootstrap_gateway || upstream.is_none();
+    let answered_over_ring = upstream.is_some();
     if let Some(pkl) = upstream {
         let peer_key = crate::ring::interest::PeerKey::from(pkl.pub_key);
         // Refresh-if-present, register-if-absent. A bare `register_peer_interest`
@@ -961,6 +962,13 @@ pub(super) async fn finalize_originator_subscribe(
     }
 
     take_subscribe_interest(op_manager, key, interest, is_renewal).await;
+
+    // `Subscribed` carries no state, so if the upstream already held a newer
+    // one we would not hear of it (#6841). Only a ring peer can act on the
+    // check: the upstream resolves us among its own ring connections.
+    if have_body && answered_over_ring {
+        crate::node::spawn_subscribe_state_check(op_manager, key, upstream_addr);
+    }
 }
 
 /// Who owns the local interest a completed subscribe takes.

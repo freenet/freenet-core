@@ -134,7 +134,7 @@ pub(crate) enum SummaryObservation {
     SingleEntryFullBytes,
     /// Single-entry `SummaryDigests`. Counted SEPARATELY and deliberately: it
     /// cannot be notification traffic while notifications ship full bytes, so it
-    /// is churn-leg, and merging it into the full-bytes bucket would buy
+    /// is churn-leg or a check after a subscribe (#6841), and merging it into the full-bytes bucket would buy
     /// post-R4b series continuity by corrupting the pre-R4b measurement.
     SingleEntryDigest,
 }
@@ -471,7 +471,7 @@ const SUMMARIES_WIRE_FORMS: [SummariesWireForm; 2] =
 /// # `request_leg` is EXCLUDED, deliberately
 ///
 /// `SummaryRequest` carries bare 32-bit hashes and no summary entries, so it is
-/// never observed as a comparison. Summing all seven census arms would put a
+/// never observed as a comparison. Summing all census arms would put a
 /// population in the denominator that the numerator structurally cannot contain,
 /// inflating it and understating notification's share. [`Self::from_census`]
 /// drops it; asserted by `census_denominator_excludes_the_request_leg`.
@@ -517,6 +517,7 @@ impl FleetSingleEntryTotals {
                 | SummariesEmitter::ChangeInterestsReply
                 | SummariesEmitter::Rejection
                 | SummariesEmitter::SummaryRequestReply
+                | SummariesEmitter::SubscribeCheck
                 | SummariesEmitter::Other => {
                     other_msgs = other_msgs.saturating_add(n);
                 }
@@ -602,7 +603,7 @@ pub(crate) struct SummariesDetail {
 /// Kept here rather than on [`SummariesEmitter`] itself: the enum is a
 /// protocol-adjacent type, the index and the field stem are facts about this
 /// rollup's wire-to-telemetry shape.
-const SUMMARIES_ARMS: [SummariesEmitter; 7] = [
+const SUMMARIES_ARMS: [SummariesEmitter; 8] = [
     SummariesEmitter::Notification,
     SummariesEmitter::InterestsReply,
     SummariesEmitter::ChangeInterestsReply,
@@ -613,6 +614,8 @@ const SUMMARIES_ARMS: [SummariesEmitter; 7] = [
     SummariesEmitter::SummaryRequestReply,
     SummariesEmitter::SummaryRequest,
     SummariesEmitter::Other,
+    // Appended for the same reason (#6841).
+    SummariesEmitter::SubscribeCheck,
 ];
 
 const fn summaries_index(emitter: SummariesEmitter) -> usize {
@@ -624,6 +627,7 @@ const fn summaries_index(emitter: SummariesEmitter) -> usize {
         SummariesEmitter::SummaryRequestReply => 4,
         SummariesEmitter::SummaryRequest => 5,
         SummariesEmitter::Other => 6,
+        SummariesEmitter::SubscribeCheck => 7,
     }
 }
 
@@ -642,6 +646,7 @@ const fn summaries_stem(emitter: SummariesEmitter) -> &'static str {
         // the request arm. Free to fix now, breaking once emitted.
         SummariesEmitter::SummaryRequest => "interest_sync_summaries_request_leg",
         SummariesEmitter::Other => "interest_sync_summaries_other",
+        SummariesEmitter::SubscribeCheck => "interest_sync_summaries_subscribe_check",
     }
 }
 
@@ -879,8 +884,8 @@ struct Window {
     /// notification ships full bytes unconditionally today
     /// (`operations/update.rs::send_proactive_summary_notification`), while
     /// `ChangeInterestsReply` does route through the version gate — so a
-    /// single-entry observation arriving on the digest leg is churn-leg by
-    /// construction. Folding these into `*_single` would have bought post-R4b
+    /// single-entry observation arriving on the digest leg is churn-leg, or a
+    /// check after a subscribe (`SubscribeCheck`, #6841), by construction. Folding these into `*_single` would have bought post-R4b
     /// series continuity by corrupting the pre-R4b measurement, which is the one
     /// the build/no-build decision rests on.
     ///
@@ -1561,7 +1566,7 @@ fn outbound_mix_json(w: &Window, window_secs: u64) -> serde_json::Value {
         w.summary_entries_one_sided_single.into(),
     );
     // Digest-leg siblings, kept as separate keys rather than merged: today they
-    // are churn-leg traffic and NOT notifications, and after R4b ships the
+    // are churn-leg traffic and subscribe checks, NOT notifications, and after R4b ships the
     // notification population moves onto this leg. Emitting both makes that
     // migration visible in the data instead of something an analyst has to
     // assume happened.
@@ -2684,6 +2689,7 @@ mod tests {
         record_summaries(&mix, SummariesEmitter::SummaryRequestReply, 2, 1600);
         record_summaries(&mix, SummariesEmitter::SummaryRequest, 5, 3200);
         record_summaries(&mix, SummariesEmitter::Other, 1, 6400);
+        record_summaries(&mix, SummariesEmitter::SubscribeCheck, 1, 12_800);
 
         let w = mix.take_window();
         let bytes_of = |e| w.summaries_bytes[summaries_index(e)];
@@ -2694,6 +2700,7 @@ mod tests {
         assert_eq!(bytes_of(SummariesEmitter::SummaryRequestReply), 1600);
         assert_eq!(bytes_of(SummariesEmitter::SummaryRequest), 3200);
         assert_eq!(bytes_of(SummariesEmitter::Other), 6400);
+        assert_eq!(bytes_of(SummariesEmitter::SubscribeCheck), 12_800);
 
         for emitter in SUMMARIES_ARMS {
             assert_eq!(
@@ -2815,11 +2822,11 @@ mod tests {
     /// The census denominator EXCLUDES the request leg (#5153 review round 2).
     ///
     /// `SummaryRequest` carries bare 32-bit hashes and no summary entries, so it
-    /// is never observed as a comparison. Summing all seven arms would put a
+    /// is never observed as a comparison. Summing all arms would put a
     /// population in the denominator the numerator structurally cannot contain,
     /// understating notification's share. The fixture deliberately CONTAINS a
     /// large request-leg count, because an earlier version of the census test
-    /// summed all seven arms while its fixture happened to have none — so it
+    /// summed every arm while its fixture happened to have none — so it
     /// could not have exposed the trap it was meant to catch.
     #[test]
     fn census_denominator_excludes_the_request_leg() {
@@ -2891,7 +2898,7 @@ mod tests {
     /// bucket (#5153 review F1).
     ///
     /// Today a notification ships full bytes unconditionally, so a single-entry
-    /// observation on the digest leg is churn-leg traffic by construction —
+    /// observation on the digest leg is churn-leg traffic or a subscribe check —
     /// merging the two would buy post-R4b series continuity by corrupting the
     /// pre-R4b measurement that the build/no-build decision rests on. Asserting
     /// the full-bytes bucket is EXACTLY 0 is what makes that separation real
@@ -3313,10 +3320,11 @@ mod tests {
                 "node.rs",
                 // #4965 added SummaryRequestReply: the full-bytes answer to a
                 // `SummaryRequest`, the one full-bytes send hash-first ADDS
-                // rather than replaces.
+                // rather than replaces. #6841 added SubscribeCheck.
                 vec![
                     "ChangeInterestsReply",
                     "InterestsReply",
+                    "SubscribeCheck",
                     "SummaryRequestReply",
                 ],
             ),
@@ -3326,7 +3334,7 @@ mod tests {
             // a telemetry stem fails this pin rather than silently reporting
             // under a neighbouring field.
             // The rollup claims exactly the arms `classify` ASSIGNS, not the
-            // seven its stem tables name. Listing all seven made the scan
+            // full set its stem tables name. Listing them all made the scan
             // claim everything unconditionally, silently disabling the
             // orphan-arm check. `SummaryRequest` is claimed HERE rather than at
             // a construction site because that message carries no emitter
@@ -3397,7 +3405,7 @@ mod tests {
                 // IS the arm's wiring, so collect it with a needle matching
                 // assignment (`emitter: SummariesEmitter::`) rather than the
                 // stem/index match tables (`SummariesEmitter::X =>`), which
-                // name all seven arms and would claim everything.
+                // name every arm and would claim everything.
                 let assign = concat!("emitter: ", "SummariesEmitter", "::");
                 let mut arms: Vec<String> = prod
                     .match_indices(assign)

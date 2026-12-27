@@ -4098,6 +4098,69 @@ pub(crate) fn summaries_reply_in_form(
     }
 }
 
+/// After `upstream` answered our SUBSCRIBE for `key`, tell it which state we
+/// hold, so that it sends us its own if ours is older (#6841).
+///
+/// A `Subscribed` reply carries no state. Without this check a subscriber that
+/// already had an old copy kept it until the next update or the ~5 min
+/// interest heartbeat. The check is one digest of our summary, and the peer
+/// handles it in its unchanged `SummaryDigests` arm: equal digests end it there,
+/// so a renewal between converged peers sends no state and no summary bytes. A
+/// different digest makes the peer ask for our summary and, if we are behind,
+/// send a targeted `SyncStateToPeer` (a delta where it can).
+///
+/// Only for a peer known to decode digests. The full-bytes fallback would ship
+/// a whole summary on every ~6 min lease renewal; such a peer keeps the heartbeat
+/// as its only repair. (A refusal still counts in `hash_first_declined_*`.)
+///
+/// Best effort and spawned: the summarize runs on the contract handler's
+/// background lane and must not delay the subscribe's own completion. A check
+/// that is shed or dropped is made up for by the heartbeat or the next renewal.
+pub(crate) fn spawn_subscribe_state_check(
+    op_manager: &Arc<OpManager>,
+    key: freenet_stdlib::prelude::ContractKey,
+    upstream: std::net::SocketAddr,
+) {
+    let form = summary_reply_form(op_manager, upstream);
+    if !matches!(form, SummaryReplyForm::Digests) {
+        return;
+    }
+    let op_manager = op_manager.clone();
+    crate::config::GlobalExecutor::spawn(async move {
+        let SummaryProbeOutcome::Available(summary) =
+            summary_if_hosted_or_in_use(&op_manager, &key).await
+        else {
+            return;
+        };
+        let entry = crate::message::SummaryEntry::from_summary(
+            crate::ring::interest::contract_hash(&key),
+            Some(&summary),
+        );
+        let message = summaries_reply_in_form(
+            form,
+            vec![entry],
+            crate::message::SummariesEmitter::SubscribeCheck,
+        );
+        let queued =
+            op_manager.try_notify_node_event(crate::message::NodeEvent::SendInterestMessage {
+                target: upstream,
+                message,
+            });
+        #[cfg(any(test, feature = "testing"))]
+        if queued.is_ok() {
+            stale_peer_heal_observations::record_subscribe_check(&key);
+        }
+        if let Err(error) = queued {
+            tracing::debug!(
+                contract = %key,
+                %upstream,
+                %error,
+                "Failed to queue the state check after a subscribe (best-effort)"
+            );
+        }
+    });
+}
+
 /// Build a full-bytes [`InterestMessage::Summaries`] and record the summary
 /// payload it puts on the wire (#4965).
 ///
@@ -4306,6 +4369,11 @@ pub mod stale_peer_heal_observations {
         pub peers_converged: u64,
         /// `SyncStateToPeer` heals queued by `emit_stale_peer_syncs`.
         pub heals_emitted: u64,
+        /// State checks queued to the peer that answered a subscribe.
+        pub subscribe_checks: u64,
+        /// Sends of the contract's state to one peer, full or delta, whether a
+        /// broadcast leg or a targeted heal.
+        pub state_sends: u64,
         /// Verify-soon `SummaryRequest`s queued, per target address.
         pub verify_requests_to: std::collections::BTreeMap<std::net::SocketAddr, u64>,
         /// Verify-soon replies that found the peer stale (including
@@ -4409,6 +4477,14 @@ pub mod stale_peer_heal_observations {
         } else {
             obs.peers_converged += 1;
         }
+    }
+
+    pub(crate) fn record_subscribe_check(key: &ContractKey) {
+        state().entry(*key).or_default().subscribe_checks += 1;
+    }
+
+    pub(crate) fn record_state_send(key: &ContractKey) {
+        state().entry(*key).or_default().state_sends += 1;
     }
 
     pub(crate) fn record_heal_emitted(key: &ContractKey) {
@@ -5059,7 +5135,8 @@ async fn handle_interest_sync_message(
                 // the fleet is past the floor, so 95-99% of its sends arrive
                 // here. Meanwhile a notification ships full bytes
                 // unconditionally (`send_proactive_summary_notification`), so a
-                // single-entry observation on the digest leg is churn-leg BY
+                // single-entry observation on the digest leg is churn-leg or a
+                // check after a subscribe (`SubscribeCheck`, #6841) BY
                 // CONSTRUCTION and is not the R4b population at all — which is
                 // why `SummaryObservation::digest` keeps it in separate buckets
                 // rather than folding it into `*_single`. Do not read this flag
@@ -5324,7 +5401,8 @@ async fn handle_interest_sync_message(
                                     // from the full-bytes one: a notification
                                     // ships full bytes unconditionally today, so
                                     // a single-entry observation arriving here is
-                                    // churn-leg by construction and is NOT part
+                                    // churn-leg or a subscribe check (#6841) by
+                                    // construction and is NOT part
                                     // of the population R4b's `p` is about
                                     // (#5153 review F1).
                                     crate::node::network_bridge::outbound_message_mix::
@@ -6624,7 +6702,7 @@ async fn get_contract_state_by_id(
 /// post-#4473 residual summarize load never starves client work (#4534), while
 /// relay/resync callers keep the default `NetworkRelay` precedence.
 async fn get_contract_summary(
-    op_manager: &Arc<OpManager>,
+    op_manager: &OpManager,
     key: &freenet_stdlib::prelude::ContractKey,
     priority: crate::contract::Priority,
 ) -> Option<freenet_stdlib::prelude::StateSummary<'static>> {
@@ -6700,7 +6778,7 @@ async fn get_contract_summary(
 /// - The moment a contract's state is fetched/stored it summarizes again — no
 ///   loss of proactive repair for any contract we genuinely hold.
 async fn summary_if_hosted_or_in_use(
-    op_manager: &Arc<OpManager>,
+    op_manager: &OpManager,
     key: &freenet_stdlib::prelude::ContractKey,
 ) -> SummaryProbeOutcome {
     if op_manager.ring.should_summarize_or_broadcast(key) {
@@ -17034,6 +17112,64 @@ mod tests {
                 "byte-identical summaries must never heal (that is the \
                  property the digest-agreement path inherits)"
             );
+        }
+
+        /// The check after a subscribe (#6841) sends one digest, and only to a
+        /// peer known to decode it: an unknown version costs neither a message
+        /// nor a summarize, and a shed summarize sends nothing rather than a
+        /// false "no state".
+        #[tokio::test]
+        async fn subscribe_state_check_is_one_digest_to_a_capable_peer() {
+            use std::sync::atomic::Ordering;
+
+            async fn settle() {
+                for _ in 0..50 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            let mut h = build_harness("hf-subscribe-check", 17240, vec![5u8; 128]).await;
+
+            spawn_subscribe_state_check(&h.op_manager, h.key, h.old_peer);
+            settle().await;
+            assert_eq!(h.summary_queries.load(Ordering::Relaxed), 0);
+
+            h.shed_summary_keys.lock().insert(h.key);
+            spawn_subscribe_state_check(&h.op_manager, h.key, h.new_peer);
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while h.summary_queries.load(Ordering::Relaxed) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("premise: the shed summarize ran");
+            settle().await;
+            assert!(h.notifications.notifications_receiver.try_recv().is_err());
+
+            h.shed_summary_keys.lock().clear();
+            spawn_subscribe_state_check(&h.op_manager, h.key, h.new_peer);
+            let event = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                h.notifications.notifications_receiver.recv(),
+            )
+            .await
+            .expect("a check must be sent");
+            let Some(Either::Right(NodeEvent::SendInterestMessage {
+                target,
+                message: InterestMessage::SummaryDigests { entries, emitter },
+            })) = event
+            else {
+                panic!("expected a digest message");
+            };
+            assert_eq!(target, h.new_peer);
+            assert_eq!(emitter, crate::message::SummariesEmitter::SubscribeCheck);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].hash, contract_hash(&h.key));
+            assert_eq!(
+                entries[0].summary_digest,
+                Some(crate::ring::interest::summary_digest(&h.our_summary))
+            );
+            settle().await;
+            assert!(h.notifications.notifications_receiver.try_recv().is_err());
         }
 
         /// A peer that reports no state for a contract (`summary_digest: None`)

@@ -354,6 +354,18 @@ fn finalize_originator_subscribe_contains_all_required_side_effects() {
     ] {
         assert!(take_body.contains(arm), "take_subscribe_interest: {why}");
     }
+    // (7) the state check (#6841): last, on first subscribes and renewals alike,
+    // and only with a body to compare and a ring peer to compare it with.
+    assert!(
+        strip(body).ends_with(
+            "take_subscribe_interest(op_manager,key,interest,is_renewal).await;\
+             ifhave_body&&answered_over_ring{\
+             crate::node::spawn_subscribe_state_check(op_manager,key,upstream_addr);}}"
+        ),
+        "finalize_originator_subscribe must end with the state check, gated only \
+         on `have_body && answered_over_ring`: `Subscribed` carries no state, so \
+         without it a newer state at the upstream waits for the heartbeat (#6841)"
+    );
 }
 
 /// Pin: the task-per-tx subscribe driver's `ReplyClass::Subscribed`

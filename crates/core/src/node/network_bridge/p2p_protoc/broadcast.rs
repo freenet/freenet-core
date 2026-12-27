@@ -1669,6 +1669,8 @@ impl P2pConnManager {
                     PropagationEvent::SentFull
                 });
                 // Track delta vs full state sends for testing (PR #2763)
+                #[cfg(any(test, feature = "testing"))]
+                crate::node::stale_peer_heal_observations::record_state_send(&key);
                 if sent_delta {
                     op_manager
                         .interest_manager
