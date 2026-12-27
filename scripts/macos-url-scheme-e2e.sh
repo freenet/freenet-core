@@ -716,22 +716,42 @@ echo "ok - uninstall.sh ends the app"
 DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" "$BIN" service install || fail "service install failed"
 DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" "$BIN" service start || fail "service start failed"
 wait_for 120 node_answers || fail "the install.sh agent did not start its node"
-cli_bin() { DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" "$BIN" "$@"; }
+cli_bin() { DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" "$BIN" "$@" 2>&1 | tee "$CLI_OUT"; }
+OLD_AGENT=org.freenet.node
+# The agent is unloaded, and neither its node nor the script that restarts the
+# node after 10 seconds is there, also not a little later.
+agent_gone() { # <what was done>
+    if launchctl print "gui/$(id -u)/$OLD_AGENT" >/dev/null 2>&1; then fail "$1 left the install.sh agent loaded"; fi
+    for _ in $(seq 1 13); do
+        if pgrep -fl "$BIN network|freenet-service-wrapper\.sh"; then fail "$1 left Freenet running, or it came back"; fi
+        sleep 1
+    done
+    if node_answers; then fail "after $1 something still answers on port 7509"; fi
+}
 cli_bin service restart || fail "service restart failed on the install.sh agent"
 wait_for 120 node_answers || fail "the install.sh agent did not restart its node"
 cli_bin service status || fail "status says the install.sh agent is not running"
 cli_bin service disable || fail "service disable failed on the install.sh agent"
+said 'the node is now idle' || fail "service disable did not restart the install.sh agent"
 wait_for 60 pgrep -f "$BIN network" || fail "the install.sh agent did not come back with an idle node"
-sleep 10
-if node_answers; then fail "the install.sh agent's node serves after service disable"; fi
+idle_node="$(pgrep -f "$BIN network" | xargs)"
+for _ in $(seq 1 30); do # longer than a node takes to open its port
+    if node_answers; then fail "the install.sh agent's node serves after service disable"; fi
+    sleep 2
+done
+[[ "$(pgrep -f "$BIN network" | xargs || true)" == "$idle_node" ]] \
+    || fail "the install.sh agent did not keep its idle node ($idle_node) running"
+cli_bin service status || fail "status says the disabled install.sh agent is not running"
+said DISABLED || fail "status does not say that the node is disabled"
 cli_bin service enable || fail "service enable failed on the install.sh agent"
 wait_for 120 node_answers || fail "the install.sh agent's node did not come back after service enable"
 cli_bin service stop || fail "service stop failed on the install.sh agent"
-if node_answers; then fail "service stop left the install.sh agent's node running"; fi
+agent_gone "service stop"
+if cli_bin service status; then fail "status says the stopped install.sh agent is running"; fi
 cli_bin service start || fail "service start failed after a stop"
 wait_for 120 node_answers || fail "the install.sh agent did not start its node again"
 cli_bin service uninstall --keep-data || fail "service uninstall failed on the install.sh agent"
-if node_answers || pgrep -f "$BIN network"; then fail "service uninstall left the install.sh agent's node running"; fi
+agent_gone "service uninstall"
 [[ ! -e "$HOME/Library/LaunchAgents/org.freenet.node.plist" ]] || fail "service uninstall left the install.sh agent"
 [[ -d "$LOG_DIR" ]] || fail "service uninstall --keep-data deleted the logs"
 cli_bin service install || fail "service install failed after an uninstall"

@@ -16,7 +16,8 @@
 #      `service uninstall`, each checked by looking at the processes;
 #   4. this build runs `freenet update --force` to the latest release, which
 #      must install, replace the running wrapper and node, and serve;
-#   5. this build is copied back and `freenet uninstall --purge` removes it all.
+#   5. this build is copied back and `freenet uninstall --purge` removes
+#      everything but freenet.exe, which cannot delete itself while it runs.
 #
 # NOT covered: the automatic update (the node exits 42 and the wrapper runs
 # `freenet update --quiet`). This build has it turned off, and step 2 is a file
@@ -49,6 +50,7 @@ $roamingMarker = Join-Path $roamingConfig $markerName
 $localToml = Join-Path $localConfig 'config.toml'
 $logDir = Join-Path $env:LOCALAPPDATA 'freenet\logs'
 $dataDir = Join-Path $env:LOCALAPPDATA 'The Freenet Project Inc\Freenet\data'
+$cacheDir = Join-Path $env:LOCALAPPDATA 'The Freenet Project Inc\Freenet\cache'
 $work = Join-Path $env:RUNNER_TEMP 'service-disable-e2e'
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 $script:callNo = 0
@@ -136,8 +138,14 @@ function Assert-Running([string]$When) {
     return [pscustomobject]@{ Node = $node; Wrapper = $wrapper }
 }
 
-function Assert-DataGone([string]$When) {
+function Assert-HasData([string]$When) {
     foreach ($dir in $dataDir, $localConfig, $logDir) {
+        Assert-That (Test-Path (Join-Path $dir '*')) "$When`: there is something in $dir"
+    }
+}
+
+function Assert-DataGone([string]$When) {
+    foreach ($dir in $dataDir, $localConfig, $logDir, $cacheDir) {
         Assert-That (-not (Test-Path $dir)) "$When`: $dir is gone"
     }
 }
@@ -267,10 +275,12 @@ try {
     Assert-That ((Invoke-Freenet service, uninstall, '--keep-data').Code -eq 0) 'uninstall --keep-data succeeds'
     Assert-Gone 'after uninstall --keep-data'
     Assert-That (-not (Get-Autostart)) 'the autostart entry is gone'
-    Assert-That ((Test-Path $dataDir) -and (Test-Path $localToml)) 'the data and config are still there'
+    Assert-HasData 'after uninstall --keep-data'
+    Assert-That (Test-Path $localToml) 'config.toml is still there'
     Assert-That ((Invoke-Freenet service, install).Code -eq 0) 'the service installs again'
     Assert-That ((Invoke-Freenet service, start).Code -eq 0) 'it starts again'
     $null = Assert-Running 'after installing again'
+    Assert-HasData 'before uninstall --purge'
     Assert-That ((Invoke-Freenet service, uninstall, '--purge').Code -eq 0) 'uninstall --purge succeeds'
     Assert-Gone 'after uninstall --purge'
     Assert-That (-not (Get-Autostart)) 'the autostart entry is gone'
@@ -311,7 +321,13 @@ try {
     Install-ThisBuild
     Assert-That ((Invoke-Freenet service, start).Code -eq 0) 'this build starts again'
     $null = Assert-Running 'before freenet uninstall'
-    Assert-That ((Invoke-Freenet uninstall, '--purge').Code -eq 0) 'freenet uninstall --purge succeeds'
+    Assert-HasData 'before freenet uninstall --purge'
+    $fdev = Join-Path (Split-Path $bin) 'fdev.exe'
+    Assert-That (Test-Path $fdev) 'fdev.exe is installed'
+    $uninstall = Invoke-Freenet uninstall, '--purge'
+    Assert-That ($uninstall.Code -eq 0) 'freenet uninstall --purge succeeds'
+    Assert-That ($uninstall.Text.Contains('Cannot remove running binary')) 'it says that freenet.exe is left'
+    Assert-That (-not (Test-Path $fdev)) 'fdev.exe is gone'
     Assert-Gone 'after freenet uninstall --purge'
     Assert-That (-not (Get-Autostart)) 'the autostart entry is gone'
     Assert-DataGone 'after freenet uninstall --purge'

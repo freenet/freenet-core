@@ -99,8 +99,16 @@ service_install() {
     [ -L "$WANTS" ] || fail "service install did not enable the service"
 }
 
-# Every Freenet process of the user, whatever its arguments.
+# Every process of the user called freenet: the node, or a command.
 pids() { pgrep -u "$E2E_USER" -x freenet | sort -n | xargs || true; }
+# Everything that runs the installed program, under whatever name.
+using_binary() {
+    local exe
+    for proc in /proc/[0-9]*; do
+        exe=$(readlink "$proc/exe" 2>/dev/null) || continue
+        if [ "${exe% (deleted)}" = "$BIN" ]; then echo "${proc#/proc/}"; fi
+    done | xargs
+}
 client_api_up() { curl -s -o /dev/null --max-time 5 http://127.0.0.1:7509/; }
 serving() { [[ "$(pids)" =~ ^[0-9]+$ ]] && client_api_up; }
 wait_for() {
@@ -114,15 +122,17 @@ wait_for() {
 }
 must_serve() {
     wait_for 120 serving || fail "$1: there is not exactly one node, serving (pids: '$(pids)')"
+    # Or must_be_gone could not see it either.
+    [[ " $(using_binary) " == *" $(pids) "* ]] || fail "$1: cannot see which program pid $(pids) runs"
     ok "$1: one node runs (pid $(pids)) and serves"
 }
 # Gone as soon as the command returns, and still gone when systemd would have
 # restarted it (RestartSec=10).
 must_be_gone() {
-    [ -z "$(pids)" ] || fail "$1: Freenet still runs (pids $(pids))"
+    [ -z "$(using_binary)" ] || fail "$1: Freenet still runs (pids $(using_binary))"
     for _ in $(seq 13); do
         sleep 1
-        [ -z "$(pids)" ] || fail "$1: Freenet came back (pids $(pids))"
+        [ -z "$(using_binary)" ] || fail "$1: Freenet came back (pids $(using_binary))"
     done
     if client_api_up; then fail "$1: something still answers on port 7509"; fi
     ok "$1: no Freenet process, and none came back"
@@ -157,6 +167,7 @@ log "install.sh sets up a $MODE service"
 useradd -m -s /bin/bash "$E2E_USER"
 if [ "$MODE" = system ]; then
     printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$E2E_USER" >"/etc/sudoers.d/$E2E_USER"
+    chmod 0440 "/etc/sudoers.d/$E2E_USER"
     mkdir -p /root/.local/share/freenet
     touch /root/.local/share/freenet/e2e
 fi
@@ -175,7 +186,7 @@ old=$(pids)
 cli_ok service restart
 must_serve "after service restart"
 [ "$(pids)" != "$old" ] || fail "service restart did not replace the node (pid $old)"
-cmp -s "/proc/$(pids)/exe" "$UNDER_TEST" || fail "the node does not run the binary under test"
+as_user cmp -s "/proc/$(pids)/exe" "$UNDER_TEST" || fail "the node does not run the binary under test"
 cli_ok service status
 
 log "stop and start"

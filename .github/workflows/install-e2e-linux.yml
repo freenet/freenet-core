@@ -68,7 +68,7 @@ concurrency:
 
 jobs:
   build-freenet:
-    name: Build freenet for the runit service
+    name: Build freenet
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -80,8 +80,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # A debug build. Debug assertions are off for this crate only, so that its
       # default directories are the ones a release uses: that is where the tests
-      # look. FREENET_GIT_IS_DIRTY: it must not
-      # update itself while it is being tested.
+      # look. FREENET_GIT_IS_DIRTY: it must not update itself during a test.
       - name: Build freenet bin
         env:
           FREENET_GIT_IS_DIRTY: "1"
