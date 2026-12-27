@@ -474,6 +474,35 @@ must_have_no_data "service uninstall --purge"
 cli_ok service uninstall --keep-data
 grep -qF "No Freenet service was installed" <<<"$out" || fail "service uninstall does not say that there was no service"
 
+if [ "$MODE" = user ]; then
+    log "purge while a node that was started by hand runs"
+    as_user "$BIN" network >/dev/null 2>&1 &
+    must_serve "started by hand"
+    by_hand=$(pids)
+    for command in "service uninstall" uninstall; do
+        # shellcheck disable=SC2086 # two words
+        cli $command --purge
+        [ "$rc" -ne 0 ] || fail "$command --purge reported success while a node runs"
+        grep -qxF "  pid $by_hand: $BIN network" <<<"$out" || fail "$command --purge did not name the node"
+        [ "$(pids)" = "$by_hand" ] || fail "$command --purge stopped the node"
+        must_have_data "after the refused $command --purge"
+        [ -x "$BIN" ] || fail "the refused $command --purge deleted $BIN"
+    done
+    # The script removes the program first, but must leave the data too.
+    rc=0
+    out=$(as_user sh -s -- --purge --yes <"$SCRIPT_DIR/uninstall.sh" 2>&1) || rc=$?
+    printf '%s\n(exit %s)\n' "$out" "$rc"
+    [ "$rc" -ne 0 ] || fail "uninstall.sh --purge reported success while a node runs"
+    grep -qxF "  pid $by_hand: $BIN network" <<<"$out" || fail "uninstall.sh --purge did not name the node"
+    [ "$(pids)" = "$by_hand" ] || fail "uninstall.sh --purge stopped the node"
+    must_have_data "after the refused uninstall.sh --purge"
+    put_binary_under_test
+    kill "$by_hand"
+    wait_for 60 test ! -e "/proc/$by_hand" || fail "the node did not stop"
+    cli_ok service uninstall --purge
+    must_have_no_data "service uninstall --purge once the node has stopped"
+fi
+
 log "freenet uninstall --purge"
 service_install
 cli_ok service start
