@@ -85,12 +85,15 @@ over loopback can load pages and can read and change contracts, but:
 - **Native app approvals** (see [Native app grants](#native-app-grants)), and the
   same approvals for browser extensions, are refused.
 - **Delegate removal** is refused.
+- **Some dashboard actions** are refused: importing data, and changing the
+  bandwidth limit or the telemetry setting.
 
 This is deliberate. The API has no login, so a remote caller could claim to be
 any app. It applies to private and pod network addresses too, and no flag turns
 it off. What counts is the address the node sees: a tunnel or proxy that ends on
-the node's own machine connects over loopback and avoids the limits, except that
-native app approvals are refused through a proxy too.
+the node's own machine connects over loopback and avoids the limits. App
+approvals are stricter, and are also refused when a request carries a proxy's
+forwarding headers or a `Host` that is not loopback.
 
 ## Keep the flag in the invocation
 

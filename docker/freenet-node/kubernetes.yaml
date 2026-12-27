@@ -12,6 +12,7 @@ kind: StatefulSet
 metadata:
   name: freenet-node
 spec:
+  # Required by the API, but no such Service is needed for one peer.
   serviceName: freenet-node
   # One pod is one peer, with its own identity and volume.
   replicas: 1
@@ -38,6 +39,10 @@ spec:
           # Exec probes, because an httpGet or tcpSocket probe connects to the
           # pod's IP address, where the client API does not listen. Kubernetes
           # ignores the image's own HEALTHCHECK.
+          #
+          # A node that keeps crashing also fails the liveness probe, while the
+          # container waits to restart it. Kubernetes then restarts the
+          # container, with its own growing delay.
           startupProbe:
             exec:
               command: ["/usr/local/bin/freenet-healthcheck"]

@@ -20,8 +20,10 @@
 
 set -eu
 
-pid_file="${FREENET_PID_FILE:-/data/node.pid}"
-updating_file="${FREENET_UPDATING_FILE:-/data/updating}"
+# Same defaults as freenet-node-startup.sh, which writes both files.
+state_dir="${FREENET_HOME_DIR:-/data/home}"
+pid_file="${FREENET_PID_FILE:-${state_dir}/node.pid}"
+updating_file="${FREENET_UPDATING_FILE:-${state_dir}/updating}"
 
 if [ -f "$updating_file" ]; then
     echo "update in progress"

@@ -119,11 +119,18 @@ it does not tell delegates which app is calling, and it refuses permission
 prompts, native app approvals and delegate removal. River, for example, opens and
 lets you create a room, then cannot load that room the next time. For working
 apps use host networking.
+[What does not work beyond loopback](../../docs/client-api-exposure.md#what-does-not-work-beyond-loopback)
+has the full list.
 
 Read [docs/client-api-exposure.md](../../docs/client-api-exposure.md) before
 doing this on a machine you do not fully trust. That API is fully privileged: it
 can read and modify contract state, identities and key material. Never publish
 it on `0.0.0.0`.
+
+`freenet://` links on the host need Freenet installed there, to register the
+link handler. The handler defaults to `[::1]`, which the mapping above does not
+publish, so also set `ws-api-address = "127.0.0.1"` in the host's Freenet
+`config.toml` (on Linux `~/.config/freenet/config.toml`; create it if missing).
 
 ## Kubernetes
 
@@ -146,7 +153,7 @@ What we found with each way of reaching the client API, in a
 |-------|--------|
 | Default bind, through a Service or from another pod | Connection refused. The API listens on the pod's loopback only. |
 | Default bind, `kubectl port-forward` | Everything works, including River. |
-| `FREENET_WS_API_ADDRESS=::` and a Service | Pages load, but apps do not fully work, as described under [Bridge fallback](#bridge-fallback). Anything that can reach the Service controls the node. |
+| `FREENET_WS_API_ADDRESS=::` and a Service | Pages load at an IP address (a DNS name also has to be in `FREENET_ALLOWED_HOST`), but apps do not fully work, as described under [Bridge fallback](#bridge-fallback). Anything that can reach the Service controls the node. |
 | Reverse proxy sidecar that asks for a login (HTTP basic auth or a cookie) | The dashboard works. Apps do not load: the browser runs them in a sandbox and fetches their files without the login, so the proxy refuses them. |
 | The same sidecar without a login | River and permission prompts work and native app approvals are refused, but anything that can reach the proxy controls the node. |
 
@@ -157,11 +164,6 @@ probe cannot reach the API either, so the example runs `freenet-healthcheck` as
 an `exec` probe. The peer needs no Service for UDP: it joined the network from
 behind the cluster's NAT, though, as with a bridge network, NAT works against
 hole punching.
-
-`freenet://` links on the host need Freenet installed there, to register the
-link handler. The handler defaults to `[::1]`, which the mapping above does not
-publish, so also set `ws-api-address = "127.0.0.1"` in the host's Freenet
-`config.toml` (on Linux `~/.config/freenet/config.toml`; create it if missing).
 
 ## Ports
 
