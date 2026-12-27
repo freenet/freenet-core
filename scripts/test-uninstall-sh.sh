@@ -173,6 +173,51 @@ stop_case "failed stop: nothing is removed" 1 yes kept
 stop_case "failed stop without the user's systemd: the unit goes" 1 no removed
 stop_case "no such service loaded: the unit goes" 5 yes removed
 stop_case "successful stop: the unit goes" 0 yes removed
+
+# Regression: root with another user's HOME stopped root's own service, then
+# deleted that user's unit file and, with --purge, the data of their running node.
+# `id` is a stub, so the owner of $home is "another user" to the script.
+other_home_case() {
+    # $1: name, $2: does the user have a unit file (yes/no), $3: is their systemd
+    # running (yes/no), $4: must the script refuse or go on
+    case_fails=0
+    home=$(mktemp -d)
+    unit="$home/.config/systemd/user/freenet.service"
+    mkdir -p "$home/.config/systemd/user" "$home/stubs" "$home/run"
+    if [ "$2" = yes ]; then echo "unit" >"$unit"; fi
+    if [ "$(id -u)" -eq 0 ]; then chown -R 12345 "$home"; fi
+    owner=$(stat -c %u "$home")
+    if [ "$3" = yes ]; then mkdir -p "$home/run/$owner/systemd"; fi
+    # Root has a service of its own, so every systemctl command succeeds.
+    printf '#!/bin/sh\necho "$*" >>"%s/systemctl.log"\n' "$home" >"$home/stubs/systemctl"
+    printf '#!/bin/sh\necho 0\n' >"$home/stubs/id"
+    chmod +x "$home/stubs/systemctl" "$home/stubs/id"
+    # shellcheck disable=SC2016  # expanded by the inner shell
+    PATH="$home/stubs:$PATH" HOME="$home" FREENET_UNINSTALL_SH_LIB=1 \
+        sh -c '. "$1"; RUN_USER_DIR="$2"; stop_user_service; echo "went on"' _ "$UNINSTALL" "$home/run" >"$home/out.log" 2>&1
+    st=$?
+    if [ -e "$home/systemctl.log" ]; then
+        fail "$1" "touched root's own service: $(cat "$home/systemctl.log")"
+    fi
+    if [ "$4" = refuse ]; then
+        [ "$st" -ne 0 ] || fail "$1" "reported success"
+        assert_present "$1" "$unit"
+        for text in "Nothing was removed" "user with ID $owner"; do
+            grep -qF "$text" "$home/out.log" || fail "$1" "no '$text' in: $(cat "$home/out.log")"
+        done
+    else
+        grep -qx "went on" "$home/out.log" || fail "$1" "exit $st: $(cat "$home/out.log")"
+        assert_absent "$1" "$unit"
+    fi
+    [ "$case_fails" -eq 0 ] && pass "$1"
+    rm -rf "$home"
+}
+# `stat -c` is not on macOS, where this script refuses to run as root anyway.
+if [ "$(uname -s)" = Linux ]; then
+    other_home_case "root with another user's HOME: refuses" yes yes refuse
+    other_home_case "root with another user's HOME, their systemd is not running: only the unit goes" yes no "go on"
+    other_home_case "root with another user's HOME, no service there: root's is left alone" no yes "go on"
+fi
 if grep -q '^    stop_user_service$' "$UNINSTALL"; then
     pass "main flow: stop_user_service"
 else

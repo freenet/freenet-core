@@ -271,6 +271,42 @@ if [ "$MODE" = user ]; then
     ok "with sudo, the user's own service is never missed"
 fi
 
+if [ "$MODE" = user ]; then
+    log "uninstalling as root with the user's HOME, as after su -m (backlog #1019)"
+    # Root has a service of its own, so that `systemctl --user stop` succeeds.
+    root_unit=/root/.config/systemd/user/freenet.service
+    as_root() { env -i HOME="$1" USER=root PATH=/usr/sbin:/usr/bin:/sbin:/bin XDG_RUNTIME_DIR=/run/user/0 "${@:2}"; }
+    root_service_pid() { as_root /root systemctl --user show -p MainPID --value freenet; }
+    loginctl enable-linger root
+    wait_for 30 test -S /run/user/0/bus || fail "root's systemd did not start"
+    mkdir -p "${root_unit%/*}"
+    printf '[Service]\nExecStart=/bin/sleep infinity\n' >"$root_unit"
+    as_root /root systemctl --user daemon-reload
+    as_root /root systemctl --user start freenet || fail "root's own service did not start"
+    root_pid=$(root_service_pid)
+    # $1: what ran; its output is in $out, its exit status in $rc.
+    must_refuse_home() {
+        printf '# %s\n%s\n(exit %s)\n' "$1" "$out" "$rc"
+        [ "$rc" -ne 0 ] || fail "$1 claims success with the HOME of $E2E_USER"
+        grep -qF "user with ID $(id -u "$E2E_USER")" <<<"$out" || fail "$1 does not say whose service it is"
+        [ "$(root_service_pid)" = "$root_pid" ] || fail "$1 stopped root's own service"
+        must_be_undisturbed "$1"
+    }
+    for command in "uninstall --purge" "service uninstall --purge" "service uninstall --keep-data"; do
+        rc=0
+        # shellcheck disable=SC2086 # the command is several words
+        out=$(as_root "$E2E_HOME" "$BIN" $command 2>&1 </dev/null) || rc=$?
+        must_refuse_home "freenet $command"
+    done
+    rc=0
+    out=$(as_root "$E2E_HOME" FREENET_ALLOW_ROOT=1 sh -s -- --purge --yes <"$SCRIPT_DIR/uninstall.sh" 2>&1) || rc=$?
+    must_refuse_home "uninstall.sh --purge"
+    as_root /root systemctl --user stop freenet
+    rm "$root_unit"
+    as_root /root systemctl --user daemon-reload
+    ok "as root with the user's HOME, neither service is touched"
+fi
+
 log "service uninstall --keep-data, and installing again"
 must_have_data "before service uninstall"
 cli_ok service uninstall --keep-data
