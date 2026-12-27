@@ -159,6 +159,43 @@ warn_openrc_service() {
          ${as_root} rc-service freenet stop; ${as_root} rc-update del freenet default; ${as_root} rm -f ${OPENRC_INIT} ${OPENRC_SUPERVISOR}"
 }
 
+# Where each logged-in user's systemd keeps its files.
+RUN_USER_DIR=/run/user
+
+# Stop and remove the user's systemd service. Exits, with nothing removed, if
+# the service may still be running: Freenet's files must not be deleted under it.
+stop_user_service() {
+    UNIT="${HOME}/.config/systemd/user/freenet.service"
+    # The unit file may exist even if the service never ran.
+    if [ ! -f "$UNIT" ] &&
+        ! { has_cmd systemctl && systemctl --user status freenet.service >/dev/null 2>&1; }; then
+        return 0
+    fi
+    info "Stopping user systemd service..."
+    # This also succeeds for a service that is not running.
+    if ! stop_output=$(systemctl --user stop freenet.service 2>&1); then
+        # Whose systemd runs it: not ours under a sudo that keeps HOME.
+        unit_uid=$(stat -c %u "$UNIT" 2>/dev/null || id -u)
+        user_run="${RUN_USER_DIR}/${unit_uid}"
+        # Without that systemd the service does not run either. A directory we
+        # may not look into counts as running.
+        if [ -e "$user_run/systemd" ] || { [ -d "$user_run" ] && [ ! -x "$user_run" ]; }; then
+            error "Could not stop the Freenet service, so nothing was removed.
+       ${stop_output}
+       If systemctl could not connect to the bus (as after su or in cron), log in
+       as the user with ID ${unit_uid}, for example over SSH, and run this again. Or, as
+       that user, first run:
+         export XDG_RUNTIME_DIR=/run/user/${unit_uid}"
+        fi
+    fi
+    systemctl --user disable freenet.service >/dev/null 2>&1 || true
+    removed_service="user systemd"
+    if [ -f "$UNIT" ]; then
+        rm -f "$UNIT"
+        info "Removed ${UNIT}"
+    fi
+}
+
 # --- macOS helpers ---------------------------------------------------------
 #
 # Freenet.app opened from Finder is not a launchd job of ours, so unloading the
@@ -462,20 +499,7 @@ info "Freenet uninstaller (${OS})"
 removed_service=""
 
 if [ "$OS" = "linux" ]; then
-    # User-level systemd unit
-    if has_cmd systemctl && systemctl --user status freenet.service >/dev/null 2>&1; then
-        info "Stopping user systemd service..."
-        systemctl --user stop freenet.service >/dev/null 2>&1 || true
-        systemctl --user disable freenet.service >/dev/null 2>&1 || true
-        removed_service="user systemd"
-    fi
-    # Unit file (may exist even if service never ran)
-    UNIT="${HOME}/.config/systemd/user/freenet.service"
-    if [ -f "$UNIT" ]; then
-        rm -f "$UNIT"
-        info "Removed ${UNIT}"
-        removed_service="${removed_service:-user systemd}"
-    fi
+    stop_user_service
     # System-wide services - leave alone by default; need sudo.
     if [ -f "$SYSTEM_UNIT" ]; then
         warn_system_unit

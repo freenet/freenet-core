@@ -229,6 +229,28 @@ service_install
 cli_ok service start
 must_serve "after installing the service again"
 
+if [ "$MODE" = user ]; then
+    log "uninstalling without a connection to the user's systemd, as after su or in cron"
+    must_refuse() { # $1: what ran; its output is in $out, its exit status in $rc
+        printf '$ %s\n%s\n(exit %s)\n' "$1" "$out" "$rc"
+        [ "$rc" -ne 0 ] || fail "$1 reported success, but it cannot stop the service"
+        grep -qF "XDG_RUNTIME_DIR=/run/user/$(id -u "$E2E_USER")" <<<"$out" || fail "$1 does not say what to do"
+        { [ "$(pids)" = "$node" ] && serving; } || fail "$1: the node (pid $node) does not run as before (pids: '$(pids)')"
+        { [ -f "$UNIT" ] && [ -L "$WANTS" ] && [ -e "$BIN" ]; } || fail "$1 removed the service or the binary"
+        must_have_data "after the refused $1"
+    }
+    node=$(pids)
+    for command in "service uninstall --purge" "uninstall --purge"; do
+        rc=0
+        # shellcheck disable=SC2086  # a command and its arguments
+        out=$(as_user env -u XDG_RUNTIME_DIR "$BIN" $command 2>&1 </dev/null) || rc=$?
+        must_refuse "freenet $command"
+    done
+    rc=0
+    out=$(as_user env -u XDG_RUNTIME_DIR sh -s -- --purge --yes <"$SCRIPT_DIR/uninstall.sh" 2>&1) || rc=$?
+    must_refuse "uninstall.sh --purge"
+fi
+
 log "service uninstall --purge"
 cli_ok service uninstall --purge
 must_be_gone "after service uninstall --purge"
@@ -260,6 +282,18 @@ if [ "$MODE" = user ]; then
     must_be_unregistered "uninstall.sh"
     must_have_no_data "uninstall.sh --purge"
     [ ! -e "$BIN" ] || fail "uninstall.sh left $BIN"
+
+    # The service cannot run then, so this must not be refused.
+    log "service uninstall when the user's systemd is not running"
+    put_binary_under_test
+    service_install
+    loginctl disable-linger "$E2E_USER"
+    systemctl stop "user@$(id -u "$E2E_USER").service"
+    wait_for 30 test ! -e "/run/user/$(id -u "$E2E_USER")" || fail "the user's systemd did not stop"
+    cli_ok service uninstall --purge
+    must_be_gone "after service uninstall without the user's systemd"
+    [ ! -e "$UNIT" ] || fail "service uninstall left $UNIT"
+    must_have_no_data "service uninstall without the user's systemd"
 fi
 
 printf '\nPASSED: service commands on a systemd %s service\n' "$MODE"

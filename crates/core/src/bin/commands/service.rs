@@ -1194,6 +1194,28 @@ mod tests {
         assert!(!has_running_service_process(&with_node, 7000));
     }
 
+    /// The uninstall deletes the node's files only after this says yes, so a
+    /// process that stays and a listing that fails must both be a no.
+    #[test]
+    fn confirm_stopped_needs_a_listing_without_freenet() {
+        let check = |answers: &[Option<bool>]| {
+            let mut calls = 0;
+            let stopped = confirm_stopped(
+                || {
+                    let answer = answers[calls.min(answers.len() - 1)];
+                    calls += 1;
+                    answer
+                },
+                || {},
+            );
+            (stopped, calls)
+        };
+        assert_eq!(check(&[Some(false)]), (true, 1));
+        assert_eq!(check(&[Some(true), None, Some(false)]), (true, 3));
+        assert_eq!(check(&[Some(true)]), (false, 10));
+        assert_eq!(check(&[None]), (false, 10));
+    }
+
     #[test]
     fn tasklist_csv_has_other_freenet_excludes_current_pid() {
         assert!(!tasklist_csv_has_other_freenet("", 4242));
