@@ -1094,7 +1094,8 @@ impl OpManager {
             broadcast_budget: Arc::new(
                 crate::node::network_bridge::broadcast_budget::BroadcastBudget::new(Arc::new(
                     InstantTimeSrc::new(),
-                )),
+                ))
+                .with_idle_share(|| crate::transport::TRANSPORT_METRICS.cumulative_bytes_sent()),
             ),
             update_propagation_stats,
             pending_broadcasts: Arc::new(
