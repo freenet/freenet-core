@@ -16,7 +16,9 @@ use freenet_stdlib::client_api::{
 use freenet_stdlib::prelude::*;
 use tokio::sync::mpsc;
 
-use super::{ClientId, ConnectionScope, Error, HostResult, OpenRequest, process_open_request};
+use super::{
+    ClientId, ConnectionScope, Error, HostNotification, OpenRequest, process_open_request,
+};
 use crate::config::{ConfigArgs, GlobalExecutor};
 use crate::contract::OperationMode;
 use crate::contract::delegate_app_registry;
@@ -109,7 +111,7 @@ impl Node {
         client_id: ClientId,
         req: DelegateRequest<'static>,
         scope: ConnectionScope,
-        notification: Option<mpsc::Sender<HostResult>>,
+        notification: Option<mpsc::Sender<HostNotification>>,
     ) -> Result<(), Error> {
         self.send_as(client_id, req, scope, notification, None)
             .await
@@ -121,7 +123,7 @@ impl Node {
         client_id: ClientId,
         req: DelegateRequest<'static>,
         app: ContractInstanceId,
-        notification: Option<mpsc::Sender<HostResult>>,
+        notification: Option<mpsc::Sender<HostNotification>>,
     ) -> Result<(), Error> {
         let mut open = OpenRequest::new(client_id, Box::new(ClientRequest::DelegateOp(req)))
             .with_connection_scope(ConnectionScope::Local)
@@ -142,7 +144,7 @@ impl Node {
         client_id: ClientId,
         req: DelegateRequest<'static>,
         scope: ConnectionScope,
-        notification: Option<mpsc::Sender<HostResult>>,
+        notification: Option<mpsc::Sender<HostNotification>>,
         user: Option<UserSecretContext>,
     ) -> Result<(), Error> {
         let mut open = OpenRequest::new(client_id, Box::new(ClientRequest::DelegateOp(req)))
@@ -165,7 +167,7 @@ struct Registered {
     key: DelegateKey,
     params: Vec<u8>,
     app: ClientId,
-    app_rx: mpsc::Receiver<HostResult>,
+    app_rx: mpsc::Receiver<HostNotification>,
 }
 
 async fn register_delegate_and_app(node: &Node, params: &[u8]) -> Registered {
@@ -221,7 +223,8 @@ async fn register_delegate_and_app_as(
     .await
     .expect("the delegate answers");
     // That request's own reply arrives on the channel; drain it.
-    let reply = app_rx.recv().await.expect("the reply").expect("a success");
+    let reply = app_rx.recv().await.expect("the reply");
+    let reply = reply.as_result().as_ref().expect("a success");
     assert!(
         matches!(reply, HostResponse::DelegateResponse { .. }),
         "got {reply:?}"
@@ -253,7 +256,10 @@ fn assert_push_delivered(r: &mut Registered, after: &str) {
         "{after}: the app's push registration must still deliver"
     );
     let pushed = r.app_rx.try_recv().expect("the push reached the app");
-    assert!(matches!(pushed, Ok(HostResponse::Ok)), "got {pushed:?}");
+    assert!(
+        matches!(pushed.as_result(), Ok(HostResponse::Ok)),
+        "got {pushed:?}"
+    );
 }
 
 /// A non-local `UnregisterDelegate` sent through the client dispatch is
@@ -392,7 +398,7 @@ async fn register_app_as(
     key: &DelegateKey,
     params: &[u8],
     user: &UserSecretContext,
-) -> (ClientId, mpsc::Receiver<HostResult>) {
+) -> (ClientId, mpsc::Receiver<HostNotification>) {
     let client = ClientId::next();
     let (tx, mut rx) = mpsc::channel(16);
     node.send_as(
@@ -404,7 +410,8 @@ async fn register_app_as(
     )
     .await
     .expect("the delegate answers");
-    let reply = rx.recv().await.expect("the reply").expect("a success");
+    let reply = rx.recv().await.expect("the reply");
+    let reply = reply.as_result().as_ref().expect("a success");
     assert!(
         matches!(reply, HostResponse::DelegateResponse { .. }),
         "got {reply:?}"
@@ -455,12 +462,18 @@ async fn a_hosted_users_unregister_leaves_other_users_registration_and_delegate(
         "the other two users still receive pushes"
     );
     let pushed = b_rx.try_recv().expect("the push reached the other user");
-    assert!(matches!(pushed, Ok(HostResponse::Ok)), "got {pushed:?}");
+    assert!(
+        matches!(pushed.as_result(), Ok(HostResponse::Ok)),
+        "got {pushed:?}"
+    );
     let pushed = r
         .app_rx
         .try_recv()
         .expect("the push reached the third user");
-    assert!(matches!(pushed, Ok(HostResponse::Ok)), "got {pushed:?}");
+    assert!(
+        matches!(pushed.as_result(), Ok(HostResponse::Ok)),
+        "got {pushed:?}"
+    );
     node.send_as(
         ClientId::next(),
         ask(&r.key, PARAMS),
@@ -603,7 +616,8 @@ async fn an_apps_unregister_removes_only_its_own_registration() {
     node.send_from_app(app_client, ask(&r.key, PARAMS), app, Some(tx))
         .await
         .expect("the delegate answers the app");
-    let reply = app_rx.recv().await.expect("the reply").expect("a success");
+    let reply = app_rx.recv().await.expect("the reply");
+    let reply = reply.as_result().as_ref().expect("a success");
     assert!(
         matches!(reply, HostResponse::DelegateResponse { .. }),
         "got {reply:?}"

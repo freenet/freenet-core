@@ -1,7 +1,9 @@
 use std::cell::Cell;
 use std::fmt::Display;
-use std::sync::Arc;
+use std::ops::Deref;
+use std::sync::{Arc, OnceLock};
 
+use bytes::Bytes;
 use freenet_stdlib::{
     client_api::{ClientError, ClientRequest, HostResponse},
     prelude::ContractInstanceId,
@@ -13,6 +15,136 @@ use crate::config::GlobalRng;
 use crate::wasm_runtime::UserSecretContext;
 
 pub type HostResult = Result<HostResponse, ClientError>;
+
+/// A notification payload shared across multiple subscribers via `Arc`.
+///
+/// The inner wire encodings (Flatbuffers and Native bincode) are computed lazily
+/// at most once per fan-out and cached as reference-counted [`Bytes`], so
+/// fan-outs to up to `MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT` (4096) subscribers do
+/// not clone contract state or re-serialize the inner payload per recipient.
+/// Payloads larger than `CHUNK_THRESHOLD` (512 KiB) still encode `StreamChunk`
+/// envelopes per connection because `stream_id` is connection-local.
+///
+/// Because both cached encodings live inside the `Arc` until every recipient
+/// drops it, a single stalled client on a mixed-encoding node can retain the
+/// original `HostResult` plus both cached wire buffers per distinct queued
+/// update, while aggregate memory across many subscribers stays O(1) per update.
+#[derive(Debug)]
+pub struct SharedNotification {
+    result: HostResult,
+    fbs_bytes: OnceLock<Result<Bytes, Box<ClientError>>>,
+    native_bytes: OnceLock<Result<Bytes, String>>,
+}
+
+impl SharedNotification {
+    /// Wrap a [`HostResult`] in a shared notification with empty wire caches.
+    pub fn new(result: HostResult) -> Arc<Self> {
+        Arc::new(Self {
+            result,
+            fbs_bytes: OnceLock::new(),
+            native_bytes: OnceLock::new(),
+        })
+    }
+
+    /// Borrow the underlying [`HostResult`].
+    pub fn result(&self) -> &HostResult {
+        &self.result
+    }
+
+    /// Return the Flatbuffers wire encoding for this notification, computing
+    /// and caching it on first access.
+    ///
+    /// Only the first caller's `encode_err` closure runs when `self.result` is
+    /// `Err`; all callers must pass the same deterministic error encoder
+    /// (`encode_client_error_fbs`).
+    pub fn fbs_bytes(
+        &self,
+        encode_err: impl FnOnce(&ClientError) -> Vec<u8>,
+    ) -> Result<Bytes, Box<ClientError>> {
+        self.fbs_bytes
+            .get_or_init(|| match &self.result {
+                Ok(res) => res.clone().into_fbs_bytes().map(Bytes::from),
+                Err(err) => Ok(Bytes::from(encode_err(err))),
+            })
+            .clone()
+    }
+
+    /// Return the Native (bincode) wire encoding for this notification,
+    /// computing and caching it on first access.
+    pub fn native_bytes(&self) -> Result<Bytes, String> {
+        self.native_bytes
+            .get_or_init(|| {
+                bincode::serialize(&self.result)
+                    .map(Bytes::from)
+                    .map_err(|err| err.to_string())
+            })
+            .clone()
+    }
+}
+
+/// Message carried over a subscriber notification channel.
+///
+/// Both variants are pointer-sized (`Box` and `Arc`) so bounded notification
+/// channels stay compact while full-state fan-outs share one allocation across
+/// every full-state subscriber.
+#[derive(Debug, Clone)]
+pub enum HostNotification {
+    /// Per-subscriber notification (computed delta, error, or single recipient).
+    Unique(Box<HostResult>),
+    /// Shared notification across a multi-subscriber fan-out.
+    Shared(Arc<SharedNotification>),
+}
+
+impl HostNotification {
+    /// Wrap a per-recipient notification without shared wire caching.
+    pub fn unique(result: HostResult) -> Self {
+        Self::Unique(Box::new(result))
+    }
+
+    /// Wrap a notification in a fresh [`Arc<SharedNotification>`].
+    pub fn shared(result: HostResult) -> Self {
+        Self::Shared(SharedNotification::new(result))
+    }
+
+    /// Construct a notification from an existing [`Arc<SharedNotification>`].
+    pub fn from_shared(shared: Arc<SharedNotification>) -> Self {
+        Self::Shared(shared)
+    }
+
+    /// Borrow the underlying [`HostResult`].
+    pub fn as_result(&self) -> &HostResult {
+        match self {
+            Self::Unique(res) => res,
+            Self::Shared(shared) => shared.result(),
+        }
+    }
+
+    /// Consume this notification and return the owned [`HostResult`], cloning
+    /// only if other [`Arc`] handles still reference a shared payload.
+    pub fn into_result(self) -> HostResult {
+        match self {
+            Self::Unique(res) => *res,
+            Self::Shared(shared) => match Arc::try_unwrap(shared) {
+                Ok(inner) => inner.result,
+                Err(arc) => arc.result.clone(),
+            },
+        }
+    }
+}
+
+impl From<HostResult> for HostNotification {
+    fn from(result: HostResult) -> Self {
+        Self::unique(result)
+    }
+}
+
+impl Deref for HostNotification {
+    type Target = HostResult;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_result()
+    }
+}
 
 /// Request correlation ID for end-to-end tracing
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -244,7 +376,7 @@ pub struct OpenRequest<'a> {
     pub client_id: ClientId,
     pub request_id: RequestId,
     pub request: Box<ClientRequest<'a>>,
-    pub notification_channel: Option<mpsc::Sender<HostResult>>,
+    pub notification_channel: Option<mpsc::Sender<HostNotification>>,
     pub token: Option<AuthToken>,
     pub origin_contract: Option<ContractInstanceId>,
     /// Whether the issuing connection is entitled to an *attested* application
@@ -293,7 +425,7 @@ impl<'a> OpenRequest<'a> {
         }
     }
 
-    pub fn with_notification(mut self, ch: mpsc::Sender<HostResult>) -> Self {
+    pub fn with_notification(mut self, ch: mpsc::Sender<HostNotification>) -> Self {
         self.notification_channel = Some(ch);
         self
     }
@@ -478,5 +610,71 @@ mod id_block_overflow_tests {
         let reqs = request_ids_on_thread(3000007500, 3);
         let base = 3000007500 * crate::util::id_block::ID_BLOCK;
         assert_eq!(reqs, vec![base + 1, base + 2, base + 3]);
+    }
+
+    #[test]
+    fn shared_notification_caches_fbs_and_native_wire_bytes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use freenet_stdlib::client_api::{ContractResponse, ErrorKind};
+        use freenet_stdlib::prelude::{
+            ContractCode, ContractKey, Parameters, UpdateData, WrappedState,
+        };
+
+        let key = ContractKey::from_params_and_code(
+            Parameters::from(vec![1u8, 2, 3]),
+            ContractCode::from(vec![4u8; 32]),
+        );
+        let shared = SharedNotification::new(Ok(HostResponse::ContractResponse(
+            ContractResponse::UpdateNotification {
+                key,
+                update: UpdateData::State(WrappedState::new(vec![7u8; 64]).into()),
+            },
+        )));
+
+        // Native (bincode) encoding is computed once and returns shared Bytes.
+        let n1 = shared.native_bytes().expect("native encode 1");
+        let n2 = shared.native_bytes().expect("native encode 2");
+        assert_eq!(n1, n2);
+        assert_eq!(
+            n1.as_ptr(),
+            n2.as_ptr(),
+            "native_bytes must reuse cached Bytes allocation"
+        );
+
+        // Flatbuffers encoding is computed once and returns shared Bytes.
+        let f1 = shared
+            .fbs_bytes(|_| unreachable!("Ok variant must not invoke encode_err"))
+            .expect("fbs encode 1");
+        let f2 = shared
+            .fbs_bytes(|_| unreachable!("Ok variant must not invoke encode_err"))
+            .expect("fbs encode 2");
+        assert_eq!(f1, f2);
+        assert_eq!(
+            f1.as_ptr(),
+            f2.as_ptr(),
+            "fbs_bytes must reuse cached Bytes allocation"
+        );
+
+        // Err variant invokes encode_err at most once and caches the Bytes.
+        let err_shared = SharedNotification::new(Err(ClientError::from(ErrorKind::Unhandled {
+            cause: "test error".into(),
+        })));
+        let calls = AtomicUsize::new(0);
+        let e1 = err_shared
+            .fbs_bytes(|_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                vec![0xDE, 0xAD, 0xBE, 0xEF]
+            })
+            .expect("err fbs encode 1");
+        let e2 = err_shared
+            .fbs_bytes(|_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                vec![0x00]
+            })
+            .expect("err fbs encode 2");
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "encode_err must run once");
+        assert_eq!(e1, e2);
+        assert_eq!(e1.as_ptr(), e2.as_ptr());
     }
 }

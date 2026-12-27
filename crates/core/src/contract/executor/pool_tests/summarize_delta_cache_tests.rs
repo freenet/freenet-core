@@ -906,6 +906,7 @@ async fn client_notification_fanout_delta_counts_as_uncached() {
         ClientId::FIRST,
         tx,
         Some(StateSummary::from(vec![2u8; 4])),
+        None,
     )
     .expect("register subscriber");
 

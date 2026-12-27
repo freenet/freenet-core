@@ -348,7 +348,7 @@ async fn ensure_params_on_a_held_contract_is_charged_in_the_local_put() {
     };
 
     executor
-        .contract_requests(put(1), crate::client_events::ClientId::FIRST, None)
+        .contract_requests(put(1), crate::client_events::ClientId::FIRST, None, None)
         .await
         .expect("first PUT");
     assert_eq!(params_bytes(&op_manager), 1_000);
@@ -356,7 +356,7 @@ async fn ensure_params_on_a_held_contract_is_charged_in_the_local_put() {
     assert_eq!(params_bytes(&op_manager), 0);
 
     executor
-        .contract_requests(put(2), crate::client_events::ClientId::FIRST, None)
+        .contract_requests(put(2), crate::client_events::ClientId::FIRST, None, None)
         .await
         .expect("PUT of a held contract");
     assert_eq!(

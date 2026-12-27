@@ -1680,8 +1680,9 @@ impl ContractExecutor for RuntimePool {
         &mut self,
         instance_id: ContractInstanceId,
         cli_id: ClientId,
-        notification_ch: tokio::sync::mpsc::Sender<HostResult>,
+        notification_ch: tokio::sync::mpsc::Sender<crate::client_events::HostNotification>,
         summary: Option<StateSummary<'_>>,
+        user: Option<crate::wasm_runtime::UserId>,
     ) -> Result<(), Box<RequestError>> {
         // Register in shared storage at pool level.
         // This ensures notifications work regardless of which executor is checked out
@@ -1707,10 +1708,15 @@ impl ContractExecutor for RuntimePool {
             self.shared_notifications
                 .get_mut(&instance_id)
                 .and_then(|mut channels| {
-                    let idx = channels.binary_search_by_key(&&cli_id, |(p, _)| p).ok()?;
-                    let same_channel = channels[idx].1.same_channel(&notification_ch);
+                    let idx = channels
+                        .binary_search_by_key(&cli_id, |entry| entry.client_id)
+                        .ok()?;
+                    let same_channel = channels[idx].sender.same_channel(&notification_ch);
                     if !same_channel {
-                        channels[idx] = (cli_id, notification_ch.clone());
+                        // Preserve original `user` ownership so channel refresh cannot
+                        // move an existing subscription to another user or evade the
+                        // per-user cap.
+                        channels[idx].sender = notification_ch.clone();
                     }
                     Some(same_channel)
                 });
@@ -1725,24 +1731,58 @@ impl ContractExecutor for RuntimePool {
             }
         } else {
             // New subscriber: enforce per-contract limit
-            let contract_sub_count = self
+            let contract_limit = if user.is_some() {
+                super::MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT
+            } else {
+                super::MAX_SUBSCRIBERS_PER_CONTRACT
+            };
+            let (contract_sub_count, user_sub_count) = self
                 .shared_notifications
                 .get(&instance_id)
-                .map_or(0, |ch| ch.len());
-            if contract_sub_count >= super::MAX_SUBSCRIBERS_PER_CONTRACT {
-                tracing::warn!(
-                    client = %cli_id,
-                    contract = %instance_id,
-                    limit = super::MAX_SUBSCRIBERS_PER_CONTRACT,
-                    "Subscriber limit reached for contract, rejecting registration"
-                );
+                .map_or((0, 0), |ch| {
+                    let user_count =
+                        user.map_or(0, |uid| ch.iter().filter(|e| e.user == Some(uid)).count());
+                    (ch.len(), user_count)
+                });
+            if contract_sub_count >= contract_limit {
+                if let Some(suppressed) = super::CONTRACT_CAP_LOG.permit() {
+                    tracing::warn!(
+                        client = %cli_id,
+                        contract = %instance_id,
+                        limit = contract_limit,
+                        suppressed,
+                        "Subscriber limit reached for contract, rejecting registration (logged at most once a minute)"
+                    );
+                }
+                let key = self
+                    .lookup_key(&instance_id)
+                    .unwrap_or_else(|| synthetic_key(instance_id));
+                return Err(subscriber_limit_error(
+                    key,
+                    &format!("subscriber limit ({contract_limit}) reached for contract"),
+                ));
+            }
+
+            // The hosted contract cap is shared across all visitors, so bound
+            // each hosted user to what an ordinary node allows so one user's
+            // tabs cannot exhaust the shared cap.
+            if user.is_some() && user_sub_count >= super::MAX_SUBSCRIBERS_PER_CONTRACT {
+                if let Some(suppressed) = super::USER_CONTRACT_CAP_LOG.permit() {
+                    tracing::warn!(
+                        client = %cli_id,
+                        contract = %instance_id,
+                        limit = super::MAX_SUBSCRIBERS_PER_CONTRACT,
+                        suppressed,
+                        "Per-user subscriber limit reached for contract, rejecting registration (logged at most once a minute)"
+                    );
+                }
                 let key = self
                     .lookup_key(&instance_id)
                     .unwrap_or_else(|| synthetic_key(instance_id));
                 return Err(subscriber_limit_error(
                     key,
                     &format!(
-                        "subscriber limit ({}) reached for contract",
+                        "per-user subscriber limit ({}) reached for contract",
                         super::MAX_SUBSCRIBERS_PER_CONTRACT
                     ),
                 ));
@@ -1751,13 +1791,16 @@ impl ContractExecutor for RuntimePool {
             // Enforce per-client subscription limit using O(1) counter
             let client_sub_count = self.shared_client_counts.get(&cli_id).map_or(0, |c| *c);
             if client_sub_count >= super::MAX_SUBSCRIPTIONS_PER_CLIENT {
-                tracing::warn!(
-                    client = %cli_id,
-                    contract = %instance_id,
-                    limit = super::MAX_SUBSCRIPTIONS_PER_CLIENT,
-                    current = client_sub_count,
-                    "Per-client subscription limit reached, rejecting registration"
-                );
+                if let Some(suppressed) = super::CLIENT_CAP_LOG.permit() {
+                    tracing::warn!(
+                        client = %cli_id,
+                        contract = %instance_id,
+                        limit = super::MAX_SUBSCRIPTIONS_PER_CLIENT,
+                        current = client_sub_count,
+                        suppressed,
+                        "Per-client subscription limit reached, rejecting registration (logged at most once a minute)"
+                    );
+                }
                 let key = self
                     .lookup_key(&instance_id)
                     .unwrap_or_else(|| synthetic_key(instance_id));
@@ -1772,8 +1815,11 @@ impl ContractExecutor for RuntimePool {
 
             // Insert in sorted order for efficient lookup
             let mut channels = self.shared_notifications.entry(instance_id).or_default();
-            let insert_pos = channels.partition_point(|(id, _)| id < &cli_id);
-            channels.insert(insert_pos, (cli_id, notification_ch));
+            let insert_pos = channels.partition_point(|entry| entry.client_id < cli_id);
+            channels.insert(
+                insert_pos,
+                super::SubscriberEntry::new(cli_id, notification_ch, user),
+            );
             let total = channels.len();
             drop(channels); // Release DashMap ref before accessing another entry
 
@@ -1992,9 +2038,9 @@ impl ContractExecutor for RuntimePool {
                 entry
                     .value()
                     .iter()
-                    .map(move |(client_id, _)| crate::message::SubscriptionInfo {
+                    .map(move |sub| crate::message::SubscriptionInfo {
                         instance_id,
-                        client_id: *client_id,
+                        client_id: sub.client_id,
                         last_update: None, // Pool doesn't track last update time
                     })
                     .collect::<Vec<_>>()
@@ -2089,11 +2135,8 @@ impl ClientRemoval {
 
     /// Remove the client's channel from one contract's sorted list, which
     /// closes its notification stream. False if that leaves the list empty.
-    pub(super) fn retain_channels(
-        &mut self,
-        channels: &mut Vec<(ClientId, tokio::sync::mpsc::Sender<HostResult>)>,
-    ) -> bool {
-        if let Ok(i) = channels.binary_search_by_key(&self.client_id, |(id, _)| *id) {
+    pub(super) fn retain_channels(&mut self, channels: &mut Vec<super::SubscriberEntry>) -> bool {
+        if let Ok(i) = channels.binary_search_by_key(&self.client_id, |entry| entry.client_id) {
             channels.remove(i);
             self.notifications += 1;
         }
@@ -2163,7 +2206,7 @@ fn remove_shared_subscription(
     // deleted along with an entry that only looked empty.
     let mut removed = false;
     notifications.remove_if_mut(&instance_id, |_, channels| {
-        if let Ok(i) = channels.binary_search_by_key(&&client_id, |(id, _)| id) {
+        if let Ok(i) = channels.binary_search_by_key(&client_id, |entry| entry.client_id) {
             channels.remove(i);
             removed = true;
         }
@@ -2218,10 +2261,13 @@ mod tests {
         let (me_a_tx, mut me_a_rx) = tokio::sync::mpsc::channel(1);
         let (me_b_tx, _me_b_rx) = tokio::sync::mpsc::channel(1);
         let (other_a_tx, _other_a_rx) = tokio::sync::mpsc::channel(1);
-        let mut a_channels = vec![(me, me_a_tx), (other, other_a_tx)];
-        a_channels.sort_by_key(|(id, _)| *id);
+        let mut a_channels = vec![
+            super::SubscriberEntry::new(me, me_a_tx, None),
+            super::SubscriberEntry::new(other, other_a_tx, None),
+        ];
+        a_channels.sort_by_key(|entry| entry.client_id);
         notifications.insert(a, a_channels);
-        notifications.insert(b, vec![(me, me_b_tx)]);
+        notifications.insert(b, vec![super::SubscriberEntry::new(me, me_b_tx, None)]);
         summaries.insert(a, [(me, None), (other, None)].into_iter().collect());
         summaries.insert(b, [(me, None)].into_iter().collect());
         counts.insert(me, 2);
@@ -2242,7 +2288,7 @@ mod tests {
         );
         let a_now = notifications.get(&a).expect("other client still on A");
         assert_eq!(a_now.len(), 1);
-        assert_eq!(a_now[0].0, other);
+        assert_eq!(a_now[0].client_id, other);
         drop(a_now);
         assert!(!summaries.get(&a).unwrap().contains_key(&me));
         assert!(summaries.get(&a).unwrap().contains_key(&other));
@@ -3350,6 +3396,240 @@ mod tests {
         ));
         drop(replacement_contract);
         drop(replacement_delegate);
+        drop(task_monitor);
+    }
+
+    /// Production runs `RuntimePool::register_contract_notifier`, not the
+    /// standalone `Executor::bridged_register_contract_notifier`. Verify the
+    /// pool enforces the 4096 hosted per-contract cap, the 256 hosted per-user
+    /// cap, the 256 non-hosted cap, returns the real `ContractKey` on every
+    /// refusal, and preserves `user` on channel refresh.
+    #[cfg(feature = "wasmtime-backend")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(subscriber_logs)]
+    async fn runtime_pool_enforces_hosted_and_per_user_subscriber_caps() {
+        use crate::contract::executor::{
+            ContractExecutor, MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT, MAX_SUBSCRIBERS_PER_CONTRACT,
+            SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE,
+        };
+        use crate::wasm_runtime::UserSecretContext;
+        use freenet_stdlib::client_api::{ContractError as StdContractError, RequestError};
+        use freenet_stdlib::prelude::CodeHash;
+
+        let assert_real_key = |err: &RequestError, expected: ContractKey, label: &str| {
+            #[allow(clippy::wildcard_enum_match_arm)]
+            match err {
+                RequestError::ContractError(StdContractError::Subscribe {
+                    key: err_key, ..
+                }) => {
+                    assert_eq!(*err_key, expected, "{label}: must carry real ContractKey");
+                    assert_ne!(
+                        err_key.code_hash(),
+                        &CodeHash::new([0u8; 32]),
+                        "{label}: must not carry synthetic zero code_hash"
+                    );
+                }
+                other => panic!("{label}: expected Subscribe error, got: {other:?}"),
+            }
+        };
+
+        let config_args = ConfigArgs {
+            id: Some("pool-hosted-sub-caps".to_string()),
+            mode: Some(OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let config = node_config.config.clone();
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = Arc::new(
+            OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        let mut pool = RuntimePool::new(
+            config,
+            op_manager,
+            NonZeroUsize::new(1).expect("nonzero pool size"),
+        )
+        .await
+        .expect("build RuntimePool");
+
+        // Store a real contract in the pool's contract store so `lookup_key`
+        // resolves the real ContractKey (non-zero code hash) on cap errors.
+        let (container, key) = make_contract(0x5A, 0xA5);
+        pool.runtimes[0]
+            .as_mut()
+            .expect("pool executor present")
+            .runtime
+            .contract_store
+            .store_contract(container)
+            .expect("store contract code");
+        let instance_id = *key.id();
+
+        let users_needed = MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT / MAX_SUBSCRIBERS_PER_CONTRACT;
+        let user_id = |n: usize| {
+            *UserSecretContext::from_token(format!("pool-hosted-user-{n}").as_bytes()).user_id()
+        };
+
+        let mut receivers = Vec::with_capacity(MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT);
+        let mut first_user_client = None;
+
+        // Fill user 0 to 256.
+        let u0 = user_id(0);
+        for _ in 0..MAX_SUBSCRIBERS_PER_CONTRACT {
+            let cli = ClientId::next();
+            if first_user_client.is_none() {
+                first_user_client = Some(cli);
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+            pool.register_contract_notifier(instance_id, cli, tx, None, Some(u0))
+                .expect("pool registration within user cap");
+            receivers.push(rx);
+        }
+
+        // 257th for user 0 fails at per-user cap with real ContractKey.
+        let (tx, _rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        let err = pool
+            .register_contract_notifier(instance_id, ClientId::next(), tx, None, Some(u0))
+            .expect_err("pool must reject 257th subscription for same hosted user");
+        assert!(
+            err.to_string().contains(&format!(
+                "per-user subscriber limit ({MAX_SUBSCRIBERS_PER_CONTRACT})"
+            )),
+            "expected per-user cap message, got: {err}"
+        );
+        assert_real_key(&err, key, "per-user cap");
+
+        // Non-vacuous ownership preservation check below the 4096 cap:
+        // refresh u0's client while passing a different user; if ownership were
+        // overwritten, u0 would drop to 255 and a new u0 registration would pass.
+        let (tx_mid_refresh, rx_mid_refresh) =
+            tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        pool.register_contract_notifier(
+            instance_id,
+            first_user_client.unwrap(),
+            tx_mid_refresh,
+            None,
+            Some(user_id(users_needed + 99)),
+        )
+        .expect("pool channel refresh must succeed at per-user cap");
+        receivers.push(rx_mid_refresh);
+        let (tx_probe, _rx_probe) =
+            tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        let err = pool
+            .register_contract_notifier(instance_id, ClientId::next(), tx_probe, None, Some(u0))
+            .expect_err("u0 must remain at per-user cap after channel refresh with other user");
+        assert!(
+            err.to_string().contains(&format!(
+                "per-user subscriber limit ({MAX_SUBSCRIBERS_PER_CONTRACT})"
+            )),
+            "expected per-user cap after refresh, got: {err}"
+        );
+
+        // Tokenless (`None`) registration fails at 256 with real ContractKey.
+        let (tx, _rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        let err = pool
+            .register_contract_notifier(instance_id, ClientId::next(), tx, None, None)
+            .expect_err("pool must reject tokenless registration at 256");
+        assert!(
+            err.to_string().contains(&format!(
+                "subscriber limit ({MAX_SUBSCRIBERS_PER_CONTRACT})"
+            )),
+            "expected non-hosted 256 cap message, got: {err}"
+        );
+        assert_real_key(&err, key, "non-hosted 256 cap");
+
+        // Fill remaining users 1..users_needed up to 4096 total.
+        let mut u1_client = None;
+        for u in 1..users_needed {
+            let uid = user_id(u);
+            for _ in 0..MAX_SUBSCRIBERS_PER_CONTRACT {
+                let cli = ClientId::next();
+                if u == 1 && u1_client.is_none() {
+                    u1_client = Some(cli);
+                }
+                let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+                pool.register_contract_notifier(instance_id, cli, tx, None, Some(uid))
+                    .expect("pool registration within hosted 4096 cap");
+                receivers.push(rx);
+            }
+        }
+
+        // 4097th registration (new user) fails at 4096 with real ContractKey.
+        let (tx, _rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        let err = pool
+            .register_contract_notifier(
+                instance_id,
+                ClientId::next(),
+                tx,
+                None,
+                Some(user_id(users_needed)),
+            )
+            .expect_err("pool must reject 4097th hosted subscription");
+        assert!(
+            err.to_string().contains(&format!(
+                "subscriber limit ({MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT})"
+            )),
+            "expected hosted 4096 cap message, got: {err}"
+        );
+        assert_real_key(&err, key, "hosted 4096 cap");
+
+        // Channel refresh for an existing client still succeeds at 4096 and
+        // preserves original user ownership (verified by freeing a slot from u1
+        // so total is 4095 < 4096, then confirming u0 is STILL capped at 256).
+        let (tx_refresh, rx_refresh) =
+            tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        pool.register_contract_notifier(
+            instance_id,
+            first_user_client.unwrap(),
+            tx_refresh,
+            None,
+            Some(user_id(users_needed + 1)),
+        )
+        .expect("pool channel refresh must succeed at 4096");
+        receivers.push(rx_refresh);
+
+        assert!(pool.remove_client_subscription(instance_id, u1_client.unwrap()));
+        let (tx_u0_still_capped, _rx) =
+            tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        let err = pool
+            .register_contract_notifier(
+                instance_id,
+                ClientId::next(),
+                tx_u0_still_capped,
+                None,
+                Some(u0),
+            )
+            .expect_err("u0 must still be at 256 after refresh at 4096 and removing u1's slot");
+        assert!(
+            err.to_string().contains(&format!(
+                "per-user subscriber limit ({MAX_SUBSCRIBERS_PER_CONTRACT})"
+            )),
+            "expected per-user cap for u0 after u1 removal, got: {err}"
+        );
+
+        // Removing u0's own refreshed client frees a slot for u0.
+        assert!(pool.remove_client_subscription(instance_id, first_user_client.unwrap()));
+        let (tx_readd, rx_readd) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        pool.register_contract_notifier(instance_id, ClientId::next(), tx_readd, None, Some(u0))
+            .expect("u0 must be able to re-subscribe after removing its slot");
+        receivers.push(rx_readd);
+
         drop(task_monitor);
     }
 }

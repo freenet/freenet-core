@@ -412,9 +412,9 @@ async fn drift_detector_register_notifier_divergence() {
         tokio::sync::mpsc::channel(crate::contract::SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
     let client_id = crate::client_events::ClientId::next();
 
-    mock.register_contract_notifier(instance_id, client_id, tx1, None)
+    mock.register_contract_notifier(instance_id, client_id, tx1, None, None)
         .expect("MockRuntime register should succeed (no-op)");
-    wasm.register_contract_notifier(instance_id, client_id, tx2, None)
+    wasm.register_contract_notifier(instance_id, client_id, tx2, None, None)
         .expect("MockWasmRuntime register should succeed");
 
     // KNOWN DRIFT: MockRuntime returns empty, MockWasmRuntime returns real data.

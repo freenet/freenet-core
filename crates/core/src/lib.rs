@@ -326,8 +326,8 @@ pub mod dev_tool {
     // free of platform-specific concrete types.
     pub use crate::config::kek::{FileKek, KeyringKek, SystemdCredentialKek, build_backend_for};
     pub use client_events::{
-        AuthToken, ClientEventsProxy, ClientId, OpenRequest, test::MemoryEventsGen,
-        test::NetworkEventGenerator,
+        AuthToken, ClientEventsProxy, ClientId, HostNotification, OpenRequest, SharedNotification,
+        test::MemoryEventsGen, test::NetworkEventGenerator,
     };
     pub use contract::{
         Executor, OperationMode, clear_crdt_contracts, is_crdt_contract, register_crdt_contract,

@@ -41,7 +41,10 @@ pub(crate) use error::{Error, ensure_peer_ready};
 pub(crate) use proxy::BoxedClient;
 pub use proxy::ClientEventsProxy;
 pub(crate) use types::HostIncomingMsg;
-pub use types::{AuthToken, ClientId, ConnectionScope, HostResult, OpenRequest, RequestId};
+pub use types::{
+    AuthToken, ClientId, ConnectionScope, HostNotification, HostResult, OpenRequest, RequestId,
+    SharedNotification,
+};
 
 use either::Either;
 use freenet_stdlib::{
@@ -131,7 +134,8 @@ async fn register_subscription_listener(
     op_manager: &Arc<OpManager>,
     instance_id: ContractInstanceId,
     client_id: ClientId,
-    subscription_listener: mpsc::Sender<HostResult>,
+    subscription_listener: mpsc::Sender<HostNotification>,
+    user: Option<crate::wasm_runtime::UserId>,
     operation_type: &str,
 ) -> Result<bool, Error> {
     // The client's `Disconnect` may already have been handled: requests run as
@@ -160,6 +164,7 @@ async fn register_subscription_listener(
                 client_id,
                 summary: None, // No summary for GET/PUT-based subscriptions
                 subscriber_listener: subscription_listener,
+                user,
             },
             crate::contract::Priority::ClientLocal,
         )
@@ -197,14 +202,19 @@ async fn register_subscription_listener(
         // Forward the underlying RequestError so the client sees the real
         // reason instead of a generic "unexpected op state".
         Ok(ContractHandlerEvent::RegisterSubscriberListenerResponse { result: Err(e) }) => {
-            tracing::error!(
-                client_id = %client_id,
-                contract = %instance_id,
-                operation = operation_type,
-                error = %e,
-                phase = "registration_failed",
-                "Subscriber listener registration rejected"
-            );
+            static REJECTED_LOG: crate::util::log_limiter::LogLimiter =
+                crate::util::log_limiter::LogLimiter::once_a_minute();
+            if let Some(suppressed) = REJECTED_LOG.permit() {
+                tracing::error!(
+                    client_id = %client_id,
+                    contract = %instance_id,
+                    operation = operation_type,
+                    error = %e,
+                    suppressed,
+                    phase = "registration_failed",
+                    "Subscriber listener registration rejected (logged at most once a minute)"
+                );
+            }
             Err(Error::Registration(e))
         }
         _ => {
@@ -1078,8 +1088,9 @@ async fn process_open_request(
     let fut = async move {
         let client_id = request.client_id;
         let request_id = request.request_id;
+        let subscriber_user = request.user_context.as_ref().map(|u| *u.user_id());
 
-        let subscription_listener: Option<mpsc::Sender<HostResult>> =
+        let subscription_listener: Option<mpsc::Sender<HostNotification>> =
             request.notification_channel.take();
 
         match *request.request {
@@ -1148,6 +1159,7 @@ async fn process_open_request(
                                     *contract_key.id(),
                                     client_id,
                                     sl,
+                                    subscriber_user,
                                     "PUT",
                                 )
                                 .await?;
@@ -1740,6 +1752,7 @@ async fn process_open_request(
                                         *full_key.id(),
                                         client_id,
                                         subscription_listener,
+                                        subscriber_user,
                                         "local GET",
                                     )
                                     .await?
@@ -1872,6 +1885,7 @@ async fn process_open_request(
                                     key,
                                     client_id,
                                     sl,
+                                    subscriber_user,
                                     "GET",
                                 )
                                 .await?;
@@ -2043,6 +2057,7 @@ async fn process_open_request(
                                     client_id,
                                     summary,
                                     subscriber_listener,
+                                    user: subscriber_user,
                                 },
                                 crate::contract::Priority::ClientLocal,
                             )
@@ -2092,14 +2107,20 @@ async fn process_open_request(
                             Ok(ContractHandlerEvent::RegisterSubscriberListenerResponse {
                                 result: Err(e),
                             }) => {
-                                tracing::error!(
-                                    client_id = %client_id,
-                                    request_id = %request_id,
-                                    contract = %key,
-                                    error = %e,
-                                    phase = "registration_failed",
-                                    "Subscriber listener registration rejected"
-                                );
+                                static SUBSCRIBE_REJECTED_LOG:
+                                    crate::util::log_limiter::LogLimiter =
+                                    crate::util::log_limiter::LogLimiter::once_a_minute();
+                                if let Some(suppressed) = SUBSCRIBE_REJECTED_LOG.permit() {
+                                    tracing::error!(
+                                        client_id = %client_id,
+                                        request_id = %request_id,
+                                        contract = %key,
+                                        error = %e,
+                                        suppressed,
+                                        phase = "registration_failed",
+                                        "Subscriber listener registration rejected (logged at most once a minute)"
+                                    );
+                                }
                                 return Err(Error::Registration(e));
                             }
                             _ => {
@@ -2601,7 +2622,7 @@ async fn process_open_request(
                 });
 
                 if let Some(ch) = &subscription_listener {
-                    match ch.try_send(host_response) {
+                    match ch.try_send(HostNotification::unique(host_response)) {
                         Ok(()) => {}
                         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                             tracing::warn!(
@@ -3624,6 +3645,12 @@ mod disconnect_and_refusal_tests {
         wait_for_event: ContractHandlerChannel<WaitingResolution>,
         /// One `()` per `RegisterSubscriberListener` the handler has received.
         got_rx: mpsc::UnboundedReceiver<()>,
+        /// `(key, client_id, user)` of each `RegisterSubscriberListener` received.
+        registered_users_rx: mpsc::UnboundedReceiver<(
+            ContractInstanceId,
+            ClientId,
+            Option<crate::wasm_runtime::UserId>,
+        )>,
         /// The client of each `ClientDisconnect` the handler has received.
         handler_disconnects: mpsc::UnboundedReceiver<ClientId>,
         /// A gated handler holds its reply until a permit is added.
@@ -3692,6 +3719,7 @@ mod disconnect_and_refusal_tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
 
         let (got_tx, got_rx) = mpsc::unbounded_channel();
+        let (registered_users_tx, registered_users_rx) = mpsc::unbounded_channel();
         let (disconnect_tx, handler_disconnects) = mpsc::unbounded_channel();
         let go = Arc::new(tokio::sync::Semaphore::new(0));
         let handler_go = go.clone();
@@ -3744,10 +3772,12 @@ mod disconnect_and_refusal_tests {
                 } else if let ContractHandlerEvent::RegisterSubscriberListener {
                     key,
                     client_id,
+                    user,
                     ..
                 } = ev
                 {
                     got_tx.send(()).ok();
+                    registered_users_tx.send((key, client_id, user)).ok();
                     if !refuse {
                         listeners.insert((key, client_id));
                     }
@@ -3780,6 +3810,7 @@ mod disconnect_and_refusal_tests {
             session_rx,
             wait_for_event,
             got_rx,
+            registered_users_rx,
             handler_disconnects,
             go,
             result_rx: result_router_rx,
@@ -3808,7 +3839,8 @@ mod disconnect_and_refusal_tests {
 
         let op_manager = h.op_manager.clone();
         let registration = tokio::spawn(async move {
-            register_subscription_listener(&op_manager, instance_id, client, listener, "GET").await
+            register_subscription_listener(&op_manager, instance_id, client, listener, None, "GET")
+                .await
         });
         // The handler holds the registration; now the client disconnects.
         h.got_rx
@@ -3840,7 +3872,7 @@ mod disconnect_and_refusal_tests {
             .expect("disconnect is handled");
 
         let (listener, _listener_rx) = mpsc::channel(1);
-        register_subscription_listener(&h.op_manager, instance_id, client, listener, "PUT")
+        register_subscription_listener(&h.op_manager, instance_id, client, listener, None, "PUT")
             .await
             .expect("registration returns");
 
@@ -3891,9 +3923,16 @@ mod disconnect_and_refusal_tests {
         let mut listeners = Vec::new();
         for client in [leaving, staying] {
             let (listener, listener_rx) = mpsc::channel(1);
-            register_subscription_listener(&h.op_manager, instance_id, client, listener, "GET")
-                .await
-                .expect("registration returns");
+            register_subscription_listener(
+                &h.op_manager,
+                instance_id,
+                client,
+                listener,
+                None,
+                "GET",
+            )
+            .await
+            .expect("registration returns");
             listeners.push(listener_rx);
             complete_client_subscribe(&h).await;
         }
@@ -3947,13 +3986,14 @@ mod disconnect_and_refusal_tests {
         .await;
     }
 
-    async fn register(h: &Harness, client: ClientId) -> mpsc::Receiver<super::HostResult> {
+    async fn register(h: &Harness, client: ClientId) -> mpsc::Receiver<super::HostNotification> {
         let (listener, listener_rx) = mpsc::channel(1);
         register_subscription_listener(
             &h.op_manager,
             *contract_key().id(),
             client,
             listener,
+            None,
             "GET",
         )
         .await
@@ -4152,9 +4192,16 @@ mod disconnect_and_refusal_tests {
             for client in clients {
                 let (listener, listener_rx) = mpsc::channel(1);
                 listeners.push(listener_rx);
-                register_subscription_listener(&h.op_manager, *key.id(), client, listener, "GET")
-                    .await
-                    .expect("registration returns");
+                register_subscription_listener(
+                    &h.op_manager,
+                    *key.id(),
+                    client,
+                    listener,
+                    None,
+                    "GET",
+                )
+                .await
+                .expect("registration returns");
                 crate::operations::subscribe::take_subscribe_interest(
                     &h.op_manager,
                     key,
@@ -4289,7 +4336,8 @@ mod disconnect_and_refusal_tests {
         let (listener, _listener_rx) = mpsc::channel(1);
         let op_manager = h.op_manager.clone();
         let registration = tokio::spawn(async move {
-            register_subscription_listener(&op_manager, instance_id, client, listener, "GET").await
+            register_subscription_listener(&op_manager, instance_id, client, listener, None, "GET")
+                .await
         });
         h.got_rx
             .recv()
@@ -4333,10 +4381,223 @@ mod disconnect_and_refusal_tests {
         let instance_id = *contract_key().id();
         let client = ClientId::next();
         let (listener, _listener_rx) = mpsc::channel(1);
-        register_subscription_listener(&h.op_manager, instance_id, client, listener, "GET")
+        register_subscription_listener(&h.op_manager, instance_id, client, listener, None, "GET")
             .await
             .expect("registration returns");
         assert!(h.op_manager.ring.has_client_subscriptions(&contract_key()));
+    }
+
+    /// Hosted-mode `OpenRequest`s forward `request.user_context`'s `UserId`
+    /// into `ContractHandlerEvent::RegisterSubscriberListener` so the executor
+    /// applies the hosted per-contract (4096) and per-user (256) subscriber caps.
+    #[tokio::test(flavor = "current_thread")]
+    async fn hosted_subscribe_and_local_get_forward_user_id_to_contract_handler() {
+        let mut h = harness("hosted-user-id-forwarding", false, false, true).await;
+        let key = contract_key();
+        let instance_id = *key.id();
+        h.op_manager.ring.subscribe(key);
+
+        let user_ctx = crate::wasm_runtime::UserSecretContext::from_token(b"hosted-sub-token");
+        let expected_user = *user_ctx.user_id();
+
+        // 1. ContractRequest::Subscribe with user_context
+        let sub_client = ClientId::next();
+        let (sub_tx, _sub_rx) = mpsc::channel(1);
+        let sub_req = OpenRequest::new(
+            sub_client,
+            Box::new(ClientRequest::ContractOp(ContractRequest::Subscribe {
+                key: instance_id,
+                summary: None,
+            })),
+        )
+        .with_notification(sub_tx)
+        .with_user_context(Some(user_ctx.clone()));
+        drop(
+            process_open_request(sub_req, h.op_manager.clone(), None)
+                .await
+                .await,
+        );
+        let (got_key, got_client, got_user) = h
+            .registered_users_rx
+            .try_recv()
+            .expect("Subscribe must send RegisterSubscriberListener");
+        assert_eq!(got_key, instance_id);
+        assert_eq!(got_client, sub_client);
+        assert_eq!(
+            got_user,
+            Some(expected_user),
+            "Subscribe must forward hosted UserId into RegisterSubscriberListener"
+        );
+
+        // 2. ContractRequest::Get { subscribe: true } (local hit) with user_context
+        let get_client = ClientId::next();
+        let (get_tx, _get_rx) = mpsc::channel(1);
+        let get_req = OpenRequest::new(
+            get_client,
+            Box::new(ClientRequest::ContractOp(ContractRequest::Get {
+                key: instance_id,
+                return_contract_code: false,
+                subscribe: true,
+                blocking_subscribe: false,
+            })),
+        )
+        .with_notification(get_tx)
+        .with_user_context(Some(user_ctx));
+        drop(
+            process_open_request(get_req, h.op_manager.clone(), None)
+                .await
+                .await,
+        );
+        let (got_key, got_client, got_user) = h
+            .registered_users_rx
+            .try_recv()
+            .expect("local GET+subscribe must send RegisterSubscriberListener");
+        assert_eq!(got_key, instance_id);
+        assert_eq!(got_client, get_client);
+        assert_eq!(
+            got_user,
+            Some(expected_user),
+            "GET+subscribe must forward hosted UserId into RegisterSubscriberListener"
+        );
+
+        // 3. Non-hosted request (`user_context: None`) forwards `user: None`
+        let local_client = ClientId::next();
+        let (local_tx, _local_rx) = mpsc::channel(1);
+        let local_req = OpenRequest::new(
+            local_client,
+            Box::new(ClientRequest::ContractOp(ContractRequest::Subscribe {
+                key: instance_id,
+                summary: None,
+            })),
+        )
+        .with_notification(local_tx);
+        drop(
+            process_open_request(local_req, h.op_manager.clone(), None)
+                .await
+                .await,
+        );
+        let (_, got_client, got_user) = h
+            .registered_users_rx
+            .try_recv()
+            .expect("local Subscribe must send RegisterSubscriberListener");
+        assert_eq!(got_client, local_client);
+        assert_eq!(got_user, None);
+    }
+
+    /// Hosted-mode `Put { subscribe: true }` and network-routed
+    /// `Get { subscribe: true }` (when the contract is not held locally) also
+    /// forward `request.user_context`'s `UserId` into
+    /// `ContractHandlerEvent::RegisterSubscriberListener`, while non-hosted
+    /// requests forward `user: None`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn hosted_put_and_network_get_forward_user_id_to_contract_handler() {
+        let mut h = harness("hosted-put-net-get-user-id", false, false, false).await;
+        let user_ctx = crate::wasm_runtime::UserSecretContext::from_token(b"hosted-put-get-token");
+        let expected_user = *user_ctx.user_id();
+
+        // 1. ContractRequest::Put { subscribe: true } with user_context
+        let put_req_body = put_with_params(8, 1, b"hosted-put-sub-user-id");
+        let ClientRequest::ContractOp(ContractRequest::Put { contract, .. }) = &put_req_body else {
+            unreachable!("put_with_params builds a PUT");
+        };
+        let put_instance_id = *contract.key().id();
+        let put_client = ClientId::next();
+        let (put_tx, _put_rx) = mpsc::channel(1);
+        let put_req = OpenRequest::new(put_client, Box::new(put_req_body))
+            .with_notification(put_tx)
+            .with_user_context(Some(user_ctx.clone()));
+        drop(
+            process_open_request(put_req, h.op_manager.clone(), None)
+                .await
+                .await,
+        );
+        let (got_key, got_client, got_user) = h
+            .registered_users_rx
+            .try_recv()
+            .expect("PUT+subscribe must send RegisterSubscriberListener");
+        assert_eq!(got_key, put_instance_id);
+        assert_eq!(got_client, put_client);
+        assert_eq!(
+            got_user,
+            Some(expected_user),
+            "PUT+subscribe must forward hosted UserId into RegisterSubscriberListener"
+        );
+
+        // 2. ContractRequest::Get { subscribe: true } (network miss: has_contract=false)
+        let get_instance_id = *contract_key().id();
+        let get_client = ClientId::next();
+        let (get_tx, _get_rx) = mpsc::channel(1);
+        let get_req = OpenRequest::new(
+            get_client,
+            Box::new(ClientRequest::ContractOp(ContractRequest::Get {
+                key: get_instance_id,
+                return_contract_code: false,
+                subscribe: true,
+                blocking_subscribe: false,
+            })),
+        )
+        .with_notification(get_tx)
+        .with_user_context(Some(user_ctx));
+        drop(
+            process_open_request(get_req, h.op_manager.clone(), None)
+                .await
+                .await,
+        );
+        let (got_key, got_client, got_user) = h
+            .registered_users_rx
+            .try_recv()
+            .expect("network GET+subscribe must send RegisterSubscriberListener");
+        assert_eq!(got_key, get_instance_id);
+        assert_eq!(got_client, get_client);
+        assert_eq!(
+            got_user,
+            Some(expected_user),
+            "network GET+subscribe must forward hosted UserId into RegisterSubscriberListener"
+        );
+
+        // 3. Non-hosted PUT+subscribe and network GET+subscribe forward `user: None`
+        let local_put_client = ClientId::next();
+        let (local_put_tx, _local_put_rx) = mpsc::channel(1);
+        let local_put_req = OpenRequest::new(
+            local_put_client,
+            Box::new(put_with_params(8, 1, b"local-put-sub-user-id")),
+        )
+        .with_notification(local_put_tx);
+        drop(
+            process_open_request(local_put_req, h.op_manager.clone(), None)
+                .await
+                .await,
+        );
+        let (_, got_client, got_user) = h
+            .registered_users_rx
+            .try_recv()
+            .expect("local PUT+subscribe must send RegisterSubscriberListener");
+        assert_eq!(got_client, local_put_client);
+        assert_eq!(got_user, None);
+
+        let local_get_client = ClientId::next();
+        let (local_get_tx, _local_get_rx) = mpsc::channel(1);
+        let local_get_req = OpenRequest::new(
+            local_get_client,
+            Box::new(ClientRequest::ContractOp(ContractRequest::Get {
+                key: get_instance_id,
+                return_contract_code: false,
+                subscribe: true,
+                blocking_subscribe: false,
+            })),
+        )
+        .with_notification(local_get_tx);
+        drop(
+            process_open_request(local_get_req, h.op_manager.clone(), None)
+                .await
+                .await,
+        );
+        let (_, got_client, got_user) = h
+            .registered_users_rx
+            .try_recv()
+            .expect("local network GET+subscribe must send RegisterSubscriberListener");
+        assert_eq!(got_client, local_get_client);
+        assert_eq!(got_user, None);
     }
 
     /// The session actor forgets a client's transactions on disconnect; until

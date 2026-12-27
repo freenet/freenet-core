@@ -106,7 +106,7 @@ fn assert_only_subscriber(
     let channels: HashMap<_, HashSet<_>> = executor
         .update_notifications
         .iter()
-        .map(|(id, subs)| (*id, subs.iter().map(|(client, _)| *client).collect()))
+        .map(|(id, subs)| (*id, subs.iter().map(|sub| sub.client_id).collect()))
         .collect();
     let summaries: HashMap<_, HashSet<_>> = executor
         .subscriber_summaries
@@ -228,4 +228,82 @@ async fn clients_that_disconnect_in_local_mode_leave_no_subscriptions() {
     assert!(f.executor.update_notifications.is_empty());
     assert!(f.executor.subscriber_summaries.is_empty());
     assert!(f.executor.client_subscription_counts.is_empty());
+}
+
+/// Local mode (`serve_local_clients`) forwards `OpenRequest::user_context`'s
+/// `UserId` into `Executor::register_contract_notifier`, while tokenless
+/// requests record `user: None`.
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_local_clients_forwards_hosted_user_to_executor() {
+    let code = crate::wasm_runtime::tests::get_test_module_release("test_contract_mock_aligned")
+        .expect("build the test contract");
+    let c = contract(&code, 9);
+    let key = c.key();
+    let mut f = fixture().await;
+
+    let putter = ClientId::next();
+    let hosted_client = ClientId::next();
+    let local_client = ClientId::next();
+    let user_ctx = crate::wasm_runtime::UserSecretContext::from_token(b"local-mode-hosted-user");
+    let expected_user = *user_ctx.user_id();
+
+    let (hosted_tx, _hosted_rx) =
+        tokio::sync::mpsc::channel(crate::contract::executor::SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+    let (local_tx, _local_rx) =
+        tokio::sync::mpsc::channel(crate::contract::executor::SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+
+    let requests = vec![
+        op(
+            putter,
+            ContractRequest::Put {
+                contract: c,
+                state: WrappedState::new(vec![0]),
+                related_contracts: RelatedContracts::default(),
+                subscribe: false,
+                blocking_subscribe: false,
+            },
+        ),
+        op(
+            hosted_client,
+            ContractRequest::Subscribe {
+                key: *key.id(),
+                summary: None,
+            },
+        )
+        .with_notification(hosted_tx)
+        .with_user_context(Some(user_ctx)),
+        op(
+            local_client,
+            ContractRequest::Subscribe {
+                key: *key.id(),
+                summary: None,
+            },
+        )
+        .with_notification(local_tx),
+    ];
+
+    run_locally(&mut f.executor, requests).await;
+
+    let entries = f
+        .executor
+        .update_notifications
+        .get(key.id())
+        .expect("contract must have subscribers");
+    let hosted_entry = entries
+        .iter()
+        .find(|e| e.client_id == hosted_client)
+        .expect("hosted client registered");
+    assert_eq!(
+        hosted_entry.user,
+        Some(expected_user),
+        "serve_local_clients must forward hosted UserId into SubscriberEntry"
+    );
+    let local_entry = entries
+        .iter()
+        .find(|e| e.client_id == local_client)
+        .expect("local client registered");
+    assert_eq!(
+        local_entry.user, None,
+        "tokenless request in serve_local_clients must record user: None"
+    );
 }

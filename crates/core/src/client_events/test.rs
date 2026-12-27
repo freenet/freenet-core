@@ -28,7 +28,7 @@ pub struct MemoryEventsGen<R = rand::rngs::SmallRng> {
     /// Keeps subscription notification receivers alive so the sender half
     /// (passed as `notification_channel`) isn't immediately broken.
     #[allow(dead_code)]
-    subscription_receivers: Vec<tokio::sync::mpsc::Receiver<HostResult>>,
+    subscription_receivers: Vec<tokio::sync::mpsc::Receiver<HostNotification>>,
 }
 
 impl<R> MemoryEventsGen<R>

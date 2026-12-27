@@ -3973,7 +3973,7 @@ fn listen(
     app: Option<ContractInstanceId>,
 ) -> (
     crate::client_events::ClientId,
-    tokio::sync::mpsc::Receiver<crate::client_events::HostResult>,
+    tokio::sync::mpsc::Receiver<crate::client_events::HostNotification>,
 ) {
     let client = crate::client_events::ClientId::next();
     let (tx, rx) = tokio::sync::mpsc::channel(8);
@@ -3992,16 +3992,17 @@ fn listen(
 }
 
 fn payloads(
-    rx: &mut tokio::sync::mpsc::Receiver<crate::client_events::HostResult>,
+    rx: &mut tokio::sync::mpsc::Receiver<crate::client_events::HostNotification>,
 ) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
-    while let Ok(Ok(freenet_stdlib::client_api::HostResponse::DelegateResponse {
-        values, ..
-    })) = rx.try_recv()
-    {
-        for v in values {
-            if let OutboundDelegateMsg::ApplicationMessage(m) = v {
-                out.push(m.payload);
+    while let Ok(msg) = rx.try_recv() {
+        if let Ok(freenet_stdlib::client_api::HostResponse::DelegateResponse { values, .. }) =
+            msg.as_result()
+        {
+            for v in values {
+                if let OutboundDelegateMsg::ApplicationMessage(m) = v {
+                    out.push(m.payload.clone());
+                }
             }
         }
     }

@@ -310,6 +310,7 @@ async fn local_put_notifies_subscribed_delegates() -> Result<(), Box<dyn std::er
             },
             ClientId::FIRST,
             None,
+            None,
         )
         .await
         .map_err(|e| format!("local PUT failed: {e}"))?;
@@ -426,6 +427,7 @@ async fn put(
                 blocking_subscribe: false,
             },
             ClientId::FIRST,
+            None,
             None,
         )
         .await
@@ -550,6 +552,7 @@ async fn failed_ws_notification_neither_fails_the_put_nor_stops_the_other_legs()
         ClientId::FIRST,
         ws_tx,
         Some(StateSummary::from(b"cached summary".to_vec())),
+        None,
     )
     .map_err(|e| format!("register notifier: {e}"))?;
 
@@ -581,12 +584,12 @@ async fn failed_ws_notification_neither_fails_the_put_nor_stops_the_other_legs()
     // 3. Leg 2 really did trap in `get_state_delta` and recovered via full-state
     //    fallback + summary invalidation: the WS client gets `UpdateData::State`
     //    (not a Delta) and its cached summary is cleared to `None`.
-    match ws_rx.try_recv() {
+    match ws_rx.try_recv().as_ref().map(|m| m.as_result()) {
         Ok(Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
             freenet_stdlib::client_api::ContractResponse::UpdateNotification { update, .. },
         ))) => {
             assert!(
-                matches!(update, freenet_stdlib::prelude::UpdateData::State(ref s) if s.as_ref() == state.as_ref()),
+                matches!(update, freenet_stdlib::prelude::UpdateData::State(s) if s.as_ref() == state.as_ref()),
                 "delta trap must fall back to full state notification, got: {update:?}"
             );
         }
@@ -723,6 +726,7 @@ async fn related_contract_install_does_not_fan_out_the_get_path_already_did()
             },
             ClientId::FIRST,
             None,
+            None,
         )
         .await
         .map_err(|e| format!("target PUT failed: {e}"))?;
@@ -758,6 +762,7 @@ async fn related_contract_install_does_not_fan_out_the_get_path_already_did()
                 data: UpdateData::Delta(StateDelta::from(b"trigger".to_vec())),
             },
             ClientId::FIRST,
+            None,
             None,
         )
         .await

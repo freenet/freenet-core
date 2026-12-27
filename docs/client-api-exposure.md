@@ -148,11 +148,13 @@ may hold 64. A tab that gets no slot polls `/permission/pending` with
 exponential backoff from 3 seconds up to 30 seconds (with +/-20% jitter) while
 visible, pauses fallback polling while hidden (reconciling immediately when the
 tab becomes visible again), and after ten refusals in a row tries the socket
-again only about every five minutes. In the same way up to 4096 connections, 128 of them from one user,
-can register with one delegate for the messages it sends on its own. On a node
-that is not hosted these routes take no token and keep the 30-second socket
-retry ceiling, while the backed-off and visibility-paused `/permission/pending`
-fallback polling applies to all shell tabs.
+again only about every five minutes. In the same way up to 4096 connections, 128
+of them from one user, can register with one delegate for the messages it sends
+on its own, and up to 4096 connections, 256 of them from one user, can subscribe
+to one contract. On a node that is not hosted these routes take no token and
+keep the 30-second socket retry ceiling, while the backed-off and
+visibility-paused `/permission/pending` fallback polling applies to all shell
+tabs.
 
 The token travels in the URL query on the two WebSockets (the app socket and
 the permission socket), since a browser cannot set a header on a WebSocket

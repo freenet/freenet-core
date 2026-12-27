@@ -4048,7 +4048,8 @@ async fn test_notification_application_message_routed_to_registered_app()
     // client_events.rs does for an ApplicationMessages request carrying a
     // notification channel).
     let app_client = ClientId::FIRST;
-    let (app_tx, mut app_rx) = tokio::sync::mpsc::channel::<HostResult>(8);
+    let (app_tx, mut app_rx) =
+        tokio::sync::mpsc::channel::<crate::client_events::HostNotification>(8);
     assert!(
         delegate_app_registry::register_app(
             &delegate_key,
@@ -4093,9 +4094,9 @@ async fn test_notification_application_message_routed_to_registered_app()
     let received = app_rx
         .try_recv()
         .expect("registered app must receive the ApplicationMessage");
-    match received {
+    match received.as_result() {
         Ok(HostResponse::DelegateResponse { key, values }) => {
-            assert_eq!(key, delegate_key);
+            assert_eq!(*key, delegate_key);
             assert_eq!(values.len(), 1);
             match &values[0] {
                 OutboundDelegateMsg::ApplicationMessage(msg) => {
