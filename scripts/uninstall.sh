@@ -239,12 +239,15 @@ linux_ensure_stopped() {
     le_wait=5
     # A network node's database, and that of `freenet local`.
     for le_db in "${HOME}/.local/share/freenet/db/db" "${HOME}/.local/share/freenet/db/local/db"; do
-        [ -r "$le_db" ] || continue
+        [ -e "$le_db" ] || continue
+        [ -r "$le_db" ] ||
+            error "The data was not removed. Could not check whether a node is using ${le_db}."
         while :; do
             le_status=0
-            flock -s -n "$le_db" true 2>/dev/null || le_status=$?
-            # 1 is "locked". Anything else, such as a file system without locks, is not.
-            [ "$le_status" -eq 1 ] || break
+            le_error=$(flock -s -n "$le_db" true 2>&1) || le_status=$?
+            # 1 without a message is "locked". BusyBox also exits 1, with a message, on a
+            # file system without locks.
+            if [ "$le_status" -ne 1 ] || [ -n "$le_error" ]; then break; fi
             [ "$le_wait" -gt 0 ] ||
                 error "The data was not removed. A running Freenet node is using ${HOME}/.local/share/freenet.
 Stop it, then run this again with --purge."

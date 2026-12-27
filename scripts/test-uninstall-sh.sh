@@ -156,6 +156,47 @@ if [ "$(uname -s)" = "Linux" ] && command -v flock >/dev/null 2>&1; then
         fi
         rm -rf "$home"
     done
+
+    # $1: test name, $2: exit status, $3: "kept" or "gone", $4: PATH prefix. Uses $home.
+    lock_case() {
+        case_fails_before=$fails
+        PATH="${4:-}$PATH" HOME="$home" XDG_DATA_HOME="$home/.local/share" XDG_CONFIG_HOME="$home/.config" \
+            FREENET_ALLOW_ROOT=1 sh "$UNINSTALL" --purge --yes </dev/null >"$home/out.log" 2>&1
+        st=$?
+        [ "$st" -eq "$2" ] || fail "$1" "exit $st, output: $(cat "$home/out.log")"
+        if [ "$3" = kept ]; then
+            assert_present "$1" "$home/.local/share/freenet/db/db"
+        else
+            assert_absent "$1" "$home/.local/share/freenet"
+        fi
+        if [ "$fails" -eq "$case_fails_before" ]; then pass "$1"; fi
+        rm -rf "$home"
+    }
+    lock_home() {
+        home=$(mktemp -d)
+        mkdir -p "$home/.local/share/freenet/db"
+        touch "$home/.local/share/freenet/db/db"
+    }
+
+    lock_home
+    (flock -x 9 && touch "$home/locked" && exec sleep 2) 9<"$home/.local/share/freenet/db/db" &
+    node=$!
+    while [ ! -e "$home/locked" ] && kill -0 "$node" 2>/dev/null; do sleep 0.1; done
+    lock_case "--purge waits for a node that is shutting down" 0 gone
+
+    lock_home
+    mkdir "$home/shims"
+    printf '#!/bin/sh\necho "flock: : No locks available" >&2\nexit 1\n' >"$home/shims/flock"
+    chmod +x "$home/shims/flock"
+    lock_case "--purge goes ahead on a file system without locks (BusyBox flock)" 0 gone "$home/shims:"
+
+    lock_home
+    chmod 000 "$home/.local/share/freenet/db/db"
+    if [ -r "$home/.local/share/freenet/db/db" ]; then # root
+        rm -rf "$home"
+    else
+        lock_case "--purge is refused if the database may not be read" 1 kept
+    fi
 else
     echo "SKIP  --purge keeps the data of a running node (needs Linux and flock)"
 fi
