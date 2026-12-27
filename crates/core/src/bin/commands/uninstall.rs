@@ -26,7 +26,8 @@ impl UninstallCommand {
         // uninstall` clean up the service user's `freenet://` handler, and
         // purge (step 2) the service user's data, instead of touching `/root`.
         #[cfg(target_os = "linux")]
-        let (target, service_removed) = super::service::resolve_and_remove_service(self.system)?;
+        let (target, service_removed) =
+            super::service::resolve_and_remove_service(self.system, self.keep_data, true)?;
         #[cfg(not(target_os = "linux"))]
         let service_removed = super::service::stop_and_remove_service(self.system)?;
         if service_removed {
