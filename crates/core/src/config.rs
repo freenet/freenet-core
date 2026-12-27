@@ -6768,7 +6768,10 @@ fn resolve_ws_api_address(
 /// - a **non-loopback bind** warns regardless of hosted mode: without hosted
 ///   mode any host that can route to the address lands in the shared
 ///   namespace, and with it a user token is honoured only from a loopback
-///   source, so a wide bind is not the deployment hosted mode expects;
+///   source, so a wide bind is not the deployment hosted mode expects. Without
+///   hosted mode the reason also names what a non-loopback client cannot do
+///   (GHSA-824h-7x5x-wfmf), because pages still load for it and the rest then
+///   fails with no visible cause;
 /// - **`--allowed-host` on a loopback bind with hosted mode OFF** warns. That
 ///   flag names a reverse proxy, and a proxy terminates the connection itself,
 ///   so every visitor arrives wearing the proxy's source address and the node's
@@ -6790,7 +6793,10 @@ fn ws_api_shares_one_namespace_with_remote_clients(
              loopback source behind a TLS proxy, so bind loopback behind the proxy"
         } else {
             "the client API is bound to a non-loopback address, so any host that can \
-             route to it can drive this node"
+             route to it can drive this node, but apps will not fully work for a client \
+             that does not connect over loopback: delegates get no app identity (so \
+             River, for one, cannot load its saved rooms), and permission prompts, \
+             native app approvals and delegate removal are refused"
         });
     }
     if hosted_mode {
@@ -19880,6 +19886,66 @@ shutdown-drain-secs = 42
         let proxy_reason = ws_api_shares_one_namespace_with_remote_clients(false, loopback, &proxy)
             .expect("a proxied node with hosted mode off must warn");
         assert!(proxy_reason.contains("--allowed-host"), "{proxy_reason}");
+    }
+
+    /// A client API opened beyond loopback logs ONE warning, and it names what a
+    /// client that is not on this machine cannot do. Pages load for such a
+    /// client, so without this an app looks half broken for no visible reason.
+    #[test]
+    fn a_non_loopback_bind_logs_one_warning_naming_what_will_not_work() {
+        const LIMITS: [&str; 4] = [
+            "delegates get no app identity",
+            "permission prompts",
+            "native app approvals",
+            "delegate removal",
+        ];
+        let exposure_warnings = |address: IpAddr, hosted_mode: bool, allowed_hosts: &[&str]| {
+            let mut cfg: Config = toml::from_str(RELEASED_CONFIG_TOML).unwrap();
+            cfg.ws_api.address = address;
+            cfg.ws_api.hosted_mode = hosted_mode;
+            cfg.ws_api.allowed_hosts = allowed_hosts.iter().map(|h| h.to_string()).collect();
+            let (logs, guard) = crate::util::test_log_capture::install();
+            cfg.log_client_api_exposure();
+            drop(guard);
+            let logs = logs.lock().unwrap().clone();
+            logs.into_iter()
+                .filter(|l| l.starts_with("WARN") && l.contains("Client API exposure"))
+                .collect::<Vec<_>>()
+        };
+        let names_a_limit = |line: &str| LIMITS.iter().any(|limit| line.contains(limit));
+
+        for address in [
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+        ] {
+            let warnings = exposure_warnings(address, false, &[]);
+            assert_eq!(warnings.len(), 1, "{address}: {warnings:?}");
+            for limit in LIMITS {
+                assert!(warnings[0].contains(limit), "`{limit}` in {}", warnings[0]);
+            }
+        }
+
+        // Loopback: nothing to say.
+        for address in [
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ] {
+            let warnings = exposure_warnings(address, false, &[]);
+            assert!(warnings.is_empty(), "{address}: {warnings:?}");
+        }
+
+        // A proxy on this machine connects over loopback, so the limits do not
+        // apply to its clients; the exposure itself is still reported.
+        let proxied = exposure_warnings(IpAddr::V6(Ipv6Addr::LOCALHOST), false, &["node.example"]);
+        assert_eq!(proxied.len(), 1, "{proxied:?}");
+        assert!(!names_a_limit(&proxied[0]), "{}", proxied[0]);
+
+        // Hosted mode serves no remote client on such a bind, and its reason
+        // already says so.
+        let hosted = exposure_warnings(IpAddr::V6(Ipv6Addr::UNSPECIFIED), true, &[]);
+        assert_eq!(hosted.len(), 1, "{hosted:?}");
+        assert!(!names_a_limit(&hosted[0]), "{}", hosted[0]);
     }
 
     /// `build()` persists the RESOLVED config, so every node that has already

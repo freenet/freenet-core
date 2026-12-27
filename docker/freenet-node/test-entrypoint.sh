@@ -910,5 +910,42 @@ check "a failed update attempt does not kill the supervisor" \
 check "the node is restarted after a failed update attempt" \
     2 "$(grep -c '^network ' "$STATE/network.log")"
 
+# ---------------------------------------------------------------------------
+# A node that is alive but no longer answers must fail the healthcheck promptly.
+# Under Kubernetes a probe's timeout does not end the check: containerd waits for
+# the curl it left running, so an unbounded curl delayed each failure by about two
+# minutes and a frozen node was not restarted.
+#
+# The listener accepts connections (the kernel's backlog does) and never replies.
+# ---------------------------------------------------------------------------
+python3 -c '
+import os, socket, sys, time
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen(8)
+with open(sys.argv[1] + ".tmp", "w") as f:
+    f.write(str(s.getsockname()[1]))
+os.rename(sys.argv[1] + ".tmp", sys.argv[1])
+time.sleep(60)
+' "$WORK/silent-port" &
+silent_pid=$!
+i=0
+while [ ! -f "$WORK/silent-port" ] && [ "$i" -lt 100 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+echo "$silent_pid" > "$WORK/silent.pid"
+status=0
+FREENET_PID_FILE="$WORK/silent.pid" \
+FREENET_UPDATING_FILE="$WORK/no-update" \
+WS_API_PORT="$(cat "$WORK/silent-port")" \
+    timeout 20 sh "$HERE/healthcheck.sh" > "$WORK/healthcheck.log" 2>&1 || status=$?
+kill "$silent_pid" 2>/dev/null || true
+wait "$silent_pid" 2>/dev/null || true
+# 124 would be `timeout` giving up on a healthcheck that hung.
+check "the healthcheck fails by itself when the node does not answer" 1 "$status"
+check "the healthcheck says the API is not answering" \
+    1 "$(grep -c 'client API is not answering' "$WORK/healthcheck.log")"
+
 printf '\n%s checks, %s failures\n' "$checks" "$failures"
 [ "$failures" -eq 0 ]

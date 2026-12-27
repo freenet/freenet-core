@@ -39,7 +39,10 @@ if ! kill -0 "$pid" 2>/dev/null; then
     exit 1
 fi
 
-if ! curl -fsS "http://127.0.0.1:${WS_API_PORT:-7509}/v1/version" >/dev/null; then
+# Bounded below the 5s probe timeout. Kubernetes does not end this check when a
+# probe times out, so a curl waiting on a frozen node would outlive the probe and
+# hold up the ones after it.
+if ! curl -fsS --max-time 4 "http://127.0.0.1:${WS_API_PORT:-7509}/v1/version" >/dev/null; then
     echo "node process ${pid} is running but its client API is not answering" >&2
     exit 1
 fi

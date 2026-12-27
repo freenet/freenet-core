@@ -113,11 +113,50 @@ interfaces and publish it **on the host's loopback only**:
       - "127.0.0.1:7509:7509"
 ```
 
+This opens the dashboard and loads app pages, but **apps do not fully work this
+way**. The node sees your browser arrive from the bridge, not from loopback, so
+it does not tell delegates which app is calling, and it refuses permission
+prompts, native app approvals and delegate removal. River, for example, opens and
+lets you create a room, then cannot load that room the next time. For working
+apps use host networking.
+
 Read [docs/client-api-exposure.md](../../docs/client-api-exposure.md) before
 doing this on a machine you do not fully trust. That API is fully privileged: it
 can read and modify contract state, identities and key material. Never publish
-it on `0.0.0.0`, and put an authenticating reverse proxy in front of it if it has
-to leave the machine.
+it on `0.0.0.0`.
+
+## Kubernetes
+
+[kubernetes.yaml](kubernetes.yaml) runs one peer with a persistent volume:
+
+```bash
+kubectl apply -f kubernetes.yaml
+kubectl port-forward statefulset/freenet-node 7509:7509
+```
+
+While the second command runs, open <http://127.0.0.1:7509/>. Apps work fully,
+because `kubectl port-forward` connects to the node over the pod's own loopback.
+Anyone your cluster allows to forward ports to the pod, or to exec into it, has
+full control of the node.
+
+What we found with each way of reaching the client API, in a
+[kind](https://kind.sigs.k8s.io/) cluster:
+
+| Setup | Result |
+|-------|--------|
+| Default bind, through a Service or from another pod | Connection refused. The API listens on the pod's loopback only. |
+| Default bind, `kubectl port-forward` | Everything works, including River. |
+| `FREENET_WS_API_ADDRESS=::` and a Service | Pages load, but apps do not fully work, as described under [Bridge fallback](#bridge-fallback). Anything that can reach the Service controls the node. |
+| Reverse proxy sidecar that asks for a login (HTTP basic auth or a cookie) | The dashboard works. Apps do not load: the browser runs them in a sandbox and fetches their files without the login, so the proxy refuses them. |
+| The same sidecar without a login | River and permission prompts work and native app approvals are refused, but anything that can reach the proxy controls the node. |
+
+So we recommend `kubectl port-forward`, and no Service or Ingress for port 7509.
+
+Kubernetes ignores the image's `HEALTHCHECK`, and an `httpGet` or `tcpSocket`
+probe cannot reach the API either, so the example runs `freenet-healthcheck` as
+an `exec` probe. The peer needs no Service for UDP: it joined the network from
+behind the cluster's NAT, though, as with a bridge network, NAT works against
+hole punching.
 
 `freenet://` links on the host need Freenet installed there, to register the
 link handler. The handler defaults to `[::1]`, which the mapping above does not
@@ -143,7 +182,7 @@ published port mapping could reliably match it. Override it with
 | `NETWORK_PORT` | `31337` | UDP transport port |
 | `WS_API_PORT` | `7509` | Client API port |
 | `FREENET_WS_API_ADDRESS` | unset (loopback) | Bind address for the client API |
-| `FREENET_ALLOWED_HOST` | unset | Extra hostnames accepted in the API `Host` header, for reverse proxies |
+| `FREENET_ALLOWED_HOST` | unset | One extra host accepted in the API `Host` header, for a reverse proxy. Include the port if the browser's address has one. For several hosts, pass `--allowed-host` arguments instead. |
 | `FREENET_CONFIG_DIR` | `/data/config` | Configuration directory, passed to the node as `--config-dir` |
 | `FREENET_DATA_DIR` | `/data/node` | Node data directory, passed to the node as `--data-dir` |
 | `FREENET_BIN_DIR` | `/data/bin` | Where the running binary lives |
