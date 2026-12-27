@@ -1236,7 +1236,8 @@ impl UpdateCommand {
             if !self.quiet {
                 stderr_line!(
                     "Warning: Failed to update service file: {}. \
-                     Run 'freenet service install' to update manually.",
+                     Run 'freenet service install' (for a system-wide service, \
+                     'sudo freenet service install --system') to update manually.",
                     e
                 );
             }
@@ -3054,9 +3055,14 @@ fn update_service_file_with_euid(
                      template AND from the hash recorded in {}, suggesting it has \
                      been hand-edited. Leaving it alone. To accept the bundled \
                      unit, delete the .service.hash sidecar or reinstall via \
-                     `freenet service install`. (on-disk hash: {})",
+                     `{}`. (on-disk hash: {})",
                     service_path.display(),
                     hash_path.display(),
+                    if system_mode {
+                        "sudo freenet service install --system"
+                    } else {
+                        "freenet service install"
+                    },
                     on_disk_hash,
                 );
             }

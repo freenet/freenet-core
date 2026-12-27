@@ -98,7 +98,7 @@ cli_ok() {
 # As sudo would run it for the user, who in `user` mode may not use sudo.
 with_sudo() {
     rc=0
-    out=$(env -i HOME=/root USER=root SUDO_USER="$E2E_USER" PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+    out=$(env -i HOME=/root USER=root SUDO_USER="${SUDO_USER_NAME:-$E2E_USER}" PATH=/usr/sbin:/usr/bin:/sbin:/bin \
         "$BIN" "$@" 2>&1 </dev/null) || rc=$?
     printf '# freenet %s\n%s\n(exit %s)\n' "$*" "$out" "$rc"
 }
@@ -247,6 +247,15 @@ if [ "$MODE" = system ]; then
     old=$(pids)
     cli service doctor
     doctored "with sudo"
+
+    # The service must keep its user, not move to the administrator's account.
+    useradd -m "$E2E_USER-admin"
+    make_stale
+    old=$(pids)
+    systemctl reset-failed freenet 2>/dev/null || true
+    SUDO_USER_NAME="$E2E_USER-admin" with_sudo service doctor
+    doctored "with another administrator's sudo"
+    userdel -r "$E2E_USER-admin" 2>/dev/null
 
     # Where root has a systemd of its own, and nothing names the service's user.
     loginctl enable-linger root

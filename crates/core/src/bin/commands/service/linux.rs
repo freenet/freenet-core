@@ -1468,7 +1468,12 @@ pub(super) fn retemplate_service(system_mode: bool) -> Result<()> {
     }
     let account = match installed_service_username(Path::new(SYSTEM_SERVICE_PATH))? {
         Some(username) => service_account(username.clone()).with_context(|| {
-            format!("{SYSTEM_SERVICE_PATH} runs Freenet as '{username}', which cannot be kept")
+            let exe = std::env::current_exe().unwrap_or_else(|_| "freenet".into());
+            format!(
+                "{SYSTEM_SERVICE_PATH} runs Freenet as '{username}', which doctor cannot keep. \
+                 To run it as another user instead, run this as that user:\n  {}",
+                system_service_command(&exe, "install")
+            )
         })?,
         None => resolve_system_service_account()?,
     };
