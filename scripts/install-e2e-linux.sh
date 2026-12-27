@@ -24,7 +24,9 @@
 #   - on Void and Alpine, `sudo freenet service disable --system` keeps the node off and
 #     `enable` brings it back: the marker is in the service account's config
 #     directory and belongs to it, not to root;
-#   - uninstalling with the command the installer prints.
+#   - on Void and Alpine, `sudo freenet service uninstall --purge` ends the running
+#     node and deletes the service and the service account's data;
+#   - uninstalling with the command the installer prints, which keeps the data.
 #
 # Inside the container runit is a runsvdir scanning /var/service (not runit as
 # PID 1), OpenRC is marked by /run/openrc and driven by its real rc-service and
@@ -398,6 +400,49 @@ test_disable_system() {
     fi
 }
 
+# `service uninstall --purge` on a running service, then the service again for
+# the steps that follow. $1: supports_runit or supports_openrc. $2: the install
+# command install.sh printed. The rest: the service's files. A release without
+# support for this init system is replaced by the binary under test, as it could
+# not install the service again.
+test_service_purge() {
+    supported=$1
+    install_again=$2
+    shift 2
+    cli=$BIN
+    if [ -f /e2e/freenet-under-test ]; then cli=/e2e/freenet-under-test; fi
+    if ! "$supported" && [ "$cli" = "$BIN" ]; then
+        echo "(freenet $(binary_version) has no support for this service; skipping)"
+        return
+    fi
+    data_dirs="/home/$E2E_USER/.local/share/freenet /home/$E2E_USER/.config/freenet /home/$E2E_USER/.local/state/freenet"
+    wait_for 120 client_api_up || fail "node did not open its client API port before the purge test"
+    for p in "$@" $data_dirs; do
+        [ -e "$p" ] || fail "$p is missing before the purge, so the purge test proves nothing"
+    done
+    purge_out=/tmp/purge.log
+    rc=0
+    as_user sudo "$cli" service uninstall --purge > "$purge_out" 2>&1 || rc=$?
+    cat "$purge_out"
+    [ "$rc" -eq 0 ] || fail "service uninstall --purge exited $rc"
+    check_no_raw_errors "service uninstall --purge" "$purge_out"
+    node_gone || fail "service uninstall --purge reported success and left the node running"
+    for p in "$@" $data_dirs; do
+        if [ -e "$p" ] || [ -L "$p" ]; then
+            fail "service uninstall --purge left $p behind"
+        fi
+    done
+    sleep 5
+    node_gone || fail "the node came back after service uninstall --purge"
+    if ! "$supported"; then
+        echo "(freenet $(binary_version) has no support for this service; installing the binary under test)"
+        rm -f "$BIN"
+        install -m 0755 -o "$E2E_USER" "$cli" "$BIN"
+    fi
+    as_user sh -c "$install_again" || fail "'$install_again' failed after a purge"
+    wait_for 120 client_api_up || fail "the node did not start after a purge and a new install"
+}
+
 test_runit() {
     # The latest release, as `curl ... | sh` installs it: the runit service
     # needs a binary with runit support (#6865), which older releases lack.
@@ -487,6 +532,10 @@ test_runit() {
     svc stop || true
     stop_port_holder
 
+    log "Void: 'service uninstall --purge'"
+    svc start || fail "service start after the port was freed failed"
+    test_service_purge supports_runit "$install_cmd" /etc/sv/freenet /var/service/freenet
+
     log "Void: uninstall with the printed command"
     if ! supports_runit && [ -f /e2e/freenet-under-test ]; then
         echo "(freenet $(binary_version) predates runit support; uninstalling with the binary under test)"
@@ -509,6 +558,7 @@ test_runit() {
             fail "uninstall left $p behind"
         fi
     done
+    [ -d "/home/$E2E_USER/.local/share/freenet" ] || fail "uninstall without --purge deleted the data"
 }
 
 # True if the installed binary has OpenRC service support (#5125).
@@ -663,6 +713,9 @@ test_openrc() {
     openrc_svc start || fail "service start after the port was freed failed"
     wait_for 60 node_running || fail "the node did not start after the port was freed"
 
+    log "Alpine: 'service uninstall --purge'"
+    test_service_purge supports_openrc "$install_cmd" /etc/init.d/freenet /etc/freenet/openrc-supervisor /etc/runlevels/default/freenet
+
     log "Alpine: uninstall with the printed command"
     if ! supports_openrc && [ -f /e2e/freenet-under-test ]; then
         echo "(freenet $(binary_version) predates OpenRC support; uninstalling with the binary under test)"
@@ -686,6 +739,7 @@ test_openrc() {
             fail "uninstall left $p behind"
         fi
     done
+    [ -d "/home/$E2E_USER/.local/share/freenet" ] || fail "uninstall without --purge deleted the data"
 }
 
 # The loop install.sh prints for init systems it has no service for.
