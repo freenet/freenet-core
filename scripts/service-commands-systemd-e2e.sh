@@ -217,6 +217,71 @@ cli service status
 cli_ok service start
 must_serve "after service start"
 
+if [ "$MODE" = system ]; then
+    log "as root, service doctor and update act on the system-wide service (backlog #1010)"
+    # `sudo freenet service install` without --system fails and leaves this.
+    root_unit=/root/.config/systemd/user/freenet.service
+    root_wants=/root/.config/systemd/user/default.target.wants/freenet.service
+    install -D -m 0644 "$UNIT" "$root_unit"
+    cp "$UNIT" /root/unit.expected
+    # An older template, as Freenet wrote it: the hash beside it matches.
+    make_stale() {
+        printf '# e2e: older template\n' >>"$UNIT"
+        sha256sum "$UNIT" | cut -d' ' -f1 >"${UNIT%.service}.service.hash"
+        systemctl daemon-reload
+    }
+    must_be_refreshed() { # $1: what was done
+        cmp "$UNIT" /root/unit.expected || fail "$1 did not refresh $UNIT, or changed more than it should"
+        cmp "$root_unit" /root/unit.expected || fail "$1 rewrote the unit in root's home"
+        if [ -L "$root_wants" ]; then fail "$1 enabled a service for root"; fi
+        ok "$1 refreshed the system-wide unit only"
+    }
+    doctored() { # $1: how it ran; $old: the node before
+        [ "$rc" -eq 0 ] || fail "service doctor $1 exited $rc"
+        must_be_refreshed "service doctor $1"
+        must_serve "after service doctor $1"
+        [ "$(pids)" != "$old" ] || fail "service doctor $1 did not restart the node (pid $old)"
+    }
+
+    make_stale
+    old=$(pids)
+    cli service doctor
+    doctored "with sudo"
+
+    # Where root has a systemd of its own, and nothing names the service's user.
+    loginctl enable-linger root
+    wait_for 30 test -S /run/user/0/bus || fail "root's systemd did not start"
+    make_stale
+    old=$(pids)
+    systemctl reset-failed freenet 2>/dev/null || true
+    rc=0
+    out=$(env -i HOME=/root USER=root LOGNAME=root XDG_RUNTIME_DIR=/run/user/0 \
+        PATH=/usr/sbin:/usr/bin:/sbin:/bin "$BIN" service doctor 2>&1 </dev/null) || rc=$?
+    printf 'root# freenet service doctor\n%s\n(exit %s)\n' "$out" "$rc"
+    doctored "in a root login"
+    loginctl disable-linger root
+
+    # Without root it must not set up a second service for the user instead.
+    old=$(pids)
+    rc=0
+    out=$(as_user "$BIN" service doctor 2>&1 </dev/null) || rc=$?
+    printf '$ freenet service doctor\n%s\n(exit %s)\n' "$out" "$rc"
+    [ "$rc" -ne 0 ] || fail "service doctor without root claims success"
+    grep -qF "sudo $BIN service doctor --system" <<<"$out" || fail "service doctor does not say that it needs root"
+    [ ! -e "$E2E_HOME/.config/systemd/user/freenet.service" ] || fail "service doctor installed a user service"
+    [ "$(pids)" = "$old" ] || fail "service doctor without root disturbed the node"
+
+    # Downloads a release and puts it in place of the binary under test, which
+    # refreshes the unit after that.
+    make_stale
+    cli_ok update --force
+    must_be_refreshed "update"
+    rm "$root_unit" /root/unit.expected
+    put_binary_under_test
+    cli_ok service restart
+    must_serve "after service doctor and update"
+fi
+
 if [ "$MODE" = user ]; then
     log "disable, restart while disabled, enable"
     parked_lines() { cat "$LOGS"/*.log 2>/dev/null | grep -cF 'daemon is DISABLED' || true; }

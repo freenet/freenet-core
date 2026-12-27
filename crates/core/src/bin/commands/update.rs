@@ -2791,9 +2791,9 @@ fn verify_binary(binary_path: &Path, expected_version: Option<&Version>) -> Resu
 }
 
 /// Check if the on-disk systemd unit has drifted from the current
-/// template and rewrite it if so. Locates the user unit first, then the
-/// system unit, and delegates the staleness decision to
-/// `update_service_file` (equality-based since #4287).
+/// template and rewrite it if so. [`refreshes_system_unit`] picks the unit;
+/// `update_service_file_with_euid` decides whether it is stale
+/// (equality-based since #4287).
 #[cfg(target_os = "linux")]
 fn ensure_service_file_updated(binary_path: &Path, quiet: bool) -> Result<()> {
     // SAFETY: `geteuid(2)` is always safe and touches no memory.
@@ -2824,37 +2824,48 @@ fn ensure_service_file_updated_at(
 ) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
 
-    // Try user service first, unless running as root with a preserved non-root
-    // HOME (e.g. `sudo -E freenet update`) where we must not modify another
-    // user's unit file as root.
-    if let Some(service_path) = user_service_path {
-        if let Ok(meta) = fs::symlink_metadata(service_path) {
-            if meta.file_type().is_file() && (euid != 0 || meta.uid() == 0) {
-                return update_service_file_with_euid(
-                    binary_path,
-                    service_path,
-                    false,
-                    quiet,
-                    euid,
-                );
-            }
-        }
-    }
+    let regular_file = |path: &Path| {
+        fs::symlink_metadata(path)
+            .ok()
+            .filter(|meta| meta.file_type().is_file())
+    };
+    let user_unit_owner = user_service_path
+        .and_then(regular_file)
+        .map(|meta| meta.uid());
+    let has_system_unit = regular_file(system_service_path).is_some();
 
-    // Try system service
-    if let Ok(meta) = fs::symlink_metadata(system_service_path) {
-        if meta.file_type().is_file() {
-            return update_service_file_with_euid(
-                binary_path,
-                system_service_path,
-                true,
-                quiet,
-                euid,
-            );
+    match (
+        refreshes_system_unit(euid, user_unit_owner, has_system_unit),
+        user_service_path,
+    ) {
+        (Some(true), _) => {
+            update_service_file_with_euid(binary_path, system_service_path, true, quiet, euid)
         }
+        (Some(false), Some(path)) => {
+            update_service_file_with_euid(binary_path, path, false, quiet, euid)
+        }
+        (Some(false), None) | (None, _) => Ok(()),
     }
+}
 
-    Ok(())
+/// Whether to refresh the system-wide unit (`Some(true)`), the one in the
+/// caller's home (`Some(false)`) or none. As in `service::linux`'s
+/// `system_mode_from`, a user's own unit comes first, but for root the
+/// system-wide one does: `sudo freenet service install` without `--system`
+/// fails and leaves a unit in root's home. Root never touches another user's
+/// unit, which it finds with a preserved HOME (`sudo -E freenet update`).
+#[cfg(target_os = "linux")]
+fn refreshes_system_unit(
+    euid: u32,
+    user_unit_owner: Option<u32>,
+    has_system_unit: bool,
+) -> Option<bool> {
+    match user_unit_owner {
+        Some(_) if euid != 0 => Some(false),
+        _ if has_system_unit => Some(true),
+        Some(0) => Some(false),
+        Some(_) | None => None,
+    }
 }
 
 /// Build the systemd unit text that `freenet` would write *right now*
@@ -5549,6 +5560,31 @@ done
             fs::metadata(&sudo_sys_unit).unwrap().permissions().mode() & 0o777,
             super::super::service::SYSTEM_UNIT_FILE_MODE
         );
+    }
+
+    /// Regression: as root, a unit that a failed `sudo freenet service install`
+    /// left in root's home was refreshed instead of the system-wide one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_refreshes_the_system_wide_unit_before_its_own() {
+        // (euid, owner of the unit in HOME, system-wide unit, expected)
+        for (euid, owner, system, expected) in [
+            (0, Some(0), true, Some(true)),
+            (0, Some(0), false, Some(false)),
+            (0, Some(1000), true, Some(true)),
+            (0, Some(1000), false, None),
+            (0, None, true, Some(true)),
+            (1000, Some(1000), true, Some(false)),
+            (1000, Some(1000), false, Some(false)),
+            (1000, None, true, Some(true)),
+            (1000, None, false, None),
+        ] {
+            assert_eq!(
+                refreshes_system_unit(euid, owner, system),
+                expected,
+                "euid {euid}, unit in HOME owned by {owner:?}, system-wide unit: {system}"
+            );
+        }
     }
 
     // Synthesize an ExitStatus with a specific numeric code. Uses the
