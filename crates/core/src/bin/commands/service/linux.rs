@@ -2596,8 +2596,8 @@ pub(crate) fn resolve_and_remove_service(
 /// Refuse an uninstall run with sudo or doas that would miss the Freenet of the
 /// user who ran it. Root's systemd and home directory know nothing of it, so the
 /// command would find nothing to do, delete the program and report success while
-/// the node keeps running. For a root shell that names no such user, see
-/// [`refuse_another_users_home`].
+/// the node keeps running. A root shell that names no such user is not covered,
+/// except with that user's `HOME`: see [`refuse_another_users_home`].
 #[cfg(target_os = "linux")]
 fn refuse_to_miss_sudo_user(system: bool, keep_data: bool, deletes_program: bool) -> Result<()> {
     if !is_root() {
@@ -2663,15 +2663,21 @@ fn refuse_another_users_home(system: bool, keep_data: bool, deletes_program: boo
         return Ok(());
     }
     match home_of_another_user() {
-        Some((home, owner)) => refuse_another_users_service(&home, owner, Path::new("/run")),
+        Some((home, owners)) => refuse_another_users_service(&home, &owners, Path::new("/run")),
         None => Ok(()),
     }
 }
 
 #[cfg(target_os = "linux")]
-fn refuse_another_users_service(home: &Path, owner: u32, run_dir: &Path) -> Result<()> {
+fn refuse_another_users_service(home: &Path, owners: &[u32], run_dir: &Path) -> Result<()> {
     let unit = user_unit(home);
-    if unit.exists() && systemd_may_run(run_dir, false, owner) {
+    if !unit.exists() {
+        return Ok(());
+    }
+    if let Some(owner) = owners
+        .iter()
+        .find(|owner| systemd_may_run(run_dir, false, **owner))
+    {
         anyhow::bail!(
             "HOME is {}, and the Freenet service there ({}) belongs to the user with ID {owner}. \
              Root cannot stop it from here. Nothing was removed.\n\
@@ -2684,32 +2690,33 @@ fn refuse_another_users_service(home: &Path, owner: u32, run_dir: &Path) -> Resu
     Ok(())
 }
 
-/// If root runs this with another user's `HOME`: that home and the user's ID.
+/// If root runs this with another user's `HOME`: that home and its [`other_owners`].
 #[cfg(target_os = "linux")]
-fn home_of_another_user() -> Option<(std::path::PathBuf, u32)> {
+fn home_of_another_user() -> Option<(std::path::PathBuf, Vec<u32>)> {
     if !is_root() {
         return None;
     }
     let home = dirs::home_dir()?;
     let roots_home = query_passwd("root").map(|(_, _, home)| home);
-    let owner = other_owner(&home, &user_unit(&home), roots_home.as_deref())?;
-    Some((home, owner))
+    let owners = other_owners(&home, &user_unit(&home), roots_home.as_deref());
+    (!owners.is_empty()).then_some((home, owners))
 }
 
-/// The user other than root who owns `home` or, if root owns that, the `unit`
-/// in it. `None` for root's own home, whoever owns it.
+/// The users other than root who own `home` or the `unit` in it: normally the
+/// same one twice. None for root's own home, whoever owns it.
 #[cfg(target_os = "linux")]
-fn other_owner(home: &Path, unit: &Path, roots_home: Option<&Path>) -> Option<u32> {
+fn other_owners(home: &Path, unit: &Path, roots_home: Option<&Path>) -> Vec<u32> {
     use std::os::unix::fs::MetadataExt;
 
     if roots_home == Some(home) {
-        return None;
+        return Vec::new();
     }
     [std::fs::metadata(home), std::fs::symlink_metadata(unit)]
         .into_iter()
         .flatten()
         .map(|metadata| metadata.uid())
-        .find(|uid| *uid != 0)
+        .filter(|uid| *uid != 0)
+        .collect()
 }
 
 /// What an uninstall run with sudo would leave behind without saying so.
@@ -2928,7 +2935,7 @@ mod tests {
         LingerAction, Missed, SudoUninstall, UninstallTarget, cannot_stop_message,
         generate_system_service_file, generate_system_service_file_with_memory_max,
         generate_user_service_file, generate_user_service_file_with_memory_max, linger_action,
-        lookup_node_account, other_owner, parse_mem_total_bytes, parse_unit_user,
+        lookup_node_account, other_owners, parse_mem_total_bytes, parse_unit_user,
         refuse_another_users_service, remove_systemd_service, resolve_and_remove_service_with,
         resolve_system_service_username, split_show_environment, system_node_from_run_script,
         system_node_from_show, unit_memory_max,
@@ -3115,39 +3122,43 @@ mod tests {
         std::fs::create_dir_all(run.path().join("user/1000/systemd")).unwrap();
 
         let alice = home_with(&[USER_UNIT, USER_DATA]);
-        let err = refuse_another_users_service(alice.path(), 1000, run.path())
+        let err = refuse_another_users_service(alice.path(), &[1000, 1000], run.path())
             .expect_err("a service that may run must be refused")
             .to_string();
         assert!(err.contains("ID 1000"), "{err}");
         assert!(err.contains("Nothing was removed"), "{err}");
+        // The home belongs to someone else than the unit.
+        let err = refuse_another_users_service(alice.path(), &[1001, 1000], run.path())
+            .expect_err("either owner's systemd may run it")
+            .to_string();
+        assert!(err.contains("ID 1000"), "{err}");
 
         // Their systemd is not running, so neither is the service.
-        assert!(refuse_another_users_service(alice.path(), 1001, run.path()).is_ok());
+        assert!(refuse_another_users_service(alice.path(), &[1001], run.path()).is_ok());
         let no_service = home_with(&[USER_DATA]);
-        assert!(refuse_another_users_service(no_service.path(), 1000, run.path()).is_ok());
+        assert!(refuse_another_users_service(no_service.path(), &[1000], run.path()).is_ok());
     }
 
     #[test]
-    fn other_owner_tells_another_users_home_from_roots() {
+    fn other_owners_tells_another_users_home_from_roots() {
         let home = home_with(&[USER_UNIT]);
         let unit = home.path().join(USER_UNIT);
         // SAFETY: `geteuid(2)` is always safe and touches no memory.
         let mut user = unsafe { libc::geteuid() };
         if user == 0 {
-            assert_eq!(other_owner(home.path(), &unit, None), None);
+            assert!(other_owners(home.path(), &unit, None).is_empty());
             user = 12345;
             for path in [home.path(), &unit] {
                 std::os::unix::fs::chown(path, Some(user), None).unwrap();
             }
         }
         let root = Some(Path::new("/root"));
-        assert_eq!(other_owner(home.path(), &unit, root), Some(user));
-        assert_eq!(other_owner(home.path(), &unit, None), Some(user));
+        assert_eq!(other_owners(home.path(), &unit, root), [user, user]);
+        assert_eq!(other_owners(home.path(), &unit, None), [user, user]);
         // Root owns `/`, but not the unit.
-        assert_eq!(other_owner(Path::new("/"), &unit, root), Some(user));
-        assert_eq!(
-            other_owner(home.path(), &unit, Some(home.path())),
-            None,
+        assert_eq!(other_owners(Path::new("/"), &unit, root), [user]);
+        assert!(
+            other_owners(home.path(), &unit, Some(home.path())).is_empty(),
             "root's own home"
         );
     }

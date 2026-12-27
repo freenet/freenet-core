@@ -162,15 +162,16 @@ warn_openrc_service() {
 # Where each logged-in user's systemd keeps its files.
 RUN_USER_DIR=/run/user
 
-# Print the ID of the user whose service unit $1 under $HOME is: ours, or, if root
-# runs this with another user's HOME (su -m, a sudo that keeps it), theirs.
-home_uid() {
-    hu_uid=$(id -u)
-    if [ "$hu_uid" -eq 0 ]; then
-        hu_uid=$(stat -c %u "${HOME}/." 2>/dev/null || echo 0)
-        if [ "$hu_uid" -eq 0 ]; then hu_uid=$(stat -c %u "$1" 2>/dev/null || echo 0); fi
-    fi
-    echo "$hu_uid"
+# Root's home directory.
+ROOT_HOME=~root
+
+# If root runs this with another user's HOME (su -m, a sudo that keeps it), print
+# the IDs of the users other than root who own it or the service unit $1 in it.
+other_users() {
+    if [ "$(id -u)" -ne 0 ] || [ "${HOME%/}" = "$ROOT_HOME" ]; then return 0; fi
+    for ou_uid in $(stat -c %u "${HOME}/." 2>/dev/null) $(stat -c %u "$1" 2>/dev/null); do
+        if [ "$ou_uid" -ne 0 ]; then echo "$ou_uid"; fi
+    done
 }
 
 # True if the systemd of the user with ID $1 may be running. Without it their
@@ -184,15 +185,17 @@ user_systemd_may_run() {
 # the service may still be running: Freenet's files must not be deleted under it.
 stop_user_service() {
     UNIT="${HOME}/.config/systemd/user/freenet.service"
-    unit_uid=$(home_uid "$UNIT")
-    if [ "$unit_uid" -ne "$(id -u)" ]; then
+    others=$(other_users "$UNIT")
+    if [ -n "$others" ]; then
         # `systemctl --user` would reach root's own service instead.
         [ -f "$UNIT" ] || return 0
-        if user_systemd_may_run "$unit_uid"; then
-            error "The Freenet service in ${HOME} belongs to the user with ID ${unit_uid}.
+        for other in $others; do
+            if user_systemd_may_run "$other"; then
+                error "HOME is ${HOME}, and the Freenet service there belongs to the user with ID ${other}.
        Root cannot stop it from here. Nothing was removed.
        Run this again as that user, without sudo."
-        fi
+            fi
+        done
         rm -f "$UNIT"
         removed_service="user systemd"
         info "Removed ${UNIT}"
@@ -204,6 +207,7 @@ stop_user_service() {
         return 0
     fi
     info "Stopping user systemd service..."
+    unit_uid=$(id -u)
     # This also succeeds for a service that is not running.
     stop_status=0
     stop_output=$(systemctl --user stop freenet.service 2>&1) || stop_status=$?

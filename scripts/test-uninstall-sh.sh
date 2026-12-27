@@ -179,7 +179,7 @@ stop_case "successful stop: the unit goes" 0 yes removed
 # `id` is a stub, so the owner of $home is "another user" to the script.
 other_home_case() {
     # $1: name, $2: does the user have a unit file (yes/no), $3: is their systemd
-    # running (yes/no), $4: must the script refuse or go on
+    # running (yes/no), $4: must the script refuse, go on, or treat $home as root's
     case_fails=0
     home=$(mktemp -d)
     unit="$home/.config/systemd/user/freenet.service"
@@ -194,9 +194,12 @@ other_home_case() {
     chmod +x "$home/stubs/systemctl" "$home/stubs/id"
     # shellcheck disable=SC2016  # expanded by the inner shell
     PATH="$home/stubs:$PATH" HOME="$home" FREENET_UNINSTALL_SH_LIB=1 \
-        sh -c '. "$1"; RUN_USER_DIR="$2"; stop_user_service; echo "went on"' _ "$UNINSTALL" "$home/run" >"$home/out.log" 2>&1
+        sh -c '. "$1"; RUN_USER_DIR="$2"; ROOT_HOME="$3"; stop_user_service; echo "went on"' _ "$UNINSTALL" "$home/run" \
+        "$(if [ "$4" = "root's" ]; then echo "$home"; else echo /root; fi)" >"$home/out.log" 2>&1
     st=$?
-    if [ -e "$home/systemctl.log" ]; then
+    if [ "$4" = "root's" ]; then
+        grep -qx -- "--user stop freenet.service" "$home/systemctl.log" || fail "$1" "did not stop root's service"
+    elif [ -e "$home/systemctl.log" ]; then
         fail "$1" "touched root's own service: $(cat "$home/systemctl.log")"
     fi
     if [ "$4" = refuse ]; then
@@ -217,6 +220,7 @@ if [ "$(uname -s)" = Linux ]; then
     other_home_case "root with another user's HOME: refuses" yes yes refuse
     other_home_case "root with another user's HOME, their systemd is not running: only the unit goes" yes no "go on"
     other_home_case "root with another user's HOME, no service there: root's is left alone" no yes "go on"
+    other_home_case "root's own home owned by another user: root's service is stopped" yes yes "root's"
 fi
 if grep -q '^    stop_user_service$' "$UNINSTALL"; then
     pass "main flow: stop_user_service"

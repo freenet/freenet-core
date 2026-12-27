@@ -284,6 +284,7 @@ if [ "$MODE" = user ]; then
     as_root /root systemctl --user daemon-reload
     as_root /root systemctl --user start freenet || fail "root's own service did not start"
     root_pid=$(root_service_pid)
+    [ "$root_pid" -gt 0 ] || fail "root's own service does not run"
     # $1: what ran; its output is in $out, its exit status in $rc.
     must_refuse_home() {
         printf '# %s\n%s\n(exit %s)\n' "$1" "$out" "$rc"
@@ -301,9 +302,12 @@ if [ "$MODE" = user ]; then
     rc=0
     out=$(as_root "$E2E_HOME" FREENET_ALLOW_ROOT=1 sh -s -- --purge --yes <"$SCRIPT_DIR/uninstall.sh" 2>&1) || rc=$?
     must_refuse_home "uninstall.sh --purge"
-    as_root /root systemctl --user stop freenet
-    rm "$root_unit"
-    as_root /root systemctl --user daemon-reload
+    # Or the files, if the unit belongs to someone else than the home directory.
+    chown nobody "$E2E_HOME"
+    rc=0
+    out=$(as_root "$E2E_HOME" "$BIN" uninstall --purge 2>&1 </dev/null) || rc=$?
+    chown "$E2E_USER" "$E2E_HOME"
+    must_refuse_home "freenet uninstall --purge, in a home that nobody owns,"
     ok "as root with the user's HOME, neither service is touched"
 fi
 
@@ -390,6 +394,12 @@ if [ "$MODE" = user ]; then
     loginctl disable-linger "$E2E_USER"
     systemctl stop "user@$(id -u "$E2E_USER").service"
     wait_for 30 test ! -e "/run/user/$(id -u "$E2E_USER")" || fail "the user's systemd did not stop"
+    # Root can do it too then, and must leave its own service alone.
+    cp -p "$UNIT" /tmp/unit
+    as_root "$E2E_HOME" "$BIN" service uninstall --keep-data </dev/null || fail "root cannot uninstall a service that cannot run"
+    [ ! -e "$UNIT" ] || fail "service uninstall as root left $UNIT"
+    [ "$(root_service_pid)" = "$root_pid" ] || fail "service uninstall as root stopped root's own service"
+    cp -p /tmp/unit "$UNIT"
     cli_ok service uninstall --purge
     must_be_gone "after service uninstall without the user's systemd"
     [ ! -e "$UNIT" ] || fail "service uninstall left $UNIT"
