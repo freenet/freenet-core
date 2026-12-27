@@ -59,8 +59,12 @@ LOG_DIR="${LOG_DIR:-/data/logs}"
 # Read by healthcheck.sh: which process is ours, and whether an update is in
 # flight. Without the pid the healthcheck cannot tell our node from any other
 # process answering on the API port, which matters under `network_mode: host`.
-PID_FILE="${FREENET_PID_FILE:-/data/node.pid}"
-UPDATING_FILE="${FREENET_UPDATING_FILE:-/data/updating}"
+#
+# In the home directory because this script makes sure the node's user owns it.
+# The root of the volume often belongs to root (a new Kubernetes block volume,
+# for one), and is left alone below, so these could not be written there.
+PID_FILE="${FREENET_PID_FILE:-${FREENET_HOME_DIR:-/data/home}/node.pid}"
+UPDATING_FILE="${FREENET_UPDATING_FILE:-${FREENET_HOME_DIR:-/data/home}/updating}"
 IMAGE_BIN="${FREENET_IMAGE_BIN:-/usr/local/lib/freenet/freenet}"
 RUN_BIN="${BIN_DIR}/freenet"
 
@@ -387,6 +391,10 @@ BANNER
 node_pid=''
 stopping=0
 
+# A container killed mid-update leaves its marker on the volume, and the
+# healthcheck passes for as long as the marker exists.
+rm -f "$UPDATING_FILE" 2>/dev/null || true
+
 # The node drains in-flight operations on SIGTERM (shutdown_drain_secs, 30s by
 # default). This shell is PID 1, so without forwarding the signal the node would
 # never see the stop and would be SIGKILLed when the grace period expired,
@@ -430,7 +438,9 @@ while :; do
         --data-dir "$DATA_DIR" \
         $auto_update_args "$@" &
     node_pid=$!
-    echo "$node_pid" > "$PID_FILE" 2>/dev/null || true
+    if ! { echo "$node_pid" > "$PID_FILE"; } 2>/dev/null; then
+        log "WARNING: cannot write ${PID_FILE}; the healthcheck will report this node as down"
+    fi
     # A stop signal arriving between the `&` above and this assignment would
     # have seen an empty node_pid and signalled nothing, leaving the node to be
     # SIGKILLed with no drain. Narrow, but free to close.

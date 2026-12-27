@@ -34,6 +34,12 @@ Pick the narrowest option that fits.
 | A reverse proxy on **another** machine | `--ws-api-address ::` **and** `--allowed-host your.domain` |
 | A forwarder on **this** machine that keeps the client's `Host` (`ssh -g -L`, socat) | `--allowed-host <LAN IP>:<forwarded port>`, the exact `Host` clients send, since a loopback bind does not allow the machine's LAN IP by default |
 
+Every option that lets clients in without a proxy or forwarder on this machine
+comes with the limits described in
+[What does not work beyond loopback](#what-does-not-work-beyond-loopback). When
+you can, tunnel to loopback instead: `ssh -L 7509:127.0.0.1:7509 <node>`, or
+`kubectl port-forward` for a node in Kubernetes.
+
 `--allowed-source-cidrs` widens the bind on its own, in network mode. It is
 inert on a loopback socket — a non-private source can never reach `::1` — so
 setting it can only have been meant as "serve non-local clients". Note what it
@@ -54,6 +60,40 @@ accepted only when its `Origin` matches the `Host` the node sees, so a proxy
 that rewrites `Host` to `127.0.0.1:7509` gets every browser connection
 refused. The node also refuses to serve web app and dashboard pages for a
 `Host` it does not recognise.
+
+`--allowed-host` must match what the browser sends, including the port when the
+address has one other than 443 or 80. Repeat the flag for several hosts;
+`FREENET_ALLOWED_HOST` holds one.
+
+**A login on the proxy stops web apps from loading.** The browser runs an app in
+a sandboxed frame and fetches its scripts without the page's credentials, so a
+proxy that demands HTTP basic auth or a session cookie refuses them, and only the
+dashboard works. (With basic auth even that needs the proxy to drop the
+`Authorization` header, which the node otherwise rejects as malformed; in Caddy,
+`header_up -Authorization`.) To limit who reaches the proxy, do it below HTTP, for
+example with a VPN or a firewall rule.
+
+## What does not work beyond loopback
+
+On a node that is not in hosted mode, a client whose connection does not arrive
+over loopback can load pages and can read and change contracts, but:
+
+- **Delegates get no app identity.** The node does not tell a delegate which app
+  is calling, so a delegate that keeps data per app refuses or finds nothing.
+  River lets you create a room and then cannot load it in a new browser session.
+- **Permission prompts** cannot be shown or answered.
+- **Native app approvals** (see [Native app grants](#native-app-grants)), and the
+  same approvals for browser extensions, are refused.
+- **Delegate removal** is refused.
+- **Some dashboard actions** are refused: importing data, and changing the
+  bandwidth limit or the telemetry setting.
+
+This is deliberate. The API has no login, so a remote caller could claim to be
+any app. It applies to private and pod network addresses too, and no flag turns
+it off. What counts is the address the node sees: a tunnel or proxy that ends on
+the node's own machine connects over loopback and avoids the limits. App
+approvals are stricter, and are also refused when a request carries a proxy's
+forwarding headers or a `Host` that is not loopback.
 
 ## Keep the flag in the invocation
 
@@ -103,7 +143,9 @@ Three messages, all after the logger is up:
   hosted mode does not expect). Fires
   for a non-loopback bind, and for `--allowed-host` on a loopback bind with
   hosted mode off — a proxy terminates the connection itself, so every visitor
-  arrives looking local and the source-IP filters cannot tell them apart.
+  arrives looking local and the source-IP filters cannot tell them apart. For a
+  non-loopback bind with hosted mode off it also names
+  [what does not work](#what-does-not-work-beyond-loopback).
 
 ## Rolling back
 

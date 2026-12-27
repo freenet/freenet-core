@@ -65,6 +65,8 @@ export FREENET_FAKE_STATE="$STATE"
 #   --version        prints the version baked into this file
 #   network ...      appends to $STATE/network.log, exits with the next status
 #                    from $STATE/exit-codes (one per line), defaulting to 0
+#                    the sleep-* ones add "ready" once they can handle TERM; a
+#                    test that signals sooner kills the node before it can
 #   update --quiet   appends to $STATE/update.log along with the exit status the
 #                    supervisor forwarded, then rewrites its own file with the
 #                    version in $STATE/update-to, mimicking a self-update
@@ -101,6 +103,7 @@ case "${1:-}" in
             # Stops on TERM but reports failure, modelling a node killed
             # mid-drain or erroring during shutdown.
             trap 'echo terminated >> "$state/network.log"; exit 7' TERM
+            echo ready >> "$state/network.log"
             i=0
             while [ "$i" -lt 200 ]; do
                 sleep 0.1 &
@@ -114,6 +117,7 @@ case "${1:-}" in
             # waiting as soon as the signal arrives can be told apart from one
             # that waits for the child to actually finish.
             trap 'sleep 2; echo drained >> "$state/network.log"; exit 0' TERM
+            echo ready >> "$state/network.log"
             i=0
             while [ "$i" -lt 200 ]; do
                 sleep 0.1 &
@@ -126,6 +130,7 @@ case "${1:-}" in
             # Used by the signal test: run until told to stop, and record that
             # the TERM actually arrived rather than the process being killed.
             trap 'echo terminated >> "$state/network.log"; exit 0' TERM
+            echo ready >> "$state/network.log"
             i=0
             while [ "$i" -lt 200 ]; do
                 sleep 0.1 &
@@ -681,7 +686,7 @@ supervisor_pid=$!
 # Wait for the fake node to actually be running before signalling.
 waited=0
 while [ "$waited" -lt 100 ]; do
-    if [ -s "$STATE/network.log" ]; then
+    if grep -q '^ready$' "$STATE/network.log"; then
         break
     fi
     sleep 0.1
@@ -728,7 +733,7 @@ supervisor_fail_pid=$!
 
 waited=0
 while [ "$waited" -lt 100 ]; do
-    if [ -s "$STATE/network.log" ]; then
+    if grep -q '^ready$' "$STATE/network.log"; then
         break
     fi
     sleep 0.1
@@ -824,7 +829,7 @@ drain_pid=$!
 
 waited=0
 while [ "$waited" -lt 150 ]; do
-    if [ -s "$STATE/network.log" ]; then
+    if grep -q '^ready$' "$STATE/network.log"; then
         break
     fi
     sleep 0.1
@@ -909,6 +914,120 @@ check "a failed update attempt does not kill the supervisor" \
     0 "$(run_entrypoint)"
 check "the node is restarted after a failed update attempt" \
     2 "$(grep -c '^network ' "$STATE/network.log")"
+
+# ---------------------------------------------------------------------------
+# A node that is alive but no longer answers must fail the healthcheck promptly.
+# Under Kubernetes a probe's timeout does not end the check: containerd waits for
+# the curl it left running, so an unbounded curl delayed each failure by about two
+# minutes and a frozen node was not restarted.
+#
+# The listener accepts connections (the kernel's backlog does) and never replies.
+# ---------------------------------------------------------------------------
+python3 -c '
+import os, socket, sys, time
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen(8)
+with open(sys.argv[1] + ".tmp", "w") as f:
+    f.write(str(s.getsockname()[1]))
+os.rename(sys.argv[1] + ".tmp", sys.argv[1])
+time.sleep(60)
+' "$WORK/silent-port" &
+silent_pid=$!
+i=0
+while [ ! -f "$WORK/silent-port" ] && [ "$i" -lt 100 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+echo "$silent_pid" > "$WORK/silent.pid"
+status=0
+FREENET_PID_FILE="$WORK/silent.pid" \
+FREENET_UPDATING_FILE="$WORK/no-update" \
+WS_API_PORT="$(cat "$WORK/silent-port")" \
+    timeout 20 sh "$HERE/healthcheck.sh" > "$WORK/healthcheck.log" 2>&1 || status=$?
+kill "$silent_pid" 2>/dev/null || true
+wait "$silent_pid" 2>/dev/null || true
+# 124 would be `timeout` giving up on a healthcheck that hung.
+check "the healthcheck fails by itself when the node does not answer" 1 "$status"
+check "the healthcheck says the API is not answering" \
+    1 "$(grep -c 'client API is not answering' "$WORK/healthcheck.log")"
+
+# ---------------------------------------------------------------------------
+# Where the healthcheck's state files live when nothing overrides them. A
+# Kubernetes volume's root usually belongs to root, and the entrypoint takes over
+# only the directories inside it, so files kept in the root could not be written
+# and a healthy node was reported dead. They belong in a directory the entrypoint
+# owns, and the healthcheck has to look in the same place.
+#
+# The leftover marker stands for a container killed in the middle of an update.
+# The volume keeps the file, and the healthcheck passes for as long as it exists.
+# ---------------------------------------------------------------------------
+fresh_run
+printf 'sleep\n' > "$STATE/exit-codes"
+mkdir -p "$WORK/home"
+rm -f "$WORK/home/node.pid"
+: > "$WORK/home/updating"
+env -u FREENET_PID_FILE -u FREENET_UPDATING_FILE \
+    FREENET_CONFIG_DIR="$WORK/config" \
+    FREENET_DATA_DIR="$WORK/data" \
+    FREENET_BIN_DIR="$WORK/volume" \
+    LOG_DIR="$WORK/logs" \
+    FREENET_HOME_DIR="$WORK/home" \
+    FREENET_IMAGE_BIN="$WORK/image/freenet" \
+    "$ENTRYPOINT" >> "$WORK/entrypoint.log" 2>&1 &
+supervisor_pid=$!
+waited=0
+while [ "$waited" -lt 100 ]; do
+    if grep -q '^ready$' "$STATE/network.log" && [ -s "$WORK/home/node.pid" ]; then
+        break
+    fi
+    sleep 0.1
+    waited=$((waited + 1))
+done
+check "the node pid is recorded in a directory the entrypoint owns" \
+    "yes" "$([ -s "$WORK/home/node.pid" ] && echo yes || echo no)"
+check "an update marker left by a killed container is cleared at startup" \
+    "no" "$([ -e "$WORK/home/updating" ] && echo yes || echo no)"
+# Port 1 has no listener, so a healthcheck that finds the live pid gets as far as
+# the API probe and says so.
+env -u FREENET_PID_FILE -u FREENET_UPDATING_FILE \
+    FREENET_HOME_DIR="$WORK/home" WS_API_PORT=1 \
+    sh "$HERE/healthcheck.sh" > "$WORK/healthcheck.log" 2>&1 || true
+check "the healthcheck finds the pid the entrypoint recorded" \
+    1 "$(grep -c 'client API is not answering' "$WORK/healthcheck.log")"
+kill -TERM "$supervisor_pid" 2>/dev/null || true
+wait "$supervisor_pid" 2>/dev/null || true
+
+# Without a pid file the healthcheck fails for good while the node runs, so the
+# log has to say why.
+fresh_run
+: > "$WORK/entrypoint.log"
+timeout 30 env -u FREENET_UPDATING_FILE \
+    FREENET_CONFIG_DIR="$WORK/config" \
+    FREENET_DATA_DIR="$WORK/data" \
+    FREENET_BIN_DIR="$WORK/volume" \
+    LOG_DIR="$WORK/logs" \
+    FREENET_HOME_DIR="$WORK/home" \
+    FREENET_PID_FILE="$WORK/no-such-dir/node.pid" \
+    FREENET_IMAGE_BIN="$WORK/image/freenet" \
+    "$ENTRYPOINT" >> "$WORK/entrypoint.log" 2>&1 || true
+check "a pid file that cannot be written is reported" \
+    1 "$(grep -c 'WARNING: cannot write .*/no-such-dir/node.pid' "$WORK/entrypoint.log")"
+
+# ---------------------------------------------------------------------------
+# The healthcheck must give up on its own before Docker or Kubernetes does, and
+# the example manifest must run the healthcheck the image installs.
+# ---------------------------------------------------------------------------
+curl_limit="$(sed -n 's/.*--max-time \([0-9][0-9]*\).*/\1/p' "$HERE/healthcheck.sh")"
+probe_limit="$({
+    sed -n 's/^ *timeoutSeconds: *\([0-9][0-9]*\)$/\1/p' "$HERE/kubernetes.yaml"
+    sed -n 's/^HEALTHCHECK .*--timeout=\([0-9][0-9]*\)s.*/\1/p' "$HERE/Dockerfile"
+} | sort -n | head -n 1)"
+check "the healthcheck's curl limit is below every probe timeout" \
+    "yes" "$([ "${curl_limit:-999}" -lt "${probe_limit:-0}" ] && echo yes || echo no)"
+installed="$(sed -n 's/^COPY healthcheck.sh //p' "$HERE/Dockerfile")"
+check "both probes in kubernetes.yaml run the installed healthcheck" \
+    2 "$(grep -cF "command: [\"${installed}\"]" "$HERE/kubernetes.yaml")"
 
 printf '\n%s checks, %s failures\n' "$checks" "$failures"
 [ "$failures" -eq 0 ]

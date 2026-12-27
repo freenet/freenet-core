@@ -1,0 +1,65 @@
+# A Freenet peer in Kubernetes. See "Kubernetes" in README.md.
+#
+#   kubectl apply -f kubernetes.yaml
+#   kubectl port-forward statefulset/freenet-node 7509:7509
+#
+# There is deliberately no Service for the client API (TCP 7509). It listens on
+# the pod's loopback only, is fully privileged and has no login. `kubectl
+# port-forward` reaches it there, and only for people your cluster allows to
+# forward ports to this pod.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: freenet-node
+spec:
+  # Required by the API, but no such Service is needed for one peer.
+  serviceName: freenet-node
+  # One pod is one peer, with its own identity and volume.
+  replicas: 1
+  selector:
+    matchLabels:
+      app: freenet-node
+  template:
+    metadata:
+      labels:
+        app: freenet-node
+    spec:
+      # The node drains in-flight operations for up to 30s on SIGTERM.
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: freenet-node
+          image: ghcr.io/freenet/freenet-core:latest
+          ports:
+            - name: transport
+              containerPort: 31337
+              protocol: UDP
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          # Exec probes, because an httpGet or tcpSocket probe connects to the
+          # pod's IP address, where the client API does not listen. Kubernetes
+          # ignores the image's own HEALTHCHECK.
+          #
+          # A node that keeps crashing also fails the liveness probe, while the
+          # container waits to restart it. Kubernetes then restarts the
+          # container, with its own growing delay.
+          startupProbe:
+            exec:
+              command: ["/usr/local/bin/freenet-healthcheck"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 36
+          livenessProbe:
+            exec:
+              command: ["/usr/local/bin/freenet-healthcheck"]
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 10Gi
