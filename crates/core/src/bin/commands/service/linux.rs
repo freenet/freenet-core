@@ -2105,11 +2105,10 @@ WantedBy=multi-user.target
 }
 
 /// Stop, disable, and remove the Freenet service file. Does not purge data.
-/// Returns true if a service was found and removed.
+/// Returns true if a service was found and removed. Fails, with nothing
+/// removed, if the service may still be running.
 #[cfg(target_os = "linux")]
 fn stop_and_remove_service(system: bool) -> Result<bool> {
-    use std::fs;
-
     if let Some(layout) = runit_host() {
         return super::runit::remove(&layout);
     }
@@ -2127,22 +2126,96 @@ fn stop_and_remove_service(system: bool) -> Result<bool> {
             .join(".config/systemd/user/freenet.service")
     };
 
+    remove_systemd_service(&service_path, system_mode, Path::new("/run"), |args| {
+        systemctl(system_mode, args).ok()?.code()
+    })
+}
+
+/// Exit status of `systemctl stop` for a unit that systemd has not loaded.
+#[cfg(target_os = "linux")]
+const SYSTEMCTL_NOT_LOADED: i32 = 5;
+
+/// [`stop_and_remove_service`] on a systemd host. `systemctl` runs one command
+/// and returns its exit status, or `None` if it has none.
+#[cfg(target_os = "linux")]
+fn remove_systemd_service(
+    service_path: &Path,
+    system_mode: bool,
+    run_dir: &Path,
+    systemctl: impl Fn(&[&str]) -> Option<i32>,
+) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
     if !service_path.exists() {
         return Ok(false);
     }
 
-    // Stop the service if running (best-effort, may already be stopped)
-    let _stop = systemctl(system_mode, &["stop", "freenet"]);
+    // `systemctl stop` also succeeds for a service that is not running. If it
+    // fails, the node may still run, and nothing may be deleted under it.
+    let stop = systemctl(&["stop", "freenet"]);
+    if stop != Some(0) {
+        // SAFETY: `geteuid(2)` is always safe and touches no memory.
+        let euid = unsafe { libc::geteuid() };
+        // Whose systemd runs the service: not the caller's under a sudo that
+        // keeps HOME.
+        let owner = if euid == 0 {
+            std::fs::symlink_metadata(service_path)
+                .context("Failed to read the owner of the service file")?
+                .uid()
+        } else {
+            euid
+        };
+        // The right systemd answered that it runs no such service, for example
+        // because the unit file is broken or not where it looks.
+        let not_loaded = stop == Some(SYSTEMCTL_NOT_LOADED) && (system_mode || owner == euid);
+        if !not_loaded && systemd_may_run(run_dir, system_mode, owner) {
+            anyhow::bail!(cannot_stop_message(system_mode, owner, euid));
+        }
+    }
 
-    // Disable the service (best-effort, may already be disabled)
-    let _disable = systemctl(system_mode, &["disable", "freenet"]);
+    // Best effort: it may already be disabled.
+    systemctl(&["disable", "freenet"]);
 
-    fs::remove_file(&service_path).context("Failed to remove service file")?;
+    std::fs::remove_file(service_path).context("Failed to remove service file")?;
 
-    // Reload systemd (best-effort, failure is non-fatal during uninstall)
-    drop(systemctl(system_mode, &["daemon-reload"]));
+    // Best effort: not fatal during uninstall.
+    systemctl(&["daemon-reload"]);
 
     Ok(true)
+}
+
+/// Whether the systemd that would run the service may be up: the system's, or
+/// the one of user `owner`. Without it the service does not run either, and an
+/// uninstall must still work, for example in a container without user sessions.
+#[cfg(target_os = "linux")]
+fn systemd_may_run(run_dir: &Path, system_mode: bool, owner: u32) -> bool {
+    let dir = if system_mode {
+        run_dir.join("systemd/system")
+    } else {
+        run_dir.join(format!("user/{owner}/systemd"))
+    };
+    // An error means we may not look, so it may be there.
+    dir.try_exists().unwrap_or(true)
+}
+
+#[cfg(target_os = "linux")]
+fn cannot_stop_message(system_mode: bool, owner: u32, euid: u32) -> String {
+    let advice = if system_mode && euid != 0 {
+        "Stopping a system-wide service needs root. Run this command again with sudo.".to_string()
+    } else if system_mode {
+        "Stop it with `systemctl stop freenet`, then run this command again.".to_string()
+    } else if owner != euid {
+        format!(
+            "It belongs to the user with ID {owner}. Run this command as that user, without sudo."
+        )
+    } else {
+        format!(
+            "If systemctl could not connect to the bus (as after `su` or in cron), log in as \
+             this user, for example over SSH, and run this command again. Or first run:\n  \
+             export XDG_RUNTIME_DIR=/run/user/{owner}"
+        )
+    };
+    format!("Could not stop the Freenet service, so nothing was removed.\n{advice}")
 }
 
 /// Parse the `User=` directive from a systemd unit file, returning `None` if
@@ -2651,12 +2724,12 @@ mod tests {
     }
 
     use super::{
-        LingerAction, UninstallTarget, generate_system_service_file,
+        LingerAction, UninstallTarget, cannot_stop_message, generate_system_service_file,
         generate_system_service_file_with_memory_max, generate_user_service_file,
         generate_user_service_file_with_memory_max, linger_action, lookup_node_account,
-        parse_mem_total_bytes, parse_unit_user, resolve_and_remove_service_with,
-        resolve_system_service_username, split_show_environment, system_node_from_run_script,
-        system_node_from_show, unit_memory_max,
+        parse_mem_total_bytes, parse_unit_user, remove_systemd_service,
+        resolve_and_remove_service_with, resolve_system_service_username, split_show_environment,
+        system_node_from_run_script, system_node_from_show, unit_memory_max,
     };
     use std::path::{Path, PathBuf};
 
@@ -2747,6 +2820,91 @@ mod tests {
             }
         );
         assert_eq!(target.purge_home(), None);
+    }
+
+    /// Run `remove_systemd_service` on a unit file of this user. `systemd_up`:
+    /// whether the systemd that runs it is up. `stop`: exit status of `systemctl
+    /// stop`. Returns the result, whether the unit file is left, and the
+    /// systemctl commands that were run.
+    fn try_remove(
+        system_mode: bool,
+        systemd_up: bool,
+        stop: Option<i32>,
+    ) -> (anyhow::Result<bool>, bool, Vec<String>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let unit = tmp.path().join("freenet.service");
+        std::fs::write(&unit, "[Service]\n").unwrap();
+        // SAFETY: `geteuid(2)` is always safe and touches no memory.
+        let euid = unsafe { libc::geteuid() };
+        if systemd_up {
+            let dir = if system_mode {
+                "systemd/system".to_string()
+            } else {
+                format!("user/{euid}/systemd")
+            };
+            std::fs::create_dir_all(tmp.path().join(dir)).unwrap();
+        }
+        let commands = std::cell::RefCell::new(Vec::new());
+        let result = remove_systemd_service(&unit, system_mode, tmp.path(), |args| {
+            commands.borrow_mut().push(args.join(" "));
+            if args[0] == "stop" { stop } else { Some(0) }
+        });
+        (result, unit.exists(), commands.into_inner())
+    }
+
+    /// Regression: without a user session bus (`su`, cron) `systemctl --user
+    /// stop` fails. The uninstall ignored that, deleted the unit file and, with
+    /// `--purge`, the data of the node that still ran, and reported success.
+    #[test]
+    fn failed_stop_removes_nothing_while_systemd_runs() {
+        for system_mode in [false, true] {
+            // `None`: systemctl was killed, or could not be run.
+            for stop in [Some(1), None] {
+                let (result, unit_left, commands) = try_remove(system_mode, true, stop);
+                let err = result.expect_err("a service that was not stopped must be an error");
+                assert!(err.to_string().contains("nothing was removed"), "{err}");
+                assert!(unit_left);
+                assert_eq!(commands, ["stop freenet"], "it must stay enabled too");
+            }
+        }
+    }
+
+    #[test]
+    fn service_is_removed_once_stopped_or_when_its_systemd_is_not_running() {
+        for system_mode in [false, true] {
+            // Exit status 5: systemd is up and has no such service loaded.
+            for (systemd_up, stop) in [(true, 0), (true, 5), (false, 1)] {
+                let (result, unit_left, commands) = try_remove(system_mode, systemd_up, Some(stop));
+                assert!(result.unwrap());
+                assert!(!unit_left);
+                assert_eq!(
+                    commands,
+                    ["stop freenet", "disable freenet", "daemon-reload"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn removing_a_service_that_is_not_installed_runs_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("freenet.service");
+        let removed = remove_systemd_service(&missing, false, tmp.path(), |_| {
+            panic!("must not call systemctl")
+        });
+        assert!(!removed.unwrap());
+    }
+
+    #[test]
+    fn cannot_stop_message_says_what_to_do() {
+        let own = cannot_stop_message(false, 1000, 1000);
+        assert!(own.contains("log in as this user"), "{own}");
+        assert!(own.contains("XDG_RUNTIME_DIR=/run/user/1000"), "{own}");
+        let as_root = cannot_stop_message(false, 1000, 0);
+        assert!(as_root.contains("ID 1000"), "{as_root}");
+        assert!(as_root.contains("without sudo"), "{as_root}");
+        assert!(cannot_stop_message(true, 0, 1000).contains("with sudo"));
+        assert!(cannot_stop_message(true, 0, 0).contains("systemctl stop freenet"));
     }
 
     #[test]

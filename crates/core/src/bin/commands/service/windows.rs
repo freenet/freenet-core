@@ -74,7 +74,8 @@ fn check_no_system_flag_windows(system: bool) -> Result<()> {
 
 /// Stop and remove Freenet autostart. Kills running process, removes registry
 /// Run key, and cleans up any legacy scheduled task. Does not purge data.
-/// Returns true if Freenet was registered.
+/// Returns true if Freenet was registered. Fails, with nothing removed, if
+/// Freenet may still be running.
 #[cfg(target_os = "windows")]
 pub fn stop_and_remove_service(_system: bool) -> Result<bool> {
     let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
@@ -85,13 +86,24 @@ pub fn stop_and_remove_service(_system: bool) -> Result<bool> {
         )
         .context("Failed to open registry Run key")?;
 
-    let had_registry = run_key.delete_value("Freenet").is_ok();
-
     // Kill the running Freenet service processes (wrapper + node child).
     // Targets only the service's own processes by command line so an
     // unrelated freenet.exe — e.g. the GUI installer — is never killed
     // (issue #4205).
     kill_freenet_service_processes();
+    // It reports neither a failed process listing nor a process it could not
+    // kill, and nothing may be deleted under a running node.
+    if !confirm_stopped(service_process_running, || {
+        std::thread::sleep(std::time::Duration::from_millis(200))
+    }) {
+        anyhow::bail!(
+            "Could not stop Freenet, or could not check that it stopped, so nothing was removed.\n\
+             End every freenet.exe in Task Manager, then run this command again. If Freenet was \
+             started as administrator, run this command as administrator instead."
+        );
+    }
+
+    let had_registry = run_key.delete_value("Freenet").is_ok();
 
     // Also clean up any legacy scheduled task from older installs
     let had_task = std::process::Command::new("schtasks")
@@ -145,26 +157,7 @@ pub(super) fn service_status(system: bool) -> Result<()> {
 
     if registered {
         println!("Freenet autostart is registered.");
-        // Check if a service process (wrapper or node) is running, excluding
-        // this `service status` process itself. Falling back to `tasklist`
-        // (also excluding our own PID) keeps status working if PowerShell
-        // cannot enumerate processes.
-        let our_pid = std::process::id();
-        let running = match list_freenet_processes() {
-            Some(processes) => has_running_service_process(&processes, our_pid),
-            None => std::process::Command::new("tasklist")
-                .args(["/fi", "imagename eq freenet.exe", "/fo", "csv", "/nh"])
-                .output()
-                .map(|o| {
-                    o.status.success()
-                        && tasklist_csv_has_other_freenet(
-                            &String::from_utf8_lossy(&o.stdout),
-                            our_pid,
-                        )
-                })
-                .unwrap_or(false),
-        };
-        if running {
+        if service_process_running().unwrap_or(false) {
             println!("Freenet is currently running.");
         } else {
             println!("Freenet is not currently running.");
@@ -308,16 +301,66 @@ pub(super) fn tasklist_csv_has_other_freenet(stdout: &str, current_pid: u32) -> 
     })
 }
 
+/// Whether a service process (wrapper or node) other than this process is
+/// running, or `None` if that cannot be determined. If PowerShell cannot list
+/// the processes, `tasklist` can, but it shows no command lines, so then any
+/// other `freenet.exe` counts.
+#[cfg(target_os = "windows")]
+fn service_process_running() -> Option<bool> {
+    let our_pid = std::process::id();
+    if let Some(processes) = list_freenet_processes() {
+        return service_process_in(&processes, our_pid);
+    }
+    let output = std::process::Command::new("tasklist")
+        .args(["/fi", "imagename eq freenet.exe", "/fo", "csv", "/nh"])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| tasklist_csv_has_other_freenet(&String::from_utf8_lossy(&output.stdout), our_pid))
+}
+
+/// Whether a service process other than `current_pid` is among `processes`, or
+/// `None` if one of them has no readable command line and so may be one.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(super) fn service_process_in(processes: &[(u32, String)], current_pid: u32) -> Option<bool> {
+    if has_running_service_process(processes, current_pid) {
+        return Some(true);
+    }
+    let unreadable = processes
+        .iter()
+        .any(|(pid, cmdline)| *pid != current_pid && cmdline.trim().is_empty());
+    (!unreadable).then_some(false)
+}
+
+/// Whether `running` reports, within ten tries, that nothing runs any more.
+/// `taskkill` returns before the process is gone. `None` from `running` (cannot
+/// tell) is not a yes.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(super) fn confirm_stopped(
+    mut running: impl FnMut() -> Option<bool>,
+    mut pause: impl FnMut(),
+) -> bool {
+    (0..10).any(|attempt| {
+        if attempt > 0 {
+            pause();
+        }
+        running() == Some(false)
+    })
+}
+
 /// Enumerate `freenet.exe` processes and their command lines via PowerShell.
 ///
 /// Uses `Get-CimInstance` rather than `wmic`, which is deprecated and no
 /// longer installed by default on recent Windows releases. Returns `None` if
 /// the process listing could not be obtained.
 ///
-/// A process whose `CommandLine` cannot be read (owned by another user) is
-/// listed with an empty command line and so is never classified as a service
-/// process. The wrapper, node, and installer all run as the same user, so
-/// this never hides one of our own processes.
+/// A process whose `CommandLine` cannot be read is left out if it is in another
+/// logon session: it is another user's. In our own session it may be a Freenet
+/// that was started as administrator. It is listed with an empty command line,
+/// which is never classified as a service process, so it is never killed;
+/// [`service_process_in`] reports it.
 ///
 /// `.output()` captures stdout/stderr through fresh pipes and does not inherit
 /// stdin, so this spawn is safe even after `FreeConsole()` (see the spawn-site
@@ -329,7 +372,9 @@ fn list_freenet_processes() -> Option<Vec<(u32, String)>> {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Get-CimInstance Win32_Process -Filter \"Name='freenet.exe'\" -ErrorAction Stop | \
+            "$s = (Get-Process -Id $PID -ErrorAction Stop).SessionId; \
+             Get-CimInstance Win32_Process -Filter \"Name='freenet.exe'\" -ErrorAction Stop | \
+             Where-Object { $_.CommandLine -or $_.SessionId -eq $s } | \
              ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }",
         ])
         // Run from PowerShell 7, we inherit its module path, in which Windows

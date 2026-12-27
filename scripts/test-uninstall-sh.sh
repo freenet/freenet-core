@@ -48,6 +48,11 @@ assert_present() {
     fi
 }
 
+# The real systemctl would talk to the systemd of whoever runs this suite.
+stubs=$(mktemp -d)
+printf '#!/bin/sh\nexit 0\n' >"$stubs/systemctl"
+chmod +x "$stubs/systemctl"
+
 run_case() {
     # $1: test name, rest: args passed to uninstall.sh
     name="$1"
@@ -66,7 +71,7 @@ run_case() {
     # Plant a sibling file so we can verify shared XDG parents survive.
     echo "other app" > "$home/.local/share/other-app.txt"
 
-    HOME="$home" XDG_DATA_HOME="$home/.local/share" XDG_CONFIG_HOME="$home/.config" FREENET_ALLOW_ROOT=1 sh "$UNINSTALL" "$@" </dev/null \
+    PATH="$stubs:$PATH" HOME="$home" XDG_DATA_HOME="$home/.local/share" XDG_CONFIG_HOME="$home/.config" FREENET_ALLOW_ROOT=1 sh "$UNINSTALL" "$@" </dev/null \
         >"$home/out.log" 2>&1
     status=$?
 
@@ -125,6 +130,54 @@ else
 fi
 finish_case
 cleanup_case
+
+# ── Case 2a: a service that cannot be stopped is not removed ───────────────
+#
+# Without a user session bus (su, cron) `systemctl --user` fails. The script
+# skipped the stop then, and deleted everything under the running node.
+
+stop_case() {
+    # $1: name, $2: exit status of `systemctl stop`, $3: is the user's systemd
+    # running (yes/no), $4: must the unit be kept or removed
+    case_fails=0
+    home=$(mktemp -d)
+    unit="$home/.config/systemd/user/freenet.service"
+    mkdir -p "$home/.config/systemd/user" "$home/stubs" "$home/run"
+    echo "unit" >"$unit"
+    cat >"$home/stubs/systemctl" <<STUB
+#!/bin/sh
+[ "\$2" = stop ] || exit 1
+echo "stop was called"
+exit $2
+STUB
+    chmod +x "$home/stubs/systemctl"
+    if [ "$3" = yes ]; then mkdir -p "$home/run/$(id -u)/systemd"; fi
+    # shellcheck disable=SC2016  # expanded by the inner shell
+    PATH="$home/stubs:$PATH" HOME="$home" FREENET_UNINSTALL_SH_LIB=1 \
+        sh -c '. "$1"; RUN_USER_DIR="$2"; stop_user_service; echo "went on"' _ "$UNINSTALL" "$home/run" >"$home/out.log" 2>&1
+    st=$?
+    if [ "$4" = kept ]; then
+        [ "$st" -ne 0 ] || fail "$1" "reported success"
+        assert_present "$1" "$unit"
+        for text in "nothing was removed" "stop was called" "XDG_RUNTIME_DIR=/run/user/$(id -u)"; do
+            grep -qF "$text" "$home/out.log" || fail "$1" "no '$text' in: $(cat "$home/out.log")"
+        done
+    else
+        grep -qx "went on" "$home/out.log" || fail "$1" "exit $st: $(cat "$home/out.log")"
+        assert_absent "$1" "$unit"
+    fi
+    [ "$case_fails" -eq 0 ] && pass "$1"
+    rm -rf "$home"
+}
+stop_case "failed stop: nothing is removed" 1 yes kept
+stop_case "failed stop without the user's systemd: the unit goes" 1 no removed
+stop_case "no such service loaded: the unit goes" 5 yes removed
+stop_case "successful stop: the unit goes" 0 yes removed
+if grep -q '^    stop_user_service$' "$UNINSTALL"; then
+    pass "main flow: stop_user_service"
+else
+    fail "main flow: stop_user_service" "not found in $UNINSTALL"
+fi
 
 # ── Case 2b: FREENET_INSTALL_DIR is honored for binary cleanup ─────────────
 #
@@ -821,7 +874,7 @@ if grep -q '^    remove_cli_links /usr/local/bin$' "$UNINSTALL"; then
 else
     fail "main flow: remove_cli_links /usr/local/bin" "not found in $UNINSTALL"
 fi
-rm -rf "$mac"
+rm -rf "$mac" "$stubs"
 
 # Note: the `FREENET_ALLOW_ROOT=1` escape hatch for the id==0 guard cannot
 # be tested without actually running as root (since we use /usr/bin/id by
