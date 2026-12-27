@@ -744,8 +744,12 @@ pub(super) async fn fetch_contract_if_missing(
         // cluster (the very failure the migration resolves), leaving this peer
         // subscribed-but-bodyless.
         Some(holder) => {
-            let _tx =
-                super::get::op_ctx_task::start_targeted_sub_op_get(op_manager, instance_id, holder);
+            let _tx = super::get::op_ctx_task::start_targeted_sub_op_get(
+                op_manager,
+                instance_id,
+                holder,
+                crate::contract::PutOrigin::GetCacheWrite,
+            );
         }
         None => {
             let (_tx, _rx) =

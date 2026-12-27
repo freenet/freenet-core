@@ -250,6 +250,9 @@ struct DeferredResume {
     /// `true` for PUT (build `PutResponse`), `false` for UPDATE
     /// (build `UpdateResponse`).
     is_put: bool,
+    /// Broadcast policy carried from the original event so a deferred
+    /// `PutOrigin::GetCacheWrite` preserves broadcast suppression across resume.
+    broadcast_policy: executor::UpsertBroadcastPolicy,
     /// The states fetched off-loop, or `Err` if the fetch failed/timed out
     /// (→ resume surfaces `MissingRelated`).
     fetched: Result<Vec<(ContractInstanceId, WrappedState)>, ExecutorError>,
@@ -292,6 +295,7 @@ struct ResumePayload {
     related_contracts: RelatedContracts<'static>,
     code: Option<ContractContainer>,
     is_put: bool,
+    broadcast_policy: executor::UpsertBroadcastPolicy,
 }
 
 impl ResumeGuard {
@@ -321,6 +325,7 @@ impl ResumeGuard {
             related_contracts,
             code,
             is_put,
+            broadcast_policy,
         } = p;
         if resume_tx
             .send(DeferredResume {
@@ -330,6 +335,7 @@ impl ResumeGuard {
                 related_contracts,
                 code,
                 is_put,
+                broadcast_policy,
                 fetched,
             })
             .is_err()
@@ -5089,6 +5095,7 @@ where
         mut related_contracts,
         code,
         is_put,
+        broadcast_policy,
         fetched,
     } = resume;
 
@@ -5132,7 +5139,13 @@ where
             // wait never re-enters the loop.
             let result = match contract_handler
                 .executor()
-                .upsert_contract_state_deferrable(key, update, related_contracts, code)
+                .upsert_contract_state_deferrable_with_policy(
+                    key,
+                    update,
+                    related_contracts,
+                    code,
+                    broadcast_policy,
+                )
                 .instrument(tracing::info_span!("upsert_contract_state_resumed", %key))
                 .await
             {
@@ -5231,6 +5244,7 @@ async fn maybe_defer_upsert<CH>(
     // ([`PutOrigin::RelayedPutStore`]). Set from the event's own provenance,
     // never from its scheduling priority, which GET cache writes share.
     refuse_related_deferral: bool,
+    broadcast_policy: executor::UpsertBroadcastPolicy,
 ) -> DeferStep
 where
     CH: ContractHandler + Send + 'static,
@@ -5241,7 +5255,13 @@ where
         return DeferStep::Completed(
             contract_handler
                 .executor()
-                .upsert_contract_state(key, update, related_contracts, code)
+                .upsert_contract_state_with_policy(
+                    key,
+                    update,
+                    related_contracts,
+                    code,
+                    broadcast_policy,
+                )
                 .instrument(tracing::info_span!("upsert_contract_state", %key))
                 .await,
         );
@@ -5249,11 +5269,12 @@ where
 
     let outcome = contract_handler
         .executor()
-        .upsert_contract_state_deferrable(
+        .upsert_contract_state_deferrable_with_policy(
             key,
             update.clone(),
             related_contracts.clone(),
             code.clone(),
+            broadcast_policy,
         )
         .instrument(tracing::info_span!("upsert_contract_state_deferrable", %key))
         .await;
@@ -5329,7 +5350,13 @@ where
         return DeferStep::Completed(
             contract_handler
                 .executor()
-                .upsert_contract_state(key, update, related_contracts, code)
+                .upsert_contract_state_with_policy(
+                    key,
+                    update,
+                    related_contracts,
+                    code,
+                    broadcast_policy,
+                )
                 .instrument(tracing::info_span!("upsert_contract_state", %key))
                 .await,
         );
@@ -5369,6 +5396,7 @@ where
         related_contracts,
         code,
         is_put,
+        broadcast_policy,
     });
     GlobalExecutor::spawn(async move {
         // Held for the life of the deferral.
@@ -7972,6 +8000,11 @@ where
                 contract,
                 true,
                 origin == PutOrigin::RelayedPutStore,
+                if origin == PutOrigin::GetCacheWrite {
+                    executor::UpsertBroadcastPolicy::SuppressFreshInstall
+                } else {
+                    executor::UpsertBroadcastPolicy::Always
+                },
             )
             .await
             {
@@ -8107,6 +8140,7 @@ where
                 None,
                 false,
                 false,
+                executor::UpsertBroadcastPolicy::Always,
             )
             .await
             {
@@ -12403,6 +12437,724 @@ mod hol_4391_tests {
         handle.abort();
     }
 
+    async fn build_op_manager_for_gcw(
+        id: &str,
+    ) -> (
+        Arc<crate::node::OpManager>,
+        crate::node::EventLoopNotificationsReceiver,
+        Box<dyn std::any::Any + Send>,
+    ) {
+        let config_args = crate::config::ConfigArgs {
+            id: Some(id.to_string()),
+            mode: Some(crate::contract::executor::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+
+        let (notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, ch_channel, wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+
+        let op_manager = Arc::new(
+            crate::node::OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager.ring.attach_op_manager(&op_manager);
+
+        let guards: Box<dyn std::any::Any + Send> =
+            Box::new((ch_channel, wait_for_event, result_router_rx, task_monitor));
+        (op_manager, notification_rx, guards)
+    }
+
+    fn drain_broadcasts_for(
+        notifications: &mut crate::node::EventLoopNotificationsReceiver,
+        target_key: ContractKey,
+    ) -> Vec<WrappedState> {
+        let mut out = Vec::new();
+        let mut kept = Vec::new();
+        while let Ok(ev) = notifications.notifications_receiver.try_recv() {
+            match ev {
+                Either::Right(crate::message::NodeEvent::BroadcastStateChange {
+                    key,
+                    new_state,
+                    ..
+                }) if key == target_key => {
+                    out.push(new_state);
+                }
+                other => kept.push(other),
+            }
+        }
+        let _ = kept;
+        out
+    }
+
+    /// Fresh `PutOrigin::GetCacheWrite` installs store locally fetched GET state
+    /// without triggering a network `BroadcastStateChange` (the network already
+    /// holds that state), while still running local fan-out (subscribed
+    /// delegates and WebSocket clients). Overwrites and CRDT merges of an
+    /// already-hosted contract ALWAYS broadcast so downstream subscribers do not
+    /// stay stuck on stale state. `LocalClient`, `RelayedPutStore`, and
+    /// `UpdateAutoFetch` always broadcast.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn get_cache_write_suppresses_broadcast_while_preserving_local_fanout_and_merges() {
+        use crate::contract::executor::mock_wasm_runtime::UpdateOverride;
+
+        struct DelegateSubGuard {
+            id: ContractInstanceId,
+            delegate: DelegateKey,
+        }
+        impl Drop for DelegateSubGuard {
+            fn drop(&mut self) {
+                crate::wasm_runtime::delegate_subscriptions::unsubscribe(
+                    &self.id,
+                    &self.delegate,
+                    crate::wasm_runtime::delegate_subscriptions::Durability::InMemoryOnly,
+                );
+            }
+        }
+
+        let (op_manager, mut notifications, _guards) =
+            build_op_manager_for_gcw("gcw-suppress-broadcast").await;
+        let (send, rcv, _) = handler::contract_handler_channel();
+        let mut handler =
+            MockWasmContractHandler::new_test(rcv, Some(op_manager.clone()), "gcw_bcast").await;
+
+        let contract_a = make_contract(b"gcw_suppress_contract_a");
+        let key_a = contract_a.key();
+        let contract_merge = make_contract(b"gcw_suppress_contract_merge");
+        let key_merge = contract_merge.key();
+        let contract_local = make_contract(b"gcw_suppress_contract_local");
+        let key_local = contract_local.key();
+        let contract_relayed = make_contract(b"gcw_suppress_contract_relayed");
+        let key_relayed = contract_relayed.key();
+        let contract_autofetch = make_contract(b"gcw_suppress_contract_autofetch");
+        let key_autofetch = contract_autofetch.key();
+
+        // Register a local delegate and a local WebSocket notifier on contract_a.
+        let delegate = DelegateKey::new([0x41; 32], CodeHash::new([0x41; 32]));
+        crate::wasm_runtime::delegate_subscriptions::subscribe(
+            *key_a.id(),
+            &delegate,
+            crate::wasm_runtime::delegate_subscriptions::Durability::InMemoryOnly,
+        );
+        let _sub_guard = DelegateSubGuard {
+            id: *key_a.id(),
+            delegate: delegate.clone(),
+        };
+        let (delegate_tx, mut delegate_rx) = tokio::sync::mpsc::channel(8);
+        handler.executor().set_delegate_notification_tx(delegate_tx);
+
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel(8);
+        handler
+            .executor()
+            .register_contract_notifier(
+                *key_a.id(),
+                crate::client_events::ClientId::FIRST,
+                ws_tx,
+                None,
+                None,
+            )
+            .expect("register WS notifier");
+
+        // CRDT merge contract: concatenates current + incoming when distinct,
+        // producing a synthesized state strictly different from incoming.
+        handler.runtime_mut().update_overrides.insert(
+            *key_merge.id(),
+            UpdateOverride::MergeWith(|cur, inc| {
+                if cur == inc {
+                    cur.to_vec()
+                } else {
+                    let mut out = cur.to_vec();
+                    out.extend_from_slice(inc);
+                    out
+                }
+            }),
+        );
+
+        let handle = GlobalExecutor::spawn(contract_handling(
+            handler,
+            crate::contract::user_input::AutoApprovePrompter,
+        ));
+
+        async fn send_put(
+            send: &handler::ContractHandlerChannel<handler::SenderHalve>,
+            contract: ContractContainer,
+            state: &[u8],
+            origin: PutOrigin,
+        ) -> WrappedState {
+            let key = contract.key();
+            let state = WrappedState::new(state.to_vec());
+            let resp = send
+                .send_to_handler(ContractHandlerEvent::PutQuery {
+                    key,
+                    state,
+                    related_contracts: RelatedContracts::default(),
+                    contract: Some(contract),
+                    origin,
+                })
+                .await
+                .expect("PUT must respond");
+            match resp {
+                ContractHandlerEvent::PutResponse { new_value, .. } => {
+                    new_value.expect("PUT must succeed")
+                }
+                other => panic!("expected PutResponse, got {other}"),
+            }
+        }
+
+        // 1. Fresh install via GetCacheWrite: no network broadcast, local legs still fire.
+        send_put(
+            &send,
+            contract_a.clone(),
+            b"gcw_v1",
+            PutOrigin::GetCacheWrite,
+        )
+        .await;
+        let bcasts_a1 = drain_broadcasts_for(&mut notifications, key_a);
+        assert!(
+            bcasts_a1.is_empty(),
+            "fresh GetCacheWrite must NOT emit NodeEvent::BroadcastStateChange; got {}",
+            bcasts_a1.len()
+        );
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key_a.id())
+                .get(crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast),
+            1,
+            "fresh GetCacheWrite suppression must record SuppressedFreshInstallBroadcast"
+        );
+        let d_note = tokio::time::timeout(Duration::from_secs(2), delegate_rx.recv())
+            .await
+            .expect("delegate notification must arrive on GetCacheWrite install")
+            .expect("delegate channel open");
+        assert_eq!(d_note.new_state.as_ref().as_ref(), b"gcw_v1");
+        let ws_note = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv())
+            .await
+            .expect("WS notification must arrive on GetCacheWrite install")
+            .expect("WS channel open");
+        assert!(
+            matches!(
+                ws_note.as_result(),
+                Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
+                    freenet_stdlib::client_api::ContractResponse::UpdateNotification { .. }
+                ))
+            ),
+            "expected WS UpdateNotification, got {ws_note:?}"
+        );
+
+        // 2. Stale overwrite via GetCacheWrite on an already-hosted contract:
+        //    MUST broadcast so downstream subscribers do not stay stuck on stale
+        //    state, AND local delegate still receives the update.
+        send_put(
+            &send,
+            contract_a.clone(),
+            b"gcw_v2",
+            PutOrigin::GetCacheWrite,
+        )
+        .await;
+        let bcasts_a2 = drain_broadcasts_for(&mut notifications, key_a);
+        assert_eq!(
+            bcasts_a2.len(),
+            1,
+            "GetCacheWrite overwrite of already-hosted contract MUST emit BroadcastStateChange"
+        );
+        assert_eq!(bcasts_a2[0].as_ref(), b"gcw_v2");
+        let d_note2 = tokio::time::timeout(Duration::from_secs(2), delegate_rx.recv())
+            .await
+            .expect("delegate notification must arrive on GetCacheWrite overwrite")
+            .expect("delegate channel open");
+        assert_eq!(d_note2.new_state.as_ref().as_ref(), b"gcw_v2");
+
+        // 3. CRDT merge synthesis via GetCacheWrite (updated_state != incoming): MUST broadcast.
+        send_put(
+            &send,
+            contract_merge.clone(),
+            b"local",
+            PutOrigin::GetCacheWrite,
+        )
+        .await;
+        assert!(
+            drain_broadcasts_for(&mut notifications, key_merge).is_empty(),
+            "initial GetCacheWrite on merge contract must not broadcast"
+        );
+        send_put(
+            &send,
+            contract_merge.clone(),
+            b"+remote",
+            PutOrigin::GetCacheWrite,
+        )
+        .await;
+        let bcasts_merge = drain_broadcasts_for(&mut notifications, key_merge);
+        assert_eq!(
+            bcasts_merge.len(),
+            1,
+            "GetCacheWrite CRDT merge synthesizing updated_state != incoming MUST broadcast"
+        );
+        assert_eq!(bcasts_merge[0].as_ref(), b"local+remote");
+
+        // 4. LocalClient PUT MUST broadcast.
+        send_put(&send, contract_local, b"local_put", PutOrigin::LocalClient).await;
+        let bcasts_local = drain_broadcasts_for(&mut notifications, key_local);
+        assert_eq!(
+            bcasts_local.len(),
+            1,
+            "LocalClient PUT must emit BroadcastStateChange"
+        );
+
+        // 5. RelayedPutStore PUT MUST broadcast.
+        send_put(
+            &send,
+            contract_relayed,
+            b"relayed_put",
+            PutOrigin::RelayedPutStore,
+        )
+        .await;
+        let bcasts_relayed = drain_broadcasts_for(&mut notifications, key_relayed);
+        assert_eq!(
+            bcasts_relayed.len(),
+            1,
+            "RelayedPutStore PUT must emit BroadcastStateChange"
+        );
+
+        // 6. UpdateAutoFetch PUT (fresh install from UPDATE auto-fetch) MUST broadcast.
+        send_put(
+            &send,
+            contract_autofetch,
+            b"autofetch_put",
+            PutOrigin::UpdateAutoFetch,
+        )
+        .await;
+        let bcasts_autofetch = drain_broadcasts_for(&mut notifications, key_autofetch);
+        assert_eq!(
+            bcasts_autofetch.len(),
+            1,
+            "UpdateAutoFetch PUT must emit BroadcastStateChange"
+        );
+        for k in [key_local, key_relayed, key_autofetch] {
+            assert_eq!(
+                op_manager
+                    .update_propagation_stats
+                    .events_for_test(k.id())
+                    .get(crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast),
+                0,
+                "Always-policy PUT must not record SuppressedFreshInstallBroadcast"
+            );
+        }
+
+        handle.abort();
+    }
+
+    /// A `PutOrigin::GetCacheWrite` that defers for a missing related contract
+    /// must preserve `UpsertBroadcastPolicy::SuppressFreshInstall` through
+    /// `ResumePayload` / `DeferredResume` / `handle_deferred_resume`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn deferred_get_cache_write_preserves_broadcast_suppression_across_resume() {
+        let _guard = TEST_GUARD.lock().await;
+        let (op_manager, mut notifications, _guards) =
+            build_op_manager_for_gcw("gcw-deferred-resume").await;
+        let contract_a = make_contract(b"gcw_defer_a");
+        let key_a = contract_a.key();
+        let contract_b = make_contract(b"gcw_defer_b");
+        let key_b = contract_b.key();
+        let id_b = *key_b.id();
+
+        let (send, rcv, _) = handler::contract_handler_channel();
+        let mut handler =
+            MockWasmContractHandler::new_test(rcv, Some(op_manager.clone()), "gcw_defer").await;
+        handler
+            .runtime_mut()
+            .validate_overrides
+            .insert(*key_a.id(), ValidateOverride::RequestRelated(vec![id_b]));
+
+        let b_stored = Arc::new(tokio::sync::Notify::new());
+        let b_stored_inner = b_stored.clone();
+        let fetch_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fetch_count_inner = fetch_count.clone();
+        let _override_guard = OverrideGuard::install(Arc::new(move |missing| {
+            let b_stored = b_stored_inner.clone();
+            let fetch_count = fetch_count_inner.clone();
+            Box::pin(async move {
+                fetch_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                b_stored.notified().await;
+                Ok(missing
+                    .into_iter()
+                    .map(|id| (id, WrappedState::new(b"fetched_b".to_vec())))
+                    .collect())
+            })
+        }));
+
+        let handle = GlobalExecutor::spawn(contract_handling(
+            handler,
+            crate::contract::user_input::AutoApprovePrompter,
+        ));
+
+        let cache_write = send.send_to_handler_prioritized(
+            ContractHandlerEvent::PutQuery {
+                key: key_a,
+                state: WrappedState::new(b"a_state".to_vec()),
+                related_contracts: RelatedContracts::default(),
+                contract: Some(contract_a),
+                origin: PutOrigin::GetCacheWrite,
+            },
+            fair_queue::Priority::NetworkRelay,
+        );
+        let store_b = async {
+            put_local(&send, contract_b, WrappedState::new(b"fetched_b".to_vec())).await;
+            b_stored.notify_one();
+        };
+
+        let (resp, _) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(cache_write, store_b)
+        })
+        .await
+        .expect("deferred GetCacheWrite must resume and respond");
+
+        match resp.expect("deferred GetCacheWrite must respond") {
+            ContractHandlerEvent::PutResponse { new_value, .. } => {
+                new_value.expect("deferred GetCacheWrite must succeed");
+            }
+            other => panic!("expected PutResponse, got {other}"),
+        }
+
+        let mut saw_a = 0usize;
+        let mut saw_b = 0usize;
+        while let Ok(ev) = notifications.notifications_receiver.try_recv() {
+            if let Either::Right(crate::message::NodeEvent::BroadcastStateChange { key, .. }) = ev {
+                if key == key_a {
+                    saw_a += 1;
+                } else if key == key_b {
+                    saw_b += 1;
+                }
+            }
+        }
+        assert_eq!(
+            saw_b, 1,
+            "LocalClient store of B must emit BroadcastStateChange"
+        );
+        assert_eq!(
+            fetch_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "off-loop related-contract fetch must have actually deferred and resumed"
+        );
+        assert_eq!(
+            saw_a, 0,
+            "deferred GetCacheWrite of A must NOT emit BroadcastStateChange after resume"
+        );
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key_a.id())
+                .get(crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast),
+            1,
+            "deferred GetCacheWrite suppression must record SuppressedFreshInstallBroadcast"
+        );
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key_b.id())
+                .get(crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast),
+            0
+        );
+
+        handle.abort();
+    }
+
+    /// Deferred PUTs with `UpsertBroadcastPolicy::Always` (`LocalClient` and
+    /// `UpdateAutoFetch`) MUST still emit `BroadcastStateChange` after resuming
+    /// from an off-loop related-contract fetch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn deferred_always_policy_put_still_broadcasts_after_resume() {
+        let _guard = TEST_GUARD.lock().await;
+        for (idx, origin) in [PutOrigin::LocalClient, PutOrigin::UpdateAutoFetch]
+            .into_iter()
+            .enumerate()
+        {
+            let label = format!("gcw-deferred-always-{idx}");
+            let (op_manager, mut notifications, _guards) = build_op_manager_for_gcw(&label).await;
+            let contract_a = make_contract(format!("always_defer_a_{idx}").as_bytes());
+            let key_a = contract_a.key();
+            let contract_b = make_contract(format!("always_defer_b_{idx}").as_bytes());
+            let key_b = contract_b.key();
+            let id_b = *key_b.id();
+
+            let (send, rcv, _) = handler::contract_handler_channel();
+            let mut handler = MockWasmContractHandler::new_test(
+                rcv,
+                Some(op_manager.clone()),
+                &format!("always_defer_{idx}"),
+            )
+            .await;
+            handler
+                .runtime_mut()
+                .validate_overrides
+                .insert(*key_a.id(), ValidateOverride::RequestRelated(vec![id_b]));
+
+            let b_stored = Arc::new(tokio::sync::Notify::new());
+            let b_stored_inner = b_stored.clone();
+            let fetch_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let fetch_count_inner = fetch_count.clone();
+            let _override_guard = OverrideGuard::install(Arc::new(move |missing| {
+                let b_stored = b_stored_inner.clone();
+                let fetch_count = fetch_count_inner.clone();
+                Box::pin(async move {
+                    fetch_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    b_stored.notified().await;
+                    Ok(missing
+                        .into_iter()
+                        .map(|id| (id, WrappedState::new(b"fetched_b".to_vec())))
+                        .collect())
+                })
+            }));
+
+            let handle = GlobalExecutor::spawn(contract_handling(
+                handler,
+                crate::contract::user_input::AutoApprovePrompter,
+            ));
+
+            let deferred_put = send.send_to_handler_prioritized(
+                ContractHandlerEvent::PutQuery {
+                    key: key_a,
+                    state: WrappedState::new(b"a_state".to_vec()),
+                    related_contracts: RelatedContracts::default(),
+                    contract: Some(contract_a),
+                    origin,
+                },
+                fair_queue::Priority::NetworkRelay,
+            );
+            let store_b = async {
+                put_local(&send, contract_b, WrappedState::new(b"fetched_b".to_vec())).await;
+                b_stored.notify_one();
+            };
+
+            let (resp, _) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(deferred_put, store_b)
+            })
+            .await
+            .expect("deferred Always-policy PUT must resume and respond");
+            match resp.expect("deferred PUT response") {
+                ContractHandlerEvent::PutResponse { new_value, .. } => {
+                    new_value.expect("deferred Always-policy PUT must succeed");
+                }
+                other => panic!("expected PutResponse, got {other}"),
+            }
+
+            let mut saw_a = 0usize;
+            while let Ok(ev) = notifications.notifications_receiver.try_recv() {
+                if let Either::Right(crate::message::NodeEvent::BroadcastStateChange {
+                    key, ..
+                }) = ev
+                {
+                    if key == key_a {
+                        saw_a += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                fetch_count.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{origin:?}: must have deferred and resumed"
+            );
+            assert_eq!(
+                saw_a, 1,
+                "{origin:?}: deferred Always-policy PUT MUST emit BroadcastStateChange after resume"
+            );
+            assert_eq!(
+                op_manager
+                    .update_propagation_stats
+                    .events_for_test(key_a.id())
+                    .get(crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast),
+                0
+            );
+            handle.abort();
+        }
+    }
+
+    /// A fresh `PutOrigin::GetCacheWrite` MUST still emit `BroadcastStateChange`
+    /// whenever `ring.contract_in_use(&key)` is true at commit time (pre-existing
+    /// downstream subscriber, pre-existing local client subscription, or a
+    /// downstream subscriber arriving while a deferred `GetCacheWrite` is suspended).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn get_cache_write_broadcasts_when_contract_in_use_including_deferred_race() {
+        let _guard = TEST_GUARD.lock().await;
+        let (op_manager, mut notifications, _guards) =
+            build_op_manager_for_gcw("gcw-in-use-race").await;
+
+        let contract_sub = make_contract(b"gcw_in_use_downstream");
+        let key_sub = contract_sub.key();
+        let contract_cli = make_contract(b"gcw_in_use_client");
+        let key_cli = contract_cli.key();
+        let contract_race = make_contract(b"gcw_in_use_race_a");
+        let key_race = contract_race.key();
+        let contract_b = make_contract(b"gcw_in_use_race_b");
+        let id_b = *contract_b.key().id();
+
+        let (send, rcv, _) = handler::contract_handler_channel();
+        let mut handler =
+            MockWasmContractHandler::new_test(rcv, Some(op_manager.clone()), "gcw_in_use").await;
+        handler
+            .runtime_mut()
+            .validate_overrides
+            .insert(*key_race.id(), ValidateOverride::RequestRelated(vec![id_b]));
+
+        // Register a pre-existing downstream subscriber for contract_sub and a
+        // pre-existing local client subscription for contract_cli.
+        let peer_sub = crate::ring::PeerKey::from(
+            crate::transport::TransportPublicKey::from_bytes([0x51; 32]),
+        );
+        let _ = op_manager
+            .ring
+            .add_downstream_subscriber(&key_sub, peer_sub);
+        let _ = op_manager
+            .ring
+            .add_client_subscription(key_cli.id(), crate::client_events::ClientId::FIRST);
+
+        let fetch_entered = Arc::new(tokio::sync::Notify::new());
+        let fetch_entered_inner = fetch_entered.clone();
+        let allow_resume = Arc::new(tokio::sync::Notify::new());
+        let allow_resume_inner = allow_resume.clone();
+        let _override_guard = OverrideGuard::install(Arc::new(move |missing| {
+            let fetch_entered = fetch_entered_inner.clone();
+            let allow_resume = allow_resume_inner.clone();
+            Box::pin(async move {
+                fetch_entered.notify_one();
+                allow_resume.notified().await;
+                Ok(missing
+                    .into_iter()
+                    .map(|id| (id, WrappedState::new(b"fetched_b".to_vec())))
+                    .collect())
+            })
+        }));
+
+        let handle = GlobalExecutor::spawn(contract_handling(
+            handler,
+            crate::contract::user_input::AutoApprovePrompter,
+        ));
+
+        let send_gcw = |c: ContractContainer, bytes: &[u8]| {
+            let send = &send;
+            let key = c.key();
+            let state = WrappedState::new(bytes.to_vec());
+            async move {
+                let resp = send
+                    .send_to_handler_prioritized(
+                        ContractHandlerEvent::PutQuery {
+                            key,
+                            state,
+                            related_contracts: RelatedContracts::default(),
+                            contract: Some(c),
+                            origin: PutOrigin::GetCacheWrite,
+                        },
+                        fair_queue::Priority::NetworkRelay,
+                    )
+                    .await
+                    .expect("GCW PutQuery response");
+                match resp {
+                    ContractHandlerEvent::PutResponse { new_value, .. } => {
+                        new_value.expect("GCW PutResponse ok");
+                    }
+                    other => panic!("expected PutResponse, got {other}"),
+                }
+            }
+        };
+
+        let count_broadcasts = |rx: &mut crate::node::EventLoopNotificationsReceiver,
+                                target: ContractKey| {
+            let mut n = 0usize;
+            while let Ok(ev) = rx.notifications_receiver.try_recv() {
+                if let Either::Right(crate::message::NodeEvent::BroadcastStateChange {
+                    key, ..
+                }) = ev
+                {
+                    if key == target {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+
+        // 1. Pre-existing downstream subscriber => MUST broadcast.
+        send_gcw(contract_sub, b"sub_state").await;
+        assert_eq!(
+            count_broadcasts(&mut notifications, key_sub),
+            1,
+            "fresh GetCacheWrite with downstream subscriber MUST emit BroadcastStateChange"
+        );
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key_sub.id())
+                .get(crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast),
+            0
+        );
+
+        // 2. Pre-existing local client subscription => MUST broadcast.
+        send_gcw(contract_cli, b"cli_state").await;
+        assert_eq!(
+            count_broadcasts(&mut notifications, key_cli),
+            1,
+            "fresh GetCacheWrite with local client subscription MUST emit BroadcastStateChange"
+        );
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key_cli.id())
+                .get(crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast),
+            0
+        );
+
+        // 3. Deferred race: contract_race starts NOT in_use, defers for related B;
+        //    while suspended, a downstream subscriber attaches; on resume it MUST broadcast.
+        assert!(!op_manager.ring.contract_in_use(&key_race));
+        let race_put = send_gcw(contract_race, b"race_state");
+        let race_driver = async {
+            fetch_entered.notified().await;
+            let peer_race = crate::ring::PeerKey::from(
+                crate::transport::TransportPublicKey::from_bytes([0x52; 32]),
+            );
+            let _ = op_manager
+                .ring
+                .add_downstream_subscriber(&key_race, peer_race);
+            put_local(&send, contract_b, WrappedState::new(b"fetched_b".to_vec())).await;
+            allow_resume.notify_one();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(race_put, race_driver)
+        })
+        .await
+        .expect("raced deferred GetCacheWrite must complete");
+
+        assert_eq!(
+            count_broadcasts(&mut notifications, key_race),
+            1,
+            "downstream subscriber arriving before deferred GetCacheWrite commits MUST trigger BroadcastStateChange"
+        );
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key_race.id())
+                .get(crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast),
+            0
+        );
+
+        handle.abort();
+    }
+
     /// Happy path: a deferred PUT whose off-loop fetch SUCCEEDS resumes and
     /// stores the contract, answering the original client.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -13082,6 +13834,7 @@ mod hol_4391_tests {
                 related_contracts: RelatedContracts::default(),
                 code: Some(contract),
                 is_put: true,
+                broadcast_policy: executor::UpsertBroadcastPolicy::Always,
             });
             drop(guard);
         }
@@ -13148,6 +13901,7 @@ mod hol_4391_tests {
             related_contracts: RelatedContracts::default(),
             code: Some(contract),
             is_put: true,
+            broadcast_policy: executor::UpsertBroadcastPolicy::Always,
         }));
         let resume = rx.try_recv().expect("the guard delivers one resume");
 
@@ -13246,6 +14000,7 @@ mod hol_4391_tests {
             related_contracts: RelatedContracts::default(),
             code: None,
             is_put: false,
+            broadcast_policy: executor::UpsertBroadcastPolicy::Always,
         });
         // Success send, then the guard is dropped at end of scope.
         guard.send(Ok(vec![]));
@@ -17788,7 +18543,9 @@ mod hol_4391_tests {
         };
         let executor_entries = [
             "upsert_contract_state",
+            "upsert_contract_state_with_policy",
             "upsert_contract_state_deferrable",
+            "upsert_contract_state_deferrable_with_policy",
             "summarize_contract_state",
             "get_contract_state_delta",
             "execute_delegate_request",

@@ -328,6 +328,24 @@ impl ContractExecutor for Executor<Runtime> {
             .await
     }
 
+    async fn upsert_contract_state_with_policy(
+        &mut self,
+        key: ContractKey,
+        update: Either<WrappedState, StateDelta<'static>>,
+        related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        broadcast_policy: super::UpsertBroadcastPolicy,
+    ) -> Result<UpsertResult, ExecutorError> {
+        self.bridged_upsert_contract_state_with_policy(
+            key,
+            update,
+            related_contracts,
+            code,
+            broadcast_policy,
+        )
+        .await
+    }
+
     async fn upsert_contract_state_deferrable(
         &mut self,
         key: ContractKey,
@@ -336,8 +354,36 @@ impl ContractExecutor for Executor<Runtime> {
         code: Option<ContractContainer>,
     ) -> Result<UpsertOutcome, ExecutorError> {
         bridged_upsert_outcome(
-            self.bridged_upsert_contract_state_inner(key, update, related_contracts, code, true)
-                .await,
+            self.bridged_upsert_contract_state_inner(
+                key,
+                update,
+                related_contracts,
+                code,
+                true,
+                super::UpsertBroadcastPolicy::Always,
+            )
+            .await,
+        )
+    }
+
+    async fn upsert_contract_state_deferrable_with_policy(
+        &mut self,
+        key: ContractKey,
+        update: Either<WrappedState, StateDelta<'static>>,
+        related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        broadcast_policy: super::UpsertBroadcastPolicy,
+    ) -> Result<UpsertOutcome, ExecutorError> {
+        bridged_upsert_outcome(
+            self.bridged_upsert_contract_state_inner(
+                key,
+                update,
+                related_contracts,
+                code,
+                true,
+                broadcast_policy,
+            )
+            .await,
         )
     }
 
@@ -534,6 +580,14 @@ impl Executor<Runtime> {
             }
             None => (None, None),
         };
+        let summary_cache = super::new_summary_cache(
+            super::summary_budget_for(effective_ram, 1),
+            super::summary_budget_for(effective_ram, 1),
+            summary_gauges,
+        );
+        if let Some(om) = op_manager.as_ref() {
+            om.set_summary_cache(summary_cache.clone());
+        }
         let mut executor = Executor::new(
             state_store,
             move || {
@@ -548,11 +602,7 @@ impl Executor<Runtime> {
         )
         .await?;
         executor.set_shared_fast_path_caches(
-            super::new_summary_cache(
-                super::summary_budget_for(effective_ram, 1),
-                super::summary_budget_for(effective_ram, 1),
-                summary_gauges,
-            ),
+            summary_cache,
             super::new_delta_cache(
                 super::delta_budget_for(effective_ram, 1),
                 super::delta_budget_for(effective_ram, 1),

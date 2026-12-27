@@ -856,6 +856,17 @@ impl VerifySoon {
     fn tracked(&self) -> usize {
         self.inner.lock().checks.len()
     }
+
+    #[cfg(test)]
+    pub(crate) fn arm_forced_for_test(&self, key: ContractKey, peer: PeerKey, now: Instant) {
+        self.inner.lock().slot = Some(Slot {
+            key,
+            peer,
+            summary_hash: 0,
+            mark_until: Some(now + FORCE_TTL),
+            taken_at: now,
+        });
+    }
 }
 
 /// Forget pairs past their cooldown and peers past their bar's memory, and

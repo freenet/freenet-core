@@ -271,6 +271,11 @@ pub(crate) struct OpManager {
     /// Verify-soon checks of this node's own originated UPDATEs (#6143),
     /// driven by `verify_soon::run_verify_soon`.
     pub(crate) verify_soon: Arc<crate::operations::update::verify_soon::VerifySoon>,
+    /// Read-only handle to the `RuntimePool`'s shared contract summary cache
+    /// (`ContractKey -> (state_hash, StateSummary)`), used for non-blocking
+    /// pre-enqueue summary checks in broadcast dispatch without touching the
+    /// serialized contract loop.
+    summary_cache: Arc<OnceLock<crate::contract::executor::SharedSummaryCache>>,
     /// Bounded per-contract UPDATE-propagation counters. Fed from the
     /// broadcast fan-out path and drained by a periodic background task that
     /// emits an INFO `update_propagation_summary` line per window. Restores
@@ -518,6 +523,7 @@ impl Clone for OpManager {
             broadcast_spacing: self.broadcast_spacing.clone(),
             broadcast_budget: self.broadcast_budget.clone(),
             verify_soon: self.verify_soon.clone(),
+            summary_cache: self.summary_cache.clone(),
             update_propagation_stats: self.update_propagation_stats.clone(),
             pending_broadcasts: self.pending_broadcasts.clone(),
             request_router: self.request_router.clone(),
@@ -1076,6 +1082,7 @@ impl OpManager {
                 crate::ring::broadcast_coverage::BroadcastCoverageStore::new(),
             ),
             verify_soon: Arc::new(crate::operations::update::verify_soon::VerifySoon::new()),
+            summary_cache: Arc::new(OnceLock::new()),
             // The spacing waits on tokio time (`tokio::time::sleep`), so
             // it reads the same clock rather than the hosting override, which
             // sims advance by hand.
@@ -2149,6 +2156,58 @@ impl OpManager {
             }
         }
         sent.is_ok()
+    }
+
+    /// Install the executor's shared summary cache for non-blocking
+    /// pre-enqueue summary lookups in broadcast dispatch. First call wins.
+    pub(crate) fn set_summary_cache(&self, cache: crate::contract::executor::SharedSummaryCache) {
+        if self.summary_cache.set(cache).is_err() {
+            tracing::debug!("summary_cache was already initialized");
+        }
+    }
+
+    /// Return the installed shared summary cache handle for tests.
+    #[cfg(test)]
+    pub(crate) fn summary_cache_handle(
+        &self,
+    ) -> Option<&crate::contract::executor::SharedSummaryCache> {
+        self.summary_cache.get()
+    }
+
+    /// Look up our cached summary for `(key, state)` without blocking on the
+    /// contract loop or invoking WASM.
+    ///
+    /// Narrow cache-warmth scope: this hits only when the executor's shared
+    /// summary cache ALREADY holds an entry matching `state_hash(state)` (for
+    /// example, from an earlier summarize call for the same state during a
+    /// re-broadcast, retry, re-emit, or earlier leg). On a brand-new mutation
+    /// whose summary has not yet been computed, this misses cleanly and returns
+    /// `None` so callers fall back conservatively without invoking WASM.
+    ///
+    /// Event-loop bounds:
+    /// - Refuses states larger than `ASYNC_HASH_OFFLOAD_THRESHOLD` so hashing
+    ///   never stalls the caller.
+    /// - Hashes `state` BEFORE acquiring the shared summary-cache mutex, and
+    ///   compares hashes under the lock so misses never clone a summary.
+    /// - Refuses cached summaries larger than `ASYNC_HASH_OFFLOAD_THRESHOLD`
+    ///   so an oversized summary is never cloned under the mutex.
+    pub(crate) fn cached_summary_for_state(
+        &self,
+        key: &ContractKey,
+        state: &WrappedState,
+    ) -> Option<freenet_stdlib::prelude::StateSummary<'static>> {
+        let limit = crate::operations::update::stream_offer::ASYNC_HASH_OFFLOAD_THRESHOLD;
+        if state.as_ref().len() > limit {
+            return None;
+        }
+        let cache = self.summary_cache.get()?;
+        let hash = crate::wasm_runtime::state_hash(state);
+        let guard = crate::contract::executor::lock_fast_path_cache(cache);
+        let (cached_hash, summary) = guard.peek(key)?;
+        if *cached_hash != hash || summary.as_ref().len() > limit {
+            return None;
+        }
+        Some(summary.clone())
     }
 
     /// Record the on-disk `contracts/` directory owned by `RuntimePool` so

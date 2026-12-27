@@ -156,7 +156,8 @@ impl Executor<Runtime> {
             // delegates + network). Before #5481 this site hand-inlined two of
             // the four legs and silently dropped the other two; see
             // `Executor::finalize_state_commit`.
-            self.finalize_state_commit(&key, &params, &new_state).await;
+            self.finalize_state_commit(&key, &params, &new_state, true)
+                .await;
 
             // Uncached WASM `summarize_state` (PUT response summary).
             if let Some(m) = self.contract_exec_metrics() {
@@ -176,7 +177,8 @@ impl Executor<Runtime> {
         // `Executor::finalize_state_commit`. This branch is a FRESH contract
         // install, so before #5481 it dropped the delegate leg in exactly the
         // shape the issue describes, one file over from where it was fixed.
-        self.finalize_state_commit(&key, &params, &state).await;
+        self.finalize_state_commit(&key, &params, &state, true)
+            .await;
 
         Ok(ContractResponse::PutResponse { key }.into())
     }

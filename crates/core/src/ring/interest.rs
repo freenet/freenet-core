@@ -2837,6 +2837,34 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             .and_then(|entry| entry.get(peer).and_then(|i| i.summary().cloned()))
     }
 
+    /// Non-blocking check for whether `peer` is already known to be converged
+    /// with `ours` for `contract`: either its cached summary equals `ours`
+    /// byte-for-byte, or the shared delta cache already records an empty-delta
+    /// verdict for `(contract, theirs, ours)`.
+    ///
+    /// Avoids cloning the summary on the hot byte-equal path and drops the
+    /// `interested_peers` read guard before probing `delta_cache`.
+    pub(crate) fn peer_known_converged_with_summary(
+        &self,
+        contract: &ContractKey,
+        peer: &PeerKey,
+        ours: &[u8],
+    ) -> bool {
+        let their_summary = {
+            let Some(entry) = self.interested_peers.get(contract) else {
+                return false;
+            };
+            let Some(summary) = entry.get(peer).and_then(|i| i.summary()) else {
+                return false;
+            };
+            if summary.as_ref() == ours {
+                return true;
+            }
+            summary.clone()
+        };
+        self.cached_staleness_verdict(contract, their_summary.as_ref(), ours) == Some(false)
+    }
+
     /// Whether we hold a cached summary for `peer` on `contract`, WITHOUT
     /// cloning it.
     ///

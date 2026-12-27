@@ -313,8 +313,34 @@ where
         related_contracts: RelatedContracts<'static>,
         code: Option<ContractContainer>,
     ) -> Result<UpsertResult, ExecutorError> {
-        self.bridged_upsert_contract_state_inner(key, update, related_contracts, code, false)
-            .await
+        self.bridged_upsert_contract_state_inner(
+            key,
+            update,
+            related_contracts,
+            code,
+            false,
+            super::UpsertBroadcastPolicy::Always,
+        )
+        .await
+    }
+
+    pub(in crate::contract::executor) async fn bridged_upsert_contract_state_with_policy(
+        &mut self,
+        key: ContractKey,
+        update: Either<WrappedState, StateDelta<'static>>,
+        related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        broadcast_policy: super::UpsertBroadcastPolicy,
+    ) -> Result<UpsertResult, ExecutorError> {
+        self.bridged_upsert_contract_state_inner(
+            key,
+            update,
+            related_contracts,
+            code,
+            false,
+            broadcast_policy,
+        )
+        .await
     }
 
     /// Inner implementation of [`bridged_upsert_contract_state`].
@@ -328,6 +354,9 @@ where
     ///   return [`ExecutorError::defer_related_fetch`] carrying the missing ids,
     ///   so the caller can off-load the GET from the serial event loop and
     ///   re-run the upsert with the states supplied. See issue #4391.
+    ///
+    /// `broadcast_policy` controls leg 4 (`BroadcastStateChange`) of
+    /// `finalize_state_commit`. Local fan-out legs always run.
     pub(in crate::contract::executor) async fn bridged_upsert_contract_state_inner(
         &mut self,
         key: ContractKey,
@@ -335,6 +364,7 @@ where
         related_contracts: RelatedContracts<'static>,
         code: Option<ContractContainer>,
         defer_related_fetch: bool,
+        broadcast_policy: super::UpsertBroadcastPolicy,
     ) -> Result<UpsertResult, ExecutorError> {
         // CRITICAL: When a ContractContainer is provided, use its key instead of the passed-in key.
         let key = if let Some(ref container) = code {
@@ -981,8 +1011,26 @@ where
                                          installed state; not emitting it twice"
                                     );
                                 } else {
-                                    self.finalize_state_commit(&key, &params, &installed_state)
-                                        .await;
+                                    let in_use = self
+                                        .op_manager
+                                        .as_ref()
+                                        .is_some_and(|op| op.ring.contract_in_use(&key));
+                                    // Defensive byte-identity guard: a queued replay that
+                                    // changes state sets `replay_committed` and takes the
+                                    // branch above, but checking here ensures we never
+                                    // suppress a fresh install whose bytes differ from input.
+                                    let broadcast = in_use
+                                        || broadcast_policy == super::UpsertBroadcastPolicy::Always
+                                        || incoming_full_state.as_ref().is_none_or(|inc| {
+                                            installed_state.as_ref() != inc.as_ref()
+                                        });
+                                    self.finalize_state_commit(
+                                        &key,
+                                        &params,
+                                        &installed_state,
+                                        broadcast,
+                                    )
+                                    .await;
                                 }
 
                                 // NOTE: the RETURN value stays `incoming_state`
@@ -1541,6 +1589,10 @@ where
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .invalidate(&key);
+            // Existing-contract updates (merges, stale-state overwrites, and
+            // corrupted-state recoveries) ALWAYS emit `BroadcastStateChange`:
+            // `SuppressFreshInstall` applies only to fresh initial installs so
+            // downstream subscribers never stay stuck on stale state.
             self.commit_state_update(&key, &params, &updated_state)
                 .await?;
             if trusted_stored && !recovery_performed {
@@ -2721,7 +2773,8 @@ where
             "Contract state updated"
         );
 
-        self.finalize_state_commit(key, parameters, new_state).await;
+        self.finalize_state_commit(key, parameters, new_state, true)
+            .await;
 
         Ok(())
     }
@@ -2782,11 +2835,19 @@ where
     /// and metered, over a WASM `get_state_delta` trap for some OTHER
     /// client's subscription. The merge path has always logged and continued
     /// in exactly that situation; this makes the two agree.
+    ///
+    /// Local fan-out legs (telemetry, WebSocket clients, subscribed delegates)
+    /// always run on every successful state commit. Leg 4 (`BroadcastStateChange`)
+    /// is gated by `broadcast`, which is `false` only for
+    /// [`UpsertBroadcastPolicy::SuppressFreshInstall`] on a fresh initial install
+    /// whose committed bytes match the incoming payload and for which
+    /// `!ring.contract_in_use(key)`.
     pub(super) async fn finalize_state_commit(
         &mut self,
         key: &ContractKey,
         parameters: &Parameters<'_>,
         new_state: &WrappedState,
+        broadcast: bool,
     ) {
         // 1. Dashboard "last updated" telemetry.
         if let Some(op_manager) = &self.op_manager {
@@ -2810,7 +2871,15 @@ where
         self.send_delegate_contract_notifications(key, new_state);
 
         // 4. The network.
-        self.broadcast_state_change(*key, new_state.clone()).await;
+        if broadcast {
+            self.broadcast_state_change(*key, new_state.clone()).await;
+        } else if let Some(op_manager) = &self.op_manager {
+            crate::operations::update::propagation_stats::record_propagation_event(
+                op_manager,
+                key.id(),
+                crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast,
+            );
+        }
     }
 
     /// Send notifications to delegates subscribed to a contract's state changes.

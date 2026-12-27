@@ -231,6 +231,11 @@ impl<K: std::hash::Hash + Eq, V> ByteBoundedLruCache<K, V> {
         self.inner.get(key)
     }
 
+    /// Look up a key without updating LRU recency.
+    pub(crate) fn peek(&self, key: &K) -> Option<&V> {
+        self.inner.peek(key)
+    }
+
     /// Whether `key` is cached, without marking it as used.
     #[cfg(test)]
     pub(crate) fn contains_key(&self, key: &K) -> bool {

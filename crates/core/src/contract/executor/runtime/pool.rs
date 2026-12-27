@@ -884,6 +884,7 @@ impl RuntimePool {
             super::summary_budget_for(effective_ram, pool_size_usize),
             Some(exec_metrics.summary_cache_gauges().clone()),
         );
+        op_manager.set_summary_cache(shared_summary_cache.clone());
         let shared_delta_cache = super::new_delta_cache(
             super::pool_delta_budget_for(effective_ram, pool_size_usize),
             super::delta_budget_for(effective_ram, pool_size_usize),
@@ -1646,10 +1647,34 @@ impl ContractExecutor for RuntimePool {
         related_contracts: RelatedContracts<'static>,
         code: Option<ContractContainer>,
     ) -> Result<UpsertResult, ExecutorError> {
+        self.upsert_contract_state_with_policy(
+            key,
+            update,
+            related_contracts,
+            code,
+            super::UpsertBroadcastPolicy::Always,
+        )
+        .await
+    }
+
+    async fn upsert_contract_state_with_policy(
+        &mut self,
+        key: ContractKey,
+        update: Either<WrappedState, StateDelta<'static>>,
+        related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        broadcast_policy: super::UpsertBroadcastPolicy,
+    ) -> Result<UpsertResult, ExecutorError> {
         self.track_contract_checkout(&key);
         let mut executor = self.pop_executor().await;
         let result = executor
-            .upsert_contract_state(key, update, related_contracts, code)
+            .upsert_contract_state_with_policy(
+                key,
+                update,
+                related_contracts,
+                code,
+                broadcast_policy,
+            )
             .await;
         self.return_checked(executor, "upsert_contract_state").await;
         self.track_contract_return(&key);
@@ -1663,11 +1688,36 @@ impl ContractExecutor for RuntimePool {
         related_contracts: RelatedContracts<'static>,
         code: Option<ContractContainer>,
     ) -> Result<UpsertOutcome, ExecutorError> {
+        self.upsert_contract_state_deferrable_with_policy(
+            key,
+            update,
+            related_contracts,
+            code,
+            super::UpsertBroadcastPolicy::Always,
+        )
+        .await
+    }
+
+    async fn upsert_contract_state_deferrable_with_policy(
+        &mut self,
+        key: ContractKey,
+        update: Either<WrappedState, StateDelta<'static>>,
+        related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        broadcast_policy: super::UpsertBroadcastPolicy,
+    ) -> Result<UpsertOutcome, ExecutorError> {
         self.track_contract_checkout(&key);
         let mut executor = self.pop_executor().await;
         let result = bridged_upsert_outcome(
             executor
-                .bridged_upsert_contract_state_inner(key, update, related_contracts, code, true)
+                .bridged_upsert_contract_state_inner(
+                    key,
+                    update,
+                    related_contracts,
+                    code,
+                    true,
+                    broadcast_policy,
+                )
                 .await,
         );
         self.return_checked(executor, "upsert_contract_state_deferrable")
@@ -2965,6 +3015,13 @@ mod tests {
                 "the lane must run on the pool's own delegate runner"
             );
         }
+        let op_cache = op_manager
+            .summary_cache_handle()
+            .expect("RuntimePool::new must install shared_summary_cache on OpManager");
+        assert!(
+            Arc::ptr_eq(op_cache, &pool.delegate_runner.factory.shared_summary_cache),
+            "OpManager must share the pool's exact SharedSummaryCache Arc"
+        );
         for slot in &pool.runtimes {
             let executor = slot.as_ref().expect("executor present");
             assert!(Arc::ptr_eq(
@@ -3629,6 +3686,164 @@ mod tests {
         pool.register_contract_notifier(instance_id, ClientId::next(), tx_readd, None, Some(u0))
             .expect("u0 must be able to re-subscribe after removing its slot");
         receivers.push(rx_readd);
+
+        drop(task_monitor);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runtime_pool_forwards_upsert_broadcast_policy() {
+        use crate::contract::executor::{ContractExecutor, UpsertBroadcastPolicy};
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+        use either::Either;
+
+        let config_args = ConfigArgs {
+            id: Some("pool-upsert-broadcast-policy".to_string()),
+            mode: Some(OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let config = node_config.config.clone();
+        let (mut notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = Arc::new(
+            OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        let mut pool = RuntimePool::new(
+            config,
+            op_manager.clone(),
+            NonZeroUsize::new(2).expect("nonzero pool size"),
+        )
+        .await
+        .expect("build RuntimePool");
+
+        let load_with_param = |tag: u8| async move {
+            tokio::task::spawn_blocking(move || {
+                crate::test_utils::load_contract(
+                    "test-contract-update-validates-off",
+                    Parameters::from(vec![tag]),
+                )
+            })
+            .await
+            .expect("join contract load")
+            .expect("load fixture contract")
+        };
+
+        let c_direct_suppress = load_with_param(1).await;
+        let k_direct_suppress = c_direct_suppress.key();
+        let c_direct_always = load_with_param(2).await;
+        let k_direct_always = c_direct_always.key();
+        let c_defer_suppress = load_with_param(3).await;
+        let k_defer_suppress = c_defer_suppress.key();
+        let c_defer_always = load_with_param(4).await;
+        let k_defer_always = c_defer_always.key();
+
+        let count_broadcasts = |rx: &mut crate::node::EventLoopNotificationsReceiver,
+                                target: ContractKey| {
+            let mut n = 0usize;
+            while let Ok(ev) = rx.notifications_receiver.try_recv() {
+                if let Either::Right(crate::message::NodeEvent::BroadcastStateChange {
+                    key, ..
+                }) = ev
+                {
+                    if key == target {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+
+        // 1. Direct upsert_contract_state_with_policy(SuppressFreshInstall)
+        pool.upsert_contract_state_with_policy(
+            k_direct_suppress,
+            Either::Left(WrappedState::new(vec![1u8; 4])),
+            RelatedContracts::default(),
+            Some(c_direct_suppress),
+            UpsertBroadcastPolicy::SuppressFreshInstall,
+        )
+        .await
+        .expect("direct suppress upsert");
+        assert_eq!(count_broadcasts(&mut notification_rx, k_direct_suppress), 0);
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(k_direct_suppress.id())
+                .get(Ev::SuppressedFreshInstallBroadcast),
+            1
+        );
+
+        // 2. Direct upsert_contract_state_with_policy(Always)
+        pool.upsert_contract_state_with_policy(
+            k_direct_always,
+            Either::Left(WrappedState::new(vec![2u8; 4])),
+            RelatedContracts::default(),
+            Some(c_direct_always),
+            UpsertBroadcastPolicy::Always,
+        )
+        .await
+        .expect("direct always upsert");
+        assert_eq!(count_broadcasts(&mut notification_rx, k_direct_always), 1);
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(k_direct_always.id())
+                .get(Ev::SuppressedFreshInstallBroadcast),
+            0
+        );
+
+        // 3. Deferrable upsert_contract_state_deferrable_with_policy(SuppressFreshInstall)
+        pool.upsert_contract_state_deferrable_with_policy(
+            k_defer_suppress,
+            Either::Left(WrappedState::new(vec![3u8; 4])),
+            RelatedContracts::default(),
+            Some(c_defer_suppress),
+            UpsertBroadcastPolicy::SuppressFreshInstall,
+        )
+        .await
+        .expect("deferrable suppress upsert");
+        assert_eq!(count_broadcasts(&mut notification_rx, k_defer_suppress), 0);
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(k_defer_suppress.id())
+                .get(Ev::SuppressedFreshInstallBroadcast),
+            1
+        );
+
+        // 4. Deferrable upsert_contract_state_deferrable_with_policy(Always)
+        pool.upsert_contract_state_deferrable_with_policy(
+            k_defer_always,
+            Either::Left(WrappedState::new(vec![4u8; 4])),
+            RelatedContracts::default(),
+            Some(c_defer_always),
+            UpsertBroadcastPolicy::Always,
+        )
+        .await
+        .expect("deferrable always upsert");
+        assert_eq!(count_broadcasts(&mut notification_rx, k_defer_always), 1);
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(k_defer_always.id())
+                .get(Ev::SuppressedFreshInstallBroadcast),
+            0
+        );
 
         drop(task_monitor);
     }

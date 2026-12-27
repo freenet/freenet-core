@@ -1120,6 +1120,25 @@ pub(crate) enum UpsertResult {
     CurrentWon(WrappedState),
 }
 
+/// Controls whether a committed upsert emits the network `BroadcastStateChange`
+/// fan-out leg (leg 4 of `finalize_state_commit`). Local fan-out legs
+/// (telemetry, WebSocket clients, subscribed delegates) always run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum UpsertBroadcastPolicy {
+    /// Always emit `BroadcastStateChange` when state is stored or updated.
+    #[default]
+    Always,
+    /// Suppress `BroadcastStateChange` only on a fresh initial install
+    /// (`is_new_contract`) whose committed state is byte-identical to the
+    /// incoming full state AND for which `!ring.contract_in_use(&key)` at
+    /// commit time (e.g. cold `PutOrigin::GetCacheWrite`, where the network
+    /// already holds that state and no local client or downstream peer is
+    /// subscribed to this node for the contract). Overwrites, CRDT merges,
+    /// corrupted-state recoveries, and installs for already-subscribed
+    /// contracts always broadcast so downstream subscribers do not stay stuck.
+    SuppressFreshInstall,
+}
+
 /// Outcome of a *deferrable* upsert (see
 /// [`ContractExecutor::upsert_contract_state_deferrable`]).
 ///
@@ -1184,6 +1203,22 @@ pub(crate) trait ContractExecutor: Send + 'static {
         code: Option<ContractContainer>,
     ) -> impl Future<Output = Result<UpsertResult, ExecutorError>> + Send;
 
+    /// Like [`upsert_contract_state`](Self::upsert_contract_state), with an explicit
+    /// [`UpsertBroadcastPolicy`] controlling leg 4 (`BroadcastStateChange`) of
+    /// `finalize_state_commit`. Local fan-out legs (telemetry, WebSocket clients,
+    /// subscribed delegates) always run.
+    ///
+    /// Required (no default body) so no `ContractExecutor` implementation can
+    /// silently drop `broadcast_policy`.
+    fn upsert_contract_state_with_policy(
+        &mut self,
+        key: ContractKey,
+        update: Either<WrappedState, StateDelta<'static>>,
+        related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        broadcast_policy: UpsertBroadcastPolicy,
+    ) -> impl Future<Output = Result<UpsertResult, ExecutorError>> + Send;
+
     /// Like [`upsert_contract_state`](Self::upsert_contract_state), but when the
     /// upsert needs related contracts that are not held locally, it does NOT
     /// await the network GET inline. Instead it rolls back any partial work and
@@ -1208,6 +1243,30 @@ pub(crate) trait ContractExecutor: Send + 'static {
             self.upsert_contract_state(key, update, related_contracts, code)
                 .await
                 .map(UpsertOutcome::Completed)
+        }
+    }
+
+    /// Like [`upsert_contract_state_deferrable`](Self::upsert_contract_state_deferrable),
+    /// with an explicit [`UpsertBroadcastPolicy`] controlling leg 4
+    /// (`BroadcastStateChange`) of `finalize_state_commit`.
+    fn upsert_contract_state_deferrable_with_policy(
+        &mut self,
+        key: ContractKey,
+        update: Either<WrappedState, StateDelta<'static>>,
+        related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        broadcast_policy: UpsertBroadcastPolicy,
+    ) -> impl Future<Output = Result<UpsertOutcome, ExecutorError>> + Send {
+        async move {
+            self.upsert_contract_state_with_policy(
+                key,
+                update,
+                related_contracts,
+                code,
+                broadcast_policy,
+            )
+            .await
+            .map(UpsertOutcome::Completed)
         }
     }
 
@@ -1911,10 +1970,11 @@ pub(crate) type DeltaCache = ByteBoundedLruCache<(ContractKey, u64, u64), StateD
 ///
 /// The mutex is held ONLY for one lookup (with the clone of the hit) or one
 /// insert — never across a WASM call, a state load, or an `.await`. Nothing else
-/// is locked while it is held, so there is no ordering to violate. In
-/// production every access comes from the serialized contract loop, so the lock
-/// is uncontended; it exists so the shared cache is sound regardless (off-loop
-/// work such as the hosted secret export also holds an executor).
+/// is locked while it is held, so there is no ordering to violate. Most writes
+/// and reads come from the serialized contract loop; `OpManager::cached_summary_for_state`
+/// also takes a brief read-only `peek` + clone on the network loop for
+/// pre-enqueue convergence filtering, and off-loop work such as the hosted
+/// secret export also holds an executor.
 pub(crate) type SharedSummaryCache = Arc<std::sync::Mutex<SummaryCache>>;
 
 /// Delta twin of [`SharedSummaryCache`]; same locking rule.

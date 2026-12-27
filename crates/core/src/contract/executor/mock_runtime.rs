@@ -388,6 +388,8 @@ where
         // Emit BSC so the update propagates to subscribers at each hop.
         // Without this, `return self.apply_crdt_full_state(...)` in
         // upsert_contract_state bypasses the BSC emission after the match.
+        // `apply_crdt_full_state` only runs when `current_state` already exists,
+        // so `SuppressFreshInstall` never suppresses broadcasts here.
         if let Ok(ref upsert_result) = result {
             match upsert_result {
                 UpsertResult::Updated(state) | UpsertResult::CurrentWon(state) => {
@@ -542,9 +544,32 @@ where
         &mut self,
         key: ContractKey,
         state: Either<WrappedState, StateDelta<'static>>,
-        _related_contracts: RelatedContracts<'static>,
+        related_contracts: RelatedContracts<'static>,
         code: Option<ContractContainer>,
     ) -> Result<UpsertResult, ExecutorError> {
+        self.upsert_contract_state_with_policy(
+            key,
+            state,
+            related_contracts,
+            code,
+            super::UpsertBroadcastPolicy::Always,
+        )
+        .await
+    }
+
+    async fn upsert_contract_state_with_policy(
+        &mut self,
+        key: ContractKey,
+        state: Either<WrappedState, StateDelta<'static>>,
+        _related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        broadcast_policy: super::UpsertBroadcastPolicy,
+    ) -> Result<UpsertResult, ExecutorError> {
+        let incoming_full_state = match &state {
+            Either::Left(s) => Some(s.clone()),
+            Either::Right(_) => None,
+        };
+        let mut was_new_contract = false;
         // Mock runtime implements a simple CRDT-like merge strategy to ensure
         // deterministic convergence in simulation tests:
         // - Compare incoming state with current state using blake3 hash
@@ -593,6 +618,7 @@ where
                     }
                     Err(_) => {
                         // No existing state - store the incoming state
+                        was_new_contract = true;
                         self.state_store
                             .store(key, incoming_state.clone(), contract.params().into_owned())
                             .await
@@ -742,7 +768,30 @@ where
         // Echo-back prevention is handled by summary comparison in p2p_protoc.
         if let Ok(ref upsert_result) = result {
             match upsert_result {
-                UpsertResult::Updated(state) | UpsertResult::CurrentWon(state) => {
+                UpsertResult::Updated(state) => {
+                    let in_use = self
+                        .op_manager
+                        .as_ref()
+                        .is_some_and(|op| op.ring.contract_in_use(&key));
+                    let suppress = !in_use
+                        && was_new_contract
+                        && broadcast_policy == super::UpsertBroadcastPolicy::SuppressFreshInstall
+                        && incoming_full_state
+                            .as_ref()
+                            .is_some_and(|inc| state.as_ref() == inc.as_ref());
+                    if suppress {
+                        if let Some(op_manager) = &self.op_manager {
+                            crate::operations::update::propagation_stats::record_propagation_event(
+                                op_manager,
+                                key.id(),
+                                crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast,
+                            );
+                        }
+                    } else {
+                        self.broadcast_state_change(key, state).await;
+                    }
+                }
+                UpsertResult::CurrentWon(state) => {
                     self.broadcast_state_change(key, state).await;
                 }
                 UpsertResult::NoChange => {}
