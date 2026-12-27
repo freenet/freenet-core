@@ -2774,6 +2774,8 @@ mod broadcast_fanout_cost_pin_tests {
         );
     }
 
+    // `BroadcastQueue` is compiled out under `simulation_tests`.
+    #[cfg(not(feature = "simulation_tests"))]
     #[tokio::test(flavor = "current_thread")]
     async fn filter_converged_eager_targets_prevents_broadcast_queue_overflow_evictions() {
         use super::P2pConnManager;
