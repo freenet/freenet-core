@@ -420,6 +420,9 @@ test_service_purge() {
     for p in "$@" $data_dirs; do
         [ -e "$p" ] || fail "$p is missing before the purge, so the purge test proves nothing"
     done
+    # sudo must not make the command purge root's directories (#6852).
+    mkdir -p /root/.local/share/freenet
+    touch /root/.local/share/freenet/e2e
     purge_out=/tmp/purge.log
     rc=0
     as_user sudo "$cli" service uninstall --purge > "$purge_out" 2>&1 || rc=$?
@@ -427,7 +430,8 @@ test_service_purge() {
     [ "$rc" -eq 0 ] || fail "service uninstall --purge exited $rc"
     check_no_raw_errors "service uninstall --purge" "$purge_out"
     node_gone || fail "service uninstall --purge reported success and left the node running"
-    for p in "$@" $data_dirs; do
+    [ -e /root/.local/share/freenet/e2e ] || fail "service uninstall --purge deleted root's directories"
+    for p in "$@" $data_dirs "/home/$E2E_USER/.cache/freenet"; do
         if [ -e "$p" ] || [ -L "$p" ]; then
             fail "service uninstall --purge left $p behind"
         fi
