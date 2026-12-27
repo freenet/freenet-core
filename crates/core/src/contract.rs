@@ -12566,6 +12566,7 @@ mod hol_4391_tests {
                 crate::client_events::ClientId::FIRST,
                 ws_tx,
                 None,
+                None,
             )
             .expect("register WS notifier");
 
@@ -12648,7 +12649,7 @@ mod hol_4391_tests {
             .expect("WS channel open");
         assert!(
             matches!(
-                ws_note,
+                ws_note.as_result(),
                 Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
                     freenet_stdlib::client_api::ContractResponse::UpdateNotification { .. }
                 ))

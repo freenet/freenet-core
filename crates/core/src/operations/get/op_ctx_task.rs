@@ -26361,6 +26361,7 @@ mod code_hash_first_get_tests {
                 crate::ring::HostingCause::ClientGet,
                 false,
                 crate::ring::DemandOrigin::ClientGet,
+                crate::contract::PutOrigin::GetCacheWrite,
             ),
             async {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -26603,6 +26604,7 @@ mod code_hash_first_get_tests {
                 true,
                 cause,
                 origin,
+                crate::contract::PutOrigin::GetCacheWrite,
             )
             .await
             .expect("assembled");
