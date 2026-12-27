@@ -433,8 +433,35 @@ pub(super) fn installed_app(exe: Option<&Path>, folders: &[PathBuf]) -> Option<P
         })
 }
 
+/// Start `target`; `start_legacy_agent` loads the `install.sh` agent. Refuses
+/// during an update: the updater waits for Freenet to exit, and gives up if it
+/// does not.
+pub(super) fn start<O: MacServiceOps>(
+    ops: &O,
+    self_uid: u32,
+    self_pid: u32,
+    target: StartTarget,
+    start_legacy_agent: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let processes = running_processes(ops, self_uid, self_pid)?;
+    anyhow::ensure!(!processes.iter().any(Running::is_updater), UPDATING);
+    let bundle = match target {
+        StartTarget::LegacyAgent => return start_legacy_agent(),
+        StartTarget::App(bundle) => bundle,
+    };
+    if app_is_running(&processes) {
+        anyhow::ensure!(
+            status_report(false, &processes).running,
+            "Freenet.app is running, but its node is not. Choose Start in its menu bar \
+             menu, or run `freenet service restart`."
+        );
+        return Ok(());
+    }
+    open_app_and_wait(ops, &bundle, self_uid, self_pid)
+}
+
 /// Open the app and wait until it is really running.
-pub(super) fn open_app_and_wait<O: MacServiceOps>(
+fn open_app_and_wait<O: MacServiceOps>(
     ops: &O,
     bundle: &Path,
     self_uid: u32,

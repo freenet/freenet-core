@@ -1194,16 +1194,62 @@ pub(super) fn service_doctor(system: bool) -> Result<()> {
         super::install_service(system, false)?;
     }
 
-    // 2. Stop the managed service (best-effort: a wedged install may show the
-    //    agent as not-running, in which case stop is a no-op we don't want to
-    //    abort on).
+    stop_reap_and_start(
+        // Elsewhere a stop can fail just because the service is not running.
+        cfg!(target_os = "macos"),
+        || super::stop_service(system),
+        reap_for_doctor,
+        || super::start_service(system),
+    )?;
+
+    if app_only {
+        println!("freenet service doctor: done. Freenet.app has been restarted.");
+    } else {
+        println!("freenet service doctor: done. The service has been re-templated and restarted.");
+    }
+    println!(
+        "If the dashboard still shows an old version, hard-refresh the page to clear cached assets."
+    );
+    Ok(())
+}
+
+/// Steps 2 to 4 of [`service_doctor`]. With `must_stop`, a stop that fails is
+/// tried again after the reap, and nothing is started if it fails again.
+pub(super) fn stop_reap_and_start(
+    must_stop: bool,
+    stop: impl Fn() -> Result<()>,
+    reap: impl FnOnce(),
+    start: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    // 2. Stop the managed service (best-effort at first: a wedged install may
+    //    show the agent as not-running, in which case stop is a no-op we don't
+    //    want to abort on).
     println!("  - Stopping the managed service...");
-    let stopped = super::stop_service(system);
+    let stopped = stop();
     if let Err(e) = &stopped {
         println!("    (stop reported: {e} — continuing; the service may already be down)");
     }
 
     // 3. Reap stale orphans (the step `restart` lacks).
+    reap();
+
+    // Starting would find a Freenet that is still running and call that a
+    // restart. An orphan can be what stopped the first try.
+    if must_stop && stopped.is_err() {
+        stop().map_err(|e| {
+            anyhow::anyhow!(
+                "{e}\nFreenet was not restarted. If it is stopped now, start it with \
+                 `freenet service start`."
+            )
+        })?;
+    }
+
+    // 4. Start fresh so the new wrapper text loads on a clean port.
+    println!("  - Starting the service...");
+    start()
+}
+
+fn reap_for_doctor() {
     #[cfg(unix)]
     {
         let log_dir = doctor_log_dir();
@@ -1226,26 +1272,6 @@ pub(super) fn service_doctor(system: bool) -> Result<()> {
         println!("  - Reaping stale 'freenet network' processes...");
         super::wrapper::kill_stale_freenet_processes(&doctor_log_dir(), None);
     }
-
-    // Starting would find an app that is still running and call that a restart.
-    // An orphan can be what stopped the first try.
-    if app_only && stopped.is_err() {
-        super::stop_service(system)?;
-    }
-
-    // 4. Start fresh so the new wrapper text loads on a clean port.
-    println!("  - Starting the service...");
-    super::start_service(system)?;
-
-    if app_only {
-        println!("freenet service doctor: done. Freenet.app has been restarted.");
-    } else {
-        println!("freenet service doctor: done. The service has been re-templated and restarted.");
-    }
-    println!(
-        "If the dashboard still shows an old version, hard-refresh the page to clear cached assets."
-    );
-    Ok(())
 }
 
 /// Determine whether the user wants to purge data directories.

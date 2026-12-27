@@ -6404,6 +6404,44 @@ echo "RC=$?"
         );
     }
 
+    /// Doctor used to start the `install.sh` service, and say it had restarted
+    /// it, after failing to stop it.
+    #[test]
+    fn service_doctor_starts_nothing_if_stop_keeps_failing() {
+        // (must stop, stops that fail, steps taken, succeeds)
+        for (must_stop, failures, expected, succeeds) in [
+            (true, 0, "stop reap start", true),
+            (true, 1, "stop reap stop start", true),
+            (true, 2, "stop reap stop", false),
+            (false, 2, "stop reap start", true),
+        ] {
+            let steps = std::cell::RefCell::new(Vec::new());
+            let result = purge::stop_reap_and_start(
+                must_stop,
+                || {
+                    steps.borrow_mut().push("stop");
+                    let tries = steps.borrow().iter().filter(|s| **s == "stop").count();
+                    anyhow::ensure!(tries > failures, "pid 42 is still running");
+                    Ok(())
+                },
+                || steps.borrow_mut().push("reap"),
+                || {
+                    steps.borrow_mut().push("start");
+                    Ok(())
+                },
+            );
+            assert_eq!(steps.borrow().join(" "), expected);
+            assert_eq!(result.is_ok(), succeeds, "{expected}");
+            if let Err(e) = result {
+                let e = e.to_string();
+                assert!(
+                    e.contains("pid 42") && e.contains("was not restarted"),
+                    "{e}"
+                );
+            }
+        }
+    }
+
     // =========================================================================
     // Shared Unix orphan reaper unit & behavioral tests (#3967, #6097)
     // =========================================================================

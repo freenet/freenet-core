@@ -539,8 +539,8 @@ nothing_running || fail "Freenet came back after service stop"
 if cli service status; then fail "status says the stopped app is running"; fi
 echo "ok - service stop ends an app opened from Finder"
 
-# 6a2. While the real updater waits to replace the app and reopen it, stop does
-# nothing and says so. Afterwards it works again.
+# 6a2. While the real updater waits to replace the app and reopen it, stop and
+# start do nothing and say so. Afterwards they work again.
 start_from_finder
 staged="$HOME/Applications/.Freenet.app.staging.$$"
 ditto "$OUT/Freenet.app" "$staged"
@@ -550,13 +550,15 @@ wait_for 30 grep -q 'Updater started' "$OUT/updater-stop.log" || fail "the updat
 if cli service stop; then fail "service stop reported success during an update"; fi
 said 'Try again in a minute' || fail "service stop did not say that an update is being installed"
 node_answers || fail "service stop stopped the node during an update"
+if cli service start; then fail "service start reported success during an update"; fi
+said 'Try again in a minute' || fail "service start did not say that an update is being installed"
 pkill -f "$RUN_WRAPPER" # as the app does for a real update
 wait "$updater" || true # its open can fail with -600, as above
 grep -q 'Launching new bundle' "$OUT/updater-stop.log" || fail "the update did not finish"
 start_from_finder
 cli service stop || fail "service stop failed after an update"
 nothing_running || fail "service stop left the updated app running"
-echo "ok - service stop refuses during an update"
+echo "ok - service stop and start refuse during an update"
 
 # 6b. Started by launchd at login.
 [[ -f "$PLIST" ]] || fail "there is no Launch-at-Login agent to test"
@@ -693,6 +695,19 @@ cli_bin service restart || fail "service restart failed on the install.sh agent"
 wait_for 120 node_answers || fail "the install.sh agent did not restart its node"
 cli_bin service stop || fail "service stop failed on the install.sh agent"
 if node_answers; then fail "service stop left the install.sh agent's node running"; fi
+# Doctor cannot stop a node someone started by hand, so it must not say that it
+# restarted the service.
+DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" FREENET_TELEMETRY_ENABLED=false \
+    "$BIN" network > "$OUT/by-hand-doctor.log" 2>&1 &
+by_hand=$!
+wait_for 120 node_answers || fail "the node started by hand did not start"
+if cli_bin service doctor 2>&1 | tee "$CLI_OUT"; then
+    fail "service doctor succeeded without stopping Freenet"
+fi
+said "kill $by_hand" || fail "service doctor did not name the running node"
+kill -0 "$by_hand" || fail "service doctor killed a node it did not start"
+kill "$by_hand"
+wait "$by_hand" || true
 cli_bin service start || fail "service start failed after a stop"
 wait_for 120 node_answers || fail "the install.sh agent did not start its node again"
 sh "$REPO/scripts/uninstall.sh" --purge || fail "uninstall.sh failed on the install.sh agent"

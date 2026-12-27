@@ -1233,21 +1233,7 @@ pub(crate) fn installed_app() -> Option<PathBuf> {
 
 #[cfg(target_os = "macos")]
 fn start(target: StartTarget) -> Result<()> {
-    match target {
-        StartTarget::LegacyAgent => start_legacy_agent(),
-        StartTarget::App(bundle) => with_mac_ops(|ops, uid, pid| {
-            let processes = mac_service::running_processes(ops, uid, pid)?;
-            if mac_service::app_is_running(&processes) {
-                anyhow::ensure!(
-                    mac_service::status_report(false, &processes).running,
-                    "Freenet.app is running, but its node is not. Choose Start in its menu bar \
-                     menu, or run `freenet service restart`."
-                );
-                return Ok(());
-            }
-            mac_service::open_app_and_wait(ops, &bundle, uid, pid)
-        }),
-    }
+    with_mac_ops(|ops, uid, pid| mac_service::start(ops, uid, pid, target, start_legacy_agent))
 }
 
 #[cfg(target_os = "macos")]
