@@ -1019,10 +1019,11 @@ impl P2pConnManager {
     ///   so large states are never hashed synchronously on the network event loop.
     /// - Checks whether any non-forced target has a cached peer summary before
     ///   checking hosting status, locking `summary_cache`, or hashing `new_state`.
-    /// - Checks `should_broadcast_contract(op_manager, key)` before hashing or
-    ///   touching interest/stats so unhosted/non-broadcastable contracts never
-    ///   refresh peer interest TTLs or emit convergence skip counters from a
-    ///   stale summary-cache entry.
+    /// - Checks `should_broadcast_contract(op_manager, key)` after the in-memory
+    ///   summary-cache probe (so cold-cache mutations avoid a redb lookup) but
+    ///   before any skip, so unhosted/non-broadcastable contracts never refresh
+    ///   peer interest TTLs or emit convergence skip counters from a stale
+    ///   summary-cache entry.
     /// - Narrow cache-warmth scope: hits only when `shared_summary_cache` already
     ///   holds a summary matching `state_hash(new_state)` (e.g. re-broadcast,
     ///   retry, re-emit, or after an earlier leg warmed the cache). Brand-new
