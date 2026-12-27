@@ -191,6 +191,12 @@ if [ "$(uname -s)" = "Linux" ] && command -v flock >/dev/null 2>&1; then
     lock_case "--purge goes ahead on a file system without locks (BusyBox flock)" 0 gone "$home/shims:"
 
     lock_home
+    mkdir "$home/shims"
+    printf '#!/bin/sh\necho "ERROR: ld.so: object cannot be preloaded: ignored." >&2\nexit 1\n' >"$home/shims/flock"
+    chmod +x "$home/shims/flock"
+    lock_case "--purge is refused if the database is locked and the loader prints a warning" 1 kept "$home/shims:"
+
+    lock_home
     chmod 000 "$home/.local/share/freenet/db/db"
     if [ -r "$home/.local/share/freenet/db/db" ]; then # root
         rm -rf "$home"

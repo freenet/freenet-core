@@ -1427,7 +1427,8 @@ fn ensure_no_node_uses<'a>(
         for database in [dir.join("db/db"), dir.join("db/local/db")] {
             while database_is_open(&database).with_context(|| {
                 format!(
-                    "Freenet's data was not removed. Could not check whether a node is using {}",
+                    "Freenet's data was not removed. Could not check whether a node is using {}. \
+                     If one is, stop it, then {after_stopping}",
                     database.display()
                 )
             })? {
@@ -1809,12 +1810,22 @@ mod database_lock_tests {
         std::fs::create_dir_all(data.join("db")).unwrap();
         let node = std::fs::File::create(data.join("db/db")).unwrap();
         node.try_lock().unwrap();
+        let started = Instant::now();
         let stopping = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
             drop(node);
         });
         ensure_no_node_uses([&data].into_iter(), "", Duration::from_secs(60)).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(300));
         stopping.join().unwrap();
+    }
+
+    #[test]
+    fn a_damaged_database_is_purged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let leaves = seeded_leaves(tmp.path());
+        std::fs::write(tmp.path().join("data/db/db"), b"not a database").unwrap();
+        assert_purged(purge_leaves_and_collapse(&leaves), tmp.path());
     }
 
     #[cfg(unix)]
@@ -1855,6 +1866,16 @@ mod database_lock_tests {
         }
 
         drop(node);
+        // The same advice if the check itself fails (root may read anything).
+        use std::os::unix::fs::PermissionsExt;
+        let file = db.join("db");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&file).is_err() {
+            let error = purge_data_dirs(Some(home.path())).unwrap_err().to_string();
+            assert!(error.contains("Do not run this purge again"), "{error}");
+        }
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
         purge_data_dirs(Some(home.path())).unwrap();
         for (_, dir) in &dirs {
             assert!(!dir.exists(), "{} was left", dir.display());

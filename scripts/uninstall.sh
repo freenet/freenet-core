@@ -229,7 +229,6 @@ stop_user_service() {
     fi
 }
 
-
 # --- Linux helpers ---------------------------------------------------------
 
 # Fail if a node still has its database open after a few seconds: it holds a lock
@@ -245,9 +244,10 @@ linux_ensure_stopped() {
         while :; do
             le_status=0
             le_error=$(flock -s -n "$le_db" true 2>&1) || le_status=$?
-            # 1 without a message is "locked". BusyBox also exits 1, with a message, on a
-            # file system without locks.
-            if [ "$le_status" -ne 1 ] || [ -n "$le_error" ]; then break; fi
+            # 1 is "locked", unless flock itself prints an error: BusyBox does that and
+            # exits 1 on a file system without locks.
+            [ "$le_status" -eq 1 ] || break
+            case "$le_error" in *"flock: "*) break ;; esac
             [ "$le_wait" -gt 0 ] ||
                 error "The data was not removed. A running Freenet node is using ${HOME}/.local/share/freenet.
 Stop it, then run this again with --purge."
