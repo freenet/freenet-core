@@ -1376,7 +1376,9 @@ pub(super) fn purge_data_dirs(home_override: Option<&Path>) -> Result<()> {
     // user's XDG dirs via the manually-constructed paths. Otherwise use
     // ProjectDirs, which resolves from the current user.
     if let Some(home) = home_override {
-        for (label, dir) in linux_system_purge_dirs(home) {
+        let dirs = linux_system_purge_dirs(home);
+        ensure_no_node_uses(dirs.iter().map(|(_, dir)| dir))?;
+        for (label, dir) in dirs {
             remove_if_exists(label, &dir)?;
         }
     } else {
@@ -1385,6 +1387,65 @@ pub(super) fn purge_data_dirs(home_override: Option<&Path>) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// How long a node that is shutting down gets to close its database.
+const DATABASE_CLOSE_WAIT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::ZERO
+} else {
+    std::time::Duration::from_secs(5)
+};
+
+/// Fail if a node has its database open in one of `data_dirs`.
+///
+/// Every release locks its database while it runs, and the system releases the
+/// lock when the process ends, however it ends. This does not see a node that
+/// keeps its data elsewhere (`--data-dir`) but its config, logs or cache in the
+/// directories being purged.
+fn ensure_no_node_uses<'a>(data_dirs: impl Iterator<Item = &'a PathBuf>) -> Result<()> {
+    let deadline = std::time::Instant::now() + DATABASE_CLOSE_WAIT;
+    for dir in data_dirs {
+        // A network node's database, and that of `freenet local`.
+        for database in [dir.join("db/db"), dir.join("db/local/db")] {
+            while database_is_open(&database)? {
+                anyhow::ensure!(
+                    std::time::Instant::now() < deadline,
+                    "Freenet's data was not removed. A running Freenet node is using {}. \
+                     Stop it, then run this again.",
+                    dir.display()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether another process has the redb database at `path` open. Never changes it.
+#[cfg(feature = "redb")]
+fn database_is_open(path: &Path) -> Result<bool> {
+    use redb::{DatabaseError, StorageError};
+    match redb::ReadOnlyDatabase::open(path) {
+        Err(DatabaseError::DatabaseAlreadyOpen) => Ok(true),
+        Err(DatabaseError::Storage(StorageError::Io(e)))
+            if e.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            Err(e).with_context(|| {
+                format!(
+                    "Freenet's data was not removed. Could not check whether a node is using {}",
+                    path.display()
+                )
+            })
+        }
+        // Free, missing, damaged, or left by a crash. Also a file system without
+        // locks, where a purge goes ahead as it did before this check.
+        Ok(_) | Err(_) => Ok(false),
+    }
+}
+
+#[cfg(not(feature = "redb"))]
+fn database_is_open(_path: &Path) -> Result<bool> {
+    Ok(false)
 }
 
 /// Home directory whose XDG dirs a Linux purge must target, or `None` to purge
@@ -1551,7 +1612,11 @@ impl DataLeaves {
 /// empty `...\Freenet\` parent. By collecting parents, deduping, and visiting
 /// them deepest-first, we tidy up without ever attempting to remove a parent
 /// that still holds a sibling app's data.
+///
+/// Nothing is removed if a node has a database open in the data directory.
 pub(super) fn purge_leaves_and_collapse(leaves: &DataLeaves) -> Result<()> {
+    ensure_no_node_uses(leaves.data_local.iter().chain(&leaves.data_roaming))?;
+
     let mut parents: Vec<PathBuf> = Vec::new();
     let collect = |leaf: &Path, acc: &mut Vec<PathBuf>| {
         if leaves.collapse_parents {
@@ -1604,5 +1669,159 @@ pub(super) fn purge_leaves_and_collapse(leaves: &DataLeaves) -> Result<()> {
 fn push_parent(leaf: &Path, acc: &mut Vec<PathBuf>) {
     if let Some(parent) = leaf.parent() {
         acc.push(parent.to_path_buf());
+    }
+}
+
+#[cfg(all(test, feature = "redb"))]
+mod database_lock_tests {
+    use super::*;
+    use freenet::dev_tool::Storage;
+
+    /// Data, config and logs under `base`, as a purge of the user's own
+    /// directories sees them, with the node's database directory made.
+    fn seeded_leaves(base: &Path) -> DataLeaves {
+        let [data, config, log] = ["data", "config", "logs"].map(|name| base.join(name));
+        for dir in [&data.join("db/local"), &config, &log] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(config.join("config.toml"), b"x").unwrap();
+        DataLeaves {
+            data_local: Some(data),
+            config: Some(config),
+            log: Some(log),
+            ..DataLeaves::default()
+        }
+    }
+
+    #[track_caller]
+    fn assert_refused(result: Result<()>, base: &Path) {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("was not removed"), "{error}");
+        for kept in ["data/db", "config/config.toml", "logs"] {
+            assert!(base.join(kept).exists(), "{kept} was deleted");
+        }
+    }
+
+    #[track_caller]
+    fn assert_purged(result: Result<()>, base: &Path) {
+        result.unwrap();
+        for gone in ["data", "config", "logs"] {
+            assert!(!base.join(gone).exists(), "{gone} was left");
+        }
+    }
+
+    /// `db` is a network node's database directory, `db/local` that of `freenet
+    /// local`. Opened as the node does, so that a change to its file name shows.
+    #[tokio::test]
+    async fn purge_is_refused_while_a_node_has_its_database_open() {
+        for db in ["data/db", "data/db/local"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let leaves = seeded_leaves(tmp.path());
+            let node = Storage::new(&tmp.path().join(db)).await.unwrap();
+
+            assert_refused(purge_leaves_and_collapse(&leaves), tmp.path());
+
+            drop(node);
+            assert_purged(purge_leaves_and_collapse(&leaves), tmp.path());
+        }
+    }
+
+    /// redb 3, in releases such as 0.2.0, locks the whole file instead of ranges of it.
+    #[test]
+    fn purge_is_refused_while_an_older_node_has_its_database_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let leaves = seeded_leaves(tmp.path());
+        let db = tmp.path().join("data/db/db");
+        drop(redb::Database::create(&db).unwrap());
+        let node = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&db)
+            .unwrap();
+        node.try_lock().unwrap();
+
+        assert_refused(purge_leaves_and_collapse(&leaves), tmp.path());
+
+        drop(node);
+        assert_purged(purge_leaves_and_collapse(&leaves), tmp.path());
+    }
+
+    /// The system releases a crashed node's lock but leaves its database needing
+    /// repair, which must not read as in use. A copy made while the database is
+    /// open is in that state. (Not on Windows, where the lock prevents the copy.)
+    #[cfg(unix)]
+    #[test]
+    fn a_database_left_by_a_crashed_node_is_purged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let leaves = seeded_leaves(tmp.path());
+        let elsewhere = tmp.path().join("running");
+        let node = redb::Database::create(&elsewhere).unwrap();
+        let crashed = tmp.path().join("data/db/db");
+        std::fs::copy(&elsewhere, &crashed).unwrap();
+        assert!(matches!(
+            redb::ReadOnlyDatabase::open(&crashed),
+            Err(redb::DatabaseError::RepairAborted)
+        ));
+
+        assert_purged(purge_leaves_and_collapse(&leaves), tmp.path());
+        drop(node);
+    }
+
+    #[test]
+    fn a_damaged_database_is_purged() {
+        for content in [&b""[..], b"not a database", &[0xff; 8192]] {
+            let tmp = tempfile::tempdir().unwrap();
+            let leaves = seeded_leaves(tmp.path());
+            std::fs::write(tmp.path().join("data/db/db"), content).unwrap();
+            assert_purged(purge_leaves_and_collapse(&leaves), tmp.path());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn purge_is_refused_if_the_database_may_not_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let leaves = seeded_leaves(tmp.path());
+        let db = tmp.path().join("data/db/db");
+        std::fs::write(&db, b"x").unwrap();
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&db).is_ok() {
+            return; // root may read anything
+        }
+        assert_refused(purge_leaves_and_collapse(&leaves), tmp.path());
+    }
+
+    /// `sudo freenet uninstall --purge` for a system service.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn system_purge_is_refused_while_a_node_has_its_database_open() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().join(".local/share/freenet");
+        let config = home.path().join(".config/freenet");
+        std::fs::create_dir_all(data.join("db")).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        let node = redb::Database::create(data.join("db/db")).unwrap();
+
+        purge_data_dirs(Some(home.path())).unwrap_err();
+        assert!(data.join("db/db").exists() && config.exists());
+
+        drop(node);
+        purge_data_dirs(Some(home.path())).unwrap();
+        assert!(!data.exists() && !config.exists());
+    }
+
+    /// `scripts/uninstall.sh` asks `flock`, which sees only whole-file locks. If
+    /// this fails after a redb upgrade, the script no longer notices a node.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_open_database_also_holds_the_lock_the_uninstall_script_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("db");
+        let _node = redb::Database::create(&path).unwrap();
+        assert!(matches!(
+            std::fs::File::open(&path).unwrap().try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
     }
 }

@@ -117,6 +117,49 @@ fi
 finish_case
 cleanup_case
 
+# ── Case 1b: --purge keeps the data of a running node ──────────────────────
+#
+# A node holds a lock on its database: db/db, or db/local/db for `freenet local`.
+
+if [ "$(uname -s)" = "Linux" ] && command -v flock >/dev/null 2>&1; then
+    for db in db/db db/local/db; do
+        case_name="--purge keeps the data of a running node ($db)"
+        case_fails_before=$fails
+        home=$(mktemp -d)
+        data="$home/.local/share/freenet"
+        mkdir -p "$data/db/local" "$home/.config/freenet"
+        touch "$data/$db"
+        (flock -x 9 && touch "$home/locked" && exec sleep 60) 9<"$data/$db" &
+        node=$!
+        while [ ! -e "$home/locked" ] && kill -0 "$node" 2>/dev/null; do sleep 0.1; done
+        for running in yes no; do
+            if [ "$running" = no ]; then
+                kill "$node"
+                wait "$node" 2>/dev/null
+            fi
+            HOME="$home" XDG_DATA_HOME="$home/.local/share" XDG_CONFIG_HOME="$home/.config" FREENET_ALLOW_ROOT=1 \
+                sh "$UNINSTALL" --purge --yes </dev/null >"$home/out.log" 2>&1
+            st=$?
+            if [ "$running" = yes ]; then
+                [ "$st" -ne 0 ] || fail "$case_name" "exited 0 while the node ran"
+                grep -q "The data was not removed" "$home/out.log" ||
+                    fail "$case_name" "output: $(cat "$home/out.log")"
+                assert_present "$case_name" "$data/$db"
+                assert_present "$case_name" "$home/.config/freenet"
+            else
+                [ "$st" -eq 0 ] || fail "$case_name" "exited $st after the node stopped"
+                assert_absent "$case_name" "$data"
+            fi
+        done
+        if [ "$fails" -eq "$case_fails_before" ]; then
+            pass "$case_name"
+        fi
+        rm -rf "$home"
+    done
+else
+    echo "SKIP  --purge keeps the data of a running node (needs Linux and flock)"
+fi
+
 # ── Case 2: --keep-data removes binaries but leaves data in place ─────────
 
 run_case "--keep-data removes binaries only" --keep-data

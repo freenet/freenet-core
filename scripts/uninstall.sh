@@ -229,6 +229,31 @@ stop_user_service() {
     fi
 }
 
+
+# --- Linux helpers ---------------------------------------------------------
+
+# Fail if a node still has its database open after a few seconds: it holds a lock
+# on the file while it runs. Without `flock` (util-linux, BusyBox) this cannot tell.
+linux_ensure_stopped() {
+    command -v flock >/dev/null 2>&1 || return 0
+    le_wait=5
+    # A network node's database, and that of `freenet local`.
+    for le_db in "${HOME}/.local/share/freenet/db/db" "${HOME}/.local/share/freenet/db/local/db"; do
+        [ -r "$le_db" ] || continue
+        while :; do
+            le_status=0
+            flock -s -n "$le_db" true 2>/dev/null || le_status=$?
+            # 1 is "locked". Anything else, such as a file system without locks, is not.
+            [ "$le_status" -eq 1 ] || break
+            [ "$le_wait" -gt 0 ] ||
+                error "The data was not removed. A running Freenet node is using ${HOME}/.local/share/freenet.
+Stop it, then run this again with --purge."
+            sleep 1
+            le_wait=$((le_wait - 1))
+        done
+    done
+}
+
 # --- macOS helpers ---------------------------------------------------------
 #
 # Freenet.app opened from Finder is not a launchd job of ours, so unloading the
@@ -680,6 +705,8 @@ if should_purge; then
         # And root's: sudo keeps $HOME on a Mac, so a node started with it uses
         # this user's directories.
         mac_ensure_stopped "$(id -u) 0" "The data was not removed."
+    else
+        linux_ensure_stopped
     fi
     info "Removing data, config, cache, and logs..."
     if [ "$OS" = "linux" ]; then
