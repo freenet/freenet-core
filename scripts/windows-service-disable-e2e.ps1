@@ -1,4 +1,4 @@
-# End-to-end check of `freenet service disable` / `enable` / `status` / `report`
+# End-to-end check of the `freenet service` commands, `freenet uninstall`
 # and `set-telemetry-preference` on Windows, against the DEFAULT config
 # directory, with the real autostart entry, wrapper, tray and node (#5133).
 #
@@ -12,9 +12,12 @@
 #   1. the latest release is installed and serving;
 #   2. this build is copied over it, with a disable marker in Roaming like the
 #      one an older `service disable` left behind: the node must still start;
-#   3. telemetry preference, report, disable, restart, enable;
+#   3. telemetry preference, report, disable, restart, enable, stop, start, and
+#      `service uninstall`, each checked by looking at the processes;
 #   4. this build runs `freenet update --force` to the latest release, which
-#      must install, replace the running wrapper and node, and serve.
+#      must install, replace the running wrapper and node, and serve;
+#   5. this build is copied back and `freenet uninstall --purge` removes
+#      everything but freenet.exe, which cannot delete itself while it runs.
 #
 # NOT covered: the automatic update (the node exits 42 and the wrapper runs
 # `freenet update --quiet`). This build has it turned off, and step 2 is a file
@@ -46,6 +49,8 @@ $localMarker = Join-Path $localConfig $markerName
 $roamingMarker = Join-Path $roamingConfig $markerName
 $localToml = Join-Path $localConfig 'config.toml'
 $logDir = Join-Path $env:LOCALAPPDATA 'freenet\logs'
+$dataDir = Join-Path $env:LOCALAPPDATA 'The Freenet Project Inc\Freenet\data'
+$cacheDir = Join-Path $env:LOCALAPPDATA 'The Freenet Project Inc\Freenet\cache'
 $work = Join-Path $env:RUNNER_TEMP 'service-disable-e2e'
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 $script:callNo = 0
@@ -109,6 +114,51 @@ function Wait-Until([scriptblock]$Condition, [int]$Secs, [string]$What) {
     throw "FAILED: not within ${Secs}s: $What"
 }
 
+# No wrapper and no node, neither when the command returns nor shortly after: a
+# wrapper that survived would start a new node.
+function Assert-Gone([string]$When) {
+    for ($i = 0; $i -lt 8; $i++) {
+        $left = "$(Get-ServicePids '(network|service run-wrapper)')"
+        if ($left) { throw "FAILED: $When`: Freenet is running ($left)" }
+        Start-Sleep -Seconds 1
+    }
+    Assert-That (-not (Test-Serving)) "$When`: nothing runs and nothing answers on port 7509"
+}
+
+function Get-Autostart {
+    (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).Freenet
+}
+
+# Exactly one wrapper and one node, serving. Returns both process ids.
+function Assert-Running([string]$When) {
+    Wait-Until { Test-Serving } 120 "$When`: the node serves"
+    $node = "$(Get-ServicePids 'network')"
+    $wrapper = "$(Get-ServicePids 'service run-wrapper')"
+    Assert-That ($node -match '^\d+$' -and $wrapper -match '^\d+$') "$When`: one node ($node) and one wrapper ($wrapper) run"
+    return [pscustomobject]@{ Node = $node; Wrapper = $wrapper }
+}
+
+function Assert-HasData([string]$When) {
+    foreach ($dir in $dataDir, $localConfig, $logDir) {
+        Assert-That (Test-Path (Join-Path $dir '*')) "$When`: there is something in $dir"
+    }
+}
+
+function Assert-DataGone([string]$When) {
+    foreach ($dir in $dataDir, $localConfig, $logDir, $cacheDir) {
+        Assert-That (-not (Test-Path $dir)) "$When`: $dir is gone"
+    }
+}
+
+function Install-ThisBuild {
+    for ($try = 1; ; $try++) {
+        # Windows can hold the lock on an exe briefly after its process is gone.
+        try { Copy-Item -Path $Exe -Destination $bin -Force; break }
+        catch { if ($try -eq 10) { throw }; Start-Sleep -Seconds 1 }
+    }
+    $script:runningRelease = $false
+}
+
 # The value of a top-level `key = value` line, or $null.
 function Get-TomlValue([string]$Toml, [string]$Key) {
     if ($Toml -match "(?m)^$Key\s*=\s*(\S+)\s*$") { return $Matches[1] }
@@ -155,12 +205,7 @@ try {
     Remove-Item $localMarker -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Path $roamingConfig -Force | Out-Null
     Set-Content -Path $roamingMarker -Value 'written by an older freenet service disable'
-    for ($try = 1; ; $try++) {
-        # Windows can hold the lock on an exe briefly after its process is gone.
-        try { Copy-Item -Path $Exe -Destination $bin -Force; break }
-        catch { if ($try -eq 10) { throw }; Start-Sleep -Seconds 1 }
-    }
-    $script:runningRelease = $false
+    Install-ThisBuild
     $buildHash = (Get-FileHash $bin).Hash
     Assert-That ($buildHash -ne $releaseHash) 'this build differs from the release'
 
@@ -212,8 +257,37 @@ try {
     Wait-Until { Test-Serving } 120 'the node serves again'
 
     Write-Host '=== 3f. Autostart still launches the wrapper'
-    $run = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').Freenet
+    $run = Get-Autostart
     Assert-That ($run -eq "`"$bin`" service run-wrapper") "autostart entry is unchanged ($run)"
+
+    Write-Host '=== 3g. Stop, start and restart'
+    Assert-That ((Invoke-Freenet service, stop).Code -eq 0) 'stop succeeds'
+    Assert-Gone 'after stop'
+    Assert-That ((Invoke-Freenet service, status).Code -eq 3) 'status exits 3 for a stopped service'
+    Assert-That ((Invoke-Freenet service, start).Code -eq 0) 'start succeeds'
+    $before = Assert-Running 'after start'
+    Assert-That ((Invoke-Freenet service, status).Code -eq 0) 'status exits 0 for a running service'
+    Assert-That ((Invoke-Freenet service, restart).Code -eq 0) 'restart succeeds'
+    $after = Assert-Running 'after restart'
+    Assert-That ($after.Node -ne $before.Node -and $after.Wrapper -ne $before.Wrapper) 'restart replaced the wrapper and the node'
+
+    Write-Host '=== 3h. Uninstalling a running service, with and without its data'
+    Assert-That ((Invoke-Freenet service, uninstall, '--keep-data').Code -eq 0) 'uninstall --keep-data succeeds'
+    Assert-Gone 'after uninstall --keep-data'
+    Assert-That (-not (Get-Autostart)) 'the autostart entry is gone'
+    Assert-HasData 'after uninstall --keep-data'
+    Assert-That (Test-Path $localToml) 'config.toml is still there'
+    Assert-That ((Invoke-Freenet service, install).Code -eq 0) 'the service installs again'
+    Assert-That ((Invoke-Freenet service, start).Code -eq 0) 'it starts again'
+    $null = Assert-Running 'after installing again'
+    Assert-HasData 'before uninstall --purge'
+    Assert-That ((Invoke-Freenet service, uninstall, '--purge').Code -eq 0) 'uninstall --purge succeeds'
+    Assert-Gone 'after uninstall --purge'
+    Assert-That (-not (Get-Autostart)) 'the autostart entry is gone'
+    Assert-DataGone 'after uninstall --purge'
+    Assert-That ((Invoke-Freenet service, install).Code -eq 0) 'the service installs after a purge'
+    Assert-That ((Invoke-Freenet service, start).Code -eq 0) 'it starts after a purge'
+    $null = Assert-Running 'after a purge and a new install'
 
     Write-Host '=== 4. This build updates to the latest release'
     $oldNode = "$(Get-ServicePids 'network')"
@@ -240,6 +314,23 @@ try {
         $node -match '^\d+$' -and $node -ne $oldNode -and $wrapper -match '^\d+$' -and $wrapper -ne $oldWrapper
     } 60 'the update replaced the wrapper and the node process'
     Wait-Until { Test-Serving } 120 'the updated node serves'
+
+    Write-Host '=== 5. freenet uninstall --purge removes a running Freenet'
+    $script:runningRelease = $true
+    Assert-That ((Invoke-Freenet service, stop).Code -eq 0) 'the updated release stops'
+    Install-ThisBuild
+    Assert-That ((Invoke-Freenet service, start).Code -eq 0) 'this build starts again'
+    $null = Assert-Running 'before freenet uninstall'
+    Assert-HasData 'before freenet uninstall --purge'
+    $fdev = Join-Path (Split-Path $bin) 'fdev.exe'
+    Assert-That (Test-Path $fdev) 'fdev.exe is installed'
+    $uninstall = Invoke-Freenet uninstall, '--purge'
+    Assert-That ($uninstall.Code -eq 0) 'freenet uninstall --purge succeeds'
+    Assert-That ($uninstall.Text.Contains('Cannot remove running binary')) 'it says that freenet.exe is left'
+    Assert-That (-not (Test-Path $fdev)) 'fdev.exe is gone'
+    Assert-Gone 'after freenet uninstall --purge'
+    Assert-That (-not (Get-Autostart)) 'the autostart entry is gone'
+    Assert-DataGone 'after freenet uninstall --purge'
     Write-Host 'All checks passed.'
 } catch {
     Write-Host "::error::$_"

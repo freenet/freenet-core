@@ -20,9 +20,11 @@ name: Install E2E (Linux without systemd)
 # binary built from this checkout, so a PR that changes the service code tests
 # its own code. Alpine has no glibc and gets a static musl build.
 #
-# One job does need systemd, the runner's own: service-disable-systemd-e2e runs
-# `freenet service disable --system` against a system service. It is here to
-# share the built binary and the path filter.
+# Two jobs do need systemd, the runner's own: service-disable-systemd-e2e runs
+# `freenet service disable --system` against a system service, and
+# service-commands-systemd-e2e runs the other service commands and the
+# uninstallers against the user and the system service install.sh sets up. They
+# are here to share the built binary and the path filter.
 
 on:
   schedule:
@@ -43,6 +45,7 @@ on:
     paths:
       - ".github/workflows/install-e2e-linux.yml"
       - "scripts/install-e2e-linux.sh"
+      - "scripts/service-commands-systemd-e2e.sh"
       - "scripts/service-disable-systemd-e2e.sh"
       - "scripts/install.sh"
       - "scripts/uninstall.sh"
@@ -65,7 +68,7 @@ concurrency:
 
 jobs:
   build-freenet:
-    name: Build freenet for the runit service
+    name: Build freenet
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -75,10 +78,13 @@ jobs:
         with:
           # As everywhere else: PR runs must not evict the shared caches.
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # A debug build: it only writes the runit service files and starts once;
-      # the node runs real releases for the rest of the test.
+      # A debug build. Debug assertions are off for this crate only, so that its
+      # default directories are the ones a release uses: that is where the tests
+      # look. FREENET_GIT_IS_DIRTY: it must not update itself during a test.
       - name: Build freenet bin
-        run: cargo build --locked -p freenet --bin freenet
+        env:
+          FREENET_GIT_IS_DIRTY: "1"
+        run: cargo build --locked -p freenet --bin freenet --config 'profile.dev.package.freenet.debug-assertions=false'
       - uses: actions/upload-artifact@v7
         with:
           name: freenet-linux-debug
@@ -122,8 +128,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install musl toolchain
         run: sudo apt-get update && sudo apt-get install -y musl-tools musl-dev
+      # Built like the freenet-linux-debug artifact above.
       - name: Build a static freenet bin
-        run: cargo build --locked --target x86_64-unknown-linux-musl -p freenet --bin freenet
+        env:
+          FREENET_GIT_IS_DIRTY: "1"
+        run: cargo build --locked --target x86_64-unknown-linux-musl -p freenet --bin freenet --config 'profile.dev.package.freenet.debug-assertions=false'
       - name: Run install.sh end to end
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -151,6 +160,29 @@ jobs:
           sudo install -m 0755 "$RUNNER_TEMP/freenet-bin/freenet" /usr/local/bin/freenet-under-test
           sudo --preserve-env=GITHUB_ACTIONS,FREENET_E2E_VERSION \
             scripts/service-disable-systemd-e2e.sh /usr/local/bin/freenet-under-test
+
+  service-commands-systemd-e2e:
+    name: service commands (systemd ${{ matrix.mode }} service)
+    needs: build-freenet
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [user, system]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: freenet-linux-debug
+          path: ${{ runner.temp }}/freenet-bin
+      - name: Install, stop, start, restart, uninstall and purge
+        env:
+          FREENET_E2E_VERSION: ${{ inputs.new_version }}
+        run: |
+          sudo install -m 0755 "$RUNNER_TEMP/freenet-bin/freenet" /usr/local/bin/freenet-under-test
+          sudo --preserve-env=GITHUB_ACTIONS,FREENET_E2E_VERSION \
+            scripts/service-commands-systemd-e2e.sh /usr/local/bin/freenet-under-test "${{ matrix.mode }}"
 
   loop-install-e2e:
     name: install.sh on ${{ matrix.distro }} (hand-run loop)

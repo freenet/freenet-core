@@ -1,8 +1,8 @@
 name: Windows service E2E
 
-# Runs scripts/windows-service-disable-e2e.ps1 (#5133): `freenet service
-# disable` / `enable` / `status` / `report` against the real autostart entry,
-# wrapper, tray and node on Windows, then a manual `freenet update --force`. It
+# Runs scripts/windows-service-disable-e2e.ps1 (#5133): the `freenet service`
+# commands against the real autostart entry, wrapper, tray and node on Windows,
+# a manual `freenet update --force`, and `freenet uninstall --purge`. It
 # does not cover the automatic update; old-updater-rehearsal.yml, started by
 # hand, does for released binaries. `Windows Service Unit` in ci.yml cannot
 # cover this: its debug binary has no default config directory, which is
@@ -29,10 +29,12 @@ on:
       - "crates/core/src/bin/commands/rollback.rs"
       - "crates/core/src/bin/commands/service.rs"
       - "crates/core/src/bin/commands/service/disable_marker.rs"
+      - "crates/core/src/bin/commands/service/purge.rs"
       - "crates/core/src/bin/commands/service/single_instance.rs"
       - "crates/core/src/bin/commands/service/windows.rs"
       - "crates/core/src/bin/commands/service/wrapper.rs"
       - "crates/core/src/bin/commands/tray.rs"
+      - "crates/core/src/bin/commands/uninstall.rs"
       - "crates/core/src/bin/commands/update.rs"
       - "scripts/install.ps1"
 
@@ -45,9 +47,9 @@ concurrency:
 
 jobs:
   service-disable:
-    name: Windows service disable E2E
+    name: Windows service E2E
     runs-on: windows-latest
-    # The cold build takes about 25 minutes, the script about 10.
+    # The cold build takes about 25 minutes, the script about 15.
     timeout-minutes: 75
     env:
       # Reported as a modified build, so the node does not update itself before
@@ -71,6 +73,6 @@ jobs:
           RUST_MIN_STACK: 268435456
         run: cargo build --locked -p freenet --bin freenet --config 'profile.dev.package.freenet.debug-assertions=false'
 
-      - name: Service disable, enable, report and update
+      - name: Service commands, update and uninstall
         shell: pwsh
         run: ./scripts/windows-service-disable-e2e.ps1 -Exe target\debug\freenet.exe

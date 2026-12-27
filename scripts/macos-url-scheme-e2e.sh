@@ -20,7 +20,7 @@
 #   5. a new install asks for an administrator password to put freenet on PATH,
 #      and an app reopened by the bundle updater never does, but still starts
 #      its node (#5321).
-#   6. `freenet service status`, `stop`, `disable`, `uninstall` and
+#   6. `freenet service status`, `stop`, `start`, `restart`, `disable`, `uninstall` and
 #      `freenet uninstall` act on the running app, and so does Quit in its menu.
 #
 # The icon checks only prove anything on macOS 26 or later, so it fails on
@@ -539,6 +539,22 @@ nothing_running || fail "Freenet came back after service stop"
 if cli service status; then fail "status says the stopped app is running"; fi
 echo "ok - service stop ends an app opened from Finder"
 
+# 6a1. Start opens the app again, and restart replaces it.
+wrapper_pids() { pgrep -f "$RUN_WRAPPER" | xargs || true; }
+cli service start || fail "service start failed"
+wait_for 120 node_answers || fail "the app did not start its node after service start"
+old_wrapper="$(wrapper_pids)"
+[[ "$old_wrapper" =~ ^[0-9]+$ ]] || fail "after service start not exactly one app runs: '$old_wrapper'"
+cli service restart || fail "service restart failed"
+wait_for 120 node_answers || fail "the app did not start its node after service restart"
+new_wrapper="$(wrapper_pids)"
+[[ "$new_wrapper" =~ ^[0-9]+$ ]] || fail "after service restart not exactly one app runs: '$new_wrapper'"
+[[ "$new_wrapper" != "$old_wrapper" ]] || fail "service restart left the old app running"
+cli service status || fail "status says the restarted app is not running"
+cli service stop || fail "service stop failed after a restart"
+nothing_running || fail "service stop left the restarted app running"
+echo "ok - service start and restart act on the app"
+
 # 6a2. While the real updater waits to replace the app and reopen it, stop and
 # start do nothing and say so. Afterwards they work again.
 start_from_finder
@@ -674,6 +690,18 @@ nothing_running || fail "freenet uninstall left Freenet running"
 said "sudo rm '/usr/local/bin/freenet'" || fail "freenet uninstall did not say how to remove root's link"
 said "Move $APP to the Trash" || fail "freenet uninstall did not mention the app"
 echo "ok - uninstall ends the app and lists what is left to do"
+# The default data directory. This app keeps its data in $OUT instead, so put
+# something there to see it go.
+SUPPORT_DIR="$HOME/Library/Application Support/The-Freenet-Project-Inc.Freenet"
+start_from_finder
+mkdir -p "$SUPPORT_DIR"
+touch "$SUPPORT_DIR/e2e"
+[[ -d "$LOG_DIR" ]] || fail "the app wrote no logs"
+cli service uninstall --purge || fail "service uninstall --purge failed"
+nothing_running || fail "service uninstall --purge left Freenet running"
+[[ ! -e "$SUPPORT_DIR" ]] || fail "service uninstall --purge kept the data"
+[[ ! -e "$LOG_DIR" ]] || fail "service uninstall --purge kept the logs"
+echo "ok - uninstall --purge ends the app and deletes its data"
 
 # 6g. The standalone script, with this system's sh, ps, awk and launchctl.
 cp "$OUT/agent.plist" "$PLIST"
@@ -690,18 +718,45 @@ echo "ok - uninstall.sh ends the app"
 DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" "$BIN" service install || fail "service install failed"
 DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" "$BIN" service start || fail "service start failed"
 wait_for 120 node_answers || fail "the install.sh agent did not start its node"
-cli_bin() { DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" "$BIN" "$@"; }
+cli_bin() { DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" "$BIN" "$@" 2>&1 | tee "$CLI_OUT"; }
+OLD_AGENT=org.freenet.node
+# The agent is unloaded, and neither its node nor the script that restarts the
+# node after 10 seconds is there, also not a little later.
+agent_gone() { # <what was done>
+    if launchctl print "gui/$(id -u)/$OLD_AGENT" >/dev/null 2>&1; then fail "$1 left the install.sh agent loaded"; fi
+    for _ in $(seq 1 13); do
+        if pgrep -fl "$BIN network|freenet-service-wrapper\.sh"; then fail "$1 left Freenet running, or it came back"; fi
+        sleep 1
+    done
+    if node_answers; then fail "after $1 something still answers on port 7509"; fi
+}
 cli_bin service restart || fail "service restart failed on the install.sh agent"
 wait_for 120 node_answers || fail "the install.sh agent did not restart its node"
+cli_bin service status || fail "status says the install.sh agent is not running"
+cli_bin service disable || fail "service disable failed on the install.sh agent"
+said 'the node is now idle' || fail "service disable did not restart the install.sh agent"
+wait_for 60 pgrep -f "$BIN network" || fail "the install.sh agent did not come back with an idle node"
+idle_node="$(pgrep -f "$BIN network" | xargs)"
+for _ in $(seq 1 30); do # longer than a node takes to open its port
+    if node_answers; then fail "the install.sh agent's node serves after service disable"; fi
+    sleep 2
+done
+[[ "$(pgrep -f "$BIN network" | xargs || true)" == "$idle_node" ]] \
+    || fail "the install.sh agent did not keep its idle node ($idle_node) running"
+cli_bin service status || fail "status says the disabled install.sh agent is not running"
+said DISABLED || fail "status does not say that the node is disabled"
+cli_bin service enable || fail "service enable failed on the install.sh agent"
+wait_for 120 node_answers || fail "the install.sh agent's node did not come back after service enable"
 cli_bin service stop || fail "service stop failed on the install.sh agent"
-if node_answers; then fail "service stop left the install.sh agent's node running"; fi
+agent_gone "service stop"
+if cli_bin service status; then fail "status says the stopped install.sh agent is running"; fi
 # Doctor cannot stop a node someone started by hand, so it must not say that it
 # restarted the service.
 DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" FREENET_TELEMETRY_ENABLED=false \
     "$BIN" network > "$OUT/by-hand-doctor.log" 2>&1 &
 by_hand=$!
 wait_for 120 node_answers || fail "the node started by hand did not start"
-if cli_bin service doctor 2>&1 | tee "$CLI_OUT"; then
+if cli_bin service doctor; then
     fail "service doctor succeeded without stopping Freenet"
 fi
 said "kill $by_hand" || fail "service doctor did not name the running node"
@@ -710,10 +765,17 @@ kill "$by_hand"
 wait "$by_hand" || true
 cli_bin service start || fail "service start failed after a stop"
 wait_for 120 node_answers || fail "the install.sh agent did not start its node again"
+cli_bin service uninstall --keep-data || fail "service uninstall failed on the install.sh agent"
+agent_gone "service uninstall"
+[[ ! -e "$HOME/Library/LaunchAgents/org.freenet.node.plist" ]] || fail "service uninstall left the install.sh agent"
+[[ -d "$LOG_DIR" ]] || fail "service uninstall --keep-data deleted the logs"
+cli_bin service install || fail "service install failed after an uninstall"
+cli_bin service start || fail "service start failed after an uninstall and a new install"
+wait_for 120 node_answers || fail "the install.sh agent did not start its node after a new install"
 sh "$REPO/scripts/uninstall.sh" --purge || fail "uninstall.sh failed on the install.sh agent"
 [[ ! -e "$LOG_DIR" ]] || fail "uninstall.sh --purge kept the logs"
 if node_answers; then fail "uninstall.sh left the install.sh agent's node running"; fi
 [[ ! -e "$HOME/Library/LaunchAgents/org.freenet.node.plist" ]] || fail "uninstall.sh left the old agent"
-echo "ok - service restart and stop, and uninstall.sh, act on the install.sh agent"
+echo "ok - the service commands and uninstall.sh act on the install.sh agent"
 
 echo "All macOS app checks passed."
