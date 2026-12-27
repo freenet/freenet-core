@@ -1336,10 +1336,14 @@ fn origin_matches_allowed_host(
 /// True iff the request carries an `Origin` whose authority is byte-equal
 /// (case-insensitively) to its `Host` header — i.e. exact same-origin.
 ///
-/// This is STRICTER than [`is_caller_trusted`] and exists solely for the
-/// permission-event WebSocket. `is_origin_trusted` accepts any localhost
-/// origin on ANY port, and on the SSE path that leniency was harmless because
-/// the trusted branch deliberately sets no `Access-Control-Allow-Origin` (see
+/// This is STRICTER than [`is_caller_trusted`]. It was written for the
+/// permission-event WebSocket, which the rest of this comment describes; the
+/// node's own state-changing JSON endpoints (`bandwidth_limit`, `telemetry` and
+/// the pull-import in `hosted_migrate`) and the approve and revoke actions in
+/// `app_grants` require it too.
+///
+/// `is_origin_trusted` accepts any localhost origin on ANY port, and on the SSE
+/// path that leniency was harmless because the trusted branch deliberately sets no `Access-Control-Allow-Origin` (see
 /// the rationale on [`pending_prompts`]): a page on `http://localhost:3000`
 /// passed the server gate but the BROWSER withheld the body. CORS was doing
 /// the real enforcement.
@@ -1390,6 +1394,16 @@ pub(super) fn origin_is_exactly_same_origin(headers: &HeaderMap) -> bool {
         return false;
     }
     origin_scheme_matches_forwarded_proto(headers, origin)
+}
+
+/// True iff the request declares its body as `application/json` (parameters such
+/// as `charset` are allowed). A missing `Content-Type` is not JSON.
+pub(super) fn is_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
 }
 
 /// The `Host` header carries no scheme, so an authority comparison alone treats

@@ -16,7 +16,7 @@
 use std::net::SocketAddr;
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use super::hosted_export::ExportOpManagerHandle;
 use super::hosted_import::{import_gate_or_reject, refuse_on_hosted_node};
-use super::permission_prompts::origin_is_exactly_same_origin;
+use super::permission_prompts::{is_json_content_type, origin_is_exactly_same_origin};
 use super::{ApiVersion, OriginContractMap};
 use crate::server::{AllowedHosts, AllowedSourceCidrs};
 
@@ -51,14 +51,6 @@ pub(super) fn routes(version: ApiVersion) -> Router {
     Router::new()
         .route(&path, post(set_telemetry_preference_handler))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
-}
-
-fn is_json_content_type(headers: &HeaderMap) -> bool {
-    headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(';').next())
-        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
 }
 
 async fn set_telemetry_preference_handler(req: axum::extract::Request) -> Response {

@@ -1,9 +1,9 @@
 import { test, expect, type Page } from "@playwright/test";
 
 // The "Move to my peer" confirmation page, `/hosted/import`: what it tells the
-// user after the import. The import itself is stubbed, because the node pulls
-// only from the public hosting node. What the node does with a bundle is
-// covered by the `secret_export` unit tests.
+// user after the import. The import itself is stubbed (except in the last test),
+// because the node pulls only from the public hosting node. What the node does
+// with a bundle is covered by the `secret_export` unit tests.
 
 const shellUrl = process.env.FREENET_SHELL_URL;
 
@@ -67,5 +67,21 @@ test.describe("hosted import page", () => {
     const status = page.locator("#status");
     await expect(status).toHaveText("node is busy; retry the import shortly");
     await expect(page.locator("#import-btn")).toBeEnabled();
+  });
+
+  // Not stubbed: the node answers. It checks the source only after the origin
+  // and content type, so this reason means the page's own request passed both.
+  // The source is not a hosting node, so nothing is fetched.
+  test("the page's own request passes the node's request checks", async ({
+    page,
+  }) => {
+    const url = new URL("/hosted/import", shellUrl!);
+    url.searchParams.set("source", "https://example.com");
+    url.searchParams.set("pt", "abc123");
+    await page.goto(url.href);
+    await page.locator("#import-btn").click();
+    await expect(page.locator("#status")).toHaveText(
+      "migration source is not an allowed origin",
+    );
   });
 });
