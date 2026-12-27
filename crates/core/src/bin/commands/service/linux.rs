@@ -1009,7 +1009,9 @@ pub(super) fn home_dir_for_user(username: &str) -> std::path::PathBuf {
 /// Resolve whether to use system or user mode.
 /// If `--system` is passed, use system mode. An installed runit or OpenRC
 /// service is always system-wide (#5125). Otherwise auto-detect based on which service
-/// file exists, defaulting to user mode.
+/// file exists, defaulting to user mode; root's own unit does not hide a
+/// system-wide one, because `sudo freenet service install` without `--system`
+/// fails but leaves such a unit behind.
 #[cfg(target_os = "linux")]
 pub(crate) fn use_system_mode(system_flag: bool) -> bool {
     system_mode_from(
@@ -1018,6 +1020,7 @@ pub(crate) fn use_system_mode(system_flag: bool) -> bool {
             || openrc_host().is_some_and(|layout| layout.installed()),
         has_system_service(),
         has_user_service(),
+        is_root(),
     )
 }
 
@@ -1030,9 +1033,15 @@ fn system_mode_from(
     non_systemd_service: bool,
     has_system_unit: bool,
     has_user_unit: bool,
+    is_root: bool,
 ) -> bool {
-    // Auto-detect: if only system service exists, use system mode
-    system_flag || non_systemd_service || (has_system_unit && !has_user_unit)
+    system_flag || non_systemd_service || (has_system_unit && (is_root || !has_user_unit))
+}
+
+#[cfg(target_os = "linux")]
+fn is_root() -> bool {
+    // SAFETY: `geteuid(2)` is always safe and touches no memory.
+    unsafe { libc::geteuid() == 0 }
 }
 
 /// Run a systemctl command, using --user or not based on system mode.
@@ -2565,13 +2574,126 @@ impl UninstallTarget {
 /// Resolve the [`UninstallTarget`], then stop and remove the service. Returns
 /// the target and whether a service was removed.
 #[cfg(target_os = "linux")]
-pub(crate) fn resolve_and_remove_service(system: bool) -> Result<(UninstallTarget, bool)> {
+pub(crate) fn resolve_and_remove_service(
+    system: bool,
+    keep_data: bool,
+    deletes_program: bool,
+) -> Result<(UninstallTarget, bool)> {
+    refuse_to_miss_sudo_user(system, keep_data, deletes_program)?;
     resolve_and_remove_service_with(
         system,
         use_system_mode,
         system_service_user_account,
         stop_and_remove_service,
     )
+}
+
+/// Refuse an uninstall run with sudo or doas that would miss the Freenet of the
+/// user who ran it. Root's systemd and home directory know nothing of it, so the
+/// command would find nothing to do, delete the program and report success while
+/// the node keeps running. A root shell that names no such user is not covered.
+#[cfg(target_os = "linux")]
+fn refuse_to_miss_sudo_user(system: bool, keep_data: bool, deletes_program: bool) -> Result<()> {
+    if !is_root() {
+        return Ok(());
+    }
+    let Some(user) = sudo_or_doas_user(|name| std::env::var(name).ok()) else {
+        return Ok(());
+    };
+    // `None` for root itself, which misses nothing.
+    let Some((_, _, user_home)) = lookup_passwd_entry(&user) else {
+        return Ok(());
+    };
+    let (runit, openrc) = (runit_host(), openrc_host());
+    let system_installed = has_system_service()
+        || runit.as_ref().is_some_and(|layout| layout.installed())
+        || openrc.as_ref().is_some_and(|layout| layout.installed());
+    let run = SudoUninstall {
+        system_flag: system,
+        keep_data,
+        deletes_program,
+        systemd: runit.is_none() && openrc.is_none(),
+        system_installed,
+        shares_home: dirs::home_dir().as_deref() == Some(user_home.as_path()),
+    };
+    let or_system = if system { " or --system" } else { "" };
+    match run.misses(&user_home) {
+        None => Ok(()),
+        Some(Missed::Service(unit)) if system_installed => anyhow::bail!(
+            "Besides the system-wide Freenet service, {user} has their own ({}), which this \
+             command cannot remove under sudo. Nothing was removed.\n\
+             First run `freenet service uninstall --keep-data` as {user}, without sudo. Then \
+             run this command again.\n\
+             To remove only the system-wide service: {} --keep-data",
+            unit.display(),
+            system_service_command(
+                &std::env::current_exe().unwrap_or_else(|_| "freenet".into()),
+                "uninstall"
+            )
+        ),
+        Some(Missed::Service(unit)) => anyhow::bail!(
+            "{user} has their own Freenet service ({}), which this command cannot remove \
+             under sudo. Nothing was removed.\n\
+             Run it again as {user}, without sudo{or_system}.",
+            unit.display()
+        ),
+        Some(Missed::Data(dir)) => anyhow::bail!(
+            "There is no system-wide Freenet service, and {user} has Freenet files of their \
+             own ({}), which this command would miss under sudo. Nothing was removed.\n\
+             Run it again as {user}, without sudo. To keep those files and remove the rest, \
+             add --keep-data.",
+            dir.display()
+        ),
+    }
+}
+
+/// What an uninstall run with sudo would leave behind without saying so.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+enum Missed {
+    Service(std::path::PathBuf),
+    Data(std::path::PathBuf),
+}
+
+/// An uninstall run with sudo or doas, for [`refuse_to_miss_sudo_user`].
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy)]
+struct SudoUninstall {
+    system_flag: bool,
+    keep_data: bool,
+    /// `freenet uninstall`, not `freenet service uninstall`.
+    deletes_program: bool,
+    /// systemd runs this machine, so a systemd user unit means something.
+    systemd: bool,
+    /// A system-wide service of any kind is installed.
+    system_installed: bool,
+    /// sudo kept the user's `HOME`, so root's purge finds the user's files.
+    shares_home: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl SudoUninstall {
+    /// What this run would miss of the user with this home directory.
+    fn misses(&self, user_home: &Path) -> Option<Missed> {
+        // The one command that may leave the user's service: it says that it
+        // removes the other one, and takes neither the program nor the data.
+        let only_system_service =
+            self.system_flag && self.system_installed && self.keep_data && !self.deletes_program;
+        let unit = user_home.join(".config/systemd/user/freenet.service");
+        if self.systemd && !only_system_service && unit.exists() {
+            return Some(Missed::Service(unit));
+        }
+        // A purge takes the system-wide service's data or, with `--system` or
+        // the user's `HOME`, this user's.
+        if self.keep_data || self.system_installed || self.system_flag || self.shares_home {
+            return None;
+        }
+        super::purge::linux_system_purge_dirs(user_home)
+            .into_iter()
+            .map(|(_, dir)| dir)
+            .find(|dir| dir.exists())
+            .map(Missed::Data)
+    }
 }
 
 /// [`resolve_and_remove_service`] with its unit-file reads and the removal
@@ -2597,9 +2719,13 @@ fn resolve_and_remove_service_with(
 
 #[cfg(target_os = "linux")]
 pub(super) fn uninstall_service(system: bool, purge: bool, keep_data: bool) -> Result<()> {
-    let (target, _removed) = resolve_and_remove_service(system)?;
+    let (target, removed) = resolve_and_remove_service(system, keep_data, false)?;
 
-    println!("Freenet service uninstalled.");
+    if removed {
+        println!("Freenet service uninstalled.");
+    } else {
+        println!("No Freenet service was installed.");
+    }
 
     if !target.system_mode {
         super::super::url_handler::unregister_for_uninstall();
@@ -2712,22 +2838,32 @@ mod tests {
     #[test]
     fn system_mode_from_counts_only_an_installed_non_systemd_service() {
         // A runit or OpenRC service is always system-wide (#5125)...
-        assert!(super::system_mode_from(false, true, false, false));
+        assert!(super::system_mode_from(false, true, false, false, false));
         // ...but such a host without one keeps the per-user default, so a
         // hand-run node's uninstall still unregisters the user's handler.
-        assert!(!super::system_mode_from(false, false, false, false));
+        assert!(!super::system_mode_from(false, false, false, false, false));
         // The systemd rules are unchanged.
-        assert!(super::system_mode_from(true, false, false, false));
-        assert!(super::system_mode_from(false, false, true, false));
-        assert!(!super::system_mode_from(false, false, true, true));
-        assert!(!super::system_mode_from(false, false, false, true));
+        assert!(super::system_mode_from(true, false, false, false, false));
+        assert!(super::system_mode_from(false, false, true, false, false));
+        assert!(!super::system_mode_from(false, false, true, true, false));
+        assert!(!super::system_mode_from(false, false, false, true, false));
+    }
+
+    /// Regression: a unit that a failed `sudo freenet service install` left in
+    /// root's home made `sudo freenet uninstall --purge` remove that unit and
+    /// the program, leave the system-wide service, and report success.
+    #[test]
+    fn system_mode_from_prefers_the_system_wide_service_for_root() {
+        assert!(super::system_mode_from(false, false, true, true, true));
+        assert!(!super::system_mode_from(false, false, false, true, true));
+        assert!(!super::system_mode_from(false, false, false, false, true));
     }
 
     use super::{
-        LingerAction, UninstallTarget, cannot_stop_message, generate_system_service_file,
-        generate_system_service_file_with_memory_max, generate_user_service_file,
-        generate_user_service_file_with_memory_max, linger_action, lookup_node_account,
-        parse_mem_total_bytes, parse_unit_user, remove_systemd_service,
+        LingerAction, Missed, SudoUninstall, UninstallTarget, cannot_stop_message,
+        generate_system_service_file, generate_system_service_file_with_memory_max,
+        generate_user_service_file, generate_user_service_file_with_memory_max, linger_action,
+        lookup_node_account, parse_mem_total_bytes, parse_unit_user, remove_systemd_service,
         resolve_and_remove_service_with, resolve_system_service_username, split_show_environment,
         system_node_from_run_script, system_node_from_show, unit_memory_max,
     };
@@ -2905,6 +3041,102 @@ mod tests {
         assert!(as_root.contains("without sudo"), "{as_root}");
         assert!(cannot_stop_message(true, 0, 1000).contains("with sudo"));
         assert!(cannot_stop_message(true, 0, 0).contains("systemctl stop freenet"));
+    }
+
+    /// A home directory with these files in it.
+    fn home_with(files: &[&str]) -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        for file in files {
+            let path = home.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        home
+    }
+
+    const USER_UNIT: &str = ".config/systemd/user/freenet.service";
+    const USER_DATA: &str = ".local/share/freenet/db";
+
+    /// Every way to run the two uninstall commands with sudo on systemd.
+    fn sudo_uninstalls() -> impl Iterator<Item = SudoUninstall> {
+        (0..32u8).map(|bits| SudoUninstall {
+            system_flag: bits & 1 != 0,
+            keep_data: bits & 2 != 0,
+            deletes_program: bits & 4 != 0,
+            system_installed: bits & 8 != 0,
+            shares_home: bits & 16 != 0,
+            systemd: true,
+        })
+    }
+
+    /// Regression: with a per-user service, `sudo freenet uninstall --purge`
+    /// looked in root's home, found nothing, deleted the program and reported
+    /// success while the node kept running. It must not do that beside a
+    /// system-wide service either; only a command to remove just that service,
+    /// and nothing the user's own needs, may leave the user's.
+    #[test]
+    fn sudo_uninstall_does_not_miss_the_users_service() {
+        let alice = home_with(&[USER_UNIT, USER_DATA]);
+        let unit = Some(Missed::Service(alice.path().join(USER_UNIT)));
+        let mut allowed = 0;
+        for run in sudo_uninstalls() {
+            let only_system_service =
+                run.system_flag && run.keep_data && !run.deletes_program && run.system_installed;
+            if only_system_service {
+                allowed += 1;
+                assert_eq!(run.misses(alice.path()), None, "{run:?}");
+            } else {
+                assert_eq!(run.misses(alice.path()), unit, "{run:?}");
+            }
+        }
+        assert_eq!(allowed, 2, "with and without the user's HOME");
+    }
+
+    /// Without any service, root's purge would report the user's data as gone.
+    /// `--system` or the user's `HOME` makes it purge that data. `--keep-data`
+    /// purges nothing, and is the way to delete a program file only root can.
+    #[test]
+    fn sudo_uninstall_does_not_miss_the_users_data() {
+        for file in [
+            USER_DATA,
+            ".config/freenet/config.toml",
+            ".cache/freenet/x",
+            ".local/state/freenet/freenet.log",
+        ] {
+            let alice = home_with(&[file]);
+            let dir = alice.path().join(file).parent().unwrap().to_path_buf();
+            for run in sudo_uninstalls() {
+                let misses =
+                    !(run.system_flag || run.keep_data || run.system_installed || run.shares_home);
+                assert_eq!(
+                    run.misses(alice.path()),
+                    misses.then(|| Missed::Data(dir.clone())),
+                    "{file}, {run:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sudo_uninstall_goes_ahead_when_the_user_has_no_freenet() {
+        let alice = home_with(&[]);
+        for run in sudo_uninstalls() {
+            assert_eq!(run.misses(alice.path()), None, "{run:?}");
+        }
+    }
+
+    /// Where runit or OpenRC runs the services, a systemd unit file is a stray:
+    /// nothing runs it, and refusing would leave no way to uninstall.
+    #[test]
+    fn sudo_uninstall_ignores_a_user_unit_without_systemd() {
+        let alice = home_with(&[USER_UNIT, USER_DATA]);
+        for run in sudo_uninstalls().filter(|run| run.system_installed) {
+            let run = SudoUninstall {
+                systemd: false,
+                ..run
+            };
+            assert_eq!(run.misses(alice.path()), None, "{run:?}");
+        }
     }
 
     #[test]

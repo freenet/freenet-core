@@ -95,6 +95,21 @@ cli_ok() {
     cli "$@"
     [ "$rc" -eq 0 ] || fail "freenet $* exited $rc"
 }
+# As sudo would run it for the user, who in `user` mode may not use sudo.
+with_sudo() {
+    rc=0
+    out=$(env -i HOME=/root USER=root SUDO_USER="$E2E_USER" PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+        "$BIN" "$@" 2>&1 </dev/null) || rc=$?
+    printf '# freenet %s\n%s\n(exit %s)\n' "$*" "$out" "$rc"
+}
+# $1: what the refusal must say.
+refused_with_sudo() {
+    local advice=$1
+    shift
+    with_sudo "$@"
+    [ "$rc" -ne 0 ] || fail "with sudo, freenet $* claims success"
+    grep -qF "$advice" <<<"$out" || fail "with sudo, freenet $* does not say what to do instead"
+}
 service_install() {
     if [ "$MODE" = user ]; then cli_ok service install; else cli_ok service install --system; fi
     [ -f "$UNIT" ] || fail "service install wrote no $UNIT"
@@ -219,12 +234,54 @@ if [ "$MODE" = user ]; then
     must_serve "after service enable"
 fi
 
+if [ "$MODE" = user ]; then
+    log "uninstalling with sudo does not miss the user's own service (backlog #996)"
+    node=$(pids)
+    # $1: what was done.
+    must_be_undisturbed() {
+        [ -x "$BIN" ] || fail "$1 removed $BIN"
+        if [ ! -f "$UNIT" ] || [ ! -L "$WANTS" ]; then fail "$1 removed the user's service"; fi
+        must_have_data "after $1"
+        if [ "$(pids)" != "$node" ] || ! serving; then fail "$1 disturbed the node"; fi
+    }
+    for command in "uninstall --purge" "uninstall --system --keep-data" "service uninstall --purge"; do
+        # shellcheck disable=SC2086 # the command is several words
+        refused_with_sudo "as $E2E_USER, without sudo" $command
+        must_be_undisturbed "sudo freenet $command"
+    done
+    refused_with_sudo "without sudo or --system" uninstall --system --purge
+    must_be_undisturbed "sudo freenet uninstall --system --purge"
+    # `sudo freenet service install` without --system leaves this behind.
+    install -D -m 0644 "$UNIT" /root/.config/systemd/user/freenet.service
+    refused_with_sudo "as $E2E_USER, without sudo" uninstall --purge
+    rm /root/.config/systemd/user/freenet.service
+    must_be_undisturbed "sudo freenet uninstall with a unit in root's home"
+
+    # Beside a system-wide service, which only root can remove.
+    system_unit=/etc/systemd/system/freenet.service
+    printf '[Service]\nUser=%s\nExecStart=/bin/true\n' "$E2E_USER" >"$system_unit"
+    systemctl daemon-reload
+    refused_with_sudo "First run \`freenet service uninstall --keep-data\` as $E2E_USER" uninstall --purge
+    [ -f "$system_unit" ] || fail "the refused command removed $system_unit"
+    must_be_undisturbed "sudo freenet uninstall beside a system-wide service"
+    with_sudo service uninstall --system --keep-data
+    [ "$rc" -eq 0 ] || fail "cannot remove just the system-wide service"
+    [ ! -e "$system_unit" ] || fail "service uninstall --system left $system_unit"
+    must_be_undisturbed "removing the system-wide service"
+    ok "with sudo, the user's own service is never missed"
+fi
+
 log "service uninstall --keep-data, and installing again"
 must_have_data "before service uninstall"
 cli_ok service uninstall --keep-data
 must_be_gone "after service uninstall"
 must_be_unregistered "service uninstall"
 must_have_data "after service uninstall --keep-data"
+if [ "$MODE" = user ]; then
+    refused_with_sudo "To keep those files" uninstall --purge
+    must_have_data "after sudo freenet uninstall without a service"
+    [ -x "$BIN" ] || fail "the refused command removed $BIN"
+fi
 service_install
 cli_ok service start
 must_serve "after installing the service again"
@@ -256,12 +313,19 @@ cli_ok service uninstall --purge
 must_be_gone "after service uninstall --purge"
 must_be_unregistered "service uninstall --purge"
 must_have_no_data "service uninstall --purge"
+cli_ok service uninstall --keep-data
+grep -qF "No Freenet service was installed" <<<"$out" || fail "service uninstall does not say that there was no service"
 
 log "freenet uninstall --purge"
 service_install
 cli_ok service start
 must_serve "after a purge and a new install"
 must_have_data "before freenet uninstall"
+if [ "$MODE" = system ]; then
+    # `sudo freenet service install` without --system fails and leaves this,
+    # which must not be taken for the service to remove (backlog #996).
+    install -D -m 0644 "$UNIT" /root/.config/systemd/user/freenet.service
+fi
 cli_ok uninstall --purge
 must_be_gone "after freenet uninstall --purge"
 must_be_unregistered "freenet uninstall --purge"
