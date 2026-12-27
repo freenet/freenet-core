@@ -43,8 +43,10 @@
 //!   contract in debt may still go, against a single node-wide allowance that
 //!   refills at [`IDLE_UPLINK_SHARE`] of the cap. Contracts take turns. Without
 //!   it a relay with an idle uplink sat on a 5 MB leg for about 20 minutes.
-//!   The allowance is shared, so creating contracts does not enlarge it. See
-//!   [`IdleShare`].
+//!   The allowance is shared, so creating contracts does not enlarge it. A leg
+//!   to a slow reader stops counting as the one in progress after
+//!   `STREAM_PERMIT_HOLD`, so such legs can overlap; the allowance still bounds
+//!   their bytes. See [`IdleShare`].
 //! - When a contract has spent over half its burst (`tokens < burst / 2`) or
 //!   when admitting another leg could overshoot remaining tokens based on its
 //!   queued `state_size`, at most one un-debited leg probes at a time so a
@@ -100,7 +102,8 @@ pub(crate) const CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC: f64 = 4.0 * 1024.0;
 /// Sustained per-contract rate on a node WITHOUT an upload cap, and the
 /// ceiling for a capped one: 32 KiB/s (~2.8 GB/day per contract per node).
 /// Applying it to capped nodes too means that setting a cap never gives a
-/// contract more than an uncapped node would.
+/// contract a higher rate of its own than an uncapped node would. (The idle
+/// share, [`IDLE_UPLINK_SHARE`], does grow with the cap.)
 ///
 /// "Without an upload cap" means no total cap: gateways, hosted-mode servers,
 /// `total-bandwidth-limit = 0`, and a peer that set only the per-connection
@@ -210,6 +213,11 @@ pub(crate) const SMALL_LEG_RATE_BYTES_PER_SEC: f64 = 512.0;
 /// This is what contracts already over their own budget can add, all together,
 /// by updating without pause: about 43 GB a day on a default 1 MB/s peer. The
 /// operator chooses the cap, so a peer with a larger one lends more.
+///
+/// Besides bytes, an idle leg occupies one of the large lane's two permits for
+/// up to `STREAM_PERMIT_HOLD`, so large legs of contracts within their budget
+/// that arrive meanwhile share the other. Turns are per leg, not per byte: a
+/// contract may wait for a maximum-size leg of each other contract in debt.
 pub(crate) const IDLE_UPLINK_SHARE: f64 = 0.5;
 
 /// Upload cap assumed for the idle share on a node without a total cap: the
@@ -559,8 +567,10 @@ impl IdleShare {
 
 /// Held while a leg admitted through the idle share occupies the node's one
 /// idle slot. The queue ties it to the send's lane permit, so it lasts until
-/// the send ends or has held its lane for `STREAM_PERMIT_HOLD`, whichever is
-/// first: a peer that reads slowly cannot keep the slot for longer.
+/// the send ends or its stream has run for `STREAM_PERMIT_HOLD`, whichever is
+/// first: a peer that reads a stream slowly cannot keep the slot for longer.
+/// Time the send spends before its stream starts (negotiating an offer,
+/// waiting for a large-lane permit) comes on top.
 pub(crate) struct IdleSlot(Arc<BroadcastBudget>);
 
 impl Drop for IdleSlot {
@@ -1042,8 +1052,12 @@ impl BroadcastBudget {
             }
             ClaimTarget::Idle => {
                 if let (Some(idle), Some(bytes)) = (&self.idle, wire_bytes) {
-                    let mut idle = idle.lock();
-                    idle.tokens = (idle.tokens - bytes as f64).max(-MAX_DEBT_BYTES);
+                    // In full, unlike a contract's own bucket: a leg can be
+                    // twice `MAX_DEBT_BYTES` (a state plus a summary as
+                    // large), and forgiving the rest would double the share.
+                    // One leg at a time, admitted when nothing is owed, is
+                    // all the bound this debt needs.
+                    idle.lock().tokens -= bytes as f64;
                 }
                 // Nothing waits on this commit: lanes held back by the idle
                 // share poll, and the end of the send wakes both.
@@ -1382,6 +1396,54 @@ mod tests {
         let total = idle_bytes_sent(40, RELAY_CAP, RELAY_LEG, horizon);
         let share = RELAY_CAP as f64 * IDLE_UPLINK_SHARE * horizon.as_secs_f64();
         assert!(total as f64 <= share + RELAY_LEG as f64, "sent {total}");
+    }
+
+    /// A leg can carry a maximum-size state and a summary as large. All of it
+    /// must be repaid: with the per-contract debt clamp of 50 MiB such legs got
+    /// twice the share, the whole uplink.
+    #[test]
+    fn legs_above_the_contract_debt_clamp_are_charged_in_full() {
+        let cap = crate::config::DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT;
+        let leg = 2 * MAX_DEBT_BYTES as usize;
+        // Shorter than the 2,621 s in which the contract repays its own debt
+        // and could send within its budget again.
+        let horizon = Duration::from_secs(2400);
+        let total = idle_bytes_sent(1, cap, leg, horizon);
+        let share = cap as f64 * IDLE_UPLINK_SHARE * horizon.as_secs_f64();
+        assert!(
+            total as f64 <= share + leg as f64,
+            "sent {total} of {share}"
+        );
+        assert!(total as f64 >= 0.9 * share, "sent only {total} of {share}");
+    }
+
+    /// A contract that appears after others have used the share queues behind
+    /// them, so creating contracts does not buy turns.
+    /// FALSIFY: create buckets with `last_idle_turn: 0`.
+    #[test]
+    fn a_new_contract_does_not_jump_the_idle_queue() {
+        let (budget, clock, _sent) = idle_budget(RELAY_CAP);
+        let last_turn = |c: &ContractInstanceId| {
+            let (now, rate, burst) = budget.snapshot();
+            match budget.idle_candidacy(c, RELAY_LEG, now, rate, burst) {
+                IdleCandidacy::InDebt { last_turn } => last_turn,
+                IdleCandidacy::WithinBudget | IdleCandidacy::Serialized => {
+                    panic!("the contract is in debt")
+                }
+            }
+        };
+        let (first, second, newcomer) = (cid(1), cid(2), cid(3));
+        for c in [&first, &second] {
+            sink_into_debt(&budget, c);
+        }
+        open_idle_share(&budget, &clock);
+        for c in [&first, &second] {
+            drop(idle_claim(&budget, c, RELAY_LEG).expect("idle uplink"));
+        }
+        sink_into_debt(&budget, &newcomer);
+        assert!(last_turn(&first) < last_turn(&second));
+        assert!(last_turn(&first) < last_turn(&newcomer));
+        assert!(last_turn(&second) <= last_turn(&newcomer));
     }
 
     /// The idle share follows the node's cap; without one it is what a default
@@ -2548,6 +2610,13 @@ mod tests {
             !send_leg(&budget, &cid_u32(700_001), PROBE),
             "large legs stay deferred on the indebted overflow bucket"
         );
+        // #6854: such a contract competes for the idle share like any other
+        // in debt. Counted as within budget, it would keep the share shut.
+        let (now, rate, burst) = budget.snapshot();
+        assert!(matches!(
+            budget.idle_candidacy(&cid_u32(700_001), PROBE, now, rate, burst),
+            IdleCandidacy::InDebt { .. }
+        ));
     }
 
     /// #6841 review: wire bytes of a fast-path leg beyond `SMALL_LEG_BYTES`

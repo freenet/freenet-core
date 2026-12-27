@@ -852,7 +852,8 @@ WHEN adding a way for a broadcast leg, fan-out or heal to end:
     count `sent_full` / `sent_delta` but no `wire_stream` or stream fate, since
     its `send_stream` gives no completion signal; it has no queue, so it never
     counts `skip_superseded` or `skip_evicted`; and it does not enforce the
-    per-contract byte budget (#5057), so it never counts `budget_deferred`.
+    per-contract byte budget (#5057), so it never counts `budget_deferred` or
+    `budget_idle_send`.
   → A stream's fate goes through `record_propagation_stream_fate` (or
     `PropagationSink::record_stream_fate`), which maps the completion signal
     to its `wire_stream_*` event.

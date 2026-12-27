@@ -267,6 +267,7 @@ pub(crate) struct OpManager {
     /// Per-contract outbound broadcast byte budget (#5057). Bounds what any
     /// single contract can push onto the wire regardless of subscriber count,
     /// deferring and coalescing pending legs while a contract is in debt.
+    /// Contracts in debt also share one allowance of idle upload (#6854).
     pub broadcast_budget: Arc<crate::node::network_bridge::broadcast_budget::BroadcastBudget>,
     /// Verify-soon checks of this node's own originated UPDATEs (#6143),
     /// driven by `verify_soon::run_verify_soon`.

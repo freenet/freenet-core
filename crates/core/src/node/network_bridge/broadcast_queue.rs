@@ -1441,7 +1441,8 @@ mod queue {
         /// lanes: if that entry is in the other lane, that lane's drain takes
         /// it at its next poll. `has_permit` says whether a lane could start a
         /// send now; a lane that could not does not hold the turn, so the
-        /// drain never waits for a permit with an idle entry in hand.
+        /// drain does not wait for a permit with an idle entry in hand (unless
+        /// a parked send takes the last one just then).
         fn pop_idle(
             &mut self,
             lane: QueuedPayloadClass,
@@ -4465,6 +4466,11 @@ mod queue {
                 pool.clone(),
             );
             permit.idle_slot = claim.take_idle_slot();
+            // Parked for an offer, the send has no lane permit and its bytes
+            // are not charged yet, but the slot stays taken.
+            let park_slot = permit.try_park_for_offer().expect("parking is free");
+            assert_eq!(budget.idle_check(), IdleCheck::NotYet { wake_in: None });
+            permit.restore_after_offer(RELAY_LEG, park_slot).await;
             claim.commit_wire_bytes(1);
             let (_never_done, done) = tokio::sync::oneshot::channel::<()>();
             let send = tokio::spawn(super::super::await_stream_completion_releasing_permit(
