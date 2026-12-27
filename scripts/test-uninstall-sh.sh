@@ -171,6 +171,7 @@ STUB
 }
 stop_case "failed stop: nothing is removed" 1 yes kept
 stop_case "failed stop without the user's systemd: the unit goes" 1 no removed
+stop_case "no such service loaded: the unit goes" 5 yes removed
 stop_case "successful stop: the unit goes" 0 yes removed
 if grep -q '^    stop_user_service$' "$UNINSTALL"; then
     pass "main flow: stop_user_service"

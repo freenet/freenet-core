@@ -1194,6 +1194,25 @@ mod tests {
         assert!(!has_running_service_process(&with_node, 7000));
     }
 
+    /// A Freenet started as administrator hides its command line from a normal
+    /// prompt. The uninstall must not take it for "nothing runs".
+    #[test]
+    fn service_process_in_cannot_tell_without_a_command_line() {
+        let own = (1u32, "\"C:\\bin\\freenet.exe\" uninstall".to_string());
+        let installer = (2u32, "\"C:\\Downloads\\freenet.exe\"".to_string());
+        let node = (3u32, "\"C:\\bin\\freenet.exe\" network".to_string());
+        let unreadable = (4u32, String::new());
+
+        assert_eq!(service_process_in(&[], 1), Some(false));
+        let quiet = [own.clone(), installer];
+        assert_eq!(service_process_in(&quiet, 1), Some(false));
+        let hidden = [own.clone(), unreadable.clone()];
+        assert_eq!(service_process_in(&hidden, 1), None);
+        // Our own command line does not matter.
+        assert_eq!(service_process_in(&hidden[1..], 4), Some(false));
+        assert_eq!(service_process_in(&[own, unreadable, node], 1), Some(true));
+    }
+
     /// The uninstall deletes the node's files only after this says yes, so a
     /// process that stays and a listing that fails must both be a no.
     #[test]

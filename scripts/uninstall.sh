@@ -173,13 +173,23 @@ stop_user_service() {
     fi
     info "Stopping user systemd service..."
     # This also succeeds for a service that is not running.
-    if ! stop_output=$(systemctl --user stop freenet.service 2>&1); then
+    stop_status=0
+    stop_output=$(systemctl --user stop freenet.service 2>&1) || stop_status=$?
+    if [ "$stop_status" -ne 0 ]; then
         # Whose systemd runs it: not ours under a sudo that keeps HOME.
-        unit_uid=$(stat -c %u "$UNIT" 2>/dev/null || id -u)
+        own_uid=$(id -u)
+        unit_uid=$own_uid
+        if [ "$own_uid" -eq 0 ]; then
+            unit_uid=$(stat -c %u "$UNIT" 2>/dev/null || echo 0)
+        fi
         user_run="${RUN_USER_DIR}/${unit_uid}"
+        if [ "$stop_status" -eq 5 ] && [ "$unit_uid" -eq "$own_uid" ]; then
+            # Our systemd answered that it has no such service loaded, for
+            # example because the unit file is broken or not where it looks.
+            :
         # Without that systemd the service does not run either. A directory we
         # may not look into counts as running.
-        if [ -e "$user_run/systemd" ] || { [ -d "$user_run" ] && [ ! -x "$user_run" ]; }; then
+        elif [ -e "$user_run/systemd" ] || { [ -d "$user_run" ] && [ ! -x "$user_run" ]; }; then
             error "Could not stop the Freenet service, so nothing was removed.
        ${stop_output}
        If systemctl could not connect to the bus (as after su or in cron), log in
