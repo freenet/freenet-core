@@ -969,7 +969,7 @@ node-wide line and the `prop_*` telemetry fields still count it.
 subscribe and renewal answered over the ring by sending the upstream one digest
 of our summary (#6841). The upstream's `SummaryDigests` arm does the rest: equal
 digests send nothing, and a subscriber found behind gets the targeted heal. Keep
-it digest-only (a full-bytes fallback would ship a summary on every ~2 min
+it digest-only (a full-bytes fallback would ship a summary on every ~6 min
 renewal), spawned (it must not delay the subscribe's completion), and never
 replace it with an unconditional state send. A relay that forwarded a subscribe
 sends none: it fetches the state from the responder.

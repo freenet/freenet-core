@@ -15221,12 +15221,9 @@ struct UpdateBeforeLinkRun {
     answered_by: Option<usize>,
     /// Nodes the bridge had ring connections to at the end.
     bridge_neighbours: Vec<usize>,
-    /// State checks sent after a subscribe or renewal, and the heals the summary
-    /// exchange sent, over all nodes.
+    /// State checks sent after a subscribe or renewal, the heals the summary
+    /// exchange queued, and every send of the state, over all nodes.
     heal: freenet::dev_tool::stale_peer_heal_observations::Observations,
-    /// State broadcasts and targeted state sends logged for the contract, over
-    /// all nodes.
-    state_sends: usize,
 }
 
 const LINK_READER: usize = 4;
@@ -15467,12 +15464,6 @@ fn run_link_scenario(
             .filter(|n| result.node_is_connected_to(&label(LINK_BRIDGE), &label(*n)))
             .collect(),
         heal,
-        state_sends: logs
-            .iter()
-            .filter(|l| about_key(&l.kind))
-            // `UpdateEvent` is private, so match by name.
-            .filter(|l| format!("{:?}", l.kind).starts_with("Update(BroadcastEmitted"))
-            .count(),
     }
 }
 
@@ -15579,9 +15570,13 @@ fn test_subscribe_and_renewal_between_equal_states_send_no_state() {
         renewed.heal.subscribe_checks > first.heal.subscribe_checks,
         "precondition: the renewals must have been checked too: {first:?} {renewed:?}"
     );
-    // The setup broadcasts the state while the hosts form; renewing adds none.
+    // The setup sends the state while the hosts form; renewing adds none.
+    assert!(
+        first.heal.state_sends > 0,
+        "precondition: the setup's own sends must be counted: {first:?}"
+    );
     assert_eq!(
-        renewed.state_sends, first.state_sends,
+        renewed.heal.state_sends, first.heal.state_sends,
         "the renewals must not send the state: {first:?} {renewed:?}"
     );
 }

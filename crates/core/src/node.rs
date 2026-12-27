@@ -4110,12 +4110,12 @@ pub(crate) fn summaries_reply_in_form(
 /// send a targeted `SyncStateToPeer` (a delta where it can).
 ///
 /// Only for a peer known to decode digests. The full-bytes fallback would ship
-/// a whole summary on every ~2 min renewal; such a peer keeps the heartbeat as
-/// its only repair.
+/// a whole summary on every ~6 min lease renewal; such a peer keeps the heartbeat
+/// as its only repair. (A refusal still counts in `hash_first_declined_*`.)
 ///
 /// Best effort and spawned: the summarize runs on the contract handler's
 /// background lane and must not delay the subscribe's own completion. A check
-/// that is shed or dropped is made again by the next renewal.
+/// that is shed or dropped is made up for by the heartbeat or the next renewal.
 pub(crate) fn spawn_subscribe_state_check(
     op_manager: &Arc<OpManager>,
     key: freenet_stdlib::prelude::ContractKey,
@@ -4371,6 +4371,9 @@ pub mod stale_peer_heal_observations {
         pub heals_emitted: u64,
         /// State checks queued to the peer that answered a subscribe.
         pub subscribe_checks: u64,
+        /// Sends of the contract's state to one peer, full or delta, whether a
+        /// broadcast leg or a targeted heal.
+        pub state_sends: u64,
         /// Verify-soon `SummaryRequest`s queued, per target address.
         pub verify_requests_to: std::collections::BTreeMap<std::net::SocketAddr, u64>,
         /// Verify-soon replies that found the peer stale (including
@@ -4478,6 +4481,10 @@ pub mod stale_peer_heal_observations {
 
     pub(crate) fn record_subscribe_check(key: &ContractKey) {
         state().entry(*key).or_default().subscribe_checks += 1;
+    }
+
+    pub(crate) fn record_state_send(key: &ContractKey) {
+        state().entry(*key).or_default().state_sends += 1;
     }
 
     pub(crate) fn record_heal_emitted(key: &ContractKey) {
@@ -5128,7 +5135,8 @@ async fn handle_interest_sync_message(
                 // the fleet is past the floor, so 95-99% of its sends arrive
                 // here. Meanwhile a notification ships full bytes
                 // unconditionally (`send_proactive_summary_notification`), so a
-                // single-entry observation on the digest leg is churn-leg BY
+                // single-entry observation on the digest leg is churn-leg or a
+                // check after a subscribe (`SubscribeCheck`, #6841) BY
                 // CONSTRUCTION and is not the R4b population at all — which is
                 // why `SummaryObservation::digest` keeps it in separate buckets
                 // rather than folding it into `*_single`. Do not read this flag
@@ -5393,7 +5401,8 @@ async fn handle_interest_sync_message(
                                     // from the full-bytes one: a notification
                                     // ships full bytes unconditionally today, so
                                     // a single-entry observation arriving here is
-                                    // churn-leg by construction and is NOT part
+                                    // churn-leg or a subscribe check (#6841) by
+                                    // construction and is NOT part
                                     // of the population R4b's `p` is about
                                     // (#5153 review F1).
                                     crate::node::network_bridge::outbound_message_mix::

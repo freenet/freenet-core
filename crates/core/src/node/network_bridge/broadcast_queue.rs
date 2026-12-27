@@ -6244,6 +6244,8 @@ fn record_delivery_to_interest<T: crate::util::time_source::TimeSource + Sync>(
     payload_size: usize,
 ) {
     // Track delta vs full state sends for testing (PR #2763)
+    #[cfg(any(test, feature = "testing"))]
+    crate::node::stale_peer_heal_observations::record_state_send(key);
     if sent_delta {
         interest_manager.record_delta_send(state_size, payload_size);
         crate::config::GlobalTestMetrics::record_delta_send(payload_size);
