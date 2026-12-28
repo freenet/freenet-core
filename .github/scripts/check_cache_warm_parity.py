@@ -24,8 +24,8 @@ Against the ci.yml job with the SAME id it checks:
    up to the cache step (the toolchain action sets CARGO_* env the key hashes);
 2. the ``dtolnay/rust-toolchain`` inputs are identical (and present);
 3. the ``Swatinem/rust-cache`` reference, inputs and step env are identical,
-   except ``save-if``, which is checked separately: the ci.yml twin must save
-   only from main (exactly ``SAVE_IF_MAIN``), and the warm job must save;
+   except ``save-if``, which is checked separately: the warm job must save,
+   and the ci.yml twin must not (see below);
 4. the compile signatures are identical: each cargo build/test/nextest/run/
    check/clippy/bench/doc command reduced to the flags that decide what is
    compiled, plus every ``make`` invocation, EACH paired with the compile-
@@ -36,22 +36,22 @@ Against the ci.yml job with the SAME id it checks:
 5. ``apt-get install`` package sets are identical;
 6. the warm job runs on the same kind of runner as its twin: a Ubicloud
    runner with the same label suffix (architecture, OS variant), or, for a
-   GitHub-hosted twin (macOS), the identical label, since GitHub's cache
+   GitHub-hosted twin (macOS, Windows), the identical label, since GitHub's cache
    backend is only written by GitHub-hosted runners; its display name starts with
    ``Warm cache:`` -- scripts/release.sh excludes check runs by that prefix,
    and a name that matched a required context would impersonate it.
 
-It also DISCOVERS which ci.yml jobs need a twin: a job (Ubicloud or macOS) whose
-rust-cache has a conditional ``save-if`` and whose ``if:`` gates on
+It also DISCOVERS which ci.yml jobs need a twin: a job, on any runner, that uses
+rust-cache and whose ``if:`` gates on
 ``github.event_name`` without ever admitting ``== 'push'`` (a push admitted only
 for a non-main branch, like the release gate's
 ``github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v')``,
 does not count: that run cannot save a main-scoped entry). It fails if such a
 job has no twin, or if a warm job's twin no longer needs one.
 
-And on any runner, a ci.yml job that never runs on a push to main must not save
-its rust-cache unconditionally: each PR and merge queue entry would upload its
-own copy, which no other ref can restore.
+Such a job's own ``save-if`` must be exactly ``SAVE_IF_MAIN`` or ``false``: with
+anything else, PRs or merge queue entries can upload their own copies, which no
+other ref can restore.
 
 A job in another workflow can also BORROW a warm entry: its rust-cache step names
 the warm job's key through ``shared-key`` (playwright-shell.yml does, see
@@ -86,7 +86,8 @@ COMPILE_ENV_RE = re.compile(
     r"^(CARGO_(?!TERM_)|RUSTFLAGS$|RUSTDOCFLAGS$|RUSTC|CC$|CC_|CFLAGS|CXX|"
     r"CMAKE|PKG_CONFIG|LIBCLANG|BINDGEN|OPENSSL_|SDKROOT$|MACOSX_DEPLOYMENT_TARGET$)"
 )
-EXPORT_RE = re.compile(r"^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+# bash `export VAR=value`, or PowerShell `$env:VAR = value` (Windows jobs).
+EXPORT_RE = re.compile(r"^\s*(?:export\s+|\$env:)([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
 INLINE_ENV_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|\S+)\s+")
 CARGO_CMD_RE = re.compile(
     r"\bcargo\s+(build|nextest\s+run|test|run|check|clippy|bench|doc)\b(.*)"
@@ -237,13 +238,14 @@ def _step_key(step: list[str], key: str) -> tuple[str | None, list[str]]:
 
 
 def _logical_lines(lines: list[str]) -> list[str]:
-    """Shell lines with ``\\`` continuations joined and comments dropped."""
+    """Shell lines with continuations joined (``\\``, or PowerShell's trailing
+    backtick) and comments dropped."""
     out, buf = [], ""
     for raw in lines:
         s = raw.strip()
         if s.startswith("#"):
             continue
-        if s.endswith("\\"):
+        if s.endswith(("\\", " `")):
             buf += s[:-1] + " "
             continue
         out.append(buf + s)
@@ -287,32 +289,17 @@ def _cache_steps(job: list[str]) -> list[tuple[str, dict, dict]]:
     return _uses_inputs(job, "Swatinem/rust-cache")
 
 
-def _restore_only_on_prs(job: list[str]) -> bool:
-    steps = _cache_steps(job)
-    return bool(steps) and all(_norm(w.get("save-if", "")) == SAVE_IF_MAIN
-                               for _, w, _ in steps)
-
-
 def needs_warm_twin(job: list[str]) -> bool:
     """A job that restores a cache it can never write itself.
 
-    Its rust-cache saves conditionally, and its ``if:`` gates on the event
-    without admitting a push, so it never runs where it could save a
-    main-scoped entry. Clippy (no ``if:``) runs on main pushes and saves its
-    own. The runner may be Ubicloud or GitHub-hosted (macOS): each has its own
-    cache backend, so the warm job must run on the same kind of runner (see the
-    runner check in ``check``).
+    It uses rust-cache, and its ``if:`` gates on the event without admitting a
+    push, so it never runs where it could save a main-scoped entry. Clippy (no
+    ``if:``) runs on main pushes and saves its own. The runner may be Ubicloud
+    or GitHub-hosted (macOS, Windows): each has its own cache backend, so the
+    warm job must run on the same kind of runner (see the runner check in
+    ``check``).
     """
-    # windows_unit has the same shape (#6236) and no warm twin yet; widen this
-    # to GitHub-hosted runners generally when one is added.
-    ro = _runs_on(job)
-    if "ubicloud" not in ro and not ro.startswith("macos-"):
-        return False
-    steps = _cache_steps(job)
-    if not steps or not any(w.get("save-if", "").strip() not in ("", "true")
-                            for _, w, _ in steps):
-        return False
-    return _never_runs_on_main(job)
+    return bool(_cache_steps(job)) and _never_runs_on_main(job)
 
 
 def _never_runs_on_main(job: list[str]) -> bool:
@@ -494,10 +481,10 @@ def check(ci_text: str, warm_text: str, ci_name: str = "ci.yml",
               if needs_warm_twin(extract_job(ci_text, j) or [])]
     if not needed:
         errors.append(
-            f"{ci_name}: no job looks like it needs a warm twin (Ubicloud or macOS runner, "
-            f"conditional rust-cache save-if, `if:` on event_name without "
-            f"'push'). Either the discovery rule no longer matches {ci_name}, "
-            f"or {warm_name} is dead weight; find out which before silencing this."
+            f"{ci_name}: no job looks like it needs a warm twin (rust-cache "
+            f"step, `if:` on event_name without 'push'). Either the discovery "
+            f"rule no longer matches {ci_name}, or {warm_name} is dead weight; "
+            f"find out which before silencing this."
         )
     for job_id in needed:
         if job_id not in ids:
@@ -508,18 +495,16 @@ def check(ci_text: str, warm_text: str, ci_name: str = "ci.yml",
                 f"scratch. Add a warm twin with the same job id."
             )
 
-    for job_id in job_ids(ci_text):
-        job = extract_job(ci_text, job_id) or []
-        if _never_runs_on_main(job) and any(
-                _norm(w.get("save-if", "")) in ("", "true")
-                for _, w, _ in _cache_steps(job)):
+    for job_id in needed:
+        if any(_norm(w.get("save-if", "")) not in ("false", SAVE_IF_MAIN)
+               for _, w, _ in _cache_steps(extract_job(ci_text, job_id) or [])):
             errors.append(
                 f"{ci_name}: job `{job_id}` never runs on a push to main but "
-                f"saves its Rust cache on every run. Only the PR or merge queue "
-                f"entry that saved a copy can restore it, and the copies compete "
-                f"with main's entries for the repo's cache space. Drop the "
-                f"rust-cache step, or set `save-if: {SAVE_IF_MAIN}` and add a "
-                f"warm twin in {warm_name}."
+                f"can save its Rust cache on other runs. Only the PR or merge "
+                f"queue entry that saved a copy can restore it, and the copies "
+                f"compete with main's entries for the repo's cache space. Set "
+                f"`save-if: {SAVE_IF_MAIN}` and keep a warm twin in "
+                f"{warm_name}, or drop the rust-cache step (and any twin)."
             )
 
     for job_id in ids:
@@ -537,8 +522,8 @@ def check(ci_text: str, warm_text: str, ci_name: str = "ci.yml",
             errors.append(
                 f"{warm_name}: job `{job_id}` warms a cache its {ci_name} twin "
                 f"does not need from it: the twin runs on pushes to main (so it "
-                f"saves its own entry), saves unconditionally, or is not on "
-                f"a Ubicloud or macOS runner. Delete the warm job, or restore the twin's shape."
+                f"saves its own entry) or has no rust-cache step. Delete the "
+                f"warm job, or restore the twin's shape."
             )
 
         ci_env, warm_env = _job_env(ci_job), _job_env(warm_job)
@@ -580,13 +565,6 @@ def check(ci_text: str, warm_text: str, ci_name: str = "ci.yml",
             differ("Swatinem/rust-cache reference, inputs or step env "
                    "(save-if excluded)", job_id, ci_rc, warm_rc, key_why)
 
-        if ci_rc and not _restore_only_on_prs(ci_job):
-            errors.append(
-                f"{ci_name}: job `{job_id}`: every rust-cache step must have "
-                f"exactly `save-if: {SAVE_IF_MAIN}`. Anything looser lets PR "
-                f"runs upload a 1-2 GB entry only that branch can read, which is "
-                f"what {warm_name} replaced."
-            )
         for _, w, _ in _cache_steps(warm_job):
             save_if = _norm(w.get("save-if", ""))
             if save_if not in ("", "true", SAVE_IF_MAIN):
@@ -944,12 +922,12 @@ def _cases() -> list[tuple[str, str, str, str | None]]:
                "      - uses: Swatinem/rust-cache@v2\n        with:\n          save-if",
                "      - uses: actions/checkout@v7\n      - uses: Swatinem/rust-cache@v2\n        with:\n          save-if"),
      "in order"),
-    ("a CI job that saves unconditionally does not need a twin",
+    ("a warmed CI job that saves unconditionally",
      _sub(_CI, "          save-if: ${{ github.ref == 'refs/heads/main' }}\n          key: ci-",
           "          key: ci-"),
      _sub(_WARM, "          save-if: ${{ github.ref == 'refs/heads/main' }}\n          key: ci-",
           "          key: ci-"),
-     "does not need from it"),
+     "can save its Rust cache on other runs"),
     ("toolchain bumped in CI only", _sub(_CI, "1.100.1", "1.95.0"), _WARM,
      "rust-toolchain inputs"),
     ("toolchain target dropped from warm",
@@ -970,7 +948,9 @@ def _cases() -> list[tuple[str, str, str, str | None]]:
     ("CI save-if loosened to also save on PRs",
      _sub(_CI, "save-if: ${{ github.ref == 'refs/heads/main' }}",
           "save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}"),
-     _WARM, "exactly `save-if:"),
+     _WARM, "job `test_unit` never runs on a push to main"),
+    ("a warmed CI job that never saves is fine",
+     _sub(_CI, "save-if: ${{ github.ref == 'refs/heads/main' }}", "save-if: false"), _WARM, None),
     ("warm save-if false", _CI,
      _sub(_WARM, "save-if: ${{ github.ref == 'refs/heads/main' }}", "save-if: false"),
      "can stop the warm job saving"),
@@ -991,6 +971,12 @@ def _cases() -> list[tuple[str, str, str, str | None]]:
      _sub(_CI, "--exclude ping-types", "-p extra --exclude ping-types"), _WARM, cmds),
     ("RUSTFLAGS exported inside a CI script",
      _sub(_CI, "          cargo build --locked\n", "          export RUSTFLAGS=-Dwarnings\n          cargo build --locked\n"),
+     _WARM, cmds),
+    ("RUSTFLAGS set the PowerShell way inside a CI script",
+     _sub(_CI, "          cargo build --locked\n", "          $env:RUSTFLAGS = '-Dwarnings'\n          cargo build --locked\n"),
+     _WARM, cmds),
+    ("flag on a PowerShell continuation line in CI only",
+     _sub(_CI, "          cargo build --locked\n", "          cargo build --locked `\n            --release\n"),
      _WARM, cmds),
     ("inline RUSTFLAGS prefix on a CI command",
      _sub(_CI, "          cargo build --locked\n", "          RUSTFLAGS=-Dwarnings cargo build --locked\n"),
@@ -1053,6 +1039,9 @@ def _cases() -> list[tuple[str, str, str, str | None]]:
     ("GitHub-hosted (macOS) twin with an identical runner label",
      _sub(_CI, "runs-on: ubicloud-standard-16", "runs-on: macos-latest"),
      _sub(_WARM, "runs-on: ubicloud-standard-8", "runs-on: macos-latest"), None),
+    ("GitHub-hosted (Windows) twin with an identical runner label",
+     _sub(_CI, "runs-on: ubicloud-standard-16", "runs-on: windows-latest"),
+     _sub(_WARM, "runs-on: ubicloud-standard-8", "runs-on: windows-latest"), None),
     ("GitHub-hosted twin warmed on another runner label",
      _sub(_CI, "runs-on: ubicloud-standard-16", "runs-on: macos-latest"),
      _sub(_WARM, "runs-on: ubicloud-standard-8", "runs-on: macos-14"), "runner label"),
@@ -1068,6 +1057,20 @@ def _cases() -> list[tuple[str, str, str, str | None]]:
     ("the same job is fine once a push to main can write the entry",
      _CI + _sub(_UNCONDITIONAL_SAVE_JOB, "startsWith(github.ref, 'refs/heads/release/v')",
                 "github.ref == 'refs/heads/main'"), _WARM, None),
+    *((f"the same job with `save-if: {save_if}` is still flagged",
+       _CI + _sub(_UNCONDITIONAL_SAVE_JOB, "rust-cache@v2\n",
+                  f"rust-cache@v2\n        with:\n          save-if: {save_if}\n"),
+       _WARM, "job `win_check` never runs on a push to main")
+      for save_if in ("true", '"true"', "${{ true }}",
+                      "${{ github.event_name == 'pull_request' }}")),
+    ("one of two rust-cache steps in a job saves on every run",
+     _sub(_CI, "      - name: Build\n",
+          "      - uses: Swatinem/rust-cache@v2\n      - name: Build\n"),
+     _WARM, "can save its Rust cache on other runs"),
+    ("the same job, saving on main only, needs a warm twin",
+     _CI + _sub(_UNCONDITIONAL_SAVE_JOB, "rust-cache@v2\n",
+                f"rust-cache@v2\n        with:\n          save-if: {SAVE_IF_MAIN}\n"),
+     _WARM, "has no warm job `win_check`"),
     ("the same job is fine without a rust-cache step",
      _CI + _sub(_UNCONDITIONAL_SAVE_JOB, "      - uses: Swatinem/rust-cache@v2\n", ""),
      _WARM, None),

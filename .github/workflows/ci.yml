@@ -39,10 +39,10 @@ name: CI
 #      commit it will tag (the soaked ship_sha plus the version bump) to that
 #      branch and waits for this run (scripts/wait_for_release_ci.sh), so what
 #      ships is known-green. Pinned by scripts/wait_for_release_ci_test.sh.
-# 8. Unit & Integration, Simulation and macOS Service Unit restore a
-#    main-scoped Rust cache and never save on PRs. The entries are written by
-#    ci-cache-warm.yml, which mirrors those jobs' ids, env and build commands;
-#    check_cache_warm_parity.py keeps them in step.
+# 8. Unit & Integration, Simulation, macOS Service Unit and Windows Service
+#    Unit restore a main-scoped Rust cache and never save on PRs. The entries
+#    are written by ci-cache-warm.yml, which mirrors those jobs' ids, env and
+#    build commands; check_cache_warm_parity.py keeps them in step.
 
 on:
   push:
@@ -923,8 +923,8 @@ jobs:
     # GitHub-hosted, not Ubicloud (#6244). Lint output does not depend on
     # machine speed, so a 4-vCPU runner cannot make this check flaky, and on a
     # public repo it is free; on ubicloud-standard-8 it cost about $33/month.
-    # The PR critical path is the Windows/macOS unit jobs (~37 min), so a
-    # slower Clippy does not delay the verdict. Its cache lives in GitHub's
+    # Other jobs take longer (NAT Validation, the Windows/macOS unit jobs), so
+    # a slower Clippy does not delay the verdict. Its cache lives in GitHub's
     # backend, which shares a 10 GB limit with the Windows/macOS jobs: hence
     # `save-if` main below, and no warm twin is needed because this job runs
     # on main pushes and saves its own entry.
@@ -1074,7 +1074,7 @@ jobs:
       # successful runs (to 2026-12-28) still built cold. A hit saves about 8
       # minutes, but in none of those runs was this job the last to finish, so
       # a warm twin in ci-cache-warm.yml would not make PRs faster. That room
-      # is better kept for windows_unit, which usually is the last (#6236).
+      # goes to windows_unit, the last to finish in most of them (#6236).
       - name: Clippy (all targets)
         run: cargo clippy --locked -p freenet -p fdev --all-targets -- -D warnings
 
@@ -1547,12 +1547,13 @@ jobs:
   windows_unit:
     name: Windows Service Unit
     runs-on: windows-latest
-    # Every run compiles cold: the cache step below saves only on main, where
-    # this job never runs, and it has no warm twin in ci-cache-warm.yml yet
-    # (#6236). A cold Windows compile of the full freenet bin + test harness
-    # (wasmtime, tao, tray-icon, criterion, proptest, ...) takes the job to a
-    # median of 32 minutes and up to 39 (90 runs, 2026-12-28). Revisit the 60
-    # downward once a warm twin exists.
+    # Sized for a cold build, which still happens after an eviction or when a PR
+    # changes the toolchain or ci-cache-warm.yml: a median of 32 minutes and up
+    # to 39 (90 runs, 2026-12-28). In five sampled logs, 17 to 27 of those minutes
+    # went to compiling dependencies.
+    # Otherwise ci-cache-warm.yml's `windows_unit` job writes the cache entry
+    # this job restores, because this job never runs on main (#6236).
+    # check_cache_warm_parity.py keeps the two in step.
     timeout-minutes: 60
     # Same conditions as test_unit (see test_unit comment for details).
     if: |
@@ -1577,6 +1578,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          # See the `key` note on test_unit's cache step.
+          key: ci-${{ hashFiles('.github/workflows/ci-cache-warm.yml') }}
 
       # nextest via the maintained action, not a hand-rolled download.
       # Rationale at the first of these in ci.yml (test_unit job); see #5296.
@@ -1941,7 +1944,7 @@ jobs:
     # jobs restore. The price: a cold PR run took a median of 20 min and at worst
     # 29 in the Dec 2026 trial (#6244), which makes this the slowest required
     # check, typically about 7 min behind the next. Windows Service Unit (not
-    # required) is usually slower still, with a median of 34 min.
+    # required) is slower still when it builds cold, with a median of 32 min.
     # Release runs build cold too: a daily paid warm-up on Ubicloud is not worth
     # it for a few releases a week.
     runs-on: "${{ (github.event_name == 'push' || (github.event_name == 'merge_group' && startsWith(github.event.merge_group.head_commit.message, 'build: release'))) && 'ubicloud-standard-8' || 'ubuntu-24.04' }}"
