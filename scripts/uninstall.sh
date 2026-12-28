@@ -162,41 +162,64 @@ warn_openrc_service() {
 # Where each logged-in user's systemd keeps its files.
 RUN_USER_DIR=/run/user
 
+# Root's home directory.
+ROOT_HOME=~root
+
+# If root runs this with another user's HOME (su -m, a sudo that keeps it), print
+# the IDs of the users other than root who own it or the service unit $1 in it.
+other_users() {
+    if [ "$(id -u)" -ne 0 ] || [ "${HOME%/}" = "$ROOT_HOME" ]; then return 0; fi
+    for ou_uid in $(stat -c %u "${HOME}/." 2>/dev/null) $(stat -c %u "$1" 2>/dev/null); do
+        if [ "$ou_uid" -ne 0 ]; then echo "$ou_uid"; fi
+    done
+}
+
+# True if the systemd of the user with ID $1 may be running. Without it their
+# service does not run either. A directory we may not look into counts as running.
+user_systemd_may_run() {
+    [ -e "${RUN_USER_DIR}/$1/systemd" ] ||
+        { [ -d "${RUN_USER_DIR}/$1" ] && [ ! -x "${RUN_USER_DIR}/$1" ]; }
+}
+
 # Stop and remove the user's systemd service. Exits, with nothing removed, if
 # the service may still be running: Freenet's files must not be deleted under it.
 stop_user_service() {
     UNIT="${HOME}/.config/systemd/user/freenet.service"
+    others=$(other_users "$UNIT")
+    if [ -n "$others" ]; then
+        # `systemctl --user` would reach root's own service instead.
+        [ -f "$UNIT" ] || return 0
+        for other in $others; do
+            if user_systemd_may_run "$other"; then
+                error "HOME is ${HOME}, and the Freenet service there belongs to the user with ID ${other}.
+       Root cannot stop it from here. Nothing was removed.
+       Run this again as that user, without sudo."
+            fi
+        done
+        rm -f "$UNIT"
+        removed_service="user systemd"
+        info "Removed ${UNIT}"
+        return 0
+    fi
     # The unit file may exist even if the service never ran.
     if [ ! -f "$UNIT" ] &&
         ! { has_cmd systemctl && systemctl --user status freenet.service >/dev/null 2>&1; }; then
         return 0
     fi
     info "Stopping user systemd service..."
+    unit_uid=$(id -u)
     # This also succeeds for a service that is not running.
     stop_status=0
     stop_output=$(systemctl --user stop freenet.service 2>&1) || stop_status=$?
-    if [ "$stop_status" -ne 0 ]; then
-        # Whose systemd runs it: not ours under a sudo that keeps HOME.
-        own_uid=$(id -u)
-        unit_uid=$own_uid
-        if [ "$own_uid" -eq 0 ]; then
-            unit_uid=$(stat -c %u "$UNIT" 2>/dev/null || echo 0)
-        fi
-        user_run="${RUN_USER_DIR}/${unit_uid}"
-        if [ "$stop_status" -eq 5 ] && [ "$unit_uid" -eq "$own_uid" ]; then
-            # Our systemd answered that it has no such service loaded, for
-            # example because the unit file is broken or not where it looks.
-            :
-        # Without that systemd the service does not run either. A directory we
-        # may not look into counts as running.
-        elif [ -e "$user_run/systemd" ] || { [ -d "$user_run" ] && [ ! -x "$user_run" ]; }; then
-            error "Could not stop the Freenet service, so nothing was removed.
+    # Status 5: systemd answered that it has no such service loaded, for example
+    # because the unit file is broken or not where it looks.
+    if [ "$stop_status" -ne 0 ] && [ "$stop_status" -ne 5 ] && user_systemd_may_run "$unit_uid"; then
+        error "Could not stop the Freenet service, so nothing was removed.
        ${stop_output}
        If systemctl could not connect to the bus (as after su or in cron), log in
        as the user with ID ${unit_uid}, for example over SSH, and run this again. Or, as
        that user, first run:
          export XDG_RUNTIME_DIR=/run/user/${unit_uid}"
-        fi
     fi
     systemctl --user disable freenet.service >/dev/null 2>&1 || true
     removed_service="user systemd"

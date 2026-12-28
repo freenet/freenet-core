@@ -84,8 +84,14 @@ fn has_system_service() -> bool {
 #[cfg(target_os = "linux")]
 fn has_user_service() -> bool {
     dirs::home_dir()
-        .map(|h| h.join(".config/systemd/user/freenet.service").exists())
+        .map(|h| user_unit(&h).exists())
         .unwrap_or(false)
+}
+
+/// The systemd unit of the per-user service of the user with this home.
+#[cfg(target_os = "linux")]
+fn user_unit(home: &Path) -> std::path::PathBuf {
+    home.join(".config/systemd/user/freenet.service")
 }
 
 /// Validate a Linux service username before using it in `getent`, systemd unit
@@ -2181,14 +2187,27 @@ fn stop_and_remove_service(system: bool) -> Result<bool> {
     let service_path = if system_mode {
         std::path::PathBuf::from(SYSTEM_SERVICE_PATH)
     } else {
-        dirs::home_dir()
-            .context("Failed to get home directory")?
-            .join(".config/systemd/user/freenet.service")
+        user_unit(&dirs::home_dir().context("Failed to get home directory")?)
     };
+    if !system_mode && home_of_another_user().is_some() {
+        // `systemctl --user` would reach root's own service instead.
+        // `refuse_another_users_home` has checked that this one is not running.
+        return remove_unit_file(&service_path);
+    }
 
     remove_systemd_service(&service_path, system_mode, Path::new("/run"), |args| {
         systemctl(system_mode, args).ok()?.code()
     })
+}
+
+/// Returns false if there is no such file.
+#[cfg(target_os = "linux")]
+fn remove_unit_file(service_path: &Path) -> Result<bool> {
+    if !service_path.exists() {
+        return Ok(false);
+    }
+    std::fs::remove_file(service_path).context("Failed to remove service file")?;
+    Ok(true)
 }
 
 /// Exit status of `systemctl stop` for a unit that systemd has not loaded.
@@ -2204,8 +2223,6 @@ fn remove_systemd_service(
     run_dir: &Path,
     systemctl: impl Fn(&[&str]) -> Option<i32>,
 ) -> Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-
     if !service_path.exists() {
         return Ok(false);
     }
@@ -2216,32 +2233,23 @@ fn remove_systemd_service(
     if stop != Some(0) {
         // SAFETY: `geteuid(2)` is always safe and touches no memory.
         let euid = unsafe { libc::geteuid() };
-        // Whose systemd runs the service: not the caller's under a sudo that
-        // keeps HOME.
-        let owner = if euid == 0 {
-            std::fs::symlink_metadata(service_path)
-                .context("Failed to read the owner of the service file")?
-                .uid()
-        } else {
-            euid
-        };
-        // The right systemd answered that it runs no such service, for example
-        // because the unit file is broken or not where it looks.
-        let not_loaded = stop == Some(SYSTEMCTL_NOT_LOADED) && (system_mode || owner == euid);
-        if !not_loaded && systemd_may_run(run_dir, system_mode, owner) {
-            anyhow::bail!(cannot_stop_message(system_mode, owner, euid));
+        // systemd answered that it runs no such service, for example because
+        // the unit file is broken or not where it looks.
+        let not_loaded = stop == Some(SYSTEMCTL_NOT_LOADED);
+        if !not_loaded && systemd_may_run(run_dir, system_mode, euid) {
+            anyhow::bail!(cannot_stop_message(system_mode, euid));
         }
     }
 
     // Best effort: it may already be disabled.
     systemctl(&["disable", "freenet"]);
 
-    std::fs::remove_file(service_path).context("Failed to remove service file")?;
+    let removed = remove_unit_file(service_path)?;
 
     // Best effort: not fatal during uninstall.
     systemctl(&["daemon-reload"]);
 
-    Ok(true)
+    Ok(removed)
 }
 
 /// Whether the systemd that would run the service may be up: the system's, or
@@ -2259,20 +2267,16 @@ fn systemd_may_run(run_dir: &Path, system_mode: bool, owner: u32) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn cannot_stop_message(system_mode: bool, owner: u32, euid: u32) -> String {
+fn cannot_stop_message(system_mode: bool, euid: u32) -> String {
     let advice = if system_mode && euid != 0 {
         "Stopping a system-wide service needs root. Run this command again with sudo.".to_string()
     } else if system_mode {
         "Stop it with `systemctl stop freenet`, then run this command again.".to_string()
-    } else if owner != euid {
-        format!(
-            "It belongs to the user with ID {owner}. Run this command as that user, without sudo."
-        )
     } else {
         format!(
             "If systemctl could not connect to the bus (as after `su` or in cron), log in as \
              this user, for example over SSH, and run this command again. Or first run:\n  \
-             export XDG_RUNTIME_DIR=/run/user/{owner}"
+             export XDG_RUNTIME_DIR=/run/user/{euid}"
         )
     };
     format!("Could not stop the Freenet service, so nothing was removed.\n{advice}")
@@ -2631,6 +2635,7 @@ pub(crate) fn resolve_and_remove_service(
     deletes_program: bool,
 ) -> Result<(UninstallTarget, bool)> {
     refuse_to_miss_sudo_user(system, keep_data, deletes_program)?;
+    refuse_another_users_home(system, keep_data, deletes_program)?;
     resolve_and_remove_service_with(
         system,
         use_system_mode,
@@ -2642,7 +2647,8 @@ pub(crate) fn resolve_and_remove_service(
 /// Refuse an uninstall run with sudo or doas that would miss the Freenet of the
 /// user who ran it. Root's systemd and home directory know nothing of it, so the
 /// command would find nothing to do, delete the program and report success while
-/// the node keeps running. A root shell that names no such user is not covered.
+/// the node keeps running. A root shell that names no such user is not covered,
+/// except with that user's `HOME`: see [`refuse_another_users_home`].
 #[cfg(target_os = "linux")]
 fn refuse_to_miss_sudo_user(system: bool, keep_data: bool, deletes_program: bool) -> Result<()> {
     if !is_root() {
@@ -2698,6 +2704,72 @@ fn refuse_to_miss_sudo_user(system: bool, keep_data: bool, deletes_program: bool
     }
 }
 
+/// Refuse an uninstall that root runs with the `HOME` of another user who has
+/// their own service, as after `su -m`. `systemctl --user` would stop root's
+/// service, and the rest would delete that user's files under their running node.
+#[cfg(target_os = "linux")]
+fn refuse_another_users_home(system: bool, keep_data: bool, deletes_program: bool) -> Result<()> {
+    // Takes nothing from `HOME`.
+    if system && keep_data && !deletes_program {
+        return Ok(());
+    }
+    match home_of_another_user() {
+        Some((home, owners)) => refuse_another_users_service(&home, &owners, Path::new("/run")),
+        None => Ok(()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn refuse_another_users_service(home: &Path, owners: &[u32], run_dir: &Path) -> Result<()> {
+    let unit = user_unit(home);
+    if !unit.exists() {
+        return Ok(());
+    }
+    if let Some(owner) = owners
+        .iter()
+        .find(|owner| systemd_may_run(run_dir, false, **owner))
+    {
+        anyhow::bail!(
+            "HOME is {}, and the Freenet service there ({}) belongs to the user with ID {owner}. \
+             Root cannot stop it from here. Nothing was removed.\n\
+             To remove it, run this command as that user, without sudo. To remove root's own or \
+             a system-wide Freenet, first set HOME to root's home directory.",
+            home.display(),
+            unit.display()
+        );
+    }
+    Ok(())
+}
+
+/// If root runs this with another user's `HOME`: that home and its [`other_owners`].
+#[cfg(target_os = "linux")]
+fn home_of_another_user() -> Option<(std::path::PathBuf, Vec<u32>)> {
+    if !is_root() {
+        return None;
+    }
+    let home = dirs::home_dir()?;
+    let roots_home = query_passwd("root").map(|(_, _, home)| home);
+    let owners = other_owners(&home, &user_unit(&home), roots_home.as_deref());
+    (!owners.is_empty()).then_some((home, owners))
+}
+
+/// The users other than root who own `home` or the `unit` in it: normally the
+/// same one twice. None for root's own home, whoever owns it.
+#[cfg(target_os = "linux")]
+fn other_owners(home: &Path, unit: &Path, roots_home: Option<&Path>) -> Vec<u32> {
+    use std::os::unix::fs::MetadataExt;
+
+    if roots_home == Some(home) {
+        return Vec::new();
+    }
+    [std::fs::metadata(home), std::fs::symlink_metadata(unit)]
+        .into_iter()
+        .flatten()
+        .map(|metadata| metadata.uid())
+        .filter(|uid| *uid != 0)
+        .collect()
+}
+
 /// What an uninstall run with sudo would leave behind without saying so.
 #[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
@@ -2730,7 +2802,7 @@ impl SudoUninstall {
         // removes the other one, and takes neither the program nor the data.
         let only_system_service =
             self.system_flag && self.system_installed && self.keep_data && !self.deletes_program;
-        let unit = user_home.join(".config/systemd/user/freenet.service");
+        let unit = user_unit(user_home);
         if self.systemd && !only_system_service && unit.exists() {
             return Some(Missed::Service(unit));
         }
@@ -2914,9 +2986,10 @@ mod tests {
         LingerAction, Missed, SudoUninstall, UninstallTarget, cannot_stop_message,
         generate_system_service_file, generate_system_service_file_with_memory_max,
         generate_user_service_file, generate_user_service_file_with_memory_max, linger_action,
-        lookup_node_account, parse_mem_total_bytes, parse_unit_user, remove_systemd_service,
-        resolve_and_remove_service_with, resolve_system_service_username, split_show_environment,
-        system_node_from_run_script, system_node_from_show, unit_memory_max,
+        lookup_node_account, other_owners, parse_mem_total_bytes, parse_unit_user,
+        refuse_another_users_service, remove_systemd_service, resolve_and_remove_service_with,
+        resolve_system_service_username, split_show_environment, system_node_from_run_script,
+        system_node_from_show, unit_memory_max,
     };
     use std::path::{Path, PathBuf};
 
@@ -3084,14 +3157,61 @@ mod tests {
 
     #[test]
     fn cannot_stop_message_says_what_to_do() {
-        let own = cannot_stop_message(false, 1000, 1000);
+        let own = cannot_stop_message(false, 1000);
         assert!(own.contains("log in as this user"), "{own}");
         assert!(own.contains("XDG_RUNTIME_DIR=/run/user/1000"), "{own}");
-        let as_root = cannot_stop_message(false, 1000, 0);
-        assert!(as_root.contains("ID 1000"), "{as_root}");
-        assert!(as_root.contains("without sudo"), "{as_root}");
-        assert!(cannot_stop_message(true, 0, 1000).contains("with sudo"));
-        assert!(cannot_stop_message(true, 0, 0).contains("systemctl stop freenet"));
+        assert!(cannot_stop_message(true, 1000).contains("with sudo"));
+        assert!(cannot_stop_message(true, 0).contains("systemctl stop freenet"));
+    }
+
+    /// Regression: root with another user's `HOME` stopped root's own service,
+    /// deleted that user's unit file and, with `--purge`, the data of their
+    /// running node, and reported success.
+    #[test]
+    fn root_does_not_remove_another_users_running_service() {
+        let run = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(run.path().join("user/1000/systemd")).unwrap();
+
+        let alice = home_with(&[USER_UNIT, USER_DATA]);
+        let err = refuse_another_users_service(alice.path(), &[1000, 1000], run.path())
+            .expect_err("a service that may run must be refused")
+            .to_string();
+        assert!(err.contains("ID 1000"), "{err}");
+        assert!(err.contains("Nothing was removed"), "{err}");
+        // The home belongs to someone else than the unit.
+        let err = refuse_another_users_service(alice.path(), &[1001, 1000], run.path())
+            .expect_err("either owner's systemd may run it")
+            .to_string();
+        assert!(err.contains("ID 1000"), "{err}");
+
+        // Their systemd is not running, so neither is the service.
+        assert!(refuse_another_users_service(alice.path(), &[1001], run.path()).is_ok());
+        let no_service = home_with(&[USER_DATA]);
+        assert!(refuse_another_users_service(no_service.path(), &[1000], run.path()).is_ok());
+    }
+
+    #[test]
+    fn other_owners_tells_another_users_home_from_roots() {
+        let home = home_with(&[USER_UNIT]);
+        let unit = home.path().join(USER_UNIT);
+        // SAFETY: `geteuid(2)` is always safe and touches no memory.
+        let mut user = unsafe { libc::geteuid() };
+        if user == 0 {
+            assert!(other_owners(home.path(), &unit, None).is_empty());
+            user = 12345;
+            for path in [home.path(), &unit] {
+                std::os::unix::fs::chown(path, Some(user), None).unwrap();
+            }
+        }
+        let root = Some(Path::new("/root"));
+        assert_eq!(other_owners(home.path(), &unit, root), [user, user]);
+        assert_eq!(other_owners(home.path(), &unit, None), [user, user]);
+        // Root owns `/`, but not the unit.
+        assert_eq!(other_owners(Path::new("/"), &unit, root), [user]);
+        assert!(
+            other_owners(home.path(), &unit, Some(home.path())).is_empty(),
+            "root's own home"
+        );
     }
 
     /// A home directory with these files in it.
