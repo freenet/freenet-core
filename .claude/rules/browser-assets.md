@@ -62,13 +62,14 @@ engine.
 The suite lives in `crates/core/tests/playwright/`, is driven by
 `crates/core/tests/playwright_shell.rs` (which boots a node via
 `#[freenet_test]`, publishes a fixture webapp, and exports `FREENET_SHELL_URL`),
-and runs in `.github/workflows/playwright-shell.yml`, path-filtered to
-`crates/core/src/server/**`.
+and runs in `.github/workflows/playwright-shell.yml`, on PRs only, path-filtered
+to `crates/core/src/server/**` and the few other paths listed there.
 
 Know its limit: that workflow is **not a required check**, so the strongest
 guard for these invariants cannot block a merge while the weaker substring pins
-can. Tracked in #5275. Until that is fixed, treat a red Playwright run as
-blocking by hand even though CI will not enforce it.
+can. Tracked in #5275. Until that is fixed, treat a red or unfinished
+Playwright run as blocking by hand even though CI will not enforce it: the suite
+does not run again on main after the merge.
 
 Keep the Rust substring assertions — they are a fast local signal — but do not
 mistake them for the guard. State their scope in a comment where they live.

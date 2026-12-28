@@ -49,11 +49,16 @@ for a non-main branch, like the release gate's
 does not count: that run cannot save a main-scoped entry). It fails if such a
 job has no twin, or if a warm job's twin no longer needs one.
 
+A job in another workflow can also BORROW a warm entry: its rust-cache step names
+the warm job's key through ``shared-key`` (playwright-shell.yml does, see
+``check_borrower``). It never writes the entry, so only the key inputs, and what
+keeps the restored dependencies usable, are compared.
+
 Standard library only, like the other Rule Lint scripts: the subset of YAML
-these two files use is parsed by indentation.
+these files use is parsed by indentation.
 
 Usage:
-    check_cache_warm_parity.py <ci.yml> <ci-cache-warm.yml>
+    check_cache_warm_parity.py <ci.yml> <ci-cache-warm.yml> <playwright-shell.yml>
     check_cache_warm_parity.py --self-test
 """
 
@@ -66,6 +71,9 @@ from pathlib import Path
 
 SAVE_IF_MAIN = "${{ github.ref == 'refs/heads/main' }}"
 WARM_NAME_PREFIX = "Warm cache:"
+
+# Env that rust-cache hashes into its key.
+KEY_ENV_RE = re.compile(r"^(CARGO|CC|CFLAGS|CXX|CMAKE|RUST)")
 
 # Step-level env that changes what cargo/rustc/cc/build scripts produce, so a
 # cached artifact built without it is not reused. CARGO_TERM_* only colours
@@ -603,6 +611,91 @@ def check(ci_text: str, warm_text: str, ci_name: str = "ci.yml",
     return errors
 
 
+# Flags that decide which packages cargo resolves together, and so the features
+# (and fingerprints) of the dependencies they share.
+SELECTION_FLAGS = {"-p", "--workspace", "--all", "--exclude"}
+
+
+def _dependency_builds(job: list[str]) -> set[tuple]:
+    """(package selection, compile env) of each cargo command in ``job``."""
+    return {(tuple(f for f in sig[1] if f[0] in SELECTION_FLAGS), env)
+            for sig, env in compile_signatures(job) if sig[0] != "make"}
+
+
+def check_borrower(text: str, warm_text: str, name: str = "playwright-shell.yml",
+                   warm_name: str = "ci-cache-warm.yml") -> list[str]:
+    """Check each job in ``text`` that restores a warm job's entry.
+
+    Drift is as silent as it is for a ci.yml twin: the job stays green and
+    builds its dependencies from scratch on every run.
+    """
+    errors = []
+    # What `shared-key` must say to name each warm job's entry: rust-cache joins
+    # `key` and the job id with a dash, and `shared-key` replaces both.
+    entries = {}
+    for job_id in job_ids(warm_text):
+        job = extract_job(warm_text, job_id) or []
+        for _, w, _ in _cache_steps(job):
+            entries["-".join(p for p in (_norm(w.get("key", "")), job_id) if p)] = job
+
+    jobs = {j: extract_job(text, j) or [] for j in job_ids(text)}
+    jobs = {j: job for j, job in jobs.items() if _cache_steps(job)}
+    if not jobs:
+        errors.append(f"{name}: no job uses Swatinem/rust-cache; the check would "
+                      f"be vacuous. Drop this file from the linter's arguments if "
+                      f"that is intended.")
+    for job_id, job in jobs.items():
+        where = f"{name}: job `{job_id}`"
+        cache = _cache_steps(job)
+        shared = _norm(cache[0][1].get("shared-key", ""))
+        warm = entries.get(shared)
+        if len(cache) != 1 or warm is None:
+            errors.append(
+                f"{where}: needs exactly one rust-cache step whose `shared-key` "
+                f"names an entry {warm_name} writes, or every run builds from "
+                f"scratch. Got `{shared}`; the entries are:\n{_fmt(set(entries))}")
+            continue
+        if _norm(cache[0][1].get("save-if", "")) != "false":
+            errors.append(f"{where}: its rust-cache step must have `save-if: false`; "
+                          f"the entry belongs to {warm_name}.")
+
+        def key_inputs(j, whole):
+            _, inputs, env = _cache_steps(j)[0]
+            return {
+                "workflow-level env":
+                    _mapping(_key_block(whole.splitlines(), "env", 0) or []),
+                "job-level env":
+                    {k: v for k, v in _job_env(j).items() if KEY_ENV_RE.match(k)},
+                "writes to $GITHUB_ENV": _github_env_writes(j),
+                "actions up to the rust-cache step": _actions_before_cache(j),
+                "dtolnay/rust-toolchain inputs":
+                    _uses_inputs(j, "dtolnay/rust-toolchain"),
+                "other rust-cache inputs or step env":
+                    ({k: v for k, v in inputs.items()
+                      if k not in ("key", "shared-key", "save-if")}, env),
+                "runner": ("ubicloud" in _runs_on(j), _label_suffixes(_runs_on(j))),
+            }
+        ours, theirs = key_inputs(job, text), key_inputs(warm, warm_text)
+        for what in ours:
+            if ours[what] != theirs[what]:
+                errors.append(
+                    f"{where}: {what} differs from the {warm_name} job it borrows "
+                    f"from, so the cache key no longer matches.\n"
+                    f"{_fmt(ours[what])}\n    {warm_name}:\n{_fmt(theirs[what])}")
+
+        builds, warm_builds = _dependency_builds(job), _dependency_builds(warm)
+        if not builds:
+            errors.append(f"{where}: no cargo compile commands found, so the "
+                          f"comparison would be vacuous.")
+        if not builds <= warm_builds:
+            errors.append(
+                f"{where}: a cargo command selects packages, or sets compile env, "
+                f"as no command of the {warm_name} job does, so cargo rebuilds "
+                f"dependencies the restored entry holds.\n"
+                f"{_fmt(builds - warm_builds)}\n    {warm_name}:\n{_fmt(warm_builds)}")
+    return errors
+
+
 # --- self-test ---------------------------------------------------------------
 
 _CI = """\
@@ -704,6 +797,40 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: echo notify
+"""
+
+_BORROWER = """\
+name: Browser tests
+on:
+  pull_request:
+jobs:
+  e2e:
+    runs-on: ubicloud-standard-8
+    env:
+      RUST_LOG: error
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      FREENET_PLAYWRIGHT: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-${{ hashFiles('.github/workflows/ci-cache-warm.yml') }}-test_unit
+          save-if: false
+      - name: Build
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+        run: cargo build --bin fdev --locked
+      - name: Test
+        env:
+          RUST_LOG: warn
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+        run: |
+          cargo nextest run --workspace --exclude ping-types \\
+            --no-default-features --features trace --test shell
 """
 
 _TEST_UNIT_CI = _CI[_CI.index("  test_unit:\n"):]
@@ -900,10 +1027,54 @@ def _cases() -> list[tuple[str, str, str, str | None]]:
     ]
 
 
+def _borrower_cases() -> list[tuple[str, str, str, str | None]]:
+    """(description, borrower text, warm text, as in ``_cases``)."""
+    linker = "          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold\n"
+    b = _BORROWER
+    return [
+    ("borrower in step with the warm job", b, _WARM, None),
+    ("borrower without a shared-key",
+     _sub(b, "          shared-key: ci-${{ hashFiles('.github/workflows/ci-cache-warm.yml') }}-test_unit\n", ""),
+     _WARM, "needs exactly one rust-cache step"),
+    ("borrower names a job that writes no entry", _sub(b, "-test_unit", "-test_gone"), _WARM,
+     "needs exactly one rust-cache step"),
+    ("the warm job's key changed", b, _sub(_WARM, "key: ci-", "key: ci2-"),
+     "needs exactly one rust-cache step"),
+    ("borrower saves", _sub(b, "save-if: false", "save-if: true"), _WARM, "save-if: false"),
+    ("borrower job env drift", _sub(b, "RUST_LOG: error", "RUST_LOG: warn"), _WARM,
+     "job-level env differs"),
+    ("borrower workflow-level env", _sub(b, "jobs:\n", "env:\n  CARGO_X: 1\njobs:\n"), _WARM,
+     "workflow-level env differs"),
+    ("borrower writes $GITHUB_ENV",
+     _sub(b, "      - uses: dtolnay", "      - run: echo CARGO_X=1 >> $GITHUB_ENV\n      - uses: dtolnay"),
+     _WARM, "$GITHUB_ENV differs"),
+    ("borrower on another toolchain", _sub(b, "1.100.1", "1.99.0"), _WARM,
+     "rust-toolchain inputs differs"),
+    ("borrower on another rust-cache version", _sub(b, "rust-cache@v2", "rust-cache@v3"), _WARM,
+     "actions up to the rust-cache step differs"),
+    ("borrower adds a rust-cache input",
+     _sub(b, "          save-if: false\n", "          save-if: false\n          prefix-key: x\n"), _WARM,
+     "other rust-cache inputs"),
+    ("borrower on another architecture",
+     _sub(b, "ubicloud-standard-8", "ubicloud-standard-8-arm"), _WARM, "runner differs"),
+    ("borrower off Ubicloud", _sub(b, "ubicloud-standard-8", "ubuntu-latest"), _WARM,
+     "runner differs"),
+    ("borrower selects one package",
+     _sub(b, "--workspace --exclude ping-types", "-p freenet"), _WARM, "selects packages"),
+    ("borrower's test step lost the linker env",
+     _sub(b, "          RUST_LOG: warn\n" + linker, "          RUST_LOG: warn\n"), _WARM,
+     "sets compile env"),
+    ("borrower runs no cargo", b[:b.index("      - name: Build")], _WARM, "no cargo compile"),
+    ("no job uses rust-cache", _sub(b, "Swatinem/rust-cache@v2", "actions/cache@v6"), _WARM,
+     "no job uses Swatinem/rust-cache"),
+    ]
+
+
 def self_test() -> int:
     failures = 0
-    for desc, ci, warm, expect in _cases():
-        errors = check(ci, warm)
+    results = [(d, check(ci, warm), e) for d, ci, warm, e in _cases()]
+    results += [(d, check_borrower(b, warm), e) for d, b, warm, e in _borrower_cases()]
+    for desc, errors, expect in results:
         joined = "\n".join(errors)
         ok = (not errors) if expect is None else (expect in joined)
         if ok:
@@ -929,19 +1100,22 @@ def self_test() -> int:
 def main(argv: list[str]) -> int:
     if argv[1:] == ["--self-test"]:
         return self_test()
-    if len(argv) != 3:
+    if len(argv) != 4:
         print(__doc__)
         return 2
-    ci_path, warm_path = Path(argv[1]), Path(argv[2])
+    ci_path, warm_path, borrower_path = map(Path, argv[1:])
+    warm_text = warm_path.read_text(encoding="utf-8")
     errors = check(ci_path.read_text(encoding="utf-8"),
-                   warm_path.read_text(encoding="utf-8"),
-                   str(ci_path), str(warm_path))
+                   warm_text, str(ci_path), str(warm_path))
+    errors += check_borrower(borrower_path.read_text(encoding="utf-8"), warm_text,
+                             str(borrower_path), str(warm_path))
     for e in errors:
         print(f"ERROR: {e}\n")
     if errors:
         print(f"{len(errors)} cache-warm parity error(s)")
         return 1
-    print(f"{warm_path} matches {ci_path} for every warm job")
+    print(f"{warm_path} matches {ci_path} for every warm job, "
+          f"and {borrower_path} can restore the entry it borrows")
     return 0
 
 
