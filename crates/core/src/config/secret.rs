@@ -135,6 +135,7 @@ impl ConfigArgs {
             nonce_path: path_to_nonce,
             cipher,
             cipher_path: path_to_cipher,
+            host_key_store: None,
         })
     }
 }
@@ -261,6 +262,7 @@ impl SecretArgs {
             nonce_path,
             cipher,
             cipher_path,
+            host_key_store: None,
         })
     }
 
@@ -310,6 +312,10 @@ pub struct Secrets {
     pub cipher: [u8; 32],
     #[serde(rename = "cipher", skip_serializing_if = "Option::is_none")]
     pub cipher_path: Option<PathBuf>,
+    /// Set by an app that embeds the node and keeps the KEK itself. Never
+    /// comes from the config file or the command line.
+    #[serde(skip)]
+    pub host_key_store: Option<HostKeyStoreHandle>,
 }
 
 impl std::fmt::Debug for Secrets {
@@ -321,6 +327,7 @@ impl std::fmt::Debug for Secrets {
             .field("nonce_path", &self.nonce_path)
             .field("cipher", &"<redacted 32 bytes>")
             .field("cipher_path", &self.cipher_path)
+            .field("host_key_store", &self.host_key_store)
             .finish()
     }
 }
@@ -369,6 +376,7 @@ impl Default for Secrets {
             nonce_path: None,
             cipher,
             cipher_path: None,
+            host_key_store: None,
         }
     }
 }
@@ -536,6 +544,7 @@ mod tests {
             nonce_path: Some(nonce_file.path().to_path_buf()),
             cipher,
             cipher_path: Some(cipher_file.path().to_path_buf()),
+            host_key_store: None,
         };
 
         let secret_args = SecretArgs {

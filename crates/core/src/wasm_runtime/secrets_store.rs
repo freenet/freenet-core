@@ -18,11 +18,13 @@
 //!   `should_spawn_inactive_user_sweep`, `spawn_inactive_user_sweep`,
 //!   `SweepOutcome`)
 //! - `kek_check`: the node KEK check value (`secrets_dir/kek_check`, #6368)
+//! - `host_key`: moving the KEK into the key store of an app that embeds the node
 //! - `store`: [`SecretStoreError`], [`SecretsStore`] struct + impl,
 //!   [`ExportSecretEntry`], [`ExportScopeError`],
 //!   `decrypt_secret_blob`, `log_legacy_decrypt`, and the
 //!   `#[cfg(test)]` test module
 
+mod host_key;
 pub(crate) mod kek_check;
 mod quota;
 pub(crate) mod read_failures;

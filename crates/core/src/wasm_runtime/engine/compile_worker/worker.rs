@@ -9,9 +9,10 @@
 use std::io::{Read, Write};
 
 use super::protocol::{
-    self, Caps, FLAG_CONSUME_FUEL, FLAG_LARGE_MEMORY_RESERVATION, Identity, KNOWN_FLAGS_MASK,
-    PROTOCOL_VERSION, Response, Status,
+    self, Caps, FLAG_CONSUME_FUEL, FLAG_LARGE_MEMORY_RESERVATION, FLAG_PULLEY, Identity,
+    KNOWN_FLAGS_MASK, PROTOCOL_VERSION, Response, Status,
 };
+use crate::config::WasmBackend;
 use crate::wasm_runtime::engine::compile_limits::{self, CompileRefusal};
 use crate::wasm_runtime::engine::wasmtime_engine::{
     MemoryReservation, WasmtimeEngine, WorkerCompile, WorkerEngine, compile_and_classify,
@@ -303,9 +304,15 @@ pub(crate) fn run_worker(expected_parent: i32) -> ! {
     } else {
         MemoryReservation::Bounded
     };
-    let engine = match WasmtimeEngine::create_worker_engine_with_reservation(
+    let backend = if header.identity.flags & FLAG_PULLEY != 0 {
+        WasmBackend::Pulley
+    } else {
+        WasmBackend::Cranelift
+    };
+    let engine = match WasmtimeEngine::create_worker_engine_for(
         header.identity.flags & FLAG_CONSUME_FUEL != 0,
         reservation,
+        backend,
     ) {
         Ok(e) => e,
         Err(e) => reply(Status::InternalError, &format!("engine: {e}")),

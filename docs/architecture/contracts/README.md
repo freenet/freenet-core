@@ -12,7 +12,11 @@ Freenet uses Wasmtime as its WASM runtime backend, enabled via the `wasmtime-bac
 cargo build  # wasmtime-backend is enabled by default
 ```
 
-**Compiler:** Cranelift (optimizing compiler)
+**Compiler:** Cranelift (optimizing compiler). `--wasm-backend pulley` compiles
+to bytecode that wasmtime interprets instead. Pulley is the default on iOS, which
+gives apps no executable memory, and on 32-bit ARM and x86, which Cranelift does
+not support. On iOS and Android wasmtime installs no signal handlers, because the
+app owns them, so compiled code checks memory bounds itself.
 
 **Characteristics:**
 - **Memory-efficient:** Frees compiled code when modules are dropped
@@ -104,6 +108,10 @@ reservations of up to `STORE_REFRESH_THRESHOLD` (500) instances (fewer when
 instances hold much memory, since a Store is also refreshed at a byte bound),
 which would be up to about 2 TiB of address space per Store across up to 16
 contract Stores.
+
+32-bit targets (ARMv7 Android) have 2 to 4 GiB of address space in all, so a
+Store there is refreshed after every instance and the default pool is two
+executors. That keeps the contract and delegate reservations near 768 MiB.
 
 Delegates run on a single serialized executor (`PooledDelegateRunner`) in
 network and hosted modes, so on 64-bit hosts (all 64-bit Windows and macOS

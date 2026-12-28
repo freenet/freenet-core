@@ -225,6 +225,9 @@ cargo fmt && cargo clippy -- -D warnings  # Lint (must match CI)
 Module and rule-file pointers are in "BEFORE modifying any file" above. Most
 `.claude/rules/*.md` are path-scoped and load automatically for the files they
 cover; `git-workflow.md` is deliberately unscoped because it is cross-cutting.
+`crates/mobile` embeds the node in iOS and Android apps. CI runs its tests on
+Linux only and builds no phone target, so check `cfg(target_os = "ios")` and
+`"android"` code by hand; see its `README.md`.
 Architecture design docs live under `docs/architecture/` — start at its
 `README.md`, then `<topic>/README.md`.
 

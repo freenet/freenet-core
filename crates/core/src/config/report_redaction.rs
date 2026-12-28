@@ -21,9 +21,9 @@ pub const CONFIG_OMITTED: &str =
 /// missed safe key is a less useful report; the cost of a missed secret is a
 /// credential on a server. Every entry is a number, a flag, or a mode or
 /// algorithm name chosen from a fixed set (`mode`, `log-level`,
-/// `congestion-control`, `compile-isolation`, `otel-auth-mode`) or a short
-/// tuning string (`transport-quic`, `quic-max-paths`, `quic-data-percent`);
-/// none is an address, an externally reachable port, a path, a host name, a
+/// `congestion-control`, `wasm-backend`, `compile-isolation`,
+/// `otel-auth-mode`) or a short tuning string (`transport-quic`,
+/// `quic-max-paths`, `quic-data-percent`); none is an address, an externally reachable port, a path, a host name, a
 /// URL or a key. Everything else the node writes is in
 /// [`LOCAL_ONLY_ADDRESS_KEYS`] or [`KNOWN_REDACTED_CONFIG_KEYS`].
 pub const SAFE_CONFIG_KEYS: &[&str] = &[
@@ -40,6 +40,7 @@ pub const SAFE_CONFIG_KEYS: &[&str] = &[
     "per-user-inactive-ttl",
     "inactive-user-sweep-interval",
     "module-cache-budget-bytes",
+    "wasm-backend",
     "compile-isolation",
     "config-format",
     "enable-event-log",

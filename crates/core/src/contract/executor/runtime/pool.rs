@@ -3277,6 +3277,58 @@ mod tests {
         drop(task_monitor);
     }
 
+    /// `--wasm-backend` has to reach the engines the pool runs on. A field left
+    /// at its default would run the target's backend with nothing reporting it.
+    #[tokio::test]
+    async fn the_pool_runs_the_configured_wasm_backend() {
+        use crate::config::WasmBackend;
+        let config_args = ConfigArgs {
+            id: Some("pool-wasm-backend".to_string()),
+            mode: Some(OperationMode::Local),
+            wasm_backend: Some(WasmBackend::Pulley),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let config = node_config.config.clone();
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = Arc::new(
+            OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager.ring.attach_op_manager(&op_manager);
+        let pool = RuntimePool::new(
+            config,
+            op_manager,
+            NonZeroUsize::new(2).expect("nonzero pool size"),
+        )
+        .await
+        .expect("build RuntimePool");
+
+        let factory = &pool.delegate_runner.factory;
+        assert!(factory.shared_backend_engine.engine().is_pulley());
+        assert!(factory.delegate_backend_engine.engine().is_pulley());
+        for slot in &pool.runtimes {
+            let executor = slot.as_ref().expect("contract worker present");
+            assert!(executor.runtime.clone_backend_engine().engine().is_pulley());
+        }
+    }
+
     /// Pin that `RuntimePool` isolates the contract and delegate engines and
     /// their module caches (#6690):
     /// - contract pool executors use `shared_backend_engine` (`Bounded`),

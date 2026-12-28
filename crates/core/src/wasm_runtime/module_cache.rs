@@ -880,7 +880,18 @@ pub const MIN_DEFAULT_MODULE_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 /// `default_module_cache_budget_bytes`). Operators who truly need more raise it
 /// explicitly via the config override below (the explicit override is
 /// unclamped).
-pub const MAX_DEFAULT_MODULE_CACHE_BUDGET_BYTES: usize = 4096 * 1024 * 1024;
+///
+/// On 32-bit targets (32-bit ARM Android) 4 GiB does not fit in `usize`, so
+/// the ceiling there is a quarter of the address space.
+pub const MAX_DEFAULT_MODULE_CACHE_BUDGET_BYTES: usize = {
+    const FOUR_GIB: u64 = 4096 * 1024 * 1024;
+    let quarter_of_address_space = usize::MAX as u64 / 4;
+    (if FOUR_GIB < quarter_of_address_space {
+        FOUR_GIB
+    } else {
+        quarter_of_address_space
+    }) as usize
+};
 
 /// Fraction of total system RAM used to size the default contract cache budget.
 ///
@@ -1391,29 +1402,26 @@ fn parse_proc_self_cgroup(contents: &str) -> (String, String) {
 /// bound. Covers cgroup v1's `~u64::MAX` sentinel and a host-root cgroup whose
 /// limit equals (or rounds to) all of physical RAM. Far above any budget we'd
 /// ever want, so clamping the cache to it would be a no-op anyway.
-///
-/// NOTE: 64-bit-only. `1 << 60` overflows a 32-bit `usize`; the project targets
-/// only 64-bit platforms (see cross-compile.yml). If a 32-bit target is ever
-/// added, switch this and `parse_cgroup_limit` to `u64`.
 #[cfg(target_os = "linux")]
-const CGROUP_UNLIMITED_THRESHOLD_BYTES: usize = 1 << 60; // 1 EiB
+const CGROUP_UNLIMITED_THRESHOLD_BYTES: u64 = 1 << 60; // 1 EiB
 
 /// Parse a single cgroup memory-limit file value (bytes) into a real limit, or
 /// `None` for the literal `max`, an unparseable value, zero, or an "unlimited"
-/// sentinel at/above [`CGROUP_UNLIMITED_THRESHOLD_BYTES`].
+/// sentinel at/above [`CGROUP_UNLIMITED_THRESHOLD_BYTES`]. A limit above what
+/// `usize` holds cannot bind a 32-bit process, so it reads as none too.
 #[cfg(target_os = "linux")]
 fn parse_cgroup_limit(contents: &str) -> Option<usize> {
     let trimmed = contents.trim();
     if trimmed == "max" {
         return None;
     }
-    let bytes: usize = trimmed.parse().ok()?;
+    let bytes: u64 = trimmed.parse().ok()?;
     // Zero is not a meaningful budget bound; treat as absent. Sentinels at/above
     // the threshold mean "unlimited".
     if bytes == 0 || bytes >= CGROUP_UNLIMITED_THRESHOLD_BYTES {
         return None;
     }
-    Some(bytes)
+    usize::try_from(bytes).ok()
 }
 
 #[cfg(test)]
@@ -1721,11 +1729,16 @@ mod tests {
         // cgroup v1 unlimited sentinel (~u64::MAX rounded to page size).
         assert_eq!(parse_cgroup_limit("9223372036854771712"), None);
         // A host-root cgroup whose "limit" is enormous → treated as unlimited.
-        assert_eq!(parse_cgroup_limit(&format!("{}", 1usize << 61)), None);
+        assert_eq!(parse_cgroup_limit(&format!("{}", 1u64 << 61)), None);
         // Degenerate / unparseable values.
         assert_eq!(parse_cgroup_limit("0"), None);
         assert_eq!(parse_cgroup_limit(""), None);
         assert_eq!(parse_cgroup_limit("not-a-number"), None);
+        // 8 GiB binds a 64-bit process and cannot bind a 32-bit one.
+        assert_eq!(
+            parse_cgroup_limit("8589934592"),
+            usize::try_from(8u64 << 30).ok()
+        );
     }
 
     /// `MemTotal` parsing pulls the KiB value and converts to bytes; a file

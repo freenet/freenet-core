@@ -555,6 +555,7 @@ impl Executor<Runtime> {
             delegate_context_memory_limit_bytes: Some(config.effective_memory_limit_bytes(
                 crate::wasm_runtime::DELEGATE_CONTEXT_FALLBACK_TOTAL_RAM_BYTES,
             )),
+            wasm_backend: config.wasm_backend(),
             ..RuntimeConfig::default()
         };
         let mut rt = Runtime::build_with_config(
@@ -699,6 +700,7 @@ impl Executor<Runtime> {
             // `default_wasmtime_cache_size_bytes_for_dir`.
             wasmtime_cache_dir: Some(wasmtime_cache_dir),
             wasmtime_cache_size_bytes,
+            wasm_backend: config.wasm_backend(),
             compile_isolation: config.compile_isolation_mode(),
             compile_isolation_explicit: config.compile_isolation.is_some(),
             // On a hosted node delegate code is covered like contract code.

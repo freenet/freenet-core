@@ -189,6 +189,7 @@ crates/
 │   ├── tests/         # Integration tests
 │   └── benches/       # Performance benchmarks
 ├── fdev/              # Developer CLI
+├── mobile/            # Embedded node for iOS and Android apps (UniFFI)
 └── freenet-macros/    # Test macros (#[freenet_test])
 ```
 

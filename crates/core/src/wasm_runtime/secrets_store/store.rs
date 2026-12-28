@@ -39,6 +39,7 @@ use super::super::secret_snapshots::{
     snapshot_dir_for_encoded, thin_snapshots,
 };
 
+use super::host_key;
 use super::kek_check::{self, BlobCensus, CheckAction, CheckFile, KekCheckState};
 use super::quota::{
     DEFAULT_LOCAL_DELEGATE_SECRET_QUOTA_BYTES, LOCAL_QUOTA_TRACKER, QuotaCommit,
@@ -439,13 +440,22 @@ impl SecretsStore {
         // load strictly from there (no silent demotion). `OsRng` is the
         // documented exception to the GlobalRng rule for cryptographic
         // key material (see `.claude/rules/code-style.md`).
-        let (kek_backend, kek) = ensure_kek_loaded(&secrets_dir, || {
+        //
+        // An app that embeds the node may hold the KEK instead. That is
+        // resolved here, not earlier, because `db` is already open: redb
+        // allows one opener, so no other node can be using this directory
+        // while its key moves.
+        let generate = || {
             use chacha20poly1305::aead::OsRng;
             use chacha20poly1305::aead::rand_core::RngCore;
             let mut kek = Zeroizing::new([0u8; KEK_SIZE]);
             OsRng.fill_bytes(kek.as_mut_slice());
             kek
-        })
+        };
+        let (kek_backend, kek) = match &secrets.host_key_store {
+            Some(host) => host_key::resolve(&secrets_dir, &secrets, host.0.as_ref(), generate),
+            None => ensure_kek_loaded(&secrets_dir, generate),
+        }
         .map_err(|e| {
             tracing::error!("failed to load node KEK: {e}");
             std::io::Error::other(format!("KEK load failed: {e}"))
@@ -8600,6 +8610,7 @@ mod test {
             nonce_path: None,
             cipher: [0xBB; 32],
             cipher_path: None,
+            host_key_store: None,
         };
         let rendered = format!("{secrets:?}");
         // The raw bytes must not appear in any form a casual reader
