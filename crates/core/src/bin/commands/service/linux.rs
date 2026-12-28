@@ -1123,7 +1123,7 @@ pub(super) fn install_service(system: bool, no_linger: bool) -> Result<()> {
     if system {
         // A system service runs at boot independent of any login session, so
         // lingering does not apply to it; `no_linger` is ignored here.
-        install_system_service()
+        install_system_service(resolve_system_service_account()?)
     } else {
         install_user_service(no_linger)
     }
@@ -1404,7 +1404,13 @@ pub(super) fn resolve_system_service_account() -> Result<(String, u32, u32, std:
         "Could not determine username. Set the USER environment variable \
          or run with sudo or doas (which set SUDO_USER or DOAS_USER).",
     )?;
+    service_account(username)
+}
 
+/// `username` with its `(uid, gid, home_dir)`, unless it is no account a
+/// system-wide service may run as.
+#[cfg(target_os = "linux")]
+fn service_account(username: String) -> Result<(String, u32, u32, std::path::PathBuf)> {
     validate_service_username(&username)?;
 
     // Resolve the service account's (uid, gid, home_dir) up front and fail
@@ -1441,11 +1447,56 @@ pub(super) fn prepare_system_log_dir(
     })
 }
 
+/// Point the service at the current binary, for `freenet service doctor`.
+/// `system_mode` is what [`use_system_mode`] detected, not the `--system` flag.
+///
+/// Unlike `service install --system`, it keeps the account an installed systemd
+/// service runs as: the caller may be another administrator, or root itself.
 #[cfg(target_os = "linux")]
-fn install_system_service() -> Result<()> {
+pub(super) fn retemplate_service(system_mode: bool) -> Result<()> {
+    if !system_mode || runit_host().is_some() || openrc_host().is_some() {
+        // no_linger=false: a recovered headless user install must keep
+        // auto-updating across logout (enabling lingering is idempotent).
+        return install_service(system_mode, false);
+    }
+    if !is_root() {
+        let exe = std::env::current_exe().unwrap_or_else(|_| "freenet".into());
+        anyhow::bail!(
+            "The Freenet service is system-wide, so repairing it needs root. Run:\n  {}",
+            system_service_command(&exe, "doctor")
+        );
+    }
+    let account = match installed_service_username(Path::new(SYSTEM_SERVICE_PATH))? {
+        Some(username) => service_account(username.clone()).with_context(|| {
+            let exe = std::env::current_exe().unwrap_or_else(|_| "freenet".into());
+            format!(
+                "{SYSTEM_SERVICE_PATH} runs Freenet as '{username}', which doctor cannot keep. \
+                 To run it as another user instead, run this as that user:\n  {}",
+                system_service_command(&exe, "install")
+            )
+        })?,
+        None => resolve_system_service_account()?,
+    };
+    install_system_service(account)
+}
+
+/// The `User=` of the unit at `unit_path`, or `None` if there is no unit or it
+/// names no user.
+#[cfg(target_os = "linux")]
+fn installed_service_username(unit_path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(unit_path) {
+        Ok(unit) => Ok(parse_unit_user(&unit).map(str::to_owned)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("Failed to read {}", unit_path.display())),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn install_system_service(
+    (username, uid, gid, home_dir): (String, u32, u32, std::path::PathBuf),
+) -> Result<()> {
     let exe_path = std::env::current_exe().context("Failed to get current executable path")?;
 
-    let (username, uid, gid, home_dir) = resolve_system_service_account()?;
     let log_dir = prepare_system_log_dir(&home_dir, uid, gid)?;
 
     let service_content = generate_system_service_file(&exe_path, &log_dir, &username, &home_dir);
@@ -3422,6 +3473,33 @@ mod tests {
         assert_eq!(lookup_node_account("root").map(|(uid, _, _)| uid), Some(0));
         assert_eq!(lookup_node_account("-s"), None);
         assert_eq!(lookup_node_account("../root"), None);
+    }
+
+    /// Regression: `freenet service doctor` took the account from `SUDO_USER` or
+    /// `USER`, so in a root login it could not repair a system-wide service, and
+    /// under another administrator's sudo it moved the node to their account.
+    #[test]
+    fn installed_service_username_is_the_units_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit_path = dir.path().join("freenet.service");
+        assert_eq!(super::installed_service_username(&unit_path).unwrap(), None);
+
+        let unit = super::generate_system_service_file(
+            Path::new("/home/alice/.local/bin/freenet"),
+            Path::new("/home/alice/.local/state/freenet"),
+            "alice",
+            Path::new("/home/alice"),
+        );
+        std::fs::write(&unit_path, unit).unwrap();
+        assert_eq!(
+            super::installed_service_username(&unit_path)
+                .unwrap()
+                .as_deref(),
+            Some("alice")
+        );
+
+        // Not guessed when the unit cannot be read.
+        assert!(super::installed_service_username(dir.path()).is_err());
     }
 
     #[test]

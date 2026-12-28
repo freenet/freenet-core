@@ -1178,11 +1178,11 @@ fn reap_stale_freenet_processes_escalating(log_dir: &Path) -> ReapSummary {
 /// unix reaper, so it compiles on every target.
 pub(super) fn service_doctor(system: bool) -> Result<()> {
     println!("freenet service doctor: recovering service install...");
+    // Every step must act on the same service.
+    #[cfg(target_os = "linux")]
+    let system = super::linux::use_system_mode(system);
 
     // 1. Re-template wrapper/unit to the current binary.
-    //    no_linger=false: preserve the default linger behaviour when
-    //    re-templating a user service so a recovered headless install keeps
-    //    auto-updating across logout (linger enabling is idempotent).
     //    Not for a Mac that runs Freenet.app: installing the agent there would
     //    add a second Freenet competing for the same port at every login.
     #[cfg(target_os = "macos")]
@@ -1191,6 +1191,9 @@ pub(super) fn service_doctor(system: bool) -> Result<()> {
     let app_only = false;
     if !app_only {
         println!("  - Re-templating service wrapper/unit to the current binary...");
+        #[cfg(target_os = "linux")]
+        super::linux::retemplate_service(system)?;
+        #[cfg(not(target_os = "linux"))]
         super::install_service(system, false)?;
     }
 
