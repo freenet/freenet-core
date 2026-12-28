@@ -27,9 +27,11 @@ name: CI
 # 6. Split unit/integration and simulation tests for parallelism
 # 7. Tiered merge_group depth (#3973):
 #    - PR runs the full suite — catches regressions in the change being made.
-#    - Non-release merge_group runs only Unit & Integration on the heavy runner;
-#      Simulation and NAT Validation are present-but-skipped to keep branch
-#      protection happy without contending for runner slots.
+#    - Non-release merge_group runs only Unit & Integration on the heavy runner,
+#      and not even that when the same git tree already passed it on the PR
+#      (queue_unit_check). Simulation and NAT Validation are
+#      present-but-skipped to keep branch protection happy without contending
+#      for runner slots.
 #    - Release merge_group (commit message starts with "build: release") runs
 #      the full suite. release.yml no longer opens such a PR (only the older
 #      local scripts/release.sh does), so this tier is legacy.
@@ -433,6 +435,11 @@ jobs:
       - name: Self-test release CI gate
         run: bash scripts/wait_for_release_ci_test.sh
 
+      # When a merge queue entry may skip Unit & Integration: only for a tree
+      # that passed on the PR; a failed lookup or a release entry runs in full.
+      - name: Self-test merge queue duplicate check
+        run: bash scripts/queue_unit_check_test.sh
+
       # The merge-back after a release: regenerated on main, idempotent,
       # supersedes older sync PRs, never a `build: release` title.
       - name: Self-test release sync
@@ -489,7 +496,7 @@ jobs:
       # clean when they landed but were not actually in this list, so nothing
       # held them to it. `-x` because the two test scripts `source` the canary.
       - name: Lint install/uninstall scripts (shellcheck)
-        run: shellcheck -x scripts/check-website-installers.sh scripts/check-website-installers_test.sh scripts/check-x86-64-baseline.sh scripts/check-x86-64-baseline_test.sh scripts/check-no-testing-feature.sh scripts/check-no-testing-feature_test.sh scripts/rustsec-watch_test.sh scripts/install.sh scripts/install-e2e-linux.sh scripts/service-commands-systemd-e2e.sh scripts/service-disable-systemd-e2e.sh scripts/release-sshsig-sign.sh scripts/uninstall.sh scripts/test-install-sh.sh scripts/test-uninstall-sh.sh scripts/macos-url-scheme-e2e.sh scripts/auto-update-canary.sh scripts/auto-update-canary_test.sh scripts/auto-update-canary_lifecycle_test.sh scripts/release_wait_for_binaries_test.sh scripts/release_canary_wiring_test.sh scripts/rule_lint_shell_assertion_counter_test.sh scripts/release.sh scripts/pr-backlog-sweep.sh scripts/pr-backlog-sweep_test.sh scripts/release-rollback.sh scripts/release_rollback_test.sh scripts/resolve_release_mode.sh scripts/release_dry_run_test.sh nix/freenet-node.sh scripts/nix-node-wrapper_test.sh scripts/wan-bench-classify.sh scripts/wan-bench-classify_test.sh scripts/cache_warm_parity_test.sh scripts/simulation_schedule_test.sh scripts/check_quic_data_ramp_t0.sh scripts/check_quic_data_ramp_t0_test.sh scripts/check_release_preflight.sh scripts/check_release_preflight_test.sh scripts/apply_version_bump.sh scripts/release_lib.sh scripts/resolve_release_ship.sh scripts/resolve_release_ship_test.sh scripts/wait_for_release_ci.sh scripts/wait_for_release_ci_test.sh scripts/release_sync.sh scripts/release_sync_test.sh scripts/verify_release_checkout.sh scripts/release_mergequeue_test.sh scripts/release_publish_steps_test.sh scripts/check_crate_size.sh scripts/check_crate_size_test.sh scripts/gateway_joins_below_floor.sh scripts/gateway_joins_below_floor_test.sh scripts/gateway-auto-update.sh scripts/release-agent/gateway-auto-update_test.sh scripts/release-agent/verify-version-decision.sh scripts/release-agent/verify-version-decision_test.sh docker/freenet-gateway/freenet-gateway-startup.sh docker/freenet-gateway/generate-keypair.sh docker/freenet-gateway/generate-keypair_test.sh docker/freenet-gateway/gateway-docker_test.sh
+        run: shellcheck -x scripts/check-website-installers.sh scripts/check-website-installers_test.sh scripts/check-x86-64-baseline.sh scripts/check-x86-64-baseline_test.sh scripts/check-no-testing-feature.sh scripts/check-no-testing-feature_test.sh scripts/rustsec-watch_test.sh scripts/install.sh scripts/install-e2e-linux.sh scripts/service-commands-systemd-e2e.sh scripts/service-disable-systemd-e2e.sh scripts/release-sshsig-sign.sh scripts/uninstall.sh scripts/test-install-sh.sh scripts/test-uninstall-sh.sh scripts/macos-url-scheme-e2e.sh scripts/auto-update-canary.sh scripts/auto-update-canary_test.sh scripts/auto-update-canary_lifecycle_test.sh scripts/release_wait_for_binaries_test.sh scripts/release_canary_wiring_test.sh scripts/rule_lint_shell_assertion_counter_test.sh scripts/release.sh scripts/pr-backlog-sweep.sh scripts/pr-backlog-sweep_test.sh scripts/release-rollback.sh scripts/release_rollback_test.sh scripts/resolve_release_mode.sh scripts/release_dry_run_test.sh nix/freenet-node.sh scripts/nix-node-wrapper_test.sh scripts/wan-bench-classify.sh scripts/wan-bench-classify_test.sh scripts/cache_warm_parity_test.sh scripts/simulation_schedule_test.sh scripts/check_quic_data_ramp_t0.sh scripts/check_quic_data_ramp_t0_test.sh scripts/check_release_preflight.sh scripts/check_release_preflight_test.sh scripts/apply_version_bump.sh scripts/release_lib.sh scripts/resolve_release_ship.sh scripts/resolve_release_ship_test.sh scripts/wait_for_release_ci.sh scripts/wait_for_release_ci_test.sh scripts/queue_unit_check.sh scripts/queue_unit_check_test.sh scripts/release_sync.sh scripts/release_sync_test.sh scripts/verify_release_checkout.sh scripts/release_mergequeue_test.sh scripts/release_publish_steps_test.sh scripts/check_crate_size.sh scripts/check_crate_size_test.sh scripts/gateway_joins_below_floor.sh scripts/gateway_joins_below_floor_test.sh scripts/gateway-auto-update.sh scripts/release-agent/gateway-auto-update_test.sh scripts/release-agent/verify-version-decision.sh scripts/release-agent/verify-version-decision_test.sh docker/freenet-gateway/freenet-gateway-startup.sh docker/freenet-gateway/generate-keypair.sh docker/freenet-gateway/generate-keypair_test.sh docker/freenet-gateway/gateway-docker_test.sh
       # The PR-backlog sweep reports stalled PRs (see
       # .github/workflows/pr-backlog-sweep.yml). Its self-test drives the ABORT
       # paths -- failed query, empty listing the REST probe contradicts,
@@ -1071,13 +1078,44 @@ jobs:
       - name: Clippy (all targets)
         run: cargo clippy --locked -p freenet -p fdev --all-targets -- -D warnings
 
+  # Picks test_unit's runner and whether its steps run on a merge queue entry.
+  # It is a job of its own because `runs-on` is resolved before any step runs, so
+  # a check inside test_unit would already hold the heavy runner.
+  # In the 30 days to 2026-12-28, 198 of 363 queue entries had the exact tree
+  # their PR had already passed on, at about 16 min of a standard-16 each.
+  # Not a required context, and cannot block a merge: if it fails or is skipped,
+  # its output is empty and test_unit runs in full.
+  queue_unit_check:
+    name: Queue Duplicate Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.event_name == 'merge_group'
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      skip: ${{ steps.decide.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Look for a passing PR run of the same tree
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_COMMIT_MSG: ${{ github.event.merge_group.head_commit.message }}
+        run: bash scripts/queue_unit_check.sh
+
   test_unit:
     name: Unit & Integration
-    # Always runs on the heavy runner. Unlike test_simulation and nat_validation,
-    # this job has no runner-conditional and no skip_check: Unit & Integration is
-    # the one heavy gate kept on every merge_group entry (release or not), so the
-    # tiered model (#3973) doesn't apply here.
-    runs-on: ubicloud-standard-16
+    # Runs in full on the heavy runner, except on a merge queue entry whose exact
+    # tree already passed this job on the PR: then queue_unit_check says skip and
+    # the job only reports success, from a free runner. The steps are skipped and
+    # not the job, so the required context still reports. Anything but
+    # `skip == 'true'` means the full run; keep every step's `if:` in line
+    # (scripts/queue_unit_check_test.sh checks).
+    needs: queue_unit_check
+    runs-on: "${{ needs.queue_unit_check.outputs.skip == 'true' && 'ubuntu-latest' || 'ubicloud-standard-16' }}"
     # 45, not 30: a stopgap (#6346). The rust-cache restore of the ~1.7 GiB
     # entry measured 445-799 s at 2-4 MB/s on 2026-11-23, and the worst case
     # is about restore plus ~14 min of tests plus build, which fits under 45.
@@ -1091,7 +1129,11 @@ jobs:
     # Skipped on push to main (the PR already validated it) and on a PR whose
     # head is a release branch (the older scripts/release.sh bump PR, gated by
     # its own release merge_group entry and its branch push).
+    # `!cancelled()` is load-bearing: without a status function, a failed or
+    # skipped queue_unit_check (skipped on every PR) would skip this job, and
+    # GitHub counts a skipped required check as passed.
     if: |
+      !cancelled() &&
       (github.event_name == 'pull_request' || github.event_name == 'merge_group' ||
        (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v'))) &&
       !startsWith(github.head_ref, 'release/v')
@@ -1106,19 +1148,23 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        if: needs.queue_unit_check.outputs.skip != 'true'
 
       - name: Install mold linker
+        if: needs.queue_unit_check.outputs.skip != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y mold
 
       - uses: dtolnay/rust-toolchain@stable
+        if: needs.queue_unit_check.outputs.skip != 'true'
         with:
           toolchain: 1.100.1
           targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
-        # No `if:` here on purpose. This used to read
+        if: needs.queue_unit_check.outputs.skip != 'true'
+        # Only the queue skip in this `if:`, on purpose. It used to read
         # `success() || steps.test.conclusion == 'failure'`, intending to save the
         # cache even when tests failed -- but no step declares `id: test`, so
         # `steps.test.conclusion` resolved to null and the whole condition
@@ -1204,6 +1250,7 @@ jobs:
       # There are seven of these across ci.yml, playwright-shell.yml and
       # simulation-nightly.yml; the others point here. See #5296.
       - name: Install nextest
+        if: needs.queue_unit_check.outputs.skip != 'true'
         uses: taiki-e/install-action@v2
         id: install-nextest
         timeout-minutes: 5
@@ -1212,6 +1259,7 @@ jobs:
           fallback: none
 
       - name: Build
+        if: needs.queue_unit_check.outputs.skip != 'true'
         id: build
         env:
           # Use mold linker to avoid rust-lld crashes (see issue #2519)
@@ -1228,6 +1276,7 @@ jobs:
       # --run and --static reject that binary with exit 1 and name the enabled
       # marker (never passing vacuously on an unrelated error).
       - name: Negative test (workspace-unified freenet fails no-testing check)
+        if: needs.queue_unit_check.outputs.skip != 'true'
         run: |
           set -euo pipefail
           for mode in --run --static; do
@@ -1249,12 +1298,14 @@ jobs:
           done
 
       - name: Clean test directories
+        if: needs.queue_unit_check.outputs.skip != 'true'
         run: |
           # Remove freenet test directories from /tmp to avoid permission issues
           # when tests create directories with different user ownership
           rm -rf /tmp/freenet /tmp/freenet-* 2>/dev/null || true
 
       - name: Test
+        if: needs.queue_unit_check.outputs.skip != 'true'
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
@@ -1296,7 +1347,7 @@ jobs:
         # Placed immediately after `Test` (before `Test blocked-peers`) so Cargo
         # reuses `Test`'s compiled workspace artifacts without re-linking
         # `freenet-ping-app`.
-        if: ${{ !cancelled() && steps.install-nextest.conclusion == 'success' && steps.build.conclusion == 'success' }}
+        if: ${{ needs.queue_unit_check.outputs.skip != 'true' && !cancelled() && steps.install-nextest.conclusion == 'success' && steps.build.conclusion == 'success' }}
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
@@ -1324,7 +1375,7 @@ jobs:
         # `error: no such command: nextest` -- so the red check named this
         # step, and a reader saw a plausible test regression instead of a
         # tool-acquisition problem. Require the install to have succeeded.
-        if: ${{ !cancelled() && steps.install-nextest.conclusion == 'success' }}
+        if: ${{ needs.queue_unit_check.outputs.skip != 'true' && !cancelled() && steps.install-nextest.conclusion == 'success' }}
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
@@ -1343,7 +1394,7 @@ jobs:
         # `error: no such command: nextest` -- so the red check named this
         # step, and a reader saw a plausible test regression instead of a
         # tool-acquisition problem. Require the install to have succeeded.
-        if: ${{ !cancelled() && steps.install-nextest.conclusion == 'success' }}
+        if: ${{ needs.queue_unit_check.outputs.skip != 'true' && !cancelled() && steps.install-nextest.conclusion == 'success' }}
         # Same linker env as the other test steps, so its dependencies are not
         # rebuilt with different flags (and so the warm cache applies).
         env:
@@ -1352,6 +1403,29 @@ jobs:
         # freenet-ping-types tests need the std feature (default).
         # Run separately since the main step uses --no-default-features.
         run: cargo nextest run -p freenet-ping-types --profile ci
+
+      # Tells queue_unit_check which tree passed. Last, and without a status
+      # function in `if:`, so it runs only when every step above passed. Losing
+      # the record costs a duplicate queue run, so it never fails the job.
+      - name: Name the tested tree
+        id: tested_tree
+        if: needs.queue_unit_check.outputs.skip != 'true' && github.event_name == 'pull_request'
+        continue-on-error: true
+        run: |
+          name="$(bash scripts/queue_unit_check.sh --artifact-name)"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "$GITHUB_SHA" > "$RUNNER_TEMP/tested-commit.txt"
+
+      - name: Record the tested tree
+        if: needs.queue_unit_check.outputs.skip != 'true' && github.event_name == 'pull_request' && steps.tested_tree.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.tested_tree.outputs.name }}
+          path: ${{ runner.temp }}/tested-commit.txt
+          retention-days: 14
+          overwrite: true
 
   macos_unit:
     name: macOS Service Unit
