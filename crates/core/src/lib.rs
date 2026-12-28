@@ -330,8 +330,8 @@ pub mod dev_tool {
         test::MemoryEventsGen, test::NetworkEventGenerator,
     };
     pub use contract::{
-        Executor, OperationMode, clear_crdt_contracts, is_crdt_contract, register_crdt_contract,
-        storages::Storage,
+        Executor, OperationMode, clear_crdt_contracts, disable_stale_state_echo, is_crdt_contract,
+        register_crdt_contract, storages::Storage,
     };
     pub use flatbuffers;
     pub use message::Transaction;

@@ -15267,19 +15267,23 @@ fn run_update_before_link(
         0x44,
         newer,
         old_copy_on_bridge,
+        true,
         Duration::from_secs(45),
     )
 }
 
 /// [`run_update_before_link`] with a chosen contract and time after the last
 /// operation. The heal observations are per contract and process-wide, so a test
-/// that asserts on them needs a contract of its own.
+/// that asserts on them needs a contract of its own. Without `stale_echo`, a node
+/// that receives an older state sends nothing back, as in production.
+#[allow(clippy::too_many_arguments)]
 fn run_link_scenario(
     name: &'static str,
     seed: u64,
     contract_seed: u8,
     newer: NewerSide,
     old_copy_on_bridge: bool,
+    stale_echo: bool,
     run_after_ops: Duration,
 ) -> UpdateBeforeLinkRun {
     use freenet::dev_tool::{
@@ -15295,6 +15299,9 @@ fn run_link_scenario(
     let contract = SimOperation::create_test_contract(contract_seed);
     let key = contract.key();
     register_crdt_contract(*key.id());
+    if !stale_echo {
+        freenet::dev_tool::disable_stale_state_echo(*key.id());
+    }
     stale_peer_heal_observations::clear(&key);
     let k = Location::from(&key).as_f64();
     let locations = [-0.010, -0.004, 0.004, 0.010, 0.12, 0.25, 0.38, 0.18, 0.70]
@@ -15531,7 +15538,9 @@ fn test_update_before_link_crosses_when_the_link_makes_a_new_host() {
 /// stores a fetched copy without broadcasting it, and the check the unlinked host
 /// sent after the answer found nothing to compare. The relay's announcement that
 /// it now hosts the contract, and the summary exchange that follows, must bring
-/// the newer state to the unlinked host and to the subscriber behind it.
+/// the newer state to the unlinked host and to the subscriber behind it. The mock
+/// executor's reply to an older state is off, because it would do the same job and
+/// production has no such reply.
 #[test_log::test]
 fn test_relay_that_stores_after_answering_updates_an_older_subscriber() {
     let run = run_link_scenario(
@@ -15539,6 +15548,7 @@ fn test_relay_that_stores_after_answering_updates_an_older_subscriber() {
         0x1520_0003,
         0x46,
         NewerSide::KeyHosts,
+        false,
         false,
         Duration::from_secs(45),
     );
@@ -15558,6 +15568,10 @@ fn test_relay_that_stores_after_answering_updates_an_older_subscriber() {
     assert!(
         run.quiet_installs.contains(&relay),
         "precondition: the relay must store its copy without broadcasting it: {run:?}"
+    );
+    assert!(
+        run.heal.heals_emitted > 0,
+        "the summary exchange must find the older copy and repair it: {run:?}"
     );
     for node in [LINK_UNLINKED, LINK_SUBSCRIBER] {
         assert_eq!(
@@ -15606,6 +15620,7 @@ fn test_subscribe_and_renewal_between_equal_states_send_no_state() {
             0x1520_0001,
             0x45,
             NewerSide::Neither,
+            true,
             true,
             run_after_ops,
         )

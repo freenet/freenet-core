@@ -41,6 +41,22 @@ use std::sync::Arc;
 std::thread_local! {
     static CRDT_CONTRACTS: std::cell::RefCell<HashSet<ContractInstanceId>> =
         std::cell::RefCell::new(HashSet::new());
+    static NO_STALE_ECHO: std::cell::RefCell<HashSet<ContractInstanceId>> =
+        std::cell::RefCell::new(HashSet::new());
+}
+
+/// Stop this mock from broadcasting its own state when an older one arrives for
+/// `contract_id` (on the current thread, until [`clear_crdt_contracts`]).
+///
+/// The real executor treats such an update as no change and broadcasts nothing.
+/// The mock's extra broadcast repairs a peer that production would leave to the
+/// summary exchange, so a test of that exchange must turn it off.
+pub fn disable_stale_state_echo(contract_id: ContractInstanceId) {
+    NO_STALE_ECHO.with(|set| set.borrow_mut().insert(contract_id));
+}
+
+fn echoes_stale_state(contract_id: &ContractInstanceId) -> bool {
+    !NO_STALE_ECHO.with(|set| set.borrow().contains(contract_id))
 }
 
 /// Register a contract to use CRDT emulation mode (on the current thread).
@@ -57,12 +73,14 @@ pub fn is_crdt_contract(contract_id: &ContractInstanceId) -> bool {
     CRDT_CONTRACTS.with(|set| set.borrow().contains(contract_id))
 }
 
-/// Clear this thread's CRDT contract registrations (for test cleanup).
+/// Clear this thread's CRDT contract registrations, and those made with
+/// [`disable_stale_state_echo`] (for test cleanup).
 ///
 /// Only affects the calling thread; concurrent tests on other threads keep
 /// their own registrations.
 pub fn clear_crdt_contracts() {
     CRDT_CONTRACTS.with(|set| set.borrow_mut().clear());
+    NO_STALE_ECHO.with(|set| set.borrow_mut().clear());
 }
 
 /// CRDT state encoding: [version: u64 LE][data]
@@ -408,8 +426,13 @@ where
         // so `SuppressFreshInstall` never suppresses broadcasts here.
         if let Ok(ref upsert_result) = result {
             match upsert_result {
-                UpsertResult::Updated(state) | UpsertResult::CurrentWon(state) => {
+                UpsertResult::Updated(state) => {
                     self.broadcast_state_change(*key, state).await;
+                }
+                UpsertResult::CurrentWon(state) => {
+                    if echoes_stale_state(key.id()) {
+                        self.broadcast_state_change(*key, state).await;
+                    }
                 }
                 UpsertResult::NoChange => {}
             }
@@ -814,7 +837,9 @@ where
                     }
                 }
                 UpsertResult::CurrentWon(state) => {
-                    self.broadcast_state_change(key, state).await;
+                    if echoes_stale_state(key.id()) {
+                        self.broadcast_state_change(key, state).await;
+                    }
                 }
                 UpsertResult::NoChange => {}
             }

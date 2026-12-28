@@ -42,7 +42,9 @@ pub(crate) use executor::{
 };
 
 // Re-export CRDT emulation functions for testing
-pub use executor::mock_runtime::{clear_crdt_contracts, is_crdt_contract, register_crdt_contract};
+pub use executor::mock_runtime::{
+    clear_crdt_contracts, disable_stale_state_echo, is_crdt_contract, register_crdt_contract,
+};
 pub(crate) use handler::{
     BundleKeyKind, ClientResponsesReceiver, ClientResponsesSender, ContractHandler,
     ContractHandlerChannel, ContractHandlerEvent, ImportBundle, ImportTargetScope,
