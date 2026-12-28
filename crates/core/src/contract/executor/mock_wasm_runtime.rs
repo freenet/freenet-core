@@ -1723,14 +1723,16 @@ impl Executor<MockWasmRuntime, MockStateStorage> {
             delegate_lane: None,
         };
 
-        Executor::new(
+        let executor = Executor::new(
             state_store,
             || Ok(()),
             OperationMode::Local,
             runtime,
             op_manager,
         )
-        .await
+        .await?;
+        executor.share_summary_cache_with_op_manager();
+        Ok(executor)
     }
 
     /// Like [`new_mock_wasm`](Self::new_mock_wasm) but with an UNCACHED

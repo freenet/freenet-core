@@ -205,6 +205,7 @@ impl Executor<MockRuntime, Storage> {
             op_manager,
         )
         .await?;
+        executor.share_summary_cache_with_op_manager();
         Ok(executor)
     }
 }
@@ -262,6 +263,7 @@ impl Executor<MockRuntime, MockStateStorage> {
             op_manager,
         )
         .await?;
+        executor.share_summary_cache_with_op_manager();
         Ok(executor)
     }
 }
@@ -279,6 +281,20 @@ where
         _updates: Option<mpsc::Sender<Result<HostResponse, WsClientError>>>,
     ) -> Response {
         unreachable!("MockRuntime does not handle client requests directly")
+    }
+
+    /// Record the summary just computed from the stored `state`, as the real
+    /// executor's summarize does, so the pre-enqueue broadcast filter sees it.
+    /// This executor itself never reads the cache.
+    fn remember_summary(
+        &self,
+        key: ContractKey,
+        state: &WrappedState,
+        summary: &StateSummary<'static>,
+    ) {
+        let hash = crate::wasm_runtime::state_hash(state);
+        self.state_store.cache_state_hash(key, hash);
+        super::lock_fast_path_cache(&self.summary_cache).put(key, (hash, summary.clone()));
     }
 
     /// Emit BroadcastStateChange to notify network peers of state change.
@@ -786,6 +802,12 @@ where
                                 key.id(),
                                 crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast,
                             );
+                            #[cfg(any(test, feature = "testing"))]
+                            if let Some(addr) = op_manager.ring.connection_manager.get_own_addr() {
+                                crate::node::stale_peer_heal_observations::record_fresh_install_suppressed(
+                                    &key, addr,
+                                );
+                            }
                         }
                     } else {
                         self.broadcast_state_change(key, state).await;
@@ -881,7 +903,9 @@ where
                     version = crdt_encoding::get_version(state.as_ref()),
                     "CRDT mode: created versioned summary"
                 );
-                return Ok(StateSummary::from(summary));
+                let summary = StateSummary::from(summary);
+                self.remember_summary(key, &state, &summary);
+                return Ok(summary);
             }
             // Fall through to default if state format is invalid
             tracing::warn!(
@@ -897,7 +921,9 @@ where
         // post-compute on the actual delta size, so summary size no longer
         // decides delta viability.)
         let hash = blake3::hash(state.as_ref());
-        Ok(StateSummary::from(hash.as_bytes().to_vec()))
+        let summary = StateSummary::from(hash.as_bytes().to_vec());
+        self.remember_summary(key, &state, &summary);
+        Ok(summary)
     }
 
     async fn get_contract_state_delta(

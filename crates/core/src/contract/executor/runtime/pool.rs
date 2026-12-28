@@ -884,7 +884,10 @@ impl RuntimePool {
             super::summary_budget_for(effective_ram, pool_size_usize),
             Some(exec_metrics.summary_cache_gauges().clone()),
         );
-        op_manager.set_summary_cache(shared_summary_cache.clone());
+        op_manager.set_summary_cache(
+            shared_summary_cache.clone(),
+            shared_state_store.stored_state_hashes(),
+        );
         let shared_delta_cache = super::new_delta_cache(
             super::pool_delta_budget_for(effective_ram, pool_size_usize),
             super::delta_budget_for(effective_ram, pool_size_usize),
