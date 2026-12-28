@@ -21568,7 +21568,9 @@ fn test_every_hop_fanout_bounded_by_degree_not_holder_count() {
 ///     regression on the fan-out path would push the busiest peer to `K × W` (its
 ///     fan-out width), far above this bound.
 ///   * **SUMMARIZE ≪ PER-TARGET BROADCASTS** — `total_summarize` is far below the
-///     total per-target UPDATE broadcast count (`< half`; observed 91 vs 510).
+///     total number of UPDATE fan-out targets (`< half`). That total includes the
+///     targets dropped before queueing because they already hold the state: they
+///     are part of the fan-out width, but no broadcast event lists them.
 ///     This gap is the once-per-broadcast fan-out factor: the source summarizes
 ///     once per emission, then reuses that summary for every target. A path that
 ///     summarized per target would collapse the gap toward `total ≈
@@ -21612,6 +21614,7 @@ fn test_every_hop_summarize_calls_flat_vs_fanout() {
     let contract = SimOperation::create_test_contract(0x8C);
     let contract_id = *contract.key().id();
     let contract_key = contract.key();
+    freenet::dev_tool::stale_peer_heal_observations::clear(&contract_key);
 
     // Gateway PUTs + subscribes → becomes host + UPDATE source.
     let mut operations = vec![ScheduledOperation::new(
@@ -21676,6 +21679,12 @@ fn test_every_hop_summarize_calls_flat_vs_fanout() {
         .map(|b| b.targets.len())
         .sum();
 
+    // Targets dropped before queueing are part of the fan-out width too.
+    let skipped_targets =
+        freenet::dev_tool::stale_peer_heal_observations::get(&contract_key).pre_enqueue_skips;
+    freenet::dev_tool::stale_peer_heal_observations::clear(&contract_key);
+    let fanout_targets = update_broadcast_targets as u64 + skipped_targets;
+
     let total_summarize = result.total_summarize_wasm_calls();
     let max_summarize = result.max_summarize_wasm_calls();
 
@@ -21683,7 +21692,7 @@ fn test_every_hop_summarize_calls_flat_vs_fanout() {
         "every-hop summarize: total_summarize_wasm_calls={total_summarize}, \
          max_per_peer={max_summarize}, K(updates)={K}, N(subscribers)={N}, \
          update_broadcast_targets(sum)={update_broadcast_targets}, \
-         naive_storm(K*N)={STORM_BOUND}"
+         skipped_targets={skipped_targets}, naive_storm(K*N)={STORM_BOUND}"
     );
 
     // NON-VACUITY (fan-out): the scenario must actually have fanned UPDATEs out to
@@ -21731,15 +21740,15 @@ fn test_every_hop_summarize_calls_flat_vs_fanout() {
     );
 
     // SUMMARIZE ≪ PER-TARGET BROADCASTS: total summarize is far below the total
-    // per-target UPDATE broadcast count. The source summarizes once per emission
+    // number of UPDATE fan-out targets, sent or skipped as already converged. The source summarizes once per emission
     // and reuses that summary for every target, so total ≈ broadcast-emission
     // count, well below the per-target broadcast count. A path that summarized per
     // target (production `broadcast_to_single_peer` shape, without the cache) would
-    // drive total ≈ update_broadcast_targets.
+    // drive total ≈ the fan-out target count.
     assert!(
-        total_summarize * 2 < update_broadcast_targets as u64,
+        total_summarize * 2 < fanout_targets,
         "SUMMARIZE FAN-OUT REGRESSION: total WASM summarize calls {total_summarize} is not \
-         below half the per-target UPDATE broadcast count {update_broadcast_targets} \
+         below half the UPDATE fan-out target count {fanout_targets} \
          — the fan-out path is summarizing per target instead of once per emission \
          (per-target summarize would make these roughly equal)."
     );

@@ -1133,7 +1133,9 @@ fn relay_forwarding_a_probe_to_a_mismatching_holder_does_not_launder_its_claim()
     // contract id mismatches closest to the holder so the relay forwards onward.
     let shape = ProbeShape {
         network: "reply-key-put-probe-relay",
-        seed: 0x0688_0000_2003,
+        // Few seeds give this layout; the preconditions below fail if a change
+        // in event timing makes this one join the gateway to the holder.
+        seed: 0x0688_0000_200A,
         nodes: 6,
         // One connection slot per peer, so no node can be full while another
         // is unconnected (#6599: at 3 the holder, the last joiner, never got in).
