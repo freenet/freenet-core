@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Keep ci-cache-warm.yml's jobs producing the cache keys ci.yml restores.
 
-ci.yml's heavy PR jobs (Unit & Integration, Simulation, NAT Validation) never
-run on pushes to main, so nothing they do can write a main-scoped cache entry,
-and a PR can only restore from its own branch or from main. Measured
-2026-11-03: no ``v0-rust-test_unit-*`` entry existed, so every Unit &
-Integration run compiled its dependency tree from scratch on a standard-16
-Ubicloud runner. ci-cache-warm.yml writes those entries.
+ci.yml's heavy PR jobs (Unit & Integration, Simulation) never run on pushes to
+main, so nothing they do can write a main-scoped cache entry, and a PR can only
+restore from its own branch or from main. Measured 2026-11-03: no
+``v0-rust-test_unit-*`` entry existed, so every Unit & Integration run compiled
+its dependency tree from scratch on a standard-16 Ubicloud runner.
+ci-cache-warm.yml writes those entries.
 
 It only helps while its keys are the keys the PR jobs look up. Swatinem/
 rust-cache restores by ``<prefix>-<key>-<GITHUB_JOB>-<OS>-<arch>-<hash>``,
@@ -48,6 +48,10 @@ for a non-main branch, like the release gate's
 ``github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v')``,
 does not count: that run cannot save a main-scoped entry). It fails if such a
 job has no twin, or if a warm job's twin no longer needs one.
+
+And on any runner, a ci.yml job that never runs on a push to main must not save
+its rust-cache unconditionally: each PR and merge queue entry would upload its
+own copy, which no other ref can restore.
 
 Standard library only, like the other Rule Lint scripts: the subset of YAML
 these two files use is parsed by indentation.
@@ -300,6 +304,11 @@ def needs_warm_twin(job: list[str]) -> bool:
     if not steps or not any(w.get("save-if", "").strip() not in ("", "true")
                             for _, w, _ in steps):
         return False
+    return _never_runs_on_main(job)
+
+
+def _never_runs_on_main(job: list[str]) -> bool:
+    """The job's ``if:`` gates on the event without admitting a push to main."""
     cond = _job_if(job) or ""
     # A push admitted only for a named non-main branch (the release gate on
     # `release/v*`) never runs on main, so it cannot write the main-scoped
@@ -489,6 +498,20 @@ def check(ci_text: str, warm_text: str, ci_name: str = "ci.yml",
                 f"write (it never runs on a push to main), and {warm_name} has "
                 f"no warm job `{job_id}` to write it, so every run builds from "
                 f"scratch. Add a warm twin with the same job id."
+            )
+
+    for job_id in job_ids(ci_text):
+        job = extract_job(ci_text, job_id) or []
+        if _never_runs_on_main(job) and any(
+                _norm(w.get("save-if", "")) in ("", "true")
+                for _, w, _ in _cache_steps(job)):
+            errors.append(
+                f"{ci_name}: job `{job_id}` never runs on a push to main but "
+                f"saves its Rust cache on every run. Only the PR or merge queue "
+                f"entry that saved a copy can restore it, and the copies compete "
+                f"with main's entries for the repo's cache space. Drop the "
+                f"rust-cache step, or set `save-if: {SAVE_IF_MAIN}` and add a "
+                f"warm twin in {warm_name}."
             )
 
     for job_id in ids:
@@ -708,6 +731,16 @@ jobs:
 
 _TEST_UNIT_CI = _CI[_CI.index("  test_unit:\n"):]
 
+# The shape ci.yml's windows_check had: gated on the event, no `save-if`.
+_UNCONDITIONAL_SAVE_JOB = """\
+  win_check:
+    runs-on: windows-latest
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v'))
+    steps:
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked
+"""
+
 
 def _sub(text: str, old: str, new: str) -> str:
     assert old in text, f"self-test fixture is missing {old!r}"
@@ -892,6 +925,14 @@ def _cases() -> list[tuple[str, str, str, str | None]]:
      _CI + _TEST_UNIT_CI.replace("  test_unit:\n", "  test_mac:\n", 1)
         .replace("runs-on: ubicloud-standard-16", "runs-on: macos-latest"), _WARM,
      "has no warm job `test_mac`"),
+    ("a Windows CI job that never runs on main saves on every run",
+     _CI + _UNCONDITIONAL_SAVE_JOB, _WARM, "job `win_check` never runs on a push to main"),
+    ("the same job is fine once a push to main can write the entry",
+     _CI + _sub(_UNCONDITIONAL_SAVE_JOB, "startsWith(github.ref, 'refs/heads/release/v')",
+                "github.ref == 'refs/heads/main'"), _WARM, None),
+    ("the same job is fine without a rust-cache step",
+     _CI + _sub(_UNCONDITIONAL_SAVE_JOB, "      - uses: Swatinem/rust-cache@v2\n", ""),
+     _WARM, None),
     ("non-compile step env (FREENET_*) is ignored",
      _sub(_CI, 'FREENET_BACKOFF_BASE_SECS: "5"', 'FREENET_BACKOFF_BASE_SECS: "9"'),
      _WARM, None),

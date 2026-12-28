@@ -47,7 +47,8 @@ check() {
 # Evaluates each job's `if:` with the Actions semantics the conditions use
 # (`||`, `&&`, `!`, `==`, `!=`, `startsWith`, status functions) for a given
 # event, ref and head_ref, and runs each `Detect skip` step's real script.
-# Prints "<job name>\t<runs|skipped|steps-skipped>" per job.
+# Prints "<job name>\t<runs|skipped|steps-skipped>\t<runner label>" per job (no
+# label for a skipped job).
 evaluate_ci() {
     python3 - "$LINTER" "$CI_YML" "$@" <<'PY'
 import importlib.util, os, re, subprocess, sys
@@ -62,7 +63,7 @@ ctx = {
 }
 
 TOK = re.compile(r"\s*(\|\||&&|==|!=|!|\(|\)|,|'[^']*'|[A-Za-z_][\w.\-*]*)")
-def evaluate(expr):
+def evaluate(expr, raw=False):
     toks, pos = [], 0
     while pos < len(expr):
         mt = TOK.match(expr, pos)
@@ -133,7 +134,7 @@ def evaluate(expr):
     v = or_()
     if peek() is not None:
         raise SystemExit(f"trailing tokens in {expr!r}")
-    return truthy(v)
+    return v if raw else truthy(v)
 
 jobs, _ = m.parse_workflow(text)
 ran = {}
@@ -160,7 +161,11 @@ for j in jobs:
             subprocess.run(["bash", "-c", st.run], env=env, check=True, capture_output=True)
             if "skip=true" in open(out).read():
                 verdict = "steps-skipped"
-    print(f"{name}\t{verdict}")
+    runner = j.keys.get("runs-on", "").strip("\"")
+    mt = re.fullmatch(r"\$\{\{(.*)\}\}", runner)
+    if mt:
+        runner = evaluate(mt.group(1), raw=True)
+    print(f"{name}\t{verdict}\t{runner}")
 PY
 }
 export TEST_TMP
@@ -169,6 +174,7 @@ RELEASE_PUSH=$(evaluate_ci push refs/heads/release/v0.2.200 "" "")
 MAIN_PUSH=$(evaluate_ci push refs/heads/main "" "")
 PR_RUN=$(evaluate_ci pull_request refs/pull/1/merge fix/x "")
 MQ_RUN=$(evaluate_ci merge_group refs/heads/gh-readonly-queue/main/pr-1 "" "fix: x (#1)")
+MQ_RELEASE=$(evaluate_ci merge_group refs/heads/gh-readonly-queue/main/pr-2 "" "build: release 0.2.200 (#2)")
 
 jobs_that_run() { awk -F'\t' '$2 == "runs" {print $1}' <<< "$1" | sort; }
 REQUIRED=$("$WAITER" --print-required-jobs | sort)
@@ -189,6 +195,17 @@ check "non-release merge_group still skips Simulation's steps" \
     "$(awk -F'\t' '$1 == "Simulation" {print $2}' <<< "$MQ_RUN")" "steps-skipped"
 check "non-release merge_group still runs Unit & Integration" \
     "$(awk -F'\t' '$1 == "Unit & Integration" {print $2}' <<< "$MQ_RUN")" "runs"
+# NAT Validation runs on GitHub's free runner except when it gates a release
+# (#6244). A PR's own CI never evaluates the release arms of its `runs-on`.
+nat() { awk -F'\t' '$1 == "NAT Validation" {print $2 " on " $3}' <<< "$1"; }
+check "a pull request runs NAT Validation on the free runner" \
+    "$(nat "$PR_RUN")" "runs on ubuntu-24.04"
+check "non-release merge_group skips NAT Validation's steps on the free runner" \
+    "$(nat "$MQ_RUN")" "steps-skipped on ubuntu-24.04"
+check "a release push runs NAT Validation on Ubicloud" \
+    "$(nat "$RELEASE_PUSH")" "runs on ubicloud-standard-8"
+check "a release merge_group runs NAT Validation on Ubicloud" \
+    "$(nat "$MQ_RELEASE")" "runs on ubicloud-standard-8"
 check "a push to main runs only Fmt and Clippy, as before" \
     "$(jobs_that_run "$MAIN_PUSH" | paste -sd'|' -)" "Clippy|Fmt"
 
