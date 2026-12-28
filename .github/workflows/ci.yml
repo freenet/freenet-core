@@ -916,8 +916,8 @@ jobs:
     # GitHub-hosted, not Ubicloud (#6244). Lint output does not depend on
     # machine speed, so a 4-vCPU runner cannot make this check flaky, and on a
     # public repo it is free; on ubicloud-standard-8 it cost about $33/month.
-    # The PR critical path is the Windows/macOS unit jobs (~37 min), so a
-    # slower Clippy does not delay the verdict. Its cache lives in GitHub's
+    # Other jobs take longer (NAT Validation, the Windows/macOS unit jobs), so
+    # a slower Clippy does not delay the verdict. Its cache lives in GitHub's
     # backend, which shares a 10 GB limit with the Windows/macOS jobs: hence
     # `save-if` main below, and no warm twin is needed because this job runs
     # on main pushes and saves its own entry.
@@ -1067,7 +1067,7 @@ jobs:
       # successful runs (to 2026-12-28) still built cold. A hit saves about 8
       # minutes, but in none of those runs was this job the last to finish, so
       # a warm twin in ci-cache-warm.yml would not make PRs faster. That room
-      # goes to windows_unit's entry instead, which was the last in most (#6236).
+      # goes to windows_unit, the last to finish in most of them (#6236).
       - name: Clippy (all targets)
         run: cargo clippy --locked -p freenet -p fdev --all-targets -- -D warnings
 
@@ -1475,7 +1475,8 @@ jobs:
     runs-on: windows-latest
     # Sized for a cold build, which still happens after an eviction or when a PR
     # changes the toolchain or ci-cache-warm.yml: a median of 32 minutes and up
-    # to 39 (90 runs, 2026-12-28), 17 to 27 of them compiling dependencies.
+    # to 39 (90 runs, 2026-12-28). In five sampled logs, 17 to 27 of those minutes
+    # went to compiling dependencies.
     # Otherwise ci-cache-warm.yml's `windows_unit` job writes the cache entry
     # this job restores, because this job never runs on main (#6236).
     # check_cache_warm_parity.py keeps the two in step.

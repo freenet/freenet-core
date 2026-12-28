@@ -78,7 +78,8 @@ COMPILE_ENV_RE = re.compile(
     r"^(CARGO_(?!TERM_)|RUSTFLAGS$|RUSTDOCFLAGS$|RUSTC|CC$|CC_|CFLAGS|CXX|"
     r"CMAKE|PKG_CONFIG|LIBCLANG|BINDGEN|OPENSSL_|SDKROOT$|MACOSX_DEPLOYMENT_TARGET$)"
 )
-EXPORT_RE = re.compile(r"^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+# bash `export VAR=value`, or PowerShell `$env:VAR = value` (Windows jobs).
+EXPORT_RE = re.compile(r"^\s*(?:export\s+|\$env:)([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
 INLINE_ENV_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|\S+)\s+")
 CARGO_CMD_RE = re.compile(
     r"\bcargo\s+(build|nextest\s+run|test|run|check|clippy|bench|doc)\b(.*)"
@@ -229,13 +230,14 @@ def _step_key(step: list[str], key: str) -> tuple[str | None, list[str]]:
 
 
 def _logical_lines(lines: list[str]) -> list[str]:
-    """Shell lines with ``\\`` continuations joined and comments dropped."""
+    """Shell lines with continuations joined (``\\``, or PowerShell's trailing
+    backtick) and comments dropped."""
     out, buf = [], ""
     for raw in lines:
         s = raw.strip()
         if s.startswith("#"):
             continue
-        if s.endswith("\\"):
+        if s.endswith(("\\", " `")):
             buf += s[:-1] + " "
             continue
         out.append(buf + s)
@@ -832,6 +834,12 @@ def _cases() -> list[tuple[str, str, str, str | None]]:
     ("RUSTFLAGS exported inside a CI script",
      _sub(_CI, "          cargo build --locked\n", "          export RUSTFLAGS=-Dwarnings\n          cargo build --locked\n"),
      _WARM, cmds),
+    ("RUSTFLAGS set the PowerShell way inside a CI script",
+     _sub(_CI, "          cargo build --locked\n", "          $env:RUSTFLAGS = '-Dwarnings'\n          cargo build --locked\n"),
+     _WARM, cmds),
+    ("flag on a PowerShell continuation line in CI only",
+     _sub(_CI, "          cargo build --locked\n", "          cargo build --locked `\n            --release\n"),
+     _WARM, cmds),
     ("inline RUSTFLAGS prefix on a CI command",
      _sub(_CI, "          cargo build --locked\n", "          RUSTFLAGS=-Dwarnings cargo build --locked\n"),
      _WARM, cmds),
@@ -917,6 +925,10 @@ def _cases() -> list[tuple[str, str, str, str | None]]:
        _WARM, "job `win_check` never runs on a push to main")
       for save_if in ("true", '"true"', "${{ true }}",
                       "${{ github.event_name == 'pull_request' }}")),
+    ("one of two rust-cache steps in a job saves on every run",
+     _sub(_CI, "      - name: Build\n",
+          "      - uses: Swatinem/rust-cache@v2\n      - name: Build\n"),
+     _WARM, "can save its Rust cache on other runs"),
     ("the same job, saving on main only, needs a warm twin",
      _CI + _sub(_UNCONDITIONAL_SAVE_JOB, "rust-cache@v2\n",
                 f"rust-cache@v2\n        with:\n          save-if: {SAVE_IF_MAIN}\n"),
