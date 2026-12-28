@@ -288,49 +288,36 @@ jobs:
           cargo nextest run -p freenet --lib --profile nightly --no-capture \
             -E 'test(/link_model::r1_tests::r1(b)?_(spike_recovery_fixed_rate|runs_are_reproducible_from_the_seed)$/)'
 
-      # BBR and LEDBAT++ are #[ignore]d as known failures (#5929, #5930). Run
-      # them anyway so they keep running to their verdict. This step fails if
-      # one now PASSES on every seed (remove its #[ignore] and close the
-      # issue), or fails in a way its expected failure does not cover, judged
-      # seed by seed by scripts/wan-bench-classify.sh (rules in its header,
-      # tested by scripts/wan-bench-classify_test.sh), so a new failure mode
-      # cannot hide behind a known one.
-      - name: R1 and R1b, known failures (BBR, LEDBAT++) still fail the known way
+      # Report only: BBR (#5929) and LEDBAT++ (#5930) are opt-in controllers
+      # that fail this bench, so their tests are #[ignore]d. The result goes to
+      # the run's summary and never fails the job. BBR fails a few percent of
+      # seeds, so whether a night's 20 seeds hold a failure is chance, and
+      # judging the job on it would raise a false alarm most nights.
+      - name: R1 and R1b, BBR and LEDBAT++ (report only)
         if: ${{ !cancelled() && steps.present.outputs.run == 'true' }}
+        continue-on-error: true
         timeout-minutes: 40
         env:
           FREENET_WAN_BENCH_SEEDS: ${{ steps.seeds.outputs.list }}
         run: |
-          status=0
-          # check <test> <max seeds that may abort the stream, or "all">
-          check() {
-            test_name=$1 max_aborts=$2
-            set +e
+          for test_name in r1_spike_recovery_bbr r1b_spike_recovery_bbr \
+              r1_spike_recovery_ledbat r1b_spike_recovery_ledbat; do
+            rc=0
             cargo nextest run -p freenet --lib --profile nightly --no-capture --run-ignored only \
-              -E "test(/link_model::r1_tests::${test_name}\$/)" > "${test_name}.log" 2>&1
-            rc=$?
-            set -e
-            tail -n 60 "${test_name}.log"
+              -E "test(/link_model::r1_tests::${test_name}\$/)" > "${test_name}.log" 2>&1 || rc=$?
+            tail -n 120 "${test_name}.log"
             if [ "$rc" -eq 0 ]; then
-              echo "::error::${test_name} passed on every seed: remove its #[ignore] and close its issue"
-              status=1
-              return
+              result="passed on every seed"
+            elif grep -qE '^R1b? failed for' "${test_name}.log"; then
+              result="$(grep -oE '^  seed 0x[0-9a-f]+' "${test_name}.log" | sort -u | wc -l) seeds failed a check"
+              if grep -q '^  across seeds: ' "${test_name}.log"; then
+                result="${result}, and a limit across seeds was missed"
+              fi
+            else
+              result="ended without a verdict (build error, crash or hang)"
             fi
-            if ! uncovered=$(bash scripts/wan-bench-classify.sh "${test_name}.log" "$max_aborts"); then
-              echo "::error::${test_name} failed in a way its known failure does not cover:"
-              echo "$uncovered" | sort | uniq -c
-              status=1
-            fi
-          }
-          check r1_spike_recovery_bbr all
-          check r1_spike_recovery_ledbat all
-          # BBR also aborts at the shorter stall when the one ACK batch for its
-          # initial window is lost: no ACK returns until an RTO (1 s) plus the
-          # spike, past the 3 s cwnd-wait timeout. Seen on 2 of 160 nightly
-          # seeds (7228, 7299), at most 1 in a night's 20; more than 4 is new.
-          check r1b_spike_recovery_bbr 4
-          check r1b_spike_recovery_ledbat all
-          exit "$status"
+            echo "- ${test_name}: ${result}" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
 
   # Notify the Freenet dev room on failure.
   #

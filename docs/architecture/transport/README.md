@@ -180,7 +180,7 @@ flightsize back to 0, RTT floor); completion time is judged across seeds:
 
 ```bash
 cargo test -p freenet --lib link_model
-# One seed, all three controllers (BBR and LEDBAT++ are known failures):
+# One seed, all three controllers (BBR fails some seeds, LEDBAT++ all of them):
 FREENET_WAN_BENCH_SEEDS=0x5eed0001 cargo test -p freenet --lib r1_ -- --include-ignored --nocapture
 ```
 
