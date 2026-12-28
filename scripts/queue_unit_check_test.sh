@@ -77,7 +77,7 @@ reset() {
     artifact 11 "$HEAD_SHA" > "$ARTIFACTS"
     run_json pull_request "$HEAD_SHA" .github/workflows/ci.yml > "$FIX/run-11.json"
     jobs_json '"success"' > "$FIX/jobs-11.json"
-    EVENT=merge_group; MSG="fix: x (#7)"; DIR="$WORK"
+    SUMMARY=""; EVENT=merge_group; MSG="fix: x (#7)"; DIR="$WORK"
     REF="refs/heads/gh-readonly-queue/main/pr-7-$BASE_SHA"
 }
 # Prints "<exit code> <everything written to GITHUB_OUTPUT>".
@@ -85,7 +85,7 @@ decide() {
     local rc=0
     : > "$TEST_TMP/out"
     (cd "$DIR" && PATH="$TEST_TMP/bin:$PATH" GITHUB_EVENT_NAME="$EVENT" GITHUB_REF="$REF" \
-        GITHUB_REPOSITORY=o/r GITHUB_OUTPUT="$TEST_TMP/out" GITHUB_STEP_SUMMARY="" \
+        GITHUB_REPOSITORY=o/r GITHUB_OUTPUT="$TEST_TMP/out" GITHUB_STEP_SUMMARY="$SUMMARY" \
         MERGE_COMMIT_MSG="$MSG" bash "$CHECKER") > "$TEST_TMP/log" 2>&1 || rc=$?
     echo "$rc $(paste -sd' ' - < "$TEST_TMP/out")"
 }
@@ -95,10 +95,19 @@ reset
 check "skips when the queue commit's tree passed on the PR" "$(decide)" "0 skip=true"
 check "names the run that passed" "$(grep -c 'actions/runs/11$' "$TEST_TMP/log")" "1"
 
+reset; SUMMARY="$TEST_TMP/summary"; decide > /dev/null
+rm "$ARTIFACTS"; decide > /dev/null
+check "the run summary says why, for a skip and for a full run" \
+    "$(cut -d: -f1 "$SUMMARY" | paste -sd'|' -)" "Unit & Integration skipped|Unit & Integration runs in full"
+
 reset; rm "$ARTIFACTS"; artifact 11 "$HEAD_SHA" > "$FIX/artifacts-unit-integration-passed-$OTHER_SHA.json"
 check "full run when the PR passed on a different tree" "$(decide)" "$FULL"
 reset; MSG="build: release 0.2.200"
 check "full run for a release entry, even with a matching tree" "$(decide)" "$FULL"
+reset; MSG=$'build: release 0.2.200\n\nBody'
+check "full run for a release entry whose message has a body" "$(decide)" "$FULL"
+reset; MSG=$'fix: x (#7)\n\nbuild: release is only mentioned here'
+check "skips when only the message body mentions a release" "$(decide)" "0 skip=true"
 reset; MSG=""
 check "full run when the merge commit message is missing" "$(decide)" "$FULL"
 reset; EVENT=push; REF=refs/heads/release/v0.2.200
@@ -145,44 +154,77 @@ check "skips when a second run of the same tree passed" "$(decide)" "0 skip=true
 
 check "--artifact-name names the tree of the checkout" \
     "$(cd "$WORK" && bash "$CHECKER" --artifact-name)" "unit-integration-passed-$TREE"
+check "--artifact-name fails and prints nothing without a tree" \
+    "$(cd "$TEST_TMP" && GIT_CEILING_DIRECTORIES="$(dirname "$TEST_TMP")" bash "$CHECKER" --artifact-name 2> /dev/null || echo "rc=$?")" "rc=1"
 
 # --- 2. ci.yml ---------------------------------------------------------------
 
-WIRING=$(python3 - "$LINTER" "$CI_YML" <<'PY'
+WIRING=$(python3 - "$LINTER" "$CI_YML" "$TEST_TMP/name.sh" <<'PY'
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("lint", sys.argv[1]); m = importlib.util.module_from_spec(spec)
 sys.modules["lint"] = m
 spec.loader.exec_module(m)
 jobs = {j.name: j for j in m.parse_workflow(open(sys.argv[2]).read())[0]}
-out = "needs.queue_unit_check.outputs.skip"
-guard = f"{out} != 'true'"
+# A broken wire here shows up nowhere else: the check falls back to a full run
+# and the record steps may fail quietly. So everything load-bearing is compared
+# whole (action versions aside, for dependabot).
+guard = "needs.queue_unit_check.outputs.skip != 'true'"
 q, t = jobs["queue_unit_check"], jobs["test_unit"]
-cond = lambda x: " ".join(m._unwrap(x.keys.get("if", "")).split())
+def cond(x):
+    c = " ".join(m._unwrap(x.keys.get("if", "")).split())
+    return c[3:-2].strip() if c.startswith("${{") else c
+def step(s):
+    keys = {k: v.split("@")[0] for k, v in s.keys.items() if k not in ("if", "run", "name")}
+    return " ".join(f"{k}={v}" for d in (keys, s.env, s.with_) for k, v in d.items())
 print("check-if", cond(q), sep="\t")
 print("check-runner", q.keys["runs-on"], sep="\t")
-print("check-runs-script", sum((s.run or "").strip() == "bash scripts/queue_unit_check.sh" for s in q.steps), sep="\t")
+print("check-permissions", " ".join(f"{k}={v}" for k, v in q.permissions.items()), sep="\t")
+print("check-outputs", " ".join(f"{k}={v}" for k, v in q.outputs.items()), sep="\t")
+print("check-steps", " | ".join(step(s) for s in q.steps), sep="\t")
+print("check-run", (q.steps[-1].run or "").strip(), sep="\t")
 print("needs", ",".join(t.needs), sep="\t")
 print("runner", m._unwrap(t.keys["runs-on"].strip('"')), sep="\t")
-print("not-cancelled", cond(t).startswith("!cancelled() && ("), sep="\t")
+print("unit-if", cond(t), sep="\t")
 print("unguarded", [s.keys.get("name") or s.keys.get("uses") for s in t.steps
                     if not (cond(s) == guard or cond(s).startswith(guard + " && ")) or "||" in cond(s)], sep="\t")
-last = t.steps[-2:]
-print("record", [s.keys.get("name") for s in last], sep="\t")
-print("record-pr-only-on-success", all("github.event_name == 'pull_request'" in cond(s)
-      and not any(f in cond(s) for f in ("always()", "cancelled()", "failure()")) for s in last), sep="\t")
+name, record = t.steps[-2:]
+print("name-if", cond(name), sep="\t")
+print("name-step", step(name), sep="\t")
+print("record-if", cond(record), sep="\t")
+print("record-step", step(record), sep="\t")
+open(sys.argv[3], "w").write(name.run or "")
 PY
 )
 wired() { awk -F'\t' -v k="$1" '$1 == k {print $2}' <<< "$WIRING"; }
 check "the check runs only on merge queue entries" "$(wired check-if)" "github.event_name == 'merge_group'"
 check "the check itself does not hold a Ubicloud runner" "$(wired check-runner)" "ubuntu-latest"
-check "the check runs the tested script" "$(wired check-runs-script)" "1"
+check "the check may read what it looks up, and write nothing" "$(wired check-permissions)" \
+    "contents=read actions=read pull-requests=read"
+check "the check's answer is the job's output" "$(wired check-outputs)" "skip=\${{ steps.decide.outputs.skip }}"
+check "the check has a checkout, a token and the queue commit's message" "$(wired check-steps)" \
+    "uses=actions/checkout | id=decide GH_TOKEN=\${{ github.token }} MERGE_COMMIT_MSG=\${{ github.event.merge_group.head_commit.message }}"
+check "the check runs the tested script" "$(wired check-run)" "bash scripts/queue_unit_check.sh"
 check "Unit & Integration waits for the check" "$(wired needs)" "queue_unit_check"
 check "only skip == 'true' gives up the heavy runner" "$(wired runner)" \
     "needs.queue_unit_check.outputs.skip == 'true' && 'ubuntu-latest' || 'ubicloud-standard-16'"
-check "a failed or skipped check cannot skip Unit & Integration" "$(wired not-cancelled)" "True"
+# Whole, not by prefix: an added `&& success()` would skip the job on every PR.
+check "a failed or skipped check cannot skip Unit & Integration" "$(wired unit-if)" \
+    "!cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v'))) && !startsWith(github.head_ref, 'release/v')"
 check "every step runs unless skip == 'true'" "$(wired unguarded)" "[]"
-check "the tested tree is recorded after every test step" "$(wired record)" "['Name the tested tree', 'Record the tested tree']"
-check "the tested tree is recorded only by a passing PR run" "$(wired record-pr-only-on-success)" "True"
+# The last two steps, and no status function in their `if:`: a pass is required.
+PR_ONLY="needs.queue_unit_check.outputs.skip != 'true' && github.event_name == 'pull_request'"
+check "the tested tree is named last, only by a passing PR run" "$(wired name-if)" "$PR_ONLY"
+check "failing to name the tree does not fail the job" "$(wired name-step)" "id=tested_tree continue-on-error=true"
+check "the tested tree is recorded only once named" "$(wired record-if)" \
+    "$PR_ONLY && steps.tested_tree.outcome == 'success'"
+check "failing to record the tree, or hanging, does not fail the job" "$(wired record-step)" \
+    "continue-on-error=true timeout-minutes=2 uses=actions/upload-artifact name=\${{ steps.tested_tree.outputs.name }} path=\${{ runner.temp }}/tested-commit.txt retention-days=14 overwrite=true"
+
+# The naming step itself, run as GitHub runs it, from a checkout of the tree.
+mkdir -p "$WORK/scripts"; cp "$CHECKER" "$WORK/scripts/"; : > "$TEST_TMP/out"
+(cd "$WORK" && GITHUB_SHA="$OTHER_SHA" RUNNER_TEMP="$TEST_TMP" GITHUB_OUTPUT="$TEST_TMP/out" bash -e "$TEST_TMP/name.sh")
+check "the naming step outputs the name the check looks up" "$(cat "$TEST_TMP/out")" "name=unit-integration-passed-$TREE"
+check "the naming step writes the file that is uploaded" "$(cat "$TEST_TMP/tested-commit.txt")" "$OTHER_SHA"
 
 if [ "$FAILURES" -gt 0 ]; then
     echo "$FAILURES check(s) failed" >&2

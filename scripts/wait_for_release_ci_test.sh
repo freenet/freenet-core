@@ -120,7 +120,9 @@ def evaluate(expr):
                 return str(args[0]).lower().startswith(str(args[1]).lower())
             if t == "contains":
                 return str(args[1]).lower() in str(args[0]).lower() if args[0] != "" else False
-            if t in ("success", "always"):
+            if t == "success":
+                return deps_ok
+            if t == "always":
                 return True
             if t in ("failure", "cancelled"):
                 return False
@@ -134,10 +136,16 @@ def evaluate(expr):
     return truthy(v)
 
 jobs, _ = m.parse_workflow(text)
+ran = {}
 for j in jobs:
     name = (j.keys.get("name") or j.name).strip("\"'")
     cond = m._unwrap(j.keys.get("if", ""))
-    if cond and not evaluate(cond):
+    # A skipped dependency skips this job too, unless its `if:` calls a status
+    # function (GitHub then drops the implicit success()).
+    deps_ok = all(ran[d] for d in j.needs)
+    implicit = deps_ok or re.search(r"\b(success|failure|cancelled|always)\s*\(", cond)
+    ran[j.name] = bool(implicit and (not cond or evaluate(cond)))
+    if not ran[j.name]:
         print(f"{name}\tskipped"); continue
     verdict = "runs"
     for st in j.steps:

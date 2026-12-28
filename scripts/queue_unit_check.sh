@@ -71,4 +71,4 @@ for RUN_ID in $RUN_IDS; do
         finish true "tree $TREE already passed on PR #$PR in https://github.com/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
     fi
 done
-finish false "no passing PR #$PR run of tree $TREE (main moved since, or the record expired)."
+finish false "no passing PR #$PR run of tree $TREE (main moved since, or there is no record)."

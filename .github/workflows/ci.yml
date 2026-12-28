@@ -1413,6 +1413,7 @@ jobs:
       - name: Record the tested tree
         if: needs.queue_unit_check.outputs.skip != 'true' && github.event_name == 'pull_request' && steps.tested_tree.outcome == 'success'
         continue-on-error: true
+        timeout-minutes: 2
         uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.tested_tree.outputs.name }}
