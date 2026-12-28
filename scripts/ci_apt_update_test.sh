@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests for .github/scripts/apt_update.sh, and that the workflows which gate a
-# merge or a release use it instead of a bare `apt-get update`.
+# Tests for .github/scripts/apt_update.sh, and that the workflows with apt steps
+# that gate a merge or a release use it instead of a bare `apt-get update`.
 #
 # Run manually with: bash scripts/ci_apt_update_test.sh
 
@@ -22,18 +22,27 @@ check() {
     fi
 }
 
-# Stubs: sudo runs its arguments, apt-get records its own and exits $APT_RC.
+# The sudo stub logs the program and runs it. The apt-get stub logs its arguments
+# and exits $APT_RC. One log, so it also shows the order.
 mkdir "$TEST_TMP/bin"
-printf '#!/bin/sh\nexec "$@"\n' > "$TEST_TMP/bin/sudo"
-# shellcheck disable=SC2016 # expanded by the stub, not here
-printf '#!/bin/sh\necho "$*" >> "$APT_LOG"\nexit "${APT_RC:-0}"\n' > "$TEST_TMP/bin/apt-get"
+cat > "$TEST_TMP/bin/sudo" <<'STUB'
+#!/bin/sh
+echo "sudo $1" >> "$CALL_LOG"
+exec "$@"
+STUB
+cat > "$TEST_TMP/bin/apt-get" <<'STUB'
+#!/bin/sh
+echo "apt-get $*" >> "$CALL_LOG"
+exit "${APT_RC:-0}"
+STUB
 chmod +x "$TEST_TMP/bin/sudo" "$TEST_TMP/bin/apt-get"
-export APT_LOG="$TEST_TMP/apt.log"
+export CALL_LOG="$TEST_TMP/calls.log"
+calls() { paste -sd'|' "$CALL_LOG"; }
 
 run_update() {
     # run_update <sources dir>; prints the exit code
     local rc=0
-    : > "$APT_LOG"
+    : > "$CALL_LOG"
     PATH="$TEST_TMP/bin:$PATH" bash "$APT_UPDATE" "$1" >/dev/null 2>&1 || rc=$?
     echo "$rc"
 }
@@ -48,21 +57,24 @@ printf 'Types: deb\nURIs: http://azure.archive.ubuntu.com/ubuntu/\n' > "$SOURCES
 
 check "succeeds when Microsoft sources are listed" "$(run_update "$SOURCES")" "0"
 check "removes only the Microsoft sources" "$(ls "$SOURCES")" "ubuntu.sources"
-check "then runs apt-get update once" "$(cat "$APT_LOG")" "update"
+check "removes them as root before the update" "$(calls)"     "sudo rm|sudo apt-get|apt-get update"
 check "succeeds when no Microsoft source is listed" "$(run_update "$SOURCES")" "0"
 check "keeps the other sources" "$(ls "$SOURCES")" "ubuntu.sources"
 check "succeeds when the sources directory is missing" "$(run_update "$TEST_TMP/none")" "0"
-check "still updates when the directory is missing" "$(cat "$APT_LOG")" "update"
+check "still updates when the directory is missing" "$(calls)"     "sudo apt-get|apt-get update"
 check "reports a failed apt-get update" "$(APT_RC=100 run_update "$SOURCES")" "100"
 
 # ci.yml holds every required check that uses apt, and cross-compile.yml builds
-# the release binaries. The rest of the workflows gate nothing.
-for wf in ci.yml cross-compile.yml; do
+# the release binaries. The other two gate by hand: next-major-rehearsal.yml must
+# pass before a new major version (docs/RELEASING.md), and a red
+# playwright-shell.yml blocks a merge (.claude/rules/browser-assets.md).
+APT='^[^#]*apt(-get)?( +-[^ ]+)* +'
+for wf in ci.yml cross-compile.yml next-major-rehearsal.yml playwright-shell.yml; do
     path="$REPO_ROOT/.github/workflows/$wf"
     check "$wf has no bare apt-get update" \
-        "$(grep -nE '^[^#]*apt(-get)?( +-[^ ]+)* +update' "$path" || true)" ""
+        "$(grep -nE "${APT}update" "$path" || true)" ""
     # Without this the check above would pass on a file with no apt steps at all.
-    installs=$(grep -cE '^[^#]*apt-get install' "$path" || true)
+    installs=$(grep -cE "${APT}install" "$path" || true)
     updates=$(grep -cE '^[^#]*bash \.github/scripts/apt_update\.sh' "$path" || true)
     check "$wf runs apt_update.sh for each of its installs" \
         "$((installs > 0)) $updates" "1 $installs"

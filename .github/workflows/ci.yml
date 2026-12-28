@@ -479,9 +479,9 @@ jobs:
       - name: Self-test release rollback
         run: bash scripts/release_rollback_test.sh
 
-      # Every apt step in ci.yml and cross-compile.yml goes through
+      # Apt steps that gate a merge or a release go through
       # .github/scripts/apt_update.sh, so an outage of Microsoft's package server
-      # cannot fail a required check or a release build.
+      # cannot fail them.
       - name: Self-test apt_update.sh
         run: bash scripts/ci_apt_update_test.sh
 

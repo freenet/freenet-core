@@ -5,8 +5,8 @@
 # whole update fails, although nothing CI installs comes from there. That failed
 # 2 of 498 NAT Validation trial runs in Dec 2026.
 #
-# Used by the workflows that gate a merge or a release (ci.yml and
-# cross-compile.yml). scripts/ci_apt_update_test.sh keeps it that way.
+# Used by the workflows with apt steps that gate a merge or a release.
+# scripts/ci_apt_update_test.sh lists them and keeps it that way.
 #
 # Usage: bash .github/scripts/apt_update.sh [sources dir]
 
@@ -14,6 +14,6 @@ set -euo pipefail
 
 SOURCES_DIR="${1:-/etc/apt/sources.list.d}"
 
-# grep exits 1 when nothing matches, which is fine here.
+# No match and no such directory are both fine: there is nothing to remove.
 { grep -rlZ packages.microsoft.com "$SOURCES_DIR" || true; } | xargs -0r sudo rm -f
 sudo apt-get update
