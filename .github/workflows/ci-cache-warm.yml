@@ -3,14 +3,15 @@ name: CI Cache Warm
 # Writes the main-scoped Rust caches that ci.yml's heavy PR jobs restore from.
 #
 # WHY THIS EXISTS. A PR can restore a cache saved on its own branch or on main,
-# nothing else. ci.yml's Unit & Integration, Simulation and NAT Validation jobs
-# do not run on pushes to main (the PR already validated the code), so none of
-# them ever wrote a main-scoped entry. Measured 2026-11-03 with
+# nothing else. ci.yml's Unit & Integration and Simulation jobs do not run on
+# pushes to main (the PR already validated the code), so neither of them ever
+# wrote a main-scoped entry. Measured 2026-11-03 with
 # `ubi gh freenet/freenet-core list-cache-entries`: no `v0-rust-test_unit-*`
 # entry existed at all, so every Unit & Integration run compiled its whole
-# dependency tree on a standard-16 runner, and Simulation / NAT Validation
-# started cold on each PR's first run and then saved a 1.2-2.2 GB entry that
-# only later pushes to that one branch could read.
+# dependency tree on a standard-16 runner, and Simulation started cold on each
+# PR's first run and then saved a ~2.2 GB entry that only later pushes to that
+# one branch could read. (NAT Validation has no twin here: it runs uncached, see
+# its comment in ci.yml.)
 #
 # HOW THE KEYS LINE UP. Swatinem/rust-cache keys on
 #   <prefix>-<key input>-<GITHUB_JOB>-<OS>-<arch>-<hash>-<lockfile hash>
@@ -21,8 +22,8 @@ name: CI Cache Warm
 # the PR jobs compile (which must be mirrored here) has to yield a new key for
 # this workflow to fill. So each job below MUST keep:
 #   - the SAME job id as its ci.yml counterpart (test_unit, test_simulation,
-#     nat_validation, macos_unit) -- the display `name:` is deliberately different, so
-#     these never masquerade as the required status contexts;
+#     macos_unit) -- the display `name:` is deliberately different, so these
+#     never masquerade as the required status contexts;
 #   - the SAME job-level `env:`, toolchain and toolchain targets;
 #   - the SAME linker env on its compile steps, and the same cargo features,
 #     or cargo's fingerprints differ and the restored deps are rebuilt anyway.
@@ -184,59 +185,6 @@ jobs:
             --features simulation_tests,testing --profile ci
           cargo build -p fdev --release --locked
 
-  nat_validation:
-    name: "Warm cache: NAT Validation"
-    runs-on: ubicloud-standard-8
-    timeout-minutes: 45
-
-    # Must match ci.yml nat_validation's job-level env exactly (cache key input).
-    env:
-      RUST_LOG: error
-      RUST_MIN_STACK: 268435456
-      FREENET_GIT_IS_DIRTY: "1"
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y mold liblzma-dev
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.100.1
-          targets: wasm32-unknown-unknown
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          key: ci-${{ hashFiles('.github/workflows/ci-cache-warm.yml') }}
-
-      - name: Install nextest
-        uses: taiki-e/install-action@v2
-        timeout-minutes: 5
-        with:
-          tool: cargo-nextest
-          fallback: none
-
-      - name: Build
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
-        run: |
-          cargo build --locked
-          export PATH="$PWD/target/debug:$PATH"
-          make -C apps/freenet-ping -f run-ping.mk build
-
-      - name: Compile Docker NAT test
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
-        run: |
-          cargo nextest run -p freenet-ping-app --features testing \
-            --profile ci --no-run
-
   # Same job id as ci.yml's `macos_unit`, which runs on a GitHub-hosted macOS
   # runner and so uses GitHub's own cache backend, not Ubicloud's: this job
   # must run on the identical `macos-latest` label. It shares the repo's 10 GB
@@ -291,7 +239,7 @@ jobs:
   notify_failure:
     name: "Warm cache: notify on failure"
     runs-on: ubuntu-latest
-    needs: [test_unit, test_simulation, nat_validation, macos_unit]
+    needs: [test_unit, test_simulation, macos_unit]
     if: failure() && github.ref == 'refs/heads/main'
     # Best-effort, like ci.yml's notify_dev_room_main_failure.
     continue-on-error: true

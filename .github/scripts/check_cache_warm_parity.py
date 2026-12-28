@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Keep ci-cache-warm.yml's jobs producing the cache keys ci.yml restores.
 
-ci.yml's heavy PR jobs (Unit & Integration, Simulation, NAT Validation) never
-run on pushes to main, so nothing they do can write a main-scoped cache entry,
-and a PR can only restore from its own branch or from main. Measured
-2026-11-03: no ``v0-rust-test_unit-*`` entry existed, so every Unit &
-Integration run compiled its dependency tree from scratch on a standard-16
-Ubicloud runner. ci-cache-warm.yml writes those entries.
+ci.yml's heavy PR jobs (Unit & Integration, Simulation) never run on pushes to
+main, so nothing they do can write a main-scoped cache entry, and a PR can only
+restore from its own branch or from main. Measured 2026-11-03: no
+``v0-rust-test_unit-*`` entry existed, so every Unit & Integration run compiled
+its dependency tree from scratch on a standard-16 Ubicloud runner.
+ci-cache-warm.yml writes those entries.
 
 It only helps while its keys are the keys the PR jobs look up. Swatinem/
 rust-cache restores by ``<prefix>-<key>-<GITHUB_JOB>-<OS>-<arch>-<hash>``,
