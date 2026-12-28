@@ -611,14 +611,19 @@ def check(ci_text: str, warm_text: str, ci_name: str = "ci.yml",
     return errors
 
 
-# Flags that decide which packages cargo resolves together, and so the features
-# (and fingerprints) of the dependencies they share.
-SELECTION_FLAGS = {"-p", "--workspace", "--all", "--exclude"}
+# Flags that only pick which of the selected packages' own targets to build, so
+# they leave the dependencies alone. All others (package selection, profile,
+# target, default features) change dependency features or fingerprints.
+TARGET_CHOICE_FLAGS = {"--bin", "--bins", "--lib", "--test", "--tests", "--example",
+                       "--examples", "--bench", "--benches", "--all-targets"}
 
 
 def _dependency_builds(job: list[str]) -> set[tuple]:
-    """(package selection, compile env) of each cargo command in ``job``."""
-    return {(tuple(f for f in sig[1] if f[0] in SELECTION_FLAGS), env)
+    """(flags, features, compile env) of each cargo command in ``job``."""
+    return {(tuple(f for f in sig[1]
+                   if f[0] not in TARGET_CHOICE_FLAGS and f[0] != "--features"),
+             frozenset(x for f, v in sig[1] if f == "--features" for x in v.split(",")),
+             env)
             for sig, env in compile_signatures(job) if sig[0] != "make"}
 
 
@@ -673,7 +678,8 @@ def check_borrower(text: str, warm_text: str, name: str = "playwright-shell.yml"
                 "other rust-cache inputs or step env":
                     ({k: v for k, v in inputs.items()
                       if k not in ("key", "shared-key", "save-if")}, env),
-                "runner": ("ubicloud" in _runs_on(j), _label_suffixes(_runs_on(j))),
+                "runner": (_label_suffixes(_runs_on(j)) if "ubicloud" in _runs_on(j)
+                           else _norm(_runs_on(j))),
             }
         ours, theirs = key_inputs(job, text), key_inputs(warm, warm_text)
         for what in ours:
@@ -687,12 +693,17 @@ def check_borrower(text: str, warm_text: str, name: str = "playwright-shell.yml"
         if not builds:
             errors.append(f"{where}: no cargo compile commands found, so the "
                           f"comparison would be vacuous.")
-        if not builds <= warm_builds:
+        # Fewer features than the warm command is fine: it may enable extra ones
+        # that only its own tests need.
+        unmatched = {(flags, feats, env) for flags, feats, env in builds
+                     if not any(flags == wflags and env == wenv and feats <= wfeats
+                                for wflags, wfeats, wenv in warm_builds)}
+        if unmatched:
             errors.append(
-                f"{where}: a cargo command selects packages, or sets compile env, "
-                f"as no command of the {warm_name} job does, so cargo rebuilds "
-                f"dependencies the restored entry holds.\n"
-                f"{_fmt(builds - warm_builds)}\n    {warm_name}:\n{_fmt(warm_builds)}")
+                f"{where}: a cargo command selects packages, features or a profile, "
+                f"or sets compile env, as no command of the {warm_name} job does, "
+                f"so cargo rebuilds dependencies the restored entry holds.\n"
+                f"{_fmt(unmatched)}\n    {warm_name}:\n{_fmt(warm_builds)}")
     return errors
 
 
@@ -1060,10 +1071,19 @@ def _borrower_cases() -> list[tuple[str, str, str, str | None]]:
     ("borrower off Ubicloud", _sub(b, "ubicloud-standard-8", "ubuntu-latest"), _WARM,
      "runner differs"),
     ("borrower selects one package",
-     _sub(b, "--workspace --exclude ping-types", "-p freenet"), _WARM, "selects packages"),
+     _sub(b, "--workspace --exclude ping-types", "-p freenet"), _WARM, "cargo rebuilds"),
+    ("borrower builds in release mode",
+     _sub(b, "cargo build --bin fdev", "cargo build --release --bin fdev"), _WARM, "cargo rebuilds"),
+    ("borrower dropped --no-default-features",
+     _sub(b, "--no-default-features --features", "--features"), _WARM, "cargo rebuilds"),
+    ("borrower enables a feature the warm job does not",
+     _sub(b, "--features trace", "--features trace,extra"), _WARM, "cargo rebuilds"),
+    ("borrower and warm job on different GitHub-hosted runners",
+     _sub(b, "ubicloud-standard-8", "ubuntu-latest"),
+     _sub(_WARM, "ubicloud-standard-8", "macos-latest"), "runner differs"),
     ("borrower's test step lost the linker env",
      _sub(b, "          RUST_LOG: warn\n" + linker, "          RUST_LOG: warn\n"), _WARM,
-     "sets compile env"),
+     "cargo rebuilds"),
     ("borrower runs no cargo", b[:b.index("      - name: Build")], _WARM, "no cargo compile"),
     ("no job uses rust-cache", _sub(b, "Swatinem/rust-cache@v2", "actions/cache@v6"), _WARM,
      "no job uses Swatinem/rust-cache"),
