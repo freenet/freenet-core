@@ -2941,6 +2941,100 @@ pub(super) fn restart_service_quiet(system: bool) -> Result<()> {
     Ok(())
 }
 
+/// What became of the service after `freenet update` replaced the program.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UpdatedService {
+    NotRunning,
+    Restarted,
+    /// It may still run the old version. This command restarts it.
+    RestartWith(String),
+}
+
+/// Restart the service that `freenet service restart` would, if it runs, so that
+/// it runs the program just installed at `exe`.
+#[cfg(target_os = "linux")]
+pub(crate) fn restart_updated_service(exe: &Path) -> UpdatedService {
+    let is_root = is_root();
+    let host = ServiceHost {
+        non_systemd_service: runit_host().is_some_and(|layout| layout.installed())
+            || openrc_host().is_some_and(|layout| layout.installed()),
+        system_mode: use_system_mode(false),
+        user_unit: has_user_service(),
+        is_root,
+        sudo_user: sudo_or_doas_user(|name| std::env::var(name).ok()).filter(|user| {
+            is_root
+                && lookup_passwd_entry(user).is_some_and(|(_, _, home)| user_unit(&home).exists())
+        }),
+    };
+    restart_updated_service_with(exe, &host, |system_mode, args| {
+        let mut cmd = std::process::Command::new("systemctl");
+        if !system_mode {
+            cmd.arg("--user");
+        }
+        if args[0] == "is-active" {
+            // Under sudo there is usually no user session to ask.
+            cmd.stderr(std::process::Stdio::null());
+        }
+        cmd.args(args).status().ok()?.code()
+    })
+}
+
+/// The host as [`restart_updated_service`] finds it.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Default)]
+struct ServiceHost {
+    /// A runit or OpenRC service is installed.
+    non_systemd_service: bool,
+    /// See [`use_system_mode`].
+    system_mode: bool,
+    /// The caller's home has a systemd user unit.
+    user_unit: bool,
+    is_root: bool,
+    /// The user behind sudo or doas, if they have a systemd user unit.
+    sudo_user: Option<String>,
+}
+
+/// [`restart_updated_service`] with `systemctl` injected: it gets the system
+/// mode and the arguments, and returns the exit status.
+#[cfg(target_os = "linux")]
+fn restart_updated_service_with(
+    exe: &Path,
+    host: &ServiceHost,
+    mut systemctl: impl FnMut(bool, &[&str]) -> Option<i32>,
+) -> UpdatedService {
+    let restart_command = if host.system_mode {
+        system_service_command(exe, "restart")
+    } else {
+        "freenet service restart".to_owned()
+    };
+    if host.non_systemd_service {
+        return UpdatedService::RestartWith(restart_command);
+    }
+    // `is-active` exits with 3 for a unit that is not active and 4 for one that
+    // does not exist. Anything else means that systemd could not be asked.
+    match systemctl(host.system_mode, &["is-active", "--quiet", "freenet"]) {
+        Some(0) if host.system_mode && !host.is_root => {
+            UpdatedService::RestartWith(restart_command)
+        }
+        Some(0) => {
+            println!("Restarting Freenet service...");
+            match systemctl(host.system_mode, &["restart", "freenet"]) {
+                Some(0) => UpdatedService::Restarted,
+                _ => UpdatedService::RestartWith(restart_command),
+            }
+        }
+        status => match &host.sudo_user {
+            Some(user) if !host.system_mode => {
+                UpdatedService::RestartWith(format!("{restart_command}  # as {user}, without sudo"))
+            }
+            _ if matches!(status, Some(3 | 4)) => UpdatedService::NotRunning,
+            _ if host.system_mode || host.user_unit => UpdatedService::RestartWith(restart_command),
+            _ => UpdatedService::NotRunning,
+        },
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn service_logs(error_only: bool) -> Result<()> {
     let log_dir = dirs::home_dir()
@@ -2972,6 +3066,138 @@ mod tests {
         assert!(!super::system_mode_from(false, false, false, true, false));
     }
 
+    /// Run `restart_updated_service_with` where `systemctl is-active` and
+    /// `systemctl restart` exit with these statuses. Returns the systemctl
+    /// commands it ran, too.
+    fn restart_updated(
+        host: ServiceHost,
+        is_active: Option<i32>,
+        restart: Option<i32>,
+    ) -> (UpdatedService, Vec<String>) {
+        let mut ran = Vec::new();
+        let exe = Path::new("/home/al/.local/bin/freenet");
+        let outcome = super::restart_updated_service_with(exe, &host, |system_mode, args| {
+            let scope = if system_mode { "" } else { "--user " };
+            ran.push(format!("{scope}{}", args.join(" ")));
+            if args[0] == "restart" {
+                restart
+            } else {
+                is_active
+            }
+        });
+        (outcome, ran)
+    }
+
+    const RESTART_SYSTEM: &str = "sudo /home/al/.local/bin/freenet service restart --system";
+    const RESTART_USER: &str = "freenet service restart";
+
+    fn restart_with(command: &str) -> UpdatedService {
+        UpdatedService::RestartWith(command.to_owned())
+    }
+
+    /// Regression: `sudo freenet update` asked only root's own systemd, so a
+    /// system-wide service kept running the old version and nothing said so.
+    #[test]
+    fn update_restarts_the_system_wide_service_as_root_or_says_how() {
+        let host = |is_root| ServiceHost {
+            system_mode: true,
+            is_root,
+            ..Default::default()
+        };
+        let is_active = "is-active --quiet freenet";
+
+        let (outcome, ran) = restart_updated(host(true), Some(0), Some(0));
+        assert_eq!(outcome, UpdatedService::Restarted);
+        assert_eq!(ran, [is_active, "restart freenet"]);
+
+        for failed in [Some(1), None] {
+            let (outcome, _) = restart_updated(host(true), Some(0), failed);
+            assert_eq!(outcome, restart_with(RESTART_SYSTEM));
+        }
+
+        // Without root it can only say how.
+        let (outcome, ran) = restart_updated(host(false), Some(0), Some(0));
+        assert_eq!(outcome, restart_with(RESTART_SYSTEM));
+        assert_eq!(ran, [is_active]);
+
+        // A stopped service stays stopped.
+        for is_root in [true, false] {
+            let (outcome, ran) = restart_updated(host(is_root), Some(3), Some(0));
+            assert_eq!(outcome, UpdatedService::NotRunning);
+            assert_eq!(ran, [is_active]);
+        }
+
+        // Systemd did not answer.
+        let (outcome, _) = restart_updated(host(true), Some(1), Some(0));
+        assert_eq!(outcome, restart_with(RESTART_SYSTEM));
+    }
+
+    #[test]
+    fn update_restarts_the_users_own_service_or_says_how() {
+        let host = ServiceHost {
+            user_unit: true,
+            ..Default::default()
+        };
+        let (outcome, ran) = restart_updated(host.clone(), Some(0), Some(0));
+        assert_eq!(outcome, UpdatedService::Restarted);
+        assert_eq!(
+            ran,
+            ["--user is-active --quiet freenet", "--user restart freenet"]
+        );
+
+        let (outcome, _) = restart_updated(host.clone(), Some(0), Some(1));
+        assert_eq!(outcome, restart_with(RESTART_USER));
+        let (outcome, _) = restart_updated(host.clone(), Some(3), Some(0));
+        assert_eq!(outcome, UpdatedService::NotRunning);
+        // No user session, as in a `su` shell.
+        let (outcome, _) = restart_updated(host, Some(1), Some(0));
+        assert_eq!(outcome, restart_with(RESTART_USER));
+
+        // No service at all, with systemd or without.
+        for is_active in [Some(4), Some(3), Some(1), None] {
+            let (outcome, _) = restart_updated(ServiceHost::default(), is_active, Some(0));
+            assert_eq!(outcome, UpdatedService::NotRunning);
+        }
+    }
+
+    /// Root's systemd knows nothing of the service of the user who ran sudo.
+    #[test]
+    fn update_with_sudo_says_how_to_restart_the_users_own_service() {
+        let mut host = ServiceHost {
+            is_root: true,
+            sudo_user: Some("al".to_owned()),
+            ..Default::default()
+        };
+        for is_active in [Some(1), Some(3), Some(4), None] {
+            let (outcome, _) = restart_updated(host.clone(), is_active, Some(0));
+            assert_eq!(
+                outcome,
+                restart_with("freenet service restart  # as al, without sudo")
+            );
+        }
+        // Beside a system-wide service, that one decides.
+        host.system_mode = true;
+        let (outcome, _) = restart_updated(host.clone(), Some(0), Some(0));
+        assert_eq!(outcome, UpdatedService::Restarted);
+        let (outcome, _) = restart_updated(host, Some(3), Some(0));
+        assert_eq!(outcome, UpdatedService::NotRunning);
+    }
+
+    #[test]
+    fn update_says_how_to_restart_a_runit_or_openrc_service() {
+        for is_root in [true, false] {
+            let host = ServiceHost {
+                non_systemd_service: true,
+                system_mode: true,
+                is_root,
+                ..Default::default()
+            };
+            let (outcome, ran) = restart_updated(host, None, None);
+            assert_eq!(outcome, restart_with(RESTART_SYSTEM));
+            assert!(ran.is_empty(), "there is no systemctl: {ran:?}");
+        }
+    }
+
     /// Regression: a unit that a failed `sudo freenet service install` left in
     /// root's home made `sudo freenet uninstall --purge` remove that unit and
     /// the program, leave the system-wide service, and report success.
@@ -2983,13 +3209,14 @@ mod tests {
     }
 
     use super::{
-        LingerAction, Missed, SudoUninstall, UninstallTarget, cannot_stop_message,
-        generate_system_service_file, generate_system_service_file_with_memory_max,
-        generate_user_service_file, generate_user_service_file_with_memory_max, linger_action,
-        lookup_node_account, other_owners, parse_mem_total_bytes, parse_unit_user,
-        refuse_another_users_service, remove_systemd_service, resolve_and_remove_service_with,
-        resolve_system_service_username, split_show_environment, system_node_from_run_script,
-        system_node_from_show, unit_memory_max,
+        LingerAction, Missed, ServiceHost, SudoUninstall, UninstallTarget, UpdatedService,
+        cannot_stop_message, generate_system_service_file,
+        generate_system_service_file_with_memory_max, generate_user_service_file,
+        generate_user_service_file_with_memory_max, linger_action, lookup_node_account,
+        other_owners, parse_mem_total_bytes, parse_unit_user, refuse_another_users_service,
+        remove_systemd_service, resolve_and_remove_service_with, resolve_system_service_username,
+        split_show_environment, system_node_from_run_script, system_node_from_show,
+        unit_memory_max,
     };
     use std::path::{Path, PathBuf};
 

@@ -217,6 +217,20 @@ cli service status
 cli_ok service start
 must_serve "after service start"
 
+# `update --force` downloads a release and puts it in place of the binary under test.
+back_to_binary_under_test() {
+    put_binary_under_test
+    cli_ok service restart
+    must_serve "after service restart"
+}
+must_run_the_update() { # $old: the node before `update`
+    must_serve "after update"
+    [ "$(pids)" != "$old" ] || fail "update left the old version running (pid $old)"
+    as_user cmp -s "/proc/$(pids)/exe" "$BIN" || fail "after update the node runs another version"
+    ok "update restarted the service"
+    back_to_binary_under_test
+}
+
 if [ "$MODE" = system ]; then
     log "as root, service doctor and update act on the system-wide service (backlog #1010)"
     # `sudo freenet service install` without --system fails and leaves this.
@@ -283,12 +297,33 @@ if [ "$MODE" = system ]; then
     # Downloads a release and puts it in place of the binary under test, which
     # refreshes the unit after that.
     make_stale
+    old=$(pids)
     cli_ok update --force
     must_be_refreshed "update"
+    must_run_the_update
     rm "$root_unit" /root/unit.expected
-    put_binary_under_test
-    cli_ok service restart
-    must_serve "after service doctor and update"
+
+    log "without root, update says how to restart the system-wide service (backlog #1030)"
+    old=$(pids)
+    rc=0
+    out=$(as_user "$BIN" update --force 2>&1 </dev/null) || rc=$?
+    printf '$ freenet update --force\n%s\n(exit %s)\n' "$out" "$rc"
+    [ "$rc" -eq 0 ] || fail "update without root exited $rc"
+    grep -qF "sudo $BIN service restart --system" <<<"$out" || fail "update does not say how to restart the service"
+    [ "$(pids)" = "$old" ] || fail "update without root disturbed the node"
+    back_to_binary_under_test
+else
+    log "update restarts the user's service, and with sudo says how to (backlog #1030)"
+    old=$(pids)
+    cli_ok update --force
+    must_run_the_update
+    old=$(pids)
+    with_sudo update --force
+    [ "$rc" -eq 0 ] || fail "with sudo, update exited $rc"
+    grep -qF "freenet service restart  # as $E2E_USER, without sudo" <<<"$out" \
+        || fail "with sudo, update does not say how to restart the user's service"
+    [ "$(pids)" = "$old" ] || fail "with sudo, update disturbed the node"
+    back_to_binary_under_test
 fi
 
 if [ "$MODE" = user ]; then
