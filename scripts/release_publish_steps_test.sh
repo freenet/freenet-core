@@ -503,6 +503,54 @@ names = [s.get("name", s.get("uses", "")) for s in steps]
 print("latest" in meta, "minor" in meta, names.index("Move the floating tags") > max(i for i, n in enumerate(names) if n.startswith("docker/build-push-action")))
 ' "$DOCKER_YML")" "False False True"
 
+# --- docker-publish.yml: the running-container check, for any release's image --
+#
+# A manual run takes this workflow from main but the entrypoint from the tag it
+# publishes, and releases up to v1.0.0 record the node's pid in another place.
+# The docker stub runs each `docker exec` command for real, against a directory
+# standing in for the container's filesystem.
+cat > "$STUBS/docker" <<'EOF'
+#!/usr/bin/env bash
+case "$1 $*" in
+    "exec "*)
+        shift 2
+        args=()
+        for a in "$@"; do
+            a="${a//\/data\//$ROOTFS/data/}"
+            a="${a//\/proc\//$ROOTFS/proc/}"
+            args+=("${a//\/home\/freenet\//$ROOTFS/home/freenet/}")
+        done
+        exec "${args[@]}" ;;
+    *" --entrypoint printenv "*) echo set ;;
+esac
+EOF
+chmod +x "$STUBS/docker"
+
+RUNNING="$TEST_TMP/docker-running"
+if load_step "$DOCKER_YML" verify "The running container puts node state on the volume" "$RUNNING"; then
+    # running_case <desc> <pid file, or "" for none> <extra node argument> <want "rc= error=">
+    running_case() {
+        local desc="$1" pid_file="$2" arg="$3" want="$4" root="$RUNNING/rootfs" rc
+        rm -rf "$root"
+        mkdir -p "$root/data/config" "$root/data/node/contracts" "$root/data/bin" "$root/data/home" "$root/proc/4242"
+        touch "$root/data/config/config.toml" "$root/data/bin/freenet"
+        chmod +x "$root/data/bin/freenet"
+        printf '%s\0' /data/bin/freenet network --config-dir /data/config --data-dir /data/node ${arg:+"$arg"} \
+            > "$root/proc/4242/cmdline"
+        printf 'Uid:\t1000\t1000\t1000\t1000\n' > "$root/proc/4242/status"
+        [ -z "$pid_file" ] || echo 4242 > "$root$pid_file"
+        rc=$(run_step "$RUNNING" ROOTFS="$root")
+        check "Running container: $desc" \
+            "rc=$rc error=$(sed -n 's/^::error::\([^;]*\).*/\1/p' "$RUNNING/out")" "$want"
+    }
+    running_case "the current pid file is found" /data/home/node.pid "" "rc=0 error="
+    running_case "the pid file of releases up to v1.0.0 is found" /data/node.pid "" "rc=0 error="
+    running_case "no pid file fails with the reason" "" "" "rc=1 error=no node pid recorded"
+    running_case "an older release's node is still inspected" /data/node.pid --disable-auto-update \
+        "rc=1 error=the running node was started with --disable-auto-update"
+fi
+rm -f "$STUBS/docker"
+
 echo
 # --- cross-compile.yml: the draft-verify step runs the binary it extracts ------
 #
