@@ -1060,8 +1060,13 @@ jobs:
           toolchain: 1.100.1
           components: clippy
 
-      - uses: Swatinem/rust-cache@v2
-
+      # No rust-cache on purpose. This job never runs on main, so PRs cannot
+      # share an entry: each PR and each merge queue entry uploaded its own
+      # ~450 MB copy to the 10 GB pool that main's entries need, and 84 of 90
+      # successful runs (to 2026-12-28) still built cold. A hit saves about 8
+      # minutes, but in none of those runs was this job the last to finish, so
+      # a warm twin in ci-cache-warm.yml would not make PRs faster. That room
+      # is better kept for windows_unit, which usually is the last (#6236).
       - name: Clippy (all targets)
         run: cargo clippy --locked -p freenet -p fdev --all-targets -- -D warnings
 
@@ -1467,14 +1472,12 @@ jobs:
   windows_unit:
     name: Windows Service Unit
     runs-on: windows-latest
-    # This job is new (introduced alongside the #5132 fix), so unlike
-    # macos_unit/windows_check it has no warm Swatinem cache from prior
-    # main-branch runs yet — a stone-cold Windows compile of the full
-    # freenet bin + test harness (wasmtime, tao, tray-icon, criterion,
-    # proptest, ...) does not finish in 30 minutes. 60 minutes gives this
-    # one-time cold start headroom; revisit downward once main has run
-    # this job at least once (cache only saves on `github.ref ==
-    # refs/heads/main`, see the cache step below).
+    # Every run compiles cold: the cache step below saves only on main, where
+    # this job never runs, and it has no warm twin in ci-cache-warm.yml yet
+    # (#6236). A cold Windows compile of the full freenet bin + test harness
+    # (wasmtime, tao, tray-icon, criterion, proptest, ...) takes the job to a
+    # median of 32 minutes and up to 39 (90 runs, 2026-12-28). Revisit the 60
+    # downward once a warm twin exists.
     timeout-minutes: 60
     # Same conditions as test_unit (see test_unit comment for details).
     if: |
