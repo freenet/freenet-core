@@ -371,6 +371,10 @@ After changing it, re-run the publish for that tag:
 gh workflow run docker-publish.yml --field tag=vX.Y.Z
 ```
 
+The same command publishes an older release again. Do not add `--ref` with the
+old tag: that runs the old copy of the workflow, and the copies in v0.2.133 to
+v0.2.164 move `latest` back to the release they publish.
+
 ### Windows code signing (Authenticode)
 
 `freenet.exe` and `fdev.exe` are Authenticode-signed in
