@@ -29,7 +29,7 @@ name: CI
 #    - PR runs the full suite — catches regressions in the change being made.
 #    - Non-release merge_group runs only Unit & Integration on the heavy runner;
 #      Simulation and NAT Validation are present-but-skipped to keep branch
-#      protection happy without contending for ubicloud-standard-16 slots.
+#      protection happy without contending for runner slots.
 #    - Release merge_group (commit message starts with "build: release") runs
 #      the full suite. release.yml no longer opens such a PR (only the older
 #      local scripts/release.sh does), so this tier is legacy.
@@ -1861,10 +1861,13 @@ jobs:
     #
     # No Rust cache, on purpose. GitHub's 10 GB cache pool was already full in
     # Dec 2026, so the ~1.1 GB entry this job would need could evict ones other
-    # jobs restore, and a cold run does not hold a PR up: over the Dec 2026 trial
-    # (#6244) it took a median of 20 min and at worst 29, against a median of 34
-    # for Windows Service Unit.
-    runs-on: "${{ (github.event_name == 'push' || startsWith(github.event.merge_group.head_commit.message, 'build: release')) && 'ubicloud-standard-8' || 'ubuntu-24.04' }}"
+    # jobs restore. The price: a cold PR run took a median of 20 min and at worst
+    # 29 in the Dec 2026 trial (#6244), which makes this the slowest required
+    # check, typically about 7 min behind the next. Windows Service Unit (not
+    # required) is usually slower still, with a median of 34 min.
+    # Release runs build cold too: a daily paid warm-up on Ubicloud is not worth
+    # it for a few releases a week.
+    runs-on: "${{ (github.event_name == 'push' || (github.event_name == 'merge_group' && startsWith(github.event.merge_group.head_commit.message, 'build: release'))) && 'ubicloud-standard-8' || 'ubuntu-24.04' }}"
     # Room above the 29 min worst cold run; a timeout reads as a failed check
     # (#5559).
     timeout-minutes: 45
@@ -1919,7 +1922,7 @@ jobs:
         # Drop Microsoft's apt sources first: nothing here comes from them, and
         # a 403 from packages.microsoft.com fails `apt-get update` (2 trial runs).
         run: |
-          grep -rl packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f
+          { grep -rlZ packages.microsoft.com /etc/apt/sources.list.d || true; } | xargs -0r sudo rm -f
           sudo apt-get update
           sudo apt-get install -y mold liblzma-dev
 
