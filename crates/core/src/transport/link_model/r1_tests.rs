@@ -180,9 +180,9 @@ impl Scenario {
 
     /// The best a sender can do: serialize the payload at the bottleneck
     /// rate, plus one round trip, plus one spike window of bottleneck time.
-    /// Any sender whose RTO is below the spike RTT retransmits what it sent
-    /// during the window although nothing was lost, and that is at most one
-    /// window of bottleneck time.
+    /// The window is allowed for because a sender whose RTO is below the spike
+    /// RTT may retransmit all it sent during the window although nothing was
+    /// lost, and that is at most one window of bottleneck time.
     fn ideal_completion(&self) -> Duration {
         let serialization =
             Duration::from_secs_f64(self.payload_len as f64 * 8.0 / BOTTLENECK_BPS as f64);
@@ -248,8 +248,8 @@ struct Report {
     /// sender offered again: ground truth that the spike, not random loss,
     /// drove retransmissions.
     spike_retransmit_share: f64,
-    /// Deliveries the link recognised as copies of an earlier one. Zero is a
-    /// good run: every packet the sender resent had really been lost.
+    /// Deliveries the link recognised as copies of an earlier one. Zero is no
+    /// fault: a sender that resends only what was lost delivers no copy.
     duplicate_deliveries: u64,
     /// Packets handed to the sender's link whose bytes it had already been
     /// handed, whatever then became of either copy.
@@ -336,7 +336,8 @@ impl Report {
         // because it is byte-identical to the original, so the link must have
         // recognised every packet the sender resent. Counted at the link's
         // input, not from `duplicate_deliveries`: a sender that resends only
-        // what was lost delivers no duplicate at all.
+        // what was lost delivers no duplicate at all. More copies than resends
+        // is fine: a repeated handshake packet is a copy too.
         let resent = u64::from(self.sender.retransmissions);
         if self.reoffered_packets < resent {
             out.push(format!(
@@ -861,6 +862,15 @@ fn r1_runs_are_reproducible_from_the_seed() {
     );
 }
 
+#[test]
+fn reoffered_packets_counts_only_the_copies() {
+    let offers = [1, 1, 2, 1, 3].map(|content_hash| Offer {
+        at_nanos: 0,
+        content_hash,
+    });
+    assert_eq!(reoffered_packets(&offers), 2);
+}
+
 /// A sender that resends only what was lost delivers no duplicate, and that
 /// must pass (nightly seeds 0x2221 and 0x224a did exactly this). What must
 /// fail is a resend the link did not recognise as a copy.
@@ -931,10 +941,11 @@ fn r1_spike_recovery_fixed_rate() {
     gate(&R1, CongestionControlAlgorithm::FixedRate);
 }
 
-// Fails on about 4% of the 520 nightly seeds from 2026-12-03 to 12-28. Five
-// aborted the stream on the 3 s cwnd-wait timeout, one ran out of time, and 16
-// completed without showing that the spike reached the sender. Before #6511
-// fixed the late resend timer, hardly any seed finished.
+// Fails on some seeds: 23 of the 520 nightly seeds from 2026-12-03 to 12-28.
+// Five aborted the stream on the 3 s cwnd-wait timeout, one ran out of time,
+// one completed but recovered its goodput too slowly, and 16 completed without
+// showing that the spike reached the sender. Before #6511 fixed the late
+// resend timer, hardly any seed finished.
 #[test]
 #[ignore = "known failure: BBR fails about 4% of seeds, some by aborting the stream (cwnd-wait timeout) during a 3.4 s RTT spike; #5929"]
 fn r1_spike_recovery_bbr() {
