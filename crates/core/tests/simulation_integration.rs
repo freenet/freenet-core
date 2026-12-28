@@ -15666,7 +15666,12 @@ fn test_subscribe_and_renewal_between_equal_states_send_no_state() {
 ///
 /// Peers write in turn. Every other write is older than the state the writer
 /// already holds, so the writer re-broadcasts that state: its summary is cached
-/// and most peers are known to hold it, which is when the filter applies.
+/// and most peers are known to hold it, which is when the filter applies. Only
+/// the mock executor re-broadcasts like this; here it is a way to reach the filter.
+///
+/// Later repair could hide a peer skipped by mistake, so the convergence check
+/// does not cover the skip rules. The `filter_converged_eager_targets_*` and
+/// `older_event_keeps_the_peer_*` unit tests do.
 #[test_log::test]
 fn test_converged_targets_are_dropped_before_queueing_and_peers_converge() {
     use freenet::dev_tool::{
@@ -21740,11 +21745,12 @@ fn test_every_hop_summarize_calls_flat_vs_fanout() {
     );
 
     // SUMMARIZE ≪ PER-TARGET BROADCASTS: total summarize is far below the total
-    // number of UPDATE fan-out targets, sent or skipped as already converged. The source summarizes once per emission
-    // and reuses that summary for every target, so total ≈ broadcast-emission
-    // count, well below the per-target broadcast count. A path that summarized per
+    // number of UPDATE fan-out targets, sent or skipped as already converged. The
+    // source summarizes once per emission and reuses that summary for every
+    // target, so total ≈ broadcast-emission count. A path that summarized per
     // target (production `broadcast_to_single_peer` shape, without the cache) would
-    // drive total ≈ the fan-out target count.
+    // drive total to at least the sent target count, which is over half of all
+    // targets here.
     assert!(
         total_summarize * 2 < fanout_targets,
         "SUMMARIZE FAN-OUT REGRESSION: total WASM summarize calls {total_summarize} is not \
@@ -21756,7 +21762,7 @@ fn test_every_hop_summarize_calls_flat_vs_fanout() {
     tracing::info!(
         "test_every_hop_summarize_calls_flat_vs_fanout PASSED: \
          max_per_peer={max_summarize} <= {per_peer_bound} (≈K={K}); \
-         total_summarize={total_summarize} << per_target_broadcasts={update_broadcast_targets} \
+         total_summarize={total_summarize} << fanout_targets={fanout_targets} \
          (>= vacuity_floor={vacuity_floor})"
     );
 }

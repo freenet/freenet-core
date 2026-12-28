@@ -3061,6 +3061,38 @@ mod tests {
             ),
             "replacement executor lacks the pool's delegate notification sender"
         );
+
+        // `OpManager` must read the stored-state hashes of the store these
+        // executors use. With any other store's hashes the pre-queue broadcast
+        // filter would never find a match, and nothing else would fail.
+        for (i, executor) in pool
+            .runtimes
+            .iter()
+            .flatten()
+            .chain(std::iter::once(&replacement))
+            .enumerate()
+        {
+            let key = ContractKey::from_id_and_code(
+                ContractInstanceId::new([i as u8 + 1; 32]),
+                CodeHash::new([0x99; 32]),
+            );
+            let state = WrappedState::new(vec![i as u8; 8]);
+            let hash = crate::wasm_runtime::state_hash(&state);
+            let summary = StateSummary::from(vec![i as u8; 4]);
+            super::super::lock_fast_path_cache(executor.summary_cache_handle())
+                .put(key, (hash, summary.clone()));
+            assert_eq!(
+                op_manager.cached_summary_for_state(&key, &state),
+                None,
+                "the executor has not recorded a stored state yet"
+            );
+            executor.state_store.cache_state_hash(key, hash);
+            assert_eq!(
+                op_manager.cached_summary_for_state(&key, &state),
+                Some(summary),
+                "OpManager does not read executor {i}'s stored-state hashes"
+            );
+        }
         drop(replacement);
 
         let summary_budget =

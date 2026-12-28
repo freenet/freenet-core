@@ -2371,6 +2371,48 @@ mod broadcast_fanout_cost_pin_tests {
         );
         assert_eq!(skipped, 0);
         assert_eq!(eager.len(), 1);
+
+        // Case D: state_v2 is stored and its hash known, but the cached summary is
+        // still state_v1's (computing a delta records the hash without replacing
+        // the summary) -> a peer that only holds state_v1 is kept.
+        let op_old_summary = make_broadcast_filter_test_op_manager("filter-old-summary").await;
+        op_old_summary.ring.host_contract(
+            key,
+            state_v2.size() as u64,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        op_old_summary.interest_manager.register_peer_interest(
+            &key,
+            peer_key.clone(),
+            Some(summary_v1.clone()),
+            false,
+        );
+        let cache = crate::contract::executor::new_summary_cache(1024 * 1024, 1024 * 1024, None);
+        crate::contract::executor::lock_fast_path_cache(&cache).put(
+            key,
+            (crate::wasm_runtime::state_hash(&state_v1), summary_v1),
+        );
+        op_old_summary.set_summary_cache(
+            cache,
+            crate::wasm_runtime::StoredStateHashes::for_test(
+                key,
+                crate::wasm_runtime::state_hash(&state_v2),
+            ),
+        );
+        let mut eager = vec![peer];
+        let skipped = P2pConnManager::filter_converged_eager_targets(
+            &op_old_summary,
+            &key,
+            &state_v2,
+            &mut eager,
+            op_old_summary.ring.time_source.now(),
+        );
+        assert_eq!(
+            skipped, 0,
+            "an older state's summary must not be used for state_v2"
+        );
+        assert_eq!(eager.len(), 1);
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

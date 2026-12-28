@@ -8155,10 +8155,9 @@ pub(crate) mod tests {
     ///
     /// The #5147 simulation drives `broadcast_state_to_peers`, which is
     /// `#[cfg(feature = "simulation_tests")]` and never compiled into a
-    /// production binary — the function says so itself: "production splits the
-    /// fan-out across a queue and rebuilds the list per leg, this one holds the
-    /// whole set in scope. A test that only exercises this branch proves
-    /// nothing about production."
+    /// production binary. Both take the list built before filtering, but
+    /// production then passes it through a queue, so a test that only exercises
+    /// the simulation function proves nothing about the queued legs.
     ///
     /// So the entire measured effect (44% fewer legs) came from a path that
     /// does not ship, and the shipping path had no coverage. Two one-token

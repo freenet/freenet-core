@@ -286,9 +286,12 @@ pub struct StateStore<S: StateStorage> {
     /// so a populate on one checked-out executor is visible to the next.
     ///
     /// Kept separate from `state_mem_cache` (and intentionally always on, even
-    /// in `new_uncached` deterministic mode) because it only governs WHETHER the
-    /// fast path is taken — both paths produce byte-identical summaries/deltas,
-    /// so it cannot perturb simulation output or event-trace determinism.
+    /// in `new_uncached` deterministic mode). For summarize and delta it only
+    /// governs WHETHER the fast path is taken, and both paths produce
+    /// byte-identical output. But [`StoredStateHashes`] also lets the broadcast
+    /// fan-out read it, where a missing entry keeps a converged peer queued. So
+    /// simulation determinism relies on no entry being evicted: the capacity is
+    /// far above any simulation's contract count.
     state_hash_cache: MokaCache<ContractKey, u64>,
     store: S,
 }

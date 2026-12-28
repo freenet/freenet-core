@@ -2438,7 +2438,8 @@ where
     /// Let the `OpManager` read this executor's summary cache, as a
     /// `RuntimePool` does, so that a node running a single mock executor also
     /// filters converged broadcast targets before queueing them. The mock
-    /// constructors call it; without it the filter never fires in a simulation.
+    /// constructors used by simulations call it; without it the filter never
+    /// fires there.
     pub(crate) fn share_summary_cache_with_op_manager(&self) {
         if let Some(op_manager) = &self.op_manager {
             op_manager.set_summary_cache(
