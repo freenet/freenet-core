@@ -171,7 +171,7 @@ jobs:
       - name: Install mold linker
         if: ${{ steps.plan.outputs.run == 'true' }}
         run: |
-          sudo apt-get update
+          bash .github/scripts/apt_update.sh
           sudo apt-get install -y mold
 
       # Rationale for timeout-minutes and `fallback: none` at the first of
