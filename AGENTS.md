@@ -62,7 +62,7 @@ an outcome — it is a liability handed to whoever comes next.
    `pr-review` skill it links). Required approving reviews is 0 on this repo —
    nothing external will stop a PR from sitting unreviewed forever, so the
    author has to ask for the review.
-3. Merge it (the merge queue rebases and retests), or close it and say why.
+3. Merge it (the merge queue rebases, and retests unless the PR already passed on the identical tree), or close it and say why.
 4. If you genuinely cannot finish, say so IN A PR COMMENT before you stop:
    what is done, what remains, what you would do next. An abandoned PR with a
    hand-off note is recoverable. A silent one is archaeology.
