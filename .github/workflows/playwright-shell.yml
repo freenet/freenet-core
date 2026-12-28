@@ -17,16 +17,21 @@ name: Shell Playwright E2E
 # reliably produce a check context for branch protection, so do NOT mark this
 # required without first restructuring it into an always-green gate + a
 # conditional real job (see the note in macos-dmg-swap-e2e.yml). Until then it
-# runs as an informational gate on PRs that touch the relevant surface and on
-# main. If it IS ever promoted, add its context to REQUIRED_CONTEXTS in
+# runs as an informational gate on PRs that touch the relevant surface. If it IS
+# ever promoted, add its context to REQUIRED_CONTEXTS in
 # .github/scripts/check_required_check_path_filters.py in the same change —
 # that linter is what would otherwise catch this filter, and it only looks at
 # workflows providing a context it knows to be required. #5451 is what happens
 # when a required context comes from a path-filtered workflow.
+#
+# PRs only, NOT pushes to main. Until 2026-12 it also ran after every merge. All
+# 123 of those runs from 2026-10-30 to 2026-12-27 passed on the first attempt,
+# and the merged PRs they covered already had a passing run on their final
+# commit (#6244). Without a main run, nothing here can write a main-scoped
+# cache, so the Rust cache below is borrowed from ci-cache-warm.yml.
 
 on:
-  push:
-    branches: [main]
+  pull_request:
     paths:
       - 'crates/core/src/server/**'
       # The WebSocket upgrade's Origin/Host gate and the Host allowlist it
@@ -39,32 +44,24 @@ on:
       # `fdev website publish` would break the harness, so run on fdev changes.
       - 'crates/fdev/**'
       - '.github/workflows/playwright-shell.yml'
-  pull_request:
-    paths:
-      - 'crates/core/src/server/**'
-      # The WebSocket upgrade's Origin/Host gate and the Host allowlist it
-      # reads live outside server/; websocket-origin.spec.ts exercises both.
-      - 'crates/core/src/server.rs'
-      - 'crates/core/src/client_events/websocket.rs'
-      - 'crates/core/tests/playwright/**'
-      - 'crates/core/tests/playwright_shell.rs'
-      - 'crates/fdev/**'
-      - '.github/workflows/playwright-shell.yml'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: true
 
 jobs:
   shell-e2e:
     name: Shell Playwright E2E
     runs-on: ubicloud-standard-8
-    timeout-minutes: 30
+    # A normal run takes about 16 min and the slowest have taken 25. The margin is
+    # for a slow restore of the ~1.7 GiB Rust cache, seen at 7 to 13 min (#6346).
+    timeout-minutes: 45
 
     env:
-      # Quiet logs; the harness emits its own progress at INFO via tracing only
-      # when something is wrong. A full DEBUG run produces GBs for a node boot.
-      RUST_LOG: warn
+      # rust-cache hashes RUST_* into its key, so RUST_LOG, CARGO_TARGET_DIR and
+      # RUST_MIN_STACK must equal test_unit's in ci-cache-warm.yml. The test step
+      # sets the log level this suite wants.
+      RUST_LOG: error
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       RUST_MIN_STACK: 268435456
       FREENET_PLAYWRIGHT: "1"
@@ -86,8 +83,14 @@ jobs:
           targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
+        # Reads the entry ci-cache-warm.yml's `test_unit` job writes on main
+        # (`shared-key` replaces the `key` and job id parts of the cache key, so
+        # this spells out both). Never saves: a PR's entry is readable only by
+        # that PR. check_cache_warm_parity.py (Rule Lint) fails if this job
+        # drifts from the job it borrows from.
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: ci-${{ hashFiles('.github/workflows/ci-cache-warm.yml') }}-test_unit
+          save-if: false
 
       - uses: actions/setup-node@v7
         with:
@@ -115,20 +118,9 @@ jobs:
         working-directory: crates/core/tests/playwright
         run: npm ci
 
-      # Cache the downloaded browser binaries keyed on the pinned Playwright
-      # version so we only re-download when the version in package.json changes.
-      - name: Resolve Playwright version
-        id: pw
-        working-directory: crates/core/tests/playwright
-        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Playwright browsers
-        uses: actions/cache@v6
-        id: pw-cache
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ steps.pw.outputs.version }}
-
+      # Not cached: a cache would be saved once per PR (~500 MB each), and it
+      # saves only about 15 s over downloading.
+      #
       # All three engines, because this suite's subject is per-engine
       # behaviour. #5087 (a blank new tab) reproduces only in WebKit, #5106 (a
       # dead click) only in Firefox, and the #3818 escape guard passes
@@ -144,11 +136,20 @@ jobs:
         run: rm -rf /tmp/freenet /tmp/freenet-* 2>/dev/null || true
 
       - name: Run shell Playwright E2E
+        # `--workspace --exclude ...`, not `-p freenet`: the package selection
+        # decides the features of shared dependencies, and `-p freenet` would
+        # rebuild about 40 crates (wasmtime and cranelift among them) that the
+        # borrowed cache already holds. `--test` still builds and runs only
+        # playwright_shell.
         env:
+          # Quiet logs; the harness emits its own progress at INFO via tracing
+          # only when something is wrong. A full DEBUG run produces GBs for a
+          # node boot.
+          RUST_LOG: warn
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
         run: |
-          cargo nextest run -p freenet \
+          cargo nextest run --workspace --exclude freenet-ping-types \
             --no-default-features \
             --features trace,websocket,redb,wasmtime-backend,testing \
             --test playwright_shell --no-capture

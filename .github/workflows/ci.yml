@@ -661,7 +661,7 @@ jobs:
         run: python3 .github/scripts/check_cache_warm_parity.py --self-test
 
       - name: Check ci-cache-warm.yml mirrors the heavy jobs it warms
-        run: python3 .github/scripts/check_cache_warm_parity.py .github/workflows/ci.yml .github/workflows/ci-cache-warm.yml
+        run: python3 .github/scripts/check_cache_warm_parity.py .github/workflows/ci.yml .github/workflows/ci-cache-warm.yml .github/workflows/playwright-shell.yml
 
       - name: Check for banned patterns in new code
         env:

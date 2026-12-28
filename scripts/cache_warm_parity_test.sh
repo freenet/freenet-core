@@ -25,6 +25,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 LINTER="$REPO_ROOT/.github/scripts/check_cache_warm_parity.py"
 CI_YML="$REPO_ROOT/.github/workflows/ci.yml"
 WARM_YML="$REPO_ROOT/.github/workflows/ci-cache-warm.yml"
+PLAYWRIGHT_YML="$REPO_ROOT/.github/workflows/playwright-shell.yml"
 RELEASE_SH="$REPO_ROOT/scripts/release.sh"
 TEST_TMP=$(mktemp -d)
 trap 'rm -rf "$TEST_TMP"' EXIT
@@ -48,8 +49,8 @@ python3 "$LINTER" --self-test >/dev/null 2>&1 || RC=$?
 check "linter self-test passes" "$RC" "0"
 
 RC=0
-python3 "$LINTER" "$CI_YML" "$WARM_YML" >/dev/null 2>&1 || RC=$?
-check "the repo's ci.yml and ci-cache-warm.yml are in parity" "$RC" "0"
+python3 "$LINTER" "$CI_YML" "$WARM_YML" "$PLAYWRIGHT_YML" >/dev/null 2>&1 || RC=$?
+check "the repo's ci.yml, ci-cache-warm.yml and playwright-shell.yml are in parity" "$RC" "0"
 
 # Re-create the pre-fix Simulation run step: drop the two linker lines that
 # follow its RUST_LOG override. The edit must actually apply, or this check
@@ -73,7 +74,7 @@ PY
 )
 check "pre-fix Simulation run step re-created" "$APPLIED" "1"
 RC=0
-OUT=$(python3 "$LINTER" "$TEST_TMP/ci.yml" "$WARM_YML" 2>&1) || RC=$?
+OUT=$(python3 "$LINTER" "$TEST_TMP/ci.yml" "$WARM_YML" "$PLAYWRIGHT_YML" 2>&1) || RC=$?
 check "flags the run step that recompiled Simulation" "$RC" "1"
 check "names test_simulation's compile commands" \
     "$(grep -cF "job \`test_simulation\`: compile commands" <<<"$OUT")" "1"
@@ -91,7 +92,7 @@ job = m.extract_job(open(sys.argv[2]).read(), "rule_lint") or []
 want = {
     "python3 .github/scripts/check_cache_warm_parity.py --self-test": "self-test",
     "python3 .github/scripts/check_cache_warm_parity.py .github/workflows/ci.yml "
-    ".github/workflows/ci-cache-warm.yml": "real-files",
+    ".github/workflows/ci-cache-warm.yml .github/workflows/playwright-shell.yml": "real-files",
 }
 live = set()
 for step in m._steps(job):
