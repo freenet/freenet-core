@@ -716,8 +716,9 @@ pub use linux::generate_system_service_file;
 pub use linux::generate_user_service_file;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{
-    SYSTEM_UNIT_FILE_MODE, copy_regular_file_nofollow, ensure_regular_file_readable_for_euid,
-    resolve_and_remove_service, write_regular_file_nofollow,
+    SYSTEM_UNIT_FILE_MODE, UpdatedService, copy_regular_file_nofollow,
+    ensure_regular_file_readable_for_euid, resolve_and_remove_service, restart_updated_service,
+    write_regular_file_nofollow,
 };
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use linux::{

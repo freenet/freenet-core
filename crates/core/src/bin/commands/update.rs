@@ -1270,21 +1270,14 @@ impl UpdateCommand {
         if !self.quiet {
             #[cfg(target_os = "linux")]
             {
-                if is_systemd_service_active() {
-                    println!("Restarting Freenet service...");
-                    let status = Command::new("systemctl")
-                        .args(["--user", "restart", "freenet"])
-                        .status();
-                    match status {
-                        Ok(s) if s.success() => println!("Service restarted successfully."),
-                        Ok(_) => stderr_line!(
-                            "Warning: Failed to restart service. Run 'freenet service restart' manually."
-                        ),
-                        Err(e) => stderr_line!(
-                            "Warning: Failed to restart service: {}. Run 'freenet service restart' manually.",
-                            e
-                        ),
-                    }
+                use super::service::{UpdatedService, restart_updated_service};
+                match restart_updated_service(&current_exe) {
+                    UpdatedService::NotRunning => {}
+                    UpdatedService::Restarted => println!("Service restarted successfully."),
+                    UpdatedService::RestartWith(command) => stderr_line!(
+                        "Warning: a running Freenet service uses the new version only after a \
+                         restart. To restart it, run:\n  {command}"
+                    ),
                 }
             }
 
@@ -4097,15 +4090,6 @@ pub(crate) fn replace_binary(new_binary: &Path, dest: &Path) -> Result<()> {
         })?;
         Ok(())
     }
-}
-
-#[cfg(target_os = "linux")]
-fn is_systemd_service_active() -> bool {
-    std::process::Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet", "freenet"])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
 }
 
 #[cfg(target_os = "macos")]
