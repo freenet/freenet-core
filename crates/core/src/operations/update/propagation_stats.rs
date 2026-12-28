@@ -111,7 +111,7 @@ const MAX_TRACKED_CONTRACTS: usize = 4096;
 /// Upper bound on `size_of::<ContractCounters>()` and
 /// `size_of::<ContractSummary>()`, for the memory estimate above.
 #[cfg(test)]
-const MAX_COUNTERS_SIZE: usize = 464;
+const MAX_COUNTERS_SIZE: usize = 472;
 
 /// One countable thing that happened to an UPDATE's propagation for a
 /// contract, other than the fan-out target resolution `record_broadcast`
@@ -282,12 +282,15 @@ pub(crate) enum PropagationEvent {
     /// byte-identical to the fetched payload, and had no local or downstream
     /// subscribers (`!ring.contract_in_use`).
     SuppressedFreshInstallBroadcast,
+    /// A leg of a contract in debt to its #5057 byte budget was sent anyway,
+    /// on the node's idle upload capacity (#6854).
+    BudgetIdleSend,
 }
 
 impl PropagationEvent {
     /// Every event, in reporting order. Kept in lockstep with
     /// [`Self::index`] by `propagation_events_are_densely_indexed`.
-    pub(crate) const ALL: [PropagationEvent; 49] = [
+    pub(crate) const ALL: [PropagationEvent; 50] = [
         PropagationEvent::ClientOriginated,
         PropagationEvent::SentDelta,
         PropagationEvent::SentFull,
@@ -337,6 +340,7 @@ impl PropagationEvent {
         PropagationEvent::BudgetDeferred,
         PropagationEvent::SkipPreEnqueueConverged,
         PropagationEvent::SuppressedFreshInstallBroadcast,
+        PropagationEvent::BudgetIdleSend,
     ];
 
     pub(crate) const COUNT: usize = Self::ALL.len();
@@ -392,6 +396,7 @@ impl PropagationEvent {
             PropagationEvent::BudgetDeferred => 46,
             PropagationEvent::SkipPreEnqueueConverged => 47,
             PropagationEvent::SuppressedFreshInstallBroadcast => 48,
+            PropagationEvent::BudgetIdleSend => 49,
         }
     }
 
@@ -477,6 +482,7 @@ impl PropagationEvent {
             PropagationEvent::SuppressedFreshInstallBroadcast => {
                 "suppressed_fresh_install_broadcast"
             }
+            PropagationEvent::BudgetIdleSend => "budget_idle_send",
         }
     }
 }
@@ -1029,9 +1035,11 @@ impl UpdatePropagationStats {
         }
 
         let budget_deferred = e.get(PropagationEvent::BudgetDeferred);
-        if budget_deferred > 0 {
+        let budget_idle_send = e.get(PropagationEvent::BudgetIdleSend);
+        if budget_deferred > 0 || budget_idle_send > 0 {
             tracing::info!(
                 budget_deferred,
+                budget_idle_send,
                 window_s = SUMMARY_WINDOW.as_secs(),
                 phase = "summary_budget",
                 "update_propagation_summary budget"

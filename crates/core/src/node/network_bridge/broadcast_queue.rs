@@ -233,6 +233,9 @@ pub(super) struct SendLanePermit {
     /// one-off, and only on an already-broken node. See
     /// [`Self::large_pool_closed`].)
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// The node's one idle slot, for a send admitted on the idle share
+    /// (#6854). Kept while the send is parked, released with `self`.
+    idle_slot: Option<super::broadcast_budget::IdleSlot>,
     /// Which pool `permit` came from.
     lane: QueuedPayloadClass,
     /// The small-payload pool, for restoring a small-lane permit after an
@@ -311,6 +314,7 @@ impl SendLanePermit {
             small_pool,
             large_pool,
             upgrade_slots,
+            idle_slot: None,
         }
     }
 
@@ -914,7 +918,7 @@ mod queue {
     use crate::ring::{PeerKey, PeerKeyLocation};
 
     use super::super::broadcast_budget::{
-        BroadcastBudget, BudgetCheck, BudgetDecision, SMALL_LEG_BYTES,
+        BroadcastBudget, BudgetCheck, BudgetDecision, IdleCandidacy, IdleCheck, SMALL_LEG_BYTES,
     };
     use super::super::broadcast_spacing::BroadcastSpacing;
     use super::super::p2p_protoc::P2pBridge;
@@ -1051,11 +1055,24 @@ mod queue {
         /// shortest remaining spacing or budget wait among them; `None` means
         /// every blocked entry waits on an in-flight send, whose completion
         /// wakes the lane.
+        ///
+        /// `in_debt` is set if a contract's byte budget held any of them back,
+        /// so [`QueueState::pop_idle`] may find one to send.
         Blocked {
             wake_in: Option<std::time::Duration>,
             newly_paced: Vec<ContractInstanceId>,
+            in_debt: bool,
         },
         Empty,
+    }
+
+    /// What [`QueueState::pop_idle`] found for a lane.
+    enum PopIdle {
+        Ready(Box<BroadcastEntry>),
+        /// `wake_in` is when the idle share may open, if a timer can tell.
+        NotNow {
+            wake_in: Option<std::time::Duration>,
+        },
     }
 
     /// A pending broadcast entry in the queue.
@@ -1296,6 +1313,7 @@ mod queue {
             let mut wake_in: Option<std::time::Duration> = None;
             let mut ready: Option<u64> = None;
             let mut newly_paced = Vec::new();
+            let mut in_debt = false;
             // Maps a budget-blocked contract to the minimum `state_size` known
             // to be blocked during this scan, so entries of that contract at
             // least that size are skipped without re-hitting DashMap. A
@@ -1339,6 +1357,7 @@ mod queue {
                         newly_paced: first_in_episode,
                     } => {
                         blocked = true;
+                        in_debt = true;
                         wake_in = Some(wake_in.map_or(wait, |w| w.min(wait)));
                         if first_in_episode {
                             newly_paced.push(*key.0.id());
@@ -1382,11 +1401,21 @@ mod queue {
                     PopReady::Blocked {
                         wake_in,
                         newly_paced,
+                        in_debt,
                     }
                 } else {
                     PopReady::Empty
                 };
             };
+            PopReady::Ready {
+                entry: Box::new(self.take(lane, seq, now)),
+                newly_paced,
+            }
+        }
+
+        /// Remove the entry queued in `lane` under `seq`, which the caller
+        /// just read from that lane's order map.
+        fn take(&mut self, lane: QueuedPayloadClass, seq: u64, now: Instant) -> BroadcastEntry {
             let key = self
                 .order_mut(lane)
                 .remove(&seq)
@@ -1399,9 +1428,74 @@ mod queue {
             if matches!(lane, QueuedPayloadClass::Small) {
                 self.set_small_queued(self.small_queued.saturating_sub(1), now);
             }
-            PopReady::Ready {
-                entry: Box::new(entry),
-                newly_paced,
+            entry
+        }
+
+        /// Pop an entry of `lane` whose contract is in debt, to be sent on the
+        /// node's idle share (#6854). Called after [`Self::pop_ready`] found
+        /// nothing in `lane`.
+        ///
+        /// Yields to any entry of EITHER lane that may be sent within its own
+        /// contract's budget. Otherwise the turn goes to the contract that
+        /// used the idle share least recently, oldest entry first, over both
+        /// lanes: if that entry is in the other lane, that lane's drain takes
+        /// it at its next poll. `has_permit` says whether a lane could start a
+        /// send now; a lane that could not does not hold the turn, so the
+        /// drain does not wait for a permit with an idle entry in hand (unless
+        /// a parked send takes the last one just then).
+        fn pop_idle(
+            &mut self,
+            lane: QueuedPayloadClass,
+            now: Instant,
+            spacing: &BroadcastSpacing,
+            budget: &BroadcastBudget,
+            has_permit: impl Fn(QueuedPayloadClass) -> bool,
+        ) -> PopIdle {
+            if let IdleCheck::NotYet { wake_in } = budget.idle_check() {
+                return PopIdle::NotNow { wake_in };
+            }
+            let (budget_now, budget_rate, budget_burst) = budget.snapshot();
+            let mut next: Option<(u64, u64, QueuedPayloadClass)> = None;
+            for (entry_lane, order) in [
+                (QueuedPayloadClass::Small, &self.small_order),
+                (QueuedPayloadClass::Large, &self.large_order),
+            ] {
+                let may_start = has_permit(entry_lane);
+                for (seq, key) in order {
+                    if self.active.contains_key(key)
+                        || spacing
+                            .remaining(key.0.id(), &PeerKey::from(key.1.pub_key().clone()))
+                            .is_some()
+                    {
+                        continue;
+                    }
+                    let estimated_bytes = self.entries.get(key).map_or(0, |e| e.state_size);
+                    match budget.idle_candidacy(
+                        key.0.id(),
+                        estimated_bytes,
+                        budget_now,
+                        budget_rate,
+                        budget_burst,
+                    ) {
+                        IdleCandidacy::WithinBudget => return PopIdle::NotNow { wake_in: None },
+                        IdleCandidacy::InDebt { last_turn } => {
+                            if may_start
+                                && next.is_none_or(|(turn, oldest, _)| {
+                                    (last_turn, *seq) < (turn, oldest)
+                                })
+                            {
+                                next = Some((last_turn, *seq, entry_lane));
+                            }
+                        }
+                        IdleCandidacy::Serialized => {}
+                    }
+                }
+            }
+            match next {
+                Some((_, seq, entry_lane)) if entry_lane == lane => {
+                    PopIdle::Ready(Box::new(self.take(lane, seq, now)))
+                }
+                _ => PopIdle::NotNow { wake_in: None },
             }
         }
 
@@ -2169,6 +2263,8 @@ mod queue {
             // how long until the nearest one may (#5842).
             let mut wake_in: Option<std::time::Duration> = None;
             loop {
+                // The entry is to go on the node's idle share (#6854).
+                let mut on_idle_share = false;
                 let (popped, active_tracked, newly_paced) = {
                     let mut q = queue.lock().await;
                     let (popped, newly_paced) =
@@ -2177,9 +2273,31 @@ mod queue {
                             PopReady::Blocked {
                                 wake_in: next,
                                 newly_paced,
+                                in_debt,
                             } => {
                                 wake_in = next;
-                                (None, newly_paced)
+                                let idle = if in_debt {
+                                    q.pop_idle(
+                                        lane,
+                                        Instant::now(),
+                                        &group.spacing,
+                                        &group.budget,
+                                        |lane| group.pool(lane).available_permits() > 0,
+                                    )
+                                } else {
+                                    PopIdle::NotNow { wake_in: None }
+                                };
+                                let entry = match idle {
+                                    PopIdle::Ready(entry) => {
+                                        on_idle_share = true;
+                                        Some(*entry)
+                                    }
+                                    PopIdle::NotNow { wake_in: idle_wait } => {
+                                        wake_in = wake_in.into_iter().chain(idle_wait).min();
+                                        None
+                                    }
+                                };
+                                (entry, newly_paced)
                             }
                             PopReady::Empty => {
                                 wake_in = None;
@@ -2247,12 +2365,18 @@ mod queue {
                     return;
                 };
 
-                let budget_claim = match group.budget.try_acquire(
-                    entry.key.id(),
-                    entry.state_size,
-                    &group.small_notify,
-                    &group.large_notify,
-                ) {
+                let (cid, bytes) = (entry.key.id(), entry.state_size);
+                let (notify_small, notify_large) = (&group.small_notify, &group.large_notify);
+                let decision = if on_idle_share {
+                    group
+                        .budget
+                        .try_acquire_idle(cid, bytes, notify_small, notify_large)
+                } else {
+                    group
+                        .budget
+                        .try_acquire(cid, bytes, notify_small, notify_large)
+                };
+                let mut budget_claim = match decision {
                     BudgetDecision::Ready(claim) => claim,
                     BudgetDecision::Deferred { newly_paced, .. } => {
                         drop(permit);
@@ -2324,15 +2448,22 @@ mod queue {
                 crate::node::BROADCAST_QUEUE_EFFICIENCY_METRICS
                     .record_scheduled(lane_is_large, entry.state_size);
 
+                let mut permit = SendLanePermit::new(
+                    lane,
+                    permit,
+                    small_pool.clone(),
+                    large_pool.clone(),
+                    upgrade_slots.clone(),
+                );
+                permit.idle_slot = budget_claim.take_idle_slot();
+                if permit.idle_slot.is_some()
+                    && let Some(sink) = &group.propagation_sink
+                {
+                    sink.record(entry.key.id(), PropagationEvent::BudgetIdleSend);
+                }
                 let scheduling = QueueScheduling {
                     queued_class: lane,
-                    permit: SendLanePermit::new(
-                        lane,
-                        permit,
-                        small_pool.clone(),
-                        large_pool.clone(),
-                        upgrade_slots.clone(),
-                    ),
+                    permit,
                     budget_claim,
                 };
                 let send = dispatch(entry, scheduling);
@@ -4062,6 +4193,399 @@ mod queue {
                 group.shutdown();
                 w_large.await.expect("large worker stopped");
             }
+        }
+
+        /// The #6854 case: 5 MB legs on a relay capped at 100 KB/s.
+        const RELAY_CAP: usize = 100_000;
+        const RELAY_LEG: usize = 5_000_000;
+
+        /// Both lane drains of a relay with an idle share. Each send occupies
+        /// the simulated uplink at the full cap for as long as its bytes take.
+        struct IdleRig {
+            queue: BroadcastQueue,
+            group: LaneGroup,
+            budget: Arc<BroadcastBudget>,
+            stats: Arc<crate::operations::update::propagation_stats::UpdatePropagationStats>,
+            /// The node's bytes sent.
+            sent: Arc<std::sync::atomic::AtomicU64>,
+            /// Contract, peer port and time of each send as it starts.
+            started: tokio::sync::mpsc::UnboundedReceiver<(ContractKey, u16, Duration)>,
+            workers: Vec<tokio::task::JoinHandle<()>>,
+        }
+
+        impl IdleRig {
+            fn new() -> Self {
+                use crate::transport::global_bandwidth::GlobalBandwidthManager;
+                let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let counter = Arc::clone(&sent);
+                let budget = Arc::new(
+                    BroadcastBudget::new(Arc::new(crate::util::time_source::InstantTimeSrc::new()))
+                        .with_idle_share(move || counter.load(Ordering::Relaxed)),
+                );
+                budget.attach_global_bandwidth(Arc::new(GlobalBandwidthManager::new(
+                    RELAY_CAP, None,
+                )));
+                let spacing = test_spacing();
+                let queue = BroadcastQueue::with_spacing_and_budget(
+                    Arc::clone(&spacing),
+                    Arc::clone(&budget),
+                );
+                let (sink, stats, _mix) = PropagationSink::for_test();
+                let group = LaneGroup {
+                    small_pool: Arc::new(Semaphore::new(DEFAULT_SMALL_PAYLOAD_CONCURRENCY)),
+                    large_pool: Arc::new(Semaphore::new(DEFAULT_LARGE_PAYLOAD_CONCURRENCY)),
+                    upgrade_slots: Arc::new(Semaphore::new(super::super::MAX_PARKED_LANE_UPGRADES)),
+                    small_notify: queue.small_notify.clone(),
+                    large_notify: queue.large_notify.clone(),
+                    spacing,
+                    budget: Arc::clone(&budget),
+                    propagation_sink: Some(sink),
+                    max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
+                };
+                let epoch = tokio::time::Instant::now();
+                let (tx, started) = tokio::sync::mpsc::unbounded_channel();
+                let workers = [QueuedPayloadClass::Small, QueuedPayloadClass::Large]
+                    .into_iter()
+                    .map(|lane| {
+                        let (tx, sent) = (tx.clone(), Arc::clone(&sent));
+                        tokio::spawn(drain_lane(
+                            lane,
+                            queue.queue.clone(),
+                            group.clone(),
+                            move |entry: BroadcastEntry, scheduling: QueueScheduling| {
+                                let (tx, sent) = (tx.clone(), Arc::clone(&sent));
+                                async move {
+                                    let _permit = scheduling.permit;
+                                    let port =
+                                        entry.target.socket_addr().map_or(0, |addr| addr.port());
+                                    let _ignored = tx.send((entry.key, port, epoch.elapsed()));
+                                    scheduling.budget_claim.commit_wire_bytes(entry.state_size);
+                                    let mut left = entry.state_size;
+                                    while left > 0 {
+                                        let step = left.min(RELAY_CAP / 10);
+                                        sent.fetch_add(step as u64, Ordering::Relaxed);
+                                        left -= step;
+                                        tokio::time::sleep(Duration::from_millis(100)).await;
+                                    }
+                                }
+                            },
+                        ))
+                    })
+                    .collect();
+                Self {
+                    queue,
+                    group,
+                    budget,
+                    stats,
+                    sent,
+                    started,
+                    workers,
+                }
+            }
+
+            /// Spend `key`'s whole burst plus a maximum-size leg.
+            fn sink_into_debt(&self, key: &ContractKey) {
+                match self.budget.try_acquire(
+                    key.id(),
+                    RELAY_LEG,
+                    &self.group.small_notify,
+                    &self.group.large_notify,
+                ) {
+                    BudgetDecision::Ready(claim) => claim.commit_wire_bytes(64 * 1024 * 1024),
+                    BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                        panic!("a full bucket admits a leg")
+                    }
+                }
+                assert!(self.budget.is_deferred(key.id()));
+            }
+
+            async fn enqueue(&self, key: ContractKey, port: u16, bytes: usize) {
+                let target = PeerKeyLocation::new(
+                    crate::transport::TransportKeypair::new().public().clone(),
+                    std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                );
+                self.queue
+                    .enqueue_in_lane(
+                        QueuedPayloadClass::Large,
+                        key,
+                        target,
+                        WrappedState::new(vec![1u8; bytes]),
+                        super::super::no_fanout(),
+                    )
+                    .await;
+            }
+
+            async fn next_start(
+                &mut self,
+                within: Duration,
+            ) -> Option<(ContractKey, u16, Duration)> {
+                tokio::time::timeout(within, self.started.recv())
+                    .await
+                    .ok()
+                    .flatten()
+            }
+
+            async fn stop(self) {
+                self.group.shutdown();
+                for worker in self.workers {
+                    worker.await.expect("lane drain stopped cleanly");
+                }
+            }
+        }
+
+        /// #6854: a contract that has spent its burst fans a 5 MB update out
+        /// over an idle 100 KB/s uplink at about one leg per 100 s. Before the
+        /// idle share the first of these legs waited for hours of debt.
+        /// FALSIFY: build the budget without `with_idle_share`.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn large_update_uses_an_idle_uplink() {
+            let mut rig = IdleRig::new();
+            let key = contract(0xC1);
+            rig.sink_into_debt(&key);
+            for port in 1..=4 {
+                rig.enqueue(key, port, RELAY_LEG).await;
+            }
+            let mut starts = Vec::new();
+            for port in 1..=4 {
+                let (_, sent_to, at) = rig
+                    .next_start(Duration::from_secs(120))
+                    .await
+                    .expect("an idle uplink must carry the next leg");
+                assert_eq!(sent_to, port, "legs of one contract go oldest first");
+                starts.push(at);
+            }
+            assert!(starts[0] <= Duration::from_secs(6), "{starts:?}");
+            assert!(
+                starts[3] >= Duration::from_secs(300),
+                "three legs of 100 s each must be repaid first: {starts:?}"
+            );
+            assert_eq!(
+                rig.stats
+                    .events_for_test(key.id())
+                    .get(PropagationEvent::BudgetIdleSend),
+                4
+            );
+            rig.stop().await;
+        }
+
+        /// Contention: contracts in debt take turns, so one with many queued
+        /// legs does not hold up another, and a contract within its budget is
+        /// not held up by either.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn idle_uplink_is_shared_in_turns_and_yields_to_healthy_contracts() {
+            let mut rig = IdleRig::new();
+            let (greedy, other, healthy) = (contract(0xC2), contract(0xC3), contract(0xC4));
+            rig.sink_into_debt(&greedy);
+            rig.sink_into_debt(&other);
+            for port in 1..=6 {
+                rig.enqueue(greedy, port, RELAY_LEG).await;
+            }
+            for port in 11..=12 {
+                rig.enqueue(other, port, RELAY_LEG).await;
+            }
+            let mut order = Vec::new();
+            for turn in 0..5 {
+                let (key, port, _) = rig
+                    .next_start(Duration::from_secs(120))
+                    .await
+                    .expect("an idle uplink must carry the next leg");
+                order.push(port);
+                if turn == 1 {
+                    assert_eq!(key, other);
+                    // An idle leg is on the wire: a healthy contract's leg
+                    // starts beside it at once.
+                    rig.enqueue(healthy, 21, RELAY_LEG).await;
+                    let (key, port, _) = rig
+                        .next_start(Duration::from_millis(50))
+                        .await
+                        .expect("a healthy contract must not wait for an idle leg");
+                    assert_eq!((key, port), (healthy, 21));
+                }
+            }
+            assert_eq!(order, [1, 11, 2, 12, 3]);
+            rig.stop().await;
+        }
+
+        /// While other traffic uses half the cap or more, a contract in debt
+        /// stays paced; when that stops, its leg goes.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn a_busy_uplink_keeps_a_contract_in_debt_paced() {
+            let mut rig = IdleRig::new();
+            let key = contract(0xC5);
+            rig.sink_into_debt(&key);
+            let sent = Arc::clone(&rig.sent);
+            let other_traffic = tokio::spawn(async move {
+                loop {
+                    sent.fetch_add(RELAY_CAP as u64 * 6 / 100, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            });
+            rig.enqueue(key, 1, RELAY_LEG).await;
+            assert!(
+                rig.next_start(Duration::from_secs(300)).await.is_none(),
+                "60% of the cap is in use"
+            );
+            other_traffic.abort();
+            assert!(rig.next_start(Duration::from_secs(10)).await.is_some());
+            rig.stop().await;
+        }
+
+        /// The next idle leg waits for the one being sent, even when its bytes
+        /// are long repaid (a peer reading slowly), and starts once that send
+        /// gives up its lane.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn idle_slot_is_held_with_the_lane_permit() {
+            let budget = Arc::new(
+                BroadcastBudget::new(Arc::new(crate::util::time_source::InstantTimeSrc::new()))
+                    .with_idle_share(|| 0),
+            );
+            let key = contract(0xC6);
+            let (notify, pool) = (Arc::new(Notify::new()), Arc::new(Semaphore::new(2)));
+            match budget.try_acquire(key.id(), 1, &notify, &notify) {
+                BudgetDecision::Ready(claim) => claim.commit_wire_bytes(100 * 1024 * 1024),
+                BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                    panic!("a full bucket admits a leg")
+                }
+            }
+            assert_ne!(budget.idle_check(), IdleCheck::Open);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let BudgetDecision::Ready(mut claim) =
+                budget.try_acquire_idle(key.id(), RELAY_LEG, &notify, &notify)
+            else {
+                panic!("the uplink is idle")
+            };
+            let mut permit = SendLanePermit::new(
+                QueuedPayloadClass::Large,
+                pool.clone().acquire_owned().await.expect("open"),
+                pool.clone(),
+                pool.clone(),
+                pool.clone(),
+            );
+            permit.idle_slot = claim.take_idle_slot();
+            // Parked for an offer, the send has no lane permit and its bytes
+            // are not charged yet, but the slot stays taken.
+            let park_slot = permit.try_park_for_offer().expect("parking is free");
+            assert_eq!(budget.idle_check(), IdleCheck::NotYet { wake_in: None });
+            permit.restore_after_offer(RELAY_LEG, park_slot).await;
+            claim.commit_wire_bytes(1);
+            let (_never_done, done) = tokio::sync::oneshot::channel::<()>();
+            let send = tokio::spawn(super::super::await_stream_completion_releasing_permit(
+                done,
+                Some(permit),
+                super::super::stream_completion_timeout(RELAY_LEG as u64),
+            ));
+            tokio::time::sleep(super::super::STREAM_PERMIT_HOLD - Duration::from_secs(1)).await;
+            assert_eq!(budget.idle_check(), IdleCheck::NotYet { wake_in: None });
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(!send.is_finished(), "the send itself is still waiting");
+            assert!(matches!(
+                budget.idle_check(),
+                IdleCheck::NotYet { wake_in: Some(_) }
+            ));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(budget.idle_check(), IdleCheck::Open);
+            send.abort();
+        }
+
+        /// `pop_idle` yields to a sendable entry in the other lane, gives the
+        /// turn to the oldest entry over both lanes, and passes over a lane
+        /// with no free permit.
+        #[tokio::test(start_paused = true)]
+        async fn pop_idle_considers_both_lanes() {
+            let spacing = test_spacing();
+            let budget = Arc::new(
+                BroadcastBudget::new(Arc::new(crate::util::time_source::InstantTimeSrc::new()))
+                    .with_idle_share(|| 0),
+            );
+            let notify = Arc::new(Notify::new());
+            let (in_large, in_small, healthy) = (contract(0xD1), contract(0xD2), contract(0xD3));
+            for key in [&in_large, &in_small] {
+                match budget.try_acquire(key.id(), 1, &notify, &notify) {
+                    BudgetDecision::Ready(claim) => claim.commit_wire_bytes(100 * 1024 * 1024),
+                    BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                        panic!("a full bucket admits a leg")
+                    }
+                }
+            }
+            let mut queue = QueueState::new();
+            for (seq, key, lane) in [
+                (0, in_large, QueuedPayloadClass::Large),
+                (1, in_small, QueuedPayloadClass::Small),
+                (2, healthy, QueuedPayloadClass::Small),
+            ] {
+                let target = PeerKeyLocation::random();
+                let new_state = WrappedState::new(vec![1u8; 100 * 1024]);
+                queue.push_new(
+                    (key, target.clone()),
+                    BroadcastEntry {
+                        key,
+                        target,
+                        state_size: new_state.size(),
+                        new_state,
+                        fanout: super::super::no_fanout(),
+                        lane,
+                        seq,
+                    },
+                );
+            }
+            assert_ne!(budget.idle_check(), IdleCheck::Open);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+
+            let now = Instant::now();
+            let popped = |found: PopIdle| match found {
+                PopIdle::Ready(entry) => Some(entry.key),
+                PopIdle::NotNow { .. } => None,
+            };
+            let (small, large) = (QueuedPayloadClass::Small, QueuedPayloadClass::Large);
+            assert_eq!(
+                popped(queue.pop_idle(large, now, &spacing, &budget, |_| true)),
+                None,
+                "the small lane holds an entry within its budget"
+            );
+            assert!(matches!(
+                queue.pop_ready(small, now, &spacing, &budget),
+                PopReady::Ready { entry, .. } if entry.key == healthy
+            ));
+            assert_eq!(
+                popped(queue.pop_idle(small, now, &spacing, &budget, |_| true)),
+                None,
+                "the older entry is in the large lane"
+            );
+            assert_eq!(
+                popped(queue.pop_idle(small, now, &spacing, &budget, |lane| lane == small)),
+                Some(in_small),
+                "a lane with no permit does not hold the turn"
+            );
+            assert_eq!(
+                popped(queue.pop_idle(large, now, &spacing, &budget, |_| true)),
+                Some(in_large)
+            );
+        }
+
+        /// The node's own budget must be built with the idle share, reading
+        /// the socket-level byte counter.
+        #[test]
+        fn node_budget_is_built_with_the_idle_share() {
+            let src = include_str!("../op_state_manager.rs");
+            let start = src
+                .find("broadcast_budget: Arc::new(")
+                .expect("OpManager builds the broadcast budget");
+            let built: String = src[start..]
+                .split("update_propagation_stats")
+                .next()
+                .expect("split yields a first part")
+                .split_whitespace()
+                .collect();
+            assert!(
+                built.contains(
+                    ".with_idle_share(||crate::transport::TRANSPORT_METRICS.cumulative_bytes_sent())"
+                ),
+                "{built}"
+            );
         }
 
         /// #6695 / #6592 / #6841: after a relay commits a maximum-size leg into

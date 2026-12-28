@@ -35,7 +35,8 @@
 //!   may hold it for a long time: once a contract has spent its byte-budget
 //!   burst (#5057) it gets one full-state leg every `state_size / rate`
 //!   (about 5 minutes for a 5.5 MB state at a default peer's 20,000 B/s,
-//!   about 23 minutes at the 4 KiB/s floor), a newer
+//!   about 23 minutes at the 4 KiB/s floor; sooner while the uplink is idle
+//!   and it is the contract's turn, #6854), a newer
 //!   heal for the same edge replaces the queued one in place, and a streamed
 //!   leg can still fail in transit. So an attempt is only judged once a leg
 //!   carrying our state has been DELIVERED to that peer
