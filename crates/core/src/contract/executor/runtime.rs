@@ -586,7 +586,7 @@ impl Executor<Runtime> {
             summary_gauges,
         );
         if let Some(om) = op_manager.as_ref() {
-            om.set_summary_cache(summary_cache.clone());
+            om.set_summary_cache(summary_cache.clone(), state_store.stored_state_hashes());
         }
         let mut executor = Executor::new(
             state_store,

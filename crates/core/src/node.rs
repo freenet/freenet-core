@@ -4399,6 +4399,11 @@ pub mod stale_peer_heal_observations {
         pub verify_stale_confirm: u64,
         /// Rounds that ended at their deadline with a target unanswered.
         pub verify_rounds_timed_out: u64,
+        /// Broadcast targets dropped before queueing because the summary cache
+        /// showed they already hold the state.
+        pub pre_enqueue_skips: u64,
+        /// Nodes that stored a fetched copy without broadcasting it.
+        pub fresh_installs_suppressed_at: std::collections::BTreeSet<std::net::SocketAddr>,
     }
 
     impl Observations {
@@ -4485,6 +4490,18 @@ pub mod stale_peer_heal_observations {
 
     pub(crate) fn record_state_send(key: &ContractKey) {
         state().entry(*key).or_default().state_sends += 1;
+    }
+
+    pub(crate) fn record_pre_enqueue_skip(key: &ContractKey) {
+        state().entry(*key).or_default().pre_enqueue_skips += 1;
+    }
+
+    pub(crate) fn record_fresh_install_suppressed(key: &ContractKey, node: std::net::SocketAddr) {
+        state()
+            .entry(*key)
+            .or_default()
+            .fresh_installs_suppressed_at
+            .insert(node);
     }
 
     pub(crate) fn record_heal_emitted(key: &ContractKey) {

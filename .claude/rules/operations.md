@@ -996,6 +996,12 @@ Key invariants:
   already-converged eager peers stay covered and are not relayed back; lazy
   targets are excluded because they only receive a delayed `OfferState`
   (`IHAVE`) rather than the payload.
+  The simulation fan-out is given the same list; it must not rebuild one from
+  the targets left after the filter.
+- `filter_converged_eager_targets` may skip a peer only while the event's state
+  is still the stored state. Broadcast events are best-effort, so a newer
+  commit's event can be lost, and the older event's queued leg (which reads the
+  store when it runs) is then what delivers the newer state.
 - Do not auto-promote a lazy peer inside `partition_targets` when
   `eager_targets` is empty (normal for a leaf in a cycle once the inbound
   sender is excluded). Enforce `MIN_EAGER_PEERS = 1` over the full connected

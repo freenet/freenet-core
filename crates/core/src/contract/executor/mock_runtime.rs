@@ -41,6 +41,22 @@ use std::sync::Arc;
 std::thread_local! {
     static CRDT_CONTRACTS: std::cell::RefCell<HashSet<ContractInstanceId>> =
         std::cell::RefCell::new(HashSet::new());
+    static NO_STALE_ECHO: std::cell::RefCell<HashSet<ContractInstanceId>> =
+        std::cell::RefCell::new(HashSet::new());
+}
+
+/// Stop this mock from broadcasting its own state when an older one arrives for
+/// `contract_id` (on the current thread, until [`clear_crdt_contracts`]).
+///
+/// The real executor treats such an update as no change and broadcasts nothing.
+/// The mock's extra broadcast repairs a peer that production would leave to the
+/// summary exchange, so a test of that exchange must turn it off.
+pub fn disable_stale_state_echo(contract_id: ContractInstanceId) {
+    NO_STALE_ECHO.with(|set| set.borrow_mut().insert(contract_id));
+}
+
+fn echoes_stale_state(contract_id: &ContractInstanceId) -> bool {
+    !NO_STALE_ECHO.with(|set| set.borrow().contains(contract_id))
 }
 
 /// Register a contract to use CRDT emulation mode (on the current thread).
@@ -57,12 +73,14 @@ pub fn is_crdt_contract(contract_id: &ContractInstanceId) -> bool {
     CRDT_CONTRACTS.with(|set| set.borrow().contains(contract_id))
 }
 
-/// Clear this thread's CRDT contract registrations (for test cleanup).
+/// Clear this thread's CRDT contract registrations, and those made with
+/// [`disable_stale_state_echo`] (for test cleanup).
 ///
 /// Only affects the calling thread; concurrent tests on other threads keep
 /// their own registrations.
 pub fn clear_crdt_contracts() {
     CRDT_CONTRACTS.with(|set| set.borrow_mut().clear());
+    NO_STALE_ECHO.with(|set| set.borrow_mut().clear());
 }
 
 /// CRDT state encoding: [version: u64 LE][data]
@@ -205,6 +223,7 @@ impl Executor<MockRuntime, Storage> {
             op_manager,
         )
         .await?;
+        executor.share_summary_cache_with_op_manager();
         Ok(executor)
     }
 }
@@ -235,21 +254,14 @@ impl Executor<MockRuntime, MockStateStorage> {
         // DETERMINISM NOTE (#4621): `new_uncached` still keeps the
         // summarize/delta change-detector (`StateStore::state_hash_cache`, a
         // moka cache) ON — it is the ONE moka cache `new_uncached` does not
-        // disable. That is determinism-SAFE here, on two independent grounds:
-        //   1. The detector only governs WHICH path (fast vs slow) a
-        //      summarize/delta takes; BOTH paths produce byte-identical
-        //      summaries/deltas, so it cannot perturb simulation output or the
-        //      event trace regardless of path selection.
-        //   2. Path selection itself is also stable at simulation scale: the
-        //      detector's only non-determinism source is TinyLFU EVICTION, but
-        //      its capacity (STATE_HASH_CACHE_CAPACITY = 100k) is never reached
-        //      by a sim's distinct-contract count, so no eviction happens and a
-        //      populated entry stays populated.
-        // No sim/conformance/turmoil test asserts on state-LOAD or WASM-CALL
-        // counts (only on output bytes), so even (1) alone suffices; (2) makes
-        // the optimization's load/WASM-skip behavior deterministic too. If a
-        // future test ever asserts on those counts at >100k distinct contracts,
-        // make the detector non-evicting in uncached mode instead.
+        // disable. That is determinism-SAFE here because its only source of
+        // non-determinism is TinyLFU EVICTION, and its capacity
+        // (STATE_HASH_CACHE_CAPACITY = 100k) is never reached by a sim's
+        // distinct-contract count, so a populated entry stays populated.
+        // An eviction WOULD change the event trace: the broadcast fan-out reads
+        // the detector to drop converged targets before queueing them. If a
+        // simulation ever needs >100k distinct contracts, make the detector
+        // non-evicting in uncached mode.
         let contract_store = InMemoryContractStore::new();
         let state_store = StateStore::new_uncached(shared_storage);
         tracing::debug!("created fully in-memory uncached executor for deterministic simulation");
@@ -262,6 +274,7 @@ impl Executor<MockRuntime, MockStateStorage> {
             op_manager,
         )
         .await?;
+        executor.share_summary_cache_with_op_manager();
         Ok(executor)
     }
 }
@@ -279,6 +292,20 @@ where
         _updates: Option<mpsc::Sender<Result<HostResponse, WsClientError>>>,
     ) -> Response {
         unreachable!("MockRuntime does not handle client requests directly")
+    }
+
+    /// Record the summary just computed from the stored `state`, as the real
+    /// executor's summarize does, so the pre-enqueue broadcast filter sees it.
+    /// This executor itself never reads the cache.
+    fn remember_summary(
+        &self,
+        key: ContractKey,
+        state: &WrappedState,
+        summary: &StateSummary<'static>,
+    ) {
+        let hash = crate::wasm_runtime::state_hash(state);
+        self.state_store.cache_state_hash(key, hash);
+        super::lock_fast_path_cache(&self.summary_cache).put(key, (hash, summary.clone()));
     }
 
     /// Emit BroadcastStateChange to notify network peers of state change.
@@ -392,8 +419,13 @@ where
         // so `SuppressFreshInstall` never suppresses broadcasts here.
         if let Ok(ref upsert_result) = result {
             match upsert_result {
-                UpsertResult::Updated(state) | UpsertResult::CurrentWon(state) => {
+                UpsertResult::Updated(state) => {
                     self.broadcast_state_change(*key, state).await;
+                }
+                UpsertResult::CurrentWon(state) => {
+                    if echoes_stale_state(key.id()) {
+                        self.broadcast_state_change(*key, state).await;
+                    }
                 }
                 UpsertResult::NoChange => {}
             }
@@ -786,13 +818,21 @@ where
                                 key.id(),
                                 crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast,
                             );
+                            #[cfg(any(test, feature = "testing"))]
+                            if let Some(addr) = op_manager.ring.connection_manager.get_own_addr() {
+                                crate::node::stale_peer_heal_observations::record_fresh_install_suppressed(
+                                    &key, addr,
+                                );
+                            }
                         }
                     } else {
                         self.broadcast_state_change(key, state).await;
                     }
                 }
                 UpsertResult::CurrentWon(state) => {
-                    self.broadcast_state_change(key, state).await;
+                    if echoes_stale_state(key.id()) {
+                        self.broadcast_state_change(key, state).await;
+                    }
                 }
                 UpsertResult::NoChange => {}
             }
@@ -881,7 +921,9 @@ where
                     version = crdt_encoding::get_version(state.as_ref()),
                     "CRDT mode: created versioned summary"
                 );
-                return Ok(StateSummary::from(summary));
+                let summary = StateSummary::from(summary);
+                self.remember_summary(key, &state, &summary);
+                return Ok(summary);
             }
             // Fall through to default if state format is invalid
             tracing::warn!(
@@ -897,7 +939,9 @@ where
         // post-compute on the actual delta size, so summary size no longer
         // decides delta viability.)
         let hash = blake3::hash(state.as_ref());
-        Ok(StateSummary::from(hash.as_bytes().to_vec()))
+        let summary = StateSummary::from(hash.as_bytes().to_vec());
+        self.remember_summary(key, &state, &summary);
+        Ok(summary)
     }
 
     async fn get_contract_state_delta(

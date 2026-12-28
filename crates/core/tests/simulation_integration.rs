@@ -15219,8 +15219,13 @@ struct UpdateBeforeLinkRun {
     subscribed_onward_after_update: bool,
     /// The node that answered that subscribe directly, 0 for the gateway.
     answered_by: Option<usize>,
+    /// That node (when it is not the gateway) fetched the state only after it
+    /// had answered.
+    fetched_after_answering: bool,
     /// Nodes the bridge had ring connections to at the end.
     bridge_neighbours: Vec<usize>,
+    /// Nodes that stored a fetched copy without broadcasting it.
+    quiet_installs: Vec<usize>,
     /// State checks sent after a subscribe or renewal, the heals the summary
     /// exchange queued, and every send of the state, over all nodes.
     heal: freenet::dev_tool::stale_peer_heal_observations::Observations,
@@ -15262,19 +15267,23 @@ fn run_update_before_link(
         0x44,
         newer,
         old_copy_on_bridge,
+        true,
         Duration::from_secs(45),
     )
 }
 
 /// [`run_update_before_link`] with a chosen contract and time after the last
 /// operation. The heal observations are per contract and process-wide, so a test
-/// that asserts on them needs a contract of its own.
+/// that asserts on them needs a contract of its own. Without `stale_echo`, a node
+/// that receives an older state sends nothing back, as in production.
+#[allow(clippy::too_many_arguments)]
 fn run_link_scenario(
     name: &'static str,
     seed: u64,
     contract_seed: u8,
     newer: NewerSide,
     old_copy_on_bridge: bool,
+    stale_echo: bool,
     run_after_ops: Duration,
 ) -> UpdateBeforeLinkRun {
     use freenet::dev_tool::{
@@ -15290,6 +15299,9 @@ fn run_link_scenario(
     let contract = SimOperation::create_test_contract(contract_seed);
     let key = contract.key();
     register_crdt_contract(*key.id());
+    if !stale_echo {
+        freenet::dev_tool::disable_stale_state_echo(*key.id());
+    }
     stale_peer_heal_observations::clear(&key);
     let k = Location::from(&key).as_f64();
     let locations = [-0.010, -0.004, 0.004, 0.010, 0.12, 0.25, 0.38, 0.18, 0.70]
@@ -15433,8 +15445,8 @@ fn run_link_scenario(
 
     // The last `Subscribed` sent to the unlinked host before that success.
     let to_unlinked = format!("{unlinked} ");
-    let answered_by = subscribed_at.and_then(|end| {
-        logs[..end].iter().rev().find_map(|l| {
+    let answer = subscribed_at.and_then(|end| {
+        logs[..end].iter().enumerate().rev().find_map(|(at, l)| {
             let event = format!("{:?}", l.kind);
             let to = event
                 .strip_prefix("Subscribe(ResponseSent")?
@@ -15442,11 +15454,27 @@ fn run_link_scenario(
                 .1;
             to.split_once('@')?.1.starts_with(&to_unlinked).then(|| {
                 let from = l.peer_id.socket_addr();
-                addrs.iter().position(|a| *a == from).map_or(0, |i| i + 1)
+                (
+                    at,
+                    addrs.iter().position(|a| *a == from).map_or(0, |i| i + 1),
+                )
             })
         })
     });
+    let answered_by = answer.map(|(_, node)| node);
+    let fetched_after_answering = answer.is_some_and(|(at, node)| {
+        let fetched = |l: &freenet::tracing::NetLogMessage| {
+            node > 0
+                && l.peer_id.socket_addr() == addrs[node - 1]
+                && about_key(&l.kind)
+                && format!("{:?}", l.kind).starts_with("Get(GetSuccess")
+        };
+        !logs[..at].iter().any(fetched) && logs[at..].iter().any(fetched)
+    });
 
+    let quiet_installs = (1..=addrs.len())
+        .filter(|n| heal.fresh_installs_suppressed_at.contains(&addrs[n - 1]))
+        .collect();
     let versions = std::iter::once(None)
         .chain((1..=locations.len()).map(|n| {
             result
@@ -15460,9 +15488,11 @@ fn run_link_scenario(
         versions,
         subscribed_onward_after_update,
         answered_by,
+        fetched_after_answering,
         bridge_neighbours: (1..=locations.len())
             .filter(|n| result.node_is_connected_to(&label(LINK_BRIDGE), &label(*n)))
             .collect(),
+        quiet_installs,
         heal,
     }
 }
@@ -15500,6 +15530,55 @@ fn test_update_before_link_crosses_when_the_link_makes_a_new_host() {
                 "node {node} must get the newer state within 45 s: {newer:?} {run:?}"
             );
         }
+    }
+}
+
+/// A relay that held nothing answers the unlinked host's subscribe, and only then
+/// fetches the state, which is newer than the unlinked host's copy. The relay
+/// stores a fetched copy without broadcasting it, and the check the unlinked host
+/// sent after the answer found nothing to compare. The relay's announcement that
+/// it now hosts the contract, and the summary exchange that follows, must bring
+/// the newer state to the unlinked host and to the subscriber behind it. The mock
+/// executor's reply to an older state is off, because it would do the same job and
+/// production has no such reply.
+#[test_log::test]
+fn test_relay_that_stores_after_answering_updates_an_older_subscriber() {
+    let run = run_link_scenario(
+        "link-late-store",
+        0x1520_0003,
+        0x46,
+        NewerSide::KeyHosts,
+        false,
+        false,
+        Duration::from_secs(45),
+    );
+    assert!(
+        run.subscribed_onward_after_update,
+        "precondition: the unlinked host must subscribe after the update: {run:?}"
+    );
+    let relay = run.answered_by.expect("a node answered the subscribe");
+    assert!(
+        [LINK_BRIDGE, 9].contains(&relay) && run.versions[relay] == Some(42),
+        "precondition: a node that held nothing must answer, then hold the newer state: {run:?}"
+    );
+    assert!(
+        run.fetched_after_answering,
+        "precondition: the relay must answer before it fetches the state: {run:?}"
+    );
+    assert!(
+        run.quiet_installs.contains(&relay),
+        "precondition: the relay must store its copy without broadcasting it: {run:?}"
+    );
+    assert!(
+        run.heal.heals_emitted > 0,
+        "the summary exchange must find the older copy and repair it: {run:?}"
+    );
+    for node in [LINK_UNLINKED, LINK_SUBSCRIBER] {
+        assert_eq!(
+            run.versions[node],
+            Some(42),
+            "node {node} must get the newer state within 45 s: {run:?}"
+        );
     }
 }
 
@@ -15542,6 +15621,7 @@ fn test_subscribe_and_renewal_between_equal_states_send_no_state() {
             0x45,
             NewerSide::Neither,
             true,
+            true,
             run_after_ops,
         )
     };
@@ -15578,6 +15658,102 @@ fn test_subscribe_and_renewal_between_equal_states_send_no_state() {
     assert_eq!(
         renewed.heal.state_sends, first.heal.state_sends,
         "the renewals must not send the state: {first:?} {renewed:?}"
+    );
+}
+
+/// Broadcast targets that already hold the state are dropped before they are
+/// queued, and every peer still converges.
+///
+/// Peers write in turn. Every other write is older than the state the writer
+/// already holds, so the writer re-broadcasts that state: its summary is cached
+/// and most peers are known to hold it, which is when the filter applies. Only
+/// the mock executor re-broadcasts like this; here it is a way to reach the filter.
+///
+/// Later repair could hide a peer skipped by mistake, so the convergence check
+/// does not cover the skip rules. The `filter_converged_eager_targets_*` and
+/// `older_event_keeps_the_peer_*` unit tests do.
+#[test_log::test]
+fn test_converged_targets_are_dropped_before_queueing_and_peers_converge() {
+    use freenet::dev_tool::{
+        NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract,
+        stale_peer_heal_observations,
+    };
+
+    const NAME: &str = "pre-enqueue-filter";
+    const SEED: u64 = 0x0990_0001;
+    const PEERS: usize = 6;
+    const NEWEST: u64 = 50;
+
+    GlobalTestMetrics::reset();
+    setup_deterministic_state(SEED);
+    let contract = SimOperation::create_test_contract(0x47);
+    let key = contract.key();
+    register_crdt_contract(*key.id());
+    stale_peer_heal_observations::clear(&key);
+
+    let rt = create_runtime();
+    let mut sim = rt.block_on(SimNetwork::new(NAME, 1, PEERS, 7, 3, 10, 4, SEED));
+    sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
+    sim.with_controlled_op_interval(Duration::from_secs(5));
+
+    let label = |n: usize| NodeLabel::node(NAME, n);
+    let mut operations = vec![ScheduledOperation::new(
+        NodeLabel::gateway(NAME, 0),
+        SimOperation::Put {
+            contract: contract.clone(),
+            state: SimOperation::create_crdt_state(1, 0x47),
+            subscribe: true,
+        },
+    )];
+    operations.extend((1..=PEERS).map(|n| {
+        ScheduledOperation::new(
+            label(n),
+            SimOperation::Subscribe {
+                contract_id: *key.id(),
+            },
+        )
+    }));
+    for (i, version) in [10, 5, 20, 15, 30, 25, NEWEST].into_iter().enumerate() {
+        operations.push(ScheduledOperation::new(
+            label(i % PEERS + 1),
+            SimOperation::Update {
+                key,
+                data: SimOperation::create_crdt_state(version, 0x47),
+            },
+        ));
+    }
+
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(400),
+        Duration::from_secs(60),
+    );
+    let seen = stale_peer_heal_observations::get(&key);
+    stale_peer_heal_observations::clear(&key);
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+    let versions: Vec<Option<u64>> = std::iter::once(NodeLabel::gateway(NAME, 0))
+        .chain((1..=PEERS).map(label))
+        .map(|node| {
+            result
+                .node_storages
+                .get(&node)
+                .and_then(|s| s.get_stored_state(&key))
+                .map(|s| u64::from_le_bytes(s.as_ref()[..8].try_into().unwrap()))
+        })
+        .collect();
+    assert!(
+        seen.pre_enqueue_skips > 0,
+        "the filter never dropped a converged target: {seen:?} {versions:?}"
+    );
+    assert_eq!(
+        versions,
+        vec![Some(NEWEST); PEERS + 1],
+        "every peer must end on the newest state: {seen:?}"
     );
 }
 
@@ -21397,7 +21573,9 @@ fn test_every_hop_fanout_bounded_by_degree_not_holder_count() {
 ///     regression on the fan-out path would push the busiest peer to `K × W` (its
 ///     fan-out width), far above this bound.
 ///   * **SUMMARIZE ≪ PER-TARGET BROADCASTS** — `total_summarize` is far below the
-///     total per-target UPDATE broadcast count (`< half`; observed 91 vs 510).
+///     total number of UPDATE fan-out targets (`< half`). That total includes the
+///     targets dropped before queueing because they already hold the state: they
+///     are part of the fan-out width, but no broadcast event lists them.
 ///     This gap is the once-per-broadcast fan-out factor: the source summarizes
 ///     once per emission, then reuses that summary for every target. A path that
 ///     summarized per target would collapse the gap toward `total ≈
@@ -21441,6 +21619,7 @@ fn test_every_hop_summarize_calls_flat_vs_fanout() {
     let contract = SimOperation::create_test_contract(0x8C);
     let contract_id = *contract.key().id();
     let contract_key = contract.key();
+    freenet::dev_tool::stale_peer_heal_observations::clear(&contract_key);
 
     // Gateway PUTs + subscribes → becomes host + UPDATE source.
     let mut operations = vec![ScheduledOperation::new(
@@ -21505,6 +21684,12 @@ fn test_every_hop_summarize_calls_flat_vs_fanout() {
         .map(|b| b.targets.len())
         .sum();
 
+    // Targets dropped before queueing are part of the fan-out width too.
+    let skipped_targets =
+        freenet::dev_tool::stale_peer_heal_observations::get(&contract_key).pre_enqueue_skips;
+    freenet::dev_tool::stale_peer_heal_observations::clear(&contract_key);
+    let fanout_targets = update_broadcast_targets as u64 + skipped_targets;
+
     let total_summarize = result.total_summarize_wasm_calls();
     let max_summarize = result.max_summarize_wasm_calls();
 
@@ -21512,7 +21697,7 @@ fn test_every_hop_summarize_calls_flat_vs_fanout() {
         "every-hop summarize: total_summarize_wasm_calls={total_summarize}, \
          max_per_peer={max_summarize}, K(updates)={K}, N(subscribers)={N}, \
          update_broadcast_targets(sum)={update_broadcast_targets}, \
-         naive_storm(K*N)={STORM_BOUND}"
+         skipped_targets={skipped_targets}, naive_storm(K*N)={STORM_BOUND}"
     );
 
     // NON-VACUITY (fan-out): the scenario must actually have fanned UPDATEs out to
@@ -21560,15 +21745,16 @@ fn test_every_hop_summarize_calls_flat_vs_fanout() {
     );
 
     // SUMMARIZE ≪ PER-TARGET BROADCASTS: total summarize is far below the total
-    // per-target UPDATE broadcast count. The source summarizes once per emission
-    // and reuses that summary for every target, so total ≈ broadcast-emission
-    // count, well below the per-target broadcast count. A path that summarized per
+    // number of UPDATE fan-out targets, sent or skipped as already converged. The
+    // source summarizes once per emission and reuses that summary for every
+    // target, so total ≈ broadcast-emission count. A path that summarized per
     // target (production `broadcast_to_single_peer` shape, without the cache) would
-    // drive total ≈ update_broadcast_targets.
+    // drive total to at least the sent target count, which is over half of all
+    // targets here.
     assert!(
-        total_summarize * 2 < update_broadcast_targets as u64,
+        total_summarize * 2 < fanout_targets,
         "SUMMARIZE FAN-OUT REGRESSION: total WASM summarize calls {total_summarize} is not \
-         below half the per-target UPDATE broadcast count {update_broadcast_targets} \
+         below half the UPDATE fan-out target count {fanout_targets} \
          — the fan-out path is summarizing per target instead of once per emission \
          (per-target summarize would make these roughly equal)."
     );
@@ -21576,7 +21762,7 @@ fn test_every_hop_summarize_calls_flat_vs_fanout() {
     tracing::info!(
         "test_every_hop_summarize_calls_flat_vs_fanout PASSED: \
          max_per_peer={max_summarize} <= {per_peer_bound} (≈K={K}); \
-         total_summarize={total_summarize} << per_target_broadcasts={update_broadcast_targets} \
+         total_summarize={total_summarize} << fanout_targets={fanout_targets} \
          (>= vacuity_floor={vacuity_floor})"
     );
 }

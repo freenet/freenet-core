@@ -165,6 +165,7 @@ pub use secrets_store::{
 #[allow(unused_imports)]
 pub(crate) use simulation_runtime::{InMemoryContractStore, SimulationStores};
 pub use state_store::StateStore;
+pub(crate) use state_store::StoredStateHashes;
 // `MAX_STATE_SIZE` is `pub` (not `pub(crate)`) so it can be re-exported from the
 // crate root as `dev_tool::MAX_CONTRACT_STATE_SIZE` for fdev's client-side check.
 #[cfg(test)]

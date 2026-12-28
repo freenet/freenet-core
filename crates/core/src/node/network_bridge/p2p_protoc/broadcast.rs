@@ -908,7 +908,6 @@ impl P2pConnManager {
         // `CoveredPeers` because they are already proven to hold `new_state`'s
         // summary: omitting them would cause remaining recipients to relay
         // `new_state` right back to those already-converged peers.
-        #[cfg(not(feature = "simulation_tests"))]
         let fanout: super::super::broadcast_queue::FanoutTargets = std::sync::Arc::new(
             eager_targets
                 .iter()
@@ -1002,6 +1001,7 @@ impl P2pConnManager {
                     key,
                     new_state,
                     eager_result,
+                    fanout,
                 )
                 .await;
             }
@@ -1035,10 +1035,12 @@ impl P2pConnManager {
     /// - Conservative on every miss: if `verify_soon` holds a live forced mark
     ///   for `(key, peer)`, the peer stays in `eager_targets` so `take_forced`
     ///   runs in `broadcast_to_single_peer`.
-    /// - Compares peers against the cached summary of the event's `new_state`
-    ///   rather than re-reading stored state; if a newer commit's best-effort
-    ///   notification was dropped or a non-monotone transition is in flight,
-    ///   opportunistic repair falls back to `InterestSync`.
+    /// - Skips only while `new_state` is still the stored state
+    ///   (`cached_summary_for_state` checks its hash). When a newer commit has
+    ///   replaced it, that commit's best-effort event may have been dropped, and
+    ///   the queued leg for this one reads and sends the newer state. A commit
+    ///   that lands after this check and loses its event is left to
+    ///   `InterestSync`.
     pub(super) fn filter_converged_eager_targets(
         op_manager: &Arc<OpManager>,
         key: &freenet_stdlib::prelude::ContractKey,
@@ -1090,6 +1092,8 @@ impl P2pConnManager {
                 key.id(),
                 crate::operations::update::propagation_stats::PropagationEvent::SkipPreEnqueueConverged,
             );
+            #[cfg(any(test, feature = "testing"))]
+            crate::node::stale_peer_heal_observations::record_pre_enqueue_skip(key);
             // Refresh interest TTL just like `broadcast_to_single_peer` does
             // on a converged skip (#3046, #3093), so skipping an unchanged
             // peer never ages its interest entry past `INTEREST_TTL`.
@@ -1212,6 +1216,8 @@ impl P2pConnManager {
                         new_state,
                         held,
                         wait,
+                        // One recipient, so nobody else to name, as above.
+                        super::super::broadcast_queue::no_fanout(),
                     ));
                 }
             }
@@ -1266,10 +1272,11 @@ impl P2pConnManager {
         new_state: freenet_stdlib::prelude::WrappedState,
         held: crate::operations::update::BroadcastTargetResult,
         wait: Duration,
+        fanout: super::super::broadcast_queue::FanoutTargets,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
         Box::pin(async move {
             tokio::time::sleep(wait).await;
-            Self::broadcast_state_to_peers(bridge, &op_manager, key, new_state, held).await;
+            Self::broadcast_state_to_peers(bridge, &op_manager, key, new_state, held, fanout).await;
         })
     }
 
@@ -1278,6 +1285,10 @@ impl P2pConnManager {
     /// Used only in simulation tests for inline (deterministic) broadcast ordering.
     /// In production, the `BroadcastQueue` handles per-target sends with bounded
     /// concurrency.
+    ///
+    /// `fanout` is the #5147 originator target list. The caller builds it before
+    /// the pre-enqueue filter, so it also names converged peers that are not in
+    /// `target_result`; do not rebuild it here from the remaining targets.
     #[cfg(feature = "simulation_tests")]
     async fn broadcast_state_to_peers(
         bridge: P2pBridge,
@@ -1285,6 +1296,7 @@ impl P2pConnManager {
         key: freenet_stdlib::prelude::ContractKey,
         new_state: freenet_stdlib::prelude::WrappedState,
         target_result: crate::operations::update::BroadcastTargetResult,
+        fanout: super::super::broadcast_queue::FanoutTargets,
     ) {
         // Each leg's outcome is counted like the production queue's (#6143),
         // so simulation builds report the same counts.
@@ -1323,19 +1335,6 @@ impl P2pConnManager {
             contract = %key,
             target_count = target_result.targets.len(),
             "Broadcasting state change to network peers"
-        );
-
-        // #5147: the originator target list for this fan-out. Built here for
-        // the same reason as the production path, but note the two paths differ —
-        // production splits the fan-out across a queue and rebuilds the list
-        // per leg, this one holds the whole set in scope. A test that only
-        // exercises this branch proves nothing about production.
-        let fanout: super::super::broadcast_queue::FanoutTargets = std::sync::Arc::new(
-            target_result
-                .targets
-                .iter()
-                .map(|target| target.pub_key().clone())
-                .collect(),
         );
 
         let mut skipped_summary_match: usize = 0;
@@ -1881,6 +1880,7 @@ impl P2pConnManager {
                 new_state.clone(),
                 deferred,
                 held_for,
+                fanout.clone(),
             ));
         }
 
@@ -2129,7 +2129,10 @@ mod broadcast_fanout_cost_pin_tests {
             let mut guard = crate::contract::executor::lock_fast_path_cache(&cache);
             guard.put(key, (hash, summary));
         }
-        op_manager.set_summary_cache(cache);
+        op_manager.set_summary_cache(
+            cache,
+            crate::wasm_runtime::StoredStateHashes::for_test(key, hash),
+        );
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -2368,6 +2371,48 @@ mod broadcast_fanout_cost_pin_tests {
         );
         assert_eq!(skipped, 0);
         assert_eq!(eager.len(), 1);
+
+        // Case D: state_v2 is stored and its hash known, but the cached summary is
+        // still state_v1's (computing a delta records the hash without replacing
+        // the summary) -> a peer that only holds state_v1 is kept.
+        let op_old_summary = make_broadcast_filter_test_op_manager("filter-old-summary").await;
+        op_old_summary.ring.host_contract(
+            key,
+            state_v2.size() as u64,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        op_old_summary.interest_manager.register_peer_interest(
+            &key,
+            peer_key.clone(),
+            Some(summary_v1.clone()),
+            false,
+        );
+        let cache = crate::contract::executor::new_summary_cache(1024 * 1024, 1024 * 1024, None);
+        crate::contract::executor::lock_fast_path_cache(&cache).put(
+            key,
+            (crate::wasm_runtime::state_hash(&state_v1), summary_v1),
+        );
+        op_old_summary.set_summary_cache(
+            cache,
+            crate::wasm_runtime::StoredStateHashes::for_test(
+                key,
+                crate::wasm_runtime::state_hash(&state_v2),
+            ),
+        );
+        let mut eager = vec![peer];
+        let skipped = P2pConnManager::filter_converged_eager_targets(
+            &op_old_summary,
+            &key,
+            &state_v2,
+            &mut eager,
+            op_old_summary.ring.time_source.now(),
+        );
+        assert_eq!(
+            skipped, 0,
+            "an older state's summary must not be used for state_v2"
+        );
+        assert_eq!(eager.len(), 1);
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -2531,10 +2576,161 @@ mod broadcast_fanout_cost_pin_tests {
                 && meter_at < enqueue_at,
             "CoveredPeers fanout must be built after partition_targets and BEFORE filter_converged_eager_targets, which must run before BroadcastMessagesSent and broadcast_queue.enqueue"
         );
+        // The simulation fan-out must use this same list. A list rebuilt from
+        // the targets left after the filter would omit the converged peers, and
+        // the recipients would relay the state back to them.
+        let before_fanout = fanout_body[..fanout_at].trim_end();
+        assert!(
+            !before_fanout.ends_with(']'),
+            "the CoveredPeers fanout must be built in every build, not behind a cfg attribute"
+        );
+        let sim_call = fanout_body
+            .split_once(concat!("Self::broadcast_state_", "to_peers("))
+            .and_then(|(_, rest)| rest.split_once(")\n"))
+            .map(|(args, _)| args)
+            .expect("simulation fan-out call");
+        assert!(
+            sim_call.contains("fanout,"),
+            "the simulation fan-out must be given the pre-filter list: {sim_call}"
+        );
+        let sim_body = BROADCAST_SRC[heal_end..]
+            .split_once("\n    }\n}\n")
+            .map(|(body, _)| body)
+            .expect("end of the simulation fan-out");
+        assert!(
+            !sim_body.contains("let fanout"),
+            "the simulation fan-out must not rebuild the list from its remaining targets"
+        );
         assert!(
             !heal_body.contains(filter_needle),
             "handle_sync_state_to_peer must NOT pre-filter converged targets (targeted heals and verify_soon forced legs must reach broadcast_to_single_peer)"
         );
+    }
+
+    /// Two commits, v1 then v2, where v2's broadcast event is lost (the event
+    /// channel was full) while v1's still waits to be handled. The peer holds v1.
+    ///
+    /// Handling v1's event must keep that peer: the leg reads the stored state
+    /// when it runs, so it sends v2. Skipping the peer because it already holds
+    /// v1 would leave it on v1 until the next interest heartbeat.
+    async fn assert_lost_newer_event_keeps_the_peer(
+        op_manager: std::sync::Arc<crate::node::OpManager>,
+        executor: &mut impl crate::contract::executor::ContractExecutor,
+    ) {
+        use super::P2pConnManager;
+        use crate::ring::{PeerKey, PeerKeyLocation};
+        use freenet_stdlib::prelude::{
+            ContractCode, ContractContainer, ContractWasmAPIVersion, Parameters, RelatedContracts,
+            WrappedContract, WrappedState,
+        };
+
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            std::sync::Arc::new(ContractCode::from(vec![0x99; 16])),
+            Parameters::from(vec![0x90]),
+        )));
+        let key = contract.key();
+        // The mock merge keeps the state with the larger hash.
+        let mut states = [b"state-a".to_vec(), b"state-b".to_vec()];
+        states.sort_by_key(|s| *blake3::hash(s).as_bytes());
+        let [v1, v2] = states.map(WrappedState::new);
+
+        executor
+            .upsert_contract_state(
+                key,
+                either::Either::Left(v1.clone()),
+                RelatedContracts::default(),
+                Some(contract),
+            )
+            .await
+            .expect("store v1");
+        op_manager.ring.host_contract(
+            key,
+            v1.size() as u64,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        let v1_summary = executor
+            .summarize_contract_state(key)
+            .await
+            .expect("summarize v1");
+        let peer = PeerKeyLocation::new(
+            crate::transport::TransportPublicKey::from_bytes([0x19; 32]),
+            "127.0.0.1:48119".parse().unwrap(),
+        );
+        op_manager.interest_manager.register_peer_interest(
+            &key,
+            PeerKey::from(peer.pub_key().clone()),
+            Some(v1_summary),
+            false,
+        );
+        let handle_v1_event = || {
+            let mut eager = vec![peer.clone()];
+            P2pConnManager::filter_converged_eager_targets(
+                &op_manager,
+                &key,
+                &v1,
+                &mut eager,
+                op_manager.ring.time_source.now(),
+            )
+        };
+        assert_eq!(
+            handle_v1_event(),
+            1,
+            "control: while v1 is stored, a peer holding v1 is skipped"
+        );
+
+        let updated = executor
+            .upsert_contract_state(
+                key,
+                either::Either::Left(v2.clone()),
+                RelatedContracts::default(),
+                None,
+            )
+            .await
+            .expect("store v2");
+        assert!(
+            matches!(updated, crate::contract::executor::UpsertResult::Updated(ref s) if *s == v2),
+            "precondition: v2 must replace v1"
+        );
+        assert_eq!(
+            handle_v1_event(),
+            0,
+            "v2 is stored and its own event was lost, so v1's event must keep the peer"
+        );
+        // Summarizing v2 moves the cache on; v1's event still must not match.
+        executor
+            .summarize_contract_state(key)
+            .await
+            .expect("summarize v2");
+        assert_eq!(handle_v1_event(), 0, "v1 is not the stored state");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn older_event_keeps_the_peer_when_the_newer_event_was_lost() {
+        let op_manager = make_broadcast_filter_test_op_manager("filter-lost-event").await;
+        let mut executor = crate::contract::executor::Executor::new_mock_wasm(
+            "filter-lost-event",
+            crate::wasm_runtime::MockStateStorage::new(),
+            None,
+            Some(op_manager.clone()),
+        )
+        .await
+        .expect("executor");
+        assert_lost_newer_event_keeps_the_peer(op_manager, &mut executor).await;
+    }
+
+    /// The simulation executor has its own summarize and store paths.
+    #[tokio::test(flavor = "current_thread")]
+    async fn older_event_keeps_the_peer_when_the_newer_event_was_lost_in_simulation() {
+        let op_manager = make_broadcast_filter_test_op_manager("filter-lost-event-sim").await;
+        let mut executor = crate::contract::executor::Executor::new_mock_in_memory(
+            "filter-lost-event-sim",
+            crate::wasm_runtime::MockStateStorage::new(),
+            Some(op_manager.clone()),
+        )
+        .await
+        .expect("executor");
+        assert_lost_newer_event_keeps_the_peer(op_manager, &mut executor).await;
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

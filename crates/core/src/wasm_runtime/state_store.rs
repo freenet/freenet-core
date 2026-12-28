@@ -230,6 +230,29 @@ pub trait StateStorage {
     fn remove(&self, key: &ContractKey) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
+/// Read-only view of a [`StateStore`]'s change-detector, for a caller that does
+/// not own the store (the broadcast fan-out, on the network event loop).
+///
+/// A `Some(h)` means the last state written through the store hashes to `h`,
+/// except for the instant between a write reaching storage and the detector
+/// being invalidated. `None` means unknown, never "no state".
+#[derive(Clone)]
+pub(crate) struct StoredStateHashes(MokaCache<ContractKey, u64>);
+
+impl StoredStateHashes {
+    pub(crate) fn get(&self, key: &ContractKey) -> Option<u64> {
+        self.0.get(key)
+    }
+
+    /// A view that reports `hash` for `key`, without a store behind it.
+    #[cfg(test)]
+    pub(crate) fn for_test(key: ContractKey, hash: u64) -> Self {
+        let cache = MokaCache::new(1);
+        cache.insert(key, hash);
+        Self(cache)
+    }
+}
+
 /// StateStore wraps a persistent storage backend with an optional in-memory cache.
 /// It is Clone when the underlying storage S is Clone (e.g., ReDb with Arc<Database>).
 ///
@@ -263,9 +286,12 @@ pub struct StateStore<S: StateStorage> {
     /// so a populate on one checked-out executor is visible to the next.
     ///
     /// Kept separate from `state_mem_cache` (and intentionally always on, even
-    /// in `new_uncached` deterministic mode) because it only governs WHETHER the
-    /// fast path is taken — both paths produce byte-identical summaries/deltas,
-    /// so it cannot perturb simulation output or event-trace determinism.
+    /// in `new_uncached` deterministic mode). For summarize and delta it only
+    /// governs WHETHER the fast path is taken, and both paths produce
+    /// byte-identical output. But [`StoredStateHashes`] also lets the broadcast
+    /// fan-out read it, where a missing entry keeps a converged peer queued. So
+    /// simulation determinism relies on no entry being evicted: the capacity is
+    /// far above any simulation's contract count.
     state_hash_cache: MokaCache<ContractKey, u64>,
     store: S,
 }
@@ -335,6 +361,12 @@ where
             state_cache: self.state_mem_cache.clone(),
             hash_cache: self.state_hash_cache.clone(),
         }
+    }
+
+    /// See [`StoredStateHashes`]. Shares this store's detector, so it sees every
+    /// later write and populate, including those made through a clone.
+    pub(crate) fn stored_state_hashes(&self) -> StoredStateHashes {
+        StoredStateHashes(self.state_hash_cache.clone())
     }
 
     /// Cheap read of the change-detector: the hash of `key`'s currently-stored
