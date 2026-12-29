@@ -2934,6 +2934,8 @@ EOF
             *) fail "main ($why): says what the system service runs ($unit_name)" "got: $svc_out" ;;
         esac
         case "$why, $unit_name:$svc_out" in
+            "refresh failed, stopped"*"systemctl restart"*)
+                fail "main ($why): explains the unit itself ($unit_name)" "starts a stopped service: $svc_out" ;;
             "refresh failed, active"*"freenet service install --system"*"systemctl restart freenet"*"Or leave its unit"*|\
             "refresh failed, stopped"*"freenet service install --system"*"Or leave its unit"*|\
             "other user, "*"runs as user 'alice'"*)
