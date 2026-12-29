@@ -2908,7 +2908,13 @@ for why in "refresh failed" "other user"; do
         "refresh failed") why_stubs='SUDO_USER=alice; sudo() { return 1; }' ;;
         *) why_stubs='SUDO_USER=bob' ;;
     esac
-    for unit_case in         'active, same file|0|$install_dir/freenet|still runs*sudo systemctl restart freenet|NOT update'         'active, same file spelled differently|0|$install_dir/..//inst/freenet|still runs*sudo systemctl restart freenet|NOT update'         "active, another binary|0|/opt/freenet/freenet|'/opt/freenet/freenet', which this run did NOT update*'alice'*FREENET_INSTALL_DIR=/opt/freenet sh|systemctl restart"         'stopped, same file|1|$install_dir/freenet|was not running*sudo systemctl start freenet|still runs'         "stopped, another binary|1|/opt/freenet/freenet|was not running*'/opt/freenet/freenet', which this run did NOT update|systemctl start"; do
+    for unit_case in \
+        'active, same file|0|$install_dir/freenet|still runs*sudo systemctl restart freenet|NOT update' \
+        'active, same file spelled differently|0|$install_dir/..//inst/freenet|still runs*sudo systemctl restart freenet|NOT update' \
+        "active, another binary|0|/opt/freenet/freenet|'/opt/freenet/freenet', which this run did NOT update*'alice'*FREENET_INSTALL_DIR=/opt/freenet sh|systemctl restart" \
+        'stopped, same file|1|$install_dir/freenet|was not running*sudo systemctl start freenet|systemctl restart' \
+        "stopped, another binary|1|/opt/freenet/freenet|was not running*'/opt/freenet/freenet', which this run did NOT update|systemctl start" \
+        'stopped, a wrapper script|1|/bin/sh|was not running*could not tell which binary*sudo systemctl start freenet|systemctl restart'; do
         IFS='|' read -r unit_name unit_rc unit_bin unit_want unit_not <<EOF
 $unit_case
 EOF
@@ -2918,15 +2924,19 @@ EOF
             existing_system_unit_binary() { echo $unit_bin; }
             $why_stubs" inactive 0 y
         check_eq "main ($why): the system service is left alone ($unit_name)" " rc=0" "$svc_calls rc=$svc_rc"
+        # The advice on the unit as it is, without how to refresh it.
+        svc_asis=${svc_out#*Or leave its unit as it is:}
         # shellcheck disable=SC2254  # unit_want and unit_not are patterns
-        case "$svc_out" in
+        case "$svc_asis" in
             *"binary is in place"*|*$unit_not*)
                 fail "main ($why): says what the system service runs ($unit_name)" "got: $svc_out" ;;
             *$unit_want*) pass "main ($why): says what the system service runs ($unit_name)" ;;
             *) fail "main ($why): says what the system service runs ($unit_name)" "got: $svc_out" ;;
         esac
-        case "$why:$svc_out" in
-            "refresh failed:"*"freenet service install --system"*|"other user:"*"runs as user 'alice'"*)
+        case "$why, $unit_name:$svc_out" in
+            "refresh failed, active"*"freenet service install --system"*"systemctl restart freenet"*"Or leave its unit"*|\
+            "refresh failed, stopped"*"freenet service install --system"*"Or leave its unit"*|\
+            "other user, "*"runs as user 'alice'"*)
                 pass "main ($why): explains the unit itself ($unit_name)" ;;
             *) fail "main ($why): explains the unit itself ($unit_name)" "got: $svc_out" ;;
         esac

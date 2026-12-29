@@ -1503,8 +1503,7 @@ setup_service() {
             # Refresh guard: an existing system unit is re-templated using the
             # user the refresh runs as. Refreshing it as a DIFFERENT user would
             # silently re-point the service (User=/home/log/ExecStart) and
-            # orphan the original node. Skip the refresh in that case - the new
-            # binary is already on disk and is picked up on the next restart.
+            # orphan the original node. Skip the refresh in that case.
             if has_system_unit; then
                 refresh_user="${SUDO_USER:-$(id -un 2>/dev/null)}"
                 existing_user=$(existing_system_unit_user)
@@ -1604,10 +1603,14 @@ setup_service() {
                 # was, so it may not run the binary this run installed.
                 installed_service_mode=system
                 warn "Could not refresh the existing system service (needs sudo)."
-                explain_system_service "$bin" "$system_was_active"
-                warn "To refresh the unit so that it runs '$bin',"
-                warn "run this before the service next starts:"
+                warn "To refresh it so that it runs '$bin', run:"
                 warn "  sudo $(shell_word "$bin") service install --system"
+                if [ "$system_was_active" = "1" ]; then
+                    warn "  sudo systemctl restart freenet"
+                fi
+                echo ""
+                warn "Or leave its unit as it is:"
+                explain_system_service "$bin" "$system_was_active"
             else
                 warn "System service install via sudo failed; falling back to a user service."
                 if "$bin" service install; then
