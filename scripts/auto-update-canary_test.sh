@@ -3058,14 +3058,18 @@ fi
 # The rate-limit text shares that exit code as well. Two pins: the wording in
 # user_message(), and the WARN lines that carry it. Gate B runs `freenet update
 # --quiet`, which prints nothing else, so without a WARN it would see no reason.
+# "Update check deferred" is logged by two arms, the stored cooldown and a live
+# refusal, so it is counted: one match would let the other arm go silent.
+check_deferred_warns="$(grep -oF 'tracing::warn!("Updatecheckdeferred:{}",rate_limited.user_message())' <<<"$update_flat" | wc -l)"
 limited_pin="${MARKER_UPDATE_RATE_LIMITED:-<MARKER_UPDATE_RATE_LIMITED unset>}"
 if [[ "$au_flat" == *"format!(\"${limited_pin//[[:space:]]/}"* \
     && "$update_flat" == *'tracing::warn!("Updatedeferred:{}",rate_limited.user_message())'* \
-    && "$update_flat" == *'tracing::warn!("Updatecheckdeferred:{}",rate_limited.user_message())'* ]]; then
+    && "$check_deferred_warns" -eq 2 ]]; then
     echo "ok   - source pin: rate-limit text logged by freenet update"
 else
     echo "FAIL - source pin: freenet update no longer logs '$limited_pin' at WARN for a rate limit" >&2
-    echo "       (user_message() in auto_update.rs, the 'deferred' lines in update.rs). Without it Gate B" >&2
+    echo "       (user_message() in auto_update.rs; in update.rs one 'Update deferred' line and two 'Update" >&2
+    echo "       check deferred' lines, of which $check_deferred_warns found). Without them Gate B" >&2
     echo "       reports a rate-limited runner as a broken installer. Change MARKER_UPDATE_RATE_LIMITED in" >&2
     echo "       auto-update-canary.sh with it, keeping the old string accepted for one release." >&2
     FAILURES=$((FAILURES + 1))

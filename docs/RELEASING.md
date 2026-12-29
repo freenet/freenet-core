@@ -2051,8 +2051,8 @@ contains that, a staging failure on the runner shows up in Gate B as a node
 that never exited (the canary's deadline stops it) rather than as an exit 42
 after a failed download. Gate B classifies both the same way: if the staging
 failure line says GitHub rate-limited the runner, the result is UNVERIFIED
-(exit 75, environmental, re-run the job); any other staging failure is a
-failure.
+(exit 75, environmental, re-run the job), or exit 1 if a stale read came earlier
+in the same run; any other staging failure is a failure.
 
 **Gate A checks the COMPARISON in one direction only.** Since #5236 it checks
 the version the node says it observed (`latest=`) against the tag
@@ -2339,7 +2339,7 @@ rather than on the shape of the alarm.
 | `UNVERIFIED (ENVIRONMENTAL): … could not reach GitHub … and this runner cannot reach it either` | 75 | ⚠️ quiet | The network was down for both the node and the runner. Nothing learned. | Re-run the job. |
 | `UNVERIFIED (ENVIRONMENTAL): every attempt hit a port collision on this host` | 75 | ⚠️ quiet | Something else on the runner held the ports; the node never started. | Re-run the job. |
 | `UNVERIFIED (ENVIRONMENTAL): vP could not download vX … because GitHub rate-limited this runner's IP` | 75 | ⚠️ quiet | The previous release detected this one, but GitHub refused the runner's download of it. The install was not tested. | Re-run the job. |
-| `UNVERIFIED (ENVIRONMENTAL): GitHub rate-limited this runner's IP, so freenet update … installed nothing` | 75 | ⚠️ quiet | The previous release detected this one, but GitHub refused a request `freenet update` made. Looking up the release's files uses `api.github.com`, limited to 60 requests an hour for each IP address, which hosted runners share. The message says which of the two installs was not tested. Seen on v1.0.1. | Re-run the job. |
+| `UNVERIFIED (ENVIRONMENTAL): GitHub rate-limited this runner's IP, so freenet update … installed nothing` | 75 | ⚠️ quiet | The previous release detected this one, but GitHub refused `freenet update` when it checked for the latest tag or looked up the release's files. The file lookup uses `api.github.com`, limited to 60 requests an hour for each IP address, which hosted runners share. The message says which of the two installs was not tested. Seen on v1.0.1. | Re-run the job. |
 | `UNVERIFIED: … GitHub rate-limited this runner's IP … also read its own version as the latest release N time(s) earlier in this run` | 1 | 🚨 loud | Either rate limit above, after a stale read in the same run. The rate limit is the runner's, but the stale read is unexplained, so the run is not reported as noise. | Re-run. If it recurs, read the `STALE READ` lines. |
 | `UNVERIFIED: … reported it could not reach GitHub … but THIS RUNNER reached the same endpoint immediately afterwards` | 1 | 🚨 loud | The published binary consistently could not do what the runner just did. Most likely its persisted poll-budget cooldown (#5102), possibly a published fetch-side regression. **Not a stranded fleet.** | Read the node output. Re-run; if it recurs across releases it is not the runner. |
 | `UNVERIFIED: at least one attempt started the update check and never logged an outcome` | 1 | 🚨 loud | A hung updater, or the check was cut short. Genuinely unknown. | Re-run. Persisting, treat as a real fault. |
