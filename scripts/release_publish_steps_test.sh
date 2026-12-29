@@ -46,7 +46,11 @@ check() {
 #              filter itself (e.g. dropping prereleases) is under test
 #   COMBINED_RC: exit code of a `release edit` that both un-drafts and sets --latest=
 #   LATEST_RC: exit code of a bare `release edit ... --latest`
-#   API_OUT: `gh api` output
+#   API_OUT / API_RC: `gh api` output and exit code
+#   VIEW_JSON / VIEW_RC: raw `gh release view --json` answer, filtered with the
+#              step's own --jq (default: a draft with no assets), and exit code
+#   MANIFEST: content served for a downloaded SHA256SUMS.txt
+#   DOWNLOAD_RC: exit code of `gh release download`, after it wrote its files
 STUBS="$TEST_TMP/bin"
 mkdir -p "$STUBS"
 cat > "$STUBS/gh" <<'EOF'
@@ -65,12 +69,23 @@ case "$1 $2" in
         else
             printf '%b' "${LIST_OUT:-}"
         fi ;;
+    "release view")
+        [ "${VIEW_RC:-0}" = 0 ] || exit "$VIEW_RC"
+        filter=""
+        while [ $# -gt 0 ]; do
+            [ "$1" = --jq ] && { filter="$2"; break; }
+            shift
+        done
+        draft='{"isDraft":true,"assets":[]}'
+        jq -r "${filter:-.}" <<<"${VIEW_JSON:-$draft}" ;;
     "release edit")
         case " $* " in
             *" --draft=false --latest="*) exit "${COMBINED_RC:-0}" ;;
             *" --latest ") exit "${LATEST_RC:-0}" ;;
         esac ;;
-    "api *"|api*) printf '%s\n' "${API_OUT:-notes}" ;;
+    "api *"|api*)
+        [ "${API_RC:-0}" = 0 ] || exit "$API_RC"
+        printf '%s\n' "${API_OUT:-notes}" ;;
     "release download")
         # DOWNLOAD_FILES: space-separated names written into --dir, each with
         # a line of content, standing in for the draft's assets.
@@ -79,7 +94,9 @@ case "$1 $2" in
             [ "$1" = --dir ] && { dir="$2"; break; }
             shift
         done
-        for f in ${DOWNLOAD_FILES:-}; do printf 'stand-in %s\n' "$f" > "$dir/$f"; done ;;
+        for f in ${DOWNLOAD_FILES:-}; do printf 'stand-in %s\n' "$f" > "$dir/$f"; done
+        [ -z "${MANIFEST:-}" ] || printf '%s\n' "$MANIFEST" > "$dir/SHA256SUMS.txt"
+        exit "${DOWNLOAD_RC:-0}" ;;
 esac
 exit 0
 EOF
@@ -168,6 +185,24 @@ if load_step "$CROSS_YML" attach-to-release "Publish release" "$PUB"; then
     check "Publish release: a newer PRERELEASE does not stop the release taking latest" \
         "rc=$rc edits=$(grep '^release edit' "$PUB/calls" | sed 's/ --repo [^ ]*//' | paste -sd'|' -)" \
         "rc=0 edits=release edit v0.2.99 --draft=false --latest=true"
+    # A second run for a tag whose release is already public must not edit it:
+    # that would take back a latest marker moved to an older release by hand to
+    # stop a bad build. Gate B still needs to know whether this tag is latest.
+    # republish_case <desc> <current latest> <view rc> <expected>
+    republish_case() {
+        local desc="$1" latest="$2" view_rc="$3" want="$4" rc
+        rc=$(run_step "$PUB" GITHUB_REF=refs/tags/v0.2.99 LIST_OUT='v0.2.99\nv0.2.98\n' \
+            VIEW_JSON='{"isDraft":false}' VIEW_RC="$view_rc" API_OUT="$latest")
+        check "Publish release: $desc" \
+            "rc=$rc edits=$(grep -c '^release edit' "$PUB/calls") $(cat "$PUB/github_output")" "$want"
+    }
+    republish_case "already published and latest: no edit" v0.2.99 0 "rc=0 edits=0 made_latest=true"
+    republish_case "already published, latest moved to an older release: no edit" v0.2.98 0 \
+        "rc=0 edits=0 made_latest=false"
+    republish_case "a failed release lookup fails before any edit" v0.2.99 1 "rc=1 edits=0 "
+    rc=$(run_step "$PUB" GITHUB_REF=refs/tags/v0.2.99 VIEW_JSON='{"isDraft":false}' API_RC=1)
+    check "Publish release: already published, a failed latest lookup fails without an edit" \
+        "rc=$rc edits=$(grep -c '^release edit' "$PUB/calls") $(cat "$PUB/github_output")" "rc=1 edits=0 "
 fi
 
 # shellcheck disable=SC2016  # a literal $MAKE_LATEST is the text being matched
@@ -244,6 +279,77 @@ if load_step "$CROSS_YML" attach-to-release "Prepare release assets" "$ASSETS"; 
         "$(grep -cxF 'set -euo pipefail' "$ASSETS/step.sh")" "1"
     check "Prepare release assets: no 'cd artifacts/... && tar' form" \
         "$(grep -cE 'cd artifacts/.*&&.*tar' "$ASSETS/step.sh")" "0"
+fi
+
+# A second run for a tag rebuilds every asset with different bytes. On a draft
+# they replace the first run's; on a published release nothing that is already
+# there may be replaced, and a missing asset may be added only if it is the file
+# the published manifest names.
+UPLOAD="$TEST_TMP/upload"
+if load_step "$CROSS_YML" attach-to-release "Upload binaries to release" "$UPLOAD"; then
+    UP_SIGS="SHA256SUMS.txt SHA256SUMS.txt.sig SHA256SUMS.txt.sigset SHA256SUMS.txt.sshsig"
+    UP_ALL="a.tar.gz b.zip c.exe d.dmg $UP_SIGS"
+    for f in $UP_ALL; do echo "rebuilt $f" > "$UPLOAD/work/$f"; done
+    # view_json <isDraft> <uploaded asset>...
+    view_json() {
+        local draft="$1"
+        shift
+        jq -nc --argjson d "$draft" '{isDraft: $d, assets: [$ARGS.positional[] | {name: ., state: "uploaded"}]}' --args "$@"
+    }
+    up_sha() { sha256sum < "$UPLOAD/work/$1" | cut -d' ' -f1; }
+    # upload_case <desc> <expected> [KEY=value ...]
+    #   expected: "rc=N uploads=<each release upload, --repo dropped, joined by |>"
+    upload_case() {
+        local desc="$1" want="$2" rc
+        shift 2
+        rc=$(run_step "$UPLOAD" GITHUB_REF=refs/tags/v0.2.99 "$@")
+        check "Upload: $desc" \
+            "rc=$rc uploads=$(grep '^release upload' "$UPLOAD/calls" | sed 's/ --repo [^ ]*//' | paste -sd'|' -)" "$want"
+    }
+    # names_refused <file>: the error names the file it would not upload
+    names_refused() { grep '^::error::' "$UPLOAD/out" | grep -cF " $1"; }
+    FULL="rc=0 uploads=release upload v0.2.99 $UP_ALL --clobber"
+    ZERO=$(printf '0%.0s' {1..64})
+
+    upload_case "an empty draft gets every asset" "$FULL"
+    # shellcheck disable=SC2086  # word-split on purpose, here and below
+    upload_case "a complete draft is replaced" "$FULL" VIEW_JSON="$(view_json true $UP_ALL)"
+    # shellcheck disable=SC2086
+    upload_case "a complete published release is left alone" "rc=0 uploads=" VIEW_JSON="$(view_json false $UP_ALL)"
+    check "Upload: says it left the published release alone" "$(grep -c '^::notice::' "$UPLOAD/out")" "1"
+    # shellcheck disable=SC2086
+    upload_case "a missing asset the published manifest names is added, replacing nothing" \
+        "rc=0 uploads=release upload v0.2.99 c.exe" \
+        VIEW_JSON="$(view_json false a.tar.gz b.zip d.dmg $UP_SIGS)" MANIFEST="$(up_sha c.exe)  c.exe"
+    # shellcheck disable=SC2086
+    upload_case "two missing assets the published manifest names are both added" \
+        "rc=0 uploads=release upload v0.2.99 c.exe d.dmg" \
+        VIEW_JSON="$(view_json false a.tar.gz b.zip $UP_SIGS)" MANIFEST="$(up_sha c.exe)  c.exe
+$(up_sha d.dmg)  d.dmg"
+    # shellcheck disable=SC2086
+    upload_case "a failed manifest download uploads nothing" "rc=1 uploads=" DOWNLOAD_RC=1 \
+        VIEW_JSON="$(view_json false a.tar.gz b.zip d.dmg $UP_SIGS)" MANIFEST="$(up_sha c.exe)  c.exe"
+    # shellcheck disable=SC2086
+    upload_case "one missing asset with another hash stops the whole upload" "rc=1 uploads=" \
+        VIEW_JSON="$(view_json false a.tar.gz b.zip $UP_SIGS)" MANIFEST="$(up_sha c.exe)  c.exe
+$ZERO  d.dmg"
+    check "Upload: the error names only the file with another hash" "$(names_refused d.dmg) $(names_refused c.exe)" "1 0"
+    # shellcheck disable=SC2086
+    upload_case "a missing asset the published manifest does not name is refused" "rc=1 uploads=" \
+        VIEW_JSON="$(view_json false a.tar.gz b.zip d.dmg $UP_SIGS)" MANIFEST="$(up_sha a.tar.gz)  a.tar.gz"
+    # This run's signature covers this run's manifest, not the published one.
+    upload_case "a missing signature is refused" "rc=1 uploads=" \
+        VIEW_JSON="$(view_json false a.tar.gz b.zip c.exe d.dmg SHA256SUMS.txt SHA256SUMS.txt.sig SHA256SUMS.txt.sshsig)" \
+        MANIFEST="$(up_sha a.tar.gz)  a.tar.gz"
+    check "Upload: the error names the missing signature" "$(names_refused SHA256SUMS.txt.sigset)" "1"
+    # GitHub lists an asset whose upload broke off, with state "starter".
+    # shellcheck disable=SC2086
+    upload_case "a broken-off upload does not count as present" "rc=1 uploads=" MANIFEST="$ZERO  c.exe" \
+        VIEW_JSON="$(view_json false $UP_ALL | jq -c '(.assets[] | select(.name == "c.exe") | .state) = "starter"')"
+    # Nothing installs from a release without a manifest, so nothing can break.
+    upload_case "a published release without a manifest gets every asset" "$FULL" \
+        VIEW_JSON="$(view_json false a.tar.gz)"
+    upload_case "a failed release lookup uploads nothing" "rc=1 uploads=" VIEW_RC=1
 fi
 
 # --- 3. cross-compile.yml: structure the steps above cannot see ----------------

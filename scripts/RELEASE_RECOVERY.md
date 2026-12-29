@@ -255,9 +255,30 @@ against the tag; `attach-to-release` requires a `refs/tags/v*` ref, so the
 never cancels a tag run (it used to, which could land a cancellation between
 the two crate publishes, or between the publish and the un-draft), so a second
 dispatch now QUEUES behind the in-flight one and repeats its work once it
-finishes. The crates.io publish and the un-draft are idempotent, but the second
-run spends an hour of runners and uploads rebuilt binaries over the first run's
-(`--clobber`), even when that release is already published.
+finishes. That is safe but spends an hour of runners. On a draft, the second run
+replaces the first run's assets. On a published release, it replaces nothing and
+leaves the latest marker where it is. Do not dispatch it for a published v1.0.0
+or older: a tag runs its own copy of the workflow, and theirs overwrites the
+published assets.
+
+**A published release is missing assets.** A second run adds a missing file only
+if its sha256 matches the line for it in the published `SHA256SUMS.txt`.
+Otherwise "Upload binaries to release" fails, names the files and uploads
+nothing, because rebuilt files would not match the published manifest. A rebuilt
+archive normally differs, so expect that failure. Then either:
+
+- Attach the original files by hand, without `--clobber`, after checking each
+  against the published `SHA256SUMS.txt`. `freenet.exe` and the `.dmg` files are
+  in the first run's workflow artifacts while GitHub keeps them (`Freenet.dmg` is
+  a copy of `Freenet-X.Y.Z.dmg`). The `.tar.gz` and `.zip` archives and the
+  signatures are not kept there, so they need a copy someone downloaded. If the
+  upload says a missing asset already exists, an earlier upload of it broke off.
+  Check that this lists it, then delete that entry with `gh release delete-asset`:
+  `gh release view vX.Y.Z --json assets --jq '.assets[] | select(.state != "uploaded") | .name'`
+- Cut a patch release.
+
+If the published release has no `SHA256SUMS.txt` at all, a second run uploads the
+full set: the updater and the installers refuse such a release anyway.
 
 ```bash
 # Is one already running? If so, watch it instead of dispatching.

@@ -637,11 +637,11 @@ jobs:
     # A second run for the same tag does NOT cancel this one: the `concurrency`
     # block at the top never cancels a tag run, so the documented
     # `gh workflow run cross-compile.yml --ref vX.Y.Z` asset recovery queues
-    # behind a run in flight and then repeats its work. The crates.io publish
-    # and the un-draft are idempotent, but the binaries are built again and
-    # uploaded with `--clobber`, replacing the assets of a release the first run
-    # already published. So scripts/RELEASE_RECOVERY.md tells operators to check
-    # for a running job before dispatching. This timeout, or cancelling the run
+    # behind a run in flight and then repeats its work. That is safe but wastes
+    # an hour of runners: crates already on crates.io are skipped, and once the
+    # release is published the run replaces none of its assets and does not
+    # touch the latest marker. So scripts/RELEASE_RECOVERY.md tells operators to
+    # check for a running job before dispatching. This timeout, or cancelling the run
     # by hand, can still stop the job between the two crate publishes, or
     # between the publish and the un-draft. Both states are recoverable by
     # re-running.
@@ -661,8 +661,9 @@ jobs:
       contents: write
 
     outputs:
-      # 'true' when "Publish release" made this release GitHub's latest,
-      # 'false' for a recovery un-draft of an older tag. Gate B skips on
+      # 'true' when this release is GitHub's latest after "Publish release",
+      # 'false' for a recovery un-draft of an older tag, or a second run for a
+      # published tag that is not the latest. Gate B skips on
       # 'false': it waits for this release to become latest, which it never
       # will by design.
       made_latest: ${{ steps.publish.outputs.made_latest }}
@@ -1055,11 +1056,54 @@ jobs:
           fi
           ASSETS="$ASSETS SHA256SUMS.txt.sshsig"
 
+          # A second run for a tag rebuilds every asset, and the bytes differ.
+          # On a draft they replace the first run's. On a published release they
+          # must not: nodes and installers would fetch a manifest that does not
+          # match the binary. First line: isDraft; then the assets whose upload
+          # completed (a broken-off one is listed too, with another state). An
+          # assignment of its own, so a failed lookup fails the step.
+          RELEASE_STATE=$(gh release view "$TAG_NAME" --repo ${{ github.repository }} \
+            --json isDraft,assets \
+            --jq '.isDraft, (.assets[] | select(.state == "uploaded") | .name)')
+          has_asset() { grep -qxF -- "$1" <<<"$RELEASE_STATE"; }
+
+          # A published release WITHOUT a manifest takes the full upload below:
+          # the updater and the installers refuse it as it is.
+          if [ "${RELEASE_STATE%%$'\n'*}" != true ] && has_asset SHA256SUMS.txt; then
+            MISSING=""
+            for f in $ASSETS; do
+              has_asset "$f" || MISSING="$MISSING $f"
+            done
+            if [ -z "$MISSING" ]; then
+              echo "::notice::$TAG_NAME is already published with every asset; uploading nothing."
+              exit 0
+            fi
+            # A missing asset may be added only if it is the very file the
+            # published manifest names. The signatures are never named there, and
+            # this run's cover this run's manifest, so a missing one is refused.
+            PUBLISHED_DIR="$(mktemp -d)"
+            gh release download "$TAG_NAME" --pattern SHA256SUMS.txt \
+              --repo ${{ github.repository }} --dir "$PUBLISHED_DIR"
+            REFUSED=""
+            for f in $MISSING; do
+              grep -qxF -- "$(sha256sum "$f")" "$PUBLISHED_DIR/SHA256SUMS.txt" || REFUSED="$REFUSED $f"
+            done
+            if [ -n "$REFUSED" ]; then
+              echo "::error::$TAG_NAME is already published, and this run's copies of these missing assets do not belong to its SHA256SUMS.txt:$REFUSED. Uploaded nothing. Attach the original files by hand, or cut a patch release; see 'A published release is missing assets' in scripts/RELEASE_RECOVERY.md."
+              exit 1
+            fi
+            # No --clobber: this only ever adds.
+            gh release upload "$TAG_NAME" $MISSING \
+              --repo ${{ github.repository }}
+            echo "✅ Added to published release $TAG_NAME:$MISSING"
+            exit 0
+          fi
+
           # Upload all available archives and checksums to the release
           gh release upload "$TAG_NAME" $ASSETS \
             --repo ${{ github.repository }} \
             --clobber
-          echo "✅ Assets uploaded to draft release $TAG_NAME"
+          echo "✅ Assets uploaded to release $TAG_NAME"
 
       # #6564. Verify what GitHub SERVES for the draft, not the local files: a
       # missing, truncated or mis-named upload fails here. The files are fetched
@@ -1394,6 +1438,19 @@ jobs:
           # draft by release.sh/release.yml to prevent the installer from
           # seeing a version before binaries exist.
           set -euo pipefail
+          # Already published, so this is a second run for the tag. Editing it
+          # again would take the latest marker back from an older release it was
+          # moved to by hand to stop a bad build spreading. Only tell Gate B
+          # whether this release is the latest one.
+          IS_DRAFT=$(gh release view "$TAG_NAME" --repo ${{ github.repository }} --json isDraft --jq .isDraft)
+          if [ "$IS_DRAFT" != true ]; then
+            LATEST=$(gh api "repos/${{ github.repository }}/releases/latest" --jq .tag_name)
+            MADE_LATEST=false
+            if [ "$LATEST" = "$TAG_NAME" ]; then MADE_LATEST=true; fi
+            echo "made_latest=$MADE_LATEST" >> "$GITHUB_OUTPUT"
+            echo "::notice::$TAG_NAME is already published; left as it is (the latest release is $LATEST)."
+            exit 0
+          fi
           # Decide BEFORE un-drafting whether this release becomes latest, and
           # do both in ONE call. Nodes only see the release /releases/latest
           # points at, so the newest release must take that marker over, even
