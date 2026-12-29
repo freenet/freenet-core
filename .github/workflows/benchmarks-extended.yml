@@ -34,7 +34,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60  # Extended benchmarks take longer
     # Job will fail on severe regressions (>25%) for nightly/main builds
-    # PRs only get informational comments, not failures
+    # PRs only get the step summary, not failures
 
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -164,17 +164,9 @@ jobs:
           PARSE_EXIT=$?
           set -e
 
-          if [ $PARSE_EXIT -eq 0 ]; then
-            echo "regression_detected=false" >> $GITHUB_OUTPUT
-            echo "severe_regression=false" >> $GITHUB_OUTPUT
-          elif [ $PARSE_EXIT -eq 1 ]; then
-            echo "regression_detected=true" >> $GITHUB_OUTPUT
-            echo "severe_regression=false" >> $GITHUB_OUTPUT
-          elif [ $PARSE_EXIT -eq 2 ]; then
-            echo "regression_detected=true" >> $GITHUB_OUTPUT
+          if [ $PARSE_EXIT -eq 2 ]; then
             echo "severe_regression=true" >> $GITHUB_OUTPUT
           else
-            echo "regression_detected=false" >> $GITHUB_OUTPUT
             echo "severe_regression=false" >> $GITHUB_OUTPUT
           fi
 
@@ -212,37 +204,6 @@ jobs:
           path: target/criterion
           key: criterion-extended-main-${{ runner.os }}-${{ github.sha }}
 
-      # Post PR comment if regressions detected
-      - name: Comment on PR
-        if: github.event_name == 'pull_request' && steps.parse_results.outputs.regression_detected == 'true'
-        uses: actions/github-script@v9
-        with:
-          script: |
-            const fs = require('fs');
-
-            let body;
-            try {
-              body = fs.readFileSync('bench_pr_comment.md', 'utf8');
-            } catch (error) {
-              body = `## ⚠️ Extended Benchmark Regressions Detected
-
-            Some extended benchmarks show performance regressions.
-
-            **Note**: Extended benchmarks include high-latency and packet-loss scenarios
-            which have higher variance than standard CI benchmarks.
-
-            [View full results](${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID})`;
-            }
-
-            body += `\n\n[View full benchmark summary](${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID})`;
-
-            github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: body
-            });
-
       # Upload results as artifacts
       - name: Upload Benchmark Results
         uses: actions/upload-artifact@v7
@@ -257,7 +218,10 @@ jobs:
           retention-days: 90  # Keep extended results longer
 
       # Fail nightly/main builds on severe throughput regressions (>25%)
-      # PRs only get informational comments, not failures
+      # PRs only get the step summary, not failures. No benchmark in this suite
+      # counts as a throughput benchmark while the groups in #5932 are disabled,
+      # so this cannot fire yet. Two runs of the same code can differ by more
+      # than 25% on shared runners: revisit the threshold before enabling them.
       - name: Fail on Severe Regressions
         if: steps.parse_results.outputs.severe_regression == 'true' && github.event_name != 'pull_request'
         run: |

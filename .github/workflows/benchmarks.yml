@@ -167,13 +167,14 @@ jobs:
           python3 --version
 
           # Run parser script
-          if python3 scripts/parse_bench_output.py bench_output.txt > parsed_output.txt 2>&1; then
-            echo "regression_detected=false" >> $GITHUB_OUTPUT
-            PARSE_EXIT=0
-          else
-            # Script exits with 1 if regressions found
+          python3 scripts/parse_bench_output.py bench_output.txt > parsed_output.txt 2>&1 || true
+
+          # The script writes this file only if it found regressions. Its exit
+          # code does not tell: 1 means regressions, but also a crash.
+          if [ -f bench_pr_comment.md ]; then
             echo "regression_detected=true" >> $GITHUB_OUTPUT
-            PARSE_EXIT=$?
+          else
+            echo "regression_detected=false" >> $GITHUB_OUTPUT
           fi
 
           # Append parsed results to summary
